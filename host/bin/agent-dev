@@ -72,11 +72,8 @@ def next_dev_route(candidates):
         reason = job_routes.skip_code(sel, root=dj.RA_ROOT) if why else None
         if not why and sel.settings.effective_alias:
             why, reason = "model aliases aren't supported for dev jobs", "unsupported_alias"
-        if not why:
-            try:
-                accounts.require_logged_in(sel.agent, sel.account)
-            except ValueError:
-                why, reason = "login isn't ready", "not_ready"
+        if not why and not accounts.logged_in(sel.agent, sel.account, dj.RA_ROOT, require_ready=True):
+            why, reason = "login or gateway isn't ready", "not_ready"
         if not why and usage_limits.live_limit(sel.agent, sel.account, dj.RA_ROOT):
             why, reason = "usage limit reached", "quota"
         if not why:

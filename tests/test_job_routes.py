@@ -216,6 +216,15 @@ class ResolveTest(unittest.TestCase):
             plan = job_routes.plan("email", "claude", state=state)
         self.assertEqual([s.candidate.id for s in plan], ["deepseek-pro", "codex-main"])
 
+    def test_explicit_off_list_deepseek_uses_the_exact_host_alias(self):
+        state = {"chain": ["claude-main", "codex-main"], "rules": {}}
+        with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-pro"}):
+            plan = job_routes.plan("task", "claude", agent="deepseek", inherited_account="alt", state=state)
+        self.assertEqual([s.candidate.id for s in plan], ["deepseek-pro", *state["chain"]])
+        self.assertEqual(plan[0].settings.effective_alias, "deepseek-pro")
+        self.assertIsNone(plan[0].destination.account)
+        self.assertTrue(all(s.blocked for s in plan[1:]))
+
 
 class RaRoutesBase(unittest.TestCase):
     """ra-routes as root (is_root patched), its files in a temp dir, the Lambda in-process."""

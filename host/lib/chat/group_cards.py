@@ -372,7 +372,7 @@ class GroupCards:
                     [button("Back", "back")]]
             entries = (job_routes.ui_destinations(self.bridge.tb.chat_agents()) if chain is not None else
                        job_routes.ui_destinations([agent]))
-            text = usage_limits.destination_report(entries, chain, {(agent, account): snapshot[0]},
+            text = usage_limits.destination_report(entries, chain, {(agent, account): snapshot},
                                                    agent, account, model, (), now, tz, scoped=True)
             return text, [[button("Back", "back")]]
         lines = usage_limits.account_lines(snapshot, now, tz, alias=model)

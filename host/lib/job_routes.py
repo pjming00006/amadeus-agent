@@ -125,10 +125,13 @@ def make_selection(kind, dest, asrc, csrc, rule=None, ordered=False, ref=None, b
                      dest, AttemptSettings(alias, effective), blocked, ordered, ref or (dest.ref if dest else None))
 
 
-def primary(kind, default_agent, agent, account, inherited_account, rule, root, keep_account, configured=None):
-    """Compatibility path for an unset chain, also supplies the primary of an empty chain."""
+def primary(kind, default_agent, agent, account, inherited_account, rule, root, keep_account, configured=None,
+            ordered=False):
+    """Resolve the primary, applying saved account requirements and pinning ordered model picks."""
+    from chat import chat_selection
+
     if rule and not configured and not agent:
-        return make_selection(kind, None, "route", "route", rule, ref=destinations.Ref(rule["ref"]),
+        return make_selection(kind, None, "route", "route", rule, ordered, ref=destinations.Ref(rule["ref"]),
                               blocked="destination isn't registered")
     agent_, asrc = (agent, "explicit") if agent else (
         (configured.agent, "route") if configured else (default_agent, "default"))
@@ -140,11 +143,11 @@ def primary(kind, default_agent, agent, account, inherited_account, rule, root, 
         account_, csrc = matched.binding, "route"
     else:
         account_, csrc = accounts.pick(agent_, inherited_account, root), "default"
-    dest = matched if matched and matched.binding == account_ else destination(
-        agent_, account_, matched.alias if matched else None, root)
+    alias = matched.alias if matched else chat_selection.default_model(agent_, root) if ordered else None
+    dest = matched if matched and matched.binding == account_ else destination(agent_, account_, alias, root)
     applied = rule if "route" in (asrc, csrc) else None
     blocked = "no selectable account" if accounts.single_binding(agent_, root) and account_ != accounts.DEFAULT else None
-    return make_selection(kind, dest, asrc, csrc, applied, blocked=blocked, root=root)
+    return make_selection(kind, dest, asrc, csrc, applied, ordered, blocked=blocked, root=root)
 
 
 def plan(kind, default_agent, agent=None, account=None, inherited_account=None, state=None, root=None,
@@ -160,31 +163,29 @@ def plan(kind, default_agent, agent=None, account=None, inherited_account=None, 
     root = root or RA_ROOT
     rule, chain = state["rules"].get(kind), state.get("chain")
     configured = from_rule(rule, root, registry) if rule else None
-    if chain is None:
-        return (primary(kind, default_agent, agent, account, inherited_account, rule, root, keep_account, configured),)
+    if not chain:
+        return (primary(kind, default_agent, agent, account, inherited_account, rule, root,
+                        keep_account or chain == [], configured, ordered=chain == []),)
 
     candidates = [(destinations.Ref(id_), "chain", None) for id_ in chain]
     if agent and account and not (account == accounts.DEFAULT and accounts.single_binding(agent, root)):
-        selected = primary(kind, default_agent, agent, account, inherited_account, rule, root, True, configured)
+        selected = primary(kind, default_agent, agent, account, inherited_account, rule, root, True, configured,
+                           ordered=True)
         if selected.candidate.id in chain:
             candidates = candidates[chain.index(selected.candidate.id) + 1:]
-        return (dataclasses.replace(selected, ordered=True),
-                *ordered_candidates(kind, candidates, agent, account, root, registry))
+        return (selected, *ordered_candidates(kind, candidates, agent, account, root, registry))
     if agent and (not configured or configured.agent != agent):
         matching = tuple(ordered_candidates(kind, candidates, agent, account, root, registry))
         if any(not sel.blocked for sel in matching):
             return matching
         # The job explicitly chose an off-list provider or binding.
-        selected = primary(kind, default_agent, agent, account, inherited_account, None, root, True)
-        return (dataclasses.replace(selected, ordered=True), *matching)
+        selected = primary(kind, default_agent, agent, account, inherited_account, None, root, True, ordered=True)
+        return (selected, *matching)
     if rule:
         ref = destinations.Ref(rule["ref"]) if "ref" in rule else configured.ref
         if ref.id in chain:
             candidates = candidates[chain.index(ref.id) + 1:]
         candidates.insert(0, (ref, "route", configured))
-    if not candidates:
-        selected = primary(kind, default_agent, agent, account, inherited_account, None, root, True)
-        return (dataclasses.replace(selected, ordered=True),)
     return tuple(ordered_candidates(kind, candidates, agent, account, root, registry, rule))
 
 

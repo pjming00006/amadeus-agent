@@ -9,6 +9,12 @@ MAX_CHAIN = 24
 BINDINGS = re.compile(r"^ACCOUNT_BINDINGS=(single|multi)\s*$", re.M)
 
 
+def binding_kind(provider_text):
+    """The provider's declared login capability, if any."""
+    match = BINDINGS.search(provider_text)
+    return match[1] if match else None
+
+
 @dataclass(frozen=True)
 class Ref:
     id: str

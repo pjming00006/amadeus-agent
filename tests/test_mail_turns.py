@@ -489,6 +489,27 @@ class BridgeTest(Base):
         self.assertEqual(parked["model"], "deepseek-pro")
         self.assertIn("Ran on DeepSeek Pro", self.tg.texts()[-1])
 
+    def test_empty_chain_pins_the_host_alias_on_a_parked_conversation(self):
+        self.route_email()
+        support.write_routes({}, chain=[])
+        spool_file([fwd()])
+        with mock.patch.object(tb, "default_agent", return_value="deepseek"), \
+                mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-pro"}), \
+                mock.patch.object(job_routes.accounts, "logged_in", return_value=True):
+            mail_turns.tick(self.bridge, NOW)
+            self.work_once()
+        reply_id = self.tg.sent[-1]["ids"][-1]
+        parked, = self.bridge.state[OWNER]["convs"].values()
+        self.assertEqual(parked["model"], "deepseek-pro")
+        event = support.agent_actions("route.resolve")[-1]
+        self.assertEqual((event["meta"]["candidate"], event["meta"]["alias"]), ("deepseek-pro", "deepseek-pro"))
+        with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-flash"}):
+            tb.handle(self.tg, {OWNER}, self.bridge.state,
+                      {"chat_id": int(OWNER), "user_id": OWNER, "text": "Continue",
+                       "reply_to": {"from": "bot", "message_id": reply_id}})
+        self.assertEqual([(c["session"], c["model"]) for c in self.calls],
+                         [(None, "deepseek-pro"), ("deepseek-s1", "deepseek-pro")])
+
     def test_every_fresh_email_path_runs_on_the_email_rule(self):
         self.route_email()
         spool_file([dict(fwd("d1", "Pay it"), kind="direct")], hexid="00000001")

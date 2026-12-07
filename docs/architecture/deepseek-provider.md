@@ -81,7 +81,7 @@ DeepSeek's API has no spend history: `GET /user/balance` returns the current bal
 Example:
 
 ```
-DeepSeek Flash (current chat agent)
+▶ DeepSeek Flash
 Estimated spend this month: $1.20 · 410 calls · Shared: Since: Dec 1 00:00 PST · Cache-miss rate assumed for 190 calls
 DeepSeek Pro
 Estimated spend this month: $0.64 · 12 calls

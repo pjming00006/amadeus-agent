@@ -136,9 +136,8 @@ local_context_args() {
   printf '%s\n' -c "model_context_window=$window" -c "model_auto_compact_token_limit=$((window * 2 / 3))"
 }
 
-# local_ready ALIAS: exit 0 when a turn can go to the gateway; else prints the plain reason (exit 1).
-# Wakes the GPU box first for a self-hosted alias, when the wake tool is installed.
-local_ready() {
+# Read-only check of the gateway client configuration for this alias.
+local_gateway_ready() {
   local alias=$1 problem
   if [ ! -r "$LOCAL_GATEWAY_CLIENT" ] || [ -z "$(local_client base_url)" ] || [ -z "$(local_client api_key)" ]; then
     echo "the model gateway is off (agent_settings.model_gateway)"
@@ -153,6 +152,13 @@ local_ready() {
     echo "$alias isn't set up: $problem"
     return 1
   fi
+}
+
+# local_ready ALIAS: exit 0 when a turn can go to the gateway; else prints the plain reason (exit 1).
+# Wakes the GPU box first for a self-hosted alias, when the wake tool is installed.
+local_ready() {
+  local alias=$1
+  local_gateway_ready "$alias" || return 1
   # RA_GPU_READY=1: the chat bridge already checked or woke the box, with the owner's warming-up notice
   # (lib/chat/gpu_wake.py); don't wake it twice.
   if [ "${RA_GPU_READY:-}" != 1 ] && local_self_hosted "$alias" && [ -x "$LOCAL_RA_GPU" ]; then
@@ -257,6 +263,11 @@ provider_status() {
   local alias problem
   alias=$(local_alias) || { echo "$LOCAL_AGENT: agent_settings.${LOCAL_AGENT}_model_alias isn't a valid alias${LOCAL_ALIASES:+ (one of: $LOCAL_ALIASES)}"; return 1; }
   command -v codex >/dev/null 2>&1 || { echo "$LOCAL_AGENT: codex isn't installed (sudo agentctl install)"; return 1; }
+  if [ "${RA_REQUIRE_READY:-}" = 1 ]; then
+    local_gateway_ready "$alias" || return 1
+    echo "$LOCAL_AGENT ($alias): ready (no login needed)"
+    return 0
+  fi
   if [ ! -r "$LOCAL_GATEWAY_CLIENT" ]; then
     echo "$LOCAL_AGENT: the model gateway is off (agent_settings.model_gateway)"
     return 1

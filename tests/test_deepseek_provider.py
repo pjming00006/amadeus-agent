@@ -333,7 +333,7 @@ class MonthlySpendTest(unittest.TestCase):
         with mock.patch.object(tb, "chat_agents", return_value=["deepseek"]):
             text = usage_limits.report(["deepseek"], current="deepseek", tz_name="America/Los_Angeles",
                                        now=self.NOW, fetcher=None)
-        self.assertIn("DeepSeek Flash (current chat agent)\nEstimated spend this month: $0.30", text)
+        self.assertIn("▶ DeepSeek Flash\nEstimated spend this month: $0.30", text)
         self.assertIn("DeepSeek Pro\nEstimated spend this month: $0.00", text)
         self.assertEqual(text.count("$0.30"), 1)
         self.assertNotIn("no usage windows reported", text)

@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -447,6 +448,15 @@ class BridgeAccountTest(TempHome):
         self.assertNotIn("claude (alt)", text)
         self.assertEqual(support.agent_actions("route.exhausted")[-1]["meta"]["task_id"], "t239")
 
+    def test_empty_chain_keeps_the_legacy_work_account_on_the_primary(self):
+        support.write_routes({"task": {"ref": "claude-main"}}, chain=[])
+        self.addCleanup(support.write_routes, {})
+        with mock.patch.object(accounts, "logged_in", return_value=True), mock.patch.object(tb, "run_agent") as run:
+            run.return_value = ("session", "Done.", None)
+            self.run_tasks({"id": "t241", "agent": "auto", "account": "alt"})
+        run.assert_called_once()
+        self.assertEqual((run.call_args.args[0], run.call_args.kwargs["account"]), ("claude", "alt"))
+
     def test_ordered_task_stops_on_uncertain_failure_or_refusal(self):
         support.write_routes({}, chain=["claude-main", "codex-main"])
         self.addCleanup(support.write_routes, {})
@@ -647,14 +657,14 @@ class UsageLabelTest(TempHome):
 
     def test_single_account_has_a_canonical_label(self):
         self.creds(".claude")
-        self.assertTrue(self.report().startswith("📊 Usage\nclaude (main) (current chat agent, max plan)\n"))
+        self.assertTrue(self.report().startswith("📊 Usage\n▶ claude (main) (max plan)\n"))
 
     def test_both_accounts_labelled_active_tagged(self):
         self.creds(".claude")
         self.creds(".claude-alt")
         text = self.report("alt")
         self.assertIn("claude (main) (max plan)\n5-hour: 10% used", text)
-        self.assertIn("claude (alt) (current chat agent, max plan)\n5-hour: 10% used", text)
+        self.assertIn("▶ claude (alt) (max plan)\n5-hour: 10% used", text)
         self.assertNotIn("SECRET", text)
 
     def test_work_dir_without_login_is_hidden(self):
@@ -675,9 +685,13 @@ class DevJobAccountTest(TempHome):
         (dev_jobs.WORKSPACE / "repo/.git").mkdir(parents=True)
         self.agent_dev = support.load_tool("agent-dev")
         self.logins = {("claude", "main")}
-        p = mock.patch.object(accounts, "logged_in", lambda agent, account, root=None: (agent, account) in self.logins)
+        self.real_logged_in = accounts.logged_in
+        p = mock.patch.object(accounts, "logged_in", self.logged_in)
         p.start()
         self.addCleanup(p.stop)
+
+    def logged_in(self, agent, account, root=None, **kwargs):
+        return (agent, account) in self.logins
 
     def start(self, *extra):
         argv = ["agent-dev", "start", "--repo", "repo", "--task", "do it", "--agent", "claude", *extra]
@@ -762,6 +776,41 @@ class DevJobAccountTest(TempHome):
         self.assertEqual(job["agent"], "claude")
         self.assertEqual(len(dev_jobs.list_jobs()), 1)
         self.assertEqual(support.agent_actions("route.resolve")[-2]["reason"], "quota")
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required for gateway status")
+    def test_dev_skips_unready_gateway_alias_before_signing(self):
+        support.write_routes({}, chain=["local", "codex-main"])
+        self.addCleanup(support.write_routes, {})
+        self.logins.add(("codex", "main"))
+        codex = self.home / "codex"
+        codex.write_text("#!/bin/sh\nexit 1\n")
+        codex.chmod(0o700)
+        client = self.home / "gateway.json"
+        cfg = self.home / "config.json"
+        cfg.write_text(json.dumps({"settings": {"local_model_alias": "luna"}}))
+        env = {"HOME": str(self.home), "PATH": f"{self.home}:{os.environ['PATH']}", "RA_CONFIG": str(cfg),
+               "RA_GATEWAY_CLIENT_FILE": str(client)}
+
+        def status(agent, account, root=accounts.RA_ROOT, **kwargs):
+            if agent == "local":
+                return self.real_logged_in(agent, account, root, **kwargs)
+            return self.logged_in(agent, account)
+
+        with mock.patch.object(accounts, "logged_in", side_effect=status), \
+                mock.patch.object(ul, "live_limit", return_value=False):
+            for aliases, expected in (({"local-qwen": None}, "codex"),
+                                      ({"luna": "key missing"}, "codex"), ({"luna": None}, "local")):
+                with self.subTest(aliases=aliases):
+                    client.write_text(json.dumps({"base_url": "http://127.0.0.1:9/v1", "api_key": "fake",
+                                                  "aliases": aliases, "self_hosted": ["luna"]}))
+                    with mock.patch.dict(os.environ, env):
+                        self.assertTrue(self.real_logged_in("local", "main"))
+                        job, _ = self.start_plain()
+                    self.assertEqual(job["agent"], expected)
+                    if expected == "codex":
+                        skipped, queued = support.agent_actions("route.resolve")[-2:]
+                        self.assertEqual((skipped["meta"]["candidate"], skipped["reason"]), ("local", "not_ready"))
+                        self.assertEqual(queued["meta"]["candidate"], "codex-main")
 
     def test_deepseek_never_runs_dev_jobs(self):
         with self.assertRaises(SystemExit) as cm:
