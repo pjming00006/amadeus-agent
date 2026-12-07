@@ -260,7 +260,7 @@ class BridgeModelTest(BridgeBase):
             called["target"](*called["args"])
         text = self.tg.texts()[-1]
         self.assertIn("1. DeepSeek Pro\nEstimated spend: $1", text)
-        self.assertIn("2. DeepSeek Flash (current chat agent)\nEstimated spend: $2", text)
+        self.assertIn("▶ 2. DeepSeek Flash\nEstimated spend: $2", text)
         self.assertIn("3. claude (main)\n5-hour: 5% used", text)
         self.assertIn("Unranked · codex (main)", text)
         self.assertNotIn("$3", text)

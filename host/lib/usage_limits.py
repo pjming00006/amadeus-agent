@@ -259,7 +259,7 @@ def alias_lines(result, alias):
 
 def destination_report(entries, chain, results, current, account, alias, fallbacks, now, tz, root=RA_ROOT,
                        scoped=False):
-    """Shared rendering for the private report and authorized group-card view."""
+    """Render live results in private chats and full cache snapshots in authorized groups."""
     from chat import chat_selection
 
     model = alias or chat_selection.default_model(current, root)
@@ -271,20 +271,24 @@ def destination_report(entries, chain, results, current, account, alias, fallbac
     for dest, rank in job_routes.ordered(entries, chain):
         key = dest.agent, dest.binding
         marks = []
-        if dest.ref == active.ref:
-            marks.append("current chat agent")
         if dest.agent in fallbacks and dest.binding == accounts.pick(dest.agent, account, root) and (
             not dest.alias or dest.alias == chat_selection.default_model(dest.agent, root)
         ):
             marks.append("usage-limit fallback")
-        result = results.get(key)
-        if result and result.get("plan"):
+        if scoped:
+            snapshot = results.get(key)
+            result = snapshot[0] if snapshot else None
+        else:
+            result = results.get(key)
+        if not scoped and result and result.get("plan"):
             marks.append(f"{result['plan']} plan")
-        title = job_routes.display_order(rank, chain) + dest.label
+        marker = "▶ " if dest.ref == active.ref else ""
+        title = marker + job_routes.display_order(rank, chain) + dest.label
         out.append(title + (f" ({', '.join(marks)})" if marks else ""))
         if scoped and key not in results:
             out.append("Usage: private chat")
             continue
+        details = None
         if dest.alias and result:
             attributed, shared_lines = alias_lines(result, dest.alias)
             details = attributed or ["Usage: no separate data"]
@@ -294,7 +298,9 @@ def destination_report(entries, chain, results, current, account, alias, fallbac
                     details = [*details, "Shared: " + " · ".join(shared_lines)]
                 elif result.get("error"):
                     details = [result["error"]]
-        else:
+        if scoped:
+            details = account_lines(snapshot, now, tz, detailed=True, extra_lines=details)
+        elif details is None:
             details = block(dest.agent, dest.label, result, now, tz, None, ())[1:]
         out.append(" · ".join(details))
     if fallbacks and not scoped:
@@ -355,7 +361,7 @@ class AccountCache:
         return result, observed, failed
 
 
-def account_lines(snapshot, now, tz, detailed=False, alias=None):
+def account_lines(snapshot, now, tz, detailed=False, alias=None, extra_lines=None):
     """Cached windows for one account, with a coarse countdown for future resets."""
     result, observed, failed = snapshot
     if not result:
@@ -391,7 +397,9 @@ def account_lines(snapshot, now, tz, detailed=False, alias=None):
     if detailed and result.get("limited"):
         lines.append("Limit reached at last check" if stale else "Limit reached")
     lines.extend(window_line(w, reset) for w in windows[:12 if detailed else 4])
-    if alias:
+    if extra_lines is not None:
+        extra = extra_lines
+    elif alias:
         attributed, shared = alias_lines(result, alias)
         extra = attributed or (["Shared: " + " · ".join(shared)] if shared else [])
     else:

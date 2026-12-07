@@ -42,6 +42,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import host_config  # noqa: E402  (same directory)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_ROOTLIB = str(RA_ROOT / "rootlib")
+if _ROOTLIB not in sys.path:
+    sys.path.append(_ROOTLIB)
+from ra_common import destinations  # noqa: E402
+
 ACCOUNTS = ("main", "alt")
 DEFAULT = "main"
 SPEC_RE = re.compile(r"^(ACCOUNT_ENV|ACCOUNT_DIR|ACCOUNT_CREDENTIALS)=([A-Za-z0-9_.-]+)\s*$", re.M)
@@ -74,8 +79,7 @@ def check(account):
 
 def binding_kind(provider, root=RA_ROOT):
     """A config directory can exist independently of selectable logins."""
-    match = re.search(r"^ACCOUNT_BINDINGS=(single|multi)\s*$", provider_text(provider, root), re.M)
-    return match[1] if match else None
+    return destinations.binding_kind(provider_text(provider, root))
 
 
 def single_binding(provider, root=RA_ROOT):
@@ -212,16 +216,19 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
     return p
 
 
-def logged_in(provider, account, root=RA_ROOT, timeout=30, *, model=None):
-    """provider_status exits 0 for this account. A alt account whose dir doesn't exist isn't."""
+def logged_in(provider, account, root=RA_ROOT, timeout=30, *, model=None, require_ready=False):
+    """Check provider_status. Ordered dev routing also asks gateway providers to verify alias readiness."""
     d = config_dir(provider, account, root=root)
     if account != DEFAULT and (d is None or not d.is_dir()):
         return False
     try:
         environ = env(provider, account, root=root)
         environ.pop("RA_MODEL", None)
+        environ.pop("RA_REQUIRE_READY", None)
         if model:
             environ["RA_MODEL"] = model
+        if require_ready:
+            environ["RA_REQUIRE_READY"] = "1"
         return subprocess.run(["bash", "-c", provider_script(provider, "provider_status", root)], capture_output=True, timeout=timeout,
                               env=environ).returncode == 0
     except (OSError, subprocess.TimeoutExpired, ValueError):

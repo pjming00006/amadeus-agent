@@ -101,7 +101,7 @@ class UsageTest(unittest.TestCase):
         text = self.report(fetch)
         self.assertEqual(text, "\n".join([
             "📊 Usage",
-            "claude (main) (current chat agent, max plan)",
+            "▶ claude (main) (max plan)",
             "5-hour: 65% used, resets 8:29 PM (in 2h 10m) · 7-day: 6% used, resets Tue Dec 1 12:59 PM (in 5d 18h)"
             " · 7-day Sonnet: 1% used",
             "codex (main) (usage-limit fallback, free plan)",
@@ -121,7 +121,7 @@ class UsageTest(unittest.TestCase):
                                                   "reset_at": NOW + 3 * 86400}
         fetch = FakeFetch({"chatgpt.com": (200, data)})
         text = self.report(fetch, current="codex", fallbacks=(), providers=("codex",))
-        self.assertIn("codex (main) (current chat agent, free plan)\nlimit reached · 30-day: 100% used", text)
+        self.assertIn("▶ codex (main) (free plan)\nlimit reached · 30-day: 100% used", text)
         self.assertIn("7-day: 40% used, resets Sat Nov 28 6:19 PM (in 3d)", text)
         self.assertNotIn("chat_fallback", text)
         headers = fetch.calls[0][1]
@@ -136,7 +136,7 @@ class UsageTest(unittest.TestCase):
                     "reset_at": NOW + 4 * 86400}}}
         text = self.report(FakeFetch({"chatgpt.com": (200, data)}), current="codex", fallbacks=(),
                            providers=("codex",))
-        self.assertIn("codex (main) (current chat agent, ent26 plan)\n"
+        self.assertIn("▶ codex (main) (ent26 plan)\n"
                       "spend limit ($86.36 of $400.00): 22% used, resets", text)
         self.assertNotIn("live check failed", text)
         self.assertNotIn("no usage windows", text)
@@ -185,7 +185,7 @@ class UsageTest(unittest.TestCase):
         (root / "providers/buggy/usage.py").write_text("def usage(fetch, home, now):\n    return 1 / 0\n")
         text = ul.report(["plain", "buggy"], current="plain", tz_name=TZ, home=self.home, now=NOW,
                          fetcher=FakeFetch({}), root=root)
-        self.assertIn("plain (main) (current chat agent)\nusage: not available", text)
+        self.assertIn("▶ plain (main)\nusage: not available", text)
         self.assertIn("buggy (main)\nbuggy: usage check failed (ZeroDivisionError)", text)
         self.assertFalse(list(root.rglob("__pycache__")))
 

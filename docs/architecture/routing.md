@@ -68,8 +68,8 @@ suffix use their IDs. Unknown IDs keep their persisted position and produce a vi
 
 `job_routes.plan()` turns one snapshot of the rules into candidates. A ranked default starts at its own
 position and can only advance down the chain. Off-list defaults get the whole chain after their first attempt.
-A nonempty chain supplies the start when there is no default. An empty chain supplies only the explicit or
-default route. An unset chain preserves strict per-kind defaults and the existing same-account fallback for
+A nonempty chain supplies the start when there is no default. An empty chain supplies only the primary route
+with its saved account requirement. An unset chain preserves strict per-kind defaults and the existing same-account fallback for
 unrouted work.
 
 A saved explicit agent or account constrains attempts. An inherited chat account can be replaced by the
@@ -81,14 +81,17 @@ trace metadata for gateway destinations.
 Each selection includes frozen `AttemptSettings`. The current handoff resolves and validates the alias and
 passes it to `provider_chat` as `RA_MODEL` for that process. Future settings can extend that handoff with
 destination defaults, per-task overrides and capability and host-policy bounds. There is no profile store or
-task-settings UI. Parked conversations save the actual alias. Dev jobs sign the selected provider and account
+task-settings UI. Ordered primary routes that use the host's DeepSeek default resolve it before dispatch.
+Parked conversations save the actual alias. Dev jobs sign the selected provider and account
 before queuing. Dev-job dispatch does not support DeepSeek.
 
 The resolver checks availability, login, account constraints and workload support before dispatch. After
 dispatch, the ordered chat runners can retry an adapter's verified preflight failure or a recognizable quota or
 capacity error with a stream that contains no tool or task output. Timeouts, ambiguous errors, task failures and
-refusals stop the route. Dev jobs only switch during preflight, before signing and queuing. They use an explicit live quota refusal when the
-provider reports one. Cached snapshots and usage-request failures leave quota eligibility unknown. Normal chat
+refusals stop the route. Dev jobs only switch during preflight, before signing and queuing. For local routes
+that check reads the gateway client configuration for the selected alias without waking the GPU. Dev jobs also
+use an explicit live quota refusal when the provider reports one. Cached snapshots and usage-request failures
+leave quota eligibility unknown. Normal chat
 switching, resumed mail and Retry taps use their existing recorded routes.
 
 `route.resolve` records candidate ID, provider, optional account, requested and effective alias, position,

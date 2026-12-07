@@ -104,10 +104,10 @@ def provider_facts(provider_text):
     """What a provider.sh says about itself: {"chat", "alt", "dev"}; None when there is no provider.sh."""
     if provider_text is None:
         return None
-    binding = destinations.BINDINGS.search(provider_text)
+    binding = destinations.binding_kind(provider_text)
     return {"chat": bool(CHAT.search(provider_text)),
-            "alt": bool(binding and binding[1] == "multi" and ACCOUNT_ENV.search(provider_text)),
-            "single": bool(binding and binding[1] == "single"),
+            "alt": bool(binding == "multi" and ACCOUNT_ENV.search(provider_text)),
+            "single": binding == "single",
             "dev": not NO_DEV_JOBS.search(provider_text)}
 
 
