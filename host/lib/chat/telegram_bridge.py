@@ -254,7 +254,9 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
         return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
     try:
-        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
+        legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
+                                legacy_gateway_resume=legacy_resume, errors="replace")
     except (ValueError, OSError) as e:
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
@@ -362,15 +364,14 @@ def turn_kind(body):
 def current_selection(state, key):
     """(agent, session, account) of the chat's current conversation (made one if new). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    return chat["agent"], chat["session"], chat_account(chat)
+    return chat["agent"], chat["session"], chat_selection.resume_account(chat)
 
 
 def route_reply(state, key, msg, turn, agents):
     """An owner message replying to another conversation's message switches to it (lib/chat/conversations.py).
     -> (switch id or None, (notice, buttons) or None). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, lambda a, acct: (
-        chat_selection.choose(None, agents, a, acct if acct != accounts.DEFAULT else None, default_agent())))
+    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, chat_selection.check_resume)
     save_state(state)  # a switch, or a bare /new or /here's carried quote this message took
     if sw:
         log(f"chat {key}: a reply switched to conversation {chat.get('conv_id')}")

@@ -7,6 +7,7 @@ Fake Telegram and agent turns; provider_features runs the real deepseek provider
 file. No network, no AWS, no DeepSeek.
 """
 
+from copy import deepcopy
 import json
 import os
 import pathlib
@@ -218,9 +219,17 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new deepseek pro")
         self.assertTrue(self.notices()[-1].startswith("🆕 New conversation\nAgent: DeepSeek Pro"))
         self.assertEqual(self.state["1"]["model"], PRO)
-        self.dispatch("/new deepseek flash work")
-        self.assertIn("has no selectable account", self.tg.texts()[-1])
-        self.assertEqual(self.state["1"]["model"], PRO)
+        self.dispatch("hello")
+        before = deepcopy(self.state)
+        for command in ("/new deepseek", "/new deepseek flash", "/new deepseek pro"):
+            with self.subTest(command=command):
+                self.dispatch(command + " work")
+                self.assertEqual(self.tg.texts()[-1].splitlines(), [
+                    "❌ Nothing changed", "Reason: deepseek has no selectable account.",
+                    "Send this command", command,
+                ])
+                self.assertEqual(self.state, before)
+                self.assertEqual(len(self.calls), 1)
         self.dispatch("/new deepseek pro personal")
         self.assertEqual(self.state["1"]["model"], PRO)
 

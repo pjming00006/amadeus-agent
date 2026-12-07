@@ -7,9 +7,6 @@ MODELS = "https://code.claude.com/docs/en/model-config"
 
 
 class Claude:
-    login_ids = {"main": "claude-main", "alt": "claude-alt"}
-    alias_ids = {}
-
     def describe(self, destination, cfg):
         return (
             Reading("unknown", MODELS),

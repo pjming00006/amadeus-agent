@@ -10,7 +10,6 @@ MODELS = "https://api-docs.deepseek.com/api/list-models/"
 
 ADAPTER = replace(
     adapter("local"),
-    alias_ids={"deepseek-flash": "deepseek-flash", "deepseek-pro": "deepseek-pro"},
     effort=Setting(
         Domain("unverified", API, ("none", "low", "high", "max")),
         known("high", API),

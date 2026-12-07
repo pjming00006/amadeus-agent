@@ -1,6 +1,6 @@
 """Settings observed at the Codex-on-gateway launch boundary."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import math
 
 import host_config
@@ -62,8 +62,7 @@ def gateway_setup(client, alias) -> Reading[GatewaySetup]:
 
 @dataclass(frozen=True)
 class Gateway:
-    alias_ids: dict[str, str]
-    login_ids: dict[str, str] = field(default_factory=dict)
+    reportable_aliases: tuple[str, ...] = ("local-qwen", "luna", "deepseek-flash", "deepseek-pro")
     effort: Setting[Effort] = native(Domain("unverified", LOCAL))
     model_limit: Reading[int] = Reading("unknown", BUNDLE)
 
@@ -99,7 +98,7 @@ class Gateway:
         deadline = timeout(destination.provider, cfg)
         if setup.value != "configured" or destination.account is not None:
             if setup.value == "configured":
-                effective = Reading("unknown", "Unsupported stored gateway account binding")
+                effective = Reading("unknown", "Settings for the saved gateway directory are unverified")
             else:
                 effective = Reading("unavailable" if setup.status == "known" else "unknown", setup.source)
             effort, context, compact, deadline = (

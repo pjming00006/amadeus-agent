@@ -106,7 +106,8 @@ class Controls:
         chat = self.chat_copy(chat_id)
         cfg = host_config.load()
         provider = chat_selection.chat_agent(chat, self.tb.default_agent())
-        report = model_capabilities.selected(provider, chat.get("account"), chat.get("model"), cfg)
+        report = model_capabilities.selected(provider, chat.get("account"), chat.get("model"), cfg,
+                                             session=chat.get("session"))
         sent = self.tg.send(chat_id, capability_card.render(report))
         tracing.write_action("bridge", "bridge.capabilities", "ok" if sent else "error",
                              None if sent else "send_failed", body["trace_id"],
@@ -255,8 +256,7 @@ class Controls:
                 target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
             else:
                 agents = tb.chat_agents()
-                target, why = conversations.go_to(chat, cid, agents, lambda a, acct: chat_selection.choose(
-                    None, agents, a, acct if acct != accounts.DEFAULT else None, tb.default_agent()))
+                target, why = conversations.go_to(chat, cid, agents, chat_selection.check_resume)
                 if not why and cid != prev.get("conv_id"):
                     tb.save_state(self.state)
         if why:
@@ -329,11 +329,14 @@ class Controls:
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
                 return "noop", "already_applied" if sent == new_at else "superseded"
             try:  # before anything is stopped or dropped: a refused /new changes nothing
-                picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
+                picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent(),
+                                               want_model=w_model)
                 model = chat_selection.choose_model(self.state.get(key), picked[0], w_agent, w_model)
             except ValueError as e:
                 self.delete(receipt)
-                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
+                hint = ("Send this command", e.command) if isinstance(e, chat_selection.UnsupportedAccount) else (
+                    chat_selection.NEW_USAGE,)
+                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), *hint))
                 return "refused", "selection_unavailable"
             with self.cond:
                 cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
@@ -516,6 +519,7 @@ class Controls:
             chat = self.state.get(key) or {}
             agents = tb.chat_agents()
             agent, session, account = chat.get("agent"), chat.get("session"), tb.chat_account(chat)
+            launch_account = chat_selection.resume_account(chat)
             model = chat_selection.chat_model(chat, agent)  # the new conversation keeps it
             current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
                        and chat_idle.tap_current(chat, body.get("token"), False) and session and agent in agents)
@@ -529,7 +533,7 @@ class Controls:
         summary, reason = "", "provider_error"
         try:
             resumed, reply, limit = tb.run_with_typing(self.tg, agent, session, SUMMARY_PROMPT.read_text(), body,
-                                                        turn, account=account, trace=trace, model=model)
+                                                        turn, account=launch_account, trace=trace, model=model)
             if limit is not None:
                 reason = "limited"
             elif trace.get("outcome") == "ok":

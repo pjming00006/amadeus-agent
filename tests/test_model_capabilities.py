@@ -1,7 +1,9 @@
 """Offline command and Telegram button paths for the read-only provider reports."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 import io
+import os
 import json
 import sys
 from types import SimpleNamespace
@@ -34,7 +36,10 @@ class CliTest(unittest.TestCase):
                     "context_windows": {"deepseek-pro": 262_143},
                     "text_only": ["deepseek-pro"], "api_key": SENSITIVE, "base_url": SENSITIVE,
                 }), mock.patch.object(tool.tracing, "write_action") as trace:
-            code = tool.main()
+            try:
+                code = tool.main()
+            except SystemExit as exc:
+                code = exc.code
         self.assertNotIn(SENSITIVE, out.getvalue() + err.getvalue() + repr(trace.call_args))
         return code, out.getvalue(), err.getvalue(), trace.call_args
 
@@ -81,8 +86,8 @@ class CliTest(unittest.TestCase):
         code, text, _, _ = self.invoke()
         self.assertEqual(code, 0)
         reports = {d["destination"]["id"]: d for d in json.loads(text)}
-        self.assertTrue({"claude-main", "claude-alt", "codex-main", "codex-alt",
-                         "deepseek-flash", "deepseek-pro"}.issubset(reports))
+        self.assertEqual(set(reports), {"claude-main", "claude-alt", "codex-main", "codex-alt",
+                                        "deepseek-flash", "deepseek-pro", "local"})
         self.assertEqual(reports["codex-alt"]["alias_source"], "cli_managed")
         work = reports["claude-alt"]
         self.assertEqual(work["destination"]["account"], "alt")
@@ -97,18 +102,20 @@ class CliTest(unittest.TestCase):
         self.assertEqual(reports["deepseek-flash"]["settings"]["context_window_tokens"]["effective"]["status"],
                          "unavailable")
 
-    def test_local_ids_keep_their_alias_when_host_default_changes(self):
-        expected = {"local-qwen": "local-qwen", "local-luna": "luna",
-                    "local-deepseek-flash": "deepseek-flash", "local-deepseek-pro": "deepseek-pro"}
+    def test_local_id_follows_the_host_model(self):
         for default in ("local-qwen", "luna", "deepseek-pro", SENSITIVE):
             with self.subTest(default=default):
-                code, text, _, _ = self.invoke(local_model_alias=default)
+                code, text, _, _ = self.invoke("local", local_model_alias=default)
                 self.assertEqual(code, 0)
-                destinations = [r["destination"] for r in json.loads(text)]
-                self.assertEqual({d["id"]: d["alias"] for d in destinations if d["provider"] == "local"}, expected)
+                report = json.loads(text)
+                self.assertEqual(report["destination"], {
+                    "id": "local", "provider": "local", "account": None, "alias": None,
+                })
+                self.assertEqual(report["observed_model_alias"], default if default != SENSITIVE else None)
                 selected = caps.selected("local", None, None, {"settings": {"local_model_alias": default}})
-                self.assertEqual(selected.destination.id, next((i for i, a in expected.items() if a == default), None))
-                self.assertEqual(selected.alias_source, "host_setting")
+                self.assertEqual(report["destination"], asdict(selected.destination))
+                self.assertEqual(report["observed_model_alias"], selected.observed_model_alias)
+                self.assertEqual(report["alias_source"], selected.alias_source)
 
     def test_codex_host_override_and_unallowlisted_alias(self):
         for setting, alias in (("gpt-6.2-sol", "gpt-6.2-sol"), (SENSITIVE, None)):
@@ -119,13 +126,11 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(data["alias_source"], "host_setting")
                 self.assertEqual(data["observed_model_alias"], alias)
                 self.assertIsNone(data["destination"]["alias"])
-        code, text, _, _ = self.invoke("codex-alt-gpt-6-2-sol")
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(text)["destination"]["alias"], "gpt-6.2-sol")
 
     def test_unknown_request_is_refused_without_echo(self):
         code, text, error, trace = self.invoke(SENSITIVE)
-        self.assertEqual((code, text, error), (2, "", "agent-capabilities: unknown destination\n"))
+        self.assertEqual((code, text), (2, ""))
+        self.assertIn("agent-capabilities: error: unknown destination", error)
         self.assertEqual(trace.args[-2:], ("refused", "unknown_destination"))
 
 
@@ -165,6 +170,84 @@ class TelegramTest(BridgeBase):
         self.assertEqual(event["meta"], {"destination": destination})
         self.assertEqual(support.LAMBDA_ACTIVITY[-1]["details"]["trace_id"], trace_id)
 
+    def test_no_chain_checks_both_deepseek_aliases_from_claude(self):
+        self.use_config({"deepseek_model_alias": "deepseek-flash"})
+        self.dispatch("/new claude", chat=42)
+        client = {"aliases": {"deepseek-flash": None, "deepseek-pro": None},
+                  "api_key": SENSITIVE, "base_url": SENSITIVE}
+        with mock.patch.object(model_gateway, "client", return_value=client), \
+                mock.patch.object(tb.accounts, "logged_in", side_effect=lambda *a, **kw:
+                                  kw.get("model") != "deepseek-flash") as check, \
+                mock.patch.object(tb, "agent_features", return_value=set()), \
+                mock.patch("chat.bridge_controls.threading", SimpleNamespace(
+                    Thread=lambda target, args, **_: mock.Mock(start=lambda: target(*args)))):
+            self.dispatch("/agent", chat=42)
+        check.assert_any_call("deepseek", "main", model="deepseek-flash")
+        check.assert_any_call("deepseek", "main", model="deepseek-pro")
+        text = self.tg.texts()[-1]
+        self.assertIn("claude: ▶ main (logged in)", text)
+        self.assertIn("deepseek: configured\n  DeepSeek Flash · unavailable\n  DeepSeek Pro · ready", text)
+
+    def test_manual_launch_keeps_saved_gateway_directory_and_new_bindings(self):
+        for dirname in (".codex-deepseek-alt", ".claude-alt", ".codex-alt"):
+            (self.tmp / dirname).mkdir()
+        self.state["42"] = {"agent": "deepseek", "account": "alt", "model": "deepseek-pro",
+                            "session": "legacy-session"}
+        launches = []
+
+        def popen(argv, *, env, **kwargs):
+            launches.append((env, argv[-1]))
+            return SimpleNamespace(returncode=0)
+
+        def collect(*args):
+            env, resumed = launches[-1]
+            reply = {"session_id": resumed or f"session-{len(launches)}", "text": "Reply", "error": None}
+            return json.dumps(reply), "", False
+
+        def assert_launch(provider, account, dirname, session, alias=None):
+            env, resumed = launches[-1]
+            self.assertEqual((env["RA_AGENT"], env["RA_ACCOUNT"], resumed, env.get("RA_MODEL")),
+                             (provider, account, session, alias))
+            self.assertEqual(env["RA_ACCOUNT_DIR"], str(self.tmp / dirname))
+            if account == "alt":
+                var = "CLAUDE_CONFIG_DIR" if provider == "claude" else "CODEX_HOME"
+                self.assertEqual(env[var], env["RA_ACCOUNT_DIR"])
+            else:
+                self.assertNotIn("CODEX_HOME", env)  # local_home consumes RA_ACCOUNT_DIR
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}), \
+                mock.patch.object(tb, "run_agent", REAL_RUN_AGENT), \
+                mock.patch.object(tb.accounts.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(tb.turn_record, "started", return_value=None), \
+                mock.patch.object(tb.turn_record, "kill_strays"), \
+                mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(tb, "collect", side_effect=collect):
+            self.dispatch("resume", chat=42)
+            assert_launch("deepseek", "alt", ".codex-deepseek-alt", "legacy-session", "deepseek-pro")
+            old_reply = self.tg.sent[-1]["ids"][-1]
+            card = self.agent_card()
+            self.assert_read(self.tap(card), None)
+            self.assertIn("Account: Saved gateway Alt directory", self.tg.texts()[-1])
+            self.dispatch("/new claude work hello", chat=42)
+            assert_launch("claude", "alt", ".claude-alt", "")
+            self.dispatch("/chats 2", chat=42)
+            self.dispatch("resume via menu", chat=42)
+            assert_launch("deepseek", "alt", ".codex-deepseek-alt", "legacy-session", "deepseek-pro")
+            self.dispatch("/new codex work hello", chat=42)
+            assert_launch("codex", "alt", ".codex-alt", "")
+            self.dispatch("resume via reply", chat=42,
+                          reply_to={"from": "bot", "text": "Reply", "message_id": old_reply})
+            assert_launch("deepseek", "alt", ".codex-deepseek-alt", "legacy-session", "deepseek-pro")
+            for cmd, alias in (("/new deepseek", None), ("/new deepseek flash", "deepseek-flash"),
+                               ("/new deepseek pro", "deepseek-pro"),
+                               ("/new deepseek pro personal", "deepseek-pro")):
+                self.dispatch("/new claude work", chat=42)
+                self.dispatch(cmd + " hello", chat=42)
+                assert_launch("deepseek", "main", ".codex-deepseek", "", alias)
+            self.state["42"].update(account="alt", session=None)
+            self.dispatch("start from an empty legacy selection", chat=42)
+            assert_launch("deepseek", "main", ".codex-deepseek", "", "deepseek-pro")
+
     def test_old_button_reads_legacy_gateway_binding_after_chat_changes(self):
         work = self.tmp / "alt"
         work.mkdir()
@@ -174,8 +257,7 @@ class TelegramTest(BridgeBase):
         self.assertIn("claude (alt)", card["text"])
         self.assert_read(self.tap(card), "claude-alt")
         self.assertIn("Account: alt", self.tg.texts()[-1])
-        # Main still inherits Work without an account word. The legacy Personal spelling selects
-        # the compatibility binding until the separate routing change ships.
+        # The legacy Personal spelling selects the same shared credential from a Work chat.
         self.dispatch("/new deepseek pro personal", chat=42)
         self.assertEqual(self.state["42"]["model"], "deepseek-pro")
         # The old button reads the live selection, including the stored compatibility account.
@@ -236,9 +318,9 @@ class TelegramTest(BridgeBase):
     def test_stored_gateway_work_binding_is_visible_as_unsupported(self):
         self.state["42"] = {"agent": "deepseek", "account": "alt", "model": "deepseek-pro"}
         card = self.agent_card()
-        self.assertIn("deepseek: ▶ stored login binding is unsupported", card["text"])
+        self.assertIn("Unsupported stored login", card["text"])
         self.assert_read(self.tap(card), None)
-        self.assertIn("Account: alt (unsupported stored login)", self.tg.texts()[-1])
+        self.assertIn("Account: Unsupported stored login", self.tg.texts()[-1])
         self.assertIn("Model: deepseek-pro", self.tg.texts()[-1])
 
     def test_gateway_availability_uses_the_selected_alias_setup(self):
@@ -250,7 +332,7 @@ class TelegramTest(BridgeBase):
                 "base_url": SENSITIVE, "api_key": SENSITIVE, "context_windows": {"deepseek-pro": 262_144},
             }):
                 card = self.agent_card()
-                self.assertIn(f"deepseek: ▶ {label.lower()}", card["text"])
+                self.assertIn(f"deepseek: {label.lower()}", card["text"])
                 self.assert_read(self.tap(card), "deepseek-pro")
                 text = self.tg.texts()[-1]
                 self.assertIn(f"Gateway setup: {label}", text)
@@ -259,13 +341,14 @@ class TelegramTest(BridgeBase):
                 self.assertNotIn(SENSITIVE, text)
 
     def test_codex_model_source_through_button(self):
-        self.dispatch("/new codex", chat=42)
-        for setting, dest, shown in ((None, "codex-main", "CLI-managed"),
-                                     ("gpt-6.2-sol", "codex-main-gpt-6-2-sol", "gpt-6.2-sol (host setting)"),
-                                     (SENSITIVE, None, "Unknown (host setting)")):
+        (self.tmp / ".codex-alt").mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            self.dispatch("/new codex work", chat=42)
+        for setting, shown in ((None, "CLI-managed"), ("gpt-6.2-sol", "gpt-6.2-sol (host setting)"),
+                               (SENSITIVE, "Unknown (host setting)")):
             self.use_config({"codex_model": setting})
             card = self.agent_card()
             self.assertIn(f"Model: {shown}", card["text"])
-            self.assert_read(self.tap(card), dest)
+            self.assert_read(self.tap(card), "codex-alt")
             self.assertIn(f"Model: {shown}", self.tg.texts()[-1])
             self.assertNotIn(SENSITIVE, card["text"] + self.tg.texts()[-1])

@@ -6,7 +6,8 @@ from typing import Generic, Literal, Protocol, TypeVar
 
 import accounts
 import host_config
-from chat import chat_turn
+from chat import chat_selection, chat_turn
+from ra_common import destinations
 
 PROVIDERS = ("claude", "codex", "deepseek", "local")
 T = TypeVar("T")
@@ -14,7 +15,7 @@ Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ul
 AliasSource = Literal["conversation", "destination", "provider_default", "host_setting", "unknown", "cli_managed"]
 Tool = Literal["shell", "read_files", "image_input", "document_input"]
 GatewaySetup = Literal["configured", "setup_required", "unavailable", "unknown"]
-Binding = Literal["login", "gateway", "unsupported", "unknown"]
+Binding = Literal["login", "gateway", "saved_gateway", "unsupported", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -91,10 +92,6 @@ class Report:
 
 
 class Adapter(Protocol):
-    # ID projections for the existing built-ins. The routing registry can supply IDs directly later.
-    login_ids: dict[str, str]
-    alias_ids: dict[str, str]
-
     def describe(self, destination: Destination, cfg: dict) -> tuple[
         Reading[int], RunSettings, Reading[tuple[Tool, ...]], Reading[GatewaySetup] | None,
     ]: ...
@@ -112,20 +109,11 @@ def adapter(provider: str) -> Adapter:
 
 
 def selectable_logins(provider: str) -> tuple[str, ...]:
-    return tuple(adapter(provider).login_ids) if provider in PROVIDERS else ()
+    return accounts.accounts_of(provider) if accounts.binding_kind(provider) == "multi" else ()
 
 
 def all_destinations() -> list[Destination]:
-    result = []
-    for provider in PROVIDERS:
-        a = adapter(provider)
-        if a.login_ids:
-            result.extend(Destination(id_, provider, account, None) for account, id_ in a.login_ids.items())
-            result.extend(Destination(f"{id_}-{alias_id}", provider, account, alias)
-                          for account, id_ in a.login_ids.items() for alias, alias_id in a.alias_ids.items())
-        else:
-            result.extend(Destination(id_, provider, None, alias) for alias, id_ in a.alias_ids.items())
-    return result
+    return [Destination(d.ref.id, d.agent, d.account, d.alias) for d in destinations.BUILTINS.values()]
 
 
 def host_model(cfg: dict, key: str) -> tuple[object, bool]:
@@ -133,49 +121,45 @@ def host_model(cfg: dict, key: str) -> tuple[object, bool]:
     return raw, raw is not None and raw is not False and raw != ""
 
 
-def selected(provider: str, account: str | None, model: str | None, cfg: dict) -> Report:
-    """Project the main-based selection. Only a legacy personal sentinel maps to the gateway binding."""
+def selected(provider: str, account: str | None, model: str | None, cfg: dict, *, session=None) -> Report:
+    """Resolve the routing identity and observe the model the harness will use."""
     if provider not in PROVIDERS:
         # No arbitrary provider, account or model strings are echoed.
         return describe(Destination(None, "unknown", None, None), cfg, "unknown")
-    a = adapter(provider)
-    if a.login_ids:
+    if selectable_logins(provider):
         binding = accounts.pick(provider, account)
-        base_id = a.login_ids.get(binding)
-        if provider == "codex":
-            raw, explicit = host_model(cfg, "codex_model")
-            if explicit:
-                alias = raw if isinstance(raw, str) and raw in a.alias_ids else None
-                id_ = f"{base_id}-{a.alias_ids[alias]}" if base_id and alias else None
-                return describe(Destination(id_, provider, binding, alias), cfg, "host_setting")
-        return describe(Destination(base_id, provider, binding, None), cfg, "cli_managed")
+        d = destinations.find(provider, binding)
+        return describe(Destination(d.ref.id if d else None, provider, binding, None), cfg)
 
-    raw, explicit = host_model(cfg, f"{provider}_model_alias")
-    own = None
-    if provider == "local":
-        raw = raw if explicit else "local-qwen"
-    else:
-        from chat import chat_selection
-
-        own = chat_selection.model_env(provider, model)
-        raw = own or (raw if explicit else chat_selection.default_model(provider, cfg=cfg))
-    source = "conversation" if own else "host_setting" if explicit else "provider_default"
-    alias = raw if isinstance(raw, str) and raw in a.alias_ids else None
+    own = chat_selection.model_env(provider, model)
+    alias = own or chat_selection.default_model(provider, cfg=cfg)
+    alias = alias if alias in chat_selection.models_of(provider).values() else None
     binding = account if account in accounts.ACCOUNTS and account != accounts.DEFAULT else None
-    id_ = a.alias_ids.get(alias) if binding is None else None
-    return describe(Destination(id_, provider, binding, alias), cfg, source)
+    d = destinations.find(provider, binding, alias)
+    source = ("conversation" if own else
+              "host_setting" if host_model(cfg, f"{provider}_model_alias")[1] else "provider_default")
+    return describe(Destination(d.ref.id if d else None, provider, binding, alias), cfg, source,
+                    saved_gateway=accounts.saved_gateway_work(provider, binding, session))
 
 
-def describe(destination: Destination, cfg: dict, alias_source: AliasSource | None = None) -> Report:
+def describe(destination: Destination, cfg: dict, alias_source: AliasSource | None = None, *,
+             saved_gateway=False) -> Report:
     """Inspect a resolved, trusted destination. Future profile references can supply their own IDs."""
     provider = destination.provider
     logins = selectable_logins(provider)
     observed_alias = destination.alias
     setup = None
     if provider in PROVIDERS:
-        limit, settings, tools, setup = adapter(provider).describe(destination, cfg)
+        observed_destination = destination
+        if provider == "local" and destination.alias is None:
+            raw, explicit = host_model(cfg, "local_model_alias")
+            raw = raw if explicit else "local-qwen"
+            observed_alias = raw if isinstance(raw, str) and raw in adapter(provider).reportable_aliases else None
+            observed_destination = Destination(destination.id, provider, destination.account, observed_alias)
+            alias_source = "host_setting" if explicit else "provider_default"
         binding = ("login" if destination.account in logins else "gateway" if not logins and
-                   destination.account is None else "unsupported")
+                   destination.account is None else "saved_gateway" if saved_gateway else "unsupported")
+        limit, settings, tools, setup = adapter(provider).describe(observed_destination, cfg)
     else:
         binding = "unknown"
         limit = tools = Reading("unknown", "No capability adapter")
@@ -187,7 +171,7 @@ def describe(destination: Destination, cfg: dict, alias_source: AliasSource | No
             raw, explicit = host_model(cfg, "codex_model")
             if explicit:
                 alias_source = "host_setting"
-                if isinstance(raw, str) and raw in adapter(provider).alias_ids:
+                if isinstance(raw, str) and raw in adapter(provider).reportable_aliases:
                     observed_alias = raw
     return Report(destination, logins, alias_source, observed_alias, binding, limit, settings, tools, setup)
 
