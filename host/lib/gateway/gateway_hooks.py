@@ -16,6 +16,7 @@ and the HTTP exception come from LiteLLM, imported lazily.
 import datetime
 import hmac
 import json
+import math
 import os
 import pathlib
 import sys
@@ -43,12 +44,11 @@ BUDGET_MESSAGES = {
     "budget_busy": "another request is still being metered for this model",
     "budget_unavailable": "model budget unavailable",
 }
-UNBILLED_REFUSALS = frozenset({"bad_request", "backend_auth", "not_found", "rate_limit", "rejected",
-                              "context_window", "too_large"})
 OUTCOMES = ("ok", "error", "refused")
 MARK = "ra-gateway"  # in our refusals' error body: LiteLLM's failure log of them is skipped (ours())
 # Failure reasons: fixed codes from the status code / exception class, never the message.
-STATUS_REASONS = {400: "bad_request", 401: "backend_auth", 403: "backend_auth", 404: "not_found", 408: "timeout",
+STATUS_REASONS = {400: "bad_request", 401: "backend_auth", 402: "payment_required", 403: "backend_auth",
+                  404: "not_found", 408: "timeout",
                   413: "too_large", 422: "bad_request", 429: "rate_limit", 503: "unavailable", 504: "timeout"}
 CLASS_REASONS = (("timeout", "timeout"), ("connect", "unreachable"), ("ratelimit", "rate_limit"),
                  ("contextwindow", "context_window"), ("authentication", "backend_auth"),
@@ -114,6 +114,8 @@ def _secs(v):
 def reason_for(status, error_class, normalized=None, provider=None):
     """A fixed reason code for a failed call: from LiteLLM's normalized error ("500_PROVIDER_CONNECTION_ERROR"),
     the status code or the exception class name; never from the message."""
+    if status == 402:
+        return STATUS_REASONS[status]
     norm = normalized.upper() if isinstance(normalized, str) else ""
     for needle, code in (("CONNECTION", "unreachable"), ("TIMEOUT", "timeout"), ("RATE_LIMIT", "rate_limit"),
                          ("CONTEXT", "context_window")):
@@ -163,7 +165,44 @@ def cost_usd(alias_info, tokens_in, tokens_out):
     return round((tokens_in * rates[0] + tokens_out * rates[1]) / 1_000_000, 8)
 
 
-def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None):
+def http_status(value):
+    if isinstance(value, str) and len(value) == 3 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 100 <= value <= 599 else None
+
+
+def failure_status(error, status, reason):
+    """Use an original provider status when LiteLLM exposes it, then its provider error code."""
+    explicit = http_status(getattr(error, "provider_status_code", None))
+    if explicit is not None:
+        return explicit
+    response_status = http_status(getattr(getattr(error, "response", None), "status_code", None))
+    if reason in ("unreachable", "timeout"):
+        # LiteLLM can synthesize a 500 or a timeout when no HTTP response arrived.
+        return response_status if response_status in (402, 504) else None
+    return response_status or status
+
+
+def metered_cost(slo, ok, info, tokens_in, tokens_out):
+    has_usage = tokens_in or tokens_out or _int(slo.get("total_tokens"))
+    reported = slo.get("response_cost")
+    # LiteLLM sometimes substitutes zero for unknown cost. It marks finalized costs separately.
+    if type(reported) not in (float, int) or not 0 <= reported < math.inf:
+        reported = None
+    if reported == 0 and slo.get("cost_finalized") is not True:
+        reported = None
+    if ok and (tokens_in or tokens_out):
+        estimate = cost_usd(info, tokens_in, tokens_out)
+        if estimate is not None:
+            return estimate
+    if reported is not None:
+        return reported
+    if not ok and not has_usage:
+        return 0
+    return None
+
+
+def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None):
     """The "model_call" event for LiteLLM's standard logging payload (slo). Metadata only."""
     slo = slo if isinstance(slo, dict) else {}
     alias = admitted_alias or slo.get("model_group")
@@ -172,11 +211,12 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None):
     tokens_in, tokens_out = _int(slo.get("prompt_tokens")), _int(slo.get("completion_tokens"))
     start, end, first = _secs(slo.get("startTime")), _secs(slo.get("endTime")), _secs(slo.get("completionStartTime"))
     err = slo.get("error_information") if isinstance(slo.get("error_information"), dict) else {}
-    status = err.get("error_code")
-    try:
-        status = int(status) if status not in (None, "") else (200 if ok else None)
-    except (TypeError, ValueError):
-        status = None
+    status = 200 if ok else http_status(err.get("error_code"))
+    provider = err.get("llm_provider")
+    reason = None if ok else reason_for(status, err.get("error_class"), err.get("normalized_error"), provider)
+    upstream_status = None if ok else failure_status(error, status if provider or status == 402 else None, reason)
+    if upstream_status == 402:
+        reason = "payment_required"
     return {
         "v": tracing.V, "ts": tracing.stamp(), "trace_id": tracing.valid_trace_id(trace_id), "type": "model_call",
         "writer": "gateway", "alias": alias if info is not None else None,
@@ -184,14 +224,12 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None):
             slo.get("custom_llm_provider"), str) else None),
         "call_type": slo.get("call_type") if isinstance(slo.get("call_type"), str) else None,
         "stream": bool(slo.get("stream")), "outcome": "ok" if ok else "error",
-        "reason": None if ok else reason_for(status, err.get("error_class"), err.get("normalized_error"),
-                                             err.get("llm_provider")),
-        "status": status,
+        "reason": reason, "status": status, "upstream_status": upstream_status,
         "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out,
                   "cache_hit_tokens": cache_hit_tokens(slo, tokens_in)},
         "latency_ms": int((end - start) * 1000) if start and end and end >= start else None,
         "ttft_ms": int((first - start) * 1000) if slo.get("stream") and start and first and first >= start else None,
-        "cost_usd": cost_usd(info, tokens_in, tokens_out) if ok else None,
+        "cost_usd": metered_cost(slo, ok, info, tokens_in, tokens_out),
     }
 
 
@@ -201,6 +239,7 @@ def refusal_event(reason, alias=None, aliases=None, status=None, trace_id=None):
     return {"v": tracing.V, "ts": tracing.stamp(), "trace_id": tracing.valid_trace_id(trace_id), "type": "model_call",
             "writer": "gateway", "alias": known, "backend": (aliases.get(known) or {}).get("backend"),
             "call_type": None, "stream": False, "outcome": "refused", "reason": reason, "status": status,
+            "upstream_status": None,
             "usage": {"input_tokens": None, "output_tokens": None, "cache_hit_tokens": None}, "latency_ms": None, "ttft_ms": None,
             "cost_usd": None}
 
@@ -302,13 +341,10 @@ class GatewayLogger(_base()):
         request_id, alias = meta.get("ra_budget_id"), meta.get("ra_budget_alias")
         admitted = isinstance(request_id, str) and isinstance(alias, str) and alias in self.aliases
         event = call_event(kwargs.get("standard_logging_object"), ok, self.aliases, meta.get("ra_trace_id"),
-                           alias if admitted else None)
+                           alias if admitted else None, kwargs.get("exception"))
         if admitted:
-            cost = event["cost_usd"] if any(event["usage"].values()) else None
-            if not ok and event["reason"] in UNBILLED_REFUSALS:
-                cost = 0
             try:
-                gateway_budget.settle(alias, request_id, cost)
+                gateway_budget.settle(alias, request_id, event["cost_usd"])
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 print(f"gateway budget: {type(e).__name__}", file=sys.stderr)
         write(event)

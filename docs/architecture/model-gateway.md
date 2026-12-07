@@ -78,7 +78,8 @@ All in `/srv/agent/secrets/model-gateway/` (root `0700`, files `0600`), never in
 - the backends' keys (`openai_api_key`, `vllm_api_key`, ...): set by the owner with `make gateway-secret` from the
   laptop. Root on the host and the laptop agree on a key by Diffie-Hellman (`ra_common/sealed.py`, as
   `make app-secret` and `make home-line-setup`); only public values and the sealed key cross SSM. Root checks the
-  name against the aliases and the shape (no spaces or quotes), stores it, restarts the gateway, and records it
+  name against the aliases and the shape (no spaces or quotes), stores it, restarts egress before the gateway,
+  and records it
   in the activity log (`gateway secret`, the name only) and as a trace action (`model-gateway`, `gateway.secret`).
 - `master_key`: LiteLLM's admin key, generated at install. It never leaves this directory, and the custom auth
   refuses it anyway.
@@ -109,9 +110,11 @@ Hosted aliases default to $2 USD each per day, based on the alias's token rates.
 `model_gateway_daily_usd_luna = "0.75"` or `"0"` to pause that alias. The ledger resets at midnight Pacific
 time. The self-hosted alias uses the GPU runtime cap.
 
-The gateway meters one in-flight request per hosted alias. It charges the request to its start day and
-uses reported token usage when the request finishes. The last admitted request can take the estimate over
-the cap. If usage is missing or the request ends ambiguously, the gateway closes that day's budget.
+The gateway meters one in-flight request per hosted alias and charges it to its start day. It estimates
+successful calls from token usage and preserves costs reported for failed calls. A failed call with no
+token usage or cost settles at zero. A success or a failure with token usage still closes the day's
+budget if its cost cannot be determined. An unresolved request can also close the budget. The last
+admitted request can take the estimate over the cap.
 The private `/var/lib/ra-gateway` ledger survives gateway restarts. Requests refused at the cap return
 429 and emit a `daily_budget` trace. Client logging options cannot suppress budget settlement or
 metadata-only model call traces. The bridge sends one notice per refusal date to the owner's private
@@ -129,7 +132,9 @@ Hosted APIs go through `HTTPS_PROXY=127.0.0.1:39201`, `ra-gateway-egress.service
 (the one ra-sandbox, the browser and ra-app use) with `allow_hosts` = the hosts of the usable aliases' backends
 (`/etc/ra-gateway/egress.json`), public addresses and ports 80/443 only. A stolen key or prompt can't be sent
 anywhere else. The proxy runs as its own user `ra-gateway-egress` (in the `ra-gateway` group, to read
-`egress.json` and write the trace dir).
+`egress.json` and write the trace dir). The proxy reads the allowlist at startup. A deploy restarts it
+when the runtime config changes. A key upload restarts it even if the config on disk already matches,
+so retrying the upload can activate a previously written allowlist.
 
 Other hardening: `ProtectSystem=strict`, `/srv/agent` replaced by an empty read-only tmpfs except its own trace
 dir, `/etc/remote-agent` hidden, no capabilities, `NoNewPrivileges`, `@system-service` syscalls.
@@ -141,12 +146,13 @@ With no route to the internet but the allowlist, a fetch these miss would fail r
 #### Logging (tracing)
 
 Metadata only, into the host's tracing ([tracing.md](tracing.md)): `/srv/agent/traces/models/YYYY-MM-DD.jsonl`
-(root:ra-gateway `2775`; pruned after 90 days with the rest). One event per request:
+(root:ra-gateway `2775`, daily files `0664`). Both services can append through the shared `ra-gateway`
+group. The deploy repairs existing daily files and the trace pruner keeps 90 days. One event per request:
 
 ```
 {"v": 1, "ts": "...", "trace_id": "t_..." | null, "type": "model_call", "writer": "gateway",
  "alias": "luna", "backend": "openai", "call_type": "acompletion" | "aresponses" | null, "stream": false,
- "outcome": "ok" | "error" | "refused", "reason": null | "<code>", "status": 200,
+ "outcome": "ok" | "error" | "refused", "reason": null | "<code>", "status": 200, "upstream_status": null,
  "usage": {"input_tokens": 812, "output_tokens": 95, "cache_hit_tokens": 640}, "latency_ms": 1420, "ttft_ms": null,
  "cost_usd": 0.000129}
 ```
@@ -159,7 +165,10 @@ Metadata only, into the host's tracing ([tracing.md](tracing.md)): `/srv/agent/t
 - `reason` is a fixed code. Refusals include `bad_key`, `route`, `unknown_alias`, `not_set_up`,
   `daily_budget`, `budget_busy`, `budget_unavailable`, `routing_override` and `background`. Failures include `backend_auth`,
   `unreachable`, `timeout`, `rate_limit`, `context_window`, `bad_request`, `rejected` (refused by LiteLLM before
-  any backend), `unavailable`, `backend_error`. Never the error message.
+  any backend), `unavailable`, `backend_error` and `payment_required` (HTTP 402). The event includes numeric
+  `upstream_status` when the callback exposes it. Trace events omit error bodies and messages.
+  The gateway's 402 mapping is tested with synthetic callbacks. LiteLLM's handling of a live DeepSeek
+  insufficient-balance response remains unverified.
 - Never prompts, completions, tool arguments, keys, URLs or key hashes. LiteLLM's own logging of them is off
   (`turn_off_message_logging`, `redact_messages_in_exceptions`, no spend or error logs, no database).
 - Egress refusals are events too: `{"type": "egress", "writer": "gateway-egress", "outcome": "refused",

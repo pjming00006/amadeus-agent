@@ -82,7 +82,7 @@ def append(kind, event, t=None):
         d.mkdir(parents=True, exist_ok=True)
         line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()
         fd = os.open(d / f"{t:%Y-%m-%d}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o644)
+                     0o664 if kind == "models" else 0o644)
         try:
             os.write(fd, line)  # one write on O_APPEND: lines from concurrent writers don't interleave
         finally:

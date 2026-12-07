@@ -22,6 +22,7 @@ Stdlib only (runs with python3 -I as root). The LiteLLM side (auth + metadata-on
 gateway_hooks.py, loaded inside LiteLLM's own venv.
 """
 
+import errno
 import hashlib
 import ipaddress
 import json
@@ -30,6 +31,7 @@ import os
 import pathlib
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -41,6 +43,7 @@ LIB = pathlib.Path(__file__).resolve().parent.parent
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 import host_config  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 RA_ROOT = LIB.parent
 MODELS = pathlib.Path("gateway/models.json")  # under RA_ROOT
@@ -49,7 +52,7 @@ HOME = pathlib.Path(os.environ.get("RA_GATEWAY_HOME", "/opt/ra-gateway"))  # bui
 CONF_DIR = pathlib.Path("/etc/ra-gateway")  # root:ra-gateway 0750: config.yaml, aliases.json, egress.json
 SECRETS = pathlib.Path("/srv/agent/secrets/model-gateway")  # root 0700: one file per key + gateway.env
 CLIENT_FILE = pathlib.Path("/etc/remote-agent/model-gateway.json")  # root:agent 0640: what harnesses get
-TRACE_KIND = "models"  # /srv/agent/traces/models/: the gateway's events (root:ra-gateway 2775)
+TRACE_DIR = tracing.BASE / "models"  # the gateway's events (root:ra-gateway 2775)
 SYSTEMD = pathlib.Path("/etc/systemd/system")
 UNIT = "ra-gateway.service"
 EGRESS_UNIT = "ra-gateway-egress.service"
@@ -429,6 +432,30 @@ def ensure_users():
     subprocess.run(["usermod", "-a", "-G", USER, EGRESS_USER], check=True, capture_output=True)
 
 
+def repair_trace_files(traces):
+    """Grant the shared group append access to legacy daily files without following links."""
+    group = traces.stat().st_gid
+    for path in traces.iterdir():
+        if not tracing.DAY_FILE.fullmatch(path.name):
+            continue
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o644:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ELOOP):
+                continue  # pruned or replaced with a symlink before open
+            raise
+        try:
+            info = os.fstat(fd)
+            if (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o644
+                    and info.st_gid == group and info.st_nlink == 1):
+                os.fchmod(fd, 0o664)
+        finally:
+            os.close(fd)
+
+
 def ensure_build(root=RA_ROOT, home=HOME):
     """The pinned LiteLLM venv at HOME/<hash>/venv, built as the ra-mcp build user (pip --require-hashes,
     wheels only, never as root), then sealed root-owned. Returns (dir, built now)."""
@@ -501,8 +528,7 @@ def cmd_install(root=RA_ROOT):
         return 0
     try:
         ensure_users()
-        traces = pathlib.Path("/srv/agent/traces") / TRACE_KIND
-        ensure_dir(traces, 0o2775, "root", USER)
+        ensure_dir(TRACE_DIR, 0o2775, "root", USER)
         resolved, changed = write_runtime(settings, root)
         build, built = ensure_build(root)
         units_changed = write_file(SYSTEMD / UNIT, unit_text(UNIT, root), 0o644)
@@ -529,6 +555,12 @@ def cmd_install(root=RA_ROOT):
                 deploy_note("restarted", u)
         else:
             deploy_note("unchanged", u)
+    # Once both units have picked up their new umask, no old writer can create another 0644 daily file.
+    try:
+        repair_trace_files(TRACE_DIR)
+    except OSError as e:
+        log(f"error: couldn't repair model trace permissions: {e}")
+        failed = True
     gc(build)
     for alias, a in resolved.items():
         if a["error"]:
@@ -611,14 +643,22 @@ def cmd_secret(name, peer, blob):
         activity.record("gateway", "secret", "done", actor="owner", subject=f"model gateway key {name} set",
                         details={"name": name}, tool="agentctl")
         print(f"stored {name} (root-only, {SECRETS}/{name})")
-        if enabled(host_config.settings()):
+        settings = host_config.settings()
+        if enabled(settings):
             try:
-                refresh(host_config.settings())
+                refresh(settings)
             except (GatewayError, OSError, KeyError) as e:
                 print(f"warning: couldn't refresh the gateway config: {e}", file=sys.stderr)
-            if active(UNIT) or (SYSTEMD / UNIT).exists():
-                r = systemctl("restart", UNIT)
-                print("restarted the gateway" if r.returncode == 0 else f"warning: restart failed: {r.stderr.strip()}")
+            else:
+                # The proxy reads the allowlist only at startup. Restart even if the file already matches,
+                # so retrying a key upload also retries activation of a previously written allowlist.
+                for unit in (EGRESS_UNIT, UNIT):
+                    if (SYSTEMD / unit).exists() or active(unit):
+                        r = systemctl("restart", unit)
+                        if r.returncode:
+                            print(f"warning: couldn't restart {unit}: {r.stderr.strip()}", file=sys.stderr)
+                            break
+                        print(f"restarted {unit}")
         else:
             print("the gateway is off (agent_settings.model_gateway); the key is used once it's on")
     trace.trace_write("model-gateway", code, err)

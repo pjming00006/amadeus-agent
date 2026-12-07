@@ -4,7 +4,8 @@
 LiteLLM is third-party code that sees every prompt and holds the backends' keys, so its unit has no network
 but loopback and the self-hosted backends' private addresses (IPAddressDeny=any). Hosted APIs go through this
 proxy (HTTPS_PROXY): lib/sandbox_net.py's Proxy with allow_hosts = the hosts of the usable aliases' backends
-(/etc/ra-gateway/egress.json, written by model_gateway.py install), public addresses and ports 80/443 only.
+(/etc/ra-gateway/egress.json, written by model_gateway.py on install and key upload), public addresses
+and ports 80/443 only.
 A stolen key can't be sent anywhere else. Each refused connection is one trace event in traces/models/
 ("type": "egress", host name and fixed reason code only); allowed ones are only counted in the journal.
 

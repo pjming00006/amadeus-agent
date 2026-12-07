@@ -48,7 +48,7 @@ SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # Public hosts only (sandbox_net checks every resolved address too): never the instance metadata.
 IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
-UMask=0022
+UMask=0002
 
 [Install]
 WantedBy=multi-user.target
