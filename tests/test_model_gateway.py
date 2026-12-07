@@ -619,6 +619,20 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             },
         }, None, None, None)
 
+    async def test_attempt_comes_from_the_request_header(self):
+        attempt = "t_1234432112344321"
+        data = await self.call(proxy_server_request={"headers": {
+            "x-ra-trace-id": "t_123456789abcdef0", "x-ra-attempt-id": attempt}},
+            metadata={"ra_attempt_id": "t_ffffffffffffffff"})
+        self.assertNotIn("ra_attempt_id", data["metadata"])
+        await self.finish(data)
+        self.assertEqual(self.write.call_args.args[0]["attempt_id"], attempt)
+
+        with self.assertRaises(RuntimeError):
+            await self.call(proxy_server_request={"headers": {
+                "x-ra-trace-id": "t_123456789abcdef0", "x-ra-attempt-id": attempt}})
+        self.assertEqual(self.write.call_args.args[0]["attempt_id"], attempt)
+
     async def test_cap_persists_across_gateway_restarts_and_resets_the_next_day(self):
         data = await self.call(metadata={"ra_budget_id": "spoof", "custom": "value"})
         self.assertEqual(data["metadata"], {"custom": "value"})

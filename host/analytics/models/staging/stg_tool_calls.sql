@@ -5,7 +5,7 @@
 {% set cols = trace_base_columns() -%}
 {%- do cols.update({'provider': 'VARCHAR', 'session_id': 'VARCHAR', 'tool_use_id': 'VARCHAR',
                     'tool_name': 'VARCHAR', 'kind': 'VARCHAR', 'duration_ms': 'BIGINT', 'outcome': 'VARCHAR',
-                    'reason': 'VARCHAR', 'input_chars': 'BIGINT', 'response_chars': 'BIGINT', 'meta': 'JSON'}) %}
+                    'reason': 'VARCHAR', 'attempt_id': 'VARCHAR', 'input_chars': 'BIGINT', 'response_chars': 'BIGINT', 'meta': 'JSON'}) %}
 
 with raw as (
   select * from {{ read_traces('tools', cols) }}
@@ -13,6 +13,7 @@ with raw as (
 
 select
   trace_id,
+  attempt_id,
   {{ event_at() }} as event_at,
   {{ event_date() }} as event_date,
   v as schema_version,

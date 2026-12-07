@@ -90,7 +90,7 @@ local_home() {
 local_alias() {
   local a=${RA_MODEL:-}
   if [ -n "$a" ]; then
-    [ -n "$LOCAL_ALIASES" ] || return 1 # a chat pick needs a fixed alias list
+    [ -n "$LOCAL_ALIASES" ] || [ "${RA_TASK_KIND:-}" = task ] || return 1
   else
     a=$(setting "${LOCAL_AGENT}_model_alias" "$LOCAL_ALIAS_DEFAULT")
   fi
@@ -106,6 +106,19 @@ local_minutes() {
   local m; m=$(setting "$1" "$2")
   [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -gt 0 ] || m=$2
   printf '%s' "$m"
+}
+
+# The bridge can inspect the same alias and deadline that provider_chat uses.
+local_turn_minutes() {
+  local_minutes "${LOCAL_AGENT}_turn_timeout_minutes" 15
+}
+
+provider_turn_metadata() {
+  local alias="" minutes
+  alias=$(local_alias) || true
+  minutes=$(local_turn_minutes)
+  printf '%s\n%s\n' "$alias" "$((minutes * 60))"
+  [ -z "$alias" ] || local_context_args "$alias"
 }
 
 # local_client FIELD: a field of the gateway's client file ("" when missing).
@@ -321,15 +334,18 @@ provider_chat() {
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
   fi
-  local minutes tmp window_args
-  minutes=$(local_minutes "${LOCAL_AGENT}_turn_timeout_minutes" 15)
+  local minutes tmp window_args trace_args=()
+  minutes=$(local_turn_minutes)
   mapfile -t window_args < <(local_context_args "$alias")
+  if [[ "${RA_ATTEMPT_ID:-}" =~ ^t_[0-9a-f]{8,32}$ ]]; then
+    trace_args=(-c "model_providers.$LOCAL_PROVIDER_ID.env_http_headers={x-ra-trace-id=\"RA_TRACE_ID\",x-ra-attempt-id=\"RA_ATTEMPT_ID\"}")
+  fi
   tmp=$(mktemp)
   RA_GATEWAY_API_KEY=$(local_client api_key)
   export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=$LOCAL_AGENT
   codex_chat "$(setting "${LOCAL_AGENT}_chat_sandbox" workspace-write)" "$alias" "$session" \
     -c "model_provider=\"$LOCAL_PROVIDER_ID\"" \
-    -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' "${window_args[@]}" <<<"$msg" >"$tmp"
+    -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' "${window_args[@]}" "${trace_args[@]}" <<<"$msg" >"$tmp"
   local out state
   out=$(local_finish "$CODEX_RC" "$minutes" <"$tmp")
   rm -f "$tmp"

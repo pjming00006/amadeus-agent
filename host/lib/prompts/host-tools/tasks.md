@@ -71,3 +71,15 @@ Rules:
   and nothing changes until they tap Confirm; tell them it's waiting for that tap. It's refused when the task
   already delivers here. To move a task to a chat you're not in, ask the owner to ask you there.
 - If the request is ambiguous (no time given, unclear end), ask one short question first.
+
+## Execution settings
+
+For scheduled agent tasks, add `--effort low|medium|high`, `--timeout-seconds N`, or
+`--require-reasoning-control` to `agent-tasks create` when the owner asks. The last flag requires
+a destination with a reasoning effort control. A preferred effort alone can be skipped.
+
+Use `agent-tasks edit ID` with those same options to propose the complete set of overrides.
+Read the existing values first with `agent-tasks list` and include the ones the owner wants to retain.
+Use `agent-tasks edit ID --clear` to restore destination defaults. The owner confirms the change in
+their private chat. Say it is waiting for Confirm. The change takes effect on later firings.
+Use `agent-tasks results ID` to report recent requested and effective settings and run outcomes.

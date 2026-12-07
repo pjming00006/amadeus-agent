@@ -53,12 +53,15 @@ data "aws_iam_policy_document" "boundary" {
     resources = ["arn:aws:ssm:*:${local.account}:parameter/${var.project}-wake/repo-proposals/*"]
   }
 
-  # The activity log (modules/wake-bot/activity.tf): only the bot adds events. No other prod role may put
+  # The activity log (modules/wake-bot/activity.tf): only the bot adds events or saves task settings. No other prod role may put
   # objects anywhere, so a deploy can't let the host write (forge) the owner's activity.
   statement {
-    sid       = "BotRecordsActivity"
-    actions   = ["s3:PutObject"]
-    resources = ["arn:aws:s3:::${var.project}-wake-activity-${local.account}/events/*"]
+    sid     = "BotRecordsActivity"
+    actions = ["s3:PutObject"]
+    resources = [
+      "arn:aws:s3:::${var.project}-wake-activity-${local.account}/events/*",
+      "arn:aws:s3:::${var.project}-wake-activity-${local.account}/task-settings/*",
+    ]
 
     condition {
       test     = "ArnEquals"

@@ -422,6 +422,7 @@ class QueuedWakeTest(unittest.TestCase):
         import tasks
         task = {"id": "t1a2b", "chat_id": 42, "prompt": "p"}
         with mock.patch.object(tasks, "fired", return_value=((object(), task), None)), \
+                mock.patch.object(tasks.task_settings, "effective", return_value={}), \
                 mock.patch.object(tasks, "after_fire"), mock.patch.object(tasks, "migrate_one_time"), \
                 mock.patch.object(self.h, "instance", return_value={"State": {"Name": "stopped"}}):
             self.h.handle_scheduled({"id": "t1a2b"})

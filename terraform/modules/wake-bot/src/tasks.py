@@ -100,6 +100,8 @@ import activity
 from activity_event import valid_trace_id
 import handler as h
 import email_approval
+import task_preferences
+import task_settings
 from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
 from tgfmt import BUTTON, notice, shorten, title_entities
 
@@ -343,7 +345,7 @@ def get(task_id):
 
 
 def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False, account=None,
-           kind=None, nonce=None, origin_trace_id=None, account_source=None):
+           kind=None, nonce=None, origin_trace_id=None, account_source=None, preferences=None):
     """account: the login the host runs it on (the creating chat's; None = personal). The
     host checks it against the agent, so here it only has to look like a name.
     account_source: "explicit" (the owner named it) or "inherited" (the chat's default), kept with the task so the
@@ -362,6 +364,10 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         raise ValueError(f"Bad agent name '{agent}'.")
     if account is not None and not re.fullmatch(r"[a-z0-9_-]{1,32}", account):
         raise ValueError(f"Bad account name '{account}'.")
+    if preferences is not None:
+        preferences = task_preferences.validate(preferences)
+        if preferences and kind in (TODO, FOLLOWUP):
+            raise ValueError("Execution settings are for scheduled agent tasks.")
     validate_expression(expression)
     if kind == TODO and (expression.startswith("rate(") or next_run(expression) is None):
         raise ValueError("A to-do needs a clock time: --at, or a cron() schedule (not rate()).")
@@ -377,6 +383,10 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         task["chat_title"] = title
     if kind in (FOLLOWUP, TODO):
         task["kind"] = kind
+    if preferences:
+        task["preferences"] = preferences
+    if not nonce and kind not in (FOLLOWUP, TODO):
+        task["instance_id"] = pysecrets.token_hex(16)
     if nonce:
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
@@ -795,7 +805,7 @@ def create_followup(req):
     task_id = create(chat_id, user_id, req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
                      f"Follow-up: {reason}", expr, enabled=True, account=req.get("account") or None,
                      kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
-                     account_source=req.get("account_source"))
+                     account_source=req.get("account_source"), preferences=req.get("preferences"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
@@ -825,10 +835,13 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def as_dict(s, t, now=None):
+def as_dict(s, t, now=None, inspect_settings=False):
     followup = is_followup(s, t)
     prompt = t.get("prompt") or ""
+    preferences = (task_settings.effective(s, t) if inspect_settings and is_agent_task(s, t)
+                   and s["State"] == "ENABLED" else t.get("preferences", {}))
     return {
+        **({"preferences": preferences} if preferences else {}),
         "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
         "state": "active" if s["State"] == "ENABLED" else "cancelled" if followup else "pending",
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
@@ -860,9 +873,10 @@ def describe(d, next_line=True):
     if d.get("kind") == TODO:  # no agent runs it: the owner's own action item
         return (f"{d['id']} · to-do · {d['state']} · {d['summary']}{nxt}\n"
                 f"   {d['schedule']} {d['timezone']}{until}")
+    preferences = f"\n   Execution settings: {task_preferences.summary(d['preferences'])}" if d.get("preferences") else ""
     return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
             f"   {d['schedule']} {d['timezone']}{until} · {agent_label(d['agent'], d.get('account'))}\n"
-            f"   {d['prompt'][:100]}")
+            f"   {d['prompt'][:100]}{preferences}")
 
 
 def next_run_short(expr, now=None, end=None):
@@ -879,7 +893,7 @@ def card(s, t, now=None):
     summary, the next run, the chat it delivers to (chat_label), then until / agent when they aren't the
     defaults. Not used for Confirm messages (describe(): those are re-rendered and byte-compared on the tap)."""
     now = now or now_local()
-    d = as_dict(s, t, now)
+    d = as_dict(s, t, now, inspect_settings=True)
     since = d["active_since"] and datetime.fromisoformat(d["active_since"])
     since = since or (s.get("CreationDate") and s["CreationDate"].astimezone(tz()))
     todo = d["kind"] == TODO
@@ -898,6 +912,8 @@ def card(s, t, now=None):
     extra = [d["until"] and f"until {d['until']}"]
     if not todo and (d["agent"] != AUTO_AGENT or d["account"] not in (None, "main")):
         extra.append(agent_label(d["agent"], d["account"]))
+    if d.get("preferences"):
+        lines.append(f"  Execution settings: {task_preferences.summary(d['preferences'])}")
     if any(extra):
         lines.append("  " + " · ".join(x for x in extra if x))
     return "\n".join(lines)
@@ -911,6 +927,13 @@ def handle_request(req):
     activity log as the agent's (actor "agent")."""
     out = run_request(req)
     action = req.get("action") if isinstance(req, dict) else None
+    if action == "edit":
+        tid = req.get("id")
+        tid = tid if isinstance(tid, str) and TASK_ID.fullmatch(tid) else None
+        activity.record("task", "edit", "proposed" if out.get("ok") else "refused", tid, "agent",
+                        details={**request_origin(req), "card_id": out.pop("card_id", None),
+                                 "trace_id": valid_trace_id(req.get("trace_id")),
+                                 "reason": None if out.get("ok") else "edit_refused"})
     if action == "move" and isinstance(out, dict):
         tid = out.get("id") if isinstance(out.get("id"), str) and TASK_ID.fullmatch(out["id"]) else None
         outcome = "proposed" if out.get("ok") else "noop" if out.get("not_found") else "refused"
@@ -972,7 +995,7 @@ def request_origin(req):
 # turn. Shared approval key (email_approval.approval_key), own signing domain. list, chats, cancel and chat_gone
 # stay unsigned.
 SIGN_DOMAIN = "ra-tasks-request/v1"
-SIGNED_ACTIONS = ("create", FOLLOWUP, "move")
+SIGNED_ACTIONS = ("create", FOLLOWUP, "move", "edit")
 REQUEST_TTL = 300  # ra_common.signed.TASK_TTL
 UNSIGNED = ("Not signed by the host's root, so not done: run it with agent-tasks (which asks `sudo ra-turn sign`). "
             "A failed job's investigation turn can't ask for this, and a follow-up's run can't set follow-ups "
@@ -1020,9 +1043,15 @@ def run_request(req):
             return create_request(req)
         if action == FOLLOWUP:
             return create_followup(req)
+        if action == "edit":
+            task_id = req.get("id")
+            if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+                raise ValueError("Use a scheduled task ID.")
+            s, t = get_active_settings_task(task_id)
+            return task_settings.propose(s, t, req)
         if action == "list":
             return {"ok": True, "timezone": TZ_NAME,
-                    "tasks": [as_dict(s, t) for s, t in with_titles(live(prune(list_all())))]}
+                    "tasks": [as_dict(s, t, inspect_settings=True) for s, t in with_titles(live(prune(list_all())))]}
         if action == "chats":
             return chats_request(req)
         if action == "move":
@@ -1362,7 +1391,7 @@ def create_request(req):
                      req.get("summary"), expr, req.get("until"), enabled=False,
                      account=req.get("account") or None, nonce=req.get("nonce"),
                      origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None,
-                     account_source=req.get("account_source"))
+                     account_source=req.get("account_source"), preferences=req.get("preferences"))
     s, t = get(task_id)
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
@@ -1386,6 +1415,8 @@ def create_request(req):
     out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
            "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
            "agent": d["agent"], "account": d["account"]}
+    if d.get("preferences"):
+        out["preferences"] = d["preferences"]
     if d["kind"] == TODO:
         out["kind"] = TODO
     if elsewhere:
@@ -1393,6 +1424,20 @@ def create_request(req):
     if warning:
         out["warning"] = warning
     return out
+
+
+def is_agent_task(schedule, task):
+    return not (is_followup(schedule, task) or is_todo(task))
+
+
+def get_active_settings_task(task_id):
+    try:
+        s, t = get(task_id)
+    except sched.exceptions.ResourceNotFoundException:
+        raise ValueError("This task no longer exists.") from None
+    if not is_agent_task(s, t) or s["State"] != "ENABLED":
+        raise ValueError("Settings can be edited on active scheduled agent tasks.")
+    return s, t
 
 
 def from_chat_of(req):
@@ -1440,6 +1485,9 @@ def handle_callback(cq):
     move card (handle_move_callback). Only the owner's taps count (email_approval.is_owner:
     the first allowlisted user), as for every other approval."""
     user_id, msg, chat_id = h.callback_parts(cq)
+    edit = re.fullmatch(r"task:(ec|ex):(t[0-9a-f]{4}):([0-9a-f]{32})", cq.get("data") or "")
+    if edit:
+        return task_settings.decide(cq, *edit.groups(), get_active_settings_task)
     m = re.fullmatch(r"task:(on|del|mv2?|mvno2?):([tf][0-9a-f]{4})", cq.get("data") or "")
     task_id = m[2] if m else None
     verb = {"on": "confirm", "del": "cancel"}.get(m[1], "move") if m else "tap"

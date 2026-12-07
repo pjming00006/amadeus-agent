@@ -103,6 +103,7 @@ def marker_of(tr, data):
             "agent_id": tr.safe_name(data.get("agent_id"), tr.TOOL_USE_ID),
             "tool_name": tr.safe_name(tool_name, tr.TOOL_NAME), "kind": kind_of(tool_name),
             "input_chars": tr.chars(data.get("tool_input")), "trace_id": tr.current_trace_id(),
+            "attempt_id": tr.current_attempt_id(),
             "meta": meta_of(tr, tool_name, data.get("tool_input"), data)}
 
 

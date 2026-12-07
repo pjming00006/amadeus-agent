@@ -14,10 +14,13 @@ run.chat_gone(delivery) (task_alerts: the failure email) is told.
 The bridge's functions are reached through `tb` (the bridge module), so tests that patch them still work.
 """
 
+from dataclasses import replace
+
 import accounts
 import job_routes
 import task_alerts
-from chat import chat_delivery
+from chat import chat_delivery, task_execution
+import task_preferences
 from chat.telegram_format import md_escape
 from host_config import log
 from tracing import tracing
@@ -64,21 +67,29 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if limit is not None:
         hit = tb.limit_note(agent, limit)
         ran_why = hit if limit.get("unavailable") else f"{agent} hit its usage limit"
-        fb, fb_account = tb.pick_fallback(agent, agents, account, same_account=True)
+        fallback_options = ({"task_account_source": task.get("account_source") or "legacy"}
+                            if task_kind == "task" else {})
+        fb, fb_account = tb.pick_fallback(agent, agents, account, same_account=True, **fallback_options)
         if not fb:
             run.fallback_note = why = (tb.no_fallback_reason(agent) if account == tb.accounts.DEFAULT else
                                        f"No fallback is logged in on the {account} account.")
             return run.not_run(tg, chat_id, label, hit, why, trace=trace)
         tb.log(f"task {task.get('id')}: {agent} {'unavailable' if limit.get('unavailable') else 'hit its limit'}, running on {fb}")
         account, trace = fb_account, run.use_fallback(fb, fb_account, trace)
+        trace.pop("execution", None)
         session, reply, limit = tb.run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=task_kind)
         if limit is not None:
             return run.not_run(tg, chat_id, label, f"{hit}, and {tb.limit_note(fb, limit)} too", trace=trace)
-        note, agent = "\n".join(filter(None, (chat_note, f"Ran on {fb}: {ran_why}."))), fb
+        destination_label = (trace.get("execution") or {}).get("model_alias") or fb
+        note, agent = "\n".join(filter(None, (chat_note, f"Ran on {destination_label}: {ran_why}."))), fb
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return
+    if execution := trace.get("execution"):
+        alias = execution["model_alias"]
+        destination_note = f"Destination: {alias}" if alias and execution["account"] is None and not trace.get("fallback") else None
+        note = "\n".join(filter(None, (note, destination_note, task_execution.result_line(execution))))
     reply_chat = run.reply_chat(tg, chat_id) if hasattr(run, "reply_chat") else chat_id
     sent = send(tb, tg, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
                 (task_kind or "mail", task.get("id")), check_migration=getattr(run, "check_migration", None))
@@ -118,6 +129,15 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
     trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(), "entry": "scheduled",
              "task_id": str(task.get("id") or ""), "attachments": 0,
              "origin_trace_id": tracing.valid_trace_id(task.get("origin_trace_id"))}
+    if kind == "task":
+        try:
+            trace["preferences"] = task_preferences.validate(task.get("preferences", {}))
+        except ValueError:
+            alerts = task_alerts.Run(task, kind, tb.default_agent(), accounts.DEFAULT, tb.TIMEZONE, queued,
+                                     owner=msg.get("user_id"))
+            tracing.write_action("bridge", "bridge.task_settings", "refused", "invalid_settings", trace["trace_id"],
+                                 task_id=trace["task_id"])
+            return alerts.not_run(tg, chat_id, label, "The stored task settings are invalid.", trace=trace)
     explicit_agent, explicit_account, inherited = task_choices(task)
     try:
         sel = job_routes.resolve(kind, tb.default_agent(), explicit_agent, explicit_account, inherited)
@@ -129,6 +149,15 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
         return alerts.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
     agent = sel.agent
     alerts = task_alerts.Run(task, kind, agent, sel.account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    if kind == "task" and task_execution.gateway_binding(agent):
+        required_login = (explicit_account not in (None, accounts.DEFAULT)
+                          or task.get("account_source") == "explicit" and explicit_agent != agent
+                          or sel.account_source == "route" and sel.account != accounts.DEFAULT)
+        if required_login:
+            tracing.write_action("bridge", "bridge.task_settings", "refused", "account_required", trace["trace_id"],
+                                 task_id=trace["task_id"], agent=agent)
+            return alerts.not_run(tg, chat_id, label, "This destination cannot use the required login.", trace=trace)
+        sel = replace(sel, account=accounts.DEFAULT)
     why = job_routes.problem(sel, agents)
     if why:
         job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=trace["task_id"])
