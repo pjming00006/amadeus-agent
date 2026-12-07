@@ -22,6 +22,7 @@ DELAY s in this execution environment are dropped ("coalesced"): the delayed mes
 its scan sees their changes too. The bridge coalesces again (lib/devjobs/pr_sync.py request_rescan), so a burst, or a
 backlog from while the host was off, is one scan. It never wakes the host (send_to_bridge, not
 queue_for_bridge) and adds no timer: the message waits in SQS (1 day) until the bridge runs.
+An unmerged PR closure bypasses the delay and coalescing and carries the verified PR number and closure time.
 
 Activity log: every request is one "github" / "webhook" event (actor system): started (rescan queued), noop
 (ping, an event we don't act on, coalesced), refused (with a fixed reason code), failed (the queue refused it).
@@ -37,6 +38,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 import activity
 
@@ -106,6 +108,21 @@ def wanted(kind, payload):
     return True, action
 
 
+def unmerged_close(kind, action, payload, now):
+    pr = payload.get("pull_request") or {}
+    number = pr.get("number")
+    if kind != "pull_request" or action != "closed" or pr.get("merged") is not False:
+        return None
+    if type(number) is not int or number <= 0:
+        return None
+    try:
+        closed_at = datetime.strptime(pr["closed_at"], "%Y-%m-%dT%H:%M:%SZ")
+        closed_at = closed_at.replace(tzinfo=timezone.utc).timestamp()
+    except (KeyError, TypeError, ValueError):
+        closed_at = now
+    return {"number": number, "at": closed_at}
+
+
 def handle(event, headers, now=None):
     """The /github route (handler.handler). -> the Function URL response."""
     import handler as h  # lazily: handler imports this module on first use
@@ -162,7 +179,8 @@ def handle(event, headers, now=None):
         activity.record("github", "webhook", "noop", delivery, "system", f"{label}: nothing to check",
                         dict(facts, reason=why))
         return h.http(202, "ignored")
-    if now - _last_rescan.get(repo.lower(), -DELAY) < DELAY:
+    closure = unmerged_close(kind, why, payload, now)
+    if not closure and now - _last_rescan.get(repo.lower(), -DELAY) < DELAY:
         activity.record("github", "webhook", "noop", delivery, "system", f"{label}: rescan already queued",
                         dict(facts, reason="coalesced"))
         return h.http(202, "coalesced")
@@ -172,14 +190,18 @@ def handle(event, headers, now=None):
         return h.http(503, "chat not set up")
     trace_id = activity.new_trace_id()
     try:
-        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=DELAY, MessageBody=json.dumps(
-            {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}))
+        message = {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}
+        if closure:
+            message["unmerged_close"] = closure
+        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=0 if closure else DELAY,
+                           MessageBody=json.dumps(message))
     except Exception as e:  # noqa: BLE001 (SQS trouble: GitHub shows the delivery failed; redeliver from there)
         print(f"github webhook: rescan not queued: {e!r}")
         activity.record("github", "webhook", "failed", delivery, "system", f"{label}: not queued",
                         dict(facts, reason=e.__class__.__name__))
         return h.http(502, "not queued")
-    _last_rescan[repo.lower()] = now
+    if not closure:
+        _last_rescan[repo.lower()] = now
     activity.record("github", "webhook", "started", delivery, "system", f"{label}: rescan queued",
                     dict(facts, trace_id=trace_id))
     return h.http(202, "queued")

@@ -92,11 +92,12 @@ the new id. If it's gone (group deleted, bot removed) or you left it, messages f
 job's chat) with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
 (the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
-**Two jobs at once.** Up to two jobs run at the same time (more queue up; Sync jobs for conflicting PRs go
-first, then oldest first). Jobs in **different repos** can always run together. Jobs in the **same repo** run
+**Two jobs at once.** Up to two jobs run at the same time. Sync jobs go first, then `--continue` jobs, then
+new jobs. Each group runs oldest first. Jobs in **different repos** can always run together. Jobs in the **same repo** run
 together only when their scopes don't overlap: `agent-dev start ... --scope GLOB` (repeatable, relative to the
 repo root, e.g. `--scope 'host/lib/devjobs/**' --scope docs/setup/dev-jobs.md`; a plain path covers what's under
-it). No `--scope` = the whole repo, so it never runs next to another job of that repo. Sync jobs take the PR's
+it). Without `--scope`, a continuation uses its PR's held lease and other jobs default to the whole repo.
+An explicit scope adds to any held lease. Use `--scope '**'` for the whole repo. Sync jobs take the PR's
 changed files. A second job also needs 1.2 GB of free memory (MemAvailable). A job that can't start doesn't hold
 up a later one that can, and keeps its place in line.
 
@@ -109,6 +110,18 @@ conflict pauses the younger one. So a wrong scope costs waiting, never a conflic
 `agent-dev list` and `/jobs` show each running job's lease (`Lease: host/lib/devjobs/**`), a paused job's
 reason (`Paused: waits for m1lke7: …`), and why a queued job waits (`Waits: lease overlap with m1lke7 in
 remote-agent`, `Waits: memory (900 MB free, needs 1200 MB)`, `Waits: 2 jobs running (limit 2)`).
+
+**Unresolved PRs.** A job that ends with findings, needs attention, or fails with a PR keeps its lease until
+the PR merges or closes. A job continuing that PR can use the held files. You can also tap **Release** on
+the result notice or under `/job ID` to let overlapping jobs start. If a running job reaches files
+held by another PR, it saves its work and pauses. The host can go idle, and the job resumes when the host
+is up and the files are free.
+
+**Wait for another job.** Add `--after io3858` to `agent-dev start`. Repeat it for each prerequisite job.
+The new job waits until each PR merges, even if the review is already approved. `/jobs` and `agent-dev show ID`
+tell you why it is waiting. If a prerequisite is cancelled or its PR closes without merging, the job shows
+`Blocked` even if the PR later merges. Use `/stopjob ID` to cancel it or tap **Release** under `/job ID` to
+waive the dependencies.
 
 Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
 job at a time, as before) and `dev_jobs_min_free_mb` (default `1200`). The 1.2 GB default isn't measured yet on

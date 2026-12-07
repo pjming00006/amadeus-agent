@@ -57,7 +57,7 @@ from chat import dev_chat
 from chat import group_cards
 from chat.chat_turn import run_with_typing
 from chat import overview
-from devjobs import job_failures
+from devjobs import dev_job_gates, job_failures
 from devjobs import pr_sync
 from tracing import tracing
 from host_config import log  # same directory
@@ -76,7 +76,7 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
-    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities")
+    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities", "release_job")
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -192,6 +192,12 @@ class Controls:
 
     def cmd_report(self, chat_id, text):
         self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
+        parts = text.split()
+        if self.tb.command_name(text) == "job" and len(parts) > 1:
+            card = dev_job_gates.release_card(parts[1])
+            if card:
+                message, buttons = card
+                self.tg.send(chat_id, message, buttons=buttons, silent=True)
 
     def cmd_stopjob(self, chat_id, text):
         outcome = ("error", "missing_outcome")
@@ -415,6 +421,8 @@ class Controls:
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
         pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
         a turn, a reply or owner activity."""
+        if body.get("command") == "pr_rescan" and body.get("unmerged_close"):
+            pr_sync.record_webhook_close(body.get("repo"), body["unmerged_close"], body.get("trace_id"))
         self.delete(receipt)
         if "reaction" in body:
             return chat_reactions.receive(self, body, self.tb.save_state)
@@ -462,6 +470,9 @@ class Controls:
 
             threading.Thread(target=self.answer, args=(body["chat_id"], "retry", retry,
                                                        str(body.get("token") or "")), daemon=True).start()
+        elif action == "release_job":
+            self.answer(body["chat_id"], "release", dev_job_gates.request_release,
+                        str(body.get("token") or ""), body.get("release_kind"), trace_id)
         elif body.get("command") == "sync_pr":
             threading.Thread(target=self.answer, args=(body["chat_id"], "sync", pr_sync.tap,
                                                        str(body.get("token") or ""), body["chat_id"]),

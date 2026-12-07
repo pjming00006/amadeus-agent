@@ -19,6 +19,8 @@ only what that turn may ask for (ra_common/signed.py).
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
+  sudo ra-turn park job          the dev-job worker saves the digest of a parked job it already started
+  sudo ra-turn resume job        the dev-job worker verifies and consumes that checkpoint digest
 
 The record (/run/remote-agent/turns/<pid>-<start>.json, root:root 0644) lasts exactly as long as that
 process: there is no verb to end or change it. Only the chat bridge records (begin: the sudo caller is
@@ -114,7 +116,8 @@ CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
 CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
 KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
-JOBS_CGROUP = "/system.slice/remote-agent-jobs.service"  # agentctl's JOBS_UNIT
+JOBS_UNIT = "remote-agent-jobs.service"
+JOBS_CGROUP = f"/system.slice/{JOBS_UNIT}"  # agentctl's JOBS_UNIT
 
 
 def load_key():
@@ -131,8 +134,8 @@ def job_id_of(obj):
     return jid if isinstance(jid, str) and signed.JOB_ID(jid) else "other"
 
 
-def keep_job(job, iat, now):
-    """Root's copy of a job it just signed (KEPT_DIR/<id>.json, root 0600); copies older than KEPT_MAX_AGE go."""
+def prune_kept_jobs(now):
+    """Remove expired Retry copies. A durable stamp remains usable without its copy."""
     files.ensure_dir(SECRETS_DIR)
     files.ensure_dir(KEPT_DIR)
     for name in os.listdir(KEPT_DIR):
@@ -142,6 +145,11 @@ def keep_job(job, iat, now):
                 os.unlink(p)
         except OSError:
             pass
+
+
+def keep_job(job, iat):
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(KEPT_DIR)
     files.write_private(os.path.join(KEPT_DIR, f"{job['id']}.json"),
                         json.dumps(signed.kept_copy(job, iat), ensure_ascii=False, sort_keys=True))
 
@@ -159,7 +167,8 @@ def cmd_sign(what, stdin, now):
     else:
         trace.trace(job=job_id_of(req))
         out = signed.sign_job(load_key(), req, kind, now)
-        keep_job(req, out["iat"], now)
+        prune_kept_jobs(now)
+        keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -184,15 +193,16 @@ def cmd_verify_job(stdin, now):
     return 0
 
 
-def checked_jobs(now):
+def checked_jobs():
+    """Keep the run-once ledger for durable stamps and fail closed if it cannot be read."""
     try:
         data = json.loads(files.read_private(CHECKED_FILE, SECRETS_DIR, text=True)) \
             if os.path.lexists(CHECKED_FILE) else {}
     except ValueError:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    return {k: v for k, v in data.items() if isinstance(v, int) and now - v < signed.JOB_MAX_AGE + 86400}
+        raise Failed("the dev-job run history is invalid") from None
+    if not isinstance(data, dict) or any(not signed.JOB_ID(k) or type(v) is not int for k, v in data.items()):
+        raise Failed("the dev-job run history is invalid")
+    return data
 
 
 def cmd_check_job(stdin, now):
@@ -205,10 +215,35 @@ def cmd_check_job(stdin, now):
     key = load_key()
     files.ensure_dir(SECRETS_DIR)
     with approval.Lock(CHECKED_LOCK):
-        seen = checked_jobs(now)
+        seen = checked_jobs()
         jid = signed.check_job(key, job, now, seen)
+        keep_job(job, job["signed"]["iat"])  # restore an expired Retry copy from the verified record
         files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
     print(f"ok: job {jid} may run")
+    return 0
+
+
+def cmd_job_checkpoint(action, stdin):
+    trace.trace(f"turn.{action}_job")
+    if turn.sudo_caller() != turn.unit_main_pid(JOBS_UNIT):
+        raise Refused("only the dev-job worker can park or resume a job")
+    request = read_stdin(stdin)
+    jid, digest = job_id_of(request), request.get("digest")
+    trace.trace(job=jid)
+    if jid == "other" or not isinstance(digest, str) or not signed.HEX64(digest):
+        raise Refused("invalid job checkpoint")
+    directory = os.path.join(SECRETS_DIR, "dev-jobs-parked")
+    path = os.path.join(directory, jid)
+    with approval.Lock(CHECKED_LOCK):
+        if jid not in checked_jobs():
+            raise Refused("the job was never checked")
+        if action == "park":
+            files.ensure_dir(directory)
+            files.write_private(path, digest)
+        else:
+            if not os.path.lexists(path) or files.read_private(path, directory, text=True) != digest:
+                raise Refused("the paused job checkpoint is missing or changed")
+            os.unlink(path)
     return 0
 
 
@@ -226,7 +261,7 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"])) or \
-        (cmd in ("check", "verify") and args == ["job"])
+        (cmd in ("check", "verify", "park", "resume") and args == ["job"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -240,6 +275,8 @@ def run(argv, stdin=None, now=None):
         return cmd_check_job(stdin, now)
     if cmd == "verify":
         return cmd_verify_job(stdin, now)
+    if cmd in ("park", "resume"):
+        return cmd_job_checkpoint(cmd, stdin)
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
@@ -252,6 +289,7 @@ def run(argv, stdin=None, now=None):
 # A refusal -> one activity event (source, action) for the owner's log: an attempt the turn wasn't allowed.
 REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "queue"),
                   "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
+                  "turn.park_job": ("job", "run"), "turn.resume_job": ("job", "run"),
                   "turn.begin": ("chat", "turn")}
 REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked
 

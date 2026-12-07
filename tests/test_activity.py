@@ -330,6 +330,7 @@ def tap(data, user=99, text="t", markup=None):
 # A new prefix in handler.CALLBACKS fails test_every_prefix_has_a_sample until it gets one here.
 SAMPLES = {
     "chat": "chat:wait",
+    "joblease": "joblease:lease:ab12cd",
     "gcard": "gcard:0123456789ab:usage",
     "todo": "todo:clear:0123456789ab",
     "deploy": f"deploy:{'a' * 40}:{'A' * 12}",
@@ -545,6 +546,25 @@ class CallbackTest(LambdaBase):
         got = [(e["action"], e["outcome"], e["details"].get("reason")) for e in self.events("chat")]
         self.assertEqual(got, [("retry_job", "failed", "OSError"), ("retry_job", "started", None)])
         self.assertEqual(len(sent), 1)
+
+    def test_owner_job_release_checks_the_card_and_records_dispatch(self):
+        for kind, title, action in (("lease", "⚠️ Job ab12cd done with findings", "release_lease"),
+                                    ("after", "🛠 Job ab12cd dependencies", "release_dependencies")):
+            with self.subTest(kind=kind):
+                data = f"joblease:{kind}:ab12cd"
+                markup = support.approval_markup(data, "Release")
+                with mock.patch.object(h, "queue_for_bridge") as queue:
+                    h.handle_callback_query(tap(data, 42, "🛠 Job zz12cd lease", markup), {})
+                    queue.assert_not_called()
+                    h.handle_callback_query(tap(data, 42, title, markup), {})
+                (body,) = queue.call_args.args
+                self.assertEqual((body["command"], body["token"], body["release_kind"]),
+                                 ("release_job", "ab12cd", kind))
+                rejected, accepted = self.events("job")[-2:]
+                self.assertEqual((rejected["action"], rejected["outcome"]), (action, "refused"))
+                self.assertEqual((accepted["action"], accepted["outcome"], accepted["request_id"], accepted["actor"]),
+                                 (action, "started", "ab12cd", "owner"))
+                self.assertEqual(accepted["details"]["trace_id"], body["trace_id"])
 
     def test_handle_telegram_routes_every_tap_through_the_table(self):
         src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()

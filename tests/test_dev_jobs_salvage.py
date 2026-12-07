@@ -368,6 +368,10 @@ class ContinueTest(GitJobTest):
         self.assertIn("round 1/3: ✅ Approve", self.gh.comments()[-1])
 
     def test_continue_refuses_prs_targeting_a_nondefault_branch(self):
+        self.sh(self.clone, "switch", "--quiet", "-c", self.BRANCH, f"origin/{self.BRANCH}")
+        self.sh(self.clone, "commit", "--quiet", "--allow-empty", "-m", "unpublished work")
+        local = self.sh(self.clone, "rev-parse", "HEAD")
+        self.sh(self.clone, "switch", "--quiet", "main")
         self.pr["base"]["ref"] = "release"
         FakeGitHub.by_head = {self.BRANCH: self.pr}
         for idx, cont in enumerate(({"pr": 49}, {"branch": self.BRANCH})):
@@ -381,6 +385,8 @@ class ContinueTest(GitJobTest):
                 trace.assert_any_call("dev_job", "dev_job.verify_pr", "error", "pr_base_mismatch",
                                       job["trace_id"], job_id=job["id"], pr=49, stage="continue")
         self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+        self.assertEqual(self.origin_log(self.BRANCH)[0], "earlier work")
+        self.assertEqual(self.sh(self.clone, "rev-parse", self.BRANCH), local)
 
     def test_continue_a_branch_opens_a_pr_before_review_and_refreshes_its_body(self):
         def check_pr(_cwd):

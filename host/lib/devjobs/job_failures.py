@@ -425,7 +425,8 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
         if cont is None and kept_cont and kept_cont.get("pr"):
             cont, branch = {"pr": kept_cont["pr"]}, f"#{kept_cont['pr']}"
         new = dj.new_job(kept["repo"], kept["task"], kept.get("title"), kept.get("agent"), account,
-                         kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id)
+                         kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id,
+                         after=kept.get("after"))
         try:
             dj.queue_job(new, trace_id=trace_id)
         except ValueError as e:

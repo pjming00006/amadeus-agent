@@ -56,7 +56,7 @@ def job_state(job, now, position=None):
         return state
     if status == "queued":
         state = f"queued (#{position} in line)" if position else "queued"
-        if job.get("sync"):
+        if job.get("sync") or job.get("continues"):
             state += " · priority"  # runs before other queued jobs (dev_jobs.queue_order)
         created = parse_time(job.get("created"))
         waited = compact_duration((now - created).total_seconds()) if created else None
@@ -108,7 +108,7 @@ def job_title(job):
     return shorten(job.get("title") or (job.get("task") or "").strip().split("\n", 1)[0] or "(no title)")
 
 
-def job_card(job, now=None, tz_name=None, position=None, waits=None):
+def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False):
     """One card; waits: why a queued job can't start yet (dev_jobs.startable)."""
     now = now or datetime.now(timezone.utc)
     times = job_times(job, now, host_config.zone(tz_name or host_config.DEFAULT_TZ))
@@ -128,7 +128,9 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None):
         if WHOLE_REPO not in scope_of(job):
             lines.append(f"  Scope: {short_lease(scope_of(job))}")
         if waits:
-            lines.append(f"  Waits: {waits}")
+            lines.append(f"  {waits}" if waits.startswith("Blocked: ") else f"  Waits: {waits}")
+    if held:
+        lines.append(f"  Lease: held by PR #{job['pr_number']}")
     if job.get("pr_url"):
         lines.append(f"  PR #{job['pr_number']} · {job['pr_url']}" if job.get("pr_number") else f"  {job['pr_url']}")
     elif job.get("compare_url"):
@@ -136,9 +138,9 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None):
     return "\n".join(lines)
 
 
-def describe(job, verbose=False, tz_name=None, now=None, log_path=None):
+def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits=None, held=False):
     """One job's card; verbose (/job <id>, agent-dev show): plus its details and the log's tail."""
-    text = job_card(job, now, tz_name)
+    text = job_card(job, now, tz_name, waits=waits, held=held)
     if not verbose:
         return text
     created = parse_time(job.get("created"))

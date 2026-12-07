@@ -73,7 +73,7 @@ import time
 
 import accounts  # same directory
 from chat import dev_chat
-from devjobs import pr_validate
+from devjobs import dev_job_gates, pr_validate
 import host_config  # same directory
 from tracing import tracing
 from chat.telegram_format import BUTTON, notice, sync_button
@@ -248,6 +248,47 @@ def out_of_date_reason(card, by_number, conflicts, busy, base, base_sha, target)
     return f"#{target['number']} comes first" if target else "nothing to sync now"
 
 
+def refresh_job_prs(repo, gh, trace_id, *, required=None, recover_open_closures=False):
+    """Refresh only relevant PRs. A failed lookup leaves the gate in place."""
+    state = dev_job_gates.load()
+    keys = (dev_job_gates.tracked_prs(dev_jobs().list_jobs(), state) if required is None
+            else {key for key in required if dev_job_gates.pr_status(state, key) != "merged"})
+    statuses, closures = {}, {}
+    observed = time.time()
+    for name, number in sorted(keys):
+        if name != repo:
+            continue
+        try:
+            pr = gh.get_pr(number)
+            status = dev_job_gates.github_status(pr)
+            cached_closed = dev_job_gates.pr_status(state, (name, number)) == "closed"
+            if status == "merged" or (status == "open" and (cached_closed or recover_open_closures)):
+                # Recover closes that happened while the bridge was offline, including before a merge.
+                closures[number] = gh.unmerged_closure_windows(number)
+        except Exception as e:  # noqa: BLE001
+            log(f"job PR check for {repo} #{number}: {e!r}")
+            tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "github_error", trace_id, pr=number)
+            continue
+        if status:
+            statuses[number] = status
+    dev_job_gates.record_pr_states(repo, statuses, observed, trace_id, closures=closures)
+
+
+def refresh_dependencies(ids, trace_id):
+    """Check dependencies already merged or closed before this job was queued."""
+    dj = dev_jobs()
+    keys = {key for job in dj.list_jobs() if job["id"] in ids and (key := dev_job_gates.pr_key(job))}
+    for repo in sorted({name for name, _ in keys}):
+        try:
+            gh_repo = dj.github_repo(dj.WORKSPACE / repo)
+            auth = dj.GitHubAuth(gh_repo, log)
+            if auth.mode:
+                refresh_job_prs(repo, dj.GitHub(auth, gh_repo), trace_id, required=keys)
+        except Exception as e:  # noqa: BLE001
+            log(f"dependency PR check for {repo}: {e!r}")
+            tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "refresh_failed", trace_id, repo=repo)
+
+
 def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None, note=None):
     """Check `repo`'s open agent/* PRs and keep its one card right (module docstring). chat_id, note: dev_chat.route()'s
     answer; owner: the owner's chat (the fallback when the dev chat is gone). -> the PR number on a card sent now,
@@ -267,6 +308,7 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     was_dev = str(chat_id) == str(dev_chat.get())
     with _scan_lock:
         try:
+            refresh_job_prs(repo, gh, trace_id, recover_open_closures=trigger == "start")
             sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh, owner, note)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
@@ -400,6 +442,13 @@ def local_repo(full_name):
         except Exception:  # noqa: BLE001,S112  (not a GitHub clone)
             continue
     return None
+
+
+def record_webhook_close(full_name, closure, trace_id):
+    """Persist the verified event before the bridge acknowledges it or coalesces the rescan."""
+    repo = local_repo(full_name)
+    if repo:
+        dev_job_gates.record_unmerged_close(repo, closure["number"], closure["at"], trace_id)
 
 
 def request_rescan(full_name, tg, chat_id, trace_id=None):

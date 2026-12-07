@@ -173,6 +173,24 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertIn("already ran", err)
         self.assertEqual(os.stat(self.rt.CHECKED_FILE).st_mode & 0o777, 0o600)
 
+    def test_parked_job_checkpoint_is_worker_only_and_consumed_once(self):
+        job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
+        _, stamp, _ = self.ra_turn(["sign", "job"], job)
+        job["signed"] = json.loads(stamp)
+        checkpoint = {"id": job["id"], "digest": "a" * 64}
+        with mock.patch.object(turn, "unit_main_pid", return_value=4321), \
+                mock.patch.object(turn, "sudo_caller", return_value=999) as caller:
+            self.assertEqual(self.ra_turn(["park", "job"], checkpoint)[0], 3)
+            caller.return_value = 4321
+            self.assertEqual(self.ra_turn(["park", "job"], checkpoint)[0], 3)
+            self.assertEqual(self.ra_turn(["check", "job"], job, cgroup=self.rt.JOBS_CGROUP)[0], 0)
+            self.assertEqual(self.ra_turn(["park", "job"], checkpoint)[0], 0)
+            self.assertEqual(self.ra_turn(["resume", "job"], dict(checkpoint, digest="b" * 64))[0], 3)
+            self.assertEqual(self.ra_turn(["resume", "job"], checkpoint)[0], 0)
+            event = last_event(ra_common.trace.TRACE_DIR)
+            self.assertEqual((event["action"], event["meta"]), ("turn.resume_job", {"job": job["id"]}))
+            self.assertEqual(self.ra_turn(["resume", "job"], checkpoint)[0], 3)
+
     def verify(self, job, caller=4321, bridge=4321):
         with mock.patch.object(turn, "sudo_caller", lambda pid=None, proc=None: caller), \
                 mock.patch.object(turn, "bridge_main_pid", lambda run=None: bridge):
@@ -194,7 +212,8 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["action"], "turn.verify_job")
 
         for field, value in (("task", "Do something else"), ("repo", "other"), ("agent", "codex"),
-                             ("chat_id", "-100999"), ("origin", None), ("continues", {"branch": "agent/x-1"})):
+                             ("chat_id", "-100999"), ("origin", None), ("continues", {"branch": "agent/x-1"}),
+                             ("after", ["first1"])):
             with self.subTest(field=field):
                 code, out, err = self.verify(dict(ran, **{field: value}))
                 self.assertEqual((code, out), (3, ""))
@@ -250,11 +269,38 @@ class RaTurnSignTest(unittest.TestCase):
                 self.assertIn("detached from its chat turn", err)
                 self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["reason"], "detached")
 
-    def test_an_old_stamp_expires(self):
+    def test_a_legacy_stamp_expires(self):
         job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
-        job["signed"] = signed.sign_job(KEY, job, None, self.now - signed.JOB_MAX_AGE - 1)
+        iat = self.now - signed.JOB_MAX_AGE - 1
+        job["signed"] = {"v": 1, "iat": iat, "sig": signed.mac(KEY, signed.JOB_DOMAIN, signed.job_text(job, iat))}
         with self.assertRaisesRegex(Refused, "expired"):
             signed.check_job(KEY, job, self.now, {})
+        job["signed"]["v"] = 2
+        with self.assertRaisesRegex(Refused, "doesn't match"):
+            signed.check_job(KEY, job, self.now, {})
+
+    def test_long_wait_can_run_once_after_its_dependency_merges(self):
+        job = dj.new_job("remote-agent", "Fix it", "", "claude", "main", after=["first1"])
+        code, out, _ = self.ra_turn(["sign", "job"], job)
+        self.assertEqual(code, 0)
+        job["signed"] = json.loads(out)
+        with mock.patch.object(dj.dev_job_gates, "load", return_value={}):
+            self.assertEqual(dj.startable([job], limit=1)[0], [])
+
+        self.now += 2 * self.rt.KEPT_MAX_AGE
+        other = dj.new_job("remote-agent", "Other job", "", "claude", "main")
+        self.assertEqual(self.ra_turn(["sign", "job"], other)[0], 0)
+        self.assertFalse(pathlib.Path(self.rt.KEPT_DIR, f"{job['id']}.json").exists())
+        prerequisite = {"id": "first1", "status": "done", "repo": "remote-agent", "pr_number": 193}
+        with mock.patch.object(dj.dev_job_gates, "load", return_value={"prs": {"remote-agent": {"193": "merged"}}}):
+            (eligible,), _ = dj.startable([job, prerequisite], limit=1)
+        jobs = "/system.slice/remote-agent-jobs.service"
+        self.assertEqual(self.ra_turn(["check", "job"], eligible, cgroup=jobs)[0], 0)
+        self.assertEqual(self.verify(dict(job, status="failed"))[0], 0)
+        self.now += 2 * self.rt.KEPT_MAX_AGE
+        code, _, err = self.ra_turn(["check", "job"], eligible, cgroup=jobs)
+        self.assertEqual(code, 3)
+        self.assertIn("already ran", err)
 
 
 class AgentSideTest(unittest.TestCase):
@@ -306,7 +352,7 @@ class AgentSideTest(unittest.TestCase):
         save.assert_not_called()
         with mock.patch.object(dj, "save_job") as save:
             dj.queue_job(job)
-        self.assertEqual(save.call_args[0][0]["signed"]["v"], 1)
+        self.assertEqual(save.call_args[0][0]["signed"]["v"], 2)
 
     def test_the_runner_skips_a_job_root_did_not_sign(self):
         job = dj.new_job("remote-agent", "Written straight into the queue", "", "claude", "main")
