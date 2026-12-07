@@ -229,6 +229,55 @@ class TestIsolation(Base):
         args = evalbox.jail(hide=[self.tmp, self.repo])
         self.assertEqual(args.count("--tmpfs"), 1)
         self.assertNotIn("--unshare-net", evalbox.jail(hide=[self.tmp]))
+        # A hidden file becomes an empty one; a file inside a hidden dir needs nothing more.
+        f = self.tmp / "key.json"
+        f.write_text("secret")
+        args = evalbox.jail(hide=[f])
+        self.assertEqual(args[args.index("/dev/null") - 1:args.index("/dev/null") + 2], ["--ro-bind", "/dev/null", str(f)])
+        self.assertNotIn("/dev/null", evalbox.jail(hide=[self.tmp, f]))
+
+    def test_hidden_dirs_cover_deployed_code_and_secrets(self):
+        hidden = {str(h) for h in coding.hidden_dirs(self.repo)}
+        for d in ("/usr/local/bin", "/usr/local/lib/remote-agent", "/etc/remote-agent", "/run/user", "/srv/agent", "/tmp",
+                  str(pathlib.Path.home()), str(self.repo.resolve())):
+            self.assertIn(d, hidden)
+        for d in coding.MUST_HIDE:  # each one there is under a hidden dir (/opt/* only exists on the host)
+            if not os.path.exists(d):
+                continue
+            self.assertTrue(any(d == h or d.startswith(h.rstrip("/") + "/") for h in hidden), d)
+
+    def box(self, name, claude_dir=None):
+        runtime = coding.build_runtime(self.tmp / "runtime")
+        traces = self.tmp / "traces"
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(traces), "RA_GATEWAY_CLIENT_FILE": ""}):
+            box = coding.CodingSandbox(self.tmp / ("box-" + name.replace(":", "-")), run.agent(name), self.case,
+                                       NOW, "UTC", runtime, claude_dir, real_bin=self.tmp / "nobin",
+                                       repo=self.repo).build()
+            return box, box.jail_args(), traces
+
+    def test_turn_jail_binds_only_what_the_agent_needs(self):
+        box, args, traces = self.box("claude", self.tmp / "claude")
+        binds = [args[i + 1] for i, a in enumerate(args) if a == "--bind"]
+        self.assertEqual(sorted(binds), sorted([str(box.root), str(traces / "turns"), str(traces / "tools"),
+                                                str(self.tmp / "claude")]))
+        self.assertNotIn(coding.GATEWAY_CLIENT, args)  # claude never sees the gateway key
+        _, args, _ = self.box("local:deepseek-pro")
+        ro = [args[i + 1] for i, a in enumerate(args) if a == "--ro-bind"]
+        if os.path.exists(coding.GATEWAY_CLIENT):
+            self.assertIn(coding.GATEWAY_CLIENT, ro)  # a gateway agent gets its key file back
+
+    def test_claude_hook_runs_from_the_runtime(self):
+        """The tool trace hook in the coding sandbox's settings.json points into the bound runtime, never the
+        runner's (hidden) clone."""
+        box, args, _ = self.box("claude", self.tmp / "claude")
+        settings = json.loads((self.tmp / "claude/settings.json").read_text())
+        cmds = [h["command"] for v in settings.get("hooks", {}).values() for m in v for h in m.get("hooks", [])]
+        self.assertTrue(cmds)
+        hook = str((box.ra_root / "providers/claude/tool_hook.py").resolve())
+        self.assertTrue(all(hook in c for c in cmds), cmds)
+        self.assertNotIn(str(ROOT), " ".join(cmds))
+        ro = [args[i + 1] for i, a in enumerate(args) if a == "--ro-bind"]
+        self.assertIn(str(box.ra_root.resolve()), ro)
 
 
 class TestScoring(Base):
@@ -268,6 +317,32 @@ class TestScoring(Base):
         # The agent's own test is replaced by the hidden one in the scored copy, never in its tree.
         self.assertIn("HIDDEN-MARKER", (self.tmp / "score/tree/tests/test_calc.py").read_text())
         self.assertNotIn("HIDDEN-MARKER", (self.tmp / "copy/tests/test_calc.py").read_text())
+
+    def test_overlay_never_follows_the_agents_symlinks(self):
+        dest, _ = self.agent_tree(True)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        shutil.rmtree(dest / "tests")
+        (dest / "tests").symlink_to(outside)
+        tree = coding.snapshot(dest, self.tmp / "snap")
+        coding.overlay(self.repo, self.case, tree)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((tree / "tests").is_symlink())
+        self.assertIn("HIDDEN-MARKER", (tree / "tests/test_calc.py").read_text())
+        # A hidden file the agent made a directory, or a link to a file outside, is replaced too.
+        tree2 = coding.snapshot(dest, self.tmp / "snap2")
+        (tree2 / "tests").unlink()
+        (tree2 / "tests/test_calc.py").mkdir(parents=True)
+        coding.overlay(self.repo, self.case, tree2)
+        self.assertTrue((tree2 / "tests/test_calc.py").is_file())
+        target = outside / "victim.py"
+        target.write_text("keep")
+        tree3 = coding.snapshot(dest, self.tmp / "snap3")
+        (tree3 / "tests").unlink()
+        (tree3 / "tests").mkdir()
+        (tree3 / "tests/test_calc.py").symlink_to(target)
+        coding.overlay(self.repo, self.case, tree3)
+        self.assertEqual(target.read_text(), "keep")
 
     def test_turn_error_fails_the_case(self):
         checks, _ = self.score(True, result={"error": "the turn took longer than the eval's timeout"})
@@ -356,6 +431,35 @@ class TestRealJail(Base):
         self.assertEqual(details["diff"]["code_lines"], 2)
 
 
+@unittest.skipUnless(os.path.exists(evalbox.SETPRIV) and evalbox.jail_works() is None,
+                     "needs setpriv and a working bwrap (user namespaces)")
+class TestJailVisibility(Base):
+    """selftest's probe: in a real jail, nothing of MUST_HIDE (deployed code, root tools, secrets) shows."""
+
+    def test_probe_finds_what_isnt_hidden(self):
+        deployed = self.tmp / "opt/remote-agent"
+        (deployed / "lib").mkdir(parents=True)
+        (deployed / "lib/answer.py").write_text("fixed = True\n")
+        key = self.tmp / "etc/key.json"
+        key.parent.mkdir()
+        key.write_text("{}")
+        with mock.patch.object(coding, "MUST_HIDE", (str(deployed), str(key))), \
+                mock.patch.object(coding, "hidden_dirs", return_value=[self.repo]):
+            self.assertEqual(set(coding.jail_visible(self.repo)) & {str(deployed), str(key)}, {str(deployed), str(key)})
+        with mock.patch.object(coding, "MUST_HIDE", (str(deployed), str(key))), \
+                mock.patch.object(coding, "hidden_dirs", return_value=[self.repo, self.tmp / "opt", key]):
+            self.assertNotIn(str(deployed), coding.jail_visible(self.repo))
+            self.assertNotIn(str(key), coding.jail_visible(self.repo))
+
+    def test_this_hosts_jail_hides_everything(self):
+        self.assertEqual(coding.jail_visible(self.repo), [])
+
+    def test_selftest_refuses_a_leaky_jail(self):
+        with mock.patch.object(coding, "jail_visible", return_value=["/opt/remote-agent"]), \
+                mock.patch.object(coding, "venv_dir", return_value=self.tmp):
+            self.assertIn("/opt/remote-agent", coding.selftest(self.repo))
+
+
 class TestRunner(Base):
     def setUp(self):
         super().setUp()
@@ -399,6 +503,27 @@ class TestRunner(Base):
         self.assertEqual((mine[0]["entry"], mine[0]["provider"], mine[0]["outcome"]), ("eval", "local", "ok"))
         self.assertNotIn("subtracted", json.dumps(mine[0]))
 
+    def test_score_dir_outside_the_sandbox(self):
+        def turn(box, trace_id, timeout_s):
+            (box.root / "score").mkdir()  # the agent could plant this; scoring must not trip on it
+            (box.copy / "src/calc.py").write_text(FIXED)
+            return {"reply": "", "error": None, "metrics": {}, "wall_ms": 1000, "calls": []}
+        runtime = coding.build_runtime(self.tmp / "run/runtime/host")
+        with mock.patch.object(coding, "REPO", self.repo), mock.patch.object(coding, "venv_dir", return_value=None):
+            row = run.run_coding_case(run.agent("claude"), self.case, self.tmp / "run", runtime, 45, turn, unjailed)
+        self.assertEqual(row["outcome"], "pass", row["checks"])
+        self.assertTrue((self.tmp / "run/score/claude/calc-add/tree/tests/test_calc.py").is_file())
+
+    def test_scoring_error_is_a_row_not_a_crash(self):
+        runtime = coding.build_runtime(self.tmp / "run/runtime/host")
+        with mock.patch.object(coding, "REPO", self.repo), mock.patch.object(coding, "venv_dir", return_value=None), \
+                mock.patch.object(coding, "score", side_effect=OSError("special file")):
+            row = run.run_coding_case(run.agent("local:deepseek-pro"), self.case, self.tmp / "run", runtime, 45,
+                                      self.fake_turn(True), unjailed)
+        self.assertEqual(row["outcome"], "error")
+        self.assertEqual(row["error"], "scoring failed (OSError)")
+        self.assertEqual(row["diff"]["lines"], 0)
+
     def test_fail_when_unfixed(self):
         row = self.run_case(False)
         self.assertEqual(row["outcome"], "fail")
@@ -431,10 +556,13 @@ class TestRunner(Base):
                  "tests": {"hidden": {"ran": 2, "failed": 1}}}]
         cases = self.tmp / "cases.json"
         cases.write_text(json.dumps({"version": 1, "cases": [self.case]}))
+        written, orig_write = [], run.write_run
         with mock.patch.object(coding, "selftest", return_value=None), \
                 mock.patch.object(coding, "history", return_value=[]), \
                 mock.patch.object(run, "readiness", return_value=None), \
                 mock.patch.object(run, "run_coding_case", side_effect=rows) as rc, \
+                mock.patch.object(run, "write_run", side_effect=lambda d, m, r, partial=False: (
+                    written.append((len(r), m, partial)), orig_write(d, m, r, partial))), \
                 mock.patch.object(run, "gateway_usage", return_value={"t_" + "8" * 16: {
                     "calls": 12, "input_tokens": 90000, "output_tokens": 4000, "cost_usd": 0.031, "errors": 0}}), \
                 mock.patch("builtins.print"):
@@ -442,6 +570,8 @@ class TestRunner(Base):
                              "--agents", "local:deepseek-pro,claude", "--out", str(out)])
         self.assertEqual(code, 0)
         self.assertEqual(rc.call_count, 2)
+        self.assertEqual(len(written), 3)  # after each case (partial), then the final one
+        self.assertEqual([w[2] for w in written], [True, True, False])
         self.assertEqual(rc.call_args[0][4], coding.TURN_TIMEOUT_MIN)
         lines = (out / "results.jsonl").read_text().splitlines()
         meta = json.loads(lines[0])["meta"]

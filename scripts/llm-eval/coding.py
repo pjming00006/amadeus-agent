@@ -10,14 +10,17 @@ lib/prompts/dev-job-rules.md plus coding-rules.md), and the PR's own tests decid
 Isolation, on top of evalbox.py's (stubs, no sudo, no AWS credentials, no chat ids):
   - the repo copy is the parent's tree in a brand-new git repo: one commit, no remote, no history, so neither
     the merge, the PR head nor any hidden test blob is reachable (leaks() checks each case before its turn);
-  - provider_chat runs in a bwrap jail (evalbox.jail): the owner's home, /srv/agent, the runner's clone and
-    /tmp are empty there; only the turn's sandbox, the trace dir, the venv, the real CLI binaries, the eval's
-    Claude login (claude only) and a minimal provider runtime (RUNTIME_FILES, never a file the case's PR
-    changed) are bound back. The runner's host/ would hold the answer, so it isn't;
+  - provider_chat runs in a bwrap jail (evalbox.jail): the owner's home, /srv/agent, the runner's clone, the
+    deployed code and root tools (/opt/*, /usr/local/{bin,sbin,lib/remote-agent}: the merged answers),
+    /etc/remote-agent, /run/user and /tmp are empty there (hidden_dirs; selftest checks it in a real jail); only the turn's sandbox, the
+    trace dir's turns/ and tools/, the venv, the real CLI binaries, the eval's Claude login (claude only), the
+    gateway client file (gateway agents only) and a minimal provider runtime (RUNTIME_FILES, never a file the
+    case's PR changed) are bound back. The runner's host/ would hold the answer, so it isn't;
   - Codex's own sandbox gets no network (a wrapper flips sandbox_workspace_write.network_access); Codex itself
     still reaches the model gateway on 127.0.0.1. Claude's shell keeps the network (Claude Code needs
     api.anthropic.com from the same process); its WebFetch/WebSearch and `git push` are denied, and there is no
-    remote or credential to push with;
+    remote or credential to push with. Its shell could still reach the instance metadata address (the host
+    role's credentials): a known gap, docs/architecture/llm-eval.md "Coding track";
   - tests and the diff count run on a copy of the agent's tree in a jail without any network.
 """
 
@@ -52,6 +55,12 @@ CASE_ID = re.compile(r"[a-z0-9][a-z0-9-]{1,60}")
 TEST_FILE = re.compile(r"tests/test_[A-Za-z0-9_]+\.py")
 TURN_TIMEOUT_MIN = 45
 TEST_TIMEOUT_S = 900
+GATEWAY_CLIENT = "/etc/remote-agent/model-gateway.json"
+# Must look empty in every jail (selftest): the deployed bundle and its rollbacks, the installed root tools and
+# their shared code (all hold the merged answers), host secrets, the runner's state.
+MUST_HIDE = ("/opt/remote-agent", "/opt/remote-agent.old", "/opt/remote-agent.bad", "/usr/local/bin",
+             "/usr/local/lib/remote-agent", "/etc/remote-agent", "/srv/agent", "/run/user")
+TRACE_KINDS = ("turns", "tools")  # what provider_chat writes (tool hooks / tracers); never models/ (the cost)
 # What provider_chat needs from host/ (provider.sh files, their helpers, the tool tracers and what they import).
 # Nothing else of the runner's host/ goes into the jail: its current code is the answer to most cases.
 RUNTIME_FILES = (
@@ -256,8 +265,36 @@ def venv_dir(repo=REPO):
 
 def hidden_dirs(repo=REPO):
     """Emptied in the jail: the owner's home (clones, worktrees, logins, memory), /srv/agent (mail, secrets,
-    activity), other homes, /tmp, and the runner's clone wherever it is."""
-    return [pathlib.Path.home(), "/srv/agent", "/home", "/root", "/tmp", pathlib.Path(repo).resolve()]
+    activity, traces), other homes, the deployed code and installed root tools (everything in /opt,
+    /usr/local's bin, sbin and lib/remote-agent: today's code is the answer to every case), /etc/remote-agent (gateway key, tokens), /run/user (a user bus would run
+    commands outside the jail), /tmp, /var/tmp, and the runner's clone wherever it is."""
+    # Each one emptied in place (not its parent), so paths the repo's tests look for still exist, as on the host.
+    opt = sorted(str(d) for d in pathlib.Path("/opt").glob("*") if d.is_dir())
+    return [pathlib.Path.home(), "/srv/agent", "/home", "/root", *opt, "/usr/local/bin", "/usr/local/sbin",
+            "/usr/local/lib/remote-agent", "/etc/remote-agent", "/run/user", "/tmp", "/var/tmp",
+            pathlib.Path(repo).resolve()]
+
+
+# A path shows content: a non-empty regular file, or a directory with entries.
+PROBE = ('for p; do if { [ -f "$p" ] && [ -s "$p" ]; } || { [ -d "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; }; '
+         'then echo "$p"; fi; done')
+
+
+def jail_visible(repo=REPO, run=subprocess.run):
+    """MUST_HIDE paths (and the runner's clone, the owner's home) that still show content in a jail built
+    from hidden_dirs -> list, or None when the probe couldn't run."""
+    probes = [p for p in (*MUST_HIDE, str(pathlib.Path.home()), str(pathlib.Path(repo).resolve()))
+              if os.path.exists(p)]
+    if not probes:
+        return []
+    try:
+        p = run([evalbox.SETPRIV, "--no-new-privs", *evalbox.jail(hide=hidden_dirs(repo), net=False),
+                 "/bin/sh", "-c", PROBE, "_", *probes], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    return [ln for ln in (p.stdout or "").splitlines() if ln]
 
 
 # ---- the sandbox ---------------------------------------------------------------------------------
@@ -327,10 +364,17 @@ class CodingSandbox(evalbox.Sandbox):
         return e
 
     def jail_args(self):
-        rw = [self.root, tracing.base_dir()]
+        rw = [self.root]
+        for kind in TRACE_KINDS:  # only what the tool tracers write: models/ (cost figures) stays out of reach
+            d = tracing.base_dir() / kind
+            d.mkdir(parents=True, exist_ok=True)
+            rw.append(d)
         if self.agent.provider == "claude" and self.claude_dir:
             rw.append(self.account_dir())
-        ro = [self.ra_root, self.venv, os.environ.get("RA_GATEWAY_CLIENT_FILE")]
+        # The runtime at its own path and resolved (the Claude hook command in settings.json uses the latter).
+        ro = [self.ra_root, self.ra_root.resolve(), self.venv]
+        if getattr(self.agent, "alias", None):  # a gateway agent: its key file, no one else's
+            ro.append(os.environ.get("RA_GATEWAY_CLIENT_FILE") or GATEWAY_CLIENT)
         ro += [evalbox.real_cli(n, self.real_bin) for n in evalbox.REAL_CLIS]
         return evalbox.jail(rw=rw, ro=[r for r in ro if r], hide=hidden_dirs(self.repo))
 
@@ -397,13 +441,31 @@ def run_tests(tree, mods, scratch, venv=None, repo=REPO, timeout_s=TEST_TIMEOUT_
     return res
 
 
+def real_dir(tree, rel):
+    """tree/rel as a real directory inside tree: any component the agent made a symlink or a file becomes an
+    empty directory, so nothing written below it can land outside tree. -> the path."""
+    d = pathlib.Path(tree)
+    for part in pathlib.PurePosixPath(rel).parts:
+        d = d / part
+        if d.is_symlink() or (d.exists() and not d.is_dir()):
+            d.unlink()
+        d.mkdir(exist_ok=True)
+    return d
+
+
 def overlay(repo, case, tree):
-    """The merged versions of the hidden test files into tree."""
+    """The merged versions of the hidden test files into tree (the agent's snapshot: its symlinks are never
+    followed)."""
+    tree = pathlib.Path(tree)
     for path in case["hidden"]:
-        f = pathlib.Path(tree) / path
-        f.parent.mkdir(parents=True, exist_ok=True)
-        if f.is_symlink():
+        parent = real_dir(tree, pathlib.PurePosixPath(path).parent)
+        f = parent / pathlib.PurePosixPath(path).name
+        if f.is_symlink() or f.is_file():
             f.unlink()
+        elif f.exists():
+            shutil.rmtree(f)
+        if not f.parent.resolve().is_relative_to(tree.resolve()):
+            raise RuntimeError(f"{path} would be written outside the scoring tree")
         f.write_bytes(hidden_content(repo, case, path))
 
 
@@ -542,4 +604,9 @@ def selftest(repo=REPO, run=subprocess.run):
         return "git isn't installed"
     if not venv_dir(repo):
         return f"no venv at {pathlib.Path(repo) / '.venv'} (make dev)"
+    visible = jail_visible(repo, run)
+    if visible is None:
+        return "the jail's visibility probe didn't run"
+    if visible:
+        return f"the jail still shows {', '.join(visible[:5])}"
     return None

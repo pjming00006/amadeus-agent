@@ -206,7 +206,9 @@ class Sandbox:
                         "permissions": {"deny": ["Bash(/usr/bin/sudo:*)", "Bash(/usr/local/bin/*)",
                                                  "Bash(~/.local/bin/*)"]}}
             (d / "settings.json").write_text(json.dumps(settings, indent=1))
-            hook = HOST / "providers/claude/tool_hook.py"  # the tool trace hooks, as provider_install adds them
+            # The tool trace hooks, as provider_install adds them, from this sandbox's host/ (the coding track's
+            # runtime copy: the runner's clone is hidden in its jail, and a hook there would silently never run).
+            hook = self.ra_root / "providers/claude/tool_hook.py"
             subprocess.run([sys.executable, "-I", str(hook), "install", str(d / "settings.json")],
                            capture_output=True, check=False)
         else:
@@ -365,17 +367,22 @@ BWRAP = "/usr/bin/bwrap"
 
 def jail(rw=(), ro=(), hide=(), net=True):
     """bwrap's arguments (ending in "--") for a mount namespace that sees the host read-only, minus `hide`
-    (each replaced by an empty tmpfs: the owner's home, /srv/agent, the runner's clone, /tmp), plus `rw` and
-    `ro` bound back at the same paths. net=False: no network at all (own network namespace). Used by the
-    coding track (coding.py), whose turns and test runs must not see the real clone, its future commits or
-    anything else of the owner's. Paths that don't exist are left out."""
-    hide = sorted({str(pathlib.Path(h)) for h in hide if os.path.isdir(h)})
-    hide = [h for h in hide if not any(h != o and h.startswith(o.rstrip("/") + "/") for o in hide)]
+    (a directory becomes an empty tmpfs: the owner's home, /srv/agent, the runner's clone, /opt, /usr/local,
+    /tmp...; a file becomes an empty one), plus `rw` and `ro` bound back at the same paths. net=False: no
+    network at all (own network namespace). Used by the coding track (coding.py), whose turns and test runs
+    must not see the real clone, the deployed code (its future commits) or anything else of the owner's.
+    Paths that don't exist are left out."""
+    dirs = sorted({str(pathlib.Path(h)) for h in hide if os.path.isdir(h)})
+    dirs = [h for h in dirs if not any(h != o and h.startswith(o.rstrip("/") + "/") for o in dirs)]
+    files = sorted({str(pathlib.Path(h)) for h in hide if os.path.isfile(h)
+                    and not any(str(h).startswith(o.rstrip("/") + "/") for o in dirs)})
     args = [BWRAP, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     if not net:
         args.append("--unshare-net")
-    for h in hide:
+    for h in dirs:
         args += ["--tmpfs", h]
+    for h in files:
+        args += ["--ro-bind", "/dev/null", h]
     for flag, paths in (("--ro-bind", ro), ("--bind", rw)):
         for d in paths:
             if d and os.path.exists(d):
