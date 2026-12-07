@@ -3,23 +3,23 @@
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Generic, Literal, Protocol, TypeVar
-import types
 
 import accounts
 import host_config
 from chat import chat_turn
 
-ROOT = host_config.RA_ROOT
 PROVIDERS = ("claude", "codex", "deepseek", "local")
 T = TypeVar("T")
 Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 AliasSource = Literal["conversation", "destination", "provider_default", "host_setting", "unknown", "cli_managed"]
 Tool = Literal["shell", "read_files", "image_input", "document_input"]
+GatewaySetup = Literal["configured", "setup_required", "unavailable", "unknown"]
+Binding = Literal["login", "gateway", "unsupported", "unknown"]
 
 
 @dataclass(frozen=True)
 class Reading(Generic[T]):
-    status: Literal["known", "unknown", "unset", "unsupported"]
+    status: Literal["known", "unknown", "unset", "unsupported", "unavailable"]
     source: str
     value: T | None = None
 
@@ -35,6 +35,7 @@ class Domain(Generic[T]):
     choices: tuple[T, ...] = ()
     minimum: int | None = None
     maximum: int | None = None
+    multiple_of: int | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class Setting(Generic[T]):
     provider_default: Reading[T]
     runtime_override: Reading[T]
     effective: Reading[T]
+    host_policy: Domain[T] | None = None
 
 
 def native(domain: Domain[T]) -> Setting[T]:
@@ -63,7 +65,7 @@ class RunSettings:
 
 @dataclass(frozen=True)
 class Destination:
-    """Read projection of an existing selection. ID is absent if its alias cannot be resolved."""
+    """A fixed tuple. An unresolved or unsupported selection has no built-in ID."""
 
     id: str | None
     provider: str
@@ -76,9 +78,12 @@ class Report:
     destination: Destination
     selectable_logins: tuple[str, ...]
     alias_source: AliasSource
+    observed_model_alias: str | None
+    binding: Binding
     model_context_limit_tokens: Reading[int]
     settings: RunSettings
     available_tools: Reading[tuple[Tool, ...]]
+    gateway_setup: Reading[GatewaySetup] | None = None
     tool_inventory: Reading[tuple[Tool, ...]] = field(
         default=Reading("unknown", "Run-specific permissions, plugins and MCP servers"))
     installed_cli: Reading[str] = field(
@@ -91,7 +96,7 @@ class Adapter(Protocol):
     alias_ids: dict[str, str]
 
     def describe(self, destination: Destination, cfg: dict) -> tuple[
-        Reading[int], RunSettings, Reading[tuple[Tool, ...]]
+        Reading[int], RunSettings, Reading[tuple[Tool, ...]], Reading[GatewaySetup] | None,
     ]: ...
 
 
@@ -100,9 +105,9 @@ def adapter(provider: str) -> Adapter:
     """Load the bundle's provider adapter, following the usage.py provider convention."""
     if provider not in PROVIDERS:
         raise ValueError("Unknown provider")
-    path = ROOT / "providers" / provider / "capabilities.py"
-    module = types.ModuleType(f"ra_capabilities_{provider}")
-    exec(compile(path.read_text(), str(path), "exec"), module.__dict__)  # noqa: S102
+    module = accounts.load_provider_module(provider, "capabilities")
+    if module is None:
+        raise FileNotFoundError(f"Capability adapter missing for {provider}")
     return module.ADAPTER
 
 
@@ -110,72 +115,89 @@ def selectable_logins(provider: str) -> tuple[str, ...]:
     return tuple(adapter(provider).login_ids) if provider in PROVIDERS else ()
 
 
-def all_destinations(cfg: dict) -> list[Destination]:
+def all_destinations() -> list[Destination]:
     result = []
     for provider in PROVIDERS:
         a = adapter(provider)
         if a.login_ids:
             result.extend(Destination(id_, provider, account, None) for account, id_ in a.login_ids.items())
-        elif provider == "local":
-            result.append(local_destination(cfg))
+            result.extend(Destination(f"{id_}-{alias_id}", provider, account, alias)
+                          for account, id_ in a.login_ids.items() for alias, alias_id in a.alias_ids.items())
         else:
             result.extend(Destination(id_, provider, None, alias) for alias, id_ in a.alias_ids.items())
     return result
 
 
-def local_destination(cfg: dict) -> Destination:
-    # This is one built-in destination with a host-configured alias. Keep the ID when the alias is unknown.
-    raw = host_config.settings(cfg).get("local_model_alias")
-    value = "local-qwen" if raw in (None, False, "") else raw
-    alias = value if isinstance(value, str) and value in adapter("local").alias_ids else None
-    return Destination("local", "local", None, alias)
+def host_model(cfg: dict, key: str) -> tuple[object, bool]:
+    raw = host_config.settings(cfg).get(key)
+    return raw, raw is not None and raw is not False and raw != ""
 
 
 def selected(provider: str, account: str | None, model: str | None, cfg: dict) -> Report:
-    """Project the actual selection. A gateway account is absent even with a legacy sentinel."""
+    """Project the main-based selection. Only a legacy personal sentinel maps to the gateway binding."""
     if provider not in PROVIDERS:
         # No arbitrary provider, account or model strings are echoed.
         return describe(Destination(None, "unknown", None, None), cfg, "unknown")
     a = adapter(provider)
     if a.login_ids:
         binding = accounts.pick(provider, account)
-        return describe(Destination(a.login_ids.get(binding), provider, binding, None), cfg, "cli_managed")
+        base_id = a.login_ids.get(binding)
+        if provider == "codex":
+            raw, explicit = host_model(cfg, "codex_model")
+            if explicit:
+                alias = raw if isinstance(raw, str) and raw in a.alias_ids else None
+                id_ = f"{base_id}-{a.alias_ids[alias]}" if base_id and alias else None
+                return describe(Destination(id_, provider, binding, alias), cfg, "host_setting")
+        return describe(Destination(base_id, provider, binding, None), cfg, "cli_managed")
 
+    raw, explicit = host_model(cfg, f"{provider}_model_alias")
+    own = None
     if provider == "local":
-        d = local_destination(cfg)
-        setting = host_config.settings(cfg).get("local_model_alias")
-        source = "provider_default" if setting in (None, False, "") else "host_setting"
-        return describe(d, cfg, source if d.alias else "unknown")
+        raw = raw if explicit else "local-qwen"
+    else:
+        from chat import chat_selection
 
-    from chat import chat_selection
-
-    own = chat_selection.model_env(provider, model)
-    alias = own or chat_selection.default_model(provider, cfg=cfg)
-    setting = host_config.settings(cfg).get("deepseek_model_alias")
-    source = "conversation" if own else "host_setting" if setting not in (None, False, "") else "provider_default"
-    id_ = a.alias_ids.get(alias)
-    return describe(Destination(id_, provider, None, alias if id_ else None), cfg, source if id_ else "unknown")
+        own = chat_selection.model_env(provider, model)
+        raw = own or (raw if explicit else chat_selection.default_model(provider, cfg=cfg))
+    source = "conversation" if own else "host_setting" if explicit else "provider_default"
+    alias = raw if isinstance(raw, str) and raw in a.alias_ids else None
+    binding = account if account in accounts.ACCOUNTS and account != accounts.DEFAULT else None
+    id_ = a.alias_ids.get(alias) if binding is None else None
+    return describe(Destination(id_, provider, binding, alias), cfg, source)
 
 
 def describe(destination: Destination, cfg: dict, alias_source: AliasSource | None = None) -> Report:
     """Inspect a resolved, trusted destination. Future profile references can supply their own IDs."""
     provider = destination.provider
+    logins = selectable_logins(provider)
+    observed_alias = destination.alias
+    setup = None
     if provider in PROVIDERS:
-        limit, settings, tools = adapter(provider).describe(destination, cfg)
+        limit, settings, tools, setup = adapter(provider).describe(destination, cfg)
+        binding = ("login" if destination.account in logins else "gateway" if not logins and
+                   destination.account is None else "unsupported")
     else:
+        binding = "unknown"
         limit = tools = Reading("unknown", "No capability adapter")
         setting = native(Domain("unverified", "No capability adapter"))
         settings = RunSettings(setting, setting, setting, setting, setting, bridge_timeout())
     if alias_source is None:
         alias_source = "destination" if destination.alias else "cli_managed" if destination.account else "unknown"
-    return Report(destination, selectable_logins(provider), alias_source, limit, settings, tools)
+        if provider == "codex" and destination.alias is None:
+            raw, explicit = host_model(cfg, "codex_model")
+            if explicit:
+                alias_source = "host_setting"
+                if isinstance(raw, str) and raw in adapter(provider).alias_ids:
+                    observed_alias = raw
+    return Report(destination, logins, alias_source, observed_alias, binding, limit, settings, tools, setup)
 
 
 BRIDGE_DEADLINE = "Telegram bridge turn deadline"
+BRIDGE_TIMEOUT_POLICY = Domain[int]("supported", BRIDGE_DEADLINE, maximum=chat_turn.RUN_TIMEOUT)
 
 
 def bridge_timeout() -> Setting[int]:
     return Setting(Domain("unsupported", BRIDGE_DEADLINE),
                    Reading("unset", "No provider turn deadline"),
                    Reading("unset", "No provider turn deadline"),
-                   known(chat_turn.RUN_TIMEOUT, BRIDGE_DEADLINE))
+                   known(chat_turn.RUN_TIMEOUT, BRIDGE_DEADLINE), BRIDGE_TIMEOUT_POLICY)

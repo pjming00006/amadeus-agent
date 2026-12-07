@@ -22,6 +22,7 @@ class Claude:
                 turn_timeout_seconds=bridge_timeout(),
             ),
             known(("shell", "read_files", "image_input", "document_input"), "providers/claude/provider.sh"),
+            None,
         )
 
 

@@ -33,7 +33,7 @@ import re
 
 import accounts  # same directory
 import host_config  # same directory
-from chat import telegram_files
+from chat import capability_card, telegram_files
 
 NEW_USAGE = "Usage: /new [agent [model]] [main|alt] [message], e.g. /new claude work, /new deepseek pro"
 MODELS_RE = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]*)"\s*$', re.M)
@@ -199,28 +199,44 @@ def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
     """/agent. features: {agent: set}. checker(agent, account) -> logged in (seconds each:
     run in parallel, and the bridge answers /agent on its own thread)."""
     # Capability adapters declare selectable logins. Account directories are an implementation detail.
-    from model_capabilities import selectable_logins
+    from model_capabilities import PROVIDERS, selectable_logins, selected
 
     checker = checker or logged_in_checker
     agent, account = chat_agent(chat, default), chat_account(chat, default)
+    cfg = host_config.load()
+    gateways = {a: selected(a, account if a == agent else None, chat_model(chat, a) if a == agent else None, cfg)
+                for a in agents if a in PROVIDERS and not selectable_logins(a)}
     logins = {a: selectable_logins(a) for a in agents}
-    pairs = [(a, acct) for a in agents for acct in (logins[a] or (accounts.DEFAULT,))]
+    pairs = [(a, acct) for a in agents if a not in gateways for acct in (logins[a] or accounts.accounts_of(a))]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
         state = dict(zip(pairs, pool.map(lambda pa: checker(*pa), pairs)))
-    model = model_label(agent, chat_model(chat, agent))
+    if agent in gateways:
+        report = gateways[agent]
+        model = report.observed_model_alias or "Unknown"
+        if report.observed_model_alias and report.alias_source != "conversation":
+            model += " (default)"
+    elif agent == "codex":
+        report = selected(agent, account, None, cfg)
+        model = capability_card.model_value(report)
+    else:
+        model = model_label(agent, chat_model(chat, agent), cfg=cfg)
     label = accounts.label(agent, account) if selectable_logins(agent) else agent
     lines = ["🤖 Agents", f"Agent: {label}", *([f"Model: {model}"] if model else []),
              f"Conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
              f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)", "",
              "Availability (▶ = this chat):"]
     for a in agents:
-        if not logins[a]:
+        if a in gateways:
             marker = "▶ " if a == agent else ""
-            lines.append(f"{a}: {marker}{'ready' if state[(a, accounts.DEFAULT)] else 'unavailable'}")
+            report = gateways[a]
+            setup = capability_card.setup_value(report).lower()
+            if report.binding == "unsupported":
+                setup = "stored login binding is unsupported"
+            lines.append(f"{a}: {marker}{setup}")
             continue
         parts = [f"{'▶ ' if (a, acct) == (agent, account) else ''}{acct} "
                  f"({'logged in' if state[(a, acct)] else 'not logged in'})"
-                 for acct in logins[a]]
+                 for acct in (logins[a] or accounts.accounts_of(a))]
         lines.append(f"{a}: " + " · ".join(parts))
     lines += ["", telegram_files.feature_table(agents, agent, features), "",
               "Switch: /new <agent> <main|alt> (either, or both)."]

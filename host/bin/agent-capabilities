@@ -19,7 +19,7 @@ def main():
     parser.add_argument("destination", nargs="?", help="Built-in destination ID. Omit to list all.")
     args = parser.parse_args()
     cfg = host_config.load()
-    destinations = caps.all_destinations(cfg)
+    destinations = caps.all_destinations()
     if args.destination:
         destinations = [d for d in destinations if d.id == args.destination]
         if not destinations:

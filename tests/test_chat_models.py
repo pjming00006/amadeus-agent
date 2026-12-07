@@ -207,7 +207,7 @@ class BridgeModelTest(BridgeBase):
                 expected = f"Model: Invalid default alias {alias!r}"
                 self.assertIn(expected, self.notices()[-1].splitlines())
                 status = tb.agent_report(self.state["1"], AGENTS, {}, checker=lambda a, acct: True)
-                self.assertIn(expected, status.splitlines())
+                self.assertIn("Model: Unknown", status.splitlines())
                 self.assertNotIn("model", self.state["1"])
 
     def test_bare_new_keeps_the_model(self):
