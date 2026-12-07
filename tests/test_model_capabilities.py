@@ -133,6 +133,16 @@ class CliTest(unittest.TestCase):
         self.assertIn("agent-capabilities: error: unknown destination", error)
         self.assertEqual(trace.args[-2:], ("refused", "unknown_destination"))
 
+    def test_report_failure_is_traced_without_exposing_exception_text(self):
+        for module, function in ((caps, "describe"), (json, "dumps")):
+            with self.subTest(function=function), mock.patch.object(
+                module, function, side_effect=ValueError(SENSITIVE)
+            ):
+                code, text, error, trace = self.invoke("deepseek-pro")
+                self.assertEqual((code, text), (1, ""))
+                self.assertEqual(error, "agent-capabilities: could not generate the report\n")
+                self.assertEqual(trace, mock.call("agent-capabilities", "capabilities.read", "error", "report_failed"))
+
 
 class TelegramTest(BridgeBase):
     def setUp(self):
@@ -170,23 +180,27 @@ class TelegramTest(BridgeBase):
         self.assertEqual(event["meta"], {"destination": destination})
         self.assertEqual(support.LAMBDA_ACTIVITY[-1]["details"]["trace_id"], trace_id)
 
-    def test_no_chain_checks_both_deepseek_aliases_from_claude(self):
-        self.use_config({"deepseek_model_alias": "deepseek-flash"})
+    def test_no_chain_checks_local_and_both_deepseek_aliases_from_claude(self):
+        self.use_config({"deepseek_model_alias": "deepseek-flash", "local_model_alias": "local-qwen"})
         self.dispatch("/new claude", chat=42)
-        client = {"aliases": {"deepseek-flash": None, "deepseek-pro": None},
+        client = {"aliases": dict.fromkeys(("deepseek-flash", "deepseek-pro", "local-qwen")),
                   "api_key": SENSITIVE, "base_url": SENSITIVE}
         with mock.patch.object(model_gateway, "client", return_value=client), \
-                mock.patch.object(tb.accounts, "logged_in", side_effect=lambda *a, **kw:
-                                  kw.get("model") != "deepseek-flash") as check, \
+                mock.patch.object(tb, "chat_agents", return_value=["claude", "codex", "deepseek", "local"]), \
+                mock.patch.object(tb.job_routes, "ui_chain", return_value=None), \
+                mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, account, model=None:
+                                  agent != "local" and model != "deepseek-flash") as check, \
                 mock.patch.object(tb, "agent_features", return_value=set()), \
                 mock.patch("chat.bridge_controls.threading", SimpleNamespace(
                     Thread=lambda target, args, **_: mock.Mock(start=lambda: target(*args)))):
             self.dispatch("/agent", chat=42)
         check.assert_any_call("deepseek", "main", model="deepseek-flash")
         check.assert_any_call("deepseek", "main", model="deepseek-pro")
+        check.assert_any_call("local", "main")
         text = self.tg.texts()[-1]
         self.assertIn("claude: ▶ main (logged in)", text)
         self.assertIn("deepseek: configured\n  DeepSeek Flash · unavailable\n  DeepSeek Pro · ready", text)
+        self.assertIn("local: configured · unavailable", text)
 
     def test_manual_launch_keeps_saved_gateway_directory_and_new_bindings(self):
         for dirname in (".codex-deepseek-alt", ".claude-alt", ".codex-alt"):
@@ -301,6 +315,34 @@ class TelegramTest(BridgeBase):
         self.assertEqual((event["provider"], event["model"], event["fallback"]), ("deepseek", "deepseek-pro", True))
         self.assert_read(self.tap(self.agent_card()), "deepseek-pro")
         self.assertIn("Account: Gateway binding", self.tg.texts()[-1])
+
+    def test_saved_gateway_work_falls_back_to_claude_work_with_context(self):
+        self.state["42"] = {
+            "agent": "deepseek", "account": "alt", "session": "saved-session",
+            "history": [{"role": "user", "text": "Earlier Work message"}],
+            "previous_summary": "Work conversation summary",
+        }
+        gateway_result = json.dumps({"error": "Gateway offline", "unavailable": "Gateway offline"})
+        claude_result = json.dumps({"session_id": "claude-alt-session", "text": "Work reply"})
+
+        with mock.patch.object(tb, "fallback_agents", return_value=["claude"]), \
+                mock.patch.object(tb, "logged_in", return_value=True) as ready, \
+                mock.patch.object(tb, "run_agent", REAL_RUN_AGENT), \
+                mock.patch.object(tb.accounts, "start_chat", side_effect=lambda *a, **kw:
+                                  SimpleNamespace(returncode=0)) as launch, \
+                mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(tb.turn_record, "kill_strays"), \
+                mock.patch.object(tb, "collect", side_effect=[(gateway_result, "", False),
+                                                              (claude_result, "", False)]) as collect:
+            self.dispatch("Unanswered Work message", chat=42)
+
+        ready.assert_called_once_with("claude", "alt")
+        self.assertEqual([call.args[:3] for call in launch.call_args_list],
+                         [("deepseek", "alt", "saved-session"), ("claude", "alt", None)])
+        prompt = collect.call_args.args[1]
+        for text in ("Earlier Work message", "Work conversation summary", "Unanswered Work message"):
+            self.assertIn(text, prompt)
+        self.assertEqual(self.state["42"]["account"], "alt")
 
     def test_unknown_alias_and_disallowed_or_mislabeled_taps(self):
         self.use_config({"deepseek_model_alias": SENSITIVE})
