@@ -217,7 +217,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["resumed"] = bool(session)
     started = time.monotonic()
     trace.pop("execution", None)
-    if task_kind == "task":
+    if task_kind == "task" or destination is not None:
         account, model, refused = task_execution.begin(trace, caller, agent, account, model, destination,
                                                        RUN_TIMEOUT, execution_defaults, RA_ROOT)
         if refused:

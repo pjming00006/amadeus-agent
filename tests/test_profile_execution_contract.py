@@ -93,24 +93,23 @@ class ProfileContractTest(unittest.TestCase):
                          self.identity(first, {"turn_timeout_seconds": 190})[0])
 
     def test_attempt_producer_records_config_and_attempt_identity(self):
-        from chat import chat_selection, task_execution
+        from chat import task_execution
+        from gateway import model_gateway
 
         trace = {"trace_id": "a" * 32, "task_id": "t", "preferences": {"turn_timeout_seconds": 45}}
         attempts = []
-        provider_meta = mock.Mock(stdout="deepseek-pro\n900\nmodel_context_window=4096\n"
-                                         "model_auto_compact_token_limit=2730\n")
-        with mock.patch.object(task_execution.accounts, "env", return_value={}), \
-                mock.patch.object(task_execution.subprocess, "run", return_value=provider_meta), \
+        client = {"base_url": "http://localhost", "api_key": "fake", "aliases": {"deepseek-pro": None},
+                  "context_windows": {"deepseek-pro": 4096}}
+        with mock.patch.object(model_gateway, "client", return_value=client), \
                 mock.patch.object(host_config, "load", return_value={}):
             for profile in (self.first, self.second):
                 dest = self.registry[self.destinations.Ref(profile.id)]
                 opts = named_profiles.launch_args(self.catalog, dest)
-                account, alias = task_execution.launch_target(dest.agent, "alt", None, dest,
-                                                               True, chat_selection, job_routes.RA_ROOT)
+                account, alias, refused = task_execution.begin(trace, None, dest.agent, "alt", None,
+                                                               opts["destination"], 180, opts["execution_defaults"],
+                                                               job_routes.RA_ROOT)
                 self.assertIsNone(account)
                 self.assertEqual(alias, "deepseek-pro")
-                refused = task_execution.begin(trace, None, dest.agent, account, alias, 180,
-                                               opts["destination"], opts["execution_defaults"], job_routes.RA_ROOT)
                 self.assertIsNone(refused)
                 attempts.append(trace["execution"])
         self.assertEqual([a["destination_id"] for a in attempts], [self.first.id, self.second.id])

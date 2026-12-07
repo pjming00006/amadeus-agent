@@ -216,7 +216,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
              "attachments": 1 if stalled.get("need") or images else 0}
     turn.conv_id = (state.get(key) or {}).get("conv_id")
     prompt = with_summary(handoff_prompt(prev, history, last), summary)
-    options = {"destination": target, "model": model} if target and (old_profile or account is None) else {}
+    options = {"destination": target, "model": model} if target and old_profile else {}
     session, reply, limit = tb.run_with_typing(tg, agent, None, prompt, msg, turn, images, account, trace, **options)
     conv = None
 

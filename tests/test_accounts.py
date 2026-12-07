@@ -427,7 +427,7 @@ class BridgeAccountTest(TempHome):
         with mock.patch.object(accounts, "logged_in", return_value=True), mock.patch.object(tb, "run_agent", run):
             self.run_tasks(task, agents=("claude", "codex", "deepseek"))
         self.assertEqual(called, [("claude", "alt", None, "followup"),
-                                  ("deepseek", "main", "deepseek-pro", "followup")])
+                                  ("deepseek", None, "deepseek-pro", "followup")])
         self.assertIn("Ran on DeepSeek Pro", self.tg.texts()[-1])
         events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("task_id") == "f239"]
         self.assertEqual([(e["outcome"], e["meta"]["candidate"]) for e in events],

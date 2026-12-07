@@ -87,7 +87,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         reports = {d["destination"]["id"]: d for d in json.loads(text)}
         self.assertEqual(set(reports), {"claude-main", "claude-alt", "codex-main", "codex-alt",
-                                        "deepseek-flash", "deepseek-pro", "local"})
+                                        "deepseek-flash", "deepseek-pro", "local", "local-qwen", "local-luna",
+                                        "local-deepseek-flash", "local-deepseek-pro"})
         self.assertEqual(reports["codex-alt"]["alias_source"], "cli_managed")
         work = reports["claude-alt"]
         self.assertEqual(work["destination"]["account"], "alt")
