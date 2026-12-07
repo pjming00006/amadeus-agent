@@ -197,6 +197,7 @@ class TelegramTest(BridgeBase):
         check.assert_any_call("deepseek", "main", model="deepseek-flash")
         check.assert_any_call("deepseek", "main", model="deepseek-pro")
         check.assert_any_call("local", "main")
+        check.assert_any_call("local", "main", model="local-qwen")
         text = self.tg.texts()[-1]
         self.assertIn("claude: ▶ main (logged in)", text)
         self.assertIn("deepseek: configured\n  DeepSeek Flash · unavailable\n  DeepSeek Pro · ready", text)
