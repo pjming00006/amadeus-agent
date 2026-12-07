@@ -176,8 +176,22 @@ provider_last_activity() {
 # "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's. RA_TRACE_ID is
 # inherited by codex's shell commands (its default env policy only drops *KEY*/*SECRET*/*TOKEN*),
 # including the exec-policy `sudo ra-*` ones that run outside the sandbox.
+# shellcheck disable=SC2034 # read by lib/chat/task_execution.py
+CHAT_REASONING_CONTROL=1
+
 provider_chat() {
-  codex_chat "$(setting codex_chat_sandbox workspace-write)" "$(setting codex_model "")" "${1:-}"
+  local effort=() model
+  model=$(setting codex_model "")
+  if [ "${RA_TASK_KIND:-}" = task ] && [ -n "${RA_MODEL:-}" ]; then
+    model=$RA_MODEL
+  fi
+  if [ "${RA_READONLY:-}" != 1 ]; then
+    case "${RA_REASONING_EFFORT:-}" in
+      low|medium|high) effort=(-c "model_reasoning_effort=\"$RA_REASONING_EFFORT\"") ;;
+    esac
+  fi
+  unset RA_REASONING_EFFORT
+  codex_chat "$(setting codex_chat_sandbox workspace-write)" "$model" "${1:-}" "${effort[@]}"
 }
 
 # codex_chat SANDBOX MODEL [SESSION [EXEC_OPTION...]]: provider_chat's turn with the sandbox and model ("" =

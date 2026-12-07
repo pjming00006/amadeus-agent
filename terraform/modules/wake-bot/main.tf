@@ -12,7 +12,10 @@ data "archive_file" "bot" {
     for_each = merge(
       { for name in fileset("${path.module}/src", "**") : name => "${path.module}/src/${name}"
       if !startswith(name, "__pycache__/") },
-      { "peer_keyboard.py" = "${path.module}/../../../host/lib/peer_keyboard.py" },
+      {
+        "peer_keyboard.py"    = "${path.module}/../../../host/lib/peer_keyboard.py"
+        "task_preferences.py" = "${path.module}/../../../host/lib/task_preferences.py"
+      },
     )
     content {
       filename = source.key

@@ -9,6 +9,7 @@ import types
 import unittest
 from unittest import mock
 from datetime import datetime, timedelta
+from botocore.exceptions import ClientError
 from zoneinfo import ZoneInfo
 
 import support
@@ -801,6 +802,74 @@ class TasksTest(unittest.TestCase):
         fired = self.queued(sent)
         self.assertEqual([(m["task"].get("account"), m["task"]["account_source"]) for m in fired],
                          [("alt", "explicit"), (None, "inherited")])
+
+    def test_signed_create_and_owner_approved_edit_dispatch(self):
+        sent = self.fire_setup()
+        objects = {}
+
+        def put_object(Key, Body, IfMatch=None, IfNoneMatch=None, **_):
+            previous = objects.get(Key)
+            if (previous and IfNoneMatch) or (IfMatch and (not previous or IfMatch != previous["ETag"])):
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            objects[Key] = {"Body": Body, "ETag": str(hash(Body))}
+
+        s3 = types.SimpleNamespace(
+            list_objects_v2=lambda Prefix, **_: {"Contents": [{"Key": k} for k in objects if k.startswith(Prefix)]},
+            get_object=lambda Key, **_: dict(objects[Key], Body=types.SimpleNamespace(read=lambda: objects[Key]["Body"])),
+            put_object=put_object,
+        )
+        self.enterContext(mock.patch.object(tasks.activity, "BUCKET", "test"))
+        self.enterContext(mock.patch.object(tasks.activity, "s3", return_value=s3))
+        out = self.create(at="2026-11-24 20:30", account="alt", account_source="explicit",
+                          preferences={"reasoning_effort": "low"})
+        tid = out["id"]
+        create_card = self.confirmation(out)
+        self.assertIn("low reasoning effort", create_card["text"])
+        h.handle_scheduled({"id": tid, "preferences": {"reasoning_effort": "high"}})
+        self.assertEqual(self.queued(sent), [])
+        self.confirm(tid, create_card)
+        persisted = self.stored(tid)
+
+        def propose(value):
+            req = {"action": "edit", "id": tid, "preferences": value, "chat_id": "7", "user_id": "42"}
+            self.assertFalse(tasks.handle_request(req)["ok"], "only root can sign an edit request")
+            signed = self.sign(req)
+            self.assertFalse(tasks.handle_request(dict(signed, preferences={"reasoning_effort": "high"}))["ok"])
+            self.assertTrue(tasks.handle_request(signed)["ok"])
+            message = self.confirmation(out)
+            message["chat"]["id"] = 42
+            data = message["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            return {"id": "cq", "from": {"id": 42}, "data": data, "message": message}
+
+        first = propose({"reasoning_effort": "medium"})
+        approved = {"turn_timeout_seconds": 90}
+        second = propose(approved)
+        tasks.handle_callback(first)
+        self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
+        tasks.handle_callback(dict(second, **{"from": {"id": 7}}))
+        self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
+        tasks.handle_callback(dict(second, message=dict(second["message"], text="Altered card")))
+        self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
+
+        s, t = tasks.get(tid)
+        staged, stale_etag = tasks.task_settings.read(s, t)
+        tasks.retarget(tid, t, "-1009")  # a delivery change while the approval is waiting
+        tasks.handle_callback(second)
+        self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "confirmed")
+        self.assertFalse(tasks.task_settings.write(tid, staged, stale_etag))
+        tasks.handle_callback(second)
+        self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
+        self.assertEqual({k: v for k, v in self.stored(tid).items() if k not in ("chat_id", "chat_title")},
+                         {k: v for k, v in persisted.items() if k not in ("chat_id", "chat_title")})
+        self.assertEqual(tasks.handle_request({"action": "list"})["tasks"][0]["preferences"], approved)
+
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        h.handle_scheduled({"id": tid, "preferences": {"reasoning_effort": "high"}, "account": "main"})
+        fired, = self.queued(sent)
+        self.assertEqual(fired["chat_id"], -1009)
+        self.assertEqual(fired["task"]["preferences"], approved)
+        self.assertEqual((fired["task"]["id"], fired["task"]["account"], fired["task"]["account_source"]),
+                         (tid, "alt", "explicit"))
 
     def test_signed_proposal_confirm_and_fire_keep_the_origin(self):
         sent = self.fire_setup()

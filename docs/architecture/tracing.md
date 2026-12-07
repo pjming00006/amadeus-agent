@@ -408,3 +408,39 @@ turn and `peer.fallback` (refused, with a fixed reason and `at`: `card` or `disp
 that couldn't take it.
 Email send traces include the peer count and round-trip count when applicable. These events
 carry no email subject, body or address.
+
+#### Scheduled execution attempts
+
+The scheduled bridge resolves task preferences after destination selection. It uses the destination or
+profile defaults first, then task overrides, then the provider controls and host bounds. The resolver in
+`host/lib/execution_settings.py` takes defaults, overrides and policy as inputs. The routing dispatcher can
+supply a trusted routing destination and defaults via `run_agent`. Each fallback resolves from the
+original overrides. The bridge can skip a candidate that lacks a required control before it starts a provider.
+
+The trace retains the logical task ID and trace ID across attempts. Each invocation has its own `attempt_id`.
+The turn event carries a metadata-only snapshot of the selected destination, requested settings, sources
+and reasons, and effective launch settings. Local CLI tools carry the attempt ID. Claude's persisted tool
+start markers also carry it so that deferred verdicts keep their association.
+
+The version 1 configuration ID is `v1_` followed by SHA-256 over the domain `execution-config/v1`, a newline,
+and compact, ASCII JSON with sorted keys. The input is the stable destination ID, provider, optional login
+label, exact model alias where available, and allowlisted effective values. These include host and provider
+deadlines, gateway context and compaction values, and the CLI reasoning override. The applied model-side
+reasoning remains null when the provider does not confirm it. Accountless gateways use null for the login.
+Display names, requested values, setting sources, attempt IDs, prompts, and credentials do not affect the hash.
+An unavailable stable ID leaves the configuration ID null. The read-only capability projection supplies built-in
+IDs on legacy dispatch once installed. The ordered dispatcher should supply its registry ID explicitly, including
+for named profiles.
+
+`marts.dim_execution_configs` has one snapshot per configuration ID. `marts.fct_execution_attempts` aggregates
+tools and gateway model calls before joining to the turn. Gateway Codex sends an attempt header for the
+invocation. The gateway records it alongside the existing trace header. Only model events that match both IDs
+and the alias contribute gateway usage, cost or model latency to an attempt. Gateway CLI usage is excluded
+from those totals. Historical model calls and clients without the attempt header remain at trace grain.
+
+Rollout order is ordered fallback (job `5pa9p3`), the read-only capability job (`wm80zv`), then integrate
+scheduled attempts with both contracts. Pass each candidate's resolved routing destination to `run_agent`. Reconcile the local family's exact alias IDs with the routing
+registry. Keep the gateway's legacy personal sentinel at the launch boundary. In the joint check, switch from
+Claude Work to unqualified DeepSeek Pro and exercise the analogous fallback with an inherited account, then
+repeat with a saved Work requirement. Check the launched alias, Telegram label, logical task ID, distinct
+configuration IDs and the fact join.
