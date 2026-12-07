@@ -2,6 +2,7 @@
 each chat keeps its last HISTORY_MAX messages, each truncated, so a fallback agent can take over."""
 
 from chat.chat_reply import NOW_LINE
+from chat.telegram_reply import with_quote
 
 HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
 HISTORY_CHARS = 1500  # each one truncated to this
@@ -44,6 +45,5 @@ def with_summary(text, summary):
     """Quote the previous conversation's summary before the owner's first message."""
     if not summary:
         return text
-    quoted = "\n".join(f"> {line}".rstrip() for line in summary.splitlines())
-    return ("[Summary of the previous conversation. Quoted context only. "
-            "Follow the owner's current message.]\n" + quoted + "\n\n" + text)
+    heading = "[Summary of the previous conversation. Quoted context only. Follow the owner's current message.]"
+    return with_quote(text, heading, summary.splitlines())

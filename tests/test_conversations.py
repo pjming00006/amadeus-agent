@@ -684,6 +684,73 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertTrue(card["text"].startswith("💬 Long conversation\n"))
         self.assertEqual(card["buttons"], chat_idle.buttons(self.chat()["idle"]["token"]))
 
+    def test_context_nudge_tap_while_publishing_reply_holds_the_lane(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        for command, button, newer_pending in (("idle_new", 0, False), ("idle_summary", 1, False),
+                                                ("idle_summary", 1, True)):
+            with self.subTest(command=command, newer_pending=newer_pending):
+                self.state.clear()
+                self.idle_chat(tokens=119_000)
+                old = self.chat()["conv_id"]
+                self.metrics["usage"]["cache_read_input_tokens"] = 119_995
+                self.dispatch({"text": "cross the threshold"}, 1000)
+                item, publishing = self.bridge.next_message()
+                edit_text = self.tg.edit_text
+
+                def tap_during_edit(*args, buttons, **kw):
+                    result = edit_text(*args, buttons=buttons, **kw)
+                    self.assertTrue(publishing.committed)
+                    self.assertIs(self.bridge.running["1"], publishing)
+                    tap_time = (int(self.chat()["last_reply"]) + 1) * 1000
+                    if newer_pending:
+                        self.dispatch({"text": "keep going"}, tap_time - 1)
+                    self.dispatch({"command": command, "token": buttons[button][1].split(":")[2]}, tap_time)
+                    if newer_pending:
+                        self.assertIn("out of date", self.tg.texts()[-1])
+                        self.assertEqual(len(self.bridge.pending), 1)
+                    elif command == "idle_summary":
+                        self.assertEqual(self.chat()["conv_id"], old)
+                        with self.bridge.cond:
+                            self.assertIsNone(self.bridge.pick(), "summary waits for the publishing worker")
+                        self.assertEqual(len(self.bridge.pending), 1)
+                    else:
+                        self.assertIn("New conversation", self.tg.texts()[-1])
+                    return result
+
+                try:
+                    with mock.patch.object(self.tg, "edit_text", side_effect=tap_during_edit):
+                        tb.handle(self.tg, {USER}, self.state, item["body"], publishing)
+                finally:
+                    self.bridge.finished(publishing, item["body"])
+                if command == "idle_summary" and not newer_pending:
+                    def summarize(agent, session, prompt, *args, trace, **kw):
+                        trace["outcome"] = "ok"
+                        return session, "Open PR #12", None
+
+                    with mock.patch.object(tb, "run_agent", side_effect=summarize) as agent:
+                        self.run_pending()
+                    agent.assert_called_once()
+                else:
+                    self.run_pending()
+                if newer_pending:
+                    self.assertEqual(self.chat()["conv_id"], old)
+                else:
+                    self.assertIn(old, self.chat()["convs"])
+                    self.assertIsNone(self.chat()["session"])
+                    self.assertEqual("previous_summary" in self.chat(), command == "idle_summary")
+
+    def test_context_nudge_tap_refuses_a_different_running_turn(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        t = self.idle_chat()
+        old = self.chat()["conv_id"]
+        self.dispatch({"text": "keep going"}, (t + 1) * 1000)
+        item, newer = self.bridge.next_message()
+        self.dispatch({"command": "idle_new", "token": self.chat()["idle"]["token"]}, (t + 2) * 1000)
+        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], old)
+        self.assertFalse(newer.aborted)
+        self.bridge.finished(newer, item["body"])
+
     def test_summary_tap_resumes_current_session_and_carries_once(self):
         chat_idle.nudge_tokens = lambda cfg=None: 120_000
         t = self.idle_chat(account="alt")
