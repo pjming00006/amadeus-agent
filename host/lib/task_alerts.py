@@ -119,6 +119,8 @@ def remember(tasks, now=None, path=None):
         for t in tasks:
             e = reg.setdefault(str(t["id"]), {"first_seen": stamp(now)})
             e.update({k: t[k] for k in REGISTRY_KEYS if t.get(k) not in (None, "")})
+            if "account" in t and t["account"] is None:
+                e["account"] = None
             e["last_seen"] = stamp(now)
         cutoff = now - datetime.timedelta(days=REGISTRY_DAYS)
         reg = {k: v for k, v in reg.items() if (parse_ts(v.get("last_seen")) or now) >= cutoff}
@@ -198,7 +200,8 @@ class Run:
         self.sender, self.lister = sender or send_email, lister or list_tasks
         try:
             remember([{"id": self.task_id, "kind": kind, "summary": self.task.get("summary"),
-                       "agent": self.task.get("agent") or "auto", "account": self.task.get("account")}])
+                       "agent": self.task.get("agent") or "auto",
+                       **({"account": self.task["account"]} if "account" in self.task else {})}])
         except Exception as e:  # noqa: BLE001
             log(f"task registry: {e!r}")
 

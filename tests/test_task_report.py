@@ -236,6 +236,14 @@ class ReportTest(unittest.TestCase):
         subject, body = self.report(listed=False)
         self.assertIn("Note: agent-tasks list failed (lambda down)", body)
 
+    def test_accountless_task_keeps_no_login_in_list_and_registry(self):
+        self.task("t1", "cron(0 9 ? * SAT *)", agent="deepseek", account=None)
+        task_alerts.remember([dict(self.listed[0], account="main")], at(24, 9))
+        self.run_("t1", at(28, 9))
+        for listed in (True, False):
+            _, body = self.report(listed=listed)
+            self.assertIn("Agent: deepseek\n", body)
+
     def test_settle_waits_for_uptime(self):
         up = self.dir / "uptime"
         slept = []

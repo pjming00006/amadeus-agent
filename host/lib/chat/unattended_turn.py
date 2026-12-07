@@ -76,8 +76,13 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if limit is not None:
         hit = tb.limit_note(agent, limit)
         ran_why = hit if limit.get("unavailable") else f"{agent} hit its usage limit"
-        fallback_options = ({"task_account_source": task.get("account_source") or "legacy"}
-                            if task_kind == "task" else {})
+        fallback_options = {}
+        if task_kind == "task":
+            source = task.get("account_source") or "legacy"
+            # Dispatch only admits an explicit accountless task when its saved login was the gateway alias.
+            if source == "explicit" and account is None:
+                source = "legacy"
+            fallback_options["task_account_source"] = source
         fb, fb_account = tb.pick_fallback(agent, agents, account, same_account=True, **fallback_options)
         if not fb:
             run.fallback_note = why = (tb.no_fallback_reason(agent) if account in (None, accounts.DEFAULT) else

@@ -44,7 +44,7 @@ turn_agg as (
     first(is_fallback order by event_at, is_fallback, provider, model) as starts_with_fallback,
     string_agg(distinct provider, ',' order by provider) as providers,
     string_agg(distinct model, ',' order by model) as models,
-    arg_min(account, event_at) as account,
+    first(account order by event_at, is_fallback, provider, model) as account,
     any_value(task_id) as task_id,
     any_value(job_id) as job_id,
     count(*) as turn_count,
