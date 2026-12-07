@@ -41,6 +41,7 @@ LIB = pathlib.Path(__file__).resolve().parent.parent
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 import host_config  # noqa: E402
+from gateway.gateway_pricing import DISCOUNT_SCHEDULES  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 RA_ROOT = LIB.parent
@@ -113,6 +114,10 @@ def env_name(secret):
     return secret.upper()
 
 
+def valid_rate(value):
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
 def load_models(root=RA_ROOT):
     """host/gateway/models.json's aliases, checked: {alias: spec}. GatewayError when it's broken."""
     try:
@@ -140,9 +145,14 @@ def load_models(root=RA_ROOT):
         if bool(backend.get("self_hosted")) != ("base_url_setting" in spec):
             raise GatewayError(f"{where}: base_url_setting is for self-hosted backends only, and they need it")
         cost = spec.get("cost_per_mtok", [0, 0])
-        if (not isinstance(cost, list) or len(cost) != 2
-                or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and 0 <= c < math.inf for c in cost)):
-            raise GatewayError(f"{where}: cost_per_mtok must be finite [input, output] USD per million tokens")
+        if not isinstance(cost, list) or len(cost) != 2 or not all(map(valid_rate, cost)):
+            raise GatewayError(f"{where}: cost_per_mtok must contain two finite, non-negative rates [input, output]")
+        if "cost_per_mtok_cache_hit" in spec and not valid_rate(spec["cost_per_mtok_cache_hit"]):
+            raise GatewayError(f"{where}: cost_per_mtok_cache_hit must be a finite, non-negative rate")
+        if "discount_schedule" in spec:
+            schedule = spec["discount_schedule"]
+            if not isinstance(schedule, str) or schedule not in DISCOUNT_SCHEDULES:
+                raise GatewayError(f"{where}: discount_schedule must be one of {', '.join(DISCOUNT_SCHEDULES)}")
         window = spec.get("context_window")
         if window is not None and (not isinstance(window, int) or isinstance(window, bool) or window < 1024):
             raise GatewayError(f"{where}: context_window must be a whole number of tokens (>= 1024)")
@@ -178,7 +188,7 @@ def private_base_url(value):
 
 
 def resolve(models, settings, have):
-    """Each alias as LiteLLM and the hooks need it: {alias: {"backend", "model", "api_base", "ip", "key", "cost",
+    """Each alias as LiteLLM and the hooks need it: {alias: {"backend", "model", "api_base", "ip", "key", "pricing",
     "error"}}. have: the secret names that are set. error: why the alias can't be used yet (None = ready);
     such an alias stays listed but gateway_hooks refuses its requests with that reason."""
     out = {}
@@ -209,8 +219,9 @@ def resolve(models, settings, have):
             error = error or "hosted token rates aren't configured"
         # ip: the base URL's address alone, even while the alias waits for its key: the gateway unit's drop-in
         # (NO_PROXY, IPAddressAllow=) must already let the box through when the key arrives later.
+        pricing = {k: spec[k] for k in ("cost_per_mtok", "cost_per_mtok_cache_hit", "discount_schedule") if k in spec}
         out[alias] = {"backend": spec["backend"], "model": model, "api_base": None if error else api_base,
-                      "ip": ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error,
+                      "ip": ip, "key": spec["key"], "pricing": pricing, "error": error,
                       "context_window": spec.get("context_window"),
                       "vision": spec.get("vision", True),
                       "daily_budget_usd": limit}
@@ -268,7 +279,7 @@ def litellm_config(resolved):
 
 def hooks_config(resolved):
     """CONF_DIR/aliases.json, read by gateway_hooks.py: what each alias costs and why it can't be used."""
-    return {"aliases": {alias: {"backend": a["backend"], "cost_per_mtok": a["cost"], "error": a["error"],
+    return {"aliases": {alias: {"backend": a["backend"], **a["pricing"], "error": a["error"],
                                 "daily_budget_usd": a["daily_budget_usd"]}
                         for alias, a in resolved.items()}}
 
@@ -311,7 +322,8 @@ def client_doc(resolved, key):
 
 
 # The code each unit runs from the bundle: a change restarts the unit (its drop-in carries the hash).
-GATEWAY_CODE = ("lib/gateway/gateway_hooks.py", "lib/gateway/gateway_budget.py", "lib/tracing/tracing.py")
+GATEWAY_CODE = ("lib/gateway/gateway_hooks.py", "lib/gateway/gateway_budget.py", "lib/gateway/gateway_pricing.py",
+                "lib/tracing/tracing.py")
 EGRESS_CODE = ("lib/gateway/egress.py", "lib/sandbox_net.py", "lib/tracing/tracing.py")
 
 
