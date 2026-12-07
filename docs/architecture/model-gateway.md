@@ -78,9 +78,9 @@ All in `/srv/agent/secrets/model-gateway/` (root `0700`, files `0600`), never in
 - the backends' keys (`openai_api_key`, `vllm_api_key`, ...): set by the owner with `make gateway-secret` from the
   laptop. Root on the host and the laptop agree on a key by Diffie-Hellman (`ra_common/sealed.py`, as
   `make app-secret` and `make home-line-setup`); only public values and the sealed key cross SSM. Root checks the
-  name against the aliases and the shape (no spaces or quotes), stores it, restarts egress before the gateway,
-  and records it
-  in the activity log (`gateway secret`, the name only) and as a trace action (`model-gateway`, `gateway.secret`).
+  name against the aliases and the shape (no spaces or quotes), stores it, and records the name in the activity
+  log (`gateway secret`) and trace (`model-gateway`, `gateway.secret`). When the gateway is enabled, the upload
+  restarts egress before LiteLLM. If activation fails, the command exits with an error and the key stays stored.
 - `master_key`: LiteLLM's admin key, generated at install. It never leaves this directory, and the custom auth
   refuses it anyway.
 - `client_key`: the harnesses' key, generated at install.
@@ -133,8 +133,8 @@ Hosted APIs go through `HTTPS_PROXY=127.0.0.1:39201`, `ra-gateway-egress.service
 (`/etc/ra-gateway/egress.json`), public addresses and ports 80/443 only. A stolen key or prompt can't be sent
 anywhere else. The proxy runs as its own user `ra-gateway-egress` (in the `ra-gateway` group, to read
 `egress.json` and write the trace dir). The proxy reads the allowlist at startup. A deploy restarts it
-when the runtime config changes. A key upload restarts it even if the config on disk already matches,
-so retrying the upload can activate a previously written allowlist.
+when the runtime config changes. An interrupted update leaves a marker so the next deploy retries
+activation even when the config on disk already matches. A key upload also retries activation.
 
 Other hardening: `ProtectSystem=strict`, `/srv/agent` replaced by an empty read-only tmpfs except its own trace
 dir, `/etc/remote-agent` hidden, no capabilities, `NoNewPrivileges`, `@system-service` syscalls.
@@ -166,7 +166,8 @@ group. The deploy repairs existing daily files and the trace pruner keeps 90 day
   `daily_budget`, `budget_busy`, `budget_unavailable`, `routing_override` and `background`. Failures include `backend_auth`,
   `unreachable`, `timeout`, `rate_limit`, `context_window`, `bad_request`, `rejected` (refused by LiteLLM before
   any backend), `unavailable`, `backend_error` and `payment_required` (HTTP 402). The event includes numeric
-  `upstream_status` when the callback exposes it. Trace events omit error bodies and messages.
+  `upstream_status` when the callback exposes it, with LiteLLM's original provider status taking
+  precedence over its mapped response. Trace events omit error bodies and messages.
   The gateway's 402 mapping is tested with synthetic callbacks. LiteLLM's handling of a live DeepSeek
   insufficient-balance response remains unverified.
 - Never prompts, completions, tool arguments, keys, URLs or key hashes. LiteLLM's own logging of them is off

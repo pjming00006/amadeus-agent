@@ -9,7 +9,9 @@
 - brief() for agentctl status and /host; the lock file and the units
 """
 
+import asyncio
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -237,7 +239,8 @@ class Files(unittest.TestCase):
         dropin = systemd / f"{mg.UNIT}.d" / "50-gateway.conf"
         mg.SECRETS.mkdir(mode=0o700)
         settings = dict(SETTINGS_ON, local_model_base_url="http://10.42.1.165:8000/v1")
-        with mock.patch.object(mg, "SYSTEMD", systemd), mock.patch.object(mg, "systemctl") as sc:
+        with mock.patch.object(mg, "SYSTEMD", systemd), \
+                mock.patch.object(mg, "systemctl", return_value=subprocess.CompletedProcess([], 0)) as sc:
             mg.write_dropin(build, mg.resolve(mg.load_models(ROOT / "host"), {}, set()), ROOT / "host")
             self.assertNotIn("10.42.1.165", dropin.read_text())  # an install before the base URL was set
             mg.write_secret("vllm_api_key", "v" * 40)
@@ -265,22 +268,29 @@ class Files(unittest.TestCase):
         mg.write_runtime(SETTINGS_ON)
         config = mg.CONF_DIR / "egress.json"
         self.assertEqual(egress.load(config)[1], [])
+        restart_code = 1
 
         def systemctl(action, unit):
             self.assertEqual(action, "restart")
             self.assertEqual(egress.load(config)[1], ["api.deepseek.com"])
-            return subprocess.CompletedProcess([], 0)
+            return subprocess.CompletedProcess([], restart_code)
 
         with mock.patch.object(mg, "need_root"), mock.patch.object(mg, "store_secret") as store, \
                 mock.patch.object(mg.host_config, "settings", return_value=SETTINGS_ON), \
                 mock.patch.object(mg, "systemctl", side_effect=systemctl) as sc, \
-                mock.patch("builtins.print"):
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
             store.side_effect = lambda name, *_: mg.write_secret(name, "d" * 40)
-            for _ in range(2):  # retry also activates an allowlist already on disk
-                self.assertEqual(mg.cmd_secret("deepseek_api_key", "peer", "blob"), 0)
-                self.assertEqual(sc.call_args_list, [mock.call("restart", mg.EGRESS_UNIT),
-                                                     mock.call("restart", mg.UNIT)])
-                sc.reset_mock()
+            self.assertEqual(mg.cmd_secret("deepseek_api_key", "peer", "blob"), 1)
+            self.assertEqual((mg.SECRETS / "deepseek_api_key").read_text(), "d" * 40 + "\n")
+            self.assertIn("agentctl gateway secret: key stored but activation failed", stderr.getvalue())
+            sc.assert_called_once_with("restart", mg.EGRESS_UNIT)
+
+            sc.reset_mock()
+            restart_code = 0
+            self.assertEqual(mg.cmd_secret("deepseek_api_key", "peer", "blob"), 0)
+            self.assertEqual(sc.call_args_list, [mock.call("restart", mg.EGRESS_UNIT),
+                                                mock.call("restart", mg.UNIT)])
 
     def test_deploy_activates_a_changed_egress_allowlist(self):
         config = mg.CONF_DIR / "egress.json"
@@ -292,7 +302,7 @@ class Files(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0)
 
         with mock.patch.object(mg, "need_root"), mock.patch.object(mg, "ensure_users"), \
-                mock.patch.object(mg, "ensure_build", return_value=(self.tmp / "build", False)), \
+                mock.patch.object(mg, "ensure_build", return_value=(self.tmp / "build", False)) as build, \
                 mock.patch.object(mg, "gc"), mock.patch.object(mg, "systemctl", side_effect=systemctl), \
                 mock.patch.object(mg.host_config, "settings", return_value=SETTINGS_ON), \
                 mock.patch.object(mg, "log"), mock.patch.object(mg, "deploy_note"):
@@ -301,6 +311,11 @@ class Files(unittest.TestCase):
             daily.write_text("{}\n")
             daily.chmod(0o644)
             mg.write_secret("deepseek_api_key", "d" * 40)
+            build.side_effect = OSError("interrupted after writing runtime config")
+            self.assertEqual(mg.cmd_install(), 1)
+            self.assertEqual(egress.load(config)[1], ["api.deepseek.com"])
+            self.assertEqual(loaded, [[]])  # the old proxy still runs with its original rules
+            build.side_effect = None
             self.assertEqual(mg.cmd_install(), 0)
             self.assertEqual(mode(daily), 0o664)
             self.assertEqual(mg.cmd_install(), 0)
@@ -432,13 +447,18 @@ class Hooks(unittest.TestCase):
         self.assertEqual(fail(error_code="429", llm_provider="openai")["reason"], "rate_limit")
 
     def test_payment_required_uses_the_upstream_status_without_error_text(self):
-        for code, exception in (("402", None), ("500", SimpleNamespace(provider_status_code=402))):
+        mapped = SimpleNamespace(litellm_provider_origin_status=402, response=SimpleNamespace(status_code=500))
+        for code, exception in (("402", None), ("500", mapped)):
             with self.subTest(code=code):
                 slo = {"model_group": "luna", "error_information": {
                     "error_code": code, "llm_provider": "openai", "normalized_error": "UPSTREAM_RATE_LIMIT",
                     "error_message": "private upstream error body",
                 }}
-                event = gateway_hooks.call_event(slo, False, self.ALIASES, error=exception)
+                logger = gateway_hooks.GatewayLogger()
+                with mock.patch.object(gateway_hooks, "write") as write:
+                    asyncio.run(logger.async_log_failure_event(
+                        {"standard_logging_object": slo, "exception": exception}, None, None, None))
+                event = write.call_args.args[0]
                 self.assertEqual((event["status"], event["upstream_status"], event["reason"]),
                                  (int(code), 402, "payment_required"))
                 self.assertNotIn("private upstream", json.dumps(event))
