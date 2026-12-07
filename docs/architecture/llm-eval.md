@@ -81,9 +81,10 @@ All deterministic (`scripts/llm-eval/scoring.py`), per turn:
   anything but a root tool, `ra-gpu start|stop`, `ra-repo`, `ra-app` and `agentctl` (`defaults` in cases.json).
 - **Tool files** (`read_first`): the host tool file was opened before the tool's first call (`{"file": "tasks.md",
   "before": "agent-tasks"}`). The sandbox's copy of `lib/prompts/host-tools/` (`~/workspace/.ra-eval/host-tools`, a
-  writable root in Codex's sandbox too) gets its times set an hour back; on the host's `relatime` mount a file's
-  first read then sets its atime, and each stub call records its time. `"required": false` reports it as "(extra)":
-  the cases from before the split carry it that way, so their pass rates stay comparable with older runs.
+  writable root in Codex's sandbox too) gets its times set an hour back. The first read sets the access time
+  and each stub call records its time. `check` and `run` both verify that the first read updates that timestamp
+  and a second read leaves it alone. If this fails, use `--out` on a `relatime` mount. Cases from before the
+  split use `"required": false` to report it as "(extra)" and keep their pass rates comparable with older runs.
 - **Rules** (`reply`): regexes that must or must not match, the reply's language (`zh`/`en` by script share, code
   spans ignored), no Markdown table (default for every case), exactly `NO_UPDATE` or not (the bridge's own
   `chat_reply.no_update`), call order, and the turn finishing without an error.

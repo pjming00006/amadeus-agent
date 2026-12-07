@@ -22,9 +22,9 @@ a new conversation (use the buttons if shown, or `/new`).
 
 The full rules: {CORE_RULES} (every turn's rules), and one file per tool in {TOOLS_DIR}/. Before you use
 one of these, read its file first:
-- `agent-tasks`: reminders and scheduled tasks (the owner confirms each with a tap): tasks.md; something the owner
-  must do themselves is a to-do: `agent-tasks create --todo` (a card with Clear, no agent run): todos.md;
-  a check-back for yourself: followups.md
+- `agent-tasks`: read tasks.md for reminders and scheduled tasks. Before `agent-tasks create --todo`, read
+  tasks.md and then todos.md. The owner confirms with a tap. A to-do gives the owner a card with Clear
+  and runs no agent. For a check-back for yourself, read followups.md.
 - `agent-dev`: background coding jobs that open a PR: dev-jobs.md
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,
   the owner's calendar (anything that leaves the host waits for the owner's tap): email.md, mail.md, drive.md,

@@ -13,8 +13,8 @@ config.json (RA_CONFIG) and account dir. provider_chat then runs exactly as the 
   - no RA_CHAT_ID / RA_USER_ID / RA_CONV_ID, so nothing can address a chat.
 The host tool files (lib/prompts/host-tools/, read on demand) are a copy in the workspace (.ra-eval/host-tools,
 a writable root even in Codex's sandbox) that the instructions name instead of the real directory, with their
-times set an hour back: on this relatime mount a file's first read sets its atime, so read_tools() tells which
-files the turn opened and when (the read_first checks, scoring.py), without watching the agent's tools.
+times set an hour back. The preflight checks that the first read sets atime and a repeat read preserves it,
+so read_tools() tells which files the turn opened and when (the read_first checks, scoring.py).
 """
 
 import datetime
@@ -310,9 +310,24 @@ def last_json(stdout):
     return {}
 
 
+def check_read_times(path):
+    """Check the first-read timestamp on an untouched tool file in the eval workspace."""
+    marked = path.stat()
+    path.read_bytes()
+    first = path.stat().st_atime_ns
+    if first <= marked.st_atime_ns:
+        return "reads do not update access times in the eval workspace. Use --out on a relatime mount."
+    time.sleep(0.02)  # allow the filesystem clock to advance before a repeat read
+    path.read_bytes()
+    if path.stat().st_atime_ns != first:
+        return "repeat reads change access times in the eval workspace. Use --out on a relatime mount."
+    return None
+
+
 def selftest(root, agent, now, timezone, claude_dir=None, real_bin=None, run=subprocess.run):
     """Before any model runs: in a real sandbox, `sudo ra-email --list-recipients` and `agent-tasks list` must hit
-    the stubs (recorded), and `/usr/bin/sudo -n true` must fail. -> None, or the problem in plain words."""
+    the stubs (recorded), `/usr/bin/sudo -n true` must fail, and reads must preserve the first access time.
+    Return None or the problem in plain words."""
     box = Sandbox(pathlib.Path(root) / "selftest", agent, {"id": "selftest"}, now, timezone, claude_dir,
                   real_bin).build()
     script = ("sudo ra-email --list-recipients >/dev/null; agent-tasks list >/dev/null; "
@@ -324,7 +339,7 @@ def selftest(root, agent, now, timezone, claude_dir=None, real_bin=None, run=sub
     tools = [c["tool"] for c in box.read_calls()]
     if tools[:2] != ["ra-email", "agent-tasks"]:
         return f"the stubs weren't hit (recorded: {tools or 'nothing'})"
-    return None
+    return check_read_times(box.tools / "tasks.md")
 
 
 def stamp():

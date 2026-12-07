@@ -41,5 +41,6 @@ call. A tool file has no `{PLACEHOLDERS}` (it's read raw): the zone and the owne
   tool files as `host_tools` (not loaded, not in the chat totals); see [Context budget](context-budget.md#context-budget).
 - The LLM eval checks that the agent opens a tool's file before it uses the tool (`read_first`,
   [llm-eval.md](llm-eval.md#whats-checked)).
-- A change to the core or a tool file ships with a host deploy and needs no restart: the bridge reads them per
-  turn, and the Remote Control service doesn't use them.
+- A change to the core or a tool file ships with a plain `/deploy <merge sha>`. The chat bridge restarts, and
+  the dev-job worker restarts when idle. The Remote Control service needs no restart because it does not use
+  these files.
