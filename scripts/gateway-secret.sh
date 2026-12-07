@@ -36,7 +36,7 @@ DOMAIN = b"ra-gateway-secret/v1"  # host/lib/gateway/model_gateway.py SEAL_DOMAI
 def host(cmd):
     r = subprocess.run([f"{here}/ssm-exec.sh", aws, region, iid, cmd], stdout=subprocess.PIPE, text=True)
     if r.returncode != 0:
-        sys.exit(f"error: the host refused `agentctl gateway {cmd.split()[2]}` (is this version deployed? see above)")
+        sys.exit(f"gateway-secret: `agentctl gateway {cmd.split()[2]}` failed on the host. See the error above.")
     return r.stdout.strip()
 
 

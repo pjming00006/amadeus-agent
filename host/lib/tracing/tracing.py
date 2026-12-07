@@ -27,6 +27,7 @@ RA_TRACES overrides the base directory (tests); the root tools ignore it.
 
 import argparse
 import datetime
+import errno
 import json
 import os
 import pathlib
@@ -82,7 +83,7 @@ def append(kind, event, t=None):
         d.mkdir(parents=True, exist_ok=True)
         line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()
         fd = os.open(d / f"{t:%Y-%m-%d}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o644)
+                     0o664 if kind == "models" else 0o644)
         try:
             os.write(fd, line)  # one write on O_APPEND: lines from concurrent writers don't interleave
         finally:
@@ -91,6 +92,30 @@ def append(kind, event, t=None):
     except Exception as e:  # noqa: BLE001 (tracing must never break the caller)
         print(f"tracing: warning: couldn't write a {kind} event ({e.__class__.__name__}: {e})", file=sys.stderr)
         return False
+
+
+def repair_model_files(traces):
+    """Grant the shared group append access to legacy daily files without following links."""
+    group = traces.stat().st_gid
+    for path in traces.iterdir():
+        if not DAY_FILE.fullmatch(path.name):
+            continue
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o644:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ELOOP):
+                continue  # pruned or replaced with a symlink before open
+            raise
+        try:
+            info = os.fstat(fd)
+            if (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o644
+                    and info.st_gid == group and info.st_nlink == 1):
+                os.fchmod(fd, 0o664)
+        finally:
+            os.close(fd)
 
 
 # ---- turn events (one per provider_chat call) ---------------------------------------------------
