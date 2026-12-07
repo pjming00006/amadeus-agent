@@ -1,0 +1,459 @@
+"""Offline tests for job routing (docs/architecture/routing.md): the root-owned rules file (ra_common/routes.py), root's
+ra-routes (the owner's signed /routes set|reset, agent proposals approved by tap, turn provenance), the wake-bot's
+/routes and its Approve / Discard kind, the bridge relay and /routes status, and lib/job_routes.py's resolution.
+The bridge's email turns, scheduled tasks and agent-dev are tested with their own harnesses (test_mail_turns,
+test_accounts). Fake Telegram and Lambda, no network, no AWS.
+"""
+
+import io
+import json
+import os
+import pathlib
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+import zoneinfo
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+import support
+from support import ROOT, load_tool
+
+support.add_wake_bot_src()
+for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
+    os.environ.setdefault(k, v)
+support.stub_boto3()
+import ra_common.activity  # noqa: E402
+from ra_common import Failed, routes, turn  # noqa: E402
+
+import job_routes  # noqa: E402
+from chat import email_relay  # noqa: E402
+
+KEY = support.SIGN_KEY
+TZ = zoneinfo.ZoneInfo("America/Los_Angeles")
+OWNER = "42"
+PROVIDERS = ROOT / "host/providers"
+
+
+def provider(name):
+    return (PROVIDERS / name / "provider.sh").read_text()
+
+
+def routes_activity():
+    return [e for e in ra_common.activity.read_local(ra_common.activity.parse_since("1d")) if e["source"] == "routes"]
+
+
+def root_actions():
+    import glob
+    out = []
+    for f in sorted(glob.glob(os.path.join(support.TRACES, "actions", "*.jsonl"))):
+        out += [json.loads(line) for line in pathlib.Path(f).read_text().splitlines()]
+    return [e for e in out if e.get("tool") == "ra-routes"]
+
+
+class RulesFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.file = self.tmp / "routing" / "routes.json"
+
+    def write(self, text, mode=0o644):
+        self.file.parent.mkdir(mode=0o755, exist_ok=True)
+        self.file.write_text(text)
+        self.file.chmod(mode)
+
+    def test_missing_is_no_rules_and_a_round_trip_keeps_them(self):
+        self.assertEqual(routes.load(str(self.file), os.getuid()), {"changed": 0, "rules": {}})
+        state = {"changed": 5, "rules": {"email": {"agent": "deepseek", "account": "main", "changed": 5,
+                                                   "by": "telegram:42", "via": "command"}}}
+        self.write(routes.dump(state))
+        self.assertEqual(routes.load(str(self.file), os.getuid()), state)
+
+    def test_damaged_or_foreign_files_are_never_read_as_no_rules(self):
+        for text in ("{not json", json.dumps({"v": 2, "rules": {}}),
+                     json.dumps({"v": 1, "rules": {"chat": {"agent": "x", "account": "main", "changed": 1}}}),
+                     json.dumps({"v": 1, "rules": {"email": {"agent": "Bad!", "account": "main", "changed": 1}}})):
+            self.write(text)
+            with self.assertRaises(Failed, msg=text):
+                routes.load(str(self.file), os.getuid())
+        self.write(routes.dump({"changed": 1, "rules": {}}), mode=0o666)
+        with self.assertRaisesRegex(Failed, "not writable by others"):
+            routes.load(str(self.file), os.getuid())
+        self.write(routes.dump({"changed": 1, "rules": {}}))
+        with self.assertRaisesRegex(Failed, "owned by root"):
+            routes.load(str(self.file), os.getuid() + 1)  # someone else's file
+        with self.assertRaises(job_routes.RouteError):
+            job_routes.load(str(self.file), owner=os.getuid() + 1)
+
+    def test_support_rules_come_from_provider_sh(self):
+        P = routes.support_problem
+        self.assertIsNone(P("email", "deepseek", "main", provider("deepseek")))
+        self.assertEqual(P("dev", "deepseek", "main", provider("deepseek")), "deepseek doesn't run dev jobs")
+        solo = "provider_chat() {\n  :\n}\n"  # no ACCOUNT_ENV line: personal only
+        self.assertEqual(P("email", "solo", "alt", solo), "solo has only the main account")
+        self.assertEqual(P("email", "mute", "main", "provider_status() { :; }\n"),
+                         "mute can't run headless (no provider_chat)")
+        self.assertIsNone(P("dev", "codex", "alt", provider("codex")))
+        self.assertEqual(P("email", "nope", "main", None), "no agent named nope on this host")
+        self.assertIn("unknown kind", P("chat", "claude", "main", provider("claude")))
+        self.assertIn("unknown account", P("task", "claude", "team", provider("claude")))
+        self.assertTrue(job_routes.dev_capable("claude"))
+        self.assertFalse(job_routes.dev_capable("deepseek"))
+
+
+class ResolveTest(unittest.TestCase):
+    """Each field on its own: explicit > the rule (the account only with the rule's agent) > the default."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        self.root = pathlib.Path(tmp)
+        support.write_provider(self.root, "solo", "provider_chat() {\n  :\n}\n")
+        for name in ("claude", "codex", "deepseek"):
+            support.write_provider(self.root, name, provider(name))
+        p = mock.patch.object(job_routes, "RA_ROOT", self.root)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def state(self, **rules):
+        return {"changed": 1, "rules": {k: {"agent": a, "account": c, "changed": 1} for k, (a, c) in rules.items()}}
+
+    def test_no_rule_keeps_the_default(self):
+        sel = job_routes.resolve("email", "claude", state=self.state())
+        self.assertEqual((sel.agent, sel.account, sel.strict), ("claude", "main", False))
+        sel = job_routes.resolve("task", "claude", account="alt", state=self.state())
+        self.assertEqual((sel.agent, sel.account, sel.account_source), ("claude", "alt", "explicit"))
+        sel = job_routes.resolve("task", "claude", agent="solo", account="alt", state=self.state())
+        self.assertEqual(sel.account, "main", "unrouted: as before, a provider without the account uses main")
+
+    def test_rule_and_explicit_overrides(self):
+        st = self.state(task=("codex", "alt"))
+        sel = job_routes.resolve("task", "claude", inherited_account="main", state=st)
+        self.assertEqual((sel.agent, sel.account, sel.agent_source, sel.account_source, sel.strict),
+                         ("codex", "alt", "route", "route", True))
+        sel = job_routes.resolve("task", "claude", agent="claude", inherited_account="alt", state=st)
+        self.assertEqual((sel.agent, sel.account, sel.strict), ("claude", "alt", False))
+        sel = job_routes.resolve("task", "claude", account="main", state=st)
+        self.assertEqual((sel.agent, sel.account, sel.agent_source, sel.account_source), ("codex", "main", "route",
+                                                                                          "explicit"))
+        sel = job_routes.resolve("task", "claude", agent="codex", state=st)
+        self.assertEqual((sel.account, sel.account_source, sel.strict), ("alt", "route", True))
+        sel = job_routes.resolve("followup", "claude", state=st)
+        self.assertFalse(sel.strict, "a rule is for its own kind only")
+
+    def test_routed_mismatch_is_kept_so_it_fails_visibly(self):
+        sel = job_routes.resolve("email", "claude", account="alt", state=self.state(email=("solo", "main")))
+        self.assertEqual((sel.agent, sel.account), ("solo", "alt"))
+        self.assertEqual(job_routes.problem(sel, ["claude", "solo"], check_login=False),
+                         "solo has only the main account")
+        ok = job_routes.resolve("email", "claude", state=self.state(email=("deepseek", "main")))
+        self.assertIsNone(job_routes.problem(ok, ["claude", "deepseek"], check_login=False))
+        self.assertEqual(job_routes.problem(ok, ["claude"], check_login=False), "deepseek isn't available on this host")
+        with mock.patch.object(job_routes.accounts, "logged_in", lambda *a, **k: False):
+            self.assertEqual(job_routes.problem(ok, ["deepseek"]), "deepseek (main) isn't logged in or ready")
+        self.assertIsNone(job_routes.problem(job_routes.resolve("email", "claude", state=self.state()), []),
+                          "unrouted: the caller's own checks and fallback")
+
+
+class RaRoutesBase(unittest.TestCase):
+    """ra-routes as root (is_root patched), its files in a temp dir, the Lambda in-process."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.rt = self.point(load_tool("ra-routes"))
+        self.kind, self.detached, self.shown = None, False, []
+        import email_approval
+        import handler
+        import routes as lambda_routes
+        self.ea, self.h, self.lr = email_approval, handler, lambda_routes
+        self.patch_tool()
+
+    def point(self, rt):
+        routing = os.path.join(self.tmp, "routing")
+        for k, v in {"SECRETS_DIR": self.tmp, "STATE_DIR": os.path.join(self.tmp, "routes"), "ROUTES_DIR": routing,
+                     "ROUTES_FILE": os.path.join(routing, "routes.json"), "PROVIDERS_DIR": str(PROVIDERS)}.items():
+            setattr(rt, k, v)
+        return rt
+
+    def patch_tool(self):
+        email_approval, handler, lambda_routes = self.ea, self.h, self.lr
+
+        def invoke(payload):
+            with mock.patch.object(handler, "telegram_send", self.capture_send), redirect_stdout(io.StringIO()):
+                r = email_approval.handle_proposal(payload["routes_proposal"], "routes")
+            if not r.get("ok"):
+                raise self.rt.Refused(f"the Telegram bot didn't take it: {r.get('error')}")
+            return r
+
+        patches = [mock.patch.object(self.rt.files, "is_root", lambda: True),
+                   mock.patch.object(self.rt.approval, "load_approval_key", lambda *a, **k: KEY),
+                   mock.patch.object(self.rt, "invoke_bot", invoke),
+                   mock.patch.object(self.rt.turn, "kind_of", lambda *a, **k: self.kind),
+                   mock.patch.object(self.rt.turn, "detached", lambda *a, **k: self.detached),
+                   mock.patch.object(self.rt.owner_tz, "zone", lambda *a: TZ),
+                   mock.patch.object(email_approval, "approval_key", lambda: KEY),
+                   mock.patch.object(lambda_routes, "approval_key", lambda: KEY),
+                   mock.patch.dict(os.environ, {"SUDO_USER": "agent"})]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def capture_send(self, chat_id, text, **extra):
+        self.shown.append({"chat_id": chat_id, "text": text, **extra})
+        return {"ok": True, "result": {"message_id": 5}}
+
+    def run_it(self, *argv, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(sys, "stdin", io.StringIO(stdin or "")):
+            code = self.rt.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def rules(self):
+        return routes.load(self.rt.ROUTES_FILE, os.getuid())["rules"]
+
+    def command(self, text, user=OWNER):
+        """/routes ... typed in Telegram -> what the Lambda queued (or its reply)."""
+        queued, replies = [], []
+        h = self.h
+        with mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs/q"), \
+                mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)), \
+                mock.patch.object(h, "telegram_reply", lambda chat, text, **k: replies.append(text) or {"ok": 1}), \
+                mock.patch.object(h, "send_to_bridge", lambda body: queued.append(body)), \
+                mock.patch.object(h, "instance", lambda: {"State": {"Name": "running"}}), \
+                redirect_stdout(io.StringIO()):
+            self.lr.cmd_routes(text, int(user), user)
+        return queued, replies
+
+    def apply(self, token):
+        code, out, err = self.run_it("--approval", stdin=json.dumps(token))
+        return code, json.loads(out.strip().splitlines()[-1])
+
+
+class OwnerCommandTest(RaRoutesBase):
+    def test_set_list_reset_persist_and_are_atomic(self):
+        (body,), _ = self.command("/routes set email deepseek")
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["text"].splitlines()[:3], ["🧭 Routing set", "Work: Fresh email turns",
+                                                        "Runs on: deepseek (main)"])
+        st = os.stat(self.rt.ROUTES_FILE)
+        self.assertEqual(oct(stat.S_IMODE(st.st_mode)), "0o644")
+        self.assertEqual(oct(stat.S_IMODE(os.stat(self.rt.ROUTES_DIR).st_mode)), "0o755")
+        self.assertEqual([n for n in os.listdir(self.rt.ROUTES_DIR)], ["routes.json"], "no temp file left")
+        rule = self.rules()["email"]
+        self.assertEqual((rule["agent"], rule["account"], rule["by"], rule["via"]),
+                         ("deepseek", "main", "telegram:42", "command"))
+        # A "restart" or deploy: a fresh copy of the tool and the host's reader see the same file.
+        self.rt = self.point(load_tool("ra-routes"))
+        self.patch_tool()
+        self.assertEqual(self.rules()["email"]["agent"], "deepseek")
+        sel = job_routes.resolve("email", "claude", state=job_routes.load(self.rt.ROUTES_FILE, owner=os.getuid()))
+        self.assertEqual((sel.agent, sel.strict), ("deepseek", True))
+        (body,), _ = self.command("/routes set task codex work")
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        (body,), _ = self.command("/routes reset all")
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual((code, self.rules()), (0, {}))
+        self.assertTrue(res["text"].startswith("🧭 Routing reset\nWork: All work"))
+        events = [(e["action"], e["outcome"], e["actor"]) for e in routes_activity()]
+        self.assertIn(("set", "done", "owner"), events)
+        self.assertIn(("reset", "done", "owner"), events)
+        self.assertEqual(root_actions()[-1]["action"], "routes.reset")
+
+    def test_replay_order_signature_and_support_are_checked(self):
+        (old,), _ = self.command("/routes set email deepseek")
+        (new,), _ = self.command("/routes set email claude")
+        new["routes_approval"]["iat"] += 1  # a later command (re-signed below)
+        new["routes_approval"]["exp"] += 1
+        new["routes_approval"]["sig"] = self.lr.sign(KEY, new["routes_approval"])
+        self.assertEqual(self.apply(new["routes_approval"])[0], 0)
+        code, res = self.apply(old["routes_approval"])
+        self.assertEqual(code, 3)
+        self.assertIn("a newer routing change was made", res["text"])
+        code, res = self.apply(new["routes_approval"])
+        self.assertIn("used already", res["text"])
+        forged = dict(new["routes_approval"], agent="codex")
+        self.assertIn("signature is wrong", self.apply(forged)[1]["text"])
+        (dev,), _ = self.command("/routes set dev deepseek")
+        dev["routes_approval"]["iat"] += 5
+        dev["routes_approval"]["exp"] += 5
+        dev["routes_approval"]["sig"] = self.lr.sign(KEY, dev["routes_approval"])
+        code, res = self.apply(dev["routes_approval"])
+        self.assertEqual(code, 3)
+        self.assertIn("deepseek doesn't run dev jobs", res["text"])
+        self.assertEqual(self.rules()["email"]["agent"], "claude")
+        self.assertNotIn("dev", self.rules())
+
+    def test_lambda_only_the_owner_and_valid_commands(self):
+        queued, replies = self.command("/routes set email deepseek", user="77")
+        self.assertEqual(queued, [])
+        self.assertIn("⛔ Not allowed", replies[0])
+        self.assertEqual(self.h.who("77"), "system")
+        for bad in ("/routes set chat deepseek", "/routes set email Deep!", "/routes set email deepseek team",
+                    "/routes reset", "/routes frobnicate"):
+            queued, replies = self.command(bad)
+            self.assertEqual(queued, [], bad)
+            self.assertTrue(replies[0].startswith("❓ Unknown /routes option"), bad)
+        queued, replies = self.command("/routes")
+        self.assertEqual(queued[0]["routes_status"], True)
+        with mock.patch.object(self.h, "instance", lambda: {"State": {"Name": "stopped"}}):
+            q, r = [], []
+            with mock.patch.object(self.h, "CHAT_QUEUE_URL", "https://sqs/q"), \
+                    mock.patch.object(self.h, "send_to_bridge", q.append), \
+                    mock.patch.object(self.h, "telegram_reply", lambda chat, text, **k: r.append(text)):
+                self.lr.cmd_routes("/routes status", 42, OWNER)
+        self.assertEqual(q, [], "a stopped host isn't woken for a look")
+        self.assertIn("unknown", r[0])
+
+    def test_routes_is_in_the_menu_and_routed_here(self):
+        import commands
+        self.assertIn("routes", dict(commands.MENU))
+        self.assertEqual(self.h.COMMANDS["routes"][0], self.h.LAMBDA)
+        self.assertIn("routes", self.h.CALLBACKS)
+
+
+class ProposalTest(RaRoutesBase):
+    def tap(self, letter="a", text=None, label=None):
+        shown = self.shown[-1]
+        data = shown["reply_markup"]["inline_keyboard"][0][0 if letter == "a" else 1]["callback_data"]
+        data = f"routes:{letter}:" + data.split(":", 2)[2]
+        cq = {"id": "cq", "from": {"id": 42}, "data": data,
+              "message": {"chat": {"id": 42}, "message_id": 5, "text": text or shown["text"],
+                          "reply_markup": support.approval_markup(data, label)}}
+        queued = []
+        h = self.h
+        with mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs/q"), \
+                mock.patch.object(self.ea, "webhook_secret_now", lambda: "s"), \
+                mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)), \
+                mock.patch.object(h, "answer_callback", lambda *a, **k: None), \
+                mock.patch.object(h, "webhook_call", lambda *a, **k: {"ok": True}), \
+                redirect_stdout(io.StringIO()):
+            self.ea.handle_routes_callback(cq, {"x-telegram-bot-api-secret-token": "s"})
+        return queued
+
+    def test_approve_applies_exactly_the_shown_proposal_once(self):
+        code, out, err = self.run_it("propose", "email", "deepseek")
+        self.assertEqual(code, 0, err)
+        self.assertIn("NOT changed yet: request", out)
+        self.assertEqual(self.rules(), {}, "nothing changes before the tap")
+        text = self.shown[-1]["text"]
+        self.assertTrue(text.startswith("🧭 Change job routing? (request "), text)
+        self.assertIn("Work: Fresh email turns\nNow: default\nNew: deepseek (main) · strict", text)
+        self.assertTrue(text.endswith("Nothing changes until you tap Approve."))
+        self.assertEqual([b["text"] for b in self.shown[-1]["reply_markup"]["inline_keyboard"][0]],
+                         ["Approve", "Discard"])
+        [edited] = self.tap(text=text.replace("deepseek", "codex"))  # signed, but not what root showed
+        code, res = self.apply(edited["routes_approval"])
+        self.assertEqual(code, 3)
+        self.assertIn("isn't request", res["text"])
+        self.assertEqual(self.rules(), {})
+        [body] = self.tap()
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual(code, 0, res)
+        self.assertEqual(self.rules()["email"]["via"][:9], "proposal:")
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual(code, 3)
+        self.assertIn("already approved or discarded", res["text"])
+        acts = [(e["action"], e["outcome"], e["actor"]) for e in routes_activity()]
+        for want in (("request", "proposed", "agent"), ("set", "approved", "owner"), ("set", "done", "owner")):
+            self.assertIn(want, acts)
+
+    def test_discard_and_reset_proposals(self):
+        self.run_it("propose", "task", "codex", "alt")
+        [body] = self.tap("d")
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["text"].startswith("🗑 Routing proposal discarded"))
+        self.assertEqual(self.rules(), {})
+        os.makedirs(self.rt.ROUTES_DIR, mode=0o755, exist_ok=True)
+        self.rt.save_rules({"changed": 1, "rules": {"task": {"agent": "codex", "account": "alt", "changed": 1}}})
+        self.run_it("propose", "task", "--reset")
+        self.assertIn("Now: codex (alt) · strict\nNew: default (as before, with its fallback)", self.shown[-1]["text"])
+        [body] = self.tap()
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules(), {})
+
+    def test_untrusted_turns_cant_even_propose(self):
+        for kind in ("mail", "peer_mail", "task", "followup", "jobfail"):
+            self.kind = kind
+            code, out, err = self.run_it("propose", "email", "deepseek")
+            self.assertEqual(code, 3, kind)
+            self.assertIn("can't be proposed from a turn started by", err)
+            self.assertIn("/routes", err)
+        self.kind, self.detached = None, True
+        code, out, err = self.run_it("propose", "email", "deepseek")
+        self.assertEqual(code, 3)
+        self.assertIn("detached", err)
+        self.assertEqual(self.shown, [], "no card reached the owner")
+        self.assertEqual(root_actions()[-2]["reason"], "untrusted_turn")
+
+    def test_unsupported_proposals_and_limits(self):
+        code, _, err = self.run_it("propose", "dev", "deepseek")
+        self.assertEqual(code, 3)
+        self.assertIn("doesn't run dev jobs", err)
+        self.assertEqual(self.run_it("propose", "email", "nope")[0], 3)
+        self.assertEqual(self.run_it("propose", "all", "--reset")[0], 3)
+        for _ in range(self.rt.MAX_PENDING):
+            self.assertEqual(self.run_it("propose", "email", "deepseek")[0], 0)
+        code, _, err = self.run_it("propose", "email", "deepseek")
+        self.assertEqual(code, 3)
+        self.assertIn("already waiting", err)
+
+    def test_list(self):
+        code, out, _ = self.run_it("list")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), ["🧭 Job routing", "Fresh email turns: default", "Scheduled tasks: default",
+                                            "Follow-ups: default", "New dev jobs: default"])
+
+
+class RelayTest(unittest.TestCase):
+    def test_routes_bodies_run_at_once(self):
+        self.assertTrue(email_relay.wanted({"routes_approval": {}, "chat_id": 1}))
+        self.assertTrue(email_relay.wanted({"routes_status": True, "chat_id": 1}))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append((argv, kw["input"]))
+            return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "text": "🧭 Routing set"}).encode(),
+                             stderr=b"")
+
+        tg = support.FakeTelegram()
+        email_relay.run_routes_approval(tg, {"routes_approval": {"act": "routes"}, "chat_id": 42}, runner)
+        self.assertEqual(calls[0][0], ["sudo", "-n", "/usr/local/bin/ra-routes", "--approval"])
+        self.assertEqual(tg.texts()[-1], "🧭 Routing set")
+        self.assertEqual(support.agent_actions("bridge.approval_relay")[-1]["meta"]["kind"], "routes_approval")
+
+    def test_status_shows_rules_and_readiness(self):
+        support.write_routes({"email": ("deepseek", "main"), "dev": ("codex", "alt")})
+        self.addCleanup(support.write_routes, {})
+        tg = support.FakeTelegram()
+        with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, root=None: agent == "deepseek"):
+            email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
+        lines = tg.texts()[-1].splitlines()
+        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: deepseek (main) · strict · ready",
+                                     "Scheduled tasks: default", "Follow-ups: default",
+                                     "New dev jobs: codex (alt) · strict · ⚠️ codex isn't available on this host"])
+        pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")
+        email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=[])
+        self.assertTrue(tg.texts()[-1].startswith("❌ Routing rules unreadable"))
+        self.assertEqual(support.agent_actions("route.status")[-1]["reason"], "unreadable")
+
+
+class TurnKindTest(unittest.TestCase):
+    """"mail" and "task" turns are recorded (no routing proposals from them) but never outrank the older kinds."""
+
+    def test_new_kinds_never_outrank_followup_or_jobfail(self):
+        recs = {"followup": {"kind": "followup", "pid": 10, "start": 1}, "task": {"kind": "task", "pid": 11, "start": 1}}
+        with mock.patch.object(turn, "_matching", lambda *a: ([recs["task"]], [recs["followup"]])):
+            self.assertEqual(turn.kind_of(1), "followup")
+        with mock.patch.object(turn, "_matching", lambda *a: ([recs["task"]], [])):
+            self.assertEqual(turn.kind_of(1), "task")
+        self.assertIn("mail", turn.KINDS)
+        self.assertNotIn("mail", turn.READ_ONLY)
+
+
+if __name__ == "__main__":
+    unittest.main()

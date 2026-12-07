@@ -2,8 +2,9 @@
 
 Each task is one schedule in TASK_GROUP. Its target is this Lambda, and the
 target input carries the task: {"scheduled_task": {id, chat_id, user_id, agent,
-[account,] prompt, summary}}. account (absent = personal) is the login the host runs it on:
-the account of the chat that created it. When it fires, handler.handle_scheduled() queues the prompt
+[account,] [account_source,] prompt, summary}}. account (absent = personal) is the login the host runs it on:
+the account of the chat that created it; account_source says whether the owner named it ("explicit") or it came
+from the chat ("inherited"; tasks created before it have none), for the host's job routing. When it fires, handler.handle_scheduled() queues the prompt
 for the host and wakes the host if needed.
 
 agent is "auto" unless the owner named one: the host's bridge picks the default
@@ -333,15 +334,21 @@ def list_all():
     return out
 
 
+ACCOUNT_SOURCES = ("explicit", "inherited")
+
+
 def get(task_id):
     s = sched.get_schedule(Name=task_id, GroupName=GROUP)
     return s, json.loads(s["Target"]["Input"])["scheduled_task"]
 
 
 def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False, account=None,
-           kind=None, nonce=None, origin_trace_id=None):
+           kind=None, nonce=None, origin_trace_id=None, account_source=None):
     """account: the login the host runs it on (the creating chat's; None = personal). The
     host checks it against the agent, so here it only has to look like a name.
+    account_source: "explicit" (the owner named it) or "inherited" (the chat's default), kept with the task so the
+    host's job routing (lib/job_routes.py) knows whether a routing rule may replace it; None: not recorded
+    (the host then keeps the stored account as it is, like a task created before this field).
     kind=FOLLOWUP: an f<hex> schedule that is kept after it ran (see the module docstring).
     kind=TODO: the prompt is the owner's to-do text, shown as is when it fires (no agent run)."""
     prompt, summary = (prompt or "").strip(), (summary or "").strip() or expression
@@ -376,6 +383,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         task["origin_trace_id"] = origin_trace_id
     if account and account != "main":
         task["account"] = account
+    if account_source in ACCOUNT_SOURCES:
+        task["account_source"] = account_source
     params = {
         "Name": task_id,
         "GroupName": GROUP,
@@ -785,7 +794,8 @@ def create_followup(req):
                          "Use `agent-tasks create` instead (the owner confirms it).")
     task_id = create(chat_id, user_id, req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
                      f"Follow-up: {reason}", expr, enabled=True, account=req.get("account") or None,
-                     kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"))
+                     kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
+                     account_source=req.get("account_source"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
@@ -1351,7 +1361,8 @@ def create_request(req):
     task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
                      req.get("summary"), expr, req.get("until"), enabled=False,
                      account=req.get("account") or None, nonce=req.get("nonce"),
-                     origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None)
+                     origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None,
+                     account_source=req.get("account_source"))
     s, t = get(task_id)
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
@@ -1570,7 +1581,8 @@ def handle_command(cmd, text, chat_id, user_id):
         else:
             expr, summary, until = parse_every(spec)
         try:
-            task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True)
+            task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True,
+                             account_source="inherited")
         except (ValueError, sched.exceptions.ValidationException) as e:
             activity.record("task", cmd, "refused", None, h.who(user_id), summary, {"reason": str(e)})
             raise

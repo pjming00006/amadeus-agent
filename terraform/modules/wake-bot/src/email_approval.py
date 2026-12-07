@@ -67,6 +67,13 @@ same way, in their own signing domain:
                                                  Discard ("homeline:<a|d>:<id>:<hash>")
   tap -> {"homeline_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
   which runs `ra-homeline --approval` (the bridge sends its outcome line).
+
+Job routing proposals (host/bin/ra-routes propose: an agent asks to route fresh email turns, tasks, follow-ups or
+new dev jobs elsewhere; the owner's own /routes is in routes.py) the same way, in their own signing domain:
+  {"routes_proposal": {"id", "hash", "text", "chat"?}}  direct invoke: show "Change job routing?" with Approve /
+                                                         Discard ("routes:<a|d>:<id>:<hash>")
+  tap -> {"routes_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
+  which runs `ra-routes --approval` (the bridge sends its outcome line).
 """
 
 import hashlib
@@ -94,6 +101,8 @@ CALENDAR_CALLBACK_RE = re.compile(r"calendar:([ad]):([0-9a-f]{12}):([0-9a-f]{32}
 CALENDAR_ACTIONS = {"a": "approve", "d": "discard"}
 HOMELINE_CALLBACK_RE = re.compile(r"homeline:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 HOMELINE_ACTIONS = {"a": "approve", "d": "discard"}
+ROUTES_CALLBACK_RE = re.compile(r"routes:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
+ROUTES_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
 # expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
@@ -154,6 +163,15 @@ def homeline_signing_input(t):
 
 def sign_homeline(key, token):
     return hmac.new(key, homeline_signing_input(token), hashlib.sha256).hexdigest()
+
+
+def routes_signing_input(t):
+    """Same as ra_common.approval.signing_input() in host/bin/ra-routes' proposal domain ("ra-routes-proposal/v1")."""
+    return "\n".join(["ra-routes-proposal/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def sign_routes(key, token):
+    return hmac.new(key, routes_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def sign_peer(key, token):
@@ -445,6 +463,10 @@ def handle_homeline_callback(cq, headers):
     return handle_callback(cq, headers, "homeline")
 
 
+def handle_routes_callback(cq, headers):
+    return handle_callback(cq, headers, "routes")
+
+
 KINDS = {
     # Peer cards are drawn by the bridge (lib/chat/mail_turns.py); every letter's label is listed for the check.
     "peer": {"re": re.compile(r"peer:([prhi]):([0-9a-f]{12}):([0-9a-f]{32})"),
@@ -479,6 +501,10 @@ KINDS = {
                  "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                  "results": {"approve": "Approved: the agent may open it once…", "discard": "Discarding…"},
                  "not_preview": "This message can't approve a home-line page."},
+    "routes": {"re": ROUTES_CALLBACK_RE, "actions": ROUTES_ACTIONS, "sign": sign_routes, "queue": "routes_approval",
+               "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
+               "results": {"approve": "Approved: changing the routing…", "discard": "Discarding…"},
+               "not_preview": "This message can't approve a routing change."},
 }
 
 for _k in KINDS.values():

@@ -75,7 +75,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools; RA_CHAT_ID is also kept
                       by sudo for the ra-* tools, whose approval requests go back to this chat
                       (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
-    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision"; root records 2: lib/tracing/turn_record.py
+    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail"; root
+                      records all but "decision": lib/tracing/turn_record.py
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_GPU_READY      1 when the bridge saw the GPU box healthy, or woke it (lib/chat/gpu_wake.py): don't wake it again
     RA_TRACE_ID       the request's trace id (lib/tracing/tracing.py): inherited by the agent's commands, kept by
@@ -87,7 +88,6 @@ provider_chat contract (in host/providers/<name>/provider.sh):
 import collections
 import json
 import pathlib
-import re
 import signal
 import sys
 import threading
@@ -108,6 +108,7 @@ from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
 import host_config  # same directory
 import idle_stop
+import job_routes
 from devjobs import job_failures, pr_sync
 from chat import mail_turns
 from chat import telegram_files, telegram_reply
@@ -168,11 +169,7 @@ def pick_fallback(current, agents, account=accounts.DEFAULT, same_account=False)
 
 def chat_agents():
     """Providers that implement provider_chat."""
-    found = []
-    for p in sorted((RA_ROOT / "providers").glob("*/provider.sh")):
-        if re.search(r"^provider_chat\(\)", p.read_text(), re.M):
-            found.append(p.parent.name)
-    return found
+    return job_routes.chat_capable(RA_ROOT)
 
 
 # --- State -------------------------------------------------------------------
