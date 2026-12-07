@@ -192,6 +192,14 @@ def _verify_job(job, run=None, trace_id=None):
 turn_record.sign, turn_record.check_job, turn_record.verify_job = _sign, _check_job, _verify_job
 
 
+def _migrate_job(checkpoint, trace_id=None):
+    """Handle worker startup cleanup locally. Migration tests supply their own checkpoint verifier."""
+    return "no test migration configured" if checkpoint else None
+
+
+turn_record.migrate_job = _migrate_job
+
+
 def agent_actions(action):
     """The action events named `action` the code under test wrote as the agent (TRACES/turns), oldest first."""
     out = []
