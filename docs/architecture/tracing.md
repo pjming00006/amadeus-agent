@@ -149,7 +149,7 @@ runner, PR sync/validate, the pre-push guard):
   `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.logs`, `github.compare`,
   `github.issues`, `github.issue` (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.continue_job`, `turn.check_job`,
-  `turn.verify_job` (ra-turn); `gateway.secret` (sealed gateway key setup, with the key name only); `homeline.on`,
+  `turn.verify_job`, `turn.migrate_job` (ra-turn); `gateway.secret` (sealed gateway key setup, with the key name only); `homeline.on`,
   `homeline.off`, `laptop_browser.on`, `laptop_browser.off` (meta `via`: telegram / cli),
   `laptop_browser.status`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
   `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event

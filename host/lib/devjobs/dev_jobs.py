@@ -352,15 +352,17 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
         self.dev_rules = self.review_rules = self.review_session = None
+        self.pending_merge_review = None
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
 
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
 
-    def push_branch(self, cwd, branch, stage, *, upstream=False):
+    def push_branch(self, cwd, branch, stage, *, upstream=False, head=None):
         options = ("-u",) if upstream else ()
+        ref = f"{head}:refs/heads/{branch}" if head else branch
         try:
-            self._git(cwd, "push", "--quiet", *options, "origin", branch)
+            self._git(cwd, "push", "--quiet", *options, "origin", ref)
         except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
             job_action(self.job, "push", "error", "git_error", stage=stage)
             raise
@@ -615,29 +617,38 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
 
-    def defer_for_pr(self, holder):
+    def defer_for_pr(self, holder, *, saved_head=None):
         """Publish the branch as it stands and queue one fresh continuation."""
         from devjobs import pr_sync
 
         job, jid = self.job, self.job["id"]
         self.check_cancel()
-        # If the worker stopped during legacy migration, the queued child already has the branch.
-        for child in self._list_jobs():
-            if child.get("continuation_of") == jid:
-                pr_sync.refresh_dependencies(child["after"], child["trace_id"])
-                return child["id"]
+        if saved_head:
+            # If the worker stopped during migration, the queued child already has the branch.
+            for child in self._list_jobs():
+                if child.get("continuation_of") == jid:
+                    pr_sync.refresh_dependencies(child["after"], child["trace_id"])
+                    return child["id"]
         branch, repo = job["branch"], job["repo"]
         repo_dir = WORKSPACE / repo
         check_job_branch(branch, default_branch(repo_dir))
+        # Startup migration runs before any job starts. Live jobs still acquire running-job leases.
+        if not saved_head:
+            self.lease_check("defer", resync=False, ignore_pr_holds=True)
+        sync = self.pending_merge_review
+        head = saved_head or (sync and sync["head"])
+        if head and self._git(self.dev_dir, "rev-parse", "HEAD") != head:
+            self.fail("The saved worktree head changed.", reason="pr_head_changed")
         target = {"branch": branch}
         if job.get("pr_number"):
             target["pr"] = job["pr_number"]
         child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
-                        selection=job.get("selection"), after=[holder["id"]], continuation_of=jid)
+                        selection=job.get("selection"), after=[holder["id"]], continuation_of=jid,
+                        sync=job.get("sync"), merge_review=sync)
 
         def publish():
-            self.push_branch(self.dev_dir or repo_dir, branch, "defer", upstream=True)
+            self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
 
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
         job_action(child, "queue", "ok", "pr_wait", origin_trace_id=job["trace_id"])
@@ -660,12 +671,17 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
     try:
         try:
             if legacy_holder:
+                runner.dev_dir = WORKTREES / job["id"] / "dev"
+                runner.base_ref = f"origin/{job['base']}"
+                checkpoint = job["checkpoint"]
+                if job.get("sync") and (sync := checkpoint.get("pending_sync")):
+                    runner.pending_merge_review = dict(sync, head=checkpoint["head"])
                 raise leases.PRHeld(legacy_holder)
             verdict, result = runner.run()
         except leases.PRHeld as e:
             holder = e.holder
             runner.note(str(e))
-            continuation_id = runner.defer_for_pr(holder)
+            continuation_id = runner.defer_for_pr(holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
         if not continuation_id:
             target = job.get("pr_url") or job.get("compare_url")
             published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
@@ -711,8 +727,9 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
         if continuation_id:
             job.pop("checkpoint", None)
             job.pop("waiting", None)
-            # The continuation can start as soon as the dependency merges and this checkout is gone.
-            remove_checkouts(job, runner.note)
+            # Startup migration runs before scheduling, so keep its checkout until the terminal record is saved.
+            if not legacy_holder:
+                remove_checkouts(job, runner.note)
             pr_number = holder["pr_number"]
             finish_job(job, "done", "ok", "pr_wait", verdict=f"waiting for #{pr_number}",
                        continuation_id=continuation_id)
@@ -743,7 +760,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             job.pop("waiting", None)
             save_job(job)
         trace_job_timing(job)
-        if continuation_id:
+        if continuation_id and not legacy_holder:
             runner.logf.close()
         else:
             runner.cleanup()

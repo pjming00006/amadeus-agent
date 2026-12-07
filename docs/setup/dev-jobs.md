@@ -113,7 +113,8 @@ remote-agent`, `Waits: memory (900 MB free, needs 1200 MB)`, `Waits: 2 jobs runn
 **Unresolved PRs.** A job that ends with findings, needs attention, or fails with a PR keeps its lease until
 the PR merges or closes. A job continuing that PR can use the held files. You can also tap **Release** on
 the result notice or under `/job ID` to let overlapping jobs start. If a running job reaches files
-held by another PR, it pushes its branch and ends. This also happens when a running holder ends unresolved.
+held by another PR, it waits for any running holders, pushes its branch and ends. This also happens when a
+running holder ends unresolved. A continuation of a Sync job still reviews only the merge resolution.
 The worker queues a continuation that starts after the holder's PR merges. The notice names the PR and the
 continuation ID. Use `/stopjob ID` or `agent-dev cancel ID` to cancel the continuation. It shows `Blocked` if
 the holder's PR closes unmerged or you release its lease. You can waive the continuation's dependency with
