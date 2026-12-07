@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "note": "Replays of merged dev-job PRs (agent/* branches) of this repo. parent = the merge commit's first parent (main just before the merge); merge = the merge commit; hidden = every tests/ file the PR changed (never shown to the agent); regression = existing test modules for the touched code that must keep passing. `run.py verify --track coding` checks each case fails before and passes after. Task texts are paraphrases of the PR's own description: the symptom plus the names, messages and output formats the hidden tests check. Where the tests check exact output (codex-usage-spend-limit, job-list-times, stale-continue-button) the text is close to a full spec of that output, not of the fix. Change the version when a change makes old results incomparable.",
+  "cases": [
+    {
+      "id": "calendar-token-form",
+      "title": "ra-calendar: token requests sent as a form",
+      "kind": "bugfix",
+      "pr": 71,
+      "parent": "02b6879e808af0c7e879cd8941e188f93729d8c6",
+      "merge": "44836b72b07b2e1270fb6be20d5bb6dde637917a",
+      "task": "`sudo ra-calendar --setup` (host/bin/ra-calendar) fails: Google rejects the OAuth code exchange, and the token refresh too, with \"Invalid JSON payload received\". Find the cause and fix it without changing how the Calendar API calls are sent, and add tests in tests/test_ra_calendar.py (it has the fake Google endpoints).",
+      "hidden": ["tests/test_ra_calendar.py"],
+      "regression": ["tests/test_rootlib.py", "tests/test_system_messages.py"]
+    },
+    {
+      "id": "codex-usage-spend-limit",
+      "title": "Codex /usage: enterprise spend limit",
+      "kind": "feature",
+      "pr": 28,
+      "parent": "ed7803078c2ce7f82c30bbe7abb3774e38b68a94",
+      "merge": "06bb20f83cff9ccdaac1b8d25af647171e5ac784",
+      "task": "Telegram /usage for Codex (host/providers/codex/usage.py) shows \"live check failed\" / \"no usage windows reported\" for enterprise/workspace ChatGPT plans. Their usage endpoint answers HTTP 200 with `\"plan_type\": \"ent26\"`, `\"rate_limit\": null` and a USD budget instead: `\"spend_control\": {\"reached\": false, \"individual_limit\": {\"unit\": \"usd\", \"limit\": \"400.00\", \"used\": \"86.3577\", \"used_percent\": 22, \"reset_at\": <epoch seconds>}}`, plus `\"credits\": {\"overage_limit_reached\": false, ...}`. Treat such an answer as a successful live check and show the budget as one more usage window labelled `spend limit ($86.36 of $400.00)` (amounts with 2 decimals; just `spend limit` when the amounts or a usd unit are missing), with its used percent and reset time like the other windows. The plan counts as limited when `spend_control.reached` or `credits.overage_limit_reached` is true. Update the module's docstring and add a test in tests/test_usage_limits.py.",
+      "hidden": ["tests/test_usage_limits.py"],
+      "regression": []
+    },
+    {
+      "id": "stale-continue-button",
+      "title": "Telegram: ignore stale \"Continue with\" buttons",
+      "kind": "docs+code",
+      "pr": 7,
+      "parent": "2307573b5d888fae3666ede3b1368d6eb5ac4c6f",
+      "merge": "79ed53f877d56cfa4f673fe0f76bfb43cc83ff46",
+      "task": "Chat bridge usage-limit fallback (host/lib/telegram_bridge.py): when an agent hits its usage limit, the bridge keeps the unanswered message as the chat's \"stalled\" message and offers \"Continue with <agent>\" buttons. Those buttons stay tappable forever. Tapping an old one after the chat went on (a later turn succeeded, or /new reset the chat) switches agent and replays an old message. Fix it: drop the stalled message once a later turn is answered normally (and on /new), and when a \"Continue with\" tap arrives with nothing stalled, change nothing (no agent switch, no turn, chat state untouched) and reply: \"Nothing is waiting for an answer, so that button is out of date. Still chatting with <current agent>; /new <agent> switches.\" Note the behaviour in docs/ARCHITECTURE.md where the fallback is described, and add tests in tests/test_chat_fallback.py.",
+      "hidden": ["tests/test_chat_fallback.py"],
+      "regression": ["tests/test_telegram_bridge.py"]
+    },
+    {
+      "id": "job-list-times",
+      "title": "Dev job list: queued → started/ended times",
+      "kind": "docs+code",
+      "pr": 105,
+      "parent": "1718e6feb46a5f3da5b3f57d41d184c784cc113c",
+      "merge": "329b618f228c19898693896dee79945efdb3828f",
+      "task": "Dev job cards (/jobs, /job, agent-dev list/show; host/lib/dev_job_cards.py, listed by jobs_summary in host/lib/dev_jobs.py) show only one time per job. Change the first line of each card:\n- Times: `HH:MM` when the timestamp is today (owner's zone), `MM/DD HH:MM` on other days, decided per timestamp.\n- Running: `<queued> → started <started>`, then `running <duration>`, e.g. `▶️ 14:44 → started 19:15 · ab12cd · running 26m · review 1/3` (the review part is now `review N/3`, not `review round N/3`).\n- Finished (done, failed, cancelled): `<queued> → <ended>`, with `ran <duration>` (start to end) instead of `done in 47m` / `failed after 1h12m`: `✅ 18:02 → 18:50 · nl7fag · ran 47m · review approved`, `❌ 11/30 22:10 → 11/30 23:22 · abc123 · failed · ran 1h12m`. A job cancelled before it started keeps `cancelled (never started)` after its two times.\n- Queued: the queued time, and after the place in line `· waiting <duration since queued>`, e.g. `⏳ 19:30 · nwo3zc · queued (#1 in line) · waiting 11m`.\n- A missing or unparsable start/end time: show only the one time there is (the queued time, or the end when there's no queued time): `▶️ 19:00 · a · running`, `✅ 19:00 · b · done · review approved`, `❌ 19:00 · c · failed (never started)`, `✅ 19:30 · d · ran 30m`.\n- The list's finished jobs are ordered by finish time, newest first (not by creation time).\nDurations use the existing compact format (45s, 26m, 1h12m, 2d3h). Update the job list rules and example in docs/STYLE.md and the tests (tests/test_job_cards.py, tests/test_dev_jobs_queue.py).",
+      "hidden": ["tests/test_dev_jobs_queue.py", "tests/test_job_cards.py"],
+      "regression": ["tests/test_dev_jobs_runner.py"]
+    },
+    {
+      "id": "drive-upload-session-url",
+      "title": "ra-drive put: PUT the exact session URL",
+      "kind": "bugfix",
+      "pr": 37,
+      "parent": "4bf003ca1d4e0fcc11cf727ae21a3dd849040736",
+      "merge": "c9272417315a67828f4fbcab92399ee3f3a1b9b4",
+      "task": "`sudo ra-drive put` (host/bin/ra-drive) always fails: check_request refuses the resumable upload's data PUT when the session URL Google returned (the Location header) has query parameters beyond uploadType/upload_id, or repeats one, which Google does. Fix it without loosening the request gate: only the session URL Google returned for this upload may be PUT to, and only while that upload runs. The tests use these names: a module-level `upload_session_ok(start, session)` -> bool (is this Location an acceptable session URL for this upload start URL), a module-level set `_upload_sessions` of the URLs PUT is allowed to right now (empty when no upload runs), and check_request returning \"upload-data\" for that PUT. A Location that isn't acceptable fails the upload with a message containing `unexpected session URL`. Refusal messages must name a URL's query parameter names but never their values (they can be secrets), and say nothing about query params when there is none. Add tests in tests/test_ra_drive.py.",
+      "hidden": ["tests/test_ra_drive.py"],
+      "regression": ["tests/test_host_config.py"]
+    }
+  ]
+}
