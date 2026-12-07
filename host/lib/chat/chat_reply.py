@@ -55,9 +55,20 @@ def parse_reply(agent, returncode, stdout, stderr):
         limit = {"resets": None, "unavailable": " ".join(str(out["unavailable"]).split())[:200]}
     if limit is None and out.get("error"):
         limit = usage_limit(out["error"])
+    if limit is not None and out.get("error") and out.get("safe_retry") in (
+        "quota", "capacity", "provider_preflight"
+    ):
+        limit["safe_retry"] = out["safe_retry"]
     if out.get("error"):
         return out.get("session_id"), f"{agent} error: {out['error']}", limit
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
+
+
+def unavailable_before_dispatch(agent, why, ordered):
+    limit = {"resets": None, "unavailable": why}
+    if ordered:
+        limit["safe_retry"] = "provider_preflight"
+    return None, f"{agent} error: {agent} isn't available: {why}", limit
 
 
 def limit_note(agent, limit):

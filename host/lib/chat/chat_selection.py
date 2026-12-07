@@ -33,6 +33,7 @@ import re
 
 import accounts  # same directory
 import host_config  # same directory
+import job_routes
 from chat import telegram_files
 
 NEW_USAGE = "Usage: /new [agent [model]] [main|alt] [message], e.g. /new claude work, /new deepseek pro"
@@ -95,10 +96,15 @@ def model_label(agent, model, root=None, cfg=None):
     return f"Invalid default alias {default[:80]!r}"
 
 
+def destination_label(agent, account, model=None):
+    return job_routes.destination(agent, account, model or default_model(agent)).label
+
+
 def new_text(agent, account, model=None, root=None):
     """The /new command that starts a conversation like this one (agent, its model, account)."""
     word = model_word(agent, model, root) if model else None
-    return " ".join(filter(None, ("/new", agent, word, account)))
+    binding = job_routes.binding(agent, account, root)
+    return " ".join(filter(None, ("/new", agent, word, binding)))
 
 
 def chat_agent(chat, default=None):
@@ -149,6 +155,8 @@ def choose(chat, agents, want_agent, want_account, default=None, root=None):
     current = chat_agent(chat, default)
     agent = want_agent or (current if current in agents else default)
     if want_account:
+        if accounts.single_binding(agent, root) and want_account != accounts.DEFAULT:
+            raise ValueError(f"{agent} has no selectable account.")
         if want_account not in accounts.accounts_of(agent, root):
             raise ValueError(f"{agent} has only the main account.")
         account = want_account
@@ -191,28 +199,46 @@ def pick_new(chat, agents, text, default=None, picked=None, model=None, root=Non
     return agent, account, model_env(agent, model, root), rest
 
 
-def logged_in_checker(agent, account):
-    return accounts.logged_in(agent, account)
+def logged_in_checker(agent, account, model=None):
+    return accounts.logged_in(agent, account, model=model) if model else accounts.logged_in(agent, account)
 
 
 def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
     """/agent. features: {agent: set}. checker(agent, account) -> logged in (seconds each:
     run in parallel, and the bridge answers /agent on its own thread)."""
-    checker = checker or logged_in_checker
     agent, account = chat_agent(chat, default), chat_account(chat, default)
-    pairs = [(a, acct) for a in agents for acct in accounts.accounts_of(a)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
-        state = dict(zip(pairs, pool.map(lambda pa: checker(*pa), pairs)))
+    chain = job_routes.ui_chain()
+    entries = job_routes.ui_destinations(agents)
+    def ready(dest):
+        if checker:
+            return checker(dest.agent, dest.binding)
+        return logged_in_checker(dest.agent, dest.binding, dest.alias)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(entries), 1)) as pool:
+        state = dict(zip((d.ref for d in entries), pool.map(ready, entries)))
+    alias = chat_model(chat, agent) or default_model(agent)
+    current = job_routes.destination(agent, account, alias)
     model = model_label(agent, chat_model(chat, agent))
-    lines = ["🤖 Agents", f"Agent: {accounts.label(agent, account)}", *([f"Model: {model}"] if model else []),
+    lines = ["🤖 Agents", f"Agent: {current.label}", *([f"Model: {model}"] if model else []),
              f"Conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
              f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)", "",
-             "Accounts (▶ = this chat):"]
-    for a in agents:
-        parts = [f"{'▶ ' if (a, acct) == (agent, account) else ''}{acct} "
-                 f"({'logged in' if state[(a, acct)] else 'not logged in'})"
-                 for acct in accounts.accounts_of(a)]
-        lines.append(f"{a}: " + " · ".join(parts))
+             "Accounts (▶ = this chat):" if chain is None and not any(d.alias for d in entries)
+             else "Destinations (▶ = this chat):"]
+    if chain is None and not any(d.alias for d in entries):
+        for a in agents:
+            parts = [f"{'▶ ' if (a, acct) == (agent, account) else ''}{acct} "
+                     f"({'logged in' if state[job_routes.destination(a, acct).ref] else 'not logged in'})"
+                     for acct in accounts.accounts_of(a)]
+            lines.append(f"{a}: " + " · ".join(parts))
+    else:
+        if chain == []:
+            lines.append("Global chain: empty")
+        for dest, rank in job_routes.ordered(entries, chain):
+            mark = "▶ " if dest.ref == current.ref else ""
+            ready = "ready" if dest.account is None else "logged in"
+            unavailable = "unavailable" if dest.account is None else "not logged in"
+            login = ready if state[dest.ref] else unavailable
+            lines.append(f"{mark}{job_routes.display_order(rank, chain)}{dest.label} · {login}")
     lines += ["", telegram_files.feature_table(agents, agent, features), "",
               "Switch: /new <agent> <main|alt> (either, or both)."]
     lines += [f"Models: /new {a} {' | '.join(models_of(a))}" for a in agents if models_of(a)]

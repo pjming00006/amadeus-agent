@@ -11,8 +11,8 @@ import threading
 import time
 from queue import Empty, SimpleQueue
 
-import accounts
 import host_config
+import job_routes
 import idle_stop
 import usage_limits
 from chat import chat_delivery, chat_selection, conversations, pinned_card, todos
@@ -335,7 +335,8 @@ class GroupCards:
         st.update(view=view, page=page)
         todo_context = ([view, page, [oid for oid, _ in shown]] if view == "todos" else
                         [view, st.get("todo")] if view == "todo" else [])
-        signature = [context[0], context[1] if view == "conversations" else [], agent, account, todo_context]
+        model = chat_selection.chat_model(chat, agent) or chat_selection.default_model(agent)
+        signature = [context[0], context[1] if view == "conversations" else [], agent, account, todo_context, model]
         if signature != st.get("context") or not st.get("revision"):
             st.update(context=signature, revision=secrets.token_hex(6))
 
@@ -361,11 +362,20 @@ class GroupCards:
             buttons = [[button(label, f"go:{data.rsplit(':', 1)[-1]}") for label, data in choices]] if choices else []
             return text, buttons + [[button("Back", "back")]]
         tz = host_config.zone(zone)
-        lines = usage_limits.account_lines(self.quota.get(agent, account, now, tz), now, tz,
-                                           detailed=view == "usage")
-        who = ("Agent", accounts.label(agent, account))
+        snapshot = self.quota.get(agent, account, now, tz)
+        current = job_routes.destination(agent, account, model)
+        who = ("Agent", current.label)
         if view == "usage":
-            return notice("📊 Usage", who, *lines), [[button("Back", "back")]]
+            chain = job_routes.ui_chain()
+            if chain is None and not model:
+                return notice("📊 Usage", who, *usage_limits.account_lines(snapshot, now, tz, detailed=True)), [
+                    [button("Back", "back")]]
+            entries = (job_routes.ui_destinations(self.bridge.tb.chat_agents()) if chain is not None else
+                       job_routes.ui_destinations([agent]))
+            text = usage_limits.destination_report(entries, chain, {(agent, account): snapshot[0]},
+                                                   agent, account, model, (), now, tz, scoped=True)
+            return text, [[button("Back", "back")]]
+        lines = usage_limits.account_lines(snapshot, now, tz, alias=model)
         title = conversations.quoted(conversations.title(conversations.current(chat)))
         return (notice("💬 Current conversation", ("Conversation", title), who, *lines,
                        ("To-dos", f"{len(items)} open" if items else None)),
