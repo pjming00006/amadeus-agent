@@ -976,15 +976,16 @@ def handle_chat_callback(cq):
     chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
     chat:wait              just acknowledge; the user sends the message again later
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
-    chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
+    chat:idlenew:<token>   (conversation notice) queue {"command": "idle_new"}: start fresh, same agent + account
+    chat:idlesummary:<token> queue {"command": "idle_summary"}: summarize before starting fresh
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
-    The bridge checks stay/idlenew/go/retry taps against its state (an out-of-date one changes nothing)."""
+    The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
     if (cq.get("data") or "").startswith(("chat:sync:", "chat:syncignore:")):
         return handle_sync_callback(cq)
     user_id, msg, chat_id = callback_parts(cq)
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16})|"
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|idlesummary|go):([0-9a-f]{1,16})|"
                      r"(retry):([a-z0-9]{6}))", cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         activity.record("chat", "tap", "refused", actor=who(user_id), subject="Not allowed")
@@ -995,7 +996,8 @@ def handle_chat_callback(cq):
         print(f"chat callback {cq.get('data')} on a message that isn't the bridge's own card")
         activity.record("chat", "tap", "refused", actor=who(user_id), subject="not the bridge's own card")
         return answer_ok(cq, NOT_OWN_CARD)
-    action = {"idlenew": "new_conversation", "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
+    action = {"idlenew": "new_conversation", "idlesummary": "new_with_summary",
+              "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
 
     trace_id = activity.new_trace_id() if m[1] or verb else None
 
@@ -1010,7 +1012,8 @@ def handle_chat_callback(cq):
         result = "⚠️ Telegram chat isn't set up"
     elif m[1] or verb:
         body = (chat_body(chat_id, user_id, msg, "", token=token,
-                          command={"idlenew": "idle_new", "retry": "retry_job"}.get(verb, verb)) if verb else
+                          command={"idlenew": "idle_new", "idlesummary": "idle_summary",
+                                   "retry": "retry_job"}.get(verb, verb)) if verb else
                 chat_body(chat_id, user_id, msg, "", command="fallback", agent=m[2]))
         body["trace_id"] = trace_id
         try:
@@ -1021,14 +1024,14 @@ def handle_chat_callback(cq):
             return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
         record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…",
+                  "idlesummary": "⏳ Summarizing the conversation…",
                   "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {m[2]}…"}.get(
                       verb, "🆕 Starting a new conversation…")
     else:
         record("done")
         result = "⏳ Waiting: send your message again after the reset"
-    if verb == "idlenew" and idle_on_reply(msg):
-        # The idle notice on an agent reply (host lib/chat/chat_idle.py): rewriting its text here would lose the
-        # reply's formatting, so only the button goes; the result shows as the toast.
+    if verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(msg):
+        # Preserve the agent reply's formatting. Remove its buttons and show the result as a toast.
         answer_callback(cq, result + (f" {note.splitlines()[0]}" if note else ""))
         return webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
                             reply_markup={"inline_keyboard": []})
@@ -1037,26 +1040,28 @@ def handle_chat_callback(cq):
 
 
 NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
+CONVERSATION_NOTICE_VERBS = ("idlenew", "idlesummary")
+CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conversation")
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
-    "idlenew": re.compile(r"💤 Conversation idle"),          # chat_idle.card (the fallback message)
+    **dict.fromkeys(CONVERSATION_NOTICE_VERBS, CONVERSATION_NOTICE_TITLE),  # chat_idle.card (silent fallback)
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
     "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
 
 
-# The idle notice appended to an agent reply's last line instead (host lib/chat/chat_idle.py line()).
-IDLE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?")
+# A notice appended to an agent reply (host lib/chat/chat_idle.py line()).
+CONVERSATION_NOTICE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?|💬 Long conversation · context ~\d+k tokens per call")
 
 
-def idle_on_reply(msg):
-    """The tapped message is an agent reply carrying the idle line as its last line."""
+def notice_on_reply(msg):
+    """The tapped message is an agent reply carrying a conversation notice as its last line."""
     text = msg.get("text") if isinstance(msg, dict) else None
-    return isinstance(text, str) and bool(IDLE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
+    return isinstance(text, str) and bool(CONVERSATION_NOTICE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
 
 
 def chat_button_ok(msg, data, verb, arg):
@@ -1075,8 +1080,8 @@ def chat_button_ok(msg, data, verb, arg):
     first = text.split("\n", 1)[0]
     if verb == "retry":
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
-    elif verb == "idlenew" and idle_on_reply(msg):
-        title_ok = True  # the idle line closes the agent reply it was appended to
+    elif verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(msg):
+        title_ok = True
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
     if verb == "sync":
@@ -1087,6 +1092,7 @@ def chat_button_ok(msg, data, verb, arg):
         want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
     else:
         want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
+                "idlesummary": BUTTON["new_summary"],
                 "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 

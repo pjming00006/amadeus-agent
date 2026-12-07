@@ -66,7 +66,7 @@ class RealCardsTest(unittest.TestCase):
     def test_idle_notice(self):
         text = chat_idle.due({"session": "s", "last_reply": 1000}, 1000 + 3600, 30)
         self.assertIsNotNone(text)
-        self.ok(text, [[(chat_idle.BUTTON, "chat:idlenew:4600")]])
+        self.ok(text, [chat_idle.buttons("4600")])
 
     def test_idle_line_on_an_agent_reply(self):
         chat = {"session": "s", "last_reply": 1000, "conv_id": "c1", "ctx": {"tokens": 170_000, "cost": 0.62},
@@ -75,7 +75,13 @@ class RealCardsTest(unittest.TestCase):
         mid, text, html = chat_idle.edit_target(chat, info, 1000 + 3600)
         self.assertEqual((mid, html), (9, True))
         shown = "Plan\n• book\n\n" + chat_idle.line(info)  # as Telegram reports the edited message's text
-        self.ok(shown, [[(chat_idle.BUTTON, "chat:idlenew:4600")]])
+        self.ok(shown, [chat_idle.buttons("4600")])
+
+    def test_size_nudge_on_reply_and_card(self):
+        info = {"tokens": 120_000}
+        keyboard = [chat_idle.buttons("a1b2c3d4")]
+        self.ok("Plan\n\n" + chat_idle.line(info), keyboard)
+        self.ok(chat_idle.card(info), keyboard)
 
     def test_usage_limit_offer(self):
         tg = support.FakeTelegram()

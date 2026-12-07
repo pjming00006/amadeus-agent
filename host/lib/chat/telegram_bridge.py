@@ -104,6 +104,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
+from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
 import host_config  # same directory
 import idle_stop
@@ -398,11 +399,16 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     agent, session, account = sel
     trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(),
              "entry": "telegram", "attachments": attachments}
-    turn.conv_id = (state.get(key) or {}).get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
+    with turn.lock:
+        chat = state.get(key) or {}
+        turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
+        context = chat_idle.context_line(chat.get("ctx"))
+        summary = chat.get("previous_summary")
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
-    session, reply, limit = run_with_typing(tg, agent, session, prompt, msg, turn, images, account, trace)
+    session, reply, limit = run_with_typing(tg, agent, session, context + with_summary(prompt, summary),
+                                            msg, turn, images, account, trace)
     if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
         with turn.lock:
             back = None if turn.aborted else conversations.go_back(state.get(key) or {}, sw)
@@ -426,6 +432,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
                                "need": need, "brief": brief}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
+            if trace.get("outcome") != "error":
+                chat.pop("previous_summary", None)
             remember(chat, "user", brief)
             remember(chat, "assistant", reply, agent)
         conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
@@ -441,42 +449,18 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     else:
         ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True,
                       sent=parts)
-    index_messages(state, key, turn.lock, conv, [msg.get("message_id")])
-    index_messages(state, key, turn.lock, conv, ids or [], reply, parts)
+    conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
+    conversations.save_reply(state, key, turn.lock, save_state, conv, ids or [], reply, parts)
+    if limit is None and trace.get("outcome") != "error":
+        chat_idle.nudge(tg, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
     if auto:
         switch_agent(tg, state, key, dict(msg, command="fallback", agent=fb[0]), chat_agents(), turn,
                      why=limit_note(agent, limit), trace_id=trace["trace_id"])
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
-    """Save a finished chat turn (chat_turn) or handoff (switch_agent), unless /new threw it away
-    while it ran (then log and return False: send nothing). Under turn.lock: marks the turn
-    committed (too late to abort), keeps the new conversation ID with the account it runs on,
-    lets update(chat) record the outcome, then saves the state."""
-    with turn.lock:
-        if turn.aborted:
-            log(f"chat {key}: {what} stopped by /new; nothing sent or saved")
-            return False
-        turn.committed = True
-        chat = state.setdefault(key, new_chat(agent, account))
-        if session:
-            chat["session"], chat["account"] = session, account
-        update(chat)
-        save_state(state)
-    return True
-
-
-def index_messages(state, key, lock, conv, ids, reply=None, parts=None):
-    """Index a conversation's Telegram messages (lib/chat/conversations.py); reply: the bot's text they carry;
-    parts: an answered reply's sent parts (Telegram.send(sent=...)), its last kept for the idle notice."""
-    ids = [i for i in ids if i]
-    if ids:
-        with lock:
-            chat = state.setdefault(key, {})
-            conversations.index(chat, ids, conv, text=reply)
-            if parts:
-                conversations.reply_sent(chat, conv, parts)
-            save_state(state)
+    return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, account, what, update,
+                                     save_state)
 
 
 def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None):
@@ -556,10 +540,11 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
             # History goes only to the same kind of account it was written on (main vs alt).
             same = account == old_account
             history = list(old.get("history") or []) if same else []
+            summary = old.get("previous_summary") if same else None
             last = stalled.get("text")
             # The limited conversation is parked (reachable by reply); the new one keeps its title.
             conversations.start_new(state.setdefault(key, {}), agent, account, title=old.get("title"),
-                                    history=list(history))
+                                    history=list(history), **({"previous_summary": summary} if summary else {}))
             save_state(state)
     if refused:
         record("refused", "unsupported_attachment")
@@ -593,8 +578,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": 1 if stalled.get("need") or images else 0}
     turn.conv_id = (state.get(key) or {}).get("conv_id")
-    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
-                                            account, trace)
+    prompt = with_summary(handoff_prompt(prev, history, last), summary)
+    session, reply, limit = run_with_typing(tg, agent, None, prompt, msg, turn, images, account, trace)
     conv = None
 
     def update(chat):
@@ -603,6 +588,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
             if last:
                 chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
         else:
+            if trace.get("outcome") != "error":
+                chat.pop("previous_summary", None)
             if last:
                 remember(chat, "user", stalled.get("brief") or last)
             remember(chat, "assistant", reply, agent)
@@ -612,7 +599,9 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
         return
     parts = []
     ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True, sent=parts)
-    index_messages(state, key, turn.lock, conv, ids or [], reply, parts if limit is None else None)
+    conversations.save_reply(state, key, turn.lock, save_state, conv, ids or [], reply, parts if limit is None else None)
+    if limit is None and trace.get("outcome") != "error":
+        chat_idle.nudge(tg, state, key, turn, save_state, chat_id, conv, trace["trace_id"])
 
 
 def older_than_new(state, key, turn):
@@ -630,16 +619,19 @@ def parse_new(text, agents):
     return chat_selection.parse_new(text, agents)
 
 
-def new_conversation(state, key, text, agents, sent=0, picked=None):
+def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_summary=""):
     """/new [agent] [account] [message]: resets the chat (new conversation, no history, nothing
     stalled) on the (agent, account) chat_selection.choose picks. Returns (agent, account,
     message or ""); raises ValueError, changing nothing, when that account can't be used.
     sent (the /new's SentTimestamp) is kept as the chat's "new_at" watermark: anything sent
     before it is dropped. picked: the (agent, account) the caller already chose (Bridge.cmd_new,
-    which validates before it stops anything). The caller holds the state lock."""
+    which validates before it stops anything). previous_summary is quoted on the first owner turn.
+    The caller holds the state lock."""
     want, want_account, rest = parse_new(text, agents)
     agent, account = picked or chat_selection.choose(state.get(key), agents, want, want_account, default_agent())
     conversations.start_new(state.setdefault(key, {}), agent, account)  # the old one stays reachable by reply
+    if previous_summary:
+        state[key]["previous_summary"] = previous_summary
     if sent:
         state[key]["new_at"] = sent
     save_state(state)
