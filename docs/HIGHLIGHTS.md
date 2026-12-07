@@ -4,7 +4,7 @@ A short, human-readable introduction to this project: what it is, why it's inter
 about it. The [README](../README.md) is the operator's manual and [ARCHITECTURE.md](ARCHITECTURE.md) the
 full design; this page is the overview.
 
-*Numbers as of 2026-12-06.*
+*Numbers as of 2026-12-07.*
 
 ## In one sentence
 
@@ -47,7 +47,8 @@ the same agent to be:
   the host doesn't come back healthy.
 - **Self-maintenance**: every night, agents review the system (security, simplifications, observability
   gaps, yesterday's logs) and send me a short report with at most a few suggestions.
-- **Continuity**: if Claude hits its usage limit mid-conversation, the chat can continue on Codex.
+- **Continuity**: if Claude hits its usage limit mid-conversation, the chat can continue on Codex. When
+  Telegram nudges me about a long conversation, I can start a new one and bring a short summary with me.
 
 ## Architecture in 30 seconds
 
@@ -69,10 +70,10 @@ flowchart LR
 
 - **Serverless front door, sleepy server**: Telegram talks to a Lambda. The EC2 host powers itself off
   when idle and the Lambda wakes it when a message or scheduled task arrives. Typical cost is single-digit
-  dollars a month of AWS plus the Claude subscription.
+  dollars a month of AWS plus the Claude subscription. Pay-as-you-go model calls are billed separately.
 - **No inbound ports, no SSH**: the host only makes outbound connections; admin is through AWS SSM.
-- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 81k lines
-  of Python/shell/Terraform and ~2,450 tests.
+- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 94k lines
+  of Python/shell/Terraform and ~2,800 Python tests.
 
 ## Engineering highlights
 
@@ -99,9 +100,10 @@ API, say), so even approved code or a compromised dependency can't send data any
 ### 3. Agents building the system that runs them
 
 Most of this repo was written by agents through the dev-job loop: a dev agent makes the change on a branch,
-a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 14 days:
-**~425 commits, ~155 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
-became product owner and reviewer: deciding what to build, reviewing PRs, approving deploys.
+a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In about two weeks,
+main reached **517 commits and 182 merged PRs**, with roughly 62% of commits authored by the agent
+identity. My role became product owner and reviewer: deciding what to build, reviewing PRs, approving
+deploys.
 
 Things I had to build to make that work: automatic sync with main when PRs conflict, one sync card at a
 time in PR order, file-scope leases so two jobs can run in parallel without colliding, a validate run on
@@ -118,6 +120,18 @@ DuckDB + dbt for metrics. A nightly review checks that new features actually emi
 
 The host runs Claude Code by default and Codex as fallback; memory, skills, MCP servers and instructions are
 written so any agent CLI can use them. Switching provider is a config change.
+
+I can pick DeepSeek Flash or Pro for each Telegram conversation. Both use the Codex CLI through the model
+gateway and call DeepSeek's hosted API. Flash has handled live calls, and `/usage` estimates monthly spend
+from the gateway's traces.
+
+I can set a default agent and account for each kind of background work in Telegram. Ordered fallback
+merged on Dec 7 and awaits deployment. It adds one fallback order for fresh email, scheduled tasks,
+follow-ups and new dev jobs, with each kind's default setting the starting point. It skips unavailable
+destinations before starting. Email and task turns can also move on after a confirmed quota or capacity
+rejection before any tool use or output. Dev jobs can switch only before they queue. Open chats keep
+their own settings. [Job routing](setup/routing.md),
+[PR #185](https://github.com/pjming00006/remote-agent/pull/185)
 
 The same design reaches a model I host myself, in three layers: an on-demand AWS GPU box running vLLM
 (started only when needed, stops itself after 10 idle minutes, capped at 4 hours a day), a LiteLLM gateway
@@ -137,9 +151,9 @@ and they're a big part of why it feels good to use:
 - **One schema, one writer.** The activity log has one event schema and one helper per writer. The Lambda
   keeps a byte-identical copy of the schema, and a test fails if the two drift apart. It works like a data
   contract between two systems.
-- **A real modelling layer.** Raw JSONL traces go through dbt on DuckDB: staging models, a fact table of
-  traces, and a daily agent-metrics mart. The `report` summary (last 7 days by default) is built from the
-  models, not ad-hoc scripts.
+- **A real modelling layer.** Raw JSONL traces go through dbt on DuckDB. The `report` summary (last 7 days
+  by default) shows token use and latency by workload. I can query the same models to see where a dev
+  job spent its time.
 - **Privacy by design.** Traces store metadata only (names, counts, durations, fixed reason codes), never
   message text. Content stays in the agent's own transcripts, joined by session id when needed.
 - **Data quality checks on the system itself.** A weekly report compares expected scheduled runs with what

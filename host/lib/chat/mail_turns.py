@@ -8,7 +8,7 @@ email to someone else with the bot Bcc'd, only their "Bot:" lines), writes ONE s
 SPOOL (root:agent 0750, files 0640: the agent can read them but not write one, so it can't forge an
 "owner's note"). The bridge checks SPOOL after every SQS poll (tick) and runs each new file as one agent
 turn in the owner's chat (the first allowlisted Telegram user) through lib/chat/unattended_turn.py, like a
-scheduled task: default agent, main account (or the "email" routing rule's, strict: lib/job_routes.py), fresh
+job routing (lib/job_routes.py), fresh
 conversation, labeled reply, usage-limit fallback (none for a routed turn),
 the task idle clock (lib/idle_stop.py: not owner activity). Unlike a task: no failure emails and not in
 the weekly task report (trace entries "mail" and "peer_mail").
@@ -548,10 +548,7 @@ def resume(tb, tg, agents, msg, state, lock):
 
 
 def run(tb, tg, agents, msg, state=None, lock=None):
-    """The worker runs one spooled batch (telegram_bridge.handle). A fresh one (the owner's notes, or a correspondent's
-    email opened as a new conversation) runs where the "email" routing rule says (lib/job_routes.py: strict, no
-    fallback), else on the default agent and main account as before. A matched reply resumes its conversation
-    on that conversation's own agent and account: routing never changes it."""
+    """Dispatch a new email turn or resume a correspondent reply on its recorded route."""
     batch = msg["mail"]
     owner = msg.get("user_id")
     if (batch.get("peer") or {}).get("resume"):
@@ -568,7 +565,7 @@ def run(tb, tg, agents, msg, state=None, lock=None):
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})")
     agent, account = sel.agent, sel.account
-    if getattr(sel, "ordered", False):
+    if sel.ordered:
         return unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t,
                                    kind, state, lock, candidates=candidates)
     why = job_routes.problem(sel, agents)

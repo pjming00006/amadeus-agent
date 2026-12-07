@@ -44,6 +44,9 @@ from pathlib import Path
 
 import named_profiles
 import accounts  # same directory
+import host_config
+import model_capabilities
+from chat import capability_card
 from chat import chat_decisions
 from chat import chat_idle
 from chat import chat_reactions
@@ -57,7 +60,7 @@ from devjobs import job_failures
 from devjobs import pr_sync
 from tracing import tracing
 from host_config import log  # same directory
-from chat.telegram_format import notice
+from chat.telegram_format import BUTTON, notice
 
 IDLE_EVERY = 30  # s between idle checks
 OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
@@ -72,7 +75,7 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
-    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore")
+    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities")
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -93,10 +96,23 @@ class Controls:
         chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
 
         def run():
-            sent = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()))
+            sent = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()),
+                                buttons=[(BUTTON["capabilities"], "chat:capabilities")])
             return ("ok", None) if sent else ("error", "send_failed")
 
         threading.Thread(target=self.control, args=(body, "agent", run), daemon=True).start()
+
+    def show_capabilities(self, body):
+        chat_id = body["chat_id"]
+        chat = self.chat_copy(chat_id)
+        cfg = host_config.load()
+        provider = chat_selection.chat_agent(chat, self.tb.default_agent())
+        report = model_capabilities.selected(provider, chat.get("account"), chat.get("model"), cfg,
+                                             session=chat.get("session"))
+        sent = self.tg.send(chat_id, capability_card.render(report))
+        tracing.write_action("bridge", "bridge.capabilities", "ok" if sent else "error",
+                             None if sent else "send_failed", body["trace_id"],
+                             destination=report.destination.id)
 
     def answer(self, chat_id, name, fn, *args):
         try:
@@ -241,8 +257,7 @@ class Controls:
                 target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
             else:
                 agents = tb.chat_agents()
-                target, why = conversations.go_to(chat, cid, agents, lambda a, acct: chat_selection.choose(
-                    None, agents, a, acct if acct != accounts.DEFAULT else None, tb.default_agent()))
+                target, why = conversations.go_to(chat, cid, agents, chat_selection.check_resume)
                 if not why and cid != prev.get("conv_id"):
                     tb.save_state(self.state)
         if why:
@@ -332,11 +347,14 @@ class Controls:
                         raise ValueError("This profile's provider or login is unavailable.")
                     picked, model = (dest.agent, dest.account), dest.alias
                 else:
-                    picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
+                    picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent(),
+                                                   want_model=w_model)
                     model = chat_selection.choose_model(self.state.get(key), picked[0], w_agent, w_model)
             except ValueError as e:
                 self.delete(receipt)
-                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
+                hint = ("Send this command", e.command) if isinstance(e, chat_selection.UnsupportedAccount) else (
+                    chat_selection.NEW_USAGE,)
+                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), *hint))
                 return "refused", "selection_unavailable"
             with self.cond:
                 cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
@@ -362,7 +380,8 @@ class Controls:
                                     profile_id=profile.id)
             else:
                 want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked, model=model)
-            model = chat_selection.model_label(want, chat_selection.chat_model(self.state[key], want))
+            alias = chat_selection.chat_model(self.state[key], want)
+            model = chat_selection.model_label(want, alias)
             if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
                 conversations.carry(self.state[key], carry, sent)
                 tb.save_state(self.state)
@@ -378,8 +397,8 @@ class Controls:
                 self.delete(h)
         if not rest:
             self.delete(receipt)
-        agent_label = want if profile and account is None else accounts.label(want, account)
-        reply = notice("🆕 New conversation", ("Agent", agent_label), ("Model", model),
+        reply = notice("🆕 New conversation", ("Agent", chat_selection.destination_label(want, account, alias)),
+                       ("Model", model),
                        ("Profile", profile.name if profile else None),
                        carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
@@ -426,7 +445,9 @@ class Controls:
             tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
             log(f"ignored a button from user {body.get('user_id')}")
             return
-        if action == "stay":
+        if action == "capabilities":
+            self.control(body, action, self.show_capabilities, body)
+        elif action == "stay":
             self.control(body, action, self.tap_stay, body, mid, sent)
         elif action == "go":
             self.control(body, action, self.switch_to, body["chat_id"], str(body.get("token") or ""))
@@ -521,7 +542,9 @@ class Controls:
         with self.lock:
             chat = self.state.get(key) or {}
             agents = tb.chat_agents()
-            agent, session, account = chat.get("agent"), chat.get("session"), tb.chat_account(chat)
+            agent, session = chat.get("agent"), chat.get("session")
+            account = chat_selection.chat_account(chat, tb.default_agent())
+            launch_account = tb.chat_account(chat)
             model = chat_selection.chat_model(chat, agent)  # the new conversation keeps it
             profile_id = chat.get("profile_id")
             current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
@@ -542,7 +565,7 @@ class Controls:
         summary, reason = "", "provider_error"
         try:
             resumed, reply, limit = tb.run_with_typing(self.tg, agent, session, SUMMARY_PROMPT.read_text(), body,
-                                                        turn, account=account, trace=trace, model=model, **options)
+                                                        turn, account=launch_account, trace=trace, model=model, **options)
             if limit is not None:
                 reason = "limited"
             elif trace.get("outcome") == "ok":
@@ -565,7 +588,7 @@ class Controls:
                                 previous_summary=summary, model=model,
                                 **({"profile_id": profile_id} if profile_id else {}))
         record("ok" if summary else "error", None if summary else reason)
-        self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", accounts.label(agent, account)),
+        self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", chat_selection.destination_label(agent, account, model)),
                                     ("Model", chat_selection.model_label(agent, model)),
                                     ("Your next message gets the previous conversation's summary." if summary else
                                      "The summary failed. This conversation starts fresh."),

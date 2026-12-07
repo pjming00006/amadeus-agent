@@ -7,6 +7,7 @@ Fake Telegram and agent turns; provider_features runs the real deepseek provider
 file. No network, no AWS, no DeepSeek.
 """
 
+from copy import deepcopy
 import json
 import os
 import pathlib
@@ -104,8 +105,8 @@ class SelectionTest(ConfigMixin, unittest.TestCase):
 
     def test_new_text_round_trips(self):
         text = cs.new_text("deepseek", "main", PRO)
-        self.assertEqual(text, "/new deepseek pro personal")
-        self.assertEqual(cs.parse_selection(text, AGENTS), ("deepseek", "main", PRO, ""))
+        self.assertEqual(text, "/new deepseek pro")
+        self.assertEqual(cs.parse_selection(text, AGENTS), ("deepseek", None, PRO, ""))
         self.assertEqual(cs.new_text("claude", "alt"), "/new claude work")
 
 
@@ -161,14 +162,14 @@ class BridgeModelTest(BridgeBase):
 
     def test_new_deepseek_flash(self):
         self.dispatch("/new deepseek flash")
-        self.assertEqual(self.notices()[-1], "🆕 New conversation\nAgent: deepseek (main)\nModel: deepseek-flash")
+        self.assertEqual(self.notices()[-1], "🆕 New conversation\nAgent: DeepSeek Flash\nModel: deepseek-flash")
         self.assertEqual(self.state["1"]["model"], FLASH)
         self.dispatch("hi")
         self.assertEqual((self.calls[-1]["agent"], self.calls[-1]["model"]), ("deepseek", FLASH))
 
     def test_new_deepseek_pro_with_a_first_message(self):
         self.dispatch("/new deepseek pro explain monads")
-        self.assertEqual(self.notices()[-1], "🆕 New conversation\nAgent: deepseek (main)\nModel: deepseek-pro")
+        self.assertEqual(self.notices()[-1], "🆕 New conversation\nAgent: DeepSeek Pro\nModel: deepseek-pro")
         call, = self.calls
         self.assertEqual((call["agent"], call["session"], call["model"]), ("deepseek", None, PRO))
         self.assertTrue(call["text"].endswith("explain monads"), call["text"])
@@ -185,7 +186,7 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new deepseek pro")
         self.dispatch("/new deepseek hello")
         self.assertEqual(self.notices()[-1],
-                         "🆕 New conversation\nAgent: deepseek (main)\nModel: deepseek-flash (default)")
+                         "🆕 New conversation\nAgent: DeepSeek Flash\nModel: deepseek-flash (default)")
         self.assertNotIn("model", self.state["1"])
         self.assertIsNone(self.calls[-1]["model"], "no RA_MODEL: provider.sh uses deepseek_model_alias")
         self.use_config({"deepseek_model_alias": PRO})
@@ -209,8 +210,72 @@ class BridgeModelTest(BridgeBase):
                 expected = f"Model: Invalid default alias {alias!r}"
                 self.assertIn(expected, self.notices()[-1].splitlines())
                 status = tb.agent_report(self.state["1"], AGENTS, {}, checker=lambda a, acct: True)
-                self.assertIn(expected, status.splitlines())
+                self.assertIn("Model: Unknown", status.splitlines())
                 self.assertNotIn("model", self.state["1"])
+
+    def test_work_to_single_binding_and_legacy_personal(self):
+        work = accounts.config_dir("claude", "alt")
+        work.mkdir(exist_ok=True)
+        self.dispatch("/new claude work")
+        self.assertEqual(self.state["1"]["account"], "alt")
+        self.dispatch("/new deepseek pro")
+        self.assertTrue(self.notices()[-1].startswith("🆕 New conversation\nAgent: DeepSeek Pro"))
+        self.assertEqual(self.state["1"]["model"], PRO)
+        self.dispatch("hello")
+        before = deepcopy(self.state)
+        for command in ("/new deepseek", "/new deepseek flash", "/new deepseek pro"):
+            with self.subTest(command=command):
+                self.dispatch(command + " work")
+                self.assertEqual(self.tg.texts()[-1].splitlines(), [
+                    "❌ Nothing changed", "Reason: deepseek has no selectable account.",
+                    "Send this command", command,
+                ])
+                self.assertEqual(self.state, before)
+                self.assertEqual(len(self.calls), 1)
+        self.dispatch("/new deepseek pro personal")
+        self.assertEqual(self.state["1"]["model"], PRO)
+
+    def test_agent_command_uses_rank_and_marks_current_alias(self):
+        support.write_routes({}, chain=["codex-alt", "deepseek-pro", "claude-main"])
+        self.addCleanup(support.write_routes, {})
+        self.dispatch("/new deepseek pro")
+        with mock.patch("chat.bridge_controls.threading.Thread") as worker:
+            self.dispatch("/agent")
+        called = worker.call_args.kwargs
+        with mock.patch.object(accounts, "logged_in", return_value=True):
+            called["target"](*called["args"])
+        text = self.tg.texts()[-1]
+        self.assertIn("Agent: DeepSeek Pro", text)
+        self.assertIn("1. codex (alt) · logged in\n▶ 2. DeepSeek Pro · ready\n3. claude (main)", text)
+        self.assertIn("Unranked · DeepSeek Flash", text)
+        self.assertNotIn("DeepSeek Pro (main)", text)
+        self.assertEqual(text.count("▶ 2."), 1)
+
+    def test_private_usage_command_preserves_order_and_separate_alias_data(self):
+        import usage_limits
+
+        support.write_routes({}, chain=["deepseek-pro", "deepseek-flash", "claude-main"])
+        self.addCleanup(support.write_routes, {})
+        self.dispatch("/new deepseek flash")
+        with mock.patch("chat.bridge_controls.threading.Thread") as worker:
+            self.dispatch("/usage")
+        called = worker.call_args.kwargs
+
+        def usage(agent, *args):
+            if agent == "deepseek":
+                return {"by_alias": {PRO: ["Estimated spend: $1"], FLASH: ["Estimated spend: $2"]},
+                        "shared_lines": ["Since: Dec 1"], "lines": ["Spend this month: $3"]}
+            return {"windows": [{"label": "5-hour", "used_percent": 5}]}
+
+        with mock.patch.object(usage_limits, "query", side_effect=usage):
+            called["target"](*called["args"])
+        text = self.tg.texts()[-1]
+        self.assertIn("1. DeepSeek Pro\nEstimated spend: $1", text)
+        self.assertIn("▶ 2. DeepSeek Flash\nEstimated spend: $2", text)
+        self.assertIn("3. claude (main)\n5-hour: 5% used", text)
+        self.assertIn("Unranked · codex (main)", text)
+        self.assertNotIn("$3", text)
+        self.assertEqual(text.count("Since: Dec 1"), 1)
 
     def test_bare_new_keeps_the_model(self):
         self.dispatch("/new deepseek pro")
@@ -258,7 +323,7 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("back to pro", reply_to={"from": "bot", "name": None, "text": "x", "partial": False,
                                               "media": None, "message_id": pro_reply})
         switched = next(t for t in self.tg.texts() if t.startswith("↩️ Switched conversation"))
-        self.assertIn("\nAgent: deepseek (main)\nModel: deepseek-pro\n", switched)
+        self.assertIn("\nAgent: DeepSeek Pro (was DeepSeek Flash)\nModel: deepseek-pro\n", switched)
         self.assertEqual((self.calls[-1]["session"], self.calls[-1]["model"]), ("deepseek-1", PRO))
         self.assertEqual(self.state["1"]["model"], PRO)
         parked = [c for c in self.state["1"]["convs"].values() if c.get("model") == FLASH]
@@ -270,9 +335,9 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new claude")
         self.dispatch("question for claude")
         self.dispatch("/chats 2")
-        self.assertIn("Agent: deepseek (main) (was claude (main))\nModel: deepseek-pro", self.tg.texts()[-1])
+        self.assertIn("Agent: DeepSeek Pro (was claude (main))\nModel: deepseek-pro", self.tg.texts()[-1])
         self.dispatch("/where")
-        self.assertIn("Agent: deepseek (main)\nModel: deepseek-pro", self.tg.texts()[-1])
+        self.assertIn("Agent: DeepSeek Pro\nModel: deepseek-pro", self.tg.texts()[-1])
         self.dispatch("more")
         self.assertEqual((self.calls[-1]["agent"], self.calls[-1]["session"], self.calls[-1]["model"]),
                          ("deepseek", "deepseek-1", PRO))
@@ -280,7 +345,7 @@ class BridgeModelTest(BridgeBase):
     def test_agent_report_shows_the_model(self):
         self.dispatch("/new deepseek pro")
         text = tb.agent_report(self.state["1"], AGENTS, {a: set() for a in AGENTS}, checker=lambda a, acct: True)
-        self.assertTrue(text.startswith("🤖 Agents\nAgent: deepseek (main)\nModel: deepseek-pro\n"), text)
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: deepseek\nModel: deepseek-pro\n"), text)
         self.assertIn("Models: /new deepseek flash | pro", text)
         self.dispatch("/new claude")
         text = tb.agent_report(self.state["1"], AGENTS, {a: set() for a in AGENTS}, checker=lambda a, acct: True)
@@ -293,7 +358,7 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new deepseek pro")
         chat = self.state["1"]
         self.assertEqual(cs.new_text(chat["agent"], cs.chat_account(chat), cs.chat_model(chat)),
-                         "/new deepseek pro personal")
+                         "/new deepseek pro")
 
     def test_fallback_notice_returns_to_the_selected_model(self):
         def unavailable(agent, *args, **kwargs):
@@ -335,6 +400,26 @@ class RunAgentEnvTest(ConfigMixin, unittest.TestCase):
         self.assertNotIn("RA_MODEL", self.env_of("deepseek"), "the default: never inherited")
         self.assertNotIn("RA_MODEL", self.env_of("deepseek", "luna"), "not one of its models")
         self.assertNotIn("RA_MODEL", self.env_of("codex", PRO), "codex has no models")
+
+
+    def test_task_exec_env_uses_the_attempt_alias(self):
+        self.use_config({"deepseek_model_alias": FLASH})
+        support.write_routes({"task": {"ref": "deepseek-pro"}}, chain=["deepseek-flash", "deepseek-pro"])
+        self.addCleanup(support.write_routes, {})
+        seen = []
+
+        def start(agent, account, session, extra, root, **kwargs):
+            seen.append((agent, account, extra["RA_MODEL"], extra["RA_ORDERED_ROUTE"]))
+            raise OSError("start failed")
+
+        task = {"id": "alias-test", "account_source": "inherited", "account": "alt"}
+        msg = {"chat_id": 1, "user_id": USER, "text": "check"}
+        with mock.patch.object(accounts, "start_chat", side_effect=start), \
+                mock.patch.object(accounts, "logged_in", return_value=True), \
+                mock.patch.object(tb.gpu_wake, "before_turn", return_value=None):
+            tb.run_task(FakeTelegram(), list(AGENTS), msg, task)
+        self.assertEqual(seen, [("deepseek", "main", PRO, "1")])
+        self.assertEqual(cs.default_model("deepseek"), FLASH)
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")

@@ -376,7 +376,7 @@ BUTTON = {
     "approve": "Approve",
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
     "new_summary": "New + Summary",
-    "ignore": "Ignore",
+    "ignore": "Ignore", "capabilities": "View Capabilities",
 }
 
 
