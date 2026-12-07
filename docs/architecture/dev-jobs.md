@@ -85,7 +85,8 @@ two jobs plus two chat turns, hence the memory gate below.
 
 - **Declare.** `agent-dev start --scope GLOB` (repeatable) -> `job["scope"]`, a list of globs relative to the
   repo root, signed by root with the rest of the record (`ra-turn sign job` signs every field but `status`).
-  No `--scope` = `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
+  A continuation with no `--scope` uses its PR's held lease. An explicit scope adds to the held files.
+  Without a declared or held scope, the job uses `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
   (`git diff --name-only origin/<base>...origin/<branch>`, with `*`, `?`, `[` escaped so each name matches
   only itself, as in a widened lease; none known = the whole repo). Leases are keyed by
   repo: jobs in different repos never overlap.
@@ -112,8 +113,9 @@ two jobs plus two chat turns, hence the memory gate below.
   Queuing with `--after` also checks PRs that could have already merged or closed. Observed PR status and owner
   releases are stored separately from the signed job records. The bridge records each verified unmerged closure
   before acknowledging its queue message. Startup scans also check open PRs for closures missed while the
-  bridge was offline. A recovered closure releases leases and blocks dependents that existed at the time.
-  Scans check history before recording a merge, too. A failed lookup leaves the gate in place.
+  bridge was offline. A recovered closure releases leases held at closure and blocks dependents queued
+  before the PR reopened. Scans check history before recording a merge or clearing a cached closure.
+  A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
   (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. A job that reaches a
   held PR's files saves its worktree, next step and the execution time it had left when it began waiting,

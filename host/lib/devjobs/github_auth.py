@@ -177,8 +177,8 @@ class GitHub:
         return [e.get("created_at") or "" for e in self.call("GET", f"/issues/{int(number)}/events?per_page=100") or []
                 if isinstance(e, dict) and e.get("event") == "ready_for_review"]
 
-    def unmerged_closure_times(self, number):
-        """A closure followed by a reopening was unmerged, even if the PR has since merged."""
+    def unmerged_closure_windows(self, number):
+        """Return (closed, reopened) timestamps for unmerged closures."""
         closed, reopened_closures = None, []
         page = 1
         while True:
@@ -187,7 +187,7 @@ class GitHub:
                 if event.get("event") == "closed":
                     closed = event["created_at"]
                 elif event.get("event") == "reopened" and closed:
-                    reopened_closures.append(closed)
+                    reopened_closures.append((closed, event["created_at"]))
                     closed = None
             if len(events) < 100:
                 return reopened_closures

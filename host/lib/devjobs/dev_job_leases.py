@@ -416,7 +416,8 @@ class LeaseSteps:
         waited = False
         if getattr(self, "resync_on_resume", False):
             self.resync_on_resume = False
-            self.resync()
+            if resync:
+                self.resync()
             waited = True
         while True:
             self.check_cancel()

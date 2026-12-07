@@ -108,28 +108,29 @@ def record_pr_states(repo, statuses, observed, trace_id, *, webhook_close=None, 
         held = {job["pr_number"]: job for job in held_leases(jobs, state) if job["repo"] == repo}
         prs = state.setdefault("prs", {}).setdefault(repo, {})
         seen = state.setdefault("observed", {}).setdefault(repo, {})
-        releases, closed = [], set()
+        releases, dependency_cutoffs, closure_times = [], {}, {}
         for number, status in statuses.items():
             key = str(number)
             if prs.get(key) == "merged" or (status != "merged" and seen.get(key, 0) > observed):
                 continue
-            if status == "closed" or prs.get(key) == "closed":
-                closed.add((repo, number))
+            if status == "closed":
+                dependency_cutoffs[number] = observed
             prs[key], seen[key] = status, observed
             if status in ("closed", "merged") and number in held and number != webhook_close:
                 job = held.pop(number)
                 state.setdefault("released_leases", {})[job["id"]] = True
                 releases.append((job, status))
-        if closed and webhook_close is None:
-            remember_closed_dependencies(jobs, state, closed)
-        closure_times = {webhook_close: observed} if webhook_close is not None else {}
-        for number, stamps in (closures or {}).items():
-            latest = max((at.timestamp() for stamp in stamps if (at := parse_time(stamp))), default=None)
-            if latest is not None:
-                closure_times[number] = latest
-        # A later scan may already have seen the PR reopen. Apply the closure to jobs that existed then.
+        if webhook_close is not None:
+            dependency_cutoffs[webhook_close] = closure_times[webhook_close] = observed
+        # A recovered closure releases the old lease. Jobs queued before reopening stay blocked.
+        for number, windows in (closures or {}).items():
+            for close_stamp, reopen_stamp in windows:
+                closed_at, reopened_at = parse_time(close_stamp), parse_time(reopen_stamp)
+                if closed_at and reopened_at:
+                    closure_times[number] = max(closure_times.get(number, 0), closed_at.timestamp())
+                    dependency_cutoffs[number] = max(dependency_cutoffs.get(number, 0), reopened_at.timestamp())
+        remember_closed_dependencies(jobs, state, repo, dependency_cutoffs)
         for number, at in closure_times.items():
-            remember_closed_dependencies(jobs, state, {(repo, number)}, queued_by=at)
             holder = held.get(number)
             finished = parse_time(holder.get("finished")) if holder else None
             if finished and finished.timestamp() <= at:
@@ -142,17 +143,17 @@ def record_pr_states(repo, statuses, observed, trace_id, *, webhook_close=None, 
         job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger=status, origin_trace_id=trace_id)
 
 
-def remember_closed_dependencies(jobs, state, closed, *, queued_by=None):
+def remember_closed_dependencies(jobs, state, repo, cutoffs):
+    if not cutoffs:
+        return
     by_id = {job["id"]: job for job in jobs}
     for job in queue_order(jobs):
         created = parse_time(job.get("created"))
-        if queued_by is not None and created is not None and created.timestamp() > queued_by:
-            continue
         if job["id"] in state.get("released_dependencies", {}):
             continue
         for jid in job.get("after", ()):
             key = pr_key(by_id.get(jid, {}))
-            if key in closed:
+            if key and key[0] == repo and key[1] in cutoffs and (created is None or created.timestamp() < cutoffs[key[1]]):
                 state.setdefault("closed_dependencies", {}).setdefault(job["id"], {})[jid] = key[1]
 
 
@@ -218,11 +219,11 @@ def request_release(job_id, kind, trace_id):
 
 
 def inherited_scope(job, held):
-    scope = leases.scope_of(job)
+    scope = list(job.get("scope") or ())
     for holder in held:
         if leases.same_pr(job, holder):
             scope.extend(leases.lease_of(holder))
-    return [leases.WHOLE_REPO] if leases.WHOLE_REPO in scope else list(dict.fromkeys(scope))
+    return [leases.WHOLE_REPO] if not scope or leases.WHOLE_REPO in scope else list(dict.fromkeys(scope))
 
 
 def queue_order(jobs):
