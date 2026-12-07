@@ -23,7 +23,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from devjobs import dev_job_gates, dev_job_worker, pr_sync  # noqa: E402
+from devjobs import dev_job_cards, dev_job_gates, dev_job_worker, pr_sync  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from tracing import turn_record  # noqa: E402
@@ -592,7 +592,7 @@ class PRGateTest(JobsDirTest):
                 self.assertEqual(ids(self.startable()[0]), ["free01"])
                 self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.jobs_summary())
                 self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.describe(dev_jobs.load_job("next01")))
-                gh = mock.Mock(unmerged_closure_times=mock.Mock(return_value=[]))
+                gh = mock.Mock(unmerged_closure_windows=mock.Mock(return_value=[]))
                 gh.get_pr.return_value = {"state": "closed", "merged": merged}
                 pr_sync.refresh_job_prs("ra", gh, "t_12345678")
                 self.assertEqual(set(ids(self.startable()[0])), {"free01", "next01"})
@@ -678,7 +678,7 @@ class PRGateTest(JobsDirTest):
         dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-06T01:00:00Z"))
         gh = mock.Mock()
         gh.get_pr.return_value = {"state": "closed", "merged": True}
-        gh.unmerged_closure_times.return_value = ["2026-12-05T01:00:00Z"]
+        gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["later1"])
         self.assertEqual(self.startable()[1]["second"], "Blocked: first1 (#193 closed without merging)")
@@ -694,11 +694,11 @@ class PRGateTest(JobsDirTest):
             dev_jobs.save_job(record)
         gh = mock.Mock()
         gh.get_pr.return_value = {"state": "open"}
-        gh.unmerged_closure_times.return_value = ["2026-12-05T01:00:00Z"]
+        gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
         with mock.patch.object(pr_sync, "_scan", return_value=(None, {}, {})), \
                 mock.patch.object(pr_sync.pr_validate, "request"):
             pr_sync.scan("ra", support.FakeTelegram(), 42, gh=gh, trigger="start")
-        self.assertEqual(gh.unmerged_closure_times.call_args_list, [mock.call(193), mock.call(194)])
+        self.assertEqual(gh.unmerged_closure_windows.call_args_list, [mock.call(193), mock.call(194)])
         self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), ("ra", 193)), "open")
         self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load()), [newer_hold])
         starts, waits = self.startable()
@@ -795,7 +795,7 @@ class PRGateTest(JobsDirTest):
         dep = job("second", after=["first1", "first2"])
         dev_jobs.save_job(dep)
         self.assertIn("Waits: after first1 (#193 not merged)", dev_jobs.describe(dep))
-        gh = mock.Mock(unmerged_closure_times=mock.Mock(return_value=[]))
+        gh = mock.Mock(unmerged_closure_windows=mock.Mock(return_value=[]))
         gh.get_pr.return_value = {"state": "closed", "merged": True}
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
         self.assertEqual(self.startable()[1]["second"], "after first2 (#193 not merged)")
@@ -812,7 +812,7 @@ class PRGateTest(JobsDirTest):
     def test_dependency_starts_after_merge(self):
         dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
         dev_jobs.save_job(job("second", after=["first1"]))
-        gh = mock.Mock(unmerged_closure_times=mock.Mock(return_value=[]))
+        gh = mock.Mock(unmerged_closure_windows=mock.Mock(return_value=[]))
         gh.get_pr.return_value = {"state": "closed", "merged": True}
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["second"])
@@ -820,17 +820,15 @@ class PRGateTest(JobsDirTest):
     def test_reopening_and_merging_a_closed_pr_does_not_clear_the_block(self):
         dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
         dev_jobs.save_job(job("second", after=["first1"]))
-        for observed, status in enumerate(("closed", "open", "merged"), 1):
-            dev_job_gates.record_pr_states("ra", {193: status}, observed, "t_12345678")
-            start, waits = self.startable()
-            self.assertEqual(start, [])
-            self.assertEqual(waits["second"], "Blocked: first1 (#193 closed without merging)")
-            if status == "closed":
-                dev_jobs.save_job(job("later1", after=["first1"]))
-            elif status == "open":
-                self.assertEqual(self.startable()[1]["later1"], "Blocked: first1 (#193 closed without merging)")
-                dev_job_gates.request_release("later1", "after", "t_12345678")
-                dev_jobs.job_path("later1").unlink()
+        observed = dev_job_cards.parse_time("2026-12-05T01:30:00Z").timestamp()
+        dev_job_gates.record_pr_states("ra", {193: "closed"}, observed, "t_12345678")
+        dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-05T01:45:00Z"))
+        windows = {193: [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]}
+        dev_job_gates.record_pr_states("ra", {193: "open"}, observed + 3600, "t_12345678", closures=windows)
+        dev_job_gates.record_pr_states("ra", {193: "merged"}, observed + 7200, "t_12345678", closures=windows)
+        start, waits = self.startable()
+        self.assertEqual(start, [])
+        self.assertEqual(waits, {jid: "Blocked: first1 (#193 closed without merging)" for jid in ("second", "later1")})
         dev_job_gates.request_release("second", "after", "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["second"])
 
@@ -875,6 +873,46 @@ class AgentDevScopeTest(JobsDirTest):
         _, j = self.start()
         self.assertNotIn("scope", j)
         self.assertEqual(leases.scope_of(j), ["**"])
+
+    def test_plain_continuation_uses_held_lease_and_explicit_whole_repo_waits(self):
+        dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"]))
+        dev_jobs.save_job(job("hold02", "done", verdict="changes", pr_number=194, scope=["docs/**"]))
+        line, continuation = self.start("--continue", "193")
+        self.assertIn("starts within seconds", line)
+        self.assertNotIn("scope", continuation)
+        dev_jobs.claim(continuation)
+        self.assertEqual(continuation["lease"], ["src/**"])
+        dev_jobs.job_path(continuation["id"]).unlink()
+        line, explicit = self.start("--continue", "193", "--scope", "**")
+        self.assertEqual(explicit["scope"], ["**"])
+        self.assertIn("#194 not merged (held lease)", line)
+
+    def test_after_queued_after_reopen_can_start_after_merge(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        observed = dev_job_cards.parse_time("2026-12-05T01:30:00Z").timestamp()
+        dev_job_gates.record_pr_states("ra", {193: "closed"}, observed, "t_12345678")
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "open"}
+        gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
+        new_job = dev_jobs.new_job
+
+        def make_job(*args, **kwargs):
+            return dict(new_job(*args, **kwargs), created="2026-12-05T03:00:00Z")
+
+        with mock.patch.object(dev_jobs, "new_job", side_effect=make_job), \
+                mock.patch.object(dev_jobs, "github_repo", return_value="owner/repo"), \
+                mock.patch.object(dev_jobs, "GitHubAuth"), mock.patch.object(dev_jobs, "GitHub", return_value=gh), \
+                mock.patch.object(pr_sync, "time") as clock:
+            clock.time.return_value = observed + 7200
+            line, queued = self.start("--after", "first1")
+            self.assertIn("after first1 (#193 not merged)", line)
+            gh.unmerged_closure_windows.assert_called_once_with(193)
+            gh.get_pr.return_value = {"state": "closed", "merged": True}
+            clock.time.return_value += 3600
+            pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        start, waits = dev_jobs.startable(dev_jobs.list_jobs())
+        self.assertEqual(ids(start), [queued["id"]])
+        self.assertEqual(waits, {})
 
     def test_start_line_says_why_it_waits(self):
         dev_jobs.save_job(job("run001", "running", lease=["host/**"]))

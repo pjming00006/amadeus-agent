@@ -96,7 +96,8 @@ job's chat) with a `↪️ Sent here` line. `/deploy` results still go to the ch
 new jobs. Each group runs oldest first. Jobs in **different repos** can always run together. Jobs in the **same repo** run
 together only when their scopes don't overlap: `agent-dev start ... --scope GLOB` (repeatable, relative to the
 repo root, e.g. `--scope 'host/lib/devjobs/**' --scope docs/setup/dev-jobs.md`; a plain path covers what's under
-it). No `--scope` = the whole repo, so it never runs next to another job of that repo. Sync jobs take the PR's
+it). Without `--scope`, a continuation uses its PR's held lease and other jobs default to the whole repo.
+An explicit scope adds to any held lease. Use `--scope '**'` for the whole repo. Sync jobs take the PR's
 changed files. A second job also needs 1.2 GB of free memory (MemAvailable). A job that can't start doesn't hold
 up a later one that can, and keeps its place in line.
 

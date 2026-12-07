@@ -123,9 +123,10 @@ class SyncInJobTest(MainMoves, GitJobTest):
             else:
                 self.assertEqual(checked.pop(job["id"]), job)
 
+        lease_clock = mock.Mock(wraps=dev_job_leases.time, sleep=wait)
         with mock.patch.object(dev_jobs, "JOB_TIMEOUT", 3), \
                 mock.patch("time.monotonic", side_effect=lambda: now), \
-                mock.patch.object(dev_job_leases.time, "sleep", side_effect=wait), \
+                mock.patch.object(dev_job_leases, "time", lease_clock), \
                 mock.patch.object(dev_jobs.accounts, "start_chat",
                                lambda agent, account, session, extra, root: fake([], env=extra)), \
                 mock.patch.object(dev_job_worker, "authorize_checkpoint", side_effect=authorize):
@@ -378,6 +379,31 @@ class SyncContinueTest(MainMoves, GitJobTest):
         msg = self.tg.texts()[-1]
         self.assertTrue(msg.startswith("✅ PR #49 synced"), msg)
         self.assertIn("Ready to merge.", msg)
+
+    def test_sync_job_parked_before_merge_reviews_resolution_after_resume(self):
+        from devjobs import dev_job_gates, dev_job_worker
+
+        self.move_main()
+        dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
+                           "pr_number": 193, "lease": ["f.txt"]})
+        self.steps = [[merge_main(), "merged"], REVIEW_APPROVE]
+        with mock.patch.object(dev_job_worker, "authorize_checkpoint", return_value=None):
+            parked = self.run_job(continues={"pr": 49, "branch": self.BRANCH}, sync=True)
+            self.assertEqual(parked["checkpoint"]["step"], ["sync"])
+            self.assertIsNone(parked["checkpoint"]["pending_sync"])
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.origin_log(self.BRANCH)[0], "earlier work")
+
+            dev_job_gates.record_pr_states("r", {193: "closed"}, 1, None)
+            fake = self.popen()
+            with mock.patch.object(dev_jobs.accounts, "start_chat",
+                                   lambda agent, account, session, extra, root: fake([], env=extra)):
+                dev_jobs.run_job(parked, self.tg, None)
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertIn("Review of a merge resolution only", self.calls[1][0])
+        saved = dev_jobs.load_job("abcdef")
+        self.assertEqual((saved["status"], saved["verdict"]), ("done", "approve"))
+        self.assertTrue(self.tg.texts()[-1].startswith("✅ PR #49 synced"))
 
     def test_a_conflict_resolved_once_is_resolved_by_rerere_next_time(self):
         start = self.sh(self.clone, "rev-parse", "main")  # where both branches start

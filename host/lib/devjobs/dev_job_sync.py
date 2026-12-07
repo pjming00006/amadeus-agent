@@ -221,9 +221,10 @@ class SyncSteps:
     def sync_conflicts(self):
         # A validated merge awaiting publication must still be reviewed after a restart.
         pending = getattr(self, "pending_sync", None)
-        if pending and not getattr(self, "resync_on_resume", False):
+        if pending:
             return pending["files"]
-        self.lease_check("sync")
+        # This step owns the merge and passes it on to the reviewer.
+        self.lease_check("sync", resync=False)
         return self.refresh_conflicts()
 
     def sync_turn(self, conflicts, rnd):

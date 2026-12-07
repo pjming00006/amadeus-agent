@@ -13,7 +13,7 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   Use `agent-dev list` or `agent-dev show ID` for the reason a job waits, and `agent-dev cancel ID` to cancel.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch. `--task` defaults to the earlier job's task. Unresolved PRs hold their files until merged,
-  closed, or released by the owner. A continuation can use the held files.
+  closed, or released by the owner. A continuation uses the held scope by default.
 - the job uses this chat's account (main or alt) unless the owner names one: `--account main|alt`
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a

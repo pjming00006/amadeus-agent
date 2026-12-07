@@ -261,9 +261,10 @@ def refresh_job_prs(repo, gh, trace_id, *, required=None, recover_open_closures=
         try:
             pr = gh.get_pr(number)
             status = dev_job_gates.github_status(pr)
-            if status == "merged" or (status == "open" and recover_open_closures):
+            cached_closed = dev_job_gates.pr_status(state, (name, number)) == "closed"
+            if status == "merged" or (status == "open" and (cached_closed or recover_open_closures)):
                 # Recover closes that happened while the bridge was offline, including before a merge.
-                closures[number] = gh.unmerged_closure_times(number)
+                closures[number] = gh.unmerged_closure_windows(number)
         except Exception as e:  # noqa: BLE001
             log(f"job PR check for {repo} #{number}: {e!r}")
             tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "github_error", trace_id, pr=number)

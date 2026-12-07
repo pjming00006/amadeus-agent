@@ -14,8 +14,9 @@ result go to the owner on Telegram. Jobs never merge or deploy.
 
 --scope GLOB (repeatable) declares the files the job expects to change, relative to the repo root
 (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). Jobs run up to two at a
-time: jobs in different repos always can, jobs in the same repo only when their scopes don't overlap. No
---scope = the whole repo. A continuation inherits its PR's held lease in addition to its scope. The runner
+time: jobs in different repos always can, jobs in the same repo only when their scopes don't overlap.
+Without --scope, a continuation uses the PR's held lease if it has one. The fallback is the whole repo.
+An explicit scope adds to the held lease. Use --scope '**' for the whole repo. The runner
 widens a lease to files outside it that no other running job holds, and pauses the job when another one holds them; a wrong guess
 costs waiting, never a conflict (lib/devjobs/dev_job_leases.py). agent-dev list shows leases and why a queued
 job waits.
@@ -145,7 +146,7 @@ def cmd_start(a):
     except ValueError as e:
         refuse_start("invalid_scope", str(e))
     if scope and leases.WHOLE_REPO in scope:
-        scope = None  # "**" is the default
+        scope = [leases.WHOLE_REPO]
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont, scope=scope, after=after,  # signed with the rest of the record
                      selection={"agent": sel.agent_source, "account": sel.account_source})
@@ -182,7 +183,7 @@ def main():
     s.add_argument("--continue", dest="continue_ref", metavar="PR_OR_BRANCH",
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
     s.add_argument("--scope", action="append", metavar="GLOB",
-                   help="files the job expects to change (repeatable; default: the whole repo)")
+                   help="files the job expects to change (repeatable; default: held lease or whole repo)")
     s.add_argument("--after", action="append", metavar="JOB_ID",
                    help="wait for this job's PR to merge (repeatable)")
     s.add_argument("--title", help="short PR title")
