@@ -259,7 +259,7 @@ class BridgeModelTest(BridgeBase):
     def test_agent_report_shows_the_model(self):
         self.dispatch("/new deepseek pro")
         text = tb.agent_report(self.state["1"], AGENTS, {a: set() for a in AGENTS}, checker=lambda a, acct: True)
-        self.assertTrue(text.startswith("🤖 Agents\nAgent: deepseek (main)\nModel: deepseek-pro\n"), text)
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: deepseek\nModel: deepseek-pro\n"), text)
         self.assertIn("Models: /new deepseek flash | pro", text)
         self.dispatch("/new claude")
         text = tb.agent_report(self.state["1"], AGENTS, {a: set() for a in AGENTS}, checker=lambda a, acct: True)

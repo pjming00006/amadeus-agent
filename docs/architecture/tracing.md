@@ -181,6 +181,8 @@ runner, PR sync/validate, the pre-push guard):
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
+  `capabilities.read` (tool `agent-capabilities`) and `bridge.capabilities` record only built-in IDs
+  and fixed outcome codes. Telegram links the read to the button tap with the same trace ID.
   `sandbox.fetch`, `sandbox.review`, `sandbox.run` carry the caller's trace ID and fixed outcome codes.
   `memory_backup.commit` and `memory_backup.push` share a trace ID within each backup run.
   Job routing ([routing](routing.md)): `route.resolve` (tool `bridge` for fresh email turns, tasks and follow-ups,
