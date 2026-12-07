@@ -1,12 +1,13 @@
 -- The additive ledger: one row per non-gateway CLI invocation or attributable gateway call.
--- Keep the missing rows for coverage. A local turn's CLI usage never enters this ledger.
+-- Keep the missing rows for coverage. A gateway turn's (local, deepseek) CLI usage never enters this ledger.
 with local_traces as (
   select trace_id,
+         any_value(provider) as provider,
          case when count(distinct coalesce(role, 'unknown')) = 1 then any_value(role)
               else 'unattributed_gateway' end as role,
          case when count(distinct job_id) = 1 then any_value(job_id) end as job_id
   from {{ ref('stg_turns') }}
-  where trace_id is not null and provider = 'local'
+  where trace_id is not null and provider in {{ gateway_providers() }}
   group by trace_id
 ),
 
@@ -14,7 +15,7 @@ cli as (
   select *,
          provider = 'claude' or (provider = 'codex' and resumed is false) as additive
   from {{ ref('stg_turns') }}
-  where provider <> 'local'
+  where provider not in {{ gateway_providers() }}
 )
 
 select
@@ -37,7 +38,7 @@ from cli
 
 union all
 
-select m.trace_id, m.event_at, m.event_date, t.job_id, t.role, 'local', m.alias, 'gateway',
+select m.trace_id, m.event_at, m.event_date, t.job_id, t.role, t.provider, m.alias, 'gateway',
        m.outcome <> 'refused', case when m.outcome <> 'refused' then m.input_tokens end,
        null, case when m.outcome <> 'refused' then m.output_tokens end, null, null
 from {{ ref('stg_model_calls') }} m
