@@ -275,10 +275,15 @@ def ui_destinations(providers, root=None):
     from chat import chat_selection
 
     root = root or RA_ROOT
-    return [destination(agent, account, alias, root)
-            for agent in providers
-            for account in accounts.accounts_of(agent, root)
-            for alias in (tuple(chat_selection.models_of(agent, root).values()) or (None,))]
+    entries = []
+    for agent in providers:
+        aliases = tuple(chat_selection.models_of(agent, root).values())
+        for account in accounts.accounts_of(agent, root):
+            # A built-in without an alias follows the host default even when explicit picks exist.
+            if not aliases or destinations.find(agent, binding(agent, account, root)):
+                entries.append(destination(agent, account, root=root))
+            entries.extend(destination(agent, account, alias, root) for alias in aliases)
+    return entries
 
 
 def display_order(rank, chain):
