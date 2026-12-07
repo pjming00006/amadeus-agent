@@ -2,17 +2,17 @@
 
 A job declares the files it expects to touch (agent-dev start --scope GLOB, repeatable): job["scope"], a list of
 globs relative to the repo root, signed with the rest of the record (lib/devjobs/job_queue.py). No --scope =
-["**"], the whole repo. Sync jobs (lib/devjobs/pr_sync.py) get the PR's changed files (literal()). Leases are keyed by repo,
-so jobs in different repos never overlap.
+["**"], the whole repo. Sync jobs get the PR's changed files. Leases are keyed by repo, so jobs in different
+repos never overlap.
 
 Globs: `/`-separated; `*`, `?` and `[...]` within one path segment, `**` for any number of segments; a pattern
 without wildcards also covers everything under it (`host/lib` = `host/lib` and `host/lib/**`). The overlap test
 is conservative: when it can't rule out a path both globs match, they overlap. A wrong guess costs waiting,
 never a conflict.
 
-Scheduling (schedule(), lib/devjobs/dev_jobs.py main()): queue order stays (sync jobs first, then oldest first).
+Scheduling (schedule(), lib/devjobs/dev_jobs.py main()): queue order is sync, continue, then new jobs, oldest first within each.
 A queued job starts when (a) fewer than max_parallel() jobs run (agent_settings.dev_jobs_parallel, default 2;
-1 = one job at a time, as before), (b) no running job of the same repo has a lease overlapping its scope, and
+1 = one job at a time), (b) no running job or other PR in the same repo holds an overlapping lease, and
 (c) when another job already runs: MemAvailable is at least min_free_mb() (agent_settings.dev_jobs_min_free_mb,
 default 1200 MB), read at least START_GAP after the last start so the first job's sessions show in it. A job that
 can't start doesn't block a later one that can; it keeps its place and goes first once it can.
@@ -213,12 +213,24 @@ def mem_available_mb(path=None):
 
 # --- Scheduler --------------------------------------------------------------------------------------------
 
+def same_pr(job, other):
+    if job.get("repo") != other.get("repo"):
+        return False
+    cont, other_cont = job.get("continues") or {}, other.get("continues") or {}
+    number, other_number = job.get("pr_number") or cont.get("pr"), other.get("pr_number") or other_cont.get("pr")
+    if number and other_number:
+        return number == other_number
+    branch, other_branch = job.get("branch") or cont.get("branch"), other.get("branch") or other_cont.get("branch")
+    return bool(branch and branch == other_branch)
+
+
 def blocked(job, running, limit, mem_mb, min_mb):
     """Why queued `job` can't start next to `running` now (a "waits: …" text), or None."""
     if len(running) >= limit:
         return "a job is running" if limit == 1 else f"{len(running)} jobs running (limit {limit})"
     for other in running:
-        if other.get("repo") == job.get("repo") and leases_overlap(lease_of(other), scope_of(job)):
+        if same_pr(job, other) or (other.get("repo") == job.get("repo")
+                                   and leases_overlap(lease_of(other), lease_of(job))):
             return f"lease overlap with {other.get('id')} in {job.get('repo')}"
     if running and mem_mb is None:
         return "memory (checked a minute after the last start)"
@@ -227,12 +239,15 @@ def blocked(job, running, limit, mem_mb, min_mb):
     return None
 
 
-def schedule(queued, running, limit, mem_mb=None, min_mb=DEFAULT_MIN_FREE_MB):
+def schedule(queued, running, limit, mem_mb=None, min_mb=DEFAULT_MIN_FREE_MB, *, held=()):
     """Which queued jobs (in queue order) may start, as if each started in turn. -> (startable jobs,
     {job id: why it waits}). A job that can't start never blocks a later one that can."""
     running, start, waits = list(running), [], {}
     for job in queued:
-        why = blocked(job, running, limit, mem_mb, min_mb)
+        holder = next((other for other in held if other.get("repo") == job.get("repo") and not same_pr(job, other)
+                       and leases_overlap(lease_of(other), lease_of(job))), None)
+        why = (f"#{holder['pr_number']} not merged (held lease)" if holder
+               else blocked(job, running, limit, mem_mb, min_mb))
         if why:
             waits[job["id"]] = why
         else:

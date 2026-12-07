@@ -92,13 +92,23 @@ two jobs plus two chat turns, hence the memory gate below.
 - **Globs.** `*`, `?`, `[...]` within a segment, `**` for any number of segments; a plain path also covers what's
   under it. Overlap (`globs_overlap`) is conservative: two wildcard segments overlap unless their literal
   prefixes or suffixes differ, so "unsure" counts as overlap. A wrong guess costs waiting, never a conflict.
-- **Schedule** (`schedule`, every 5 s in `main()`). Queue order stays: sync jobs first, then oldest first. A queued
-  job may start when (a) fewer than the limit run, (b) no running job of the same repo has a lease overlapping its
-  scope, (c) if another job already runs, MemAvailable is at least `agent_settings.dev_jobs_min_free_mb` (default
-  1200 MB; UNVERIFIED, measure two real jobs and adjust), read at least 60 s after the last start so the first job's
-  sessions show in it. One start per pass. A job that can't start doesn't block a later one that can, and keeps
-  its place: it is the first one tried on every pass. The worker marks a started job `running` with
-  `job["lease"]` (its scope) before its thread starts, so the next pass already sees the lease.
+- **Schedule** (`schedule`, every 5 s in `main()`). A queued job needs a slot, a scope free of overlapping
+  running or held leases, and merged PRs for its `--after` dependencies. A second running job also needs
+  `agent_settings.dev_jobs_min_free_mb` free (default 1200 MB), measured at least 60 s after the last start.
+  One job starts per pass. A waiting job keeps its place while eligible jobs behind it can start.
+- **Hold.** If a job ends with findings left, needs attention, or fails with a PR, its PR holds the full
+  lease, including any files added while the job ran. Held leases use no running slot. A continuation or
+  sync of that PR inherits the lease when it starts, and review approval releases it. A cancelled continuation
+  leaves the previous hold in place. Merge and close also release the lease. The owner can tap **Release**
+  on the result notice or under `/job ID`.
+- **Dependencies.** Repeat `--after JOB_ID` for jobs whose PRs must merge. IDs are checked when queued and
+  stored in the root-signed record. An approved but open PR still blocks. If a prerequisite is cancelled or
+  its PR closes without merging, the job stays queued and shows `Blocked`. The owner can cancel it or tap
+  **Release** under `/job ID` to waive its dependencies. Releasing a PR's lease leaves merge dependencies
+  in effect.
+- **PR state.** The existing GitHub webhook and bridge-start rescans look up the PRs needed by the queue.
+  Queuing with `--after` also checks PRs that could have already merged or closed. Observed PR status and owner
+  releases are stored separately from the signed job records. A failed GitHub lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before the first push, before every fix round's push and at
   every sync (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
@@ -121,18 +131,18 @@ two jobs plus two chat turns, hence the memory gate below.
   per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
   `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
   on the same `.git`.
-- **Visibility.** `agent-dev list` / `/jobs`: running jobs with `Lease: …` (short) and `Paused: waits for <id>: …`;
+- **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short) and `Paused: waits for <id>: …`;
   queued jobs with `Scope: …` (when declared) and `Waits: lease overlap with <id> in <repo>`, `Waits: memory (…)`
-  or `Waits: N jobs running (limit N)`, recomputed from the job records and `/proc/meminfo` (a queued record is
-  never edited: its signature covers it). `agent-dev start` prints the same reason. `/host` marks paused jobs.
+  or `Waits: N jobs running (limit N)`. PR gates show `Waits: #193 not merged (held lease)`,
+  `Waits: after io3858 (#193 not merged)` or `Blocked: io3858 cancelled`. `agent-dev start` prints the same reason. `/host` marks paused jobs.
 - **Trace events** (`dev_job.lease`, metadata only: counts, job ids, reason codes, never globs or file names):
   `grant` (job starts: `globs`, `whole`), `widen` (`files`, `globs`, `stage` push/sync), `pause` (`holder`, `cause`
   held/early_conflict), `resume` (`holder`, `waited_ms`), `overlap` (took files held by a job that waits for it),
-  `early_conflict` (the early check asked a job to pause: `holder`, `files` count).
+  `early_conflict` (the early check asked a job to pause: `holder`, `files` count), `hold` and `release`
+  (PR number and release trigger). The wake bot records Release taps in the activity log.
 
-Queue order (`dev_jobs.queue_order`): sync jobs (`job["sync"]`, from the conflicts card's Sync tap) before every other
-queued job, then the rest; oldest first within each. A running job is never interrupted. `/jobs` lists the queue in
-that order and marks queued sync jobs `priority`. The per-job markers keep idle auto-stop off and hold back the
+Queue order (`dev_jobs.queue_order`) is sync jobs, continuations, then new jobs, oldest first within each group.
+A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off and hold back the
 worker's restart on deploy ([what restarts](shipping.md#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key

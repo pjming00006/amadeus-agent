@@ -10,6 +10,8 @@ reviewer wrote its block, then waited on a backgrounded `make validate`, and its
 an approved job failed with "couldn't read the reviewer's verdict".
 """
 
+import time
+
 from devjobs.dev_job_cards import MAX_ROUNDS
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, find_review, format_findings
 from tracing import tracing
@@ -73,7 +75,10 @@ class ReviewSteps:
 
     def verify_pr(self, stage, pr=None):
         """Check the PR's target on reuse and before publication, and also its head before the merge prompt."""
+        from devjobs import dev_job_gates as gates
+
         number = self.pr_number
+        observed = time.time()
         reason = None
         try:
             if pr is None:
@@ -82,6 +87,11 @@ class ReviewSteps:
             reason = "pr_lookup"
             message = f"Could not verify PR #{number} on GitHub. {str(e)[:300]}"
         else:
+            key = gates.pr_key(self.job)
+            status = gates.github_status(pr)
+            if key and (status in ("merged", "closed")
+                        or (status == "open" and gates.pr_status(gates.load(), key) == "closed")):
+                gates.record_pr_states(key[0], {number: status}, observed, self.job["trace_id"])
             if pr.get("state") != "open":
                 reason = "pr_closed"
                 message = f"PR #{number} closed during the job."

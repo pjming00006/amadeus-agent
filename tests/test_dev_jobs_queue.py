@@ -65,6 +65,13 @@ class QueueTest(unittest.TestCase):
                   job("sync01", "queued", "2026-12-02T03:20:00Z", sync=True))
         self.assertEqual(ids(dev_jobs.queue_order(dev_jobs.list_jobs())), ["sync01", "sync02", "norm01"])
 
+    def test_continued_jobs_follow_sync_and_precede_new_jobs(self):
+        self.save(job("norm01", "queued", "2026-12-02T03:00:00Z"),
+                  job("cont02", "queued", "2026-12-02T03:30:00Z", continues={"pr": 7}),
+                  job("cont01", "queued", "2026-12-02T03:20:00Z", continues={"pr": 8}),
+                  job("sync01", "queued", "2026-12-02T03:40:00Z", sync=True, continues={"pr": 9}))
+        self.assertEqual(ids(dev_jobs.queue_order(dev_jobs.list_jobs())), ["sync01", "cont01", "cont02", "norm01"])
+
     def test_no_queued_job(self):
         self.save(job("run001", "running", "2026-12-02T03:00:00Z"), job("done01", "done", "2026-12-02T02:00:00Z",
                                                                          sync=True))

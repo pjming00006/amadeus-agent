@@ -374,7 +374,7 @@ def to_html(text):
 BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
     "approve": "Approve",
-    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
+    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
     "ignore": "Ignore", "capabilities": "View Capabilities",
 }

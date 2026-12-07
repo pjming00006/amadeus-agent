@@ -23,6 +23,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
+from devjobs import dev_job_gates, pr_sync  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from tracing import turn_record  # noqa: E402
@@ -547,6 +548,111 @@ class RunJobLeaseTest(JobsDirTest):
         self.assertTrue(done.is_set())
 
 
+class PRGateTest(JobsDirTest):
+    def startable(self):
+        return dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000, limit=3)
+
+    def findings_left(self, jid="hold01"):
+        holder = job(jid, pr_number=193, branch="agent/change", scope=["src/**"], round=3)
+        tg = support.FakeTelegram()
+        review = {"summary": "Findings remain.", "findings": []}
+        with mock.patch.object(dev_jobs.Runner, "run", return_value=("changes", review)), \
+                mock.patch.object(dev_jobs, "remove_checkouts"), mock.patch.object(dev_jobs.dev_chat, "send") as send:
+            dev_jobs.run_job(holder, tg, 42)
+        self.assertEqual(send.call_args.kwargs["buttons"], [("Release", f"joblease:lease:{jid}")])
+        return dev_jobs.load_job(jid)
+
+    def test_findings_hold_until_github_merge_or_close(self):
+        for index, (merged, reason) in enumerate(((True, "merged"), (False, "closed")), 1):
+            with self.subTest(reason=reason):
+                holder = self.findings_left(f"hold0{index}")
+                dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+                dev_jobs.save_job(job("free01", scope=["docs/**"]))
+                self.assertEqual(ids(self.startable()[0]), ["free01"])
+                self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.jobs_summary())
+                self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.describe(dev_jobs.load_job("next01")))
+                gh = mock.Mock()
+                gh.get_pr.return_value = {"state": "closed", "merged": merged}
+                pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+                self.assertEqual(set(ids(self.startable()[0])), {"free01", "next01"})
+                events = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
+                self.assertEqual([e["reason"] for e in events], ["grant", "hold", "release"])
+                self.assertEqual(events[-1]["meta"]["trigger"], reason)
+                # Use a fresh PR status store for the independent close case.
+                (dev_jobs.JOBS_DIR / ".pr-gates.json").unlink()
+                dev_jobs.job_path(holder["id"]).unlink()
+
+    def test_owner_release_does_not_satisfy_explicit_dependency(self):
+        holder = self.findings_left()
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        dev_jobs.save_job(job("dep001", scope=["docs/**"], after=[holder["id"]]))
+        response = dev_job_gates.request_release(holder["id"], "lease", "t_12345678")
+        self.assertIn("Lease released", response)
+        self.assertEqual(ids(self.startable()[0]), ["next01"])
+        self.assertEqual(self.startable()[1]["dep001"], "after hold01 (#193 not merged)")
+        self.assertIn("Nothing to release", dev_job_gates.request_release(holder["id"], "lease", "t_12345678"))
+        events = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
+        self.assertEqual(events[-1]["meta"]["trigger"], "owner")
+
+    def test_continuation_takes_over_and_approval_releases(self):
+        holder = self.findings_left()
+        new = job("next01", scope=["src/x.py"])
+        continuation = job("cont01", continues={"pr": 193}, scope=["docs/**"])
+        dev_jobs.save_job(new)
+        dev_jobs.save_job(continuation)
+        self.assertEqual(ids(self.startable()[0]), ["cont01"])
+        dev_jobs.claim(continuation)
+        self.assertEqual(continuation["lease"], ["docs/**", "src/**"])
+        self.assertEqual(self.startable()[0], [])
+        continuation["pr_number"] = holder["pr_number"]
+        dev_jobs.finish_job(continuation, "done", "ok", verdict="approve")
+        self.assertEqual(ids(self.startable()[0]), ["next01"])
+
+    def test_continue_by_branch_inherits_its_held_scope(self):
+        self.findings_left()
+        dev_jobs.save_job(job("hold02", "done", verdict="changes", pr_number=194, scope=["docs/**"]))
+        dev_jobs.save_job(job("cont01", continues={"branch": "agent/change"}, scope=["tests/**"]))
+        (continuation,) = self.startable()[0]
+        dev_jobs.claim(continuation)
+        self.assertEqual(continuation["lease"], ["tests/**", "src/**"])
+
+    def test_failed_pr_and_needs_attention_hold_but_approved_pr_does_not(self):
+        for status, verdict, waits in (("failed", "approve", True), ("done", "needs attention", True),
+                                       ("done", "approve", False)):
+            with self.subTest(status=status, verdict=verdict):
+                dev_jobs.save_job(job("first1", status, pr_number=193, verdict=verdict))
+                dev_jobs.save_job(job("second"))
+                self.assertEqual(bool(self.startable()[1]), waits)
+
+    def test_dependencies_require_all_merges_and_block_on_close_or_cancel(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("first2", "done", repo="other", pr_number=193, verdict="approve"))
+        dep = job("second", after=["first1", "first2"])
+        dev_jobs.save_job(dep)
+        self.assertIn("Waits: after first1 (#193 not merged)", dev_jobs.describe(dep))
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "closed", "merged": True}
+        pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(self.startable()[1]["second"], "after first2 (#193 not merged)")
+        gh.get_pr.return_value = {"state": "closed", "merged": False}
+        pr_sync.refresh_job_prs("other", gh, "t_12345678")
+        self.assertIn("Blocked: first2 (#193 closed without merging)", dev_jobs.jobs_summary())
+        self.assertEqual(self.startable()[0], [])
+        dev_jobs.save_job(job("first2", "cancelled", repo="other"))
+        self.assertIn("Blocked: first2 cancelled", dev_jobs.describe(dep))
+        self.assertIn("Dependencies released", dev_job_gates.request_release("second", "after", "t_12345678"))
+        self.assertEqual(ids(self.startable()[0]), ["second"])
+        self.assertEqual(dev_jobs.load_job("second"), dep)
+
+    def test_dependency_starts_after_merge(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "closed", "merged": True}
+        pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(ids(self.startable()[0]), ["second"])
+
+
 class AgentDevScopeTest(JobsDirTest):
     def start(self, *extra):
         (self.tmp / "workspace/ra/.git").mkdir(parents=True, exist_ok=True)
@@ -566,6 +672,22 @@ class AgentDevScopeTest(JobsDirTest):
         changed["signed"] = j["signed"]
         ok, problem, _ = turn_record.check_job(changed)
         self.assertFalse(ok)
+
+    def test_after_is_repeatable_and_signed(self):
+        dev_jobs.save_job(job("first1", "done"))
+        dev_jobs.save_job(job("first2", "cancelled"))
+        line, queued = self.start("--after", "first1", "--after", "first2")
+        self.assertEqual(queued["after"], ["first1", "first2"])
+        self.assertIn("Blocked: first2 cancelled", line)
+        edited = dict(queued, after=["first1"])
+        self.assertFalse(turn_record.check_job(edited)[0])
+        self.assertTrue(turn_record.check_job(queued)[0])
+
+    def test_unknown_after_is_refused(self):
+        with self.assertRaises(SystemExit) as err:
+            self.start("--after", "absent")
+        self.assertIn("unknown job ID for --after: absent", str(err.exception))
+        self.assertEqual(dev_jobs.list_jobs(), [])
 
     def test_no_scope_is_the_whole_repo(self):
         _, j = self.start()

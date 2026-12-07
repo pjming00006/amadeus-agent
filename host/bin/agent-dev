@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-dev: hand a code change to a background dev job (lib/devjobs/dev_jobs.py).
 
-  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--title TEXT] [--agent NAME] [--account main|alt]
+  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--title TEXT] [--agent NAME] [--account main|alt]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT] [--title TEXT] [...]
   agent-dev list
   agent-dev show ID
@@ -15,14 +15,16 @@ result go to the owner on Telegram. Jobs never merge or deploy.
 --scope GLOB (repeatable) declares the files the job expects to change, relative to the repo root
 (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). Jobs run up to two at a
 time: jobs in different repos always can, jobs in the same repo only when their scopes don't overlap. No
---scope = the whole repo (it never runs next to another job of that repo). The runner widens a lease to files
-outside it that no other running job holds, and pauses the job when another one holds them; a wrong guess
+--scope = the whole repo. A continuation inherits its PR's held lease in addition to its scope. The runner
+widens a lease to files outside it that no other running job holds, and pauses the job when another one holds them; a wrong guess
 costs waiting, never a conflict (lib/devjobs/dev_job_leases.py). agent-dev list shows leases and why a queued
 job waits.
 
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
 timed out: the job works on that branch and PR and starts with a review of the branch tip. --task
 defaults to the task of the earlier job on that PR/branch (required when there's none).
+
+--after JOB_ID (repeatable) waits for each named job's PR to merge.
 
 --account picks the login the job runs on (lib/accounts.py); default: the account of the
 Telegram chat that queues it (RA_ACCOUNT), when the agent has it, else personal. It's stored in
@@ -86,6 +88,12 @@ def cmd_start(a):
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
         refuse_start("clone_missing", f"no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
+    after = list(dict.fromkeys(a.after or ()))
+    if after:
+        known = {job["id"] for job in dj.list_jobs()}
+        for jid in after:
+            if jid not in known:
+                refuse_start("unknown_dependency", f"unknown job ID for --after: {jid}")
     try:
         candidates = job_routes.plan("dev", host_config.default_agent(), a.agent, a.account,
                                      os.environ.get("RA_ACCOUNT"), root=dj.RA_ROOT, keep_account=True)
@@ -139,11 +147,14 @@ def cmd_start(a):
     if scope and leases.WHOLE_REPO in scope:
         scope = None  # "**" is the default
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
-                     continues=cont, scope=scope,  # scope is signed with the rest of the record
+                     continues=cont, scope=scope, after=after,  # signed with the rest of the record
                      selection={"agent": sel.agent_source, "account": sel.account_source})
     job_id = job["id"]
     dj.queue_job(job)  # root signs it before it is saved
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
+    if after:
+        from devjobs import pr_sync
+        pr_sync.refresh_dependencies(after, job["trace_id"])
     for line in skipped:
         print(line)
     jobs = dj.list_jobs()
@@ -152,7 +163,10 @@ def cmd_start(a):
     if any(j["id"] == job_id for j in start):
         where = "starts within seconds"
     else:
-        where = f"{len(ahead)} job(s) ahead" + (f"; waits: {waits[job_id]}" if waits.get(job_id) else "")
+        wait = waits.get(job_id)
+        where = f"{len(ahead)} job(s) ahead"
+        if wait:
+            where += f" · {wait}" if wait.startswith("Blocked: ") else f"; waits: {wait}"
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
     routed = " (global chain)" if sel.ordered else (" (routing rule)" if sel.strict else "")
     print(f"queued job {job_id}{what} on {accounts.label(agent, account)}{routed} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
@@ -169,6 +183,8 @@ def main():
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
     s.add_argument("--scope", action="append", metavar="GLOB",
                    help="files the job expects to change (repeatable; default: the whole repo)")
+    s.add_argument("--after", action="append", metavar="JOB_ID",
+                   help="wait for this job's PR to merge (repeatable)")
     s.add_argument("--title", help="short PR title")
     s.add_argument("--agent", help="provider to use (default: the host's provider)")
     s.add_argument("--account", choices=accounts.ACCOUNTS,
