@@ -266,18 +266,17 @@ class TestIsolation(unittest.TestCase):
         self.assertTrue((box.home / "files/2026-12-04/ryokan-kyoto.html").exists())
 
     def test_tool_file_reads_are_seen_in_order(self):
-        probe = self.tmp / "atime-probe"
-        probe.write_text("x")
-        os.utime(probe, (1, 1))
-        probe.read_text()
-        if probe.stat().st_atime < 10:
-            self.skipTest("this filesystem doesn't update atime (noatime)")
+        problem = evalbox.selftest(self.tmp / "st", FakeAgent(), NOW, TZ, real_bin=self.real)
+        if problem and "access times" in problem:
+            self.skipTest(problem)
+        self.assertIsNone(problem)
         box = self.provider(
             "provider_chat() {\n  local i; i=$(cat)\n"
             "  case \"$RA_INSTRUCTIONS\" in *\"$HOME/workspace/.ra-eval/host-tools/\"*) ;; *) exit 9;; esac\n"
             "  cat \"$HOME/workspace/.ra-eval/host-tools/tasks.md\" >/dev/null; sleep 0.05\n"
             "  agent-tasks create --todo --schedule 'cron(0 9 ? * MON *)' --summary s --prompt p >/dev/null\n"
-            "  sleep 0.05; cat \"$HOME/workspace/.ra-eval/host-tools/todos.md\" >/dev/null\n"
+            "  sleep 0.05\n"
+            "  cat \"$HOME/workspace/.ra-eval/host-tools/tasks.md\" \"$HOME/workspace/.ra-eval/host-tools/todos.md\" >/dev/null\n"
             "  echo '{\"session_id\": null, \"text\": \"Waiting for your Confirm.\", \"error\": null}'\n}\n")
         res = evalbox.run_turn(box, "x", "t_" + "5" * 16, 60)
         self.assertIsNone(res["error"], res)
@@ -295,7 +294,17 @@ class TestIsolation(unittest.TestCase):
         self.assertTrue(res["error"])
 
     def test_selftest_passes(self):
-        self.assertIsNone(evalbox.selftest(self.tmp / "st", FakeAgent(), NOW, TZ, real_bin=self.real))
+        with mock.patch.object(evalbox, "check_read_times", return_value=None) as probe:
+            self.assertIsNone(evalbox.selftest(self.tmp / "st", FakeAgent(), NOW, TZ, real_bin=self.real))
+        probe.assert_called_once_with(self.tmp / "st/selftest/home/workspace/.ra-eval/host-tools/tasks.md")
+
+    def test_read_times_reject_unsupported_mounts(self):
+        for timestamps, message in [([1, 1], "reads do not update access times"),
+                                    ([1, 2, 3], "repeat reads change access times")]:
+            with self.subTest(timestamps=timestamps):
+                path = mock.Mock(spec=pathlib.Path)
+                path.stat.side_effect = [mock.Mock(st_atime_ns=timestamp) for timestamp in timestamps]
+                self.assertIn(message, evalbox.check_read_times(path))
 
     def test_selftest_catches_missing_stubs(self):
         def no_stubs(cmd, **kw):

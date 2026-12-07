@@ -94,6 +94,9 @@ class HostToolsTest(unittest.TestCase):
                 self.assertEqual(set(re.findall(r"`(ra-[a-z]+)`", copy)),
                                  set(re.findall(r"`(ra-[a-z]+)`", sudo_list)), path.name)
 
+    def test_lean_requires_both_files_before_creating_a_todo(self):
+        self.assertIn("Before `agent-tasks create --todo`, read tasks.md and then todos.md.", flat(self.lean))
+
     def test_core_is_no_broader_than_the_tool_files(self):
         # The core's "only because the owner asked" rule keeps the pre-split sources (chat, a scheduled task's
         # prompt, the owner's note in a forwarded-email turn) but must not let a scheduled task's prompt or a
