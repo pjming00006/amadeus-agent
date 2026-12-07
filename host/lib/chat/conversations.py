@@ -8,7 +8,8 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         conv_id, agent, account, session, title, created, last_active, last_reply
                         (epoch of the agent's last reply), history, stalled, ctx ({"tokens", "cost"}
                         of the last turn, lib/chat/chat_idle.py), context_nudge (last threshold reached),
-                        previous_summary (quoted on the first turn after a summary handoff)
+                        previous_summary (quoted on the first turn after a summary handoff), model (the
+                        alias /new <agent> <model> picked, lib/chat/chat_selection.py; absent: the default)
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
                         "Continue with", a reply-switch park the current one here; scheduled task
                         runs register theirs here (never current until the owner replies to them); a
@@ -47,7 +48,7 @@ import host_config  # same directory
 from chat.telegram_format import BUTTON, notice
 
 CONV_KEYS = ("conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
-             "history", "stalled", "ctx", "context_nudge", "previous_summary")
+             "history", "stalled", "ctx", "context_nudge", "previous_summary", "model")
 TITLE_CHARS = 40
 MSG_DAYS = 30
 MSG_MAX = 400
@@ -202,10 +203,16 @@ def prune(chat, t=None):
 
 
 def label(conv, default_agent=None):
-    """"claude" or "claude/work"."""
+    """"claude", "claude/work" or "deepseek deepseek-pro" (a conversation's own model)."""
     agent = (conv or {}).get("agent") or default_agent or "?"
     account = (conv or {}).get("account")
-    return agent if not account or account == "main" else f"{agent}/{account}"
+    model = (conv or {}).get("model")
+    name = agent if not account or account == "main" else f"{agent}/{account}"
+    return f"{name} {model}" if model else name
+
+
+def _who(conv):
+    return (conv.get("agent"), conv.get("account") or "main", conv.get("model"))
 
 
 def title(conv):
@@ -267,8 +274,7 @@ def resume_failed(agent, reply):
 def switch_notice(target, prev, tz=None):
     """The notice sent before a switched turn runs (with the STAY_LABEL button)."""
     when = stamp(target.get("last_active") or target.get("created"), tz)
-    changed = prev and (prev.get("agent"), prev.get("account") or "main") != \
-        (target.get("agent"), target.get("account") or "main")
+    changed = prev and _who(prev) != _who(target)
     return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
                   ("Agent", label(target) + (f" (was {label(prev)})" if changed else "")),
                   prev and nonempty(prev) and (f"Your previous conversation {quoted(title(prev))} is kept: "
@@ -540,8 +546,7 @@ def go_to(chat, conv_id, agents, check=None):
 
 def went_notice(target, prev, tz=None):
     when = stamp(target.get("last_active") or target.get("created"), tz)
-    changed = prev and (prev.get("agent"), prev.get("account") or "main") != \
-        (target.get("agent"), target.get("account") or "main")
+    changed = prev and _who(prev) != _who(target)
     return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
                   ("Agent", label(target) + (f" (was {label(prev)})" if changed else "")),
                   "Your next message continues it. /chats to go back.")

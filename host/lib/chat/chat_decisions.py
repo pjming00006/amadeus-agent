@@ -583,6 +583,7 @@ def run(tb, tg, agents, msg, state, lock):
         if not conv or not conv.get("session") or conv.get("agent") not in agents:
             return log(f"decisions: conversation {cid} can't be resumed; its lines wait for its next turn")
         agent, account, session = conv["agent"], conv.get("account") or accounts.DEFAULT, conv["session"]
+        model = conv.get("model")  # the conversation's own (/new deepseek pro); run_agent checks it
         lines = chat_reactions.take(chat, cid, tb.TIMEZONE)
         if not lines:
             return log(f"decisions: conversation {cid} already got its lines")
@@ -591,7 +592,7 @@ def run(tb, tg, agents, msg, state, lock):
     trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": task_id(cid), "attachments": 0,
              "origin_trace_id": tracing.valid_trace_id(d.get("origin_trace_id"))}
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
-                                             trace=trace, task_kind=KIND, conv_id=cid)
+                                             trace=trace, task_kind=KIND, conv_id=cid, model=model)
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         with lock:  # put the lines back for the conversation's next turn
             for i, ln in enumerate(lines):

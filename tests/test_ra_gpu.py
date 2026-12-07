@@ -539,7 +539,7 @@ class GpuWakeTest(unittest.TestCase):
     def test_bridge_reports_unavailable_when_the_box_doesnt_start(self):
         from chat import telegram_bridge as tb
         why = "the GPU box didn't start: it stopped while the model loaded"
-        with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent: True), \
+        with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent, model=None: True), \
                 mock.patch.object(tb.gpu_wake, "ensure_ready",
                                   lambda send, tid: (False, "it stopped while the model loaded")), \
                 mock.patch.object(tb.accounts, "start_chat", side_effect=AssertionError("must not run")):
@@ -556,7 +556,7 @@ class GpuWakeTest(unittest.TestCase):
             def start(agent, account, session, extra, root, **kw):
                 seen.update(extra)
                 raise OSError("stop here")
-            with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent: True), \
+            with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent, model=None: True), \
                     mock.patch.object(tb.gpu_wake, "ensure_ready", lambda send, tid: answer), \
                     mock.patch.object(tb.accounts, "start_chat", start):
                 tb._run_agent("local", None, "hi", 42, 42, None, (), None, "t_0123abcd")

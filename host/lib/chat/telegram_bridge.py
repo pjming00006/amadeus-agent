@@ -194,8 +194,8 @@ def now_text():
 TG = None  # the bridge's Telegram client (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
 
 
-def agent_features(agent):
-    return telegram_files.provider_features(RA_ROOT, agent)  # optional provider_features, as a set
+def agent_features(agent, model=None):  # optional provider_features, as a set; model: the conversation's
+    return telegram_files.provider_features(RA_ROOT, agent, model=chat_selection.model_env(agent, model))
 
 
 def instructions(agent=None):
@@ -213,14 +213,14 @@ def with_now(text, chat_id=None):
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
-              task_kind=None, conv_id=None):
+              task_kind=None, conv_id=None, model=None):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
     account: lib/accounts.py account (default main).
     trace: {"trace_id", "entry" (telegram | scheduled), "fallback", "attachments", "task_id"}; the
     trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written.
-    task_kind: RA_TASK_KIND (task | followup | jobfail); conv_id (else turn.conv_id): RA_CONV_ID. The caller's
+    task_kind: RA_TASK_KIND (task | followup | jobfail); conv_id (else turn.conv_id): RA_CONV_ID. model: RA_MODEL. The caller's
     trace dict gets "trace_id", "outcome", "reason" and "error" (the reply, on outcome "error")."""
     caller, trace = trace, dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
     trace.update(Turn.queue_of(turn or current_turn()))  # queue_ms, slot_wait_ms, concurrency (Bridge.next_message)
@@ -228,8 +228,10 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
     started = time.monotonic()
+    model = chat_selection.model_env(agent, model)  # the turn event's metrics.model names the alias it ran on
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
-                                              trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None))
+                                              trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
+                                              model)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
@@ -239,11 +241,12 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     return result
 
 
-def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None):
+def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
+               model=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
-                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None)  # None: unset, never inherited
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None)  # None: unset
     down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
         return (None, f"{agent} error: {agent} isn't available: {down}", {"resets": None, "unavailable": down}), \
@@ -327,13 +330,15 @@ def handle(tg, allowed, state, msg, turn=None):
             return "refused", "stopping" if turn.aborted and turn.abort_reason == "stopping" else "superseded"
         sw, note = route_reply(state, key, msg, turn, agents)
         agent, session, account = current_selection(state, key)
+        model = chat_selection.chat_model(state.get(key), agent)
     if note:  # the switch notice goes out before anything runs
         tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
     # An album is photos or documents only (Telegram doesn't mix them), so one feature covers it.
     images, need = [], (telegram_files.needed_feature(file) if file else None)
     if file:
         now = telegram_files.local_now(TIMEZONE)
-        text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents, agent_features, now)
+        text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents,
+                                                   lambda a: agent_features(a, model if a == agent else None), now)
         if text is None:
             return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
     text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
@@ -399,13 +404,14 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     with turn.lock:
         chat = state.get(key) or {}
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
+        model = chat_selection.chat_model(chat, agent) if chat.get("agent") == agent else None  # /new deepseek pro
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
     session, reply, limit = run_with_typing(tg, agent, session, context + with_summary(prompt, summary),
-                                            msg, turn, images, account, trace)
+                                            msg, turn, images, account, trace, model)
     if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
         with turn.lock:
             back = None if turn.aborted else conversations.go_back(state.get(key) or {}, sw)
@@ -460,8 +466,8 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
                                      save_state)
 
 
-def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None):
-    """run_agent with a typing indicator."""
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None, model=None):
+    """run_agent with a typing indicator. model: the conversation's (chat_selection.chat_model)."""
     stop = threading.Event()
     threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
     try:
@@ -470,6 +476,8 @@ def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account
             extra["account"] = account
         if trace:
             extra["trace"] = trace
+        if model:
+            extra["model"] = model
         return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
     finally:
         stop.set()
@@ -612,21 +620,20 @@ def older_than_new(state, key, turn):
 
 
 def parse_new(text, agents):
-    """'/new [agent] [account] [message]' -> (agent or None, account or None, message or "")."""
+    """'/new [agent [model]] [account] [message]' -> (agent or None, account or None, message or "")."""
     return chat_selection.parse_new(text, agents)
 
 
-def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_summary=""):
-    """/new [agent] [account] [message]: resets the chat (new conversation, no history, nothing
-    stalled) on the (agent, account) chat_selection.choose picks. Returns (agent, account,
-    message or ""); raises ValueError, changing nothing, when that account can't be used.
+def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_summary="", model=None):
+    """/new [agent [model]] [account] [message]: resets the chat (new conversation, no history, nothing
+    stalled) on the (agent, account, model) chat_selection.pick_new picks. Returns (agent, account,
+    message or ""); raises ValueError, changing nothing, when that account or model can't be used.
     sent (the /new's SentTimestamp) is kept as the chat's "new_at" watermark: anything sent
     before it is dropped. picked: the (agent, account) the caller already chose (Bridge.cmd_new,
-    which validates before it stops anything). previous_summary is quoted on the first owner turn.
-    The caller holds the state lock."""
-    want, want_account, rest = parse_new(text, agents)
-    agent, account = picked or chat_selection.choose(state.get(key), agents, want, want_account, default_agent())
-    conversations.start_new(state.setdefault(key, {}), agent, account)  # the old one stays reachable by reply
+    which validates before it stops anything; with its model). previous_summary is quoted on the first owner
+    turn. The caller holds the state lock."""
+    agent, account, model, rest = chat_selection.pick_new(state.get(key), agents, text, default_agent(), picked, model)
+    conversations.start_new(state.setdefault(key, {}), agent, account, **({"model": model} if model else {}))
     if previous_summary:
         state[key]["previous_summary"] = previous_summary
     if sent:
@@ -636,9 +643,10 @@ def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_
 
 
 def agent_report(chat, agents, features=None, checker=None):
-    """/agent: the chat's agent and account, the fallback, every agent's accounts and features
-    ({agent: set}; default: ask provider.sh). Checks logins (seconds): answered on a thread."""
-    features = features if features is not None else {a: agent_features(a) for a in agents}
+    """/agent: the chat's agent, model and account, the fallback, every agent's accounts and features
+    ({agent: set}; default: ask provider.sh, with the chat's model). Checks logins (seconds): on a thread."""
+    features = features if features is not None else {
+        a: agent_features(a, chat_selection.chat_model(chat, a)) for a in agents}
     return chat_selection.agent_report(chat, agents, fallback_agents(), features, checker, default_agent())
 
 

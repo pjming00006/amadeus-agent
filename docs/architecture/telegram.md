@@ -93,6 +93,10 @@ flowchart LR
   started is restarted in the new conversation instead of being lost. A killed turn whose output pipes
   stay open (a detached child) is given up on after 10 s, so the worker can't hang. Scheduled task runs aren't conversation and are left alone,
   and background dev jobs run in their own service.
+- `/new <agent> <model>` (a provider with `CHAT_MODELS` in its provider.sh: `/new deepseek flash|pro`) keeps
+  the alias as the conversation's `model` (chat state, parked and restored with the conversation); every turn in
+  it, and the feature check for its files, passes `RA_MODEL` to provider.sh. "Model: …" in the 🆕 notice and
+  `/agent`. Details: [deepseek-provider.md](deepseek-provider.md#per-conversation-model).
 - `/agent` reads the chat state under the same lock as `/new` and the worker, so it's right straight
   after a `/new`.
 - After each poll the main loop also reads two spools: forwarded email with an owner's note

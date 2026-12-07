@@ -105,14 +105,14 @@ class DeepSeekChatTest(GatewayChatHarness):
         self.gpu.write_text("#!/bin/sh\n")  # ra-gpu installed: deepseek still never wakes the box
         self.gpu.chmod(0o755)
 
-    def run_fn(self, fn, settings=None):
+    def run_fn(self, fn, settings=None, **env):
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"settings": settings or {}}))
         script = f". '{ROOT}/host/lib/common.sh'; . '{DEEPSEEK}/provider.sh'; {fn}"
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=dict(
             os.environ, HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ.get('PATH', '')}", RA_CONFIG=str(cfg),
             RA_ACCOUNT_DIR=str(self.tmp / self.ACCOUNT_DIR), RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"),
-            RA_GPU_TOOL=str(self.gpu)))
+            RA_GPU_TOOL=str(self.gpu), **env))
 
     def test_default_alias_is_flash_with_its_window(self):
         out = self.chat()
@@ -176,6 +176,36 @@ class DeepSeekChatTest(GatewayChatHarness):
         self.assertEqual(features("deepseek-pro"), ["documents"])  # pro is text-only
         self.assertNotIn("local-model", features("deepseek-flash"))
 
+    def test_chat_model_overrides_the_setting(self):
+        # /new deepseek pro|flash: the bridge's RA_MODEL wins over deepseek_model_alias, for that turn only.
+        self.chat(RA_MODEL="deepseek-pro")
+        args = self.args()
+        self.assertEqual(args[args.index("-m") + 1], "deepseek-pro")
+        self.assertIn("model_context_window=262144", args)
+        self.chat(settings={"deepseek_model_alias": "deepseek-pro"}, RA_MODEL="deepseek-flash")
+        args = self.args()
+        self.assertEqual(args[args.index("-m") + 1], "deepseek-flash")
+        self.chat(settings={"deepseek_model_alias": "deepseek-pro"}, RA_MODEL="")
+        args = self.args()
+        self.assertEqual(args[args.index("-m") + 1], "deepseek-pro", "empty: the setting")
+
+    def test_chat_model_must_be_a_deepseek_alias(self):
+        for alias in ("local-qwen", "luna", "bad alias;x"):
+            (self.tmp / "args").unlink(missing_ok=True)
+            out = self.chat(RA_MODEL=alias)
+            self.assertEqual(out["unavailable"], "this chat's model isn't a valid alias", alias)
+            self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+
+    def test_features_per_chat_model(self):
+        def features(**env):
+            p = self.run_fn("provider_features", **env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout.split()
+        self.assertEqual(features(RA_MODEL="deepseek-pro"), ["documents"])
+        self.assertEqual(features(RA_MODEL="deepseek-flash"), ["images", "documents"])
+        p = self.run_fn("provider_features", {"deepseek_model_alias": "deepseek-pro"}, RA_MODEL="deepseek-flash")
+        self.assertEqual(p.stdout.split(), ["images", "documents"])
+
     def test_status(self):
         p = self.run_fn("provider_status")
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "deepseek (deepseek-flash): ready (no login needed)"))
@@ -195,6 +225,10 @@ class LocalUnchangedTest(unittest.TestCase):
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg)))
             self.assertEqual(p.stdout.split(), ["local", "local-qwen"])
+            # local has no CHAT_MODELS: a stray RA_MODEL is refused, never used as its alias.
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg), RA_MODEL="luna"))
+            self.assertEqual(p.stdout.split(), ["local"])
 
 
 if __name__ == "__main__":

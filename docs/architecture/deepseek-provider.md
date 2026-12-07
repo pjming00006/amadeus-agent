@@ -19,8 +19,8 @@ flowchart LR
 
 #### Picking it
 
-- Not the default agent and not a usage-limit fallback: `/new deepseek` in a chat, or `--agent deepseek` on a
-  scheduled task (`agent-tasks`). No dev jobs on it.
+- Not the default agent and not a usage-limit fallback: `/new deepseek` in a chat (or `/new deepseek flash`,
+  `/new deepseek pro`: below), or `--agent deepseek` on a scheduled task (`agent-tasks`). No dev jobs on it.
 - Like `local`, only while `agent_settings.model_gateway = "on"`: `agentctl install` finds it by
   `USES_MODEL_GATEWAY=1` (`gateway_providers`), installs it, gives its account the MCP servers and skills, and
   `agentctl status` and `/agent` list it.
@@ -68,10 +68,31 @@ count per call and the time of day).
 - 256K is about Codex's own default window (a live `local` session logged 258,400), so it compacts where it
   would for OpenAI's models. Long-context quality is unverified at either size.
 
+#### Per-conversation model
+
+`/new deepseek flash [message]` and `/new deepseek pro [message]` pick the alias for that conversation only. Both
+aliases are live on the gateway at once, under the one `deepseek` provider (same account dir, turn events say
+`provider: deepseek`, budgets stay per alias), so two chats can use different models side by side and no
+setting changes.
+
+- `providers/deepseek/provider.sh` lists them: `CHAT_MODELS="flash=deepseek-flash pro=deepseek-pro"` (word=alias,
+  the first is the default) and `CHAT_MODEL_SETTING=deepseek_model_alias`. `lib/chat/chat_selection.py` reads
+  both lines (`models_of`, `default_model`); any provider can offer models the same way.
+- `/new` parsing: the model word must come right after the agent (`/new deepseek pro work hi`); anything else
+  starts the message. The alias is stored as the conversation's `model` (chat state, `conversations.CONV_KEYS`),
+  so it's parked and restored with the conversation (reply-switch, `/chats`, stay). `/new deepseek` stores none:
+  the setting's default. A bare `/new` (or `/new work`) keeps the chat's model; naming the agent resets it.
+- Each turn in the conversation passes `RA_MODEL=<alias>` to `provider_chat` (and to `provider_features` for
+  the file check: Pro gets the usual "can't read images" reply). `local_alias` takes `RA_MODEL` only when it is
+  one of `LOCAL_ALIASES`. Turns that resume the conversation unattended (owner decisions, peer mail, a failed
+  job's check) use it too. Scheduled tasks and the fallback start fresh, so they use the default.
+- Shown as `Model: deepseek-pro` (or `deepseek-flash (default)`) in the 🆕 notice and `/agent`.
+
 #### Settings (`agent_settings`)
 
-- `deepseek_model_alias`: `deepseek-flash` (default) or `deepseek-pro`. Anything else falls back, saying the
-  alias isn't valid (it never uses `local-qwen` or `luna`).
+- `deepseek_model_alias`: `deepseek-flash` (default) or `deepseek-pro`, for conversations without their own
+  model and for scheduled tasks. Anything else falls back, saying the alias isn't valid (it never uses
+  `local-qwen` or `luna`).
 - `deepseek_chat_sandbox`, `deepseek_turn_timeout_minutes`: as `local_*` (defaults `workspace-write`, 15).
 - `deepseek_mcp_servers`: `all` (default), `none`, or names (`providers/deepseek/mcp.py`).
 - `deepseek_prompt_profile`: `full` (default; its window is big) or `lean`.
@@ -115,5 +136,6 @@ local fake server. Not run against DeepSeek (no key on the host):
 - Images through `--image` with flash.
 
 What to try first: `make gateway-status`, then `/new deepseek`, a plain question, a shell command
-(`ls ~/workspace`), a file edit, an MCP tool, a photo; then `deepseek_model_alias = "deepseek-pro"`. Read the
+(`ls ~/workspace`), a file edit, an MCP tool, a photo; then `/new deepseek pro` (a photo gets the "can't read
+images" reply). Read the
 gateway's `model_call` events (`/srv/agent/traces/models/`) for status codes and tokens.

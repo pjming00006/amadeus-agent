@@ -312,7 +312,8 @@ class Run:
 
 
 def resumable(state, lock, chat_id, job, agents):
-    """(conv_id, agent, account, session) of the job's origin conversation when it can be resumed, else None."""
+    """(conv_id, agent, account, session, model) of the job's origin conversation when it can be resumed, else
+    None. model: the conversation's own (/new deepseek pro), or None."""
     o = job.get("origin") if isinstance(job.get("origin"), dict) else {}
     cid = o.get("conv_id")
     if state is None or lock is None or not isinstance(cid, str) or not cid:
@@ -324,15 +325,15 @@ def resumable(state, lock, chat_id, job, agents):
     agent, account = conv.get("agent"), conv.get("account") or accounts.DEFAULT
     if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.DEFAULT):
         return None
-    return cid, agent, account, conv["session"]
+    return cid, agent, account, conv["session"], conv.get("model")
 
 
 def resume(tb, tg, msg, job, origin, label, trace, state, lock):
     """The turn in the origin conversation. -> False when it couldn't run there (go fresh instead)."""
-    cid, agent, account, session = origin
+    cid, agent, account, session, model = origin
     chat_id, text = msg["chat_id"], prompt(job, resumed=True)
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
-                                             trace=trace, task_kind=KIND, conv_id=cid)
+                                             trace=trace, task_kind=KIND, conv_id=cid, model=model)
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"job {job['id']}: couldn't resume conversation {cid} ({'usage limit' if limit else 'error'}); "
             "investigating in a fresh one")
