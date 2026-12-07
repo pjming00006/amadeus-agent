@@ -115,6 +115,8 @@ flowchart LR
   `api.anthropic.com/api/oauth/usage`, Codex `chatgpt.com/backend-api/wham/usage` (falling back to the last
   `rate_limits` in `~/.codex/sessions`), each with the CLI's own stored token, read-only. Only percentages,
   windows, reset times and the plan name are shown; tokens, e-mail and account IDs never leave the module.
+  DeepSeek has no limits: it shows this month's spend, a gateway estimate from the trace events
+  ([deepseek-provider.md](deepseek-provider.md) "Monthly spend in /usage").
   Like `/host`, the Lambda only forwards it while the host runs.
 - Waiting messages stay in SQS (not deleted) and are re-received every 60 s visibility timeout; the bridge
   matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
