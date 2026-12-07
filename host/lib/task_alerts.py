@@ -296,7 +296,8 @@ class Run:
         agent = self.agent if pinned not in (None, "", "auto") else f"{self.agent} (auto: the default agent)"
         if self.fallback:
             fb, fb_account, fb_trace = self.fallback
-            fallback = f"tried {fb} ({fb_account}): {fb_trace.get('outcome') or 'unknown'}"
+            target = f"{fb} ({fb_account})" if fb_account else (fb_trace.get("execution") or {}).get("model_alias") or fb
+            fallback = f"tried {target}: {fb_trace.get('outcome') or 'unknown'}"
         else:
             fallback = f"not tried ({self.fallback_note or 'only after a usage limit'})"
         chat = fields.get("chat")
@@ -306,7 +307,7 @@ class Run:
                                "Until then its results come to your private chat.")] if chat else []
         lines = [("Task", self.task_id), ("Summary", one_line(summary, 200) or "-"), ("Kind", self.kind),
                  ("Schedule", schedule), ("Scheduled for", scheduled_for), ("Started", shown(self.started, self.tz)),
-                 ("Agent", agent), ("Account", self.account or "main"), ("Fallback", fallback),
+                 ("Agent", agent), *([("Account", self.account)] if self.account else []), ("Fallback", fallback),
                  ("Reason", fields["reason"]), *gone, ("Next run", next_run),
                  ("Trace ID", fields.get("trace_id") or "none (the agent didn't start)"),
                  ("Host", f"{host_config.ra_name()} ({socket.gethostname()})")]

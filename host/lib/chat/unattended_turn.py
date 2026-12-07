@@ -50,6 +50,12 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
         tb.save_state(state)
 
 
+def scheduled_refusal(trace, reason, **meta):
+    """Record a terminal refusal separately from individual candidate skips."""
+    tracing.write_action("bridge", "bridge.scheduled", "refused", reason, trace["trace_id"],
+                         task_id=trace["task_id"], origin_trace_id=trace.get("origin_trace_id"), **meta)
+
+
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
         lock=None, buttons=None, chat_note=None, route=None):
     """chat_note: a line under the label saying why it's in this chat (lib/chat/dev_chat.py away_note).
@@ -60,9 +66,12 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
                                          trace=trace, task_kind=task_kind)
     note = chat_note or ""
     if limit is not None and route is not None and route.strict:
-        run.fallback_note = why = "No fallback: a routing rule picked this agent and account."
+        run.fallback_note = why = ("No fallback: a routing rule picked this agent and account." if account
+                                   else "No fallback: a routing rule picked this destination.")
         tracing.write_action("bridge", "route.fallback", "refused", "strict_route", trace.get("trace_id"),
                              kind=route.kind, agent=agent, account=account)
+        if task_kind == "task" and (reason := limit.get("safe_retry")):
+            scheduled_refusal(trace, reason, agent=agent)
         return run.not_run(tg, chat_id, label, tb.limit_note(agent, limit), why, route.note(), trace=trace)
     if limit is not None:
         hit = tb.limit_note(agent, limit)
@@ -71,8 +80,10 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
                             if task_kind == "task" else {})
         fb, fb_account = tb.pick_fallback(agent, agents, account, same_account=True, **fallback_options)
         if not fb:
-            run.fallback_note = why = (tb.no_fallback_reason(agent) if account == tb.accounts.DEFAULT else
+            run.fallback_note = why = (tb.no_fallback_reason(agent) if account in (None, accounts.DEFAULT) else
                                        f"No fallback is logged in on the {account} account.")
+            if task_kind == "task" and (reason := limit.get("safe_retry")):
+                scheduled_refusal(trace, reason, agent=agent)
             return run.not_run(tg, chat_id, label, hit, why, trace=trace)
         tb.log(f"task {task.get('id')}: {agent} {'unavailable' if limit.get('unavailable') else 'hit its limit'}, running on {fb}")
         account, trace = fb_account, run.use_fallback(fb, fb_account, trace)
@@ -80,6 +91,8 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
         session, reply, limit = tb.run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=task_kind)
         if limit is not None:
+            if task_kind == "task" and (reason := limit.get("safe_retry")):
+                scheduled_refusal(trace, reason, agent=fb)
             return run.not_run(tg, chat_id, label, f"{hit}, and {tb.limit_note(fb, limit)} too", trace=trace)
         destination_label = (trace.get("execution") or {}).get("model_alias") or fb
         note, agent = "\n".join(filter(None, (chat_note, f"Ran on {destination_label}: {ran_why}."))), fb
@@ -133,41 +146,45 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
         try:
             trace["preferences"] = task_preferences.validate(task.get("preferences", {}))
         except ValueError:
-            alerts = task_alerts.Run(task, kind, tb.default_agent(), accounts.DEFAULT, tb.TIMEZONE, queued,
+            agent = task_choices(task)[0] or tb.default_agent()
+            alerts = task_alerts.Run(task, kind, agent, None, tb.TIMEZONE, queued,
                                      owner=msg.get("user_id"))
-            tracing.write_action("bridge", "bridge.task_settings", "refused", "invalid_settings", trace["trace_id"],
-                                 task_id=trace["task_id"])
+            scheduled_refusal(trace, "invalid_settings")
             return alerts.not_run(tg, chat_id, label, "The stored task settings are invalid.", trace=trace)
     explicit_agent, explicit_account, inherited = task_choices(task)
     try:
-        sel = job_routes.resolve(kind, tb.default_agent(), explicit_agent, explicit_account, inherited)
+        sel = job_routes.resolve(kind, tb.default_agent(), explicit_agent, explicit_account, inherited,
+                                 keep_account=kind == "task")
     except job_routes.RouteError as e:
         agent = explicit_agent or tb.default_agent()
-        alerts = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, tb.TIMEZONE, queued,
+        account = None if kind == "task" and task_execution.gateway_binding(agent) else task.get("account") or accounts.DEFAULT
+        alerts = task_alerts.Run(task, kind, agent, account, tb.TIMEZONE, queued,
                                  owner=msg.get("user_id"))
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=trace["task_id"])
         return alerts.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
     agent = sel.agent
-    alerts = task_alerts.Run(task, kind, agent, sel.account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
-    if kind == "task" and task_execution.gateway_binding(agent):
+    gateway = kind == "task" and task_execution.gateway_binding(agent)
+    account = None if gateway else sel.account
+    alerts = task_alerts.Run(task, kind, agent, account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    if gateway:
         required_login = (explicit_account not in (None, accounts.DEFAULT)
-                          or task.get("account_source") == "explicit" and explicit_agent != agent
-                          or sel.account_source == "route" and sel.account != accounts.DEFAULT)
-        if required_login:
-            tracing.write_action("bridge", "bridge.task_settings", "refused", "account_required", trace["trace_id"],
-                                 task_id=trace["task_id"], agent=agent)
-            return alerts.not_run(tg, chat_id, label, "This destination cannot use the required login.", trace=trace)
-        sel = replace(sel, account=accounts.DEFAULT)
+                          or (task.get("account_source") == "explicit" and explicit_agent != agent)
+                          or (sel.account_source == "route" and sel.account != accounts.DEFAULT))
+    else:
+        required_login = (kind == "task" and agent in agents and sel.account_source == "explicit"
+                          and sel.account not in accounts.accounts_of(agent))
+    if required_login:
+        scheduled_refusal(trace, "account_required", agent=agent)
+        return alerts.not_run(tg, chat_id, label, "This destination cannot use the required login.", trace=trace)
+    sel = replace(sel, account=None) if gateway else sel
     why = job_routes.problem(sel, agents)
     if why:
         job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=trace["task_id"])
         return alerts.not_run(tg, chat_id, label, f"{sel.label()} can't run it: {why}", sel.note(), trace=trace)
     if agent not in agents:
-        tracing.write_action("bridge", "bridge.scheduled", "refused", "agent_unavailable", trace["trace_id"],
-                             task_id=trace["task_id"], origin_trace_id=trace["origin_trace_id"])
+        scheduled_refusal(trace, "agent_unavailable")
         return alerts.not_run(tg, chat_id, label, f"agent {agent} isn't available here",
                            ("Chat agents", ", ".join(agents)), trace=trace)
-    account = alerts.account = sel.account
     job_routes.record(sel, "ok", None, trace["trace_id"], task_id=trace["task_id"])
-    log(f"running task {task.get('id')} with {accounts.label(agent, account)}" + (" (routing rule)" if sel.strict else ""))
+    log(f"running task {task.get('id')} with {sel.label()}" + (" (routing rule)" if sel.strict else ""))
     return run(tb, tg, agents, msg, alerts, label, prompt, agent, account, trace, task, kind, state, lock, route=sel)

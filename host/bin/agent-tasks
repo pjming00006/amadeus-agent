@@ -91,9 +91,9 @@ def task_account(agent, wanted=None, environ=None):
         acct = wanted or environ.get("RA_ACCOUNT")
         return acct if acct in accounts.ACCOUNTS else accounts.DEFAULT
     if task_execution.gateway_binding(agent):
-        if wanted not in (None, accounts.DEFAULT):
-            sys.exit(f"error: {agent} uses the gateway binding")
-        return accounts.DEFAULT
+        if wanted is not None:
+            raise ValueError(f"{agent} uses a gateway credential and has no selectable login.")
+        return None
     if wanted:
         if wanted not in accounts.accounts_of(agent):
             sys.exit(f"error: {agent} has only the main account")
@@ -337,9 +337,13 @@ def main():
             target, problem = resolve_target(a.chat, cfg, user_id)
             if problem:
                 return refuse(a.action, problem, "unknown_chat")
+        try:
+            account = task_account(a.agent, a.account)
+        except ValueError as e:
+            return refuse(a.action, str(e), "invalid_account")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent,
-                   account=task_account(a.agent, a.account),
+                   account=account,
                    account_source="explicit" if a.account else "inherited")
         if a.todo:
             req["kind"] = "todo"  # classified here, at creation; nothing changes it later

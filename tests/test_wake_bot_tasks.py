@@ -871,6 +871,27 @@ class TasksTest(unittest.TestCase):
         self.assertEqual((fired["task"]["id"], fired["task"]["account"], fired["task"]["account_source"]),
                          (tid, "alt", "explicit"))
 
+    def test_gateway_task_saves_no_account_and_dispatches_legacy_alias_without_an_account(self):
+        sent = self.fire_setup()
+        out = self.create(at="2026-11-24 20:30", agent="deepseek", account=None, account_source="inherited")
+        tid = out["id"]
+        self.assertIsNone(out["account"])
+        create_card = self.confirmation(out)
+        self.assertNotIn("main", create_card["text"])
+        self.confirm(tid, create_card)
+        s, t = tasks.get(tid)
+        legacy = dict(t, account="main", account_source="explicit")
+        self.assertIsNone(tasks.as_dict(s, legacy)["account"])
+        self.assertNotIn("main", tasks.card(s, legacy))
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        # Replay the payload written by an older scheduler while leaving the saved intent explicit.
+        s["Target"]["Input"] = json.dumps({"scheduled_task": legacy})
+        h.handle_scheduled({"id": tid, "account": "alt"})
+        fired, = self.queued(sent)
+        self.assertNotIn("account", t)
+        self.assertIsNone(fired["task"]["account"])
+        self.assertEqual(fired["task"]["account_source"], "explicit")
+
     def test_signed_proposal_confirm_and_fire_keep_the_origin(self):
         sent = self.fire_setup()
         origin = "t_0123456789abcdef"

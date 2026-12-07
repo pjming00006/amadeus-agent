@@ -1241,9 +1241,10 @@ def handle_scheduled(event_task):
         return
     try:
         preferences = tasks.task_settings.effective(s, task) if kind == "task" else {}
+        account = None if kind == "task" and tasks.gateway_accountless(task) else task.get("account")
         send_to_bridge({
             "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
-            "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
+            "task": {"id": task["id"], "agent": task.get("agent"), "account": account,
                      **({"account_source": task["account_source"]} if task.get("account_source") else {}),
                      **({"preferences": preferences} if preferences else {}),
                      "summary": task.get("summary"), "kind": task.get("kind") or "task",

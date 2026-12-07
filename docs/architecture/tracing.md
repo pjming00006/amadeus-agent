@@ -416,6 +416,8 @@ profile defaults first, then task overrides, then the provider controls and host
 `host/lib/execution_settings.py` takes defaults, overrides and policy as inputs. The routing dispatcher can
 supply a trusted routing destination and defaults via `run_agent`. Each fallback resolves from the
 original overrides. The bridge can skip a candidate that lacks a required control before it starts a provider.
+A skipped candidate records `bridge.task_settings`. A terminal refusal records `bridge.scheduled` with the
+task ID, so the warehouse retains the run even when no provider starts.
 
 The trace retains the logical task ID and trace ID across attempts. Each invocation has its own `attempt_id`.
 The turn event carries a metadata-only snapshot of the selected destination, requested settings, sources

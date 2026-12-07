@@ -500,6 +500,10 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(agent_tasks.task_account("auto", None, {"RA_ACCOUNT": "bogus"}), "main")
         self.assertEqual(agent_tasks.task_account("codex", None, work), "alt")
         self.assertEqual(agent_tasks.task_account("claude", "main", work), "main")
+        self.assertIsNone(agent_tasks.task_account("deepseek", None, work))
+        for login in ("main", "alt"):
+            with self.assertRaisesRegex(ValueError, "no selectable login"):
+                agent_tasks.task_account("deepseek", login, work)
         with self.codex_personal_only():
             self.assertEqual(agent_tasks.task_account("codex", None, work), "main",
                              "inherited: what the task will really use")

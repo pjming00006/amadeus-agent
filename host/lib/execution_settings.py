@@ -40,9 +40,10 @@ def resolve(defaults, overrides, policy):
     timeout = requested.get("turn_timeout_seconds", cap)
     if timeout > cap:
         reasons["turn_timeout_seconds"] = "host_limit"
-    effective = {"turn_timeout_seconds": min(timeout, cap),
-                 "bridge_timeout_seconds": min(timeout, policy.bridge_timeout)
-                 if "turn_timeout_seconds" in requested and timeout < cap else policy.bridge_timeout,
+    timeout = min(timeout, cap)
+    effective = {"turn_timeout_seconds": timeout,
+                 "bridge_timeout_seconds": timeout
+                 if "turn_timeout_seconds" in requested else policy.bridge_timeout,
                  "provider_timeout_seconds": policy.provider_timeout,
                  "context_window_tokens": policy.context_window,
                  "compaction_threshold_tokens": policy.compaction_threshold,

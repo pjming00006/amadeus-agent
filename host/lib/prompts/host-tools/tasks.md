@@ -48,7 +48,8 @@ Rules:
   and create it again correctly.
 - New tasks stay inactive until the owner taps Confirm in Telegram. After creating one, tell them that
   in one line with the next run; don't repeat the other details (the confirmation message shows them).
-- To change a task, cancel it and create a new one.
+- Change execution settings with `agent-tasks edit ID` and delivery with `agent-tasks move ID`.
+  Cancel and recreate the task for changes to its schedule or prompt.
 - A task delivers to the chat it was created in, or the one named with `--chat` (`agent-tasks list` shows `chat`: `private`, the group's title in
   quotes, or its id). If that chat is gone (group deleted, bot removed), its results come to the owner's private
   chat with a `↪️ Sent here: …` line, and the owner gets an email; a group that became a supergroup moves along by

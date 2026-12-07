@@ -94,7 +94,8 @@ The task keeps its schedule and delivery chat.
 
 - **Reasoning effort** → low, medium or high on Claude Code and native Codex. The result shows the CLI
   override. A model's internal reasoning effort may be unknown. The gateway currently skips this preference.
-- **Timeout** → seconds. The host and provider deadlines can shorten it.
+- **Timeout** → seconds. The bridge enforces the requested timeout up to the lower of its own
+  limit and the provider's known limit.
 - **Require reasoning control** → eligible destinations must expose a per-invocation reasoning effort control.
 
 Use `/tasks` to see saved preferences. Ask the agent for the task's recent execution settings and outcomes,
