@@ -3,7 +3,7 @@
 -- Telegram approval taps) aren't requests and are left out, and so are traces with only the bridge's or
 -- runners' housekeeping actions (stg_actions.counts_as_request false: an overview refresh, a PR scan);
 -- on a trace that is a request, those count in its actions.
---   outcome: the last turn's outcome, or refused for a scheduled run blocked before its first turn.
+--   outcome: a terminal scheduled refusal, or the last turn's outcome.
 --            Other requests without a recorded turn have outcome no_turn.
 --   duration_ms: summed wall time of the trace's turns (what the caller waited).
 
@@ -44,7 +44,7 @@ turn_agg as (
     first(is_fallback order by event_at, is_fallback, provider, model) as starts_with_fallback,
     string_agg(distinct provider, ',' order by provider) as providers,
     string_agg(distinct model, ',' order by model) as models,
-    arg_min(account, event_at) as account,
+    first(account order by event_at, is_fallback, provider, model) as account,
     any_value(task_id) as task_id,
     any_value(job_id) as job_id,
     count(*) as turn_count,
@@ -206,7 +206,8 @@ select
   coalesce(action_agg.mail_actions, 0)::bigint as mail_actions,
   coalesce(action_agg.drive_actions, 0)::bigint as drive_actions,
   coalesce(action_agg.files_sent, 0)::bigint as files_sent,
-  coalesce(turn_agg.turn_outcome, case when action_agg.scheduled_refused then 'refused' else 'no_turn' end) as outcome,
+  case when action_agg.scheduled_refused then 'refused'
+       else coalesce(turn_agg.turn_outcome, 'no_turn') end as outcome,
   case
     when workload = 'dev_job' and job_status in ('done', 'failed', 'cancelled') then job_status = 'done'
     when workload <> 'dev_job' and outcome in ('ok', 'error', 'limited', 'aborted', 'refused') then outcome = 'ok'

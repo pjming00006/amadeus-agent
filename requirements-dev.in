@@ -4,4 +4,5 @@ shellcheck-py        # shellcheck binary for host/ scripts
 ruff                 # Python lint in make validate (pyflakes-level checks only)
 pip-tools            # pip-compile, for requirements-dev.txt
 pyyaml               # tests: parse .github/dependabot.yml and workflows
+botocore             # tests: AWS ClientError used by the wake bot
 uv                   # scripts/gpu-model/pins.py lock: resolves the GPU box's vLLM lock for x86_64 Linux
