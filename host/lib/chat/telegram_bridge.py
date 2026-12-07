@@ -218,8 +218,6 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     started = time.monotonic()
     trace.pop("execution", None)
     if task_kind == "task":
-        if destination is None:
-            destination = job_routes.destination(agent, account or accounts.DEFAULT, model, RA_ROOT)
         if refused := task_execution.begin(trace, caller, agent, account, model, RUN_TIMEOUT,
                                            destination, execution_defaults, RA_ROOT):
             return refused
