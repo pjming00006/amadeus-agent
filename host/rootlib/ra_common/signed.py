@@ -118,6 +118,35 @@ def check_task(key, req, now):
 
 # ---- dev jobs (agent-dev -> the job runner) ----------------------------------------------------------------
 
+def job_branch(job):
+    """The branch created for a new dev job."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (job.get("title") or job["task"]).lower()).strip("-")
+    return f"agent/{slug[:40].rstrip('-') or 'change'}-{job['id']}"
+
+
+def check_continuation(source, child):
+    """A worker may continue the same task and checkout after one other job."""
+    fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection")
+    extra = ("id", "status", "created", "continues", "after", "continuation_of", "trace_id", "origin_trace_id")
+    if (child.keys() - set(fields + extra) or any(source.get(field) != child.get(field) for field in fields)
+            or child.get("id") == source["id"] or child.get("continuation_of") != source["id"]):
+        raise Refused("the continuation changed the original job")
+    after = child.get("after")
+    if (not isinstance(after, list) or len(after) != 1 or not isinstance(after[0], str)
+            or not JOB_ID(after[0]) or after[0] in (source["id"], child.get("id"))):
+        raise Refused("the continuation needs one other job as a dependency")
+    target = child.get("continues")
+    if not isinstance(target, dict) or target.keys() - {"branch", "pr"}:
+        raise Refused("the continuation has an invalid checkout")
+    original = source.get("continues") or {"branch": job_branch(source)}
+    branch, pr = target.get("branch"), target.get("pr")
+    if (not isinstance(branch, str) or not re.fullmatch(r"agent/[A-Za-z0-9._/-]+", branch) or ".." in branch
+            or ("pr" in target and (type(pr) is not int or pr <= 0))
+            or (original.get("branch") and branch != original["branch"])
+            or (original.get("pr") and pr != original["pr"])):
+        raise Refused("the continuation changed the original checkout")
+
+
 def job_text(job, iat):
     body = {k: v for k, v in job.items() if k not in JOB_UNSIGNED}
     return f"{iat}\n{canonical(body)}"

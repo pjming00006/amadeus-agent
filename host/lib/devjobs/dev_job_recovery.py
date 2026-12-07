@@ -223,6 +223,8 @@ class ContinueSteps:
                 self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
             if (pr.get("head", {}).get("repo") or {}).get("full_name") != gh.repo:
                 self.fail(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
+            if self.job.get("continuation_of") and branch != pr["head"]["ref"]:
+                self.fail(f"PR #{cont['pr']} has a different branch.", reason="pr_head_changed")
             branch = pr["head"]["ref"]
         try:
             check_job_branch(branch, base)
