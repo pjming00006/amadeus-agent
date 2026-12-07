@@ -2,7 +2,7 @@
 -- The total row has phase = 'all'. Gateway records shared by multiple phases have their own bucket.
 with turns as (
   select trace_date, t.job_id, coalesce(role, 'unknown') as phase,
-         count(*) as turns, count_if(t.provider = 'local') as local_turns,
+         count(*) as turns, count_if(t.provider in {{ gateway_providers() }}) as local_turns,
          count_if(t.outcome = 'ok') as ok_turns, count(t.wall_ms) as timed_turns, sum(t.wall_ms) as turn_wall_ms
   from {{ ref('stg_turns') }} t
   left join {{ ref('fct_traces') }} f using (trace_id)

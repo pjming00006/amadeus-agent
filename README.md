@@ -44,6 +44,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [MCP servers (extra tools for the agents)](docs/setup/mcp.md#mcp-servers-extra-tools-for-the-agents)
   - [Model gateway (LiteLLM)](docs/setup/model-gateway.md#model-gateway-litellm)
     - [Chat with it from Telegram (the `local` agent)](docs/setup/model-gateway.md#chat-with-it-from-telegram)
+    - [DeepSeek (the `deepseek` agent)](docs/setup/model-gateway.md#deepseek-the-deepseek-agent)
   - [Browser home line](docs/setup/home-line.md#browser-home-line)
     - [One-time setup (after this change is deployed; on the Mac, from this checkout)](docs/setup/home-line.md#one-time-setup-after-this-change-is-deployed-on-the-mac-from-this-checkout)
   - [Laptop agent browser](docs/setup/laptop-browser.md#laptop-agent-browser)
