@@ -39,9 +39,13 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/devchat here` / `off` | (in a group) send every dev-job message to this group / back to each job's own chat; `/devchat` shows where they go (see [Dev jobs](dev-jobs.md#dev-jobs-background-dev--review-loop)) |
 | `/overview on` / `off` | Toggle this chat's pin. Private chat shows approvals, dev jobs and tasks due in 24 h. A group shows its [current conversation](group-cards.md#group-conversation-card). Bare `/overview` shows the setting. |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
-| `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
+| `/agent` | shows the current destination, ranked choices and agent features (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
-| `/usage` | Quota windows and reset times. Private chat shows each agent's usage and marks the current agent and `chat_fallback`. Groups show only the current agent and account. |
+| `/usage` | Quota windows and reset times by destination. Groups keep usage data scoped to the current login. |
+
+`/routes` shows the global order for background work. `/agent`, `/usage` and the group Usage button list ranked
+destinations first when the chain is configured. `/agent` and `/usage` identify the current DeepSeek alias without
+an account suffix. [Routing commands](routing.md)
 
 Every command (`/new`, `/agent`, `/where`, `/chats`, `/devchat`, `/overview`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
 seconds even while the agent is busy with a long reply. Normal messages (and `/here`) run one at a time and in

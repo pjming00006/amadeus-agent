@@ -56,10 +56,9 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
-host/lib/job_routes.py      job routing, the host's side: resolve() picks (provider, account) for fresh email turns, tasks,
-                            follow-ups and new dev jobs from root's rules (ra_common/routes.py) + the job's explicit
-                            choices (each field on its own; a routed run is strict: no fallback, visible failure);
-                            route.resolve trace events; /routes status lines. docs/architecture/routing.md
+host/lib/job_routes.py      plans background attempts from stable destination IDs and explicit job selections;
+                            preflight checks, route traces and shared Telegram ordering (docs/architecture/routing.md)
+host/rootlib/ra_common/destinations.py   built-in destination registry and ID validation, bundled with the wake bot
 host/bin/agent-capabilities read-only JSON reports by built-in destination ID, also shown under /agent
 host/lib/model_capabilities.py shared typed settings vocabulary and read-only provider adapters
 host/providers/<name>/capabilities.py capability facts and observed launch settings

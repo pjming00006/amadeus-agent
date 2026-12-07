@@ -173,9 +173,13 @@ def run_routes_status(tg, body, agents=None):
     import job_routes  # host/lib
     trace_id = tracing.new_trace_id()
     try:
-        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents)
-        text = notice("🧭 Job routing", *lines, "Change: /routes set KIND AGENT [ACCOUNT], /routes reset KIND|all.")
-        tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=sum("strict" in x for x in lines))
+        state = job_routes.load()
+        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state)
+        text = notice("🧭 Job routing", *lines, "Set order: /routes set chain ID …",
+                      "Reset order: /routes reset chain")
+        chain = state.get("chain")
+        tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=len(state["rules"]),
+                             chain_configured=chain is not None, candidates=len(chain or ()))
     except job_routes.RouteError as e:
         text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)

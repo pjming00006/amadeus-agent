@@ -1,34 +1,17 @@
-"""Job routing rules: which provider and account runs each kind of background work (docs/architecture/routing.md).
-
-One root-owned file, ROUTES_FILE (root:root 0644 in the root 0755 dir ROUTES_DIR, on the data volume so it survives
-restarts, deploys and rebuilds). Only root's ra-routes writes it (atomic replace), and only for a Lambda-signed
-owner command (/routes set|reset) or the owner's Approve tap under an agent's proposal. Everyone reads it: the chat
-bridge (fresh email turns, scheduled tasks, follow-ups), agent-dev (new dev jobs) and ra-routes itself.
-
-  {"v": 1, "changed": epoch, "rules": {KIND: {"agent", "account", "changed", "by", "via"}}}
-
-A kind without a rule is unconfigured: that work keeps its existing behaviour (default agent, its account
-rules, the usage-limit fallback). A configured rule is strict: it runs on exactly that provider and account,
-or fails visibly; it never switches provider or account.
-
-Support rules (support_problem) come from the provider's own provider.sh lines: ACCOUNT_ENV (has a work
-account, lib/accounts.py), DEV_JOBS=no (no dev jobs, e.g. deepseek), provider_chat (can run headless at all).
-
-Stdlib only: ra-routes imports it from /usr/local/lib/remote-agent, host/lib/job_routes.py from host/rootlib.
-"""
+"""Root-owned job routing state and provider capability checks."""
 
 import json
 import os
 import re
 import stat
 
-from ra_common import Failed
+from ra_common import Failed, destinations
 
 ROUTES_DIR = "/srv/agent/routing"
 ROUTES_FILE = os.path.join(ROUTES_DIR, "routes.json")
 KINDS = ("email", "task", "followup", "dev")
 LABELS = {"email": "Fresh email turns", "task": "Scheduled tasks", "followup": "Follow-ups",
-          "dev": "New dev jobs"}
+          "dev": "New dev jobs", "chain": "Global chain"}
 ACCOUNTS = ("main", "alt")  # lib/accounts.py ACCOUNTS
 DEFAULT_ACCOUNT = "main"
 AGENT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -42,10 +25,17 @@ CHAT = re.compile(r"^provider_chat\(\)", re.M)
 
 def clean_rule(r):
     """A stored rule, well-formed, or None."""
-    if not (isinstance(r, dict) and AGENT.fullmatch(str(r.get("agent"))) and r.get("account") in ACCOUNTS
-            and type(r.get("changed")) is int):
+    if not isinstance(r, dict) or type(r.get("changed")) is not int:
         return None
-    out = {"agent": r["agent"], "account": r["account"], "changed": r["changed"]}
+    if "ref" in r:
+        if not isinstance(r["ref"], str) or not destinations.ID.fullmatch(r["ref"]):
+            return None
+        out = {"ref": r["ref"]}
+    elif AGENT.fullmatch(str(r.get("agent"))) and r.get("account") in ACCOUNTS:
+        out = {"agent": r["agent"], "account": r["account"]}
+    else:
+        return None
+    out["changed"] = r["changed"]
     if BY.fullmatch(str(r.get("by"))):
         out["by"] = r["by"]
     if VIA.fullmatch(str(r.get("via"))):
@@ -66,13 +56,18 @@ def parse(text):
         if kind not in KINDS or rule is None:
             raise ValueError(f"bad rule for {kind!r}")
         rules[kind] = rule
-    return {"changed": v.get("changed", 0), "rules": rules}
+    state = {"changed": v.get("changed", 0), "rules": rules}
+    if "chain" in v:
+        state["chain"] = destinations.chain_ids(v["chain"])
+    return state
 
 
 def dump(state):
-    return json.dumps({"v": 1, "changed": int(state.get("changed") or 0),
-                       "rules": {k: state["rules"][k] for k in KINDS if k in state["rules"]}},
-                      ensure_ascii=True, sort_keys=True)
+    data = {"v": 1, "changed": int(state.get("changed") or 0),
+            "rules": {k: state["rules"][k] for k in KINDS if k in state["rules"]}}
+    if "chain" in state:
+        data["chain"] = destinations.chain_ids(state["chain"])
+    return json.dumps(data, ensure_ascii=True, sort_keys=True)
 
 
 def _check(p, kind, owner):
@@ -109,7 +104,10 @@ def provider_facts(provider_text):
     """What a provider.sh says about itself: {"chat", "alt", "dev"}; None when there is no provider.sh."""
     if provider_text is None:
         return None
-    return {"chat": bool(CHAT.search(provider_text)), "alt": bool(ACCOUNT_ENV.search(provider_text)),
+    binding = destinations.binding_kind(provider_text)
+    return {"chat": bool(CHAT.search(provider_text)),
+            "alt": bool(binding == "multi" and ACCOUNT_ENV.search(provider_text)),
+            "single": binding == "single",
             "dev": not NO_DEV_JOBS.search(provider_text)}
 
 
@@ -127,6 +125,8 @@ def support_problem(kind, agent, account, provider_text):
         return f"no agent named {agent} on this host"
     if not facts["chat"]:
         return f"{agent} can't run headless (no provider_chat)"
+    if account == "alt" and facts["single"]:
+        return f"{agent} has no selectable account"
     if account != DEFAULT_ACCOUNT and not facts["alt"]:
         return f"{agent} has only the main account"
     if kind == "dev" and not facts["dev"]:
@@ -135,5 +135,24 @@ def support_problem(kind, agent, account, provider_text):
 
 
 def label(agent, account):
-    """`deepseek (main)`: lib/accounts.py label()."""
-    return f"{agent} ({account or DEFAULT_ACCOUNT})"
+    return agent if agent in ("deepseek", "local") and account in (None, DEFAULT_ACCOUNT) else (
+        f"{agent} ({account or DEFAULT_ACCOUNT})")
+
+
+def ref_label(id_, registry=None):
+    dest = destinations.resolve(destinations.Ref(id_), registry)
+    return dest.label if dest else id_
+
+
+def chain_text(ids, registry=None):
+    if ids is None:
+        return "unset (legacy routing)"
+    return " → ".join(f"{rank}. {ref_label(id_, registry)}" for rank, id_ in enumerate(ids, 1)) or "empty"
+
+
+def rule_text(rule, registry=None):
+    if rule is None:
+        return "default"
+    if "ref" in rule:
+        return ref_label(rule["ref"], registry)
+    return label(rule["agent"], rule["account"])
