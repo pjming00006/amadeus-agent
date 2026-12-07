@@ -34,17 +34,18 @@ conversation that still refers to it. `/routes` shows active names and IDs, plus
 
 Use `/agent` to find the profile's ID. Use `/new PROFILE_ID` to start a
 conversation with it. A bare `/new` keeps your profile. Choosing another destination replaces it.
-A chat fallback uses its own binding and offers the original profile ID as the return command.
+A [chat fallback](routing.md#telegram-chat-fallback) ranks the selected profile by ID, uses the fallback's
+own binding and offers the original profile ID as the return command.
 Parked conversations keep their selection across a rename. A retired profile
 stays visible by ID and refuses new attempts.
 
 - **Scheduled task:** pass `--profile PROFILE_ID` to `agent-tasks create`. The Confirm card shows the
   stable ID. An explicit `--account` still requires that login. A gateway profile has its own single
   binding and has no selectable account.
-- **Routing default:** `/routes set task PROFILE_ID`. This also works for `email` and `followup`.
-- **Global chain:** add the ID where you want it to rank. A default on the list starts at its own
-  position and can continue down the list. An off-list default goes first. Two profiles using the
-  same alias keep their separate positions.
+- **Routing default:** `/routes set task PROFILE_ID [down|top|none]`. This also works for `email`
+  and `followup`.
+- **Global chain:** add the ID at the desired rank. Two profiles using the same alias keep their
+  separate positions. Use `top` to restart at the head after the profile fails, even when it has a rank.
 - **Dev jobs:** use a supported built-in destination. Profile settings apply to provider chat attempts.
 
 Retirement checks route and chain references under the routing lock. It also reads the saved task

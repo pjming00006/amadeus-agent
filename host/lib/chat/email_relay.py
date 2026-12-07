@@ -188,7 +188,8 @@ def run_routes_status(tg, body, agents=None):
         lines += named_profiles.route_status(profiles, state)
         if profiles_unreadable:
             lines.append("⚠️ Saved profiles are unreadable.")
-        text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND DESTINATION",
+        text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND DESTINATION [down|top|none]",
+                      "Set chat fallback: /routes set chat down|top|none",
                       "Set order: /routes set chain ID …", "Reset order: /routes reset chain")
         chain = state.get("chain")
         tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=len(state["rules"]),

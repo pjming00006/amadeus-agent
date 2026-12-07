@@ -226,17 +226,20 @@ def title(conv):
     return (conv or {}).get("title") or ("new conversation" if not nonempty(conv) else UNTITLED)
 
 
-def route(chat, reply, here, agents, check=None):
+def route(chat, reply, here, agents, check=None, *, defer_preflight=False):
     """Where an owner message replying to `reply` runs. -> (plan, conv_id, reason):
     ("stay", None, None)        current conversation, as before (not a reply, /here, the replied-to
                                 message is in the current conversation or not indexed)
     ("switch", conv_id, None)   continue the replied-to message's conversation
     ("fallback", conv_id, why)  it's another conversation, but it can't be continued here
-    check(target) raises ValueError when the saved launch binding can't be used."""
+    check(target) raises ValueError when the saved launch binding can't be used. Ordered routing
+    selects the saved conversation and checks its destination at dispatch."""
     mid = reply.get("message_id") if isinstance(reply, dict) else None
     cid = conv_of(chat, mid)
     if here or not cid or cid == chat.get("conv_id") or cid not in (chat.get("convs") or {}):
         return "stay", None, None
+    if defer_preflight:
+        return "switch", cid, None
     target = chat["convs"][cid]
     agent = target.get("agent")
     if agent not in agents:
@@ -344,12 +347,13 @@ def stay_check(chat, token, newer_message):
     return sw
 
 
-def switch_for_reply(chat, msg, sent, agents, tz=None, check=None):
+def switch_for_reply(chat, msg, sent, agents, tz=None, check=None, *, defer_preflight=False):
     """Route an owner message (route) and, for "switch", make that conversation current.
     -> (switch id or None, (notice, buttons) or None)."""
     chat["owner_sent"] = max(chat.get("owner_sent") or 0, sent or 0)
     take_carry(chat, msg, sent)
-    plan, cid, why = route(chat, msg.get("reply_to"), msg.get("here"), agents, check)
+    plan, cid, why = route(chat, msg.get("reply_to"), msg.get("here"), agents, check,
+                           defer_preflight=defer_preflight)
     if plan == "fallback":
         return None, (fallback_notice(chat["convs"][cid], chat, why), None)
     if plan != "switch":
@@ -360,7 +364,7 @@ def switch_for_reply(chat, msg, sent, agents, tz=None, check=None):
     return sw, (switch_notice(current(chat), prev, tz), [(STAY_LABEL, f"chat:stay:{sw}")])
 
 
-def keep_prompt(chat, sw, text, brief, images, need):
+def keep_prompt(chat, sw, text, brief, images, need, message=None, *, saved_files=(), reply_to=None):
     """Keep the switched turn's prompt for the stay button's re-run (text None: the message won't
     run, e.g. its file couldn't be received). A stay tap that came while the prompt was still being
     prepared ("stay" set by request_stay) is honoured now: back to the previous conversation.
@@ -373,7 +377,9 @@ def keep_prompt(chat, sw, text, brief, images, need):
     if text is None:
         cur["no_turn"] = True  # a later tap just goes back
     else:
-        cur.update(prompt=text, brief=brief, images=list(images or ()), need=need)
+        cur.update(prompt=text, brief=brief, images=list(images or ()), need=need, message=message)
+        if saved_files:
+            cur.update(saved_files=list(saved_files), reply_to=reply_to)
     return None
 
 

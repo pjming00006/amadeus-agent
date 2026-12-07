@@ -336,7 +336,7 @@ codex_parse() {
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}
       else . end
-    | if $ENV.RA_ORDERED_ROUTE == "1" and $resume == "" and $rc == "1" and
+    | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and
          (($stream[-1] | objects | .type) // "") == "turn.failed" and
          all($stream[:-1][]; if type != "object" then false else
              (.type == "thread.started" or .type == "turn.started" or .type == "error") end)

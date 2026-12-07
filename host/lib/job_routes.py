@@ -45,6 +45,7 @@ class Selection:
     blocked: str | None = None
     ordered: bool = False
     candidate: destinations.Ref | None = None
+    mode: str | None = None
 
     @property
     def strict(self):
@@ -96,12 +97,12 @@ def binding(agent, account, root=None):
     return None if accounts.single_binding(agent, root or RA_ROOT) and account in (None, accounts.DEFAULT) else account
 
 
-def destination(agent, account, alias=None, root=None):
+def destination(agent, account, alias=None, root=None, *, registry=None):
     """Canonical identity for a resolved runtime tuple; also used by Telegram."""
     account = binding(agent, account, root)
-    builtin = destinations.find(agent, account, alias)
-    if builtin:
-        return builtin
+    matched = destinations.find(agent, account, alias, registry=registry)
+    if matched:
+        return matched
     id_ = "legacy:" + ":".join(filter(None, (agent, account, alias)))
     return destinations.Destination(destinations.Ref(id_), agent, account, alias, f"{agent} · {alias}" if alias else None)
 
@@ -162,34 +163,59 @@ def plan(kind, default_agent, agent=None, account=None, inherited_account=None, 
     state = load() if state is None else state
     root = root or RA_ROOT
     rule, chain = state["rules"].get(kind), state.get("chain")
+    mode = (rule or {}).get("mode")
     configured = from_rule(rule, root, registry) if rule else None
     if not chain:
-        return (primary(kind, default_agent, agent, account, inherited_account, rule, root,
-                        keep_account or chain == [], configured, ordered=chain == []),)
+        selected = primary(kind, default_agent, agent, account, inherited_account, rule, root,
+                           keep_account or chain == [], configured, ordered=chain == [])
+        return (dataclasses.replace(selected, mode="none" if selected.strict else "legacy"),)
 
     candidates = [(destinations.Ref(id_), "chain", None) for id_ in chain]
     if agent and account and not (account == accounts.DEFAULT and accounts.single_binding(agent, root)):
         selected = primary(kind, default_agent, agent, account, inherited_account, rule, root, True, configured,
                            ordered=True)
-        if selected.candidate.id in chain:
-            candidates = candidates[chain.index(selected.candidate.id) + 1:]
-        return (selected, *ordered_candidates(kind, candidates, agent, account, root, registry))
+        ids, effective = fallback_order(chain, selected.candidate.id, mode if selected.rule else None)
+        return (dataclasses.replace(selected, mode=effective),
+                *ordered_candidates(kind, chain_candidates(ids), agent, account, root, registry, mode=effective))
     if agent and (not configured or configured.agent != agent):
-        matching = tuple(ordered_candidates(kind, candidates, agent, account, root, registry))
+        matching = tuple(ordered_candidates(kind, candidates, agent, account, root, registry, mode="down"))
         if any(not sel.blocked for sel in matching):
             return matching
         # The job explicitly chose an off-list provider or binding.
         selected = primary(kind, default_agent, agent, account, inherited_account, None, root, True, ordered=True)
-        return (selected, *matching)
+        return (dataclasses.replace(selected, mode="top"),
+                *(dataclasses.replace(sel, mode="top") for sel in matching))
     if rule:
         ref = destinations.Ref(rule["ref"]) if "ref" in rule else configured.ref
-        if ref.id in chain:
-            candidates = candidates[chain.index(ref.id) + 1:]
-        candidates.insert(0, (ref, "route", configured))
-    return tuple(ordered_candidates(kind, candidates, agent, account, root, registry, rule))
+        ids, mode = fallback_order(chain, ref.id, mode)
+        candidates = [(ref, "route", configured), *chain_candidates(ids)]
+    return tuple(ordered_candidates(kind, candidates, agent, account, root, registry, rule, mode or "down"))
 
 
-def ordered_candidates(kind, candidates, agent, account, root, registry, rule=None):
+def fallback_order(chain, start, mode=None):
+    """Return remaining IDs and the effective mode for this start."""
+    ranked = start in chain
+    mode = mode or ("down" if ranked else "top")
+    if mode == "top":
+        return [id_ for id_ in chain if id_ != start], mode
+    if mode == "down" and ranked:
+        return chain[chain.index(start) + 1:], mode
+    return [], mode
+
+
+def chain_candidates(ids):
+    return [(destinations.Ref(id_), "chain", None) for id_ in ids]
+
+
+def chat_mode(state):
+    return state["rules"].get(destinations.CHAT, {}).get("mode", "down")
+
+
+def chat_candidates(ids, registry, mode):
+    return ordered_candidates(destinations.CHAT, chain_candidates(ids), None, None, RA_ROOT, registry, mode=mode)
+
+
+def ordered_candidates(kind, candidates, agent, account, root, registry, rule=None, mode=None):
     for ref, source, configured in candidates:
         dest = configured or destinations.resolve(ref, registry)
         blocked = None
@@ -201,8 +227,9 @@ def ordered_candidates(kind, candidates, agent, account, root, registry, rule=No
             agent == dest.agent and account == accounts.DEFAULT and binding(agent, account, root) is None
         ):
             blocked = f"requires the {account} account"
-        yield make_selection(kind, dest, "explicit" if agent else source, "explicit" if account else source,
-                             rule if source == "route" else None, True, ref, blocked, root)
+        selection = make_selection(kind, dest, "explicit" if agent else source, "explicit" if account else source,
+                                   rule if source == "route" else None, True, ref, blocked, root)
+        yield dataclasses.replace(selection, mode=mode)
 
 
 def resolve(*args, **kwargs):
@@ -245,7 +272,7 @@ def skip_code(sel, agents=None, root=None):
         if sel.settings.requested_alias and not sel.settings.effective_alias:
             return "alias_unavailable"
         return "selection_constraint"
-    if routes.support_problem(sel.kind, sel.agent, sel.account, provider_text(sel.agent, root)):
+    if routes.support_problem(sel.kind, sel.agent, sel.account or accounts.DEFAULT, provider_text(sel.agent, root)):
         return "unsupported"
     if agents is not None and sel.agent not in agents:
         return "provider_unavailable"
@@ -260,6 +287,7 @@ def record(sel, outcome, reason=None, trace_id=None, tool="bridge", **meta):
         meta.update(kind=sel.kind, agent=sel.agent or None, account=sel.destination.account if sel.destination else None,
                     agent_source=sel.agent_source, account_source=sel.account_source, strict=sel.strict,
                     candidate=sel.candidate.id if sel.candidate else None, alias=sel.settings.effective_alias,
+                    mode=sel.mode,
                     requested_alias=sel.settings.requested_alias if sel.settings.effective_alias else None)
     return tracing.write_action(tool, "route.resolve", outcome, reason, trace_id, **meta)
 
@@ -313,7 +341,7 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
         candidates = plan(kind, host_config.default_agent(), state=state, root=root, registry=registry)
         sel = candidates[0]
         if chain is None and not sel.rule:
-            out.append(f"{LABELS[kind]}: default")
+            out.append(f"{LABELS[kind]}: default · Fallback: legacy")
             continue
         if kind == "dev" and sel.destination and sel.destination.ref not in destinations.BUILTINS:
             why = "destination is unavailable for dev jobs"
@@ -321,8 +349,13 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
             why = problem(sel, agents, check_login, root)
         rank = f" · rank {chain.index(sel.candidate.id) + 1}" if chain and sel.candidate.id in chain else (
             " · off-list" if chain is not None and sel.rule else "")
-        mode = " · strict" if chain is None else rank
-        out.append(f"{LABELS[kind]}: {sel.label()}{mode} · " + (f"⚠️ {why}" if why else "ready"))
+        position = " · strict" if chain is None else rank
+        saved_mode = sel.rule.get("mode") if not chain and sel.rule else None
+        fallback = routes.fallback_text(sel.mode, saved_mode)
+        out.append(f"{LABELS[kind]}: {sel.label()}{position} · Fallback: {fallback} · " +
+                   (f"⚠️ {why}" if why else "ready"))
+    chat_fallback = routes.chat_fallback_text(state)
+    out.append(f"{LABELS[destinations.CHAT]}: selected conversation · Fallback: {chat_fallback}")
     out.append(f"Global chain: {routes.chain_text(chain, registry)}")
     for id_ in chain or ():
         dest = destinations.resolve(destinations.Ref(id_), registry)

@@ -249,12 +249,9 @@ def receive(tg, msg, file, caption, agent, agents, features_of, when):
     return receive_many(tg, msg, [file], caption, agent, agents, features_of, when)
 
 
-def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
-    """receive() for several files at once (a Telegram album, merged by the bridge): saves every
-    one, tells the owner about each that failed or that the agent can't read, and returns ONE
-    message listing the rest (shared caption), or (None, None) when none is left for the agent."""
+def save_many(tg, msg, files, when):
+    """Yield saved paths and their file metadata, reporting download failures to the owner."""
     chat_id = msg["chat_id"]
-    saved, images, have = [], [], None
     for file in files:
         try:
             path = save(tg, file, when)
@@ -263,15 +260,33 @@ def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
             tg.send(chat_id, f"❌ File not saved\nReason: {e}", reply_to=msg.get("message_id"))
             continue
         print(f"chat {chat_id}: saved {file.get('kind')} to {path}", flush=True)
+        yield path, file
+
+
+def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
+    """receive() for several files at once (a Telegram album, merged by the bridge): saves every
+    one, tells the owner about each that failed or that the agent can't read, and returns ONE
+    message listing the rest (shared caption), or (None, None) when none is left for the agent."""
+    text, images, _ = prepare_saved(tg, msg, save_many(tg, msg, files, when), caption,
+                                    agent, agents, features_of, check_features=agent in agents)
+    return text, images
+
+
+def prepare_saved(tg, msg, saved_files, caption, agent, agents, features_of, *, check_features):
+    """Build a prompt, image paths and required capabilities for the files that can be sent."""
+    accepted, images, needs = [], [], set()
+    have = None
+    for path, file in saved_files:
         need = needed_feature(file)
-        if agent in agents:
+        if check_features:
             have = features_of(agent) if have is None else have
             if need not in have:
                 send_unsupported(tg, msg, agent, need, [path], agents, features_of)
                 continue
-        saved.append((path, file))
+        accepted.append((pathlib.Path(path), file))
+        needs.add(need)
         if need == "images":
             images.append(str(path))
-    if not saved:
-        return None, None
-    return prompt_many(saved, caption), images
+    if not accepted:
+        return None, None, needs
+    return prompt_many(accepted, caption), images, needs

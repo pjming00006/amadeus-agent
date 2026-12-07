@@ -5,6 +5,8 @@ import re
 
 ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 CHAIN = "chain"
+CHAT = "chat"
+FALLBACK_MODES = ("down", "top", "none")
 MAX_CHAIN = 24
 BINDINGS = re.compile(r"^ACCOUNT_BINDINGS=(single|multi)\s*$", re.M)
 CHAT_MODELS = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]*)"\s*$', re.M)
@@ -75,8 +77,9 @@ def resolve(ref, registry=None):
     return (BUILTINS if registry is None else registry).get(ref)
 
 
-def find(agent, account, alias=None):
-    return next((d for d in BUILTINS.values() if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
+def find(agent, account, alias=None, *, registry=None):
+    return next((d for d in (BUILTINS if registry is None else registry).values()
+                 if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
 
 
 def chain_ids(value):
@@ -92,3 +95,19 @@ def chain_argument(words):
     if list(words) == ["empty"]:
         return ""
     return ",".join(chain_ids(list(words)))
+
+
+def route_argument(kind, words):
+    """Parse a destination with optional legacy login/model shorthand and fallback mode."""
+    words = list(words)
+    mode = words.pop() if (len(words) > 1 or kind == CHAT) and words and words[-1] in FALLBACK_MODES else ""
+    if kind == CHAT and mode and not words:
+        return "", "", mode
+    if kind != CHAT and 1 <= len(words) <= 2 and ID.fullmatch(words[0]):
+        agent, *binding = words
+        login = binding[0] if binding else ""
+        if agent == "deepseek" and login in ("flash", "pro"):
+            return f"deepseek-{login}", "", mode
+        if login in ("", "main", "alt"):
+            return agent, login, mode
+    raise ValueError("use a destination and optional fallback mode, or a fallback mode for chat")
