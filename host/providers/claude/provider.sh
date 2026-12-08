@@ -153,7 +153,7 @@ provider_last_activity() {
 # away the file-editing tools (the job reviewer).
 
 provider_chat() {
-  cd "${RA_WORKDIR:-$(workdir)}" || return
+  cd "${RA_WORKDIR:-$(workdir)}" || { provider_start_failed "the working directory couldn't be opened"; return; }
   local msg; msg=$(cat)
   local args=(-p "$msg" --output-format json)
   # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): the line also gets "texts", every assistant message of the
@@ -193,7 +193,14 @@ provider_chat() {
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
   # Our own CLI resolved before the dev-job guard stubs (RA_CLI_GUARD) go first on PATH.
-  local bin; bin=$(command -v claude || echo claude)
+  local bin
+  if ! bin=$(command -v claude); then
+    if [ "${RA_UNATTENDED_ROUTE:-}" = 1 ]; then
+      provider_start_failed "the agent CLI isn't installed"
+      return
+    fi
+    bin=claude
+  fi
   PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
 }
 
@@ -224,7 +231,29 @@ claude_guard_rules() {
 # "texts" (RA_REPLY_TEXTS=1 only): the text of every assistant message of the turn, in order; subagents'
 # messages (parent_tool_use_id set) are left out.
 claude_chat_json() {
-  jq -nc '[inputs | objects] as $ev
+  jq -nc '
+    def rejection:
+      if type != "string" then null
+      elif test("\\A(You[\u0027\u2019]ve hit your (?:[\\w-]+ )?limit|Usage limit reached)(\\z|[. ·])"; "i") then "quota"
+      elif test("\\A(?:Please run /login · )?API Error: 401 (?:Unauthorized\\b|\\{[^\\n]*\"authentication_error\")")
+        or . == "Failed to authenticate: OAuth session expired and could not be refreshed" then "auth"
+      elif test("\\AAPI Error: 429 \\{[^\\n]*\"rate_limit_error\"") then "quota"
+      elif test("\\AAPI Error: 529 \\{[^\\n]*\"overloaded_error\"") then "capacity"
+      else null end;
+    def assistant_rejection:
+      .type == "assistant" and .parent_tool_use_id == null and .agent_id == null and .aborted != true
+      and (.error as $tag | (.message.content | type == "array" and length > 0 and all(.[];
+        .type == "text" and ((.text | rejection) as $reason |
+          ($tag == "rate_limit" and $reason == "quota") or
+          ($tag == "authentication_failed" and $reason == "auth") or
+          (($tag == "overloaded" or $tag == "server_error") and $reason == "capacity")))));
+    def status_only:
+      (.type == "system" and .subtype == "init") or
+      (.type == "rate_limit_event" and
+        (.rate_limit_info.status | . == "allowed" or . == "allowed_warning" or . == "rejected")) or
+      (.type == "auth_status" and (.isAuthenticating | type == "boolean"));
+    [inputs] as $stream
+    | [$stream[] | objects] as $ev
     | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
         | .message.content[]? | select(.type == "text") | .text | select(. != "")]) as $texts
     | [$ev[] | select(.type == "result" or (has("type") | not))] | last | objects
@@ -240,9 +269,21 @@ claude_chat_json() {
     | if (.error // "" | test("hit your .*limit|usage limit reached"; "i")) then
         . + {limited: true, resets: ([.error | capture("resets? (?<r>.+?)\\.?$"; "i") | .r] | first)}
       else . end
-    | if $ENV.RA_ORDERED_ROUTE == "1" and .limited and
-         all($ev[]; (.type == "system" and .subtype == "init") or .type == "result" or
-             (.type == "assistant" and .error == "rate_limit" and
-              all(.message.content[]?; .type == "text")))
-      then . + {safe_retry: "quota"} else . end'
+    | if $ENV.RA_ORDERED_ROUTE == "1" and
+         all($stream[:-1][]; type == "object" and (status_only or assistant_rejection)) and
+         ($stream[-1] | type == "object" and .type == "result" and .is_error == true and
+           (.permission_denials // [] | . == []) and
+           (.subtype == null or .subtype == "success" or .subtype == "error_during_execution"))
+      then
+        ($stream[-1] | .result //
+          (if .subtype == "error_during_execution" and (.errors | type == "array" and length == 1)
+           then .errors[0] else null end) | rejection) as $reason
+        | if $reason == "quota" then . + {safe_retry: "quota", limited: true}
+          elif $ENV.RA_UNATTENDED_ROUTE != "1" then .
+          elif $reason == "auth" then
+            . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
+          elif $reason == "capacity" then
+            . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
+          else . end
+      else . end'
 }

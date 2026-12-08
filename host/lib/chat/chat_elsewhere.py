@@ -79,6 +79,8 @@ log = host_config.log
 
 
 def word_of(ev):
+    if ev.get("action") == "cancel_intent":
+        return None
     for src, action, outcome, word in RELEVANT:
         if ev.get("source") == src and ev.get("outcome") == outcome and action in (None, ev.get("action")):
             return word

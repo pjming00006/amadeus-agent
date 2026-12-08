@@ -214,7 +214,7 @@ local_finish() {
     del(.limited, .resets)
     | (.error // "") as $e
     | if ($rc == "124" or $rc == "137") and $e != "" then
-        . + {unavailable: "the turn took longer than \($min) min"}
+        del(.safe_retry) | . + {unavailable: "the turn took longer than \($min) min"}
       elif $e == "" then .
       elif .safe_retry == "quota" then . + {limited: true}
       elif .safe_retry == "capacity" then . + {unavailable: "the model gateway returned 503"}
@@ -243,7 +243,7 @@ local_box_state() {
 local_box_down() {
   jq -c --arg st "$1" '
     if (.text // "") != "" then
-      del(.unavailable) | .error = null
+      del(.unavailable, .safe_retry) | .error = null
       | .text += "\n\n_The local model box is \($st), so this turn ended here._"
     else
       .error = "the local model box is \($st): the model couldn'"'"'t be reached"

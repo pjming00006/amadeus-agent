@@ -211,7 +211,7 @@ codex_chat() {
   CODEX_RC=0
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
-  cd "$dir" || return
+  cd "$dir" || { provider_start_failed "the working directory couldn't be opened"; return; }
   local msg; msg=$(cat)
   # Exec options go before `resume` (resume itself accepts only a few of them).
   local args=(exec --json --skip-git-repo-check -C "$dir" "$@")
@@ -262,10 +262,17 @@ codex_chat() {
     [ -n "$img" ] && [ -f "$img" ] && args+=("--image=$img")
   done <<<"${RA_IMAGES:-}"
   args+=(-)
+  local bin
+  if ! bin=$(command -v codex); then # resolved before the guard stubs go on PATH
+    if [ "${RA_UNATTENDED_ROUTE:-}" = 1 ]; then
+      provider_start_failed "the agent CLI isn't installed"
+      return
+    fi
+    bin=codex
+  fi
   local err out rc=0
   err=$(mktemp)
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
-  local bin; bin=$(command -v codex || echo codex) # resolved before the guard stubs go on PATH
   local run=("$bin")
   [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "$bin")
   out=$(PATH=$(cli_guard_path) "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
@@ -317,8 +324,16 @@ codex_parse() {
       startswith("unexpected status \($status):") or
       ("exceeded retry limit, last status: \($status)" as $prefix |
        . == $prefix or startswith("\($prefix), request id: "));
+    def capacity_rejection:
+      . == "Selected model is at capacity. Please try a different model." or
+      # The gateway emits this refusal in its pre-call admission hook.
+      ([capture("\\Aunexpected status 503 Service Unavailable: (?<body>\\{[^\\n]*?\\})(?:, url: https?://\\S+)?\\z").body][0] // ""
+       | try fromjson catch null
+       | . == {detail: {by: "ra-gateway", error: "model budget unavailable"}});
     [inputs | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
+    | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
+                     then .error.message | strings // "" else "" end) as $failure
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
     | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
     | (if any($ev[]; .type == "turn.completed") then null
@@ -340,19 +355,24 @@ codex_parse() {
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}
       else . end
-    | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and
-         (($stream[-1] | objects | .type) // "") == "turn.failed" and
+    | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
          all($stream[:-1][]; if type != "object" then false else
-             (.type == "thread.started" or .type == "turn.started" or .type == "error") end)
+             (.type == "thread.started" or .type == "turn.started" or
+              (.type == "error" and .message == $failure)) end)
       then
-        ($stream[-1].error | if type == "object" then .message else null end | if type == "string" then . else "" end) as $failure
-        | if ($failure | provider_status("429 Too Many Requests") or
+        if ($failure | provider_status("429 Too Many Requests") or
               test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
               . == "Quota exceeded. Check your plan and billing details.") then
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
-          elif ($failure | provider_status("503 Service Unavailable") or
-                . == "Selected model is at capacity. Please try a different model.") then
+          elif ($failure | capacity_rejection) then
             del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
+          elif ($failure | provider_status("503 Service Unavailable")) then
+            del(.limited, .resets)
+            | if $ENV.RA_UNATTENDED_ROUTE == "1" then . + {unavailable: "the provider returned 503"}
+              else . + {safe_retry: "capacity", unavailable: "the model is at capacity"} end
+          elif $ENV.RA_UNATTENDED_ROUTE == "1" and ($failure | provider_status("401 Unauthorized")) then
+            del(.limited, .resets)
+            | . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
           else . end
       else . end'
 }

@@ -497,11 +497,12 @@ class TasksTest(unittest.TestCase):
 
         def broken(Name, GroupName):
             raise RuntimeError("ThrottlingException: Rate exceeded")
+        self.sched.create_schedule(Name="t1234", Target={"Input": '{"scheduled_task":{"id":"t1234"}}'})
         self.sched.delete_schedule = broken
         out = tasks.handle_request({"action": "cancel", "id": "t1234"})
         self.assertFalse(out["ok"])
         self.assertNotIn("not_found", out, "a Scheduler error isn't reported as a missing task")
-        self.assertEqual(out["error"], "Scheduler error cancelling t1234: ThrottlingException: Rate exceeded")
+        self.assertEqual(out["error"], "Scheduler error cancelling t1234: ThrottlingException: Rate exceeded. Try again.")
 
     # --- agent-tasks followup ---
 

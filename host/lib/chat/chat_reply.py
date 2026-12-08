@@ -13,6 +13,10 @@ nothing worth telling the owner; the bridge logs it and sends nothing (lib/promp
 import json
 import re
 
+# The provider_chat replay contract. Capability refusals also use it at bridge preflight.
+SAFE_RETRY_REASONS = ("quota", "auth", "capacity", "provider_preflight", "start_failed",
+                      "missing_reasoning_control")
+
 NOW_LINE = re.compile(
     r"\A(?:\s*(?:\[(?:Now|Chat): [^\n]*\]|\[Context: ~\d+K tokens per call\])[ \t]*(?:\n|\Z))+"
 )
@@ -55,20 +59,30 @@ def parse_reply(agent, returncode, stdout, stderr):
         limit = {"resets": None, "unavailable": " ".join(str(out["unavailable"]).split())[:200]}
     if limit is None and out.get("error"):
         limit = usage_limit(out["error"])
-    if limit is not None and out.get("error") and out.get("safe_retry") in (
-        "quota", "capacity", "provider_preflight"
-    ):
+    # Ordinary limit detection also accepts stderr. Replay requires the adapter's one complete
+    # structured reply and a normal wrapper exit.
+    if (limit is not None and out.get("error") and returncode in (0, 1)
+            and len(stdout.strip().splitlines()) == 1 and out.get("safe_retry") in SAFE_RETRY_REASONS):
         limit["safe_retry"] = out["safe_retry"]
     if out.get("error"):
         return out.get("session_id"), f"{agent} error: {out['error']}", limit
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
-def unavailable_before_dispatch(agent, why, ordered):
+def unavailable_before_dispatch(agent, why, ordered, reason="provider_preflight"):
     limit = {"resets": None, "unavailable": why}
     if ordered:
-        limit["safe_retry"] = "provider_preflight"
+        limit["safe_retry"] = reason
     return None, f"{agent} error: {agent} isn't available: {why}", limit
+
+
+def start_failure(agent, error, unattended, interactive_fallback):
+    """A launch failed before the caller could write the prompt."""
+    if unattended or interactive_fallback:
+        reason = "start_failed" if unattended else "provider_preflight"
+        reply = unavailable_before_dispatch(agent, "the provider couldn't start", True, reason=reason)
+        return reply, "error", "start_failed" if unattended else "unavailable", ""
+    return (None, f"{agent} couldn't start: {error}", None), "error", "start_failed", ""
 
 
 def limit_note(agent, limit):

@@ -493,36 +493,51 @@ def chat_label(t):
     return f'"{t["chat_title"]}"' if t.get("chat_title") else cid or "unknown"
 
 
-def cancel(task_id):
-    """Delete a task. A follow-up is disabled instead (kept for the daily limit); False when
-    it doesn't exist, or is a follow-up that already ran or was cancelled."""
+CANCEL_INTENT_FAILED = "Couldn't save the cancellation. The schedule is still in place. Try again."
+CANCEL_SCHEDULER_FAILED = "Scheduler couldn't complete the cancellation. Try again."
+
+
+def cancel(task_id, *, actor, via=None):
+    """Block unattended replay before deleting a task or disabling a pending follow-up."""
+    followup = is_followup_id(task_id)
+    source = "followup" if followup else "task"
+    task = {}
+
+    def record(action, outcome, reason=None, *, require_storage=False):
+        return activity.record(source, action, outcome, task_id, actor,
+                               task.get("summary", "") if outcome != "noop" else "",
+                               {"via": via, "origin_trace_id": task.get("origin_trace_id"), "reason": reason},
+                               require_storage=require_storage)
+
     try:
-        if is_followup_id(task_id):
-            s, t = get(task_id)
-            if not pending_followup(s):
-                return False
-            set_state(task_id, "DISABLED")
-            return True
-        sched.delete_schedule(Name=task_id, GroupName=GROUP)
-        return True
+        if task_id:
+            schedule, task = get(task_id)
+            if not followup or pending_followup(schedule):
+                if record("cancel_intent", "done", require_storage=True) is None:
+                    record("cancel", "failed", "cancellation_intent_write_failed")
+                    return {"ok": False, "id": task_id, "error": CANCEL_INTENT_FAILED, "retryable": True}
+                if followup:
+                    set_state(task_id, "DISABLED")
+                else:
+                    sched.delete_schedule(Name=task_id, GroupName=GROUP)
+                record("cancel", "cancelled")
+                return {"ok": True, "id": task_id, "state": "cancelled"}
     except sched.exceptions.ResourceNotFoundException:
-        return False
+        pass
+    except Exception as e:  # noqa: BLE001 (botocore ClientError: throttling, access denied...)
+        record("cancel", "failed", "schedule_update_failed")
+        return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}. Try again.",
+                "retryable": True, "scheduler_error": True}
+    record("cancel", "noop", "already_gone" if via == "button" else "not_found")
+    why = ("already ran, already cancelled, or never existed" if followup
+           else "already cancelled, discarded, or never confirmed")
+    return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})"}
 
 
 def cancel_request(task_id):
-    """agent-tasks cancel: a reason on failure, so "that task is gone" (nothing to do) reads
-    differently from a Scheduler error (worth retrying or reporting)."""
-    task = activity_task(task_id) if is_task_id(task_id) else {}
-    origin = {"origin_trace_id": task.get("origin_trace_id")}
-    try:
-        ok = cancel(task_id)
-    except Exception as e:  # noqa: BLE001  (botocore ClientError: throttling, access denied...)
-        return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}", **origin}
-    if ok:
-        return {"ok": True, "id": task_id, "state": "cancelled", **origin}
-    why = ("already ran, already cancelled, or never existed" if is_followup_id(task_id)
-           else "already cancelled, discarded, or never confirmed")
-    return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})", **origin}
+    if not is_task_id(task_id):
+        raise ValueError("Use a scheduled task ID.")
+    return cancel(task_id, actor="agent")
 
 
 # --- Follow-ups ----------------------------------------------------------------
@@ -954,18 +969,20 @@ def handle_request(req):
                               "trace_id": req.get("trace_id") if out.get("ok") else None,
                               "card_id": out.pop("card_id", None)},
                              **request_origin(req)))
-    if action in ("create", FOLLOWUP, "cancel") and isinstance(out, dict):
+    if action == "cancel" and not is_task_id(req.get("id")):
+        activity.record("task", "cancel", "refused", actor="agent", details={"reason": out.get("error")})
+    if action in ("create", FOLLOWUP) and isinstance(out, dict):
         tid = out.get("id") if isinstance(out.get("id"), str) and TASK_ID.fullmatch(out["id"]) else None
         source = "followup" if action == FOLLOWUP or is_followup_id(tid) else "task"
-        outcome = (("proposed" if action == "create" else "started" if action == FOLLOWUP else "cancelled")
+        outcome = (("proposed" if action == "create" else "started")
                    if out.get("ok") else "noop" if out.get("not_found") else "refused")
         summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
-        activity.record(source, action, outcome, tid, "agent", summary,
-                        dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
-                              "kind": TODO if action == "create" and req.get("kind") == TODO else None,
-                              "trace_id": req.get("trace_id") if out.get("ok") and action != "cancel" else None,
-                              "origin_trace_id": out.pop("origin_trace_id", None)},
-                             **(request_origin(req) if action != "cancel" else {})))
+        details = dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
+                        "kind": TODO if action == "create" and req.get("kind") == TODO else None,
+                        "trace_id": req.get("trace_id") if out.get("ok") else None,
+                        "origin_trace_id": out.pop("origin_trace_id", None)},
+                       **request_origin(req))
+        activity.record(source, action, outcome, tid, "agent", summary, details)
     return out
 
 
@@ -1515,9 +1532,10 @@ def handle_callback(cq):
     task = {}
 
     def record(outcome, reason=None):
-        activity.record("followup" if is_followup_id(task_id) else "task", verb, outcome, task_id, h.who(user_id),
-                        task.get("summary", "") if outcome in ("confirmed", "cancelled") else "",
-                        {"reason": reason, "origin_trace_id": task.get("origin_trace_id")})
+        source = "followup" if is_followup_id(task_id) else "task"
+        subject = task.get("summary", "") if outcome == "confirmed" else ""
+        details = {"reason": reason, "origin_trace_id": task.get("origin_trace_id")}
+        activity.record(source, verb, outcome, task_id, h.who(user_id), subject, details)
 
     if not is_owner(user_id) or not m or (m[1] == "on" and is_followup_id(m[2])):
         record("refused", "not the owner" if m and not is_owner(user_id) else "not allowed")
@@ -1525,26 +1543,28 @@ def handle_callback(cq):
     action = m[1]
     if verb == "move":
         return handle_move_callback(cq, action, task_id)
-    task = activity_task(task_id)
-    try:
-        if action == "on" and not is_confirm_message(msg, cq.get("data"), task_id):
+    if action == "del":
+        out = cancel(task_id, actor=h.who(user_id), via="button")
+        if out.get("retryable"):
+            error = CANCEL_SCHEDULER_FAILED if out.get("scheduler_error") else out["error"]
+            return h.answer_ok(cq, f"❌ {error}")
+        result = "🗑 Cancelled" if out["ok"] else "ℹ️ Already gone"
+    else:
+        task = activity_task(task_id)
+        if not is_confirm_message(msg, cq.get("data"), task_id):
             print(f"task callback for {task_id} on a message that isn't its confirmation")
             record("refused", "not the task's own confirmation")
             return h.answer_ok(cq, "This message can't confirm a task.")
-        if action == "on":
+        try:
             set_state(task_id, "ENABLED")
             result = f"✅ Confirmed: /cancel {task_id} stops it"
             record("confirmed")
-        else:
-            gone = not cancel(task_id)
-            result = "ℹ️ Already gone" if gone else "🗑 Cancelled"
-            record("noop" if gone else "cancelled", "already_gone" if gone else None)
-    except sched.exceptions.ResourceNotFoundException:
-        result = "ℹ️ This task no longer exists"
-        record("noop", "not_found")
-    except Exception:
-        record("failed", "schedule_update_failed")
-        raise
+        except sched.exceptions.ResourceNotFoundException:
+            result = "ℹ️ This task no longer exists"
+            record("noop", "not_found")
+        except Exception:
+            record("failed", "schedule_update_failed")
+            raise
     h.answer_callback(cq, result)
     if not chat_id:
         return h.http(200, "ok")
@@ -1630,14 +1650,13 @@ def handle_command(cmd, text, chat_id, user_id):
             if len(parts) < 2:
                 return notice("ℹ️ /cancel", "Usage: /cancel <task id> (see /tasks)")
             tid = parts[1] if TASK_ID.fullmatch(parts[1]) else None
-            task = activity_task(tid) if tid else {}
-            ok = cancel(parts[1])
-            activity.record("followup" if is_followup_id(tid) else "task", "cancel", "cancelled" if ok else "noop",
-                            tid, h.who(user_id), task.get("summary", ""),
-                            {"via": "/cancel", "reason": None if ok else "not_found",
-                             "origin_trace_id": task.get("origin_trace_id")})
-            return (notice("🗑 Task cancelled", ("Task", parts[1])) if ok else
-                    notice("❓ Task not found", ("Task", parts[1])))
+            out = cancel(tid, actor=h.who(user_id), via="/cancel")
+            if out.get("not_found"):
+                return notice("❓ Task not found", ("Task", parts[1]))
+            if not out["ok"]:
+                error = CANCEL_SCHEDULER_FAILED if out.get("scheduler_error") else out["error"]
+                return notice("❌ Cancellation failed", ("Task", tid), error)
+            return notice("🗑 Task cancelled", ("Task", tid))
         m = re.match(r"^/\w+(@\w+)?\s+(.+?):\s+(.+)$", text, re.S)
         if not m:
             return ("ℹ️ Usage\n/at in 2h: <prompt>\n/at tomorrow 18:00: <prompt>\n"
