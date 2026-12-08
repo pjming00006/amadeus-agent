@@ -53,6 +53,13 @@ cli_guard_path() {
   fi
 }
 
+# An adapter could not launch its CLI, so the prompt never reached it.
+# Other callers keep their existing startup error handling.
+provider_start_failed() {
+  [ "${RA_UNATTENDED_ROUTE:-}" = 1 ] || return 1
+  jq -nc --arg why "$1" '{session_id: null, text: "", error: $why, unavailable: $why, safe_retry: "start_failed"}'
+}
+
 # Names of the stubs in RA_CLI_GUARD, one per line (nothing without it).
 cli_guard_names() {
   [ -n "${RA_CLI_GUARD:-}" ] && [ -d "$RA_CLI_GUARD" ] || return 0
