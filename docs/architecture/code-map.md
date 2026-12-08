@@ -85,6 +85,13 @@ host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/mast
 host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspace/remote-agent-memory (push, never
                             force; secret-looking files held back); systemd/remote-agent-memory-backup.timer, no LLM;
                             seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)
+host/lib/chat/text_turn.py       authenticated channel text, destination and message reference contract
+host/lib/chat/slack_bridge.py    owner mention startup, Socket Mode intake and restricted turn worker
+host/lib/chat/slack_api.py       Slack identity, channel eligibility and thread delivery
+host/lib/chat/slack_state.py     SQLite mention dedupe, thread context and delivery progress
+host/lib/chat/json_http.py       fixed-host HTTPS JSON requests for Slack and the text model
+host/providers/openai_text/completions.py  stateless text inference for the Slack pilot
+host/systemd/remote-agent-slack.service   opt-in always-on Slack service and private state
 host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
 host/lib/chat/__init__.py        Telegram bridge package
 host/lib/chat/telegram_api.py   outbound Telegram Bot API client for the bridge, dev jobs and tg-send

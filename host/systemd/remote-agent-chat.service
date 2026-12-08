@@ -3,6 +3,7 @@ Description=Telegram chat bridge for the agent (host/lib/chat/telegram_bridge.py
 Wants=network-online.target
 After=network-online.target srv-agent.mount
 RequiresMountsFor=/srv/agent
+ConditionPathExists=!/etc/remote-agent/telegram.disabled
 
 [Service]
 User=@AGENT_USER@
