@@ -19,17 +19,20 @@ With the repository hook, the subscription stays in the repository's **Webhooks*
 
 ## What gets recorded
 
-- Completed runs of `.github/workflows/validate.yml` go through the signed GitHub webhook and existing chat
-  queue. Each run attempt has its own result. The queue retains messages for one day and leaves the host asleep.
+- The signed GitHub webhook saves each completed validate attempt in a 30-day inbox in the existing
+  activity bucket, then notifies the host through the chat queue. This leaves the host asleep. The bridge
+  replays the inbox when it runs, even after the one-day queue message or the artifact has expired.
+  A local receipt prevents repeat collection. The host retries local GitHub tool throttling.
 - Actions uploads the full `.build/test-results.json` file for seven days, including on a failed validate
   step if that file exists. `ra-github` reads the jobs for that specific attempt and downloads the matching
   artifact. The signed storage redirect carries no GitHub credential. The archive limit is 256 KiB compressed
-  and 1 MiB uncompressed. The host rejects malformed files and test IDs outside ASCII dotted identifiers.
+  and 1 MiB uncompressed. The root reader marks its response as untrusted data. The host rejects malformed
+  files and test IDs outside ASCII dotted identifiers.
 - Host pre-merge checks read the same file from the temporary worktree and record both the PR head and the
   merge base. Checks that stop before the test suite finishes can have a missing summary. A run's outcome
   is recorded independently of summary availability. The events carry metadata such as test IDs and durations.
-- GitHub sometimes omits PR numbers. The host looks for an exact head SHA on a PR for the same head branch.
-  The PR field stays empty when GitHub has no matching association.
+- When GitHub omits PR numbers, the host looks up PRs associated with the historical commit and matches
+  the head repository and branch. The PR field stays empty when GitHub has no matching association.
 
 ## Query results
 
@@ -39,6 +42,5 @@ The run mart deduplicates webhook deliveries by repo, run ID and attempt. The te
 flaky counts, median and maximum seconds by repo, source, test ID and 7- or 30-day window.
 
 A failed GitHub attempt is flaky if a higher attempt of that run passes on the same SHA. A host check needs
-a later pass for the same PR, head and merge base. At test level, a failing case counts as flaky if it has a
-timing and no recorded failure on a passing rerun. The summary has a skip count, so a timed test that was
-skipped on the rerun cannot be distinguished from one that passed.
+a later pass for the same PR, head and merge base. A failed case counts as flaky only with an explicit pass
+for that case on a passing rerun. Older result files leave case recovery unknown.

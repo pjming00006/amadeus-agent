@@ -177,6 +177,7 @@ runner, PR sync/validate, the pre-push guard):
   (tool `pr_sync`: the conflict scan and the Sync / Ignore taps, [dev-jobs](dev-jobs.md)); `pr_validate.run`,
   `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `ci.run` and
   `ci.collect` (tool `ci_results`) correlate GitHub and host validate attempts with their source trace.
+  `ci.replay` records inbox work and failures, and `ci.week` traces the weekly warehouse build and query.
   Root's `github.validate-result` records the artifact read and fixed outcome codes. See
   [CI results](../setup/ci-results.md) for fields and analytics. `git.push_refused` (tool
   `git`: the pre-push guard refused a push to main/master; reason `protected_branch`, the caller's

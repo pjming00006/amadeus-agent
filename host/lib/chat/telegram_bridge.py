@@ -113,7 +113,7 @@ from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
 import host_config  # same directory
 import idle_stop
 import job_routes
-from devjobs import job_failures, pr_sync
+from devjobs import ci_results, job_failures, pr_sync
 from chat import mail_turns
 from chat import telegram_files, telegram_reply
 from tracing import tracing, turn_record
@@ -749,6 +749,9 @@ class Bridge(Controls, Workers):
         self.running = {}               # lane (chat id) -> the Turn a worker runs there
         self.lane_free = {}             # lane -> monotonic end of its last turn (slot wait, next_message)
         self.stopping = False           # drain(): start nothing new
+        self.ci_lock = threading.Lock()
+        self.ci_inbox = None
+        self.ci_next_replay = 0
         self.album_seen = {}            # chat_album.key -> monotonic arrival of its latest photo
         # A busy marker left by a restart or power-off mid-task (nothing runs yet in a new
         # process) has a stale human_at: fall back to the normal clock from now.
@@ -774,6 +777,7 @@ class Bridge(Controls, Workers):
                 if refresh_allowed and time.monotonic() - refreshed > 300:
                     refreshed = time.monotonic()
                     refresh_allowed()
+                self.ci_tick()
                 self.poll(wait)
                 # spooled turns, decisions, pinned cards, GPU idle and gateway budget notices
                 for feature in (mail_turns, job_failures, chat_decisions, overview, group_cards,
@@ -880,6 +884,8 @@ def main():
     chat_titles.set_client(bridge.tg)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
+    if bridge.activity_bucket:
+        bridge.ci_inbox = ci_results.CompletionInbox(bridge.activity_bucket, STATE_FILE.with_name("ci-receipts.json"))
     gpu_idle_notice.start(bridge)  # heads-up before the GPU box stops itself as idle
     bridge.group_cards = group_cards.GroupCards(bridge)
     overview.start(bridge)  # the pinned overview in the owner's private chat: first refresh on the next tick

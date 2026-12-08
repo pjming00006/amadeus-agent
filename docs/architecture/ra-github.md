@@ -62,10 +62,12 @@ flowchart LR
   argument (1-50 characters, no commas, no hidden characters) is checked before any request.
 - **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests per run
   (20 for `pr`, `checks` and `logs`), 15 s per request, 4 MB per response, about 30 KB of untrusted text per
-  answer (60 KB for `logs`).
+  answer (60 KB for `logs`). The machine caller of `validate-result` gets a fixed `rate_limit` reason
+  with exit 3 when the local rolling limit is full.
 - **Untrusted output.** Titles, bodies, comments, reviews, labels, commit messages, branch/check/file names and
   logins go inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced,
-  `ra_common.text`); outside it only numbers, fixed words, validated SHAs and times in the owner's zone.
+  `ra_common.text`). The same block encloses the single JSON line from `validate-result`, with controls
+  escaped by JSON. Outside a block are only numbers, fixed words, validated SHAs and times in the owner's zone.
 - **Missing check permissions** (the App or token without Checks / Commit statuses / Actions read): the checks
   or failed-jobs line says so and names the permission; the rest of the answer still comes. `logs` without
   Actions read fails with the same note. Without **Issues: Read** `issues` and `issue` fail with one plain line
