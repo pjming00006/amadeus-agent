@@ -41,7 +41,6 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import evalbox  # noqa: E402  (puts host/lib on sys.path)
 import cli_guard  # noqa: E402
-from tracing import tracing  # noqa: E402
 
 REPO = evalbox.REPO
 CASES = HERE / "coding_cases.json"
@@ -60,7 +59,6 @@ GATEWAY_CLIENT = "/etc/remote-agent/model-gateway.json"
 # their shared code (all hold the merged answers), host secrets, the runner's state.
 MUST_HIDE = ("/opt/remote-agent", "/opt/remote-agent.old", "/opt/remote-agent.bad", "/usr/local/bin",
              "/usr/local/lib/remote-agent", "/etc/remote-agent", "/srv/agent", "/run/user")
-TRACE_KINDS = ("turns", "tools")  # what provider_chat writes (tool hooks / tracers); never models/ (the cost)
 # What provider_chat needs from host/ (provider.sh files, their helpers, the tool tracers and what they import).
 # Nothing else of the runner's host/ goes into the jail: its current code is the answer to most cases.
 RUNTIME_FILES = (
@@ -271,7 +269,7 @@ def hidden_dirs(repo=REPO):
     # Each one emptied in place (not its parent), so paths the repo's tests look for still exist, as on the host.
     opt = sorted(str(d) for d in pathlib.Path("/opt").glob("*") if d.is_dir())
     return [pathlib.Path.home(), "/srv/agent", "/home", "/root", *opt, "/usr/local/bin", "/usr/local/sbin",
-            "/usr/local/lib/remote-agent", "/etc/remote-agent", "/run/user", "/tmp", "/var/tmp",
+            "/usr/local/lib/remote-agent", "/etc/remote-agent", *evalbox.HOST_CONTROL_DIRS,
             pathlib.Path(repo).resolve()]
 
 
@@ -364,19 +362,12 @@ class CodingSandbox(evalbox.Sandbox):
         return e
 
     def jail_args(self):
-        rw = [self.root]
-        for kind in TRACE_KINDS:  # only what the tool tracers write: models/ (cost figures) stays out of reach
-            d = tracing.base_dir() / kind
-            d.mkdir(parents=True, exist_ok=True)
-            rw.append(d)
-        if self.agent.provider == "claude" and self.claude_dir:
-            rw.append(self.account_dir())
         # The runtime at its own path and resolved (the Claude hook command in settings.json uses the latter).
         ro = [self.ra_root, self.ra_root.resolve(), self.venv]
         if getattr(self.agent, "alias", None):  # a gateway agent: its key file, no one else's
             ro.append(os.environ.get("RA_GATEWAY_CLIENT_FILE") or GATEWAY_CLIENT)
         ro += [evalbox.real_cli(n, self.real_bin) for n in evalbox.REAL_CLIS]
-        return evalbox.jail(rw=rw, ro=[r for r in ro if r], hide=hidden_dirs(self.repo))
+        return evalbox.jail(rw=self.writable_paths(), ro=ro, hide=[*hidden_dirs(self.repo), evalbox.INBOX])
 
 
 def instructions():

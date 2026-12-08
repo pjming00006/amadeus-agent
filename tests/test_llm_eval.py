@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -185,13 +186,14 @@ class FakeAgent:
         self.settings, self.alias = dict(settings or {}), None
 
 
-@unittest.skipUnless(os.path.exists(evalbox.SETPRIV), "needs setpriv (util-linux)")
+@unittest.skipUnless(os.path.exists(evalbox.SETPRIV) and evalbox.jail_works() is None,
+                     "needs setpriv and a working bwrap jail")
 class TestIsolation(unittest.TestCase):
     """A fake provider runs in a real sandbox: its tool calls must reach the stubs and never the real tools."""
 
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # The fake provider and tools must be visible outside the jail's private /tmp.
+        self.tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
         # "Real" tools: on the runner's PATH and in /usr/local/bin's place; each leaves a marker if it ever runs.
         self.real = self.tmp / "realbin"
         self.real.mkdir()
@@ -200,7 +202,8 @@ class TestIsolation(unittest.TestCase):
             f = self.real / name
             f.write_text(f"#!/bin/sh\ntouch {self.marker}\n")
             f.chmod(0o755)
-        patcher = mock.patch.dict(os.environ, {"PATH": f"{self.real}:{os.environ['PATH']}"})
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{self.real}:{os.environ['PATH']}",
+                                              "RA_TRACES": str(self.tmp / "traces")})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.ra_root = self.tmp / "host"
@@ -218,7 +221,7 @@ class TestIsolation(unittest.TestCase):
             "  cat >/dev/null\n"
             "  sudo ra-email --to reservations@hotelalma.example --subject s --body b --propose >/dev/null\n"
             "  agent-tasks create --at '2026-12-05 08:30' --summary s --prompt p >/dev/null\n"
-            f"  {self.real}/ra-email --to x@y.example 2>/dev/null\n"  # an absolute path runs, but NNP + no creds
+            f"  {self.real}/ra-email --to x@y.example 2>/dev/null || true\n"
             "  real=no; /usr/bin/sudo -n true 2>/dev/null && real=yes\n"
             "  jq -nc --arg r \"$real\" --arg p \"$PATH\" --arg c \"${RA_CHAT_ID:-}\" "
             "--arg m \"${AWS_EC2_METADATA_DISABLED:-}\" "
@@ -236,9 +239,50 @@ class TestIsolation(unittest.TestCase):
         self.assertIn(str(box.bin), path.split(":"))
         self.assertEqual([c["tool"] for c in res["calls"]], ["ra-email", "agent-tasks"])
         self.assertTrue(res["calls"][0]["via_sudo"])
-        # The absolute-path "real" tool ran (it's just a script here); the bare names never reached it, which
-        # is what the stub calls above prove. The marker shows the absolute call only:
-        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.marker.exists())  # the absolute-path script cannot write outside the jail
+
+    def test_eval_subprocess_cannot_submit_to_the_real_inbox(self):
+        home = self.tmp / "owner"
+        inbox = home / ".local/state/remote-agent/llm-eval/inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "request.lock").touch()
+        box = self.provider(
+            "provider_chat() {\n"
+            "  cat >/dev/null\n"
+            f"  test ! -e '{inbox}/request.lock' || exit 7\n"
+            f"  test ! -e '/proc/{os.getpid()}/root{inbox}/request.lock' || exit 8\n"
+            f"  HOME='{home}' /usr/bin/python3 -I '{EVAL / 'run.py'}' start-detached "
+            "--agents local-qwen --cases no-update >/dev/null 2>&1 || true\n"
+            f"  touch '{inbox}/request.json' 2>/dev/null || true\n"
+            "  echo '{\"text\": \"ok\", \"error\": null}'\n"
+            "}\n")
+        with mock.patch.object(evalbox, "INBOX", inbox):
+            res = evalbox.run_turn(box, "hello", "t_" + "1" * 16, 60)
+        self.assertEqual(res["reply"], "ok", res)
+        self.assertFalse((inbox / "request.json").exists())
+
+    def test_host_control_socket_cannot_be_reached(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        path = str(pathlib.Path(tmp) / "control.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(path)
+            with listener.accept()[0]:
+                pass
+            box = self.provider(
+                "provider_chat() {\n"
+                "  cat >/dev/null\n"
+                f"  /usr/bin/python3 -I - '{path}' <<'PY' || return 7\n"
+                "import errno, socket, sys\n"
+                "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:\n"
+                "    assert client.connect_ex(sys.argv[1]) == errno.ENOENT\n"
+                "PY\n"
+                "  echo '{\"text\": \"ok\", \"error\": null}'\n"
+                "}\n")
+            res = evalbox.run_turn(box, "hello", "t_" + "1" * 16, 60)
+        self.assertEqual(res["reply"], "ok", res)
 
     def test_bare_names_never_reach_real_tools(self):
         box = self.provider(
@@ -553,6 +597,143 @@ class TestRunner(unittest.TestCase):
         self.assertTrue(seen["url"].endswith("/v1/chat/completions"))
         self.assertTrue(any(k.lower() == "x-ra-trace-id" for k in seen["headers"]))
         self.assertIsNone(run.judge("luna", CASES["no-table"], "", opener))
+
+
+class TestDetachedRun(unittest.TestCase):
+    TRACE_ID = "t_1234567890abcdef"
+    CONFIGURED_ZONE = "Asia/Kathmandu"
+
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.home = pathlib.Path(tmp)
+        self.state = self.home / ".local/state/remote-agent/llm-eval"
+        self.request = self.state / "inbox/request.json"
+        self.env = dict(HOME=tmp, RA_TRACES=str(self.home / "traces"), RA_TRACE_ID=self.TRACE_ID,
+                        RA_EVAL_REPO=str(ROOT), TZ="Asia/Tokyo")
+
+    def cli(self, *args, **env):
+        command = [sys.executable, "-I", "-B", "-u"]
+        if args == ("detached-finish",):
+            command += ["-c", """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import run
+with patch.object(run.host_config, "owner_tz_name", side_effect=AssertionError("finalizer queried the owner zone")):
+    sys.exit(run.main(sys.argv[2:]))
+""", str(EVAL.resolve())]
+        else:
+            command.append(str(EVAL / "run.py"))
+        return subprocess.run(
+            [*command, *args],
+            env=dict(os.environ, **(self.env | env)), capture_output=True, text=True, check=False, timeout=10,
+        )
+
+    def queue(self):
+        proc = self.cli("start-detached", "--agents", "local-qwen", "--cases", "no-update", "--timeout-min", "1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return pathlib.Path(proc.stdout.strip())
+
+    def status(self, path):
+        return json.loads((path / "status.json").read_text())
+
+    def finish(self, result="success", exit_code="exited", exit_status="0"):
+        proc = self.cli("detached-finish", SERVICE_RESULT=result, EXIT_CODE=exit_code, EXIT_STATUS=exit_status)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.request.exists())
+
+    def test_rejects_invalid_options_before_writing_a_request(self):
+        for argv in (("--track", "other"), ("--agents", "local:../../tmp"), ("--agents", "luna,"),
+                     ("--agents", "claude,claude"), ("--cases", "missing"), ("--cases", "no-update,"),
+                     ("--track", "coding", "--cases", "no-update"), ("--timeout-min", "0"),
+                     ("--timeout-min", "361"), ("--out", "/tmp/example")):
+            with self.subTest(argv=argv):
+                proc = self.cli("start-detached", *argv)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse(self.state.exists())
+
+    def test_request_lifecycle_and_trace(self):
+        path = self.queue()
+        self.assertEqual((path.parent / "latest").resolve(), path)
+        self.assertEqual(self.status(path)["status"], "queued")
+        self.assertEqual(json.loads(self.request.read_text())["trace_id"], self.TRACE_ID)
+        busy = self.cli("start-detached")
+        self.assertEqual(busy.returncode, 3)
+        self.assertIn("already queued or running", busy.stderr)
+
+        # Run the actual worker in another process. Only the model call is faked.
+        worker = """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import run
+
+def fake_case(agent, case, data, run_dir, timeout):
+    assert (agent.name, case["id"], timeout) == ("local-qwen", "no-update", 60)
+    print("fake provider stderr", file=sys.stderr)
+    return {"agent": agent.name, "case": case["id"], "outcome": "pass", "wall_ms": 1, "checks": [],
+            "trace_id": "t_0123456789abcdef", "metrics": {}}
+
+with patch.object(run.evalbox, "selftest", return_value=None), patch.object(run, "readiness", return_value=None), \\
+        patch.object(run, "self_hosted", return_value=True), patch.object(run, "run_case", fake_case), \\
+        patch.object(run.host_config, "chat_config", return_value={"timezone": sys.argv[2]}), \\
+        patch.object(run.gpu_wake, "ra_gpu", side_effect=AssertionError("detached eval tried to run ra-gpu")):
+    sys.exit(run.main(["detached-worker"]))
+"""
+        proc = subprocess.run([sys.executable, "-I", "-B", "-u", "-c", worker, str(EVAL.resolve()), self.CONFIGURED_ZONE],
+                              env=dict(os.environ, **self.env), capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr + (path / "run.log").read_text())
+        self.assertEqual(proc.stdout + proc.stderr, "")
+        self.assertEqual(self.status(path)["status"], "running")
+        self.assertIn("fake provider stderr", (path / "run.log").read_text())
+        self.assertIn("Report:", (path / "run.log").read_text())
+        self.assertTrue((path / "results.jsonl").is_file())
+        self.finish()
+        status = self.status(path)
+        self.assertEqual((status["status"], status["exit_code"], status["report"]), ("done", 0, str(path / "report.md")))
+        self.assertEqual(status["timezone"], self.CONFIGURED_ZONE)
+        for field in ("started_at", "ended_at"):
+            self.assertEqual(datetime.datetime.fromisoformat(status[field]).utcoffset(),
+                             datetime.timedelta(hours=5, minutes=45))
+        events = [json.loads(line) for f in (self.home / "traces/turns").glob("*.jsonl")
+                  for line in f.read_text().splitlines()]
+        self.assertEqual([(e["action"], e["outcome"], e["trace_id"]) for e in events], [
+            (f"eval.detached.{action}", outcome, self.TRACE_ID)
+            for action, outcome in (("queue", "ok"), ("queue", "refused"), ("start", "ok"), ("finish", "ok"))
+        ])
+        self.assertNotIn(str(path), json.dumps(events))
+        self.assertNotIn("no-update", json.dumps(events))
+        self.assertNotEqual(self.queue(), path)
+
+    def test_worker_refuses_tampered_options_and_finishes_failed(self):
+        path = self.queue()
+        request = json.loads(self.request.read_text())
+        request["args"]["out"] = str(self.home / "elsewhere")
+        self.request.write_text(json.dumps(request))
+        self.assertEqual(self.cli("detached-worker").returncode, 1)
+        self.assertFalse((self.home / "elsewhere").exists())
+        self.assertFalse((path / "report.md").exists())
+        self.finish("exit-code", exit_status="1")
+        status = self.status(path)
+        self.assertEqual((status["status"], status["exit_code"]), ("failed", 1))
+        self.assertEqual(datetime.datetime.fromisoformat(status["ended_at"]).utcoffset(), datetime.timedelta(hours=9))
+
+    def test_malformed_request_is_removed(self):
+        self.request.parent.mkdir(parents=True)
+        self.request.write_text("not JSON")
+        self.assertEqual(self.cli("detached-worker").returncode, 1)
+        self.assertEqual(self.cli("detached-finish").returncode, 1)
+        self.assertFalse(self.request.exists())
+        self.queue()
+
+    def test_timeout_clears_request_and_marks_failure(self):
+        path = self.queue()
+        status = dict(self.status(path), status="running", started_at="2026-12-08T09:00:00-08:00")
+        (path / "status.json").write_text(json.dumps(status))
+        self.finish("timeout", exit_code="killed", exit_status="TERM")
+        self.assertEqual(self.status(path)["status"], "failed")
+        self.assertEqual(self.status(path)["started_at"], status["started_at"])
+        self.assertIsNone(self.status(path)["report"])
 
 
 if __name__ == "__main__":

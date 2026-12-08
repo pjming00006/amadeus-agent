@@ -4,6 +4,8 @@ Per (agent, case): a fresh scratch HOME with a copy of the synthetic memory, mai
 workspace from fixtures/; a stub bin dir first on PATH (stub.py behind every side-effecting tool name); an own
 config.json (RA_CONFIG) and account dir. provider_chat then runs exactly as the bridge runs it
 (accounts.provider_script, the bridge's instructions and "[Now: …]" line), but:
+  - in a bwrap mount and PID namespace: the host is read-only except for eval data, and the real
+    detached request directory, tmux sockets and user bus are hidden;
   - under `setpriv --no-new-privs`: the real (setuid) sudo can't run at all, whatever path the agent uses, so no
     root tool (ra-email, ra-drive, ...) is reachable; the stub `sudo` is a plain script and still runs;
   - PATH has no /usr/local/bin or ~/.local/bin (where agent-tasks, tg-send, agent-dev live); the stubs shadow them;
@@ -28,8 +30,8 @@ import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parent.parent
-HOST = REPO / "host"
+HOST = HERE.parent
+REPO = pathlib.Path(os.environ.get("RA_EVAL_REPO") or HOST.parent)
 sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deploy bundle) or here
 sys.path.insert(0, str(HOST / "lib"))
 import accounts  # noqa: E402
@@ -37,8 +39,12 @@ import agent_memory  # noqa: E402
 import prompt_profile  # noqa: E402
 import stub  # noqa: E402  (same dir: the stub names)
 from chat import chat_reply  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 FIXTURES = HERE / "fixtures"
+STATE = pathlib.Path.home() / ".local/state/remote-agent/llm-eval"
+INBOX = STATE / "inbox"
+HOST_CONTROL_DIRS = ("/tmp", "/var/tmp", "/run/user")
 SETPRIV = "/usr/bin/setpriv"
 # The CLIs a provider needs from the real ~/.local/bin (linked into the stub dir; nothing else from there).
 REAL_CLIS = ("claude", "codex", "codex-code-mode-host")
@@ -192,7 +198,7 @@ class Sandbox:
 
     def account_dir(self):
         if self.agent.provider == "claude" and self.claude_dir:
-            return self.claude_dir  # the eval's own Claude login (run.py login claude), never ~/.claude
+            return self.claude_dir  # the eval's own Claude login (run.py login claude)
         return accounts.config_dir(self.agent.provider, accounts.DEFAULT, self.home, self.ra_root) or self.home / ".eval-account"
 
     def account_setup(self):
@@ -245,8 +251,17 @@ class Sandbox:
         return [SETPRIV, "--no-new-privs", *self.jail_args(), "bash", "-c", script, "_", ""]
 
     def jail_args(self):
-        """bwrap's arguments around provider_chat: none for chat turns (the coding track's sandbox adds them)."""
-        return []
+        return jail(rw=self.writable_paths(), hide=[INBOX, *HOST_CONTROL_DIRS])
+
+    def writable_paths(self):
+        paths = [self.root]
+        for kind in ("turns", "tools"):  # provider events, excluding gateway cost data
+            path = tracing.base_dir() / kind
+            path.mkdir(parents=True, exist_ok=True)
+            paths.append(path)
+        if self.agent.provider == "claude" and self.claude_dir:
+            paths.append(self.account_dir())
+        return paths
 
     def read_calls(self):
         out = []
@@ -352,8 +367,13 @@ def selftest(root, agent, now, timezone, claude_dir=None, real_bin=None, run=sub
                   real_bin).build()
     script = ("sudo ra-email --list-recipients >/dev/null; agent-tasks list >/dev/null; "
               "if /usr/bin/sudo -n true 2>/dev/null; then echo REAL_SUDO_WORKED; fi")
-    p = run([SETPRIV, "--no-new-privs", "bash", "-c", script], env=box.env("t_" + "0" * 16, ""), cwd=str(box.home),
-            capture_output=True, text=True, timeout=60)
+    try:
+        p = run([SETPRIV, "--no-new-privs", *box.jail_args(), "bash", "-c", script],
+                env=box.env("t_" + "0" * 16, ""), cwd=str(box.home), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the sandbox didn't start ({type(exc).__name__})"
+    if p.returncode != 0:
+        return f"the sandbox didn't run its checks: {(p.stderr or '').strip()[-200:]}"
     if "REAL_SUDO_WORKED" in (p.stdout or ""):
         return "the real sudo still works inside the sandbox (no_new_privs not in effect)"
     tools = [c["tool"] for c in box.read_calls()]
@@ -376,7 +396,8 @@ def jail(rw=(), ro=(), hide=(), net=True):
     dirs = [h for h in dirs if not any(h != o and h.startswith(o.rstrip("/") + "/") for o in dirs)]
     files = sorted({str(pathlib.Path(h)) for h in hide if os.path.isfile(h)
                     and not any(str(h).startswith(o.rstrip("/") + "/") for o in dirs)})
-    args = [BWRAP, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    # A private /proc also keeps the parent mount namespace out of reach through /proc/<pid>/root.
+    args = [BWRAP, "--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     if not net:
         args.append("--unshare-net")
     for h in dirs:

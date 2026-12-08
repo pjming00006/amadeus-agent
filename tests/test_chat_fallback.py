@@ -168,6 +168,8 @@ SANDBOX_RULE = 'prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 # agent-tasks / agent-dev / activity read root-owned state (turn records, activity log) that codex's user + PID
 # namespaces hide, and the first two run `sudo ra-turn sign`: outside the sandbox too, as one plain command.
 HOST_RULES = [f'prefix_rule(pattern=["{name}"], decision="allow")' for name in ("agent-tasks", "agent-dev", "activity")]
+EVAL_TRIGGER = ["/usr/bin/python3", "-I", "/opt/remote-agent/llm-eval/run.py", "start-detached"]
+EVAL_RULE = f'prefix_rule(pattern={json.dumps(EVAL_TRIGGER)}, decision="allow")'
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -192,7 +194,7 @@ class CodexRulesTest(unittest.TestCase):
         self.ensure()
         text = self.rules.read_text()
         rules = [line for line in text.splitlines() if line and not line.startswith("#")]
-        self.assertEqual(rules, [RULE, SANDBOX_RULE, *HOST_RULES])
+        self.assertEqual(rules, [RULE, SANDBOX_RULE, *HOST_RULES, EVAL_RULE])
         self.assertEqual(oct(self.rules.stat().st_mode & 0o777), "0o644")
         os.utime(self.rules, (1, 1))
         self.ensure()  # unchanged: not rewritten
@@ -208,6 +210,10 @@ class CodexRulesTest(unittest.TestCase):
         self.assertIn(RULE, (self.tmp / "ch/rules/remote-agent.rules").read_text())
         self.assertFalse(self.rules.exists())
 
+    def test_eval_sandbox_does_not_get_the_detached_trigger_rule(self):
+        self.ensure(RA_EVAL_CALLS=str(self.tmp / "calls.jsonl"))
+        self.assertNotIn(EVAL_RULE, self.rules.read_text())
+
     def test_tools_match_agentctl_root_tools(self):
         m = re.search(r"^ROOT_TOOLS=\(([^)]*)\)", (ROOT / "host/bin/agentctl").read_text(), re.M)
         tools = re.search(r'\["sudo", \[([^\]]*)\]\]', RULE).group(1)
@@ -219,7 +225,8 @@ class CodexRulesTest(unittest.TestCase):
         for cmd, want in ((["sudo", "ra-mail", "list"], "allow"), (["sudo", "rm", "-rf", "/"], None),
                           (["agent-tasks", "create", "--at", "2026-12-07 09:00"], "allow"),
                           (["agent-dev", "start", "--repo", "r"], "allow"), (["activity", "-n", "5"], "allow"),
-                          (["agentctl", "install"], None)):
+                          (["agentctl", "install"], None), (EVAL_TRIGGER + ["--agents", "claude"], "allow"),
+                          (EVAL_TRIGGER[:-1] + ["run"], None), (["/tmp/python3", *EVAL_TRIGGER[1:]], None)):
             p = subprocess.run(["codex", "execpolicy", "check", "--rules", str(self.rules), *cmd],
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 0, p.stderr)
