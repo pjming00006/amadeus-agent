@@ -184,16 +184,22 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
                               **launch)
         limit = result[2]
         outcome = attempt.get("outcome") or ("error" if limit else "ok")
-        if outcome == "aborted" or (turn and turn.aborted):
+        aborted = outcome == "aborted" or (turn and turn.aborted)
+        retry = (limit or {}).get("safe_retry")
+        cancelled = False
+        if not aborted and retry in SAFE_RETRY_REASONS and task_kind in ("task", "followup"):
+            cancelled = tb.chat_decisions.task_cancelled(task_kind, run.task_id, run.queued or run.started)
+        if aborted or cancelled is True:
             job_routes.record(sel, "aborted", "cancelled", **meta)
             attempt["outcome"] = "aborted"
             return (sel, result, attempt), reasons
-        retry = (limit or {}).get("safe_retry")
-        if retry in SAFE_RETRY_REASONS:
+        if retry in SAFE_RETRY_REASONS and cancelled is False:
             job_routes.record(sel, "retry", retry, **meta)
             reasons.append(tb.limit_note(sel.label(), limit))
             continue
         reason = "replay_unverified" if limit else attempt.get("reason") or "completed"
+        if cancelled is None:
+            reason = "cancellation_unverified"
         job_routes.record(sel, outcome, reason, **meta)
         return (sel, result, attempt), reasons
     tracing.write_action("bridge", "route.exhausted", "refused", "no_eligible_candidate", trace["trace_id"],

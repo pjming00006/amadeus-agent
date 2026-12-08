@@ -58,9 +58,12 @@ def jsonl(*events):
 CLAUDE_INIT = {"type": "system", "subtype": "init", "session_id": "claude-thread"}
 CLAUDE_LIMIT = {"type": "result", "subtype": "success", "is_error": True, "permission_denials": [],
                 "result": "You've hit your 5-hour limit · resets 9pm (UTC)", "session_id": "claude-thread"}
+CLAUDE_LIMIT_UNQUALIFIED = CLAUDE_LIMIT | {"result": "You've hit your limit · resets 9pm (UTC)"}
 CLAUDE_RATE_STATUS = {"type": "rate_limit_event", "session_id": "claude-thread",
                       "rate_limit_info": {"status": "rejected", "resetsAt": 1796770800}}
 CLAUDE_OAUTH = 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}'
+GATEWAY_ADMISSION_REFUSAL = ('unexpected status 503 Service Unavailable: '
+                             '{"detail":{"error":"model budget unavailable","by":"ra-gateway"}}')
 ROUTE_ENV = {"RA_ORDERED_ROUTE": "1", "RA_UNATTENDED_ROUTE": "1"}
 
 
@@ -102,6 +105,7 @@ class ClaudeLimitTest(unittest.TestCase):
         status = (CLAUDE_INIT, CLAUDE_RATE_STATUS)
         for stream, expected in (
             (jsonl(*status, CLAUDE_LIMIT), "quota"),
+            (jsonl(*status, CLAUDE_LIMIT_UNQUALIFIED), "quota"),
             (jsonl(*status, oauth, claude_assistant(CLAUDE_LIMIT["result"], "rate_limit"), CLAUDE_LIMIT), "quota"),
             (jsonl(CLAUDE_INIT, {"type": "auth_status", "isAuthenticating": False, "output": []},
                    oauth, terminal), "auth"),
@@ -178,11 +182,14 @@ class CodexParserTest(unittest.TestCase):
             return {"type": "turn.failed", "error": {"message": message}}
 
         init = {"type": "thread.started", "thread_id": "t-1"}
-        unavailable = failure("unexpected status 503 Service Unavailable: model gateway unavailable")
+        unavailable = failure(GATEWAY_ADMISSION_REFUSAL)
         tool = {"type": "item.started", "item": {"type": "command_execution"}}
         generic = {"type": "error", "message": unavailable["error"]["message"]}
         for events, rc, stderr, expected in (
             (jsonl(init, generic, unavailable), 1, "", "capacity"),
+            (jsonl(failure("Selected model is at capacity. Please try a different model.")), 1, "", "capacity"),
+            (jsonl(failure(GATEWAY_ADMISSION_REFUSAL + ", url: https://example.invalid/v1/responses")), 1, "", "capacity"),
+            (jsonl(failure("exceeded retry limit, last status: 503 Service Unavailable")), 1, "", None),
             (jsonl(init, failure("exceeded retry limit, last status: 429 Too Many Requests")), 1, "", "quota"),
             (jsonl(init, failure("You’ve hit your usage limit. Try again at 9:05 PM.")), 1, "", "quota"),
             (jsonl(init, failure("unexpected status 401 Unauthorized: OAuth token expired")), 1, "", "auth"),
@@ -970,7 +977,7 @@ class UnattendedReplayTest(unittest.TestCase):
     chain = ["claude-alt", "claude-main", "codex-alt"]
     trace_id = "t_0123456789abcdef"
 
-    def execute(self, replies, *, saved=None, rules=None, chain=None):
+    def execute(self, replies, *, saved=None, rules=None, chain=None, during_attempt=None):
         task = {"id": "t1234", "account": "alt", "account_source": "inherited"} | (saved or {})
         msg = {"chat_id": 1, "user_id": USER, "text": "Private task prompt", "trace_id": self.trace_id}
         state = {"chain": chain or self.chain, "rules": rules or {}}
@@ -993,6 +1000,8 @@ class UnattendedReplayTest(unittest.TestCase):
             if turn is not None:
                 turn.aborted = True
             parsed = provider_call(calls[-1][0], snippet, stream, proc.env) if snippet else None
+            if during_attempt:
+                during_attempt()
             return json.dumps(parsed) if parsed else "", stderr, timed_out
 
         with mock.patch.object(tb.job_routes, "load", return_value=state), \
@@ -1010,13 +1019,14 @@ class UnattendedReplayTest(unittest.TestCase):
         return calls, events, tg.texts(), failed.call_count
 
     @staticmethod
-    def claude(*events, rc=1, timed_out=False):
-        stream = jsonl(CLAUDE_INIT, CLAUDE_RATE_STATUS, *events, CLAUDE_LIMIT)
+    def claude(*events, rc=1, timed_out=False, terminal=CLAUDE_LIMIT):
+        stream = jsonl(CLAUDE_INIT, CLAUDE_RATE_STATUS, *events, terminal)
         return rc, "claude_chat_json", stream, "", timed_out
 
     @staticmethod
-    def codex(text=None, gateway=False):
-        events = [{"type": "thread.started", "thread_id": "codex-thread"}, {"type": "turn.started"}]
+    def codex(text=None, gateway=False, terminal_only=False):
+        events = [] if terminal_only else [{"type": "thread.started", "thread_id": "codex-thread"},
+                                           {"type": "turn.started"}]
         if text:
             events.append({"type": "turn.failed", "error": {"message": text}})
         else:
@@ -1033,7 +1043,8 @@ class UnattendedReplayTest(unittest.TestCase):
                 if e.get("action") == "route.resolve" and e["outcome"] != "started"]
 
     def test_work_limit_then_personal_limit_then_codex_work(self):
-        replies = {("claude", "alt"): self.claude(claude_assistant(CLAUDE_OAUTH, "authentication_failed")),
+        replies = {("claude", "alt"): self.claude(claude_assistant(CLAUDE_OAUTH, "authentication_failed"),
+                                                  terminal=CLAUDE_LIMIT_UNQUALIFIED),
                    ("claude", "main"): self.claude(), ("codex", "alt"): self.codex()}
         for saved in ({}, {"kind": "followup"}):
             calls, events, notices, failures = self.execute(replies, saved=saved)
@@ -1047,7 +1058,7 @@ class UnattendedReplayTest(unittest.TestCase):
     def test_retries_start_failure_codex_auth_and_gateway_capacity_or_quota(self):
         replies = {("claude", "alt"): FileNotFoundError("private path"),
                    ("codex", "alt"): self.codex("unexpected status 401 Unauthorized: fake credential detail"),
-                   ("local", "main"): self.codex("unexpected status 503 Service Unavailable: gateway", True),
+                   ("local", "main"): self.codex(GATEWAY_ADMISSION_REFUSAL, True),
                    ("deepseek", "main"): self.codex("unexpected status 429 Too Many Requests: budget", True),
                    ("codex", "main"): self.codex()}
         calls, events, notices, failures = self.execute(
@@ -1061,6 +1072,22 @@ class UnattendedReplayTest(unittest.TestCase):
         for private in ("private path", "Private task prompt", "fake credential detail"):
             self.assertNotIn(private, json.dumps(events))
         self.assertEqual((notices, failures), ([], 0))
+
+    def test_terminal_503_without_explicit_rejection_stops_each_codex_backed_route(self):
+        for route, agent, account in (("codex-alt", "codex", "alt"), ("local", "local", "main"),
+                                      ("deepseek-flash", "deepseek", "main")):
+            for body in ("upstream request timed out", "stream disconnected", "Service Unavailable",
+                         '{"detail":{"error":"model budget unavailable","by":"ra-gateway"},'
+                         '"message":"stream disconnected"}',
+                         '{"detail":{"error":"upstream timeout","by":"ra-gateway"}}'):
+                with self.subTest(route=route, body=body):
+                    failure = "unexpected status 503 Service Unavailable: " + body
+                    response = self.codex(failure, gateway=agent != "codex", terminal_only=True)
+                    calls, events, _, failures = self.execute({(agent, account): response},
+                                                              chain=[route, "claude-alt"])
+                    self.assertEqual(calls, [(agent, account)])
+                    self.assertEqual(self.decisions(events), [(1, route, "error", "replay_unverified")])
+                    self.assertEqual(failures, 1)
 
     def test_native_adapter_reports_workdir_failure_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1114,6 +1141,63 @@ class UnattendedReplayTest(unittest.TestCase):
         self.assertEqual(calls, [("claude", "alt")])
         self.assertEqual(self.decisions(events), [(1, "claude-alt", "aborted", "cancelled")])
         self.assertEqual((notices, failures), ([], 0))
+
+    def test_owner_cancel_command_blocks_replay_without_interrupting_the_running_attempt(self):
+        from test_wake_bot_tasks import FakeScheduler, tasks
+
+        for response, decision in ((self.claude(), ("aborted", "cancelled")),
+                                   (self.codex("Selected model is at capacity. Please try a different model."),
+                                    ("aborted", "cancelled")),
+                                   ((0, "claude_chat_json", jsonl(CLAUDE_INIT, CLAUDE_LIMIT | {
+                                       "is_error": False, "result": "The report is ready."}), "", False),
+                                    ("ok", "completed"))):
+            with self.subTest(decision=decision, response=response):
+                decisions = tb.chat_decisions
+                scheduler = FakeScheduler()
+                scheduler.create_schedule(Name="t1234", Target={"Input": '{"scheduled_task":{"id":"t1234"}}'})
+                objects = {}
+                bucket = "activity-bucket"
+                bridge = types.SimpleNamespace(activity_bucket=bucket)
+
+                def paginate(Bucket, Prefix, StartAfter):
+                    self.assertEqual(Bucket, bucket)
+                    return [{"Contents": [{"Key": key} for key in objects if key.startswith(Prefix)
+                                           and key > StartAfter]}]
+
+                def cancel():
+                    self.assertIn("Task cancelled", tasks.handle_command("cancel", "/cancel t1234", 1, USER))
+                    self.assertNotIn("t1234", scheduler.schedules)
+                    self.assertTrue(objects)
+
+                agent = "codex" if response[1].startswith("codex_parse") else "claude"
+                chain = ["codex-alt", "claude-alt"] if agent == "codex" else self.chain
+                s3 = types.SimpleNamespace(get_paginator=lambda _: types.SimpleNamespace(paginate=paginate))
+                activity = tasks.activity
+                with mock.patch.object(tasks, "sched", scheduler), \
+                        mock.patch.object(activity, "push"), \
+                        mock.patch.object(activity, "write", side_effect=lambda ev: objects.update(
+                            {activity.event_key(ev): ev})), \
+                        mock.patch.object(decisions, "_bridge", [bridge]), \
+                        mock.patch.object(decisions, "s3_client", return_value=s3):
+                    calls, events, notices, failures = self.execute({(agent, "alt"): response},
+                                                                      chain=chain, during_attempt=cancel)
+                self.assertEqual(calls, [(agent, "alt")])
+                self.assertEqual(self.decisions(events), [(1, f"{agent}-alt", *decision)])
+                self.assertEqual(failures, 0)
+                if decision[0] == "ok":
+                    self.assertIn("The report is ready.", notices[0])
+                else:
+                    self.assertEqual(notices, [])
+
+    def test_cancellation_read_failure_stops_replay_and_preserves_limit_notice(self):
+        decisions = tb.chat_decisions
+        bridge = types.SimpleNamespace(activity_bucket="activity-bucket")
+        with mock.patch.object(decisions, "_bridge", [bridge]), \
+                mock.patch.object(decisions, "s3_client", side_effect=OSError("private diagnostics")):
+            calls, events, notices, failures = self.execute({("claude", "alt"): self.claude()})
+        self.assertEqual(calls, [("claude", "alt")])
+        self.assertEqual(self.decisions(events), [(1, "claude-alt", "limited", "cancellation_unverified")])
+        self.assertEqual((len(notices), failures), (1, 1))
 
 
 if __name__ == "__main__":

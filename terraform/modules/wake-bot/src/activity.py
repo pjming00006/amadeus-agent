@@ -64,12 +64,21 @@ def put_json(key, document, *, conflict_is_stale=False, **condition):
         raise
 
 
+def event_key(ev):
+    suffix = secrets.token_hex(4)
+    if (ev["source"] in ("task", "followup") and ev["action"] == "cancel" and ev["outcome"] == "cancelled"
+            and re.fullmatch(r"[tf][0-9a-f]{4}", ev["request_id"] or "")):
+        # A running task can check for a cancellation before replay, without reading unrelated event bodies.
+        suffix = f"cancelled-{ev['request_id']}-{suffix}"
+    return activity_event.object_key(ev, suffix)
+
+
 def write(ev):
     """Store one event (tests replace this)."""
     if not BUCKET:
         print(f"activity: no ACTIVITY_BUCKET, not stored: {ev['source']} {ev['action']} {ev['outcome']}")
         return
-    key = activity_event.object_key(ev, secrets.token_hex(4))
+    key = event_key(ev)
     details = ev["details"]
     conditions = {}
     chat = str(details.get("chat") or "")

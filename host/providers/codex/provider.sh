@@ -324,6 +324,12 @@ codex_parse() {
       startswith("unexpected status \($status):") or
       ("exceeded retry limit, last status: \($status)" as $prefix |
        . == $prefix or startswith("\($prefix), request id: "));
+    def capacity_rejection:
+      . == "Selected model is at capacity. Please try a different model." or
+      # The gateway emits this refusal in its pre-call admission hook.
+      ([capture("\\Aunexpected status 503 Service Unavailable: (?<body>\\{[^\\n]*?\\})(?:, url: https?://\\S+)?\\z").body][0] // ""
+       | try fromjson catch null
+       | . == {detail: {by: "ra-gateway", error: "model budget unavailable"}});
     [inputs | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
     | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
@@ -358,9 +364,12 @@ codex_parse() {
               test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
               . == "Quota exceeded. Check your plan and billing details.") then
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
-          elif ($failure | provider_status("503 Service Unavailable") or
-                . == "Selected model is at capacity. Please try a different model.") then
+          elif ($failure | capacity_rejection) then
             del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
+          elif ($failure | provider_status("503 Service Unavailable")) then
+            del(.limited, .resets)
+            | if $ENV.RA_UNATTENDED_ROUTE == "1" then . + {unavailable: "the provider returned 503"}
+              else . + {safe_retry: "capacity", unavailable: "the model is at capacity"} end
           elif $ENV.RA_UNATTENDED_ROUTE == "1" and ($failure | provider_status("401 Unauthorized")) then
             del(.limited, .resets)
             | . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
