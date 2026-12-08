@@ -52,6 +52,7 @@ unrelated changes don't edit the same file.
   - [How agent replies look (Markdown → Telegram HTML)](architecture/telegram.md#how-agent-replies-look-markdown--telegram-html)
   - [How system messages look](architecture/telegram.md#how-system-messages-look)
   - [Usage-limit fallback](architecture/telegram.md#usage-limit-fallback)
+  - [Chat channels design](architecture/chat-channels.md)
 - [4. Scheduled tasks](architecture/scheduled-tasks.md#4-scheduled-tasks)
   - [Creating a task in plain words (agent + Confirm button)](architecture/scheduled-tasks.md#creating-a-task-in-plain-words-agent--confirm-button)
   - [Follow-ups (agent-set check-backs, no Confirm)](architecture/scheduled-tasks.md#follow-ups-agent-set-check-backs-no-confirm)
