@@ -211,7 +211,7 @@ GitHub: https://github.com/$repo/settings/hooks/new
   Content type:      application/json
   Secret:            $secret
   SSL verification:  Enable
-  Events:            "Let me select individual events": tick Pushes and Pull requests, untick everything else
+  Events:            "Let me select individual events": tick Pushes, Pull requests and Workflow runs
   Active:            ticked
 Then "Recent Deliveries" shows a ping answered 200 "pong". The secret isn't stored anywhere else; clear this
 terminal's scrollback if others can see it.

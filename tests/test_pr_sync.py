@@ -532,6 +532,23 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.marker, {})
         self.assertEqual(self.tg.sent, [])
 
+    def test_a_ci_completion_records_before_ack_without_chat_activity(self):
+        from devjobs import ci_results
+        from test_ci_results import message
+
+        body = dict(message(), command="ci_run")
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(self.tmp / "traces")}), \
+                mock.patch.object(ci_results, "read_actions", return_value={"summary_status": "summary_missing"}):
+            self.dispatch(body)
+            self.wait(lambda: self.sqs.deleted)
+        self.assertEqual(self.sqs.deleted, ["h-m1"])
+        (file,) = (self.tmp / "traces/turns").glob("*.jsonl")
+        event = json.loads(file.read_text())
+        self.assertEqual((event["action"], event["trace_id"]), ("ci.run", body["trace_id"]))
+        self.assertEqual(self.bridge.pending, {})
+        self.assertEqual(self.bridge.marker, {})
+        self.assertEqual(self.tg.sent, [])
+
     def test_unmerged_close_is_saved_before_ack_and_rescan(self):
         body = {"command": "pr_rescan", "repo": "owner/repo", "trace_id": "t_0000000000000001",
                 "unmerged_close": {"number": 7, "at": 1796605200}}

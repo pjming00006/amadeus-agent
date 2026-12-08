@@ -6,7 +6,7 @@ looked again when a dev job ended or the bridge started, so such a PR could wait
 Checks, cheapest first (nothing past a failed one runs; no SSM read before step 5):
   1. POST only; at most RATE_MAX requests per RATE_WINDOW s in this execution environment (429 past that);
      a body of at most MAX_BODY bytes
-  2. X-GitHub-Event is push, pull_request or ping; X-Hub-Signature-256 looks like "sha256=<64 hex>"
+  2. X-GitHub-Event is push, pull_request, workflow_run or ping; X-Hub-Signature-256 looks like "sha256=<64 hex>"
   3. the JSON body's repository.full_name is on the allowlist (GITHUB_WEBHOOK_REPOS: Terraform
      github_webhook_repos, default the github_repo of this repo)
   4. (nothing else from the body is trusted before step 5)
@@ -16,6 +16,8 @@ Checks, cheapest first (nothing past a failed one runs; no SSM read before step 
 Then only these events ask for a rescan: push to the repo's default branch; pull_request opened / reopened /
 ready_for_review / closed / synchronize / converted_to_draft on a same-repo agent/* branch. ping answers "pong";
 everything else is acknowledged (202) and dropped.
+Completed validate workflows use a separate CI result message. Duplicate deliveries of one run attempt
+coalesce, and each distinct attempt is kept.
 
 Coalescing: the rescan goes on the chat queue with DelaySeconds=DELAY, and later events for the same repo within
 DELAY s in this execution environment are dropped ("coalesced"): the delayed message hasn't been read yet, so
@@ -43,7 +45,7 @@ from datetime import datetime, timezone
 import activity
 
 SECRET_NAME = "github-webhook-secret"
-EVENTS = ("push", "pull_request", "ping")
+EVENTS = ("push", "pull_request", "workflow_run", "ping")
 PR_ACTIONS = ("opened", "reopened", "ready_for_review", "closed", "synchronize", "converted_to_draft")
 BRANCH_PREFIX = "agent/"  # host lib/devjobs/dev_job_recovery.py JOB_BRANCH_PREFIX
 MAX_BODY = 1_000_000
@@ -53,8 +55,9 @@ DELAY = 20  # s: SQS DelaySeconds of a rescan, and the coalescing window
 SIGNATURE = re.compile(r"sha256=([0-9a-f]{64})")
 DELIVERY = re.compile(r"[0-9A-Fa-f-]{8,64}")
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
+SHA = re.compile(r"[0-9a-f]{40}")
 
-_hits, _refused, _last_rescan = [], [], {}
+_hits, _refused, _last_rescan, _last_ci = [], [], {}, {}
 
 
 def allowed_repos(environ=None):
@@ -109,9 +112,11 @@ def wanted(kind, payload):
 
 
 def unmerged_close(kind, action, payload, now):
+    if kind != "pull_request" or action != "closed":
+        return None
     pr = payload.get("pull_request") or {}
     number = pr.get("number")
-    if kind != "pull_request" or action != "closed" or pr.get("merged") is not False:
+    if pr.get("merged") is not False:
         return None
     if type(number) is not int or number <= 0:
         return None
@@ -121,6 +126,21 @@ def unmerged_close(kind, action, payload, now):
     except (KeyError, TypeError, ValueError):
         closed_at = now
     return {"number": number, "at": closed_at}
+
+
+def validate_run(payload):
+    """Select completed validate attempts and copy only the fields used by the host."""
+    run = payload.get("workflow_run") or {}
+    path = str(run.get("path", "")).partition("@")[0]
+    if payload.get("action") != "completed" or path != ".github/workflows/validate.yml":
+        return None
+    return {"run_id": run.get("id"), "attempt": run.get("run_attempt"),
+            "event": run.get("event"), "head_sha": run.get("head_sha"), "branch": run.get("head_branch"),
+            "head_repo": (run.get("head_repository") or {}).get("full_name"),
+            "default_branch": (payload.get("repository") or {}).get("default_branch"),
+            "pr_numbers": [pr.get("number") for pr in (run.get("pull_requests") or [])[:100]],
+            "workflow": run.get("name"), "conclusion": run.get("conclusion"),
+            "started_at": run.get("run_started_at"), "completed_at": run.get("updated_at")}
 
 
 def handle(event, headers, now=None):
@@ -157,7 +177,8 @@ def handle(event, headers, now=None):
         payload = json.loads(body)
     except ValueError:
         return refuse(400, "payload")
-    full_name = str(((payload if isinstance(payload, dict) else {}).get("repository") or {}).get("full_name") or "")
+    repository = payload.get("repository") if isinstance(payload, dict) else None
+    full_name = str(repository.get("full_name") or "") if isinstance(repository, dict) else ""
     if full_name.lower() not in allowed_repos():
         return refuse(403, "repo")
     repo = full_name  # allowlisted: safe to record
@@ -172,7 +193,13 @@ def handle(event, headers, now=None):
     if kind == "ping":
         activity.record("github", "webhook", "noop", delivery, "system", f"ping from {repo}", facts)
         return h.http(200, "pong")
-    ok, why = wanted(kind, payload)
+    ci = validate_run(payload) if kind == "workflow_run" else None
+    if ci is not None and not (type(ci["run_id"]) is int and 0 < ci["run_id"] < 10**16
+                               and type(ci["attempt"]) is int and 0 < ci["attempt"] < 10**9
+                               and SHA.fullmatch(str(ci["head_sha"]))):
+        return refuse(400, "workflow_run", repo)
+    ok, why = ((ci is not None, "completed" if ci is not None else "action")
+               if kind == "workflow_run" else wanted(kind, payload))
     facts["action"] = why if ok else (payload.get("action") if payload.get("action") in PR_ACTIONS else None)
     label = f"{kind}{'.' + facts['action'] if facts.get('action') else ''} on {repo}"
     if not ok:
@@ -180,8 +207,13 @@ def handle(event, headers, now=None):
                         dict(facts, reason=why))
         return h.http(202, "ignored")
     closure = unmerged_close(kind, why, payload, now)
-    if not closure and now - _last_rescan.get(repo.lower(), -DELAY) < DELAY:
-        activity.record("github", "webhook", "noop", delivery, "system", f"{label}: rescan already queued",
+    recent, key = _last_rescan, repo.lower()
+    if ci:
+        recent, key = _last_ci, (repo.lower(), ci["run_id"], ci["attempt"])
+        for expired in [k for k, queued_at in recent.items() if now - queued_at >= DELAY]:
+            del recent[expired]
+    if not closure and now - recent.get(key, -DELAY) < DELAY:
+        activity.record("github", "webhook", "noop", delivery, "system", f"{label}: already queued",
                         dict(facts, reason="coalesced"))
         return h.http(202, "coalesced")
     if not h.CHAT_QUEUE_URL:
@@ -191,17 +223,20 @@ def handle(event, headers, now=None):
     trace_id = activity.new_trace_id()
     try:
         message = {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}
-        if closure:
+        if ci:
+            message.update(command="ci_run", run=ci)
+        elif closure:
             message["unmerged_close"] = closure
         h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=0 if closure else DELAY,
                            MessageBody=json.dumps(message))
     except Exception as e:  # noqa: BLE001 (SQS trouble: GitHub shows the delivery failed; redeliver from there)
-        print(f"github webhook: rescan not queued: {e!r}")
+        print(f"github webhook: {kind} not queued ({e.__class__.__name__})")
         activity.record("github", "webhook", "failed", delivery, "system", f"{label}: not queued",
-                        dict(facts, reason=e.__class__.__name__))
+                        dict(facts, trace_id=trace_id, reason=e.__class__.__name__))
         return h.http(502, "not queued")
     if not closure:
-        _last_rescan[repo.lower()] = now
-    activity.record("github", "webhook", "started", delivery, "system", f"{label}: rescan queued",
+        recent[key] = now
+    queued = "CI result queued" if ci else "rescan queued"
+    activity.record("github", "webhook", "started", delivery, "system", f"{label}: {queued}",
                     dict(facts, trace_id=trace_id))
     return h.http(202, "queued")

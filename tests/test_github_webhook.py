@@ -70,6 +70,7 @@ class WebhookTest(unittest.TestCase):
         for name in ("_hits", "_refused"):
             getattr(gw, name).clear()
         gw._last_rescan.clear()
+        gw._last_ci.clear()
         h._secret_rechecked.clear()
         p = mock.patch.object(gw.activity, "record", lambda *a, **k: self.records.append(a))
         p.start()
@@ -108,6 +109,25 @@ class WebhookTest(unittest.TestCase):
                                                                  "system"))
         self.assertEqual(details["trace_id"], body["trace_id"])
         self.assertEqual(self.started, [])  # never wakes the host
+
+    def test_workflow_completion_preserves_distinct_attempts(self):
+        run = {"id": 333, "run_attempt": 1, "head_sha": "a" * 40, "name": "validate", "head_branch": "agent/test",
+               "path": ".github/workflows/validate.yml", "conclusion": "failure", "pull_requests": [{"number": 7}],
+               "display_title": "No PR text in the queue"}
+        payload = {"repository": {"full_name": REPO}, "action": "completed", "workflow_run": run}
+        self.assertEqual(self.post(payload, "workflow_run", signature=sign(b"other"))["statusCode"], 401)
+        self.assertEqual(self.post(dict(payload, action="requested"), "workflow_run")["body"], "ignored")
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "queued")
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "coalesced")
+        run.update(run_attempt=2, conclusion="success")
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "queued")
+        self.assertEqual(self.post(push())["body"], "queued")
+        first, second = [json.loads(item["MessageBody"]) for item in self.sent[:2]]
+        self.assertEqual((first["command"], first["run"]["pr_numbers"], first["run"]["attempt"]), ("ci_run", [7], 1))
+        self.assertEqual((second["run"]["attempt"], second["run"]["conclusion"]), (2, "success"))
+        self.assertNotIn("No PR text", json.dumps(first))
+        self.assertNotEqual(first["trace_id"], second["trace_id"])
+        self.assertFalse(self.started)
 
     def test_bad_and_missing_signatures_are_refused(self):
         r = self.post(push(), signature=sign(b"other body"))

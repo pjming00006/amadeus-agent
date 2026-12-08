@@ -15,6 +15,7 @@ comments; issues, their labels and comments).
   sudo ra-github logs REPO SHA|NUMBER [--job ID] [--lines N]       the last N lines (default 150, at most 500) of
                                                     the failed jobs' logs in the newest runs for that commit (at most
                                                     3 jobs), or of one job of those runs
+  sudo ra-github validate-result REPO RUN_ID ATTEMPT HEAD_SHA     one attempt's jobs and test artifact as JSON
   sudo ra-github compare REPO BASE HEAD             ahead/behind, commits and files between two refs
   sudo ra-github issues REPO [--state open|closed|all] [--label NAME] [--limit N]   the repo's issues (pull
                                                     requests left out), most recently updated first (default open, 30)
@@ -36,12 +37,13 @@ uses (host/lib/devjobs/github_auth.py); this tool can't import that (root, -I), 
 Read only: check_request() is the one gate in front of http_open. With the repo token it allows only GET, only to
 an explicit list of REST endpoints of the one resolved repo (pulls list/get, pull files, reviews, review comments,
 issues list/get, issue comments, an issue's timeline, a commit's check-runs and status, a check run's annotations, compare, the Actions runs of one full
-commit SHA, a run's jobs, a job's logs). No generic API path, no POST/PATCH/PUT/DELETE. The one POST is GitHub's
+commit SHA, a run's jobs, a job's logs, attempt jobs and test artifacts). No generic API path,
+no POST/PATCH/PUT/DELETE. The one POST is GitHub's
 token mint (/app/installations/<id>/access_tokens, with the App's JWT, asking only for read permissions on the one
 repo); with the JWT the gate allows nothing else but the GET of the repo's installation.
-Redirects are never followed by urllib (it would resend the Authorization header). The one exception is a job's
-log: GitHub answers /actions/jobs/<id>/logs with a 302 to a short-lived signed URL on its log storage. job_log()
-takes exactly that one hop itself, through the same gate (kind "log"): only the Location of that answer, only
+Redirects are never followed by urllib (it would resend the Authorization header). A job log or artifact download
+can answer with a short-lived signed URL on Actions storage. actions_download() takes exactly that one hop
+through the same gate (kind "log"): only the Location of that answer, only
 https to LOG_HOSTS (GitHub's log hosts), GET, WITHOUT the Authorization header, same timeout and size cap; a
 further redirect is not followed. Each request has a timeout, each run a request cap (REQUEST_CAPS: more for the
 verbs that look up jobs), each response a size cap; at most RATE_LIMIT runs per minute (root-only state in
@@ -52,6 +54,7 @@ and file names come from other people (and agents). They are printed only inside
 fresh tag (ra_common.text.untrusted_block, as ra-calendar), hidden/control characters replaced. Outside it are only
 numbers, fixed words, validated SHAs and times (the owner's zone). Job logs are attacker-influenced too (a PR's
 code writes them): ANSI codes and timestamps stripped, each line cleaned, all inside the block.
+`validate-result` is a machine interface: the caller validates the untrusted test results carried in its JSON.
 
 Each run appends one metadata-only action event to /srv/agent/traces/actions/ (verb, repo, PR or issue number,
 outcome, request count, duration; for logs the job count, bytes and lines; never PR, issue, label or log text). Read-only, so no activity-log line (that log is for changes).
@@ -64,6 +67,7 @@ App's JWT), isolated mode (-I); shared code (ra_common: host/rootlib) only from 
 
 import argparse
 import datetime
+import io
 import json
 import os
 import re
@@ -71,6 +75,8 @@ import stat
 import sys
 import time
 import urllib.parse
+import zipfile
+import zlib
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -175,6 +181,8 @@ LOG_LINES, MAX_LOG_LINES = 150, 500   # log lines per job: default, hard cap
 MAX_LOGS = 3              # job logs per logs run
 LOG_LINE_LIMIT = 400      # characters per log line
 LOG_OUTPUT_LIMIT = 60000  # characters of untrusted data per logs run
+TEST_ARCHIVE_LIMIT = 256 << 10
+TEST_SUMMARY_LIMIT = 1 << 20
 # GitHub's job-log storage (the 302 target of /actions/jobs/<id>/logs; GitHub's docs and meta API list these hosts
 # for job logs): the Actions results storage accounts and the older *.actions.githubusercontent.com hosts.
 LOG_HOSTS = (re.compile(r"productionresultssa[0-9]{1,3}\.blob\.core\.windows\.net"),
@@ -188,6 +196,7 @@ REF = r"(?![-/.])(?:(?!\.\.|//)[A-Za-z0-9._/-]){1,200}(?<![/.])"  # no "..", "//
 REF_RE = re.compile(REF)
 SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
+PR_HEAD = re.compile(rf"{OWNER}:{REF}")
 NUMBER_RE = re.compile(r"[1-9][0-9]{0,8}")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
 ID = r"[1-9][0-9]{0,15}"  # run, job and check-run ids
@@ -199,6 +208,7 @@ LABEL_RE = re.compile(r"[^,\s](?:[^,]{0,48}[^,\s])?")  # GitHub label names: at 
 REPO_PATH = re.compile(rf"/repos/({OWNER})/({NAME})(/.*)")
 REPO_GETS = (
     (re.compile(r"/pulls"), {"state", "per_page", "sort", "direction"}, {}),
+    (re.compile(r"/pulls"), {"head", "state", "per_page"}, {"head": PR_HEAD}),
     (re.compile(r"/pulls/[1-9][0-9]{0,8}"), set(), {}),
     (re.compile(r"/pulls/[1-9][0-9]{0,8}/(?:files|reviews|comments)"), {"per_page", "page"}, {}),
     (re.compile(r"/issues"), {"state", "labels", "per_page", "page", "sort", "direction"}, {}),
@@ -209,6 +219,10 @@ REPO_GETS = (
     (re.compile(rf"/compare/{REF}\.\.\.{REF}"), {"per_page"}, {}),
     (re.compile(r"/actions/runs"), {"head_sha", "per_page"}, {"head_sha": FULL_SHA}),
     (re.compile(rf"/actions/runs/{ID}/jobs"), {"filter", "per_page"}, {}),
+    (re.compile(rf"/actions/runs/{ID}/attempts/{ID}/jobs"), {"per_page"}, {}),
+    (re.compile(rf"/actions/runs/{ID}/artifacts"), {"name", "per_page"},
+     {"name": re.compile(rf"ra-test-results-{ID}")}),
+    (re.compile(rf"/actions/artifacts/{ID}/zip"), set(), {}),
     (re.compile(rf"/actions/jobs/{ID}/logs"), set(), {}),
 )
 JWT_GET = re.compile(rf"/repos/({OWNER})/({NAME})/installation")
@@ -359,7 +373,7 @@ def github_error(status, body):
     return f"GitHub request failed ({status}){': ' + msg if msg else ''}"
 
 
-def request(method, url, secret, kind="token", body=None):
+def request(method, url, secret, kind="token", body=None, limit=RESPONSE_LIMIT):
     """One request through the gate -> (status, headers, body up to RESPONSE_LIMIT + 1 bytes). kind: "token" (the
     repo's), "jwt" (the App's) or "log" (job_log()'s one hop: no credential at all). Never logs `secret`."""
     check_request(method, url, kind)
@@ -377,7 +391,7 @@ def request(method, url, secret, kind="token", body=None):
         headers["Content-Type"] = "application/json"
     status, resp_headers, resp = http_open(method, url, data, headers)
     try:
-        raw = resp.read(RESPONSE_LIMIT + 1)
+        raw = resp.read(limit + 1)
     finally:
         resp.close()
     return status, resp_headers if isinstance(resp_headers, dict) else {}, raw
@@ -473,11 +487,19 @@ class Client:
     def job_log(self, job_id):
         """A job's plain-text log -> (bytes, cut): GitHub's 302 to a short-lived signed URL on its log storage,
         followed exactly once, without the Authorization header (module docstring)."""
-        status, headers, raw = request("GET", f"{API}/repos/{self.repo}/actions/jobs/{job_id}/logs", self._token)
+        try:
+            raw = self.actions_download(f"/actions/jobs/{job_id}/logs", RESPONSE_LIMIT)
+        except GitHubFailed as e:
+            if e.status == 410:
+                raise GitHubFailed(e.status, f"the log of job {job_id} is gone (GitHub keeps logs for a limited time)") from None
+            raise
+        return raw[:RESPONSE_LIMIT], len(raw) > RESPONSE_LIMIT
+
+    def actions_download(self, rest, limit):
+        """Read a job log or artifact through GitHub's one credential-free storage hop."""
+        status, headers, raw = request("GET", f"{API}/repos/{self.repo}{rest}", self._token, limit=limit)
         if status == 200:  # served directly: fine, it came from api.github.com
-            return raw[:RESPONSE_LIMIT], len(raw) > RESPONSE_LIMIT
-        if status == 410:
-            raise GitHubFailed(status, f"the log of job {job_id} is gone (GitHub keeps logs for a limited time)")
+            return raw
         if status not in (301, 302, 303, 307, 308):
             raise GitHubFailed(status, github_error(status, raw[:4096]))
         location = headers.get("location")
@@ -485,10 +507,79 @@ class Client:
             trace(log_host_refused=1)
             raise Refused("GitHub sent the log to a host that isn't one of its log hosts; not followed")
         RUN["log_hop"] = location
-        status, _, raw = request("GET", location, None, kind="log")
+        status, _, raw = request("GET", location, None, kind="log", limit=limit)
         if status != 200:  # a further redirect included: never followed
             raise GitHubFailed(status, f"the log download failed ({status})")
-        return raw[:RESPONSE_LIMIT], len(raw) > RESPONSE_LIMIT
+        return raw
+
+
+def test_artifact(raw):
+    """Return the single JSON member as text. Never extract to disk."""
+    if len(raw) > TEST_ARCHIVE_LIMIT:
+        raise ValueError("artifact size")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        members = archive.infolist()
+        if len(members) != 1:
+            raise ValueError("artifact members")
+        member = members[0]
+        if (member.filename != "test-results.json" or member.file_size > TEST_SUMMARY_LIMIT
+                or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or member.flag_bits & 1):
+            raise ValueError("artifact member")
+        with archive.open(member) as stream:
+            data = stream.read(TEST_SUMMARY_LIMIT + 1)
+        if len(data) != member.file_size:
+            raise ValueError("summary size")
+        return data.decode("utf-8")
+
+
+def cmd_validate_result(repo, run_id, attempt, head_sha, pr_head):
+    """Machine-readable metadata for one attempt of the validate workflow."""
+    c = Client(repo)
+    result = {"summary_status": "summary_missing", "job_status": "job_missing"}
+    try:
+        jobs = c.get(f"/actions/runs/{run_id}/attempts/{attempt}/jobs", per_page=100)
+        job = next((j for j in as_list(jobs.get("jobs")) if j.get("name") == "validate"), None)
+        if job:
+            result["job_status"] = "ok"
+            result["job"] = {key: job.get(key) for key in ("id", "name", "conclusion", "started_at", "completed_at")}
+            failed = next((s for s in as_list(job.get("steps")) if s.get("conclusion") in ("failure", "timed_out")),
+                          None)
+            if failed:
+                result["step"] = {key: failed.get(key) for key in ("name", "started_at", "completed_at")}
+    except (Failed, OSError):
+        result["job_status"] = "job_read_failed"
+
+    name = f"ra-test-results-{attempt}"
+    try:
+        artifacts = c.get(f"/actions/runs/{run_id}/artifacts", name=name, per_page=2)
+        matches = [a for a in as_list(artifacts.get("artifacts")) if a.get("name") == name]
+        if matches and (len(matches) != 1 or artifacts.get("total_count", 1) != 1):
+            raise ValueError("ambiguous artifact")
+        if matches and not matches[0].get("expired"):
+            aid, size = str(matches[0].get("id")), matches[0].get("size_in_bytes")
+            if not ID_RE.fullmatch(aid) or type(size) is not int or not 0 < size <= TEST_ARCHIVE_LIMIT:
+                raise ValueError("artifact metadata")
+            result["summary"] = test_artifact(c.actions_download(f"/actions/artifacts/{aid}/zip", TEST_ARCHIVE_LIMIT))
+            result["summary_status"] = "ok"
+    except GitHubFailed as e:
+        result["summary_status"] = "summary_missing" if e.status == 410 else "summary_read_failed"
+    except (Failed, Refused, OSError):
+        result["summary_status"] = "summary_read_failed"
+    except (ValueError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error):
+        result["summary_status"] = "summary_invalid"
+
+    if pr_head:
+        try:
+            pulls = as_list(c.get("/pulls", head=pr_head, state="all", per_page=100))
+            result["pr_numbers"] = [p.get("number") for p in pulls if (p.get("head") or {}).get("sha") == head_sha]
+        except (Failed, OSError):
+            result["pr_status"] = "pr_read_failed"
+    statuses = {key: result[key] for key in ("job_status", "summary_status", "pr_status") if key in result}
+    errors = ("summary_invalid", "summary_read_failed", "job_read_failed", "pr_read_failed")
+    if reason := next((s for s in statuses.values() if s in errors), None):
+        trace(outcome="error", reason=reason)
+    return json.dumps(result), statuses
 
 
 # ---- formatting -----------------------------------------------------------------------------------------------
@@ -1156,6 +1247,12 @@ def parser():
     s.add_argument("target", metavar="SHA|NUMBER")
     s.add_argument("--job", metavar="ID", help="one job of the commit's newest runs (any result)")
     s.add_argument("--lines", type=int, default=LOG_LINES, help=f"1-{MAX_LOG_LINES} (default {LOG_LINES})")
+    s = sub.add_parser("validate-result", help="one validate attempt's job metadata and test results as JSON")
+    s.add_argument("repo")
+    s.add_argument("run_id")
+    s.add_argument("attempt")
+    s.add_argument("head_sha")
+    s.add_argument("--pr-head", metavar="OWNER:BRANCH")
     s = sub.add_parser("compare", help="ahead/behind, commits and files between two refs")
     s.add_argument("repo")
     s.add_argument("base")
@@ -1206,6 +1303,12 @@ def run(argv):
         if args.cmd == "compare":
             check_ref(args.base, "base ref")
             check_ref(args.head, "head ref")
+        if args.cmd == "validate-result":
+            if (not ID_RE.fullmatch(args.run_id) or not ID_RE.fullmatch(args.attempt)
+                    or not FULL_SHA.fullmatch(args.head_sha)
+                    or (args.pr_head is not None and not PR_HEAD.fullmatch(args.pr_head))):
+                raise Refused("invalid workflow run ID, attempt, head SHA or PR head")
+            trace(run_id=int(args.run_id), attempt=int(args.attempt))
         repo = resolve_repo(args.repo)
         if args.cmd == "prs":
             text, details = cmd_prs(repo, args.state, args.limit)
@@ -1215,6 +1318,8 @@ def run(argv):
             text, details = cmd_checks(repo, args.target)
         elif args.cmd == "logs":
             text, details = cmd_logs(repo, args.target, args.job, args.lines)
+        elif args.cmd == "validate-result":
+            text, details = cmd_validate_result(repo, args.run_id, args.attempt, args.head_sha, args.pr_head)
         elif args.cmd == "issues":
             text, details = cmd_issues(repo, args.state, args.label, args.limit)
         elif args.cmd == "issue":

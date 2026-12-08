@@ -343,6 +343,7 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=N
                               if p["number"] != target["number"] and mine and mine & changed_files(
                                   repo_dir, base_ref, f"refs/remotes/origin/{p['branch']}")]}
     snap = pr_validate.snapshot(repo, repo_dir, base, base_sha, by_number, ordered, conflicts, busy)
+    snap["github_repo"] = gh.repo
     meta = {"repo": repo, "open_prs": len(by_number), "ready_prs": len(ordered), "conflicting": len(conflicts),
             "card": "none", "outdated": False}
     with locked_state() as state:
