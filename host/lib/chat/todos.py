@@ -54,6 +54,7 @@ def parse(body):
         return None, "bad_todo"
     summary = todo.get("summary") if isinstance(todo.get("summary"), str) else ""
     return str(chat), {"task": tid, "due": due, "text": text.strip()[:MAX_TEXT], "summary": summary[:200],
+                       **({"chat_title": todo["chat_title"]} if isinstance(todo.get("chat_title"), str) else {}),
                        "recurring": todo.get("recurring") is True}
 
 
@@ -113,5 +114,6 @@ class Store:
         for item in self.items.values():
             if item.get("chat") == str(old):
                 item.update(chat=str(new), mids=[])
+                item.pop("chat_title", None)
                 moved += 1
         return moved

@@ -2042,7 +2042,8 @@ def propose(meta, ttl):
     try:
         outcome("proposed", request=rid, hash=h, expires=meta["expires"], notify=True if NOTIFY else None,
                 **request_fields(meta))
-        invoke_bot({"app_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
+        invoke_bot({"app_proposal": approval.with_chat(
+            {"id": rid, "hash": h, "text": preview}, chat, trace_id=current_trace_id())})
     except (OSError, Failed, Refused) as e:
         with Lock("pending"):
             if os.path.lexists(request_file(rid)):
@@ -2345,7 +2346,8 @@ def cmd_approval(stdin):
         outcome("approval-failed", reason=str(e)[:300], **({"request": rid} if rid else {}))
     notified = True
     try:
-        invoke_bot({"app_notice": approval.with_chat({"text": text}, chat)})
+        invoke_bot({"app_notice": approval.with_chat(
+            {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))

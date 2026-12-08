@@ -1466,6 +1466,7 @@ class EndToEndTest(EmailBase):
                     return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
 
                 email_relay.run_email_approval(bridge_tg, body, run)
+                self.assertEqual(self.bot.calls[-1]["email_notice"]["trace_id"], body["trace_id"])
                 events = [call.args[0] for call in activity.call_args_list]
                 request = next(e for e in events if e["outcome"] == "proposed")
                 self.assertEqual((request["request_id"], request["details"]["trace_id"]), (did, origin))

@@ -1393,7 +1393,8 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
         outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
-        invoke_bot({"drive_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
+        invoke_bot({"drive_proposal": approval.with_chat(
+            {"id": rid, "hash": h, "text": preview}, chat, trace_id=current_trace_id())})
     except (OSError, Failed, Refused) as e:
         with Lock("drive-pending"):
             if os.path.lexists(request_file(rid)):
@@ -1517,7 +1518,8 @@ def cmd_approval(stdin):
         trace(reason=trace_reason(e))
     notified = True
     try:
-        invoke_bot({"drive_notice": approval.with_chat({"text": text}, chat)})
+        invoke_bot({"drive_notice": approval.with_chat(
+            {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))

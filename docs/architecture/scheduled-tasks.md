@@ -210,7 +210,8 @@ flowchart LR
 - **Owner's chat.** The message goes to the private chat of the run's user (`user_id`, an allowlisted user) with
   one line with the destination, a plain reason and a repair hint. For example, `↪️ Sent here: task t1a2b chat
   "Trips" is not usable (bot removed); Ask the agent to move the task to the group.` Buttons stay.
-  A known migration points the hint to the new group.
+  Scheduled turns and to-do cards carry the title from Scheduler when it has one. A known migration points
+  the hint to the new group.
   The reply's conversation is parked there, so replying to it goes on as usual. When the stored chat is the
   owner's own, there's nowhere else to go: logged only.
 - **Failure email** (tasks and follow-ups): `⚠️ Task t1a2b: chat not reachable: <summary>` (❌ when the owner's
@@ -242,8 +243,9 @@ flowchart LR
   `chats` answer), `chat_titles.record_migration` keeps
   `migrated_to` on the old entry of `chat-titles.json` (the new entry gets its title) and writes one
   `chats.migrated` trace action. `known()` then sends the new id only.
-- **The Lambda's part.** The bridge sends at most one fallback report per stored chat per UTC day
-  through the agent-tasks path (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
+- **The Lambda's part.** The bridge sends at most one notice-only fallback report per stored chat per UTC day.
+  Send refusals still reach the existing migration check. Both go through the agent-tasks path
+  (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
   "reason", "sent_to"}}`, `tasks.chat_gone_request`; `sent_to`: where the message went instead, only recorded).
   The host's word is only a claim: a task must deliver to that chat, and Telegram's `getChat` on it decides. Only
   a `migrate_to_chat_id` from Telegram moves tasks (all of the old id's); a refusal is

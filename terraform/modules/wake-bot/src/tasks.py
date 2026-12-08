@@ -694,6 +694,7 @@ def todo_body(s, t, trace_id, now=None):
     return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "user_id": t.get("user_id"),
             "trace_id": trace_id,
             "todo": {"id": t["id"], "text": t.get("prompt") or "", "summary": t.get("summary") or "",
+                     **({"chat_title": t["chat_title"]} if t.get("chat_title") else {}),
                      "due": utc(when).strftime("%Y-%m-%dT%H:%M:%SZ"),
                      "recurring": not is_one_time(s)}}
 

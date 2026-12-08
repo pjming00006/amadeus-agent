@@ -106,7 +106,7 @@ load_rootlib()
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import activity, agent_profiles, approval, destinations, files, owner_tz, routes, turn  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
-from ra_common.trace import TRACE, link_request_trace, trace, trace_reason, trace_write  # noqa: E402
+from ra_common.trace import TRACE, current_trace_id, link_request_trace, trace, trace_reason, trace_write  # noqa: E402
 
 SECRETS_DIR = "/srv/agent/secrets"
 STATE_DIR = os.path.join(SECRETS_DIR, "routes")
@@ -656,7 +656,8 @@ def propose(op, kind, agent, account, now, profile_args=(), mode=""):
     trace("routes.propose", kind=kind, op=op, request_id=rid, **change)
     try:
         outcome("proposed", request=rid, action=op, kind=kind, expires=meta["expires"], **change)
-        invoke_bot({"routes_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
+        invoke_bot({"routes_proposal": approval.with_chat(
+            {"id": rid, "hash": h, "text": preview}, chat, trace_id=current_trace_id())})
     except (OSError, Failed, Refused) as e:
         with lock():
             if os.path.lexists(request_file(rid)):

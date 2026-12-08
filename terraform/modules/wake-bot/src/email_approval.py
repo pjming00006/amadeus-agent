@@ -86,7 +86,8 @@ import unicodedata
 
 import activity
 import handler as h
-from chat.chat_delivery import note as delivery_note, with_note
+from activity_event import valid_trace_id
+from chat.chat_delivery import REASONS, note as delivery_note, with_note
 from chat.telegram_failures import chat_failure_reason
 from peer_keyboard import FALLBACK_PREFIX, OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
 from tgfmt import BUTTON, notice
@@ -278,6 +279,28 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
+def send_routed(chat, text, *, asked, kind, reason, trace_id, separate_line=None, **extra):
+    """Send an approval and record the private fallback, including refused sends."""
+    if reason is None:
+        return h.telegram_send(chat, text, **extra)
+    sent = False
+    trace_id = valid_trace_id(trace_id) or activity.new_trace_id()
+    try:
+        if separate_line:
+            result = h.telegram_send(chat, separate_line, title=False)
+            if not (result or {}).get("ok"):
+                return result
+        result = h.telegram_send(chat, text, **extra)
+        sent = bool((result or {}).get("ok"))
+        return result
+    finally:
+        print(json.dumps({"type": "action", "action": "approval.fallback", "trace_id": trace_id,
+                          "kind": kind, "outcome": "ok" if sent else "error", "reason": reason}))
+        activity.record("chat", "deliver", "failed", actor="system",
+                        details={"chat": str(asked), "sent_to": str(chat) if sent else None, "reason": reason,
+                                 "trace_id": trace_id, "daily_fallback": True})
+
+
 def handle_proposal(req, kind="email"):
     """Direct invoke from the host: show a draft (email), share request (drive), app request (app) or calendar
     change (calendar) to the owner with its buttons."""
@@ -287,7 +310,8 @@ def handle_proposal(req, kind="email"):
     if not (isinstance(did, str) and ID_RE.fullmatch(did) and isinstance(dh, str) and HASH_RE.fullmatch(dh)
             and isinstance(text, str) and text.strip() and utf16_len(text) <= TG_MAX):
         return {"ok": False, "error": f"bad {kind}_proposal"}
-    chat, moved_from = approval_chat(req.get("chat"))
+    asked = req.get("chat")
+    chat, moved_from, reason = approval_route(asked)
     if not chat:
         return {"ok": False, "error": "no Telegram user is allowlisted"}
     # An email draft whose To addresses are all allowlisted already gets no "Send + Allow To" button
@@ -296,8 +320,16 @@ def handle_proposal(req, kind="email"):
                                                 and any(letter == "a" for letter, _ in row))]
     buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
                for row in rows]
+    separate_line = None
+    if reason:
+        line = delivery_note(("approval", kind), reason)
+        if utf16_len(text) + 1 + utf16_len(line) <= TG_MAX:
+            text = f"{text}\n{line}"
+        else:
+            separate_line = line  # Keep a full-size preview intact and show its routing line just before it.
     # No bold title: the tap checks the preview has only Telegram's automatic entities.
-    r = h.telegram_send(chat, text, title=False, reply_markup={"inline_keyboard": buttons})
+    r = send_routed(chat, text, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"),
+                    separate_line=separate_line, title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
         return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
     tell_moved(moved_from)
@@ -315,18 +347,13 @@ def handle_notice(req, kind="email"):
     chat, _, reason = approval_route(asked)
     if not chat:
         return {"ok": False, "error": "bad notice"}
-    if reason:
-        line = delivery_note(("approval", kind), reason)
+    line = delivery_note(("approval", kind), reason) if reason else None
+    room = TG_MAX - (1 + utf16_len(line) if line else 0)
+    text = text.encode("utf-16-le")[:2 * room].decode("utf-16-le", errors="ignore")
+    if line:
         text = with_note(text, line)
-    sent = bool((h.telegram_send(chat, text[:TG_MAX]) or {}).get("ok"))
-    if reason:
-        trace_id = activity.new_trace_id()
-        print(json.dumps({"type": "action", "action": "approval.fallback", "trace_id": trace_id,
-                          "kind": kind, "outcome": "ok" if sent else "error", "reason": reason}))
-        activity.record("chat", "deliver", "failed", actor="system",
-                        details={"chat": str(asked), "sent_to": str(chat) if sent else None, "reason": reason,
-                                 "trace_id": trace_id, "daily_fallback": True})
-    return {"ok": sent}
+    result = send_routed(chat, text, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"))
+    return {"ok": bool((result or {}).get("ok"))}
 
 
 def answer(cq, text):
@@ -407,10 +434,14 @@ def handle_callback(cq, headers, kind="email"):
         record("failed", "approvals aren't set up")
         return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
     record("discarded" if action == "discard" else "approved")
-    if kind == "peer" and str(chat_id) == str(user_id):
+    if str(chat_id) == str(user_id):
         preview, _, footer = text.rpartition("\n")
-        if preview and MAIL_FALLBACK_FOOTER.fullmatch(footer):
-            text = preview  # root still compares the signed hash with the exact original preview
+        if kind == "peer":
+            recognized = MAIL_FALLBACK_FOOTER.fullmatch(footer)
+        else:
+            recognized = any(footer == delivery_note(("approval", kind), reason) for reason in REASONS)
+        if preview and recognized:
+            text = preview  # Root compares the signed hash with its complete original preview.
     token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
     token["sig"] = k["sign"](key, token)

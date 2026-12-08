@@ -618,6 +618,8 @@ class GroupCards:
             return "ok", "duplicate"
         if not known:
             moved = self.cards.get(chat, {}).get("moved")
+            if moved:
+                item.pop("chat_title", None)
             item.update(chat=moved or chat, state="open", mids=[], fired_at=int(time.time()))
             self.todos.items[oid] = known = item
         known["delivery"] = "pending"
@@ -634,11 +636,12 @@ class GroupCards:
         item = self.todos.items[oid]
         sent = chat_delivery.send(self.bridge.tg, int(item["chat"]), todos.card_text(item, self.bridge.tb.TIMEZONE),
                                   self.bridge.owner, ("todo", item["task"]), report_what=("task", item["task"]),
-                                  trace_id=trace, buttons=todos.clear_button(oid))
+                                  group_title=item.get("chat_title"), trace_id=trace, buttons=todos.clear_button(oid))
         if sent.ids:
             if sent.chat_id != item["chat"]:
                 self.due.pop(item["chat"], None)
                 item.update(chat=sent.chat_id, mids=[])
+                item.pop("chat_title", None)
             for mid in sent.ids[-1:]:  # the buttons are on the last part
                 self.todos.add_card(oid, mid)
         if fire:
