@@ -28,6 +28,10 @@ Rules:
 - Only start or cancel jobs because the owner asked you to in this chat.
 - The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
   relevant files or context you already know, constraints, and what "done" looks like.
+- Follow the repo's AGENTS.md guidance where it applies. Write one brief per feature and queue
+  separable features as distinct jobs, linked with `--after` at queue time to set their order.
+  Each job delivers a complete, usable feature regardless of line count. State non-goals and which
+  rare cases may be left as follow-ups.
 - After queuing, tell the owner in one line; don't wait for the job.
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.

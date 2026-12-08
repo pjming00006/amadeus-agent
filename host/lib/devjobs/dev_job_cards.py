@@ -108,6 +108,11 @@ def job_title(job):
     return shorten(job.get("title") or (job.get("task") or "").strip().split("\n", 1)[0] or "(no title)")
 
 
+def followups_line(job):
+    count = job.get("followups")
+    return ("Follow-ups", count) if count else None
+
+
 def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False):
     """One card; waits: why a queued job can't start yet (dev_jobs.startable)."""
     now = now or datetime.now(timezone.utc)
@@ -135,6 +140,8 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
         lines.append(f"  PR #{job['pr_number']} · {job['pr_url']}" if job.get("pr_number") else f"  {job['pr_url']}")
     elif job.get("compare_url"):
         lines.append(f"  {job['compare_url']}")
+    if followups := followups_line(job):
+        lines.append(f"  {followups[0]}: {followups[1]}")
     return "\n".join(lines)
 
 

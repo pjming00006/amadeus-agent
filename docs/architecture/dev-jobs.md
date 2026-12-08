@@ -21,7 +21,7 @@ sequenceDiagram
     W->>Rev: review git diff base...HEAD
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
-    W->>Dev: new session if "changes": task + findings + diffstat + last PR body
+    W->>Dev: new session if "changes": task + blocking findings + diffstat + last PR body
     Dev-->>W: fix commits, pushed
   end
   W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
@@ -56,12 +56,18 @@ need the deployer boundary changed).
 
 Each fix round is a **new dev session** (`provider_chat` without a session id), not a resumed one. Its
 prompt is self-contained: the task, "fix round N" on branch `agent/…` in the current worktree, the
-reviewer's findings in full, `git log --oneline` and `git diff --stat` against the base (cut at 4,000
+reviewer's blocking findings, `git log --oneline` and `git diff --stat` against the base (cut at 4,000
 characters each), the previous round's PR description, and a pointer to `git log/diff <base>...HEAD`.
 Resuming the first dev session made every step of a fix re-read its whole context (~170k cached tokens),
 so a fix round cost more than the first round (traces of 2026-11-28: $4.60 vs $3.26, $3.87 vs $2.79). The
 reviewer still resumes its own session: its context is small and it remembers what it asked for. The job
 file keeps `dev_session` (round 0), `dev_sessions` (every dev turn, in order) and `review_session`.
+
+The default review rules reserve blocking findings for blockers and major issues. Minor findings and
+follow-ups are advisory. Later rounds check previous fixes and changed code. A new finding on code
+unchanged since round 1 can block only at blocker severity. The reviewer carries forward open
+follow-ups. At the end, the runner lists them under **Follow-ups** in the PR description and shows the
+count on the job card. A merge-only review can add follow-ups while retaining those from the full review.
 
 **No other agents in jobs.** Dev and reviewer sessions must not hand work to other agent CLIs (`codex`,
 `claude`, `agent-dev`, `agentctl`); their own subagents (Claude's Agent tool) stay available. Both rules
