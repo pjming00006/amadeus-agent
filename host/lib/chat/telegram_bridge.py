@@ -105,8 +105,8 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import start_failure, unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
-from chat.chat_turn import continue_route, keep_for_stay, load_route_state, next_route, plan_route, run_with_typing
-from chat.chat_turn import switch_agent as switch_chat_agent
+from chat.chat_turn import (continue_route, guard_replay, keep_for_stay, load_route_state, next_route, plan_route,
+                            provider_result, run_with_typing, switch_agent as switch_chat_agent)
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
@@ -209,7 +209,8 @@ def with_now(text, chat_id=None):
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
-              task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False):
+              task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False,
+              replay_check=None):
     """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace."""
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
@@ -230,6 +231,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     launch = {"execution": trace["execution"]} if "execution" in trace else {}
     if ordered:
         launch["ordered"] = True
+        if replay_check is not None:
+            launch["replay_check"] = replay_check
         if task_kind and not session and turn is None:
             turn = current_turn()
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
@@ -246,7 +249,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None, execution=None, ordered=False):
+               model=None, execution=None, ordered=False, replay_check=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
     if unattended and turn and turn.aborted:
@@ -273,15 +276,12 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     if turn:
         turn.started(p)
     prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id)
+    if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
+        return blocked
     out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
     if turn and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, out
-    if timed_out:
-        duration = f"{timeout // 60} min" if timeout >= 60 and timeout % 60 == 0 else f"{timeout:g} s"
-        return (None, f"{agent} took longer than {duration} and was stopped.", None), "error", \
-            "timeout", out
-    result = parse_reply(agent, p.returncode, out, err)
-    return (result, *tracing.reply_outcome(out, result[2] is not None), out)
+    return provider_result(agent, p, out, err, timed_out, timeout)
 
 
 def labeled(agent, reply, account=None):

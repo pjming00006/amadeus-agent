@@ -512,7 +512,9 @@ def cancel(task_id):
 def cancel_request(task_id):
     """agent-tasks cancel: a reason on failure, so "that task is gone" (nothing to do) reads
     differently from a Scheduler error (worth retrying or reporting)."""
-    task = activity_task(task_id) if is_task_id(task_id) else {}
+    if not is_task_id(task_id):
+        raise ValueError("Use a scheduled task ID.")
+    task = activity_task(task_id)
     origin = {"origin_trace_id": task.get("origin_trace_id")}
     try:
         ok = cancel(task_id)
@@ -523,6 +525,19 @@ def cancel_request(task_id):
     why = ("already ran, already cancelled, or never existed" if is_followup_id(task_id)
            else "already cancelled, discarded, or never confirmed")
     return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})", **origin}
+
+
+CANCELLATION_UNVERIFIED = "The schedule was stopped. A running task could still retry."
+
+
+def record_cancellation(source, task_id, actor, subject, details):
+    """Acknowledge cancellation only after the dispatcher can see it in S3."""
+    if activity.record(source, "cancel", "cancelled", task_id, actor, subject, details,
+                       require_storage=True) is not None:
+        return True
+    activity.record(source, "cancel", "failed", task_id, actor, subject,
+                    {**details, "reason": "cancellation_unverified"})
+    return False
 
 
 # --- Follow-ups ----------------------------------------------------------------
@@ -960,12 +975,16 @@ def handle_request(req):
         outcome = (("proposed" if action == "create" else "started" if action == FOLLOWUP else "cancelled")
                    if out.get("ok") else "noop" if out.get("not_found") else "refused")
         summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
-        activity.record(source, action, outcome, tid, "agent", summary,
-                        dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
-                              "kind": TODO if action == "create" and req.get("kind") == TODO else None,
-                              "trace_id": req.get("trace_id") if out.get("ok") and action != "cancel" else None,
-                              "origin_trace_id": out.pop("origin_trace_id", None)},
-                             **(request_origin(req) if action != "cancel" else {})))
+        details = dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
+                        "kind": TODO if action == "create" and req.get("kind") == TODO else None,
+                        "trace_id": req.get("trace_id") if out.get("ok") and action != "cancel" else None,
+                        "origin_trace_id": out.pop("origin_trace_id", None)},
+                       **(request_origin(req) if action != "cancel" else {}))
+        if outcome == "cancelled":
+            if not record_cancellation(source, tid, "agent", summary, details):
+                return {"ok": False, "id": tid, "error": CANCELLATION_UNVERIFIED}
+        else:
+            activity.record(source, action, outcome, tid, "agent", summary, details)
     return out
 
 
@@ -1515,9 +1534,12 @@ def handle_callback(cq):
     task = {}
 
     def record(outcome, reason=None):
-        activity.record("followup" if is_followup_id(task_id) else "task", verb, outcome, task_id, h.who(user_id),
-                        task.get("summary", "") if outcome in ("confirmed", "cancelled") else "",
-                        {"reason": reason, "origin_trace_id": task.get("origin_trace_id")})
+        source = "followup" if is_followup_id(task_id) else "task"
+        subject = task.get("summary", "") if outcome in ("confirmed", "cancelled") else ""
+        details = {"reason": reason, "origin_trace_id": task.get("origin_trace_id")}
+        if outcome == "cancelled":
+            return record_cancellation(source, task_id, h.who(user_id), subject, details)
+        activity.record(source, verb, outcome, task_id, h.who(user_id), subject, details)
 
     if not is_owner(user_id) or not m or (m[1] == "on" and is_followup_id(m[2])):
         record("refused", "not the owner" if m and not is_owner(user_id) else "not allowed")
@@ -1536,9 +1558,13 @@ def handle_callback(cq):
             result = f"✅ Confirmed: /cancel {task_id} stops it"
             record("confirmed")
         else:
-            gone = not cancel(task_id)
-            result = "ℹ️ Already gone" if gone else "🗑 Cancelled"
-            record("noop" if gone else "cancelled", "already_gone" if gone else None)
+            if not cancel(task_id):
+                result = "ℹ️ Already gone"
+                record("noop", "already_gone")
+            elif record("cancelled"):
+                result = "🗑 Cancelled"
+            else:
+                result = f"⚠️ {CANCELLATION_UNVERIFIED}"
     except sched.exceptions.ResourceNotFoundException:
         result = "ℹ️ This task no longer exists"
         record("noop", "not_found")
@@ -1631,13 +1657,15 @@ def handle_command(cmd, text, chat_id, user_id):
                 return notice("ℹ️ /cancel", "Usage: /cancel <task id> (see /tasks)")
             tid = parts[1] if TASK_ID.fullmatch(parts[1]) else None
             task = activity_task(tid) if tid else {}
-            ok = cancel(parts[1])
-            activity.record("followup" if is_followup_id(tid) else "task", "cancel", "cancelled" if ok else "noop",
-                            tid, h.who(user_id), task.get("summary", ""),
-                            {"via": "/cancel", "reason": None if ok else "not_found",
-                             "origin_trace_id": task.get("origin_trace_id")})
-            return (notice("🗑 Task cancelled", ("Task", parts[1])) if ok else
-                    notice("❓ Task not found", ("Task", parts[1])))
+            source = "followup" if is_followup_id(tid) else "task"
+            details = {"via": "/cancel", "origin_trace_id": task.get("origin_trace_id")}
+            if not tid or not cancel(tid):
+                activity.record(source, "cancel", "noop", tid, h.who(user_id), task.get("summary", ""),
+                                {**details, "reason": "not_found"})
+                return notice("❓ Task not found", ("Task", parts[1]))
+            if not record_cancellation(source, tid, h.who(user_id), task.get("summary", ""), details):
+                return notice("⚠️ Cancellation unverified", ("Task", tid), CANCELLATION_UNVERIFIED)
+            return notice("🗑 Task cancelled", ("Task", tid))
         m = re.match(r"^/\w+(@\w+)?\s+(.+?):\s+(.+)$", text, re.S)
         if not m:
             return ("ℹ️ Usage\n/at in 2h: <prompt>\n/at tomorrow 18:00: <prompt>\n"

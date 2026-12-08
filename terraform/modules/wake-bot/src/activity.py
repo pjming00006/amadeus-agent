@@ -4,8 +4,8 @@ host's ra_common/activity_event.py).
 
 Each event is one small JSON object in the activity bucket (ACTIVITY_BUCKET, activity.tf) under
 events/YYYY/MM/DD/: this function may only put objects there, the host role may only list and read them, so
-the agent on the host sees what the owner did but can't add, change or delete a record. record() never
-raises and never changes what the caller does: a failed write is only printed (CloudWatch).
+the agent on the host sees what the owner did but can't add, change or delete a record. Writes are best
+effort by default. Callers can require storage before acknowledging a cancellation.
 
 handler.handle_telegram calls begin() before a button's handler and checks RECORDED after it: a tap that
 recorded nothing gets a plain "tap" event, so a new button can't go unlogged (tests/test_activity.py also
@@ -76,8 +76,7 @@ def event_key(ev):
 def write(ev):
     """Store one event (tests replace this)."""
     if not BUCKET:
-        print(f"activity: no ACTIVITY_BUCKET, not stored: {ev['source']} {ev['action']} {ev['outcome']}")
-        return
+        raise OSError("no ACTIVITY_BUCKET")
     key = event_key(ev)
     details = ev["details"]
     conditions = {}
@@ -94,18 +93,21 @@ def begin():
     RECORDED.clear()
 
 
-def record(source, action, outcome, request_id=None, actor="owner", subject="", details=None):
-    """One event (activity_event.make) -> the bucket. Returns it, or None if it was malformed."""
+def record(source, action, outcome, request_id=None, actor="owner", subject="", details=None, *,
+           require_storage=False):
+    """Store an event. Return None on malformed data or a failed required write."""
     try:
         ev = activity_event.make(source, action, outcome, request_id, actor, subject, details)
     except ValueError as e:
         print(f"activity: not recorded ({e})")
         return None
-    RECORDED.append(ev)
     try:
         write(ev)
     except Exception as e:  # noqa: BLE001 (S3 trouble never breaks a tap or a command)
         print(f"activity: couldn't store {source} {action} {outcome} ({e.__class__.__name__}: {e})")
+        if require_storage:
+            return None
+    RECORDED.append(ev)
     push(ev)
     return ev
 
