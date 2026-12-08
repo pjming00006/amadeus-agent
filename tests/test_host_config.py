@@ -6,8 +6,10 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, no __pycache__)
@@ -87,6 +89,28 @@ class HostConfigTest(unittest.TestCase):
         host_config.write_json(p, {"x": 2})
         self.assertEqual(json.loads(p.read_text()), {"x": 2})
         self.assertEqual(sorted(x.name for x in p.parent.iterdir()), ["state.json"])  # no .tmp left
+
+    def test_write_json_uses_distinct_temps_for_concurrent_writes(self):
+        path = self.dir / "state.json"
+        ready = threading.Barrier(2)
+        replace = os.replace
+
+        def replace_when_both_ready(source, target):
+            ready.wait(timeout=5)
+            replace(source, target)
+
+        with mock.patch.object(host_config.os, "replace", side_effect=replace_when_both_ready):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                writes = [
+                    pool.submit(host_config.write_json, path, {"x": value}, mode=0o640, unique_temp=True)
+                    for value in (1, 2)
+                ]
+                for write in writes:
+                    write.result()
+
+        self.assertIn(json.loads(path.read_text()), ({"x": 1}, {"x": 2}))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(list(self.dir.iterdir()), [path])
 
     def test_bridge_state_and_jobs_use_it(self):
         orig = tb.STATE_FILE, dev_jobs.JOBS_DIR

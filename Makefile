@@ -333,11 +333,12 @@ validate: ## fmt check + validate every root module (no backend needed), offline
 	$(SHELLCHECK) -x $(SH_FILES)
 	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
 	RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
-	$(MAKE) --no-print-directory test
+	$(MAKE) --no-print-directory test T=
 
 .PHONY: test
-test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
-	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m unittest discover -s tests
+test: export T := $(T)
+test: ## Offline Python tests (T="files, dotted names, or patterns" to select tests)
+	set -f; PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m scripts.test_runner $$T
 
 .PHONY: help
 help:
