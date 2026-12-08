@@ -380,6 +380,7 @@ laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdl
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
 scripts/test_runner.py      unittest runner for `make test` with per-test timings and structured results (docs/setup/testing.md)
+scripts/validate-step.sh    quiet `make validate` output, with the unittest summary and full diagnostics on failure
 docs/ARCHITECTURE.md        index of the architecture reference (overview + links): update docs/architecture/<topic>.md
                             when the architecture changes; a new subsystem gets its own file + one index line
 docs/setup/<feature>.md     setup and usage guides, indexed from README.md (keep README short: what it is, quick
