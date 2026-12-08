@@ -3,7 +3,7 @@
 {%- do cols.update({
   'attempt_id': 'VARCHAR', 'alias': 'VARCHAR', 'backend': 'VARCHAR', 'call_type': 'VARCHAR', 'stream': 'BOOLEAN',
   'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'status': 'INTEGER',
-  'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT)',
+  'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT, cache_hit_tokens BIGINT)',
   'latency_ms': 'BIGINT', 'ttft_ms': 'BIGINT', 'cost_usd': 'DOUBLE'
 }) %}
 
@@ -22,6 +22,7 @@ select
   status,
   case when usage.input_tokens >= 0 then usage.input_tokens end as input_tokens,
   case when usage.output_tokens >= 0 then usage.output_tokens end as output_tokens,
+  case when usage.cache_hit_tokens between 0 and usage.input_tokens then usage.cache_hit_tokens end as cache_read_tokens,
   case when latency_ms >= 0 then latency_ms end as latency_ms,
   case when ttft_ms >= 0 then ttft_ms end as ttft_ms,
   case when cost_usd >= 0 and isfinite(cost_usd) then cost_usd end as cost_usd
