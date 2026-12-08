@@ -177,3 +177,6 @@ Job worktrees share the clone's `.venv`, so run `make dev` once in each `~/works
 `make validate` then works for both agents. Terraform providers come from one shared cache,
 `~/.cache/remote-agent/terraform-plugins` (the Makefile's default `TF_PLUGIN_CACHE_DIR`, also set for job turns and
 checks): each worktree's `.terraform` holds symlinks, not a ~740 MB AWS provider per root module.
+
+`make validate` is quiet by default. It prints short results for passing checks and shows the diagnostics
+when a check fails. Run `make validate V=1` to stream the full output.

@@ -323,22 +323,28 @@ lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run
 fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
+validate_step = $(if $(filter 1,$(V)),,@./scripts/validate-step.sh "$(1)")
+test_command = env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m scripts.test_runner
+
 .PHONY: validate
 validate: ## fmt check + validate every root module (no backend needed), offline plan tests, lint, offline tests
-	$(TERRAFORM) fmt -check -recursive terraform
-	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
-	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
-	$(TERRAFORM) -chdir=terraform/envs/prod test -no-color  # offline plan checks, mocked AWS (envs/prod/tests)
+	$(call validate_step,Terraform format) $(TERRAFORM) fmt -check -recursive terraform
+	$(call validate_step,Terraform root modules) bash -ec '\
+	  for dir in terraform/bootstrap terraform/envs/*/; do \
+	    $(TERRAFORM) -chdir="$$dir" init -backend=false -input=false; \
+	    $(TERRAFORM) -chdir="$$dir" validate; \
+	  done'
+	$(call validate_step,Terraform plan tests) $(TERRAFORM) -chdir=terraform/envs/prod test -no-color
 	@[ -z "$(UNLINTED)" ] || { echo "error: not a shell or python script (shebang?): $(UNLINTED)" >&2; exit 1; }
-	$(SHELLCHECK) -x $(SH_FILES)
-	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
-	RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
-	$(MAKE) --no-print-directory test T=
+	$(call validate_step,ShellCheck) $(SHELLCHECK) -x $(SH_FILES)
+	$(call validate_step,Python syntax) env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
+	$(call validate_step,Ruff) env RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
+	$(call validate_step,unittest) $(test_command)
 
 .PHONY: test
 test: export T := $(T)
 test: ## Offline Python tests (T="files, dotted names, or patterns" to select tests)
-	set -f; PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m scripts.test_runner $$T
+	set -f; $(test_command) $$T
 
 .PHONY: help
 help:
