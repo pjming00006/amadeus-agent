@@ -155,12 +155,23 @@ class DeliveryTest(unittest.TestCase):
         host_config.write_json(chat_delivery.REPORT_STATE, {"day": "2000-01-01", "chats": ["-6"]})
         self.assertTrue(chat_delivery.claim_report("-6"))
 
-    def test_cached_migration_only_changes_the_notice(self):
-        tg = FakeTelegram(ids=True, refuse={"-5": FakeTelegram.GONE})
-        with mock.patch.object(chat_titles, "migrations", return_value={"-5": "-6"}):
-            chat_delivery.send(tg, -5, "Title", OWNER, ("mail", "t1"))
-        self.assertEqual([s["chat_id"] for s in tg.sent], [-5, OWNER])
-        self.assertIn("(group moved to a new id); Run /mailchat here in the new group", tg.texts()[-1])
+    def test_repeated_refusals_report_once_but_each_private_message_has_a_note(self):
+        for chat, migrations, reason, group in [
+            (-5, {}, "bot removed", "the group"),
+            (-6, {"-6": "-7"}, "group moved to a new id", "the new group"),
+        ]:
+            with self.subTest(chat=chat), mock.patch.object(chat_titles, "migrations", return_value=migrations):
+                tg = FakeTelegram(ids=True, refuse={str(chat): FakeTelegram.GONE})
+                with mock.patch.object(chat_delivery, "report") as report:
+                    for body in ("First", "Second"):
+                        sent = chat_delivery.send(tg, chat, body, OWNER, ("mail", "t1"))
+                        self.assertTrue(sent.fell_back)
+                    report.assert_called_once_with(("mail", "t1"), str(chat), FakeTelegram.GONE["description"],
+                                                   sent_to=OWNER, notice_only=False, daily_fallback=True)
+                self.assertEqual([s["chat_id"] for s in tg.sent], [chat, OWNER, chat, OWNER])
+                for message in tg.sent[1::2]:
+                    self.assertEqual(message["text"].count("↪️ Sent here:"), 1)
+                    self.assertIn(f"({reason}); Run /mailchat here in {group}", message["text"])
 
     def test_mail_report_does_not_block_a_later_task_migration_check(self):
         tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED, "-1001234": FakeTelegram.GONE})

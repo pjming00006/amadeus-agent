@@ -137,12 +137,15 @@ def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None,
                          tracing.valid_trace_id(trace_id) or tracing.current_trace_id() or tracing.new_trace_id(),
                          kind=what[0])
     try:
-        # Send refusals still need the Lambda's migration check. It deduplicates the activity write.
-        if raw_reason is not None or claim_report(fallback.chat_id):
-            report(report_what or what, str(fallback.chat_id), raw_reason or reason,
-                   sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True)
+        claimed = claim_report(fallback.chat_id)
     except OSError as e:
         host_config.log(f"chat fallback: couldn't claim report: {e!r}")
+        claimed = False
+    # A migration reported by the send itself still needs the Lambda's migration check.
+    # A cached migration only changes the notice.
+    if claimed or (raw_reason is not None and fallback.reason == "migrated"):
+        report(report_what or what, str(fallback.chat_id), raw_reason or reason,
+               sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True)
     return Delivery(ids, str(chat), raw_reason or reason, fell_back=True, asked=str(fallback.chat_id),
                     fallback=fallback)
 
