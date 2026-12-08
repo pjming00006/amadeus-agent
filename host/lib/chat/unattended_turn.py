@@ -20,6 +20,8 @@ import job_routes
 import named_profiles
 import task_alerts
 from chat import chat_delivery, task_execution
+from chat.chat_reply import SAFE_RETRY_REASONS
+from chat.chat_turn import current_turn
 import task_preferences
 from chat.telegram_format import md_escape
 from host_config import log
@@ -70,6 +72,8 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             run.fallback_note = "Global chain exhausted."
             return run.not_run(tg, chat_id, label, run.fallback_note, *reasons, trace=trace)
         selected, (session, reply, limit), trace = result
+        if trace.get("outcome") == "aborted":
+            return
         agent, account, model = selected.agent, selected.destination.account, selected.settings.effective_alias
         if limit is not None:
             return run.not_run(tg, chat_id, label, tb.limit_note(selected.label(), limit),
@@ -158,6 +162,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
 def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
     """Return the first terminal attempt. Advance only on preflight or a provider replay-safety signal."""
     reasons = []
+    turn = current_turn()
     for position, sel in enumerate(candidates, 1):
         meta = {"trace_id": trace["trace_id"], "task_id": trace.get("task_id"), "position": position}
         why = job_routes.problem(sel, agents)
@@ -178,12 +183,18 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
         limit = result[2]
-        if limit and limit.get("safe_retry"):
-            job_routes.record(sel, "retry", limit["safe_retry"], **meta)
+        outcome = attempt.get("outcome") or ("error" if limit else "ok")
+        if outcome == "aborted" or (turn and turn.aborted):
+            job_routes.record(sel, "aborted", "cancelled", **meta)
+            attempt["outcome"] = "aborted"
+            return (sel, result, attempt), reasons
+        retry = (limit or {}).get("safe_retry")
+        if retry in SAFE_RETRY_REASONS:
+            job_routes.record(sel, "retry", retry, **meta)
             reasons.append(tb.limit_note(sel.label(), limit))
             continue
-        outcome = attempt.get("outcome") or ("error" if limit else "ok")
-        job_routes.record(sel, outcome, attempt.get("reason"), **meta)
+        reason = "replay_unverified" if limit else attempt.get("reason") or "completed"
+        job_routes.record(sel, outcome, reason, **meta)
         return (sel, result, attempt), reasons
     tracing.write_action("bridge", "route.exhausted", "refused", "no_eligible_candidate", trace["trace_id"],
                          kind=candidates[0].kind, task_id=trace.get("task_id"), candidates=len(candidates))

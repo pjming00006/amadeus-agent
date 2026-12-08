@@ -103,7 +103,7 @@ import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
-from chat.chat_reply import unavailable_before_dispatch
+from chat.chat_reply import start_failure, unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_turn import continue_route, keep_for_stay, load_route_state, next_route, plan_route, run_with_typing
 from chat.chat_turn import switch_agent as switch_chat_agent
@@ -230,6 +230,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     launch = {"execution": trace["execution"]} if "execution" in trace else {}
     if ordered:
         launch["ordered"] = True
+        if task_kind and not session and turn is None:
+            turn = current_turn()
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
@@ -246,12 +248,18 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
                model=None, execution=None, ordered=False):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
+    unattended = ordered and bool(task_kind) and not session
+    if unattended and turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, ""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
-                 RA_ORDERED_ROUTE="1" if ordered else None)  # None: unset
+                 RA_ORDERED_ROUTE="1" if ordered else None,
+                 RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    if unattended and turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, ""
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
         if execution:
             execution.clear()
@@ -261,12 +269,11 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
                                 legacy_gateway_resume=legacy_resume, errors="replace")
     except (ValueError, OSError) as e:
-        if ordered and not task_kind:
-            return unavailable_before_dispatch(agent, "the provider couldn't start", ordered), "error", "unavailable", ""
-        return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
+        return start_failure(agent, e, unattended, ordered and not task_kind)
     if turn:
         turn.started(p)
-    out, err, timed_out = collect(p, with_now(text, chat_id), turn, timeout, KILL_WAIT)
+    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id)
+    out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
     if turn and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, out
     if timed_out:
