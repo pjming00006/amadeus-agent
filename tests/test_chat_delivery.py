@@ -162,6 +162,19 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual([s["chat_id"] for s in tg.sent], [-5, OWNER])
         self.assertIn("(group moved to a new id); Run /mailchat here in the new group", tg.texts()[-1])
 
+    def test_mail_report_does_not_block_a_later_task_migration_check(self):
+        tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED, "-1001234": FakeTelegram.GONE})
+        with mock.patch.object(chat_delivery, "report") as report, mock.patch.object(chat_titles, "record_migration"):
+            chat_delivery.send(tg, OWNER, "Mail", OWNER, ("mail", "mail1"),
+                               fallback=chat_delivery.Fallback("-5", "check_failed"))
+            sent = chat_delivery.send(tg, -5, "Task", OWNER, ("task", "t1"))
+        self.assertTrue(sent.fell_back)
+        self.assertEqual(report.call_args_list, [
+            mock.call(("mail", "mail1"), "-5", "check_failed", sent_to=OWNER, notice_only=True, daily_fallback=True),
+            mock.call(("task", "t1"), "-5", FakeTelegram.GONE["description"], sent_to=OWNER, notice_only=False,
+                      daily_fallback=True),
+        ])
+
 
 class ReportTest(unittest.TestCase):
     def test_the_lambda_gets_the_agent_tasks_request(self):

@@ -41,8 +41,9 @@ import urllib.request
 
 import activity
 from activity_event import valid_trace_id
+from chat.chat_delivery import note as delivery_note, with_note
 import handler as h
-from email_approval import (AUTO_ENTITIES, approval_chat, is_owner, normalize, tapped_labels, tell_moved,
+from email_approval import (AUTO_ENTITIES, approval_route, is_owner, normalize, send_routed, tapped_labels, tell_moved,
                             webhook_secret_now)
 
 TOKEN_NAME = "github-repo-admin-token"
@@ -116,7 +117,7 @@ def proposal_hash(p):
 def render(p):
     """The proposal message. A tap only counts under exactly this text (normalized as for emails)."""
     exp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(p["exp"]))
-    return ("📦 The agent asks for a NEW GitHub repository\n\n"
+    text = ("📦 The agent asks for a NEW GitHub repository\n\n"
             f"Repository: {p['owner']}/{p['name']}\n"
             "Visibility: private\n"
             f"Description: {p['description'] or '(none)'}\n"
@@ -124,6 +125,8 @@ def render(p):
             f"Request: {p['id']}, expires {exp}\n\n"
             "Create makes this one new private repository and adds that key as a write deploy key on it. "
             "Nothing else: an existing repository is never touched.")
+    reason = p.get("fallback_reason")
+    return with_note(text, delivery_note(("approval", "repo"), reason)) if reason else text
 
 
 # --- proposals in SSM ----------------------------------------------------------------------------------
@@ -195,7 +198,8 @@ def handle_proposal(req):
         name = check_name(req.get("name"))
         description = check_description(req.get("description"))
         pubkey = check_pubkey(req.get("pubkey"))
-        chat, moved_from = approval_chat(req.get("chat"))  # the chat the owner asked from, if it's safe
+        asked = req.get("chat")
+        chat, moved_from, reason = approval_route(asked)
         if not chat:
             raise Refused("no Telegram user is allowlisted")
         if not admin_token():
@@ -212,10 +216,12 @@ def handle_proposal(req):
     origin_trace_id = valid_trace_id(req.get("origin_trace_id"))
     if origin_trace_id:
         p["origin_trace_id"] = origin_trace_id
+    if reason:
+        p["fallback_reason"] = reason
     hp = proposal_hash(p)
     buttons = [[{"text": LABELS[a], "callback_data": f"repo:{a}:{p['id']}:{hp}"} for a in ("c", "d")]]
-    r = h.telegram_api("sendMessage", chat_id=chat, text=render(p), disable_web_page_preview=True,
-                       reply_markup={"inline_keyboard": buttons})
+    r = send_routed(chat, render(p), asked=asked, kind="repo", reason=reason, trace_id=origin_trace_id,
+                    title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
         return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
     p["chat_id"], p["message_id"] = chat, r["result"].get("message_id")

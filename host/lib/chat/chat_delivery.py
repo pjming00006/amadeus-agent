@@ -137,7 +137,8 @@ def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None,
                          tracing.valid_trace_id(trace_id) or tracing.current_trace_id() or tracing.new_trace_id(),
                          kind=what[0])
     try:
-        if claim_report(fallback.chat_id):
+        # Send refusals still need the Lambda's migration check. It deduplicates the activity write.
+        if raw_reason is not None or claim_report(fallback.chat_id):
             report(report_what or what, str(fallback.chat_id), raw_reason or reason,
                    sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True)
     except OSError as e:

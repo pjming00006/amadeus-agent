@@ -209,8 +209,12 @@ class ProposalTest(Base):
         sends = self.api.sent()
         self.assertEqual([c for c, _ in sends], [-100, 42, -200, 42])
         self.assertIn("notes2", sends[1][1])
+        self.assertNotIn("↪️ Sent here:", sends[0][1])
+        for i in (1, 3):
+            self.assertEqual(sends[i][1].count("↪️ Sent here: repo approval chat"), 1)
         self.assertEqual(sends[2][1], email_approval.MOVED_NOTICE)
         self.assertEqual({p["chat_id"] for p in proposals(self.ssm).values()}, {-100, 42})
+        self.assertIn("Discarded", self.tap("d")["text"])
 
     def test_stores_and_shows_it(self):
         r = self.propose()

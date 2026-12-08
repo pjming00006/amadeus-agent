@@ -7,6 +7,7 @@ email_approval.approval_chat allows it, else the owner's private chat. Wired end
 import json
 import os
 import unittest
+from urllib.error import HTTPError
 from unittest import mock
 
 import support
@@ -91,6 +92,47 @@ class RoutingTest(unittest.TestCase):
         for asked in (GROUP, None):
             self.assertTrue(ea.handle_notice({"chat": asked, "text": "Outcome"})["ok"])
         self.assertEqual(self.api.sent(), [(GROUP, "Outcome"), (OWNER, "Outcome")])
+
+    def test_each_approval_preview_explains_private_fallback(self):
+        for kind in ("email", "drive", "calendar", "app", "routes"):
+            with self.subTest(kind=kind):
+                self.assertTrue(ea.handle_proposal({"id": "a" * 12, "hash": "b" * 32, "text": "Preview",
+                                                    "chat": STRANGERS}, kind)["ok"])
+                chat, text = self.api.sent()[-1]
+                self.assertEqual(chat, OWNER)
+                self.assertEqual(text.splitlines(), [
+                    "Preview", f"↪️ Sent here: {kind} approval chat is not usable (owner not in it); "
+                    "Make your next request in the group with just you and the bot.",
+                ])
+
+    def test_full_size_preview_keeps_its_text_and_buttons(self):
+        text = "📝" * (ea.TG_MAX // 2)
+        self.assertTrue(ea.handle_proposal({"id": "a" * 12, "hash": "b" * 32, "text": text, "chat": STRANGERS})["ok"])
+        self.assertEqual(self.api.sent()[-1], (OWNER, text))
+        self.assertTrue(self.api.sent()[-2][1].startswith("↪️ Sent here: email approval chat"))
+        messages = [p for method, p in self.api.calls if method == "sendMessage"]
+        self.assertNotIn("reply_markup", messages[-2])
+        self.assertIn("reply_markup", messages[-1])
+
+    def test_refused_private_outcome_keeps_the_existing_trace(self):
+        trace_id = "t_0123456789abcdef"
+        req = {"chat": STRANGERS, "text": "Private approval result", "trace_id": trace_id}
+        for result in ({"ok": False}, HTTPError("https://example.invalid", 403, "Forbidden", {}, None)):
+            with self.subTest(result=result), mock.patch.object(ea.activity, "record") as record, \
+                    mock.patch("builtins.print") as output, mock.patch.object(h, "telegram_send") as send:
+                if isinstance(result, HTTPError):
+                    send.side_effect = result
+                    with self.assertRaises(HTTPError):
+                        ea.handle_notice(req)
+                else:
+                    send.return_value = result
+                    self.assertEqual(ea.handle_notice(req), {"ok": False})
+                self.assertEqual(json.loads(output.call_args.args[0]), {
+                    "type": "action", "action": "approval.fallback", "trace_id": trace_id, "kind": "email",
+                    "outcome": "error", "reason": "owner_absent",
+                })
+                self.assertEqual(record.call_args.kwargs["details"]["trace_id"], trace_id)
+                self.assertIsNone(record.call_args.kwargs["details"]["sent_to"])
 
     def test_unknown_chat_or_owner_not_a_member_falls_back_quietly(self):
         for asked in (-999, STRANGERS):
@@ -185,7 +227,9 @@ class CalendarRoutingTest(RequestBase):
     def test_group_with_others_gets_only_a_notice(self):
         rid, rh, preview = self.propose_from(SHARED)
         (c1, shown), (c2, note) = self.api.sent()
-        self.assertEqual((c1, shown), (OWNER, preview))
+        self.assertEqual(c1, OWNER)
+        self.assertEqual(shown, preview + "\n↪️ Sent here: calendar approval chat is not usable (cannot post); "
+                         "Make your next request in the group with just you and the bot.")
         self.assertEqual(c2, SHARED)
         self.assertEqual(note, ea.MOVED_NOTICE)
         for secret in ("Haircut", rid, rh, "calendar"):

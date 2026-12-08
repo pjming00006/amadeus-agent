@@ -1314,6 +1314,7 @@ def handle_scheduled(event_task):
         send_to_bridge({
             "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
             "task": {"id": task["id"], "agent": task.get("agent"), "account": account,
+                     **({"chat_title": task["chat_title"]} if task.get("chat_title") else {}),
                      **({"account_source": task["account_source"]} if task.get("account_source") else {}),
                      **({"preferences": preferences} if preferences else {}),
                      "summary": task.get("summary"), "kind": task.get("kind") or "task",
