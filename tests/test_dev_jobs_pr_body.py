@@ -5,6 +5,7 @@ import unittest
 import support  # noqa: F401  (sys.path, no __pycache__ in host/)
 from support import FakeGitHub
 from devjobs import dev_jobs as dj  # noqa: E402
+from devjobs.dev_job_pr import add_followups  # noqa: E402
 
 JOB = {"id": "abc123", "task": "Make the thing do X."}
 GOOD = ("## Why\nX was missing.\n\n## What\n- host/lib/x.py: does X\n\n"
@@ -47,6 +48,17 @@ class PrBodyTest(unittest.TestCase):
         self.assertNotIn("didn't use the PR body format", body)
         self.assertIn("<details><summary>Task (dev job abc123)</summary>\n\nMake the thing do X.\n\n</details>", body)
         self.assertTrue(body.endswith(dj.PR_FOOTER))
+
+    def test_followups_append_and_replace_without_changing_the_pr_body(self):
+        body = dj.pr_body(GOOD, JOB)
+        finding = {"file": "some/path.py", "line": 7, "issue": "Part one.\nPart two."}
+        updated = add_followups(body, [finding])
+        self.assertTrue(updated.startswith(body + "\n\n## Follow-ups\n"))
+        self.assertTrue(updated.endswith("\n- some/path.py:7: Part one. Part two."))
+        self.assertEqual(dj.extract_pr_body(updated), GOOD)
+        self.assertEqual(add_followups(updated, [finding]), updated)
+        self.assertEqual(add_followups(updated, [finding], keep_existing=True), updated)
+        self.assertEqual(add_followups(updated, []), body)
 
     def test_preamble_dropped(self):
         body = dj.pr_body("Done! Here's the PR body:\n\n" + GOOD, JOB)

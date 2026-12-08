@@ -18,6 +18,7 @@ import re
 PR_SECTIONS = ("Why", "What", "Validation", "Deployment")
 TASK_BLOCK_START = "<details><summary>Task (dev job "
 PR_FOOTER = "Opened by the remote-agent dev job runner. A reviewer agent posts its reviews below."
+FOLLOWUPS_SECTION = "\n\n## Follow-ups\n\n<!-- remote-agent review follow-ups -->\n"
 
 
 def _heading_re(name):
@@ -41,7 +42,7 @@ def extract_pr_body(text):
     starts = [m.start() for m in _heading_re("Why").finditer(text or "")]
     if not starts:
         return None
-    body = text[starts[-1]:].strip()
+    body = text[starts[-1]:].partition(FOLLOWUPS_SECTION)[0].strip()
     # A body read back from a PR the runner wrote: drop its task block and footer (pr_body adds them again).
     extras = body.find(TASK_BLOCK_START)
     if extras != -1:
@@ -72,6 +73,10 @@ VERDICTS = ("approve", "changes")
 FINAL, EARLIER, REASK = "final message", "earlier message", "re-ask"
 
 
+def blocking_findings(result):
+    return [f for f in result["findings"] if f.get("severity") not in ("minor", "followup")]
+
+
 def verdict_block(text):
     """The last fenced ```json block in text with a verdict of VERDICTS, parsed; None when there is none."""
     for raw in reversed(re.findall(r"```json\s*(\{.*?\})\s*```", text or "", re.S)):
@@ -85,8 +90,11 @@ def verdict_block(text):
         if verdict not in VERDICTS:
             continue
         findings = r.get("findings") if isinstance(r.get("findings"), list) else []
-        return {"verdict": verdict, "summary": str(r.get("summary") or ""),
-                "findings": [f for f in findings if isinstance(f, dict)]}
+        result = {"verdict": verdict, "summary": str(r.get("summary") or ""),
+                  "findings": [f for f in findings if isinstance(f, dict)]}
+        if result["findings"]:
+            result["verdict"] = "changes" if blocking_findings(result) else "approve"
+        return result
     return None
 
 
@@ -108,13 +116,29 @@ def find_review(final, texts=()):
     return parse_review(final), None
 
 
-def format_findings(result):
-    out = [f"Reviewer summary: {result['summary']}", ""]
-    for i, f in enumerate(result["findings"], 1):
-        loc = f.get("file") or "?"
-        if f.get("line"):
-            loc += f":{f['line']}"
-        out.append(f"{i}. [{f.get('severity', '?')}] {loc}: {f.get('issue', '')}")
+def finding_location(finding):
+    file, line = finding.get("file") or "?", finding.get("line")
+    return f"{file}:{line}" if line else file
+
+
+def format_findings(result, *, blocking_only=False):
+    findings = blocking_findings(result) if blocking_only else result["findings"]
+    out = [f"Reviewer summary: {result['summary']}", ""] if findings == result["findings"] else []
+    for i, f in enumerate(findings, 1):
+        out.append(f"{i}. [{f.get('severity', '?')}] {finding_location(f)}: {f.get('issue', '')}")
         if f.get("fix"):
             out.append(f"   Suggested fix: {f['fix']}")
     return "\n".join(out)
+
+
+def add_followups(body, findings, *, keep_existing=False):
+    """Replace the runner's final section, or retain it when reviewing only a merge resolution."""
+    body, _, previous = body.partition(FOLLOWUPS_SECTION)
+    lines = previous.splitlines() if keep_existing else []
+    for finding in findings:
+        issue = f"{finding_location(finding)}: {finding.get('issue', '')}"
+        lines.append("- " + " ".join(issue.split()))
+    lines = list(dict.fromkeys(lines))
+    if lines:
+        return body.rstrip() + FOLLOWUPS_SECTION + "\n".join(lines)
+    return body
