@@ -98,8 +98,10 @@ Claude's rate-limit and auth status events can accompany a terminal rejection. T
 replay on their own. Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
 `turn.failed` event. A 503 needs explicit capacity or pre-call rejection evidence for unattended replay.
 Stderr alone, an incomplete stream, timeouts and task failures stop the route.
-Before replaying scheduled work, the dispatcher checks the activity log for a cancellation of that task.
-An unavailable log stops replay. The running attempt can still finish.
+For scheduled work, the dispatcher checks for a durable cancellation record after a retryable failure
+and again after the next route's preflight, before sending its prompt. An unavailable read stops replay.
+The cancellation handler confirms success only after storing that record. An attempt already running can
+still finish.
 [Claude CLI event types](https://code.claude.com/docs/en/agent-sdk/typescript),
 [Codex 0.173.0 error formats](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs)
 

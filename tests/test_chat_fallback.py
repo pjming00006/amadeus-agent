@@ -23,7 +23,7 @@ import task_alerts
 from support import ROOT, FakeTelegram
 
 support.stub_boto3()
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_turn, telegram_bridge as tb  # noqa: E402
 from chat.chat_turn import set_current_turn  # noqa: E402
 from tracing import tracing  # noqa: E402
 
@@ -977,7 +977,8 @@ class UnattendedReplayTest(unittest.TestCase):
     chain = ["claude-alt", "claude-main", "codex-alt"]
     trace_id = "t_0123456789abcdef"
 
-    def execute(self, replies, *, saved=None, rules=None, chain=None, during_attempt=None):
+    def execute(self, replies, *, saved=None, rules=None, chain=None, during_attempt=None,
+                login_check=None, before_turn=None, prompts=None):
         task = {"id": "t1234", "account": "alt", "account_source": "inherited"} | (saved or {})
         msg = {"chat_id": 1, "user_id": USER, "text": "Private task prompt", "trace_id": self.trace_id}
         state = {"chain": chain or self.chain, "rules": rules or {}}
@@ -992,10 +993,14 @@ class UnattendedReplayTest(unittest.TestCase):
             response = replies[agent, account]
             if isinstance(response, OSError):
                 raise response
-            return types.SimpleNamespace(returncode=response[0], response=response,
+            return types.SimpleNamespace(returncode=response[0] if response else None, response=response,
                                          env={key: value for key, value in env.items() if value is not None})
 
-        def collect(proc, _prompt, turn, *_):
+        def collect(proc, prompt, turn, *_):
+            if not prompt:
+                return "", "", False
+            if prompts is not None:
+                prompts.append(calls[-1])
             _, snippet, stream, stderr, timed_out = proc.response
             if turn is not None:
                 turn.aborted = True
@@ -1005,11 +1010,13 @@ class UnattendedReplayTest(unittest.TestCase):
             return json.dumps(parsed) if parsed else "", stderr, timed_out
 
         with mock.patch.object(tb.job_routes, "load", return_value=state), \
-                mock.patch.object(tb.accounts, "logged_in", return_value=True), \
+                mock.patch.object(tb.accounts, "logged_in", side_effect=login_check, return_value=True), \
                 mock.patch.object(tb.accounts, "start_chat", side_effect=start), \
-                mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(tb.gpu_wake, "before_turn", side_effect=before_turn, return_value=None), \
                 mock.patch.object(tb, "instructions", return_value=""), \
                 mock.patch.object(tb, "collect", side_effect=collect), \
+                mock.patch.object(chat_turn, "collect", side_effect=collect), \
+                mock.patch.object(chat_turn, "kill_group"), \
                 mock.patch.object(tb.turn_record, "kill_strays"), \
                 mock.patch.object(task_alerts.Run, "failed") as failed, \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
@@ -1192,12 +1199,113 @@ class UnattendedReplayTest(unittest.TestCase):
     def test_cancellation_read_failure_stops_replay_and_preserves_limit_notice(self):
         decisions = tb.chat_decisions
         bridge = types.SimpleNamespace(activity_bucket="activity-bucket")
-        with mock.patch.object(decisions, "_bridge", [bridge]), \
-                mock.patch.object(decisions, "s3_client", side_effect=OSError("private diagnostics")):
-            calls, events, notices, failures = self.execute({("claude", "alt"): self.claude()})
-        self.assertEqual(calls, [("claude", "alt")])
-        self.assertEqual(self.decisions(events), [(1, "claude-alt", "limited", "cancellation_unverified")])
-        self.assertEqual((len(notices), failures), (1, 1))
+        s3 = mock.Mock()
+        s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+        error = OSError("private diagnostics")
+        for reads, expected in (
+            ([error], [(1, "claude-alt", "limited", "cancellation_unverified")]),
+            ([s3, error], [(1, "claude-alt", "retry", "quota"),
+                           (2, "claude-main", "refused", "cancellation_unverified")]),
+        ):
+            with self.subTest(reads=reads):
+                prompts = []
+                with mock.patch.object(decisions, "_bridge", [bridge]), \
+                        mock.patch.object(decisions, "s3_client", side_effect=reads):
+                    _, events, notices, failures = self.execute(
+                        {("claude", "alt"): self.claude(), ("claude", "main"): None}, prompts=prompts)
+                self.assertEqual(prompts, [("claude", "alt")])
+                self.assertEqual(self.decisions(events), expected)
+                self.assertEqual((len(notices), failures), (1, 1))
+                self.assertIn("claude (alt)", notices[0])
+
+    def test_cancel_after_retry_decision_during_login_or_gpu_preflight(self):
+        from test_wake_bot_tasks import FakeScheduler, tasks
+
+        for during in ("login", "gpu"):
+            with self.subTest(during=during):
+                scheduler = FakeScheduler()
+                scheduler.create_schedule(Name="t1234", Target={"Input": '{"scheduled_task":{"id":"t1234"}}'})
+                objects = {}
+                checked = False
+                activity = tasks.activity
+                decisions = tb.chat_decisions
+                bridge = types.SimpleNamespace(activity_bucket="activity-bucket")
+
+                def cancel():
+                    self.assertIn("Task cancelled", tasks.handle_command("cancel", "/cancel t1234", 1, USER))
+
+                def logged_in(agent, account, *_args, **_kwargs):
+                    if during == "login" and (agent, account) == ("claude", "main"):
+                        cancel()
+                    return True
+
+                def warm_up(_root, _agent, _tg, _chat, _trace, _extra):
+                    if during == "gpu" and checked:
+                        cancel()
+
+                def paginate(Bucket, Prefix, StartAfter):
+                    nonlocal checked
+                    self.assertEqual(Bucket, bridge.activity_bucket)
+                    checked = True
+                    keys = [{"Key": key} for key in objects if key.startswith(Prefix) and key > StartAfter]
+                    return [{"Contents": keys}]
+
+                s3 = types.SimpleNamespace(get_paginator=lambda _: types.SimpleNamespace(paginate=paginate))
+                prompts = []
+                with mock.patch.object(tasks, "sched", scheduler), \
+                        mock.patch.object(activity, "push"), \
+                        mock.patch.object(activity, "write", side_effect=lambda ev: objects.update(
+                            {activity.event_key(ev): ev})), \
+                        mock.patch.object(decisions, "_bridge", [bridge]), \
+                        mock.patch.object(decisions, "s3_client", return_value=s3):
+                    calls, events, notices, failures = self.execute(
+                        {("claude", "alt"): self.claude(), ("claude", "main"): None},
+                        login_check=logged_in, before_turn=warm_up, prompts=prompts)
+                self.assertEqual(calls, [("claude", "alt"), ("claude", "main")])
+                self.assertEqual(prompts, [("claude", "alt")])
+                self.assertEqual(self.decisions(events), [(1, "claude-alt", "retry", "quota"),
+                                                          (2, "claude-main", "aborted", "cancelled")])
+                self.assertEqual((notices, failures), ([], 0))
+
+    def test_failed_cancel_write_never_acknowledges_cancellation_even_with_healthy_read(self):
+        from test_wake_bot_tasks import FakeScheduler, tasks
+
+        scheduler = FakeScheduler()
+        scheduler.create_schedule(Name="t1234", Target={"Input": '{"scheduled_task":{"id":"t1234"}}'})
+        activity = tasks.activity
+        decisions = tb.chat_decisions
+        bridge = types.SimpleNamespace(activity_bucket="activity-bucket")
+
+        def write(event):
+            if event["outcome"] == "cancelled":
+                raise OSError("storage unavailable")
+
+        paginator = mock.Mock()
+        paginator.paginate.return_value = [{"Contents": []}]
+        s3 = mock.Mock()
+        s3.get_paginator.return_value = paginator
+
+        def cancel():
+            if "t1234" not in scheduler.schedules:
+                return
+            response = tasks.handle_command("cancel", "/cancel t1234", 1, USER)
+            self.assertIn("Cancellation unverified", response)
+            self.assertNotIn("Task cancelled", response)
+
+        with mock.patch.object(tasks, "sched", scheduler), \
+                mock.patch.object(activity, "push") as push, \
+                mock.patch.object(activity, "write", side_effect=write), \
+                mock.patch.object(decisions, "_bridge", [bridge]), \
+                mock.patch.object(decisions, "s3_client", return_value=s3):
+            calls, events, _, _ = self.execute({
+                ("claude", "alt"): self.claude(),
+                ("claude", "main"): self.claude(rc=0, terminal=CLAUDE_LIMIT | {
+                    "is_error": False, "result": "NO_UPDATE"}),
+            }, during_attempt=cancel)
+        paginator.paginate.assert_called()
+        self.assertEqual(calls, [("claude", "alt"), ("claude", "main")])
+        self.assertEqual(self.decisions(events)[0], (1, "claude-alt", "retry", "quota"))
+        self.assertEqual([call.args[0]["outcome"] for call in push.call_args_list], ["failed"])
 
 
 if __name__ == "__main__":
