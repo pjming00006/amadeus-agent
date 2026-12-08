@@ -269,7 +269,7 @@ def hidden_dirs(repo=REPO):
     # Each one emptied in place (not its parent), so paths the repo's tests look for still exist, as on the host.
     opt = sorted(str(d) for d in pathlib.Path("/opt").glob("*") if d.is_dir())
     return [pathlib.Path.home(), "/srv/agent", "/home", "/root", *opt, "/usr/local/bin", "/usr/local/sbin",
-            "/usr/local/lib/remote-agent", "/etc/remote-agent", "/run/user", "/tmp", "/var/tmp",
+            "/usr/local/lib/remote-agent", "/etc/remote-agent", *evalbox.HOST_CONTROL_DIRS,
             pathlib.Path(repo).resolve()]
 
 

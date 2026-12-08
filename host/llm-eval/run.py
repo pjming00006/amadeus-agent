@@ -694,9 +694,9 @@ def detached_args(values):
                               stop_gpu=False, judge=None, gateway_traces=None)
 
 
-def detached_now():
-    tz = host_config.owner_tz_name()
-    return datetime.datetime.now(host_config.zone(tz)).isoformat(timespec="seconds")
+def detached_now(timezone):
+    tz = host_config.zone(timezone) if timezone else None
+    return datetime.datetime.now(datetime.UTC).astimezone(tz).isoformat(timespec="seconds")
 
 
 def detached_trace(action, outcome, reason=None, trace_id=None, **meta):
@@ -763,7 +763,9 @@ def cmd_detached_worker():
             os.dup2(log.fileno(), sys.stdout.fileno())
             os.dup2(log.fileno(), sys.stderr.fileno())
         args = detached_args(values)
-        host_config.write_json(status_file, dict(status, status="running", started_at=detached_now()), indent=2)
+        timezone = host_config.owner_tz_name()
+        host_config.write_json(status_file, dict(status, status="running", timezone=timezone,
+                                                 started_at=detached_now(timezone)), indent=2)
     except (OSError, ValueError, KeyError, TypeError, SystemExit) as exc:
         detached_trace("start", "error", "invalid_request", trace_id)
         print(f"run.py: Could not start the eval. {exc}", file=sys.stderr)
@@ -789,8 +791,9 @@ def cmd_detached_finish():
         report_path = run_dir / "report.md"
         report = str(report_path) if report_path.is_file() else None
         done = result == "success" and code == 0 and report is not None
+        ended_at = detached_now(status.get("timezone"))
         host_config.write_json(status_file, dict(status, status="done" if done else "failed",
-                                                 ended_at=detached_now(), exit_code=code, report=report), indent=2)
+                                                 ended_at=ended_at, exit_code=code, report=report), indent=2)
         reason = None if done else "timeout" if result == "timeout" else "run_failed"
         detached_trace("finish", "ok" if done else "error", reason, trace_id, exit_code=code)
     except FileNotFoundError:
