@@ -79,7 +79,7 @@ from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, 
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.telegram_format import notice
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
-from devjobs.dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
+from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
                         has_pr_sections, parse_review, pr_body)
 # Review turns: the verdict from the whole turn or one re-ask, posted on the PR.
 from devjobs.dev_job_review import ReviewSteps, format_review  # noqa: F401
@@ -561,6 +561,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
         is and how to see it (plus the commits and diffstat so far), the previous PR description and
         the reviewer's blocking findings."""
+        description = extract_pr_body(summary) or (summary or "").partition(FOLLOWUPS_SECTION)[0]
+
         def inline(*args):
             out = git(dev_dir, *args, check=False)
             if len(out) > FIX_CONTEXT_CHARS:
@@ -576,7 +578,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             f"`git diff {base_ref}...HEAD`, and read the files involved.\n\n"
             f"Commits so far (git log --oneline {base_ref}..HEAD):\n{inline('log', '--oneline', f'{base_ref}..HEAD')}\n\n"
             f"Files changed (git diff --stat {base_ref}...HEAD):\n{inline('diff', '--stat', f'{base_ref}...HEAD')}\n\n"
-            f"PR description from the previous round:\n{extract_pr_body(summary) or summary}\n\n"
+            f"PR description from the previous round:\n{description}\n\n"
             f"The reviewer's blocking findings (review round {rnd}):\n"
             f"{format_findings(result, blocking_only=True)}\n\n"
             "Fix what you agree with, commit on this branch, and say briefly what you changed and what you "
@@ -717,20 +719,23 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             "timeout", "limited", "pr_lookup", "pr_creation", "review_publication", "pr_closed",
             "pr_head_changed", "pr_base_mismatch",
         ) else "job_failed"
-        finish_job(job, "failed", "error", reason, error=str(e)[:2000])
+        followups = runner.publish_followups()
+        finish_job(job, "failed", "error", reason, error=str(e)[:2000], followups=followups)
+        followups_detail = dev_job_cards.followups_line(job)
         job_failures.report(job, runner.note)  # the bridge's investigation turn
         if salvaged:
             runner.tell("failed", ("Reason", str(e)[:1500]), ("Salvaged", salvaged),
-                        ("Link", job.get("pr_url") or job.get("compare_url")),
+                        ("Link", job.get("pr_url") or job.get("compare_url")), followups_detail,
                         f"To finish it, ask for a dev job that continues it ({continue_hint(job)}).", emoji="❌", terminal=True)
         elif getattr(e, "reason", None) in ("pr_lookup", "pr_creation", "review_publication"):
             runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url") or job.get("compare_url")),
-                        ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌", terminal=True)
+                        followups_detail, ("Retry", continue_hint(job)), "Check GitHub access before retrying.",
+                        emoji="❌", terminal=True)
         elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed", "pr_base_mismatch"):
-            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")),
+            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")), followups_detail,
                         ("Retry", continue_hint(job) if e.reason != "pr_closed" else None), emoji="❌", terminal=True)
         else:
-            runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌", terminal=True)
+            runner.tell("failed", ("Reason", str(e)[:1500]), followups_detail, emoji="❌", terminal=True)
     else:
         if continuation_id:
             job.pop("checkpoint", None)

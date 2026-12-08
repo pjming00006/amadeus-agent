@@ -286,6 +286,29 @@ class VerdictTest(JobTest):
         self.assertIn("Check the previous fixes and changed code with `git diff ", self.calls[3][0])
         self.assertIn("## Follow-ups", self.gh.bodies()[-1][1])
 
+    def test_fix_turn_usage_limit_publishes_followups_on_the_reviewed_head(self):
+        mixed = review_reply(FOLLOWUP, {"severity": "major", "issue": "Loop count is off."})
+        self.steps = [self.dev(), mixed, LIMITED]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["followups"]), ("failed", 1))
+        self.assertIn("usage limit", job["error"])
+        self.assertIn("Nothing new to push.", self.gh.comments()[-1])
+        ((number, body),) = self.gh.bodies()
+        self.assertEqual(number, 7)
+        self.assertTrue(body.endswith("- f.txt:1: A late webhook could be missed."))
+        self.assertIn("Follow-ups: 1", self.telegram_failure())
+        self.assert_actions(job, "update_pr_body", ("ok", None, {"stage": "followups", "pr": 7}))
+
+    def test_fix_turn_usage_limit_keeps_followups_off_an_unreviewed_head(self):
+        mixed = review_reply(FOLLOWUP, {"severity": "major", "issue": "Loop count is off."})
+        self.steps = [self.dev(), mixed, [self.commit("partial fix"), LIMITED]]
+        job = self.run_job()
+        self.assertEqual(self.origin_log(job["branch"])[0], "partial fix")
+        ((_, body),) = self.gh.bodies()
+        self.assertNotIn("## Follow-ups", body)
+        self.assert_actions(job, "update_pr_body", ("ok", None, {"stage": "salvage", "pr": 7}),
+                            ("refused", "pr_changed", {"stage": "followups", "pr": 7}))
+
     def test_verdict_only_in_an_earlier_message(self):
         # Job 13h31h: the block, then a wait on a backgrounded make validate, then a final message without one.
         final = "`make validate` finished with exit code 0."
