@@ -47,7 +47,7 @@ class TestRunnerTest(unittest.TestCase):
             import unittest
             class Cases(unittest.TestCase):
                 def test_pass(self):
-                    print("private stdout")
+                    print("private stdout", end="")
         """)
         run = self.run_command(sys.executable, "-m", "scripts.test_runner")
         self.assertEqual(run.returncode, 0, run.stdout)
@@ -106,7 +106,7 @@ class TestRunnerTest(unittest.TestCase):
         self.assertEqual(run.returncode, 1, run.stdout)
         self.assertEqual(run.returncode, baseline.returncode)
         report, summary = self.read_report(run.stdout)
-        console = run.stdout.rsplit(PREFIX, 1)[0]
+        console = run.stdout.rsplit(PREFIX, 1)[0].removesuffix("\n")
         self.assertEqual(
             [line for line in console.splitlines() if not line.startswith("Ran ")],
             [line for line in baseline.stdout.splitlines() if not line.startswith("Ran ")],
@@ -176,3 +176,32 @@ class TestRunnerTest(unittest.TestCase):
         report, summary = self.read_report(run.stdout)
         self.assertEqual(summary["ran"], 2)
         self.assertEqual(set(report["durations"]), {"test_one.Cases.test_from_file", "test_two.Cases.test_from_name"})
+
+    def test_make_t_selects_module_and_test_id_patterns(self):
+        self.write_module("test_one", """
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_first(self):
+                    pass
+                def test_second(self):
+                    pass
+                def test_unselected(self):
+                    self.fail()
+        """)
+        self.write_module("test_two", """
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_from_module(self):
+                    pass
+        """)
+        self.write_module("test_three", 'raise RuntimeError("unselected module imported")')
+        run = self.run_command(
+            "make", "--no-print-directory", "-f", str(ROOT / "Makefile"), "test",
+            f"VENV={sys.prefix}", "TF_PLUGIN_CACHE_DIR=", "T=test_one.Cases.test_[fs]* test_tw?",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout)
+        report, summary = self.read_report(run.stdout)
+        self.assertEqual(summary["ran"], 3)
+        self.assertEqual(set(report["durations"]), {
+            "test_one.Cases.test_first", "test_one.Cases.test_second", "test_two.Cases.test_from_module",
+        })

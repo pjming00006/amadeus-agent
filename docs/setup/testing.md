@@ -2,10 +2,13 @@
 
 Run `make dev` once to install the pinned tools. Use `make test` for the offline Python suite.
 To run only the tests you need while editing, pass one or more paths, modules, classes, or methods.
+Use shell-style wildcards (`*`, `?`, or `[abc]`) to match a top-level test module name or a full dotted test ID.
+Quote the `T` value so the shell passes the patterns to the runner.
 
 ```bash
 make test T=tests/test_mail_turns.py
 make test T="test_mail_turns.SpoolTest test_telegram_bridge.ConcurrencyTest.test_cap_holds_with_three_chats"
+make test T='test_mail_turns.SpoolTest.test_*'
 ```
 
 Run `make validate` before committing or handing off for review. It checks Terraform, shell scripts,
