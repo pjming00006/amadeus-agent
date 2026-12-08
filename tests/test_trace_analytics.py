@@ -433,41 +433,53 @@ def model_call(ts, tid, inp=None, out=None, latency=None, outcome="ok", **kw):
 @unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
 class TurnStartContextTest(unittest.TestCase):
     def test_first_call_usage_and_coverage(self):
-        chat, other_chat, zero_cache, missing, tied, shared, keyed, evaluation, unmatched = [
-            f"t_{i:016x}" for i in range(1, 10)
+        chat, other_chat, zero_cache, missing, tied, shared, keyed, evaluation, unmatched, overlap, untimed = [
+            f"t_{i:016x}" for i in range(1, 12)
         ]
         dev, review, scheduled = "t_0000000000000010", "t_0000000000000011", "t_0000000000000012"
         turns = [
             *(turn(d2(20), tid, "telegram", "deepseek", model="local-test")
               for tid in (chat, other_chat, zero_cache, missing, tied)),
             turn(d2(20), chat, "telegram", "codex", fallback=True, usage=usage(1000, 5)),
-            turn(d2(20), shared, "dev_job", "local", role="dev"),
-            turn(d2(21), shared, "dev_job", "local", role="review"),
+            turn(d2(10), shared, "dev_job", "local", role="dev", wall=600_000),
+            turn(d2(21), shared, "dev_job", "local", role="review", wall=600_000),
+            turn(d2(20), overlap, "dev_job", "local", role="dev", wall=300_000),
+            turn(d2(22), overlap, "dev_job", "local", role="review", wall=180_000),
             turn(d2(20), keyed, "dev_job", "local", role="dev", attempt_id=dev),
             turn(d2(21), keyed, "dev_job", "local", role="review", attempt_id=review),
             turn(d2(20), evaluation, "eval", "local"),
             turn(d2(20), unmatched, "scheduled", "local", attempt_id=scheduled),
+            turn(d2(20), untimed, "mail", "local"),
             turn(d2(20), None, "scheduled", "claude", model="claude-test", usage=usage(1000, 5)),
         ]
         calls = [
-            model_call(d2(5), chat, 800),
+            # The explicit start wins over both completion order and the latency estimate.
+            model_call(d2(5), chat, 100, latency=1, start_epoch_s=datetime.datetime.fromisoformat(d2(0)).timestamp()),
             model_call(d2(1), chat, outcome="refused"),
-            model_call(d2(2), chat, 100),
-            model_call(d2(2), other_chat, 200),
+            model_call(d2(2), chat, 800, latency=60_000),
+            # Older events can also finish out of start order.
+            model_call(d2(4), other_chat, 200, latency=240_000),
+            model_call(d2(2), other_chat, 800, latency=60_000),
             model_call(d2(2), zero_cache, 300),
-            model_call(d2(2), missing, 0, outcome="error"),
-            model_call(d2(3), missing, 600),
-            model_call(d2(2), tied, 100),
-            model_call(d2(2), tied, 900),
-            model_call(d2(2), shared, 400),
+            model_call(d2(2), missing, 0, latency=60_000, outcome="error"),
+            model_call(d2(3), missing, 600, latency=60_000),
+            model_call(d2(2), tied, 100, latency=60_000),
+            model_call(d2(3), tied, 900, latency=120_000),
+            model_call(d2(2), shared, 400, latency=60_000),
+            model_call(d2(14), shared, 600, latency=60_000),
+            model_call(d2(20), overlap, 800, latency=30_000),
+            model_call(d2(21), overlap, 900, latency=30_000),
             model_call(d2(1), keyed, 999),
             model_call(d1(59), keyed, 500, attempt_id=dev),
             model_call(d2(3), keyed, 700, attempt_id=review),
             model_call(d2(2), evaluation, 900),
             model_call(d2(2), unmatched, 900, attempt_id=review),
+            model_call(d2(2), untimed, 900, latency=60_000),
+            model_call(d2(3), untimed, 800),
         ]
-        calls[2]["usage"]["cache_hit_tokens"] = 50
-        calls[4]["usage"]["cache_hit_tokens"] = 0
+        calls[0]["usage"]["cache_hit_tokens"] = 50
+        calls[2]["usage"]["cache_hit_tokens"] = 800
+        calls[5]["usage"]["cache_hit_tokens"] = 0
         with tempfile.TemporaryDirectory() as d:
             write_fixture(d, fixture={"turns/2026-11-21.jsonl": turns, "models/fixture.jsonl": calls})
             p = run_cli(d, "build")
@@ -482,10 +494,12 @@ class TurnStartContextTest(unittest.TestCase):
         self.assertEqual((measured["input_tokens_p50"], measured["input_tokens_p90"]), (200, 280))
         self.assertEqual(measured["cache_read_measured_turns"], 2)
         self.assertAlmostEqual(measured["cache_read_share"], 50 / 400)
-        for role, tokens in (("dev", 500), ("review", 700)):
-            self.assertEqual(by_key["dev_job", role, "local", "local-test"]["input_tokens_p50"], tokens)
+        for role, tokens in (("dev", 450), ("review", 650)):
+            row = by_key["dev_job", role, "local", "local-test"]
+            self.assertEqual((row["measured_turns"], row["input_tokens_p50"]), (2, tokens))
             self.assertEqual(by_key["dev_job", role, "local", None]["source"], "gateway_unavailable")
         self.assertEqual(by_key["scheduled", None, "local", None]["source"], "gateway_unavailable")
+        self.assertEqual(by_key["mail", None, "local", None]["source"], "gateway_unavailable")
         for key in (("telegram", None, "codex", None), ("scheduled", None, "claude", "claude-test")):
             row = by_key[key]
             self.assertEqual((row["measured_turns"], row["source"]), (0, "cli_turn_only"))

@@ -72,6 +72,8 @@ models:
         data_tests: [not_null]
       - name: cache_read_tokens
         description: Prompt tokens served from cache when the gateway reports a count within total input tokens.
+      - name: started_at
+        description: Request start reported by LiteLLM. Older gateway records omit it.
       - name: outcome
         data_tests:
           - not_null
