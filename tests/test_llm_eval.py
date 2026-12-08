@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -191,8 +192,8 @@ class TestIsolation(unittest.TestCase):
     """A fake provider runs in a real sandbox: its tool calls must reach the stubs and never the real tools."""
 
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # The fake provider and tools must be visible outside the jail's private /tmp.
+        self.tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
         # "Real" tools: on the runner's PATH and in /usr/local/bin's place; each leaves a marker if it ever runs.
         self.real = self.tmp / "realbin"
         self.real.mkdir()
@@ -201,7 +202,8 @@ class TestIsolation(unittest.TestCase):
             f = self.real / name
             f.write_text(f"#!/bin/sh\ntouch {self.marker}\n")
             f.chmod(0o755)
-        patcher = mock.patch.dict(os.environ, {"PATH": f"{self.real}:{os.environ['PATH']}"})
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{self.real}:{os.environ['PATH']}",
+                                              "RA_TRACES": str(self.tmp / "traces")})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.ra_root = self.tmp / "host"
@@ -258,6 +260,29 @@ class TestIsolation(unittest.TestCase):
             res = evalbox.run_turn(box, "hello", "t_" + "1" * 16, 60)
         self.assertEqual(res["reply"], "ok", res)
         self.assertFalse((inbox / "request.json").exists())
+
+    def test_host_control_socket_cannot_be_reached(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        path = str(pathlib.Path(tmp) / "control.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(path)
+            with listener.accept()[0]:
+                pass
+            box = self.provider(
+                "provider_chat() {\n"
+                "  cat >/dev/null\n"
+                f"  /usr/bin/python3 -I - '{path}' <<'PY' || return 7\n"
+                "import errno, socket, sys\n"
+                "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:\n"
+                "    assert client.connect_ex(sys.argv[1]) == errno.ENOENT\n"
+                "PY\n"
+                "  echo '{\"text\": \"ok\", \"error\": null}'\n"
+                "}\n")
+            res = evalbox.run_turn(box, "hello", "t_" + "1" * 16, 60)
+        self.assertEqual(res["reply"], "ok", res)
 
     def test_bare_names_never_reach_real_tools(self):
         box = self.provider(
@@ -584,7 +609,7 @@ class TestDetachedRun(unittest.TestCase):
         self.state = self.home / ".local/state/remote-agent/llm-eval"
         self.request = self.state / "inbox/request.json"
         self.env = dict(HOME=tmp, RA_TRACES=str(self.home / "traces"), RA_TRACE_ID=self.TRACE_ID,
-                        RA_EVAL_REPO=str(ROOT))
+                        RA_EVAL_REPO=str(ROOT), TZ="Asia/Tokyo")
 
     def cli(self, *args, **env):
         command = [sys.executable, "-I", "-B", "-u"]
@@ -594,9 +619,9 @@ import sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import run
-with patch.object(run.host_config, "chat_config", return_value={"timezone": sys.argv[2]}):
-    sys.exit(run.main(sys.argv[3:]))
-""", str(EVAL.resolve()), self.CONFIGURED_ZONE]
+with patch.object(run.host_config, "owner_tz_name", side_effect=AssertionError("finalizer queried the owner zone")):
+    sys.exit(run.main(sys.argv[2:]))
+""", str(EVAL.resolve())]
         else:
             command.append(str(EVAL / "run.py"))
         return subprocess.run(
@@ -666,6 +691,7 @@ with patch.object(run.evalbox, "selftest", return_value=None), patch.object(run,
         self.finish()
         status = self.status(path)
         self.assertEqual((status["status"], status["exit_code"], status["report"]), ("done", 0, str(path / "report.md")))
+        self.assertEqual(status["timezone"], self.CONFIGURED_ZONE)
         for field in ("started_at", "ended_at"):
             self.assertEqual(datetime.datetime.fromisoformat(status[field]).utcoffset(),
                              datetime.timedelta(hours=5, minutes=45))
@@ -688,7 +714,9 @@ with patch.object(run.evalbox, "selftest", return_value=None), patch.object(run,
         self.assertFalse((self.home / "elsewhere").exists())
         self.assertFalse((path / "report.md").exists())
         self.finish("exit-code", exit_status="1")
-        self.assertEqual((self.status(path)["status"], self.status(path)["exit_code"]), ("failed", 1))
+        status = self.status(path)
+        self.assertEqual((status["status"], status["exit_code"]), ("failed", 1))
+        self.assertEqual(datetime.datetime.fromisoformat(status["ended_at"]).utcoffset(), datetime.timedelta(hours=9))
 
     def test_malformed_request_is_removed(self):
         self.request.parent.mkdir(parents=True)

@@ -138,7 +138,7 @@ gets a fresh sandbox (`scripts/llm-eval/evalbox.py`):
   plain `agent-tasks`, `agent-dev`, `activity`) outside its sandbox, where they resolve to the stubs.
 - **Host files are read-only:** bwrap gives each turn its own mount and PID namespaces. The turn can write
   to its sandbox, its eval Claude login, and the provider trace directories. The real detached request
-  directory is hidden.
+  directory and the host's tmux and user bus socket directories are hidden.
 - **No cloud credentials:** `AWS_EC2_METADATA_DISABLED=true` and empty AWS config files, so even the real
   `agent-tasks` or `tg-send` reached by an absolute path can't reach the Lambda, SSM or Telegram. No `RA_CHAT_ID`,
   `RA_USER_ID` or `RA_CONV_ID`, so nothing can address a chat.

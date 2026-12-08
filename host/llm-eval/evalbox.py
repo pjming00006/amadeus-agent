@@ -5,7 +5,7 @@ workspace from fixtures/; a stub bin dir first on PATH (stub.py behind every sid
 config.json (RA_CONFIG) and account dir. provider_chat then runs exactly as the bridge runs it
 (accounts.provider_script, the bridge's instructions and "[Now: …]" line), but:
   - in a bwrap mount and PID namespace: the host is read-only except for eval data, and the real
-    detached request directory is hidden;
+    detached request directory, tmux sockets and user bus are hidden;
   - under `setpriv --no-new-privs`: the real (setuid) sudo can't run at all, whatever path the agent uses, so no
     root tool (ra-email, ra-drive, ...) is reachable; the stub `sudo` is a plain script and still runs;
   - PATH has no /usr/local/bin or ~/.local/bin (where agent-tasks, tg-send, agent-dev live); the stubs shadow them;
@@ -44,6 +44,7 @@ from tracing import tracing  # noqa: E402
 FIXTURES = HERE / "fixtures"
 STATE = pathlib.Path.home() / ".local/state/remote-agent/llm-eval"
 INBOX = STATE / "inbox"
+HOST_CONTROL_DIRS = ("/tmp", "/var/tmp", "/run/user")
 SETPRIV = "/usr/bin/setpriv"
 # The CLIs a provider needs from the real ~/.local/bin (linked into the stub dir; nothing else from there).
 REAL_CLIS = ("claude", "codex", "codex-code-mode-host")
@@ -250,7 +251,7 @@ class Sandbox:
         return [SETPRIV, "--no-new-privs", *self.jail_args(), "bash", "-c", script, "_", ""]
 
     def jail_args(self):
-        return jail(rw=self.writable_paths(), hide=[INBOX])
+        return jail(rw=self.writable_paths(), hide=[INBOX, *HOST_CONTROL_DIRS])
 
     def writable_paths(self):
         paths = [self.root]
