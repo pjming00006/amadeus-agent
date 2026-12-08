@@ -101,6 +101,20 @@ class DigestTest(unittest.TestCase):
                          [("email:d1", "sent"), ("task:t1", "confirmed")], "a request's newer state replaces it")
         self.assertFalse(ce.note(st, "not an event", None, [], T0, T0), "never raises")
 
+    def test_cancel_intent_is_hidden_even_when_read_after_the_result(self):
+        for outcome in ("failed", "cancelled"):
+            with self.subTest(outcome=outcome):
+                st = {}
+                result = {"source": "task", "action": "cancel", "outcome": outcome, "request_id": "t1234",
+                          "ts": "2025-12-05T01:59:00Z"}
+                intent = dict(result, action="cancel_intent", outcome="done")
+                # The S3 read can return same-second events in either order.
+                for ev in (result, intent):
+                    ce.note(st, ev, None, [], T0 - 60, T0 - 60)
+                line, _, _ = ce.digest(st.get("elsewhere", []), OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
+                expected = "[Elsewhere since 01:00: 01:59 task t1234 cancelled]" if outcome == "cancelled" else ""
+                self.assertEqual(line, expected)
+
     def test_dev_jobs_from_their_records(self):
         jobs = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, jobs)
