@@ -10,18 +10,17 @@ with turns as (
 calls as (
   select trace_id, attempt_id, event_at, alias, input_tokens, cache_read_tokens, outcome,
          row_number() over () as call_row,
+         case when started_at <= event_at then started_at end as recorded_start,
          -- Older events were stamped in the completion callback. Their start is approximate.
-         coalesce(case when started_at <= event_at then started_at end,
-                  try(event_at - to_milliseconds(latency_ms))) as request_at
+         try(event_at - to_milliseconds(latency_ms)) as inferred_start
   from {{ ref('stg_model_calls') }}
   where trace_id is not null and outcome in ('ok', 'error')
 ),
 
-candidates as (
-  select t.turn_row, m.*,
-         count(*) over (partition by m.call_row) as matching_turns,
-         count(*) over (partition by t.turn_row) as candidate_calls,
-         rank() over (partition by t.turn_row order by m.request_at nulls first) as start_rank,
+matches as (
+  select t.turn_row, m.call_row, m.alias, m.input_tokens, m.cache_read_tokens, m.outcome,
+         case when t.attempt_id is null and t.gateway_turns > 1 then m.recorded_start
+              else coalesce(m.recorded_start, m.inferred_start) end as request_at,
          t.window_start is not null as has_window,
          t.attempt_id is null and t.gateway_turns > 1 as needs_window
   from turns t
@@ -30,10 +29,18 @@ candidates as (
    and t.attempt_id is not distinct from m.attempt_id
   where t.provider in {{ gateway_providers() }}
     and (t.attempt_id is not null or t.gateway_turns = 1
-         -- Untimed calls and missing windows remain potential matches. They can make
-         -- the first call ambiguous, but cannot supply a shared trace measurement.
-         or (coalesce(m.request_at, m.event_at) >= t.window_start or t.window_start is null)
-            and (m.request_at <= t.event_at or m.request_at is null))
+         -- A callback can run after the client exits. Without a recorded start,
+         -- its timestamp only rules out turns that started after the callback.
+         or (coalesce(m.recorded_start, m.event_at) >= t.window_start or t.window_start is null)
+            and (m.recorded_start <= t.event_at or m.recorded_start is null))
+),
+
+candidates as (
+  select *,
+         count(*) over (partition by call_row) as matching_turns,
+         count(*) over (partition by turn_row) as candidate_calls,
+         rank() over (partition by turn_row order by request_at nulls first) as start_rank
+  from matches
 ),
 
 first_calls as (

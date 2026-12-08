@@ -34,7 +34,7 @@ models:
     description: Observed usage and coverage per job ID, with one total row and one row for each observed phase.
 
   - name: mart_turn_start_context
-    description: First model call input and coverage by local turn date, entry, role, provider and model. Orders calls by recorded or inferred request start. Eval turns are excluded.
+    description: First model call input and coverage by local turn date, entry, role, provider and model. Shared traces without attempt IDs require a recorded request start. Eval turns are excluded.
     data_tests:
       - unique:
           arguments:
