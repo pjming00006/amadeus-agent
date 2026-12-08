@@ -175,7 +175,10 @@ runner, PR sync/validate, the pre-push guard):
   `not_kept` (not an indexed message, or it cancelled a pending one) or `unknown_chat`; refused `not_owner`;
   never the emoji or the message's text); `pr_sync.scan`, `pr_sync.rescan`, `pr_sync.sync`, `pr_sync.ignore`
   (tool `pr_sync`: the conflict scan and the Sync / Ignore taps, [dev-jobs](dev-jobs.md)); `pr_validate.run`,
-  `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `git.push_refused` (tool
+  `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `ci.run` and
+  `ci.collect` (tool `ci_results`) correlate GitHub and host validate attempts with their source trace.
+  Root's `github.validate-result` records the artifact read and fixed outcome codes. See
+  [CI results](../setup/ci-results.md) for fields and analytics. `git.push_refused` (tool
   `git`: the pre-push guard refused a push to main/master; reason `protected_branch`, the caller's
   `RA_TRACE_ID`, no ref or branch names; written with `tracing.py action`, best effort).
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool

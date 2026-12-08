@@ -57,7 +57,7 @@ from chat import dev_chat
 from chat import group_cards
 from chat.chat_turn import run_with_typing
 from chat import overview
-from devjobs import dev_job_gates, job_failures
+from devjobs import ci_results, dev_job_gates, job_failures
 from devjobs import pr_sync
 from tracing import tracing
 from host_config import log  # same directory
@@ -77,6 +77,7 @@ def record_queued_here(body, outcome, reason):
 class Controls:
     tb = None  # the bridge module (set by Bridge)
     BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities", "release_job")
+    ci_slots = threading.BoundedSemaphore(2)
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -417,10 +418,22 @@ class Controls:
         self.tg.send(chat_id, reply)
         return "ok", None
 
-    def unattended(self, body, receipt):
+    def unattended(self, body, receipt, *, retry_ci=False):
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
         pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
         a turn, a reply or owner activity."""
+        if body.get("command") == "ci_run":
+            # Let SQS make excess work visible again. A bridge restart before the trace write does the same.
+            if self.ci_slots.acquire(blocking=False):
+                def collect():
+                    try:
+                        if ci_results.record_actions(body, retry=retry_ci):
+                            self.delete(receipt)
+                    finally:
+                        self.ci_slots.release()
+
+                threading.Thread(target=collect, name="ci-results", daemon=True).start()
+            return
         if body.get("command") == "pr_rescan" and body.get("unmerged_close"):
             pr_sync.record_webhook_close(body.get("repo"), body["unmerged_close"], body.get("trace_id"))
         self.delete(receipt)

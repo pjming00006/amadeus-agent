@@ -27,8 +27,10 @@ block per task, tasks with issues first, then the non-OK runs with dates and rea
 
 import argparse
 import datetime
+import html
 import json
 import pathlib
+import subprocess
 import sys
 import time
 
@@ -226,6 +228,46 @@ def block(tid, info, count, ok, failed, missing, issues, suppressed, tz):
     return "\n".join(lines)
 
 
+def ci_metrics(start, end):
+    script = pathlib.Path(__file__).with_name("trace_analytics.py")
+    try:
+        p = subprocess.run([sys.executable, "-I", str(script), "ci-week", start.isoformat(), end.isoformat()],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            return json.loads(p.stdout)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def ci_lines(metrics):
+    """Label and value pairs for the plain preview and the email."""
+    if metrics is None:
+        return [("Results", "CI metrics unavailable")]
+    sources = {row["source"]: row for row in metrics["counts"]}
+    lines = []
+    for label, key in (("Runs", "runs"), ("Failed runs", "failed"), ("Flaky runs", "flaky")):
+        github = sources.get("github", {}).get(key, 0)
+        host = sources.get("host", {}).get(key, 0)
+        lines.append((label, f"{github + host} (GitHub {github}, host {host})"))
+    failing = metrics["failing"]
+    slowest = metrics["slowest"]
+    for label, values in (("Top failing tests", [f"{r['test_id']} ({r['failures']})" for r in failing]),
+                          ("Slowest tests", [f"{r['test_id']} ({r['seconds']:.2f} s)" for r in slowest])):
+        lines.append((label, values[0] if values else "None"))
+        lines.extend(("", value) for value in values[1:])
+    return lines
+
+
+def ci_section(lines, *, as_html=False):
+    if as_html:
+        body = "<br>\n".join(
+            f"<strong>{html.escape(label)}</strong> → {html.escape(value)}" if label else html.escape(value)
+            for label, value in lines)
+        return f"<p><strong>CI</strong><br>\n{body}</p>"
+    return "\n".join(["**CI**", *(f"**{label}** → {value}" if label else value for label, value in lines)])
+
+
 def settle(seconds, uptime_path="/proc/uptime", sleep=time.sleep):
     """Just booted (a Persistent run): let the bridge run tasks queued while the host was off."""
     try:
@@ -269,10 +311,12 @@ def main(argv=None):
     suppressed = merge_failures(runs, task_alerts.load(task_alerts.ALERTS).get("failures") or [], start, end + GRACE)
     subject, body, n = build(now, tz, tz_name, listed, task_alerts.load(task_alerts.REGISTRY), runs, suppressed,
                              list_error)
+    ci = ci_lines(ci_metrics(start, end))
     if a.dry_run:
-        print(f"Subject: {subject}\n\n{body}")
+        print(f"Subject: {subject}\n\n{body}\n{ci_section(ci)}")
         return 0
-    task_alerts.send_email(subject, body)
+    task_alerts.send_email(subject, "<div>" + html.escape(body).replace("\n", "<br>\n") + "</div>" +
+                           ci_section(ci, as_html=True), html=True)
     log(f"weekly task report sent: {n} issue(s)")
     return 0
 

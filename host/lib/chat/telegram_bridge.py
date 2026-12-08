@@ -760,7 +760,7 @@ class Bridge(Controls, Workers):
     def poll(self, wait=20):
         """One SQS long poll; dispatches whatever arrived."""
         r = self.sqs.receive_message(QueueUrl=self.queue_url, MaxNumberOfMessages=10,
-                                     WaitTimeSeconds=wait, AttributeNames=["SentTimestamp"])
+                                     WaitTimeSeconds=wait, AttributeNames=["SentTimestamp", "ApproximateReceiveCount"])
         for m in r.get("Messages", []):
             self.dispatch(m)
 
@@ -810,6 +810,9 @@ class Bridge(Controls, Workers):
             self.delete(receipt)
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return
+        if body.get("command") == "ci_run":
+            received = int((m.get("Attributes") or {}).get("ApproximateReceiveCount") or 1)
+            return self.unattended(body, receipt, retry_ci=received < 3)
         if ("reaction" in body or chat_decisions.PUSH_KEY in body  # never a turn, a reply or owner activity
                 or body.get("command") == "pr_rescan"):
             return self.unattended(body, receipt)

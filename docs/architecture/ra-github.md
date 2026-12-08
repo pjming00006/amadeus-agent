@@ -36,14 +36,16 @@ flowchart LR
   (`state`, `labels`, `sort`, `direction`, `per_page`, `page`), `issues/N`, `issues/N/{comments,timeline}`,
   `commits/SHA/{check-runs,status}`, `check-runs/ID/annotations`, `compare/BASE...HEAD`,
   `actions/runs?head_sha=<full SHA>` (only `head_sha` and `per_page`), `actions/runs/ID/jobs`,
-  `actions/jobs/ID/logs`, each with a fixed set of query keys; with the JWT only `GET /repos/<repo>/installation`
+  `actions/jobs/ID/logs`, and the [CI result reads](../setup/ci-results.md). Each has a fixed set of query keys.
+  With the JWT only `GET /repos/<repo>/installation`
   and `POST /app/installations/ID/access_tokens`. Nothing else (no passthrough, no `PATCH`/`PUT`/`DELETE`, no
   other `POST`).
-- **The one redirect hop.** `actions/jobs/ID/logs` answers 302 with a short-lived signed URL on GitHub's log
-  storage. `Client.job_log()` hands exactly that `Location` to the gate once (kind `log`): https only, host on
+- **The one redirect hop.** Job logs and artifact downloads can answer 302 with a short-lived signed URL on
+  Actions storage. `Client.actions_download()` hands exactly that `Location` to the gate once (kind `log`): https only, host on
   `LOG_HOSTS` (`productionresultssa<N>.blob.core.windows.net`, `*.actions.githubusercontent.com`; GitHub's meta
   API lists these for job logs), no user, password or port, `GET`, and **no `Authorization` header** (the signed
-  URL is its own credential); same timeout, request count and 4 MB cap. A Location elsewhere is refused (traced
+  URL is its own credential). The same timeout and request count apply, with 4 MB for logs and 256 KiB for
+  artifact downloads. A Location elsewhere is refused (traced
   `log_host_refused`), a second redirect is not followed, and the signed URL is never printed or traced.
 - **Failure details.** `checks` and `pr` list the newest Actions run of each workflow for the head commit (at most
   3), and for failed runs their failed jobs with failed step names (Actions: Read). With readable check runs (the

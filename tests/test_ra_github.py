@@ -25,6 +25,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.parse
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -183,6 +184,15 @@ class FakeGitHubAPI:
                      created_at="2026-12-02T17:00:00Z"),
                 dict(run, id=12, workflow_id=2, name="lint", run_number=5, conclusion="success",
                      created_at="2026-12-02T18:00:00Z")]})
+        if p == "/repos/owner/repo/actions/runs/11/attempts/2/jobs":
+            return self.reply(200, {"jobs": [{"id": 7001, "name": "validate", "conclusion": "failure",
+                                              "steps": [{"name": "Validate", "conclusion": "failure"}]}]})
+        if p == "/repos/owner/repo/actions/runs/11/artifacts":
+            assert q["name"] == "ra-test-results-2"
+            return self.reply(200, {"total_count": 1, "artifacts": [
+                {"id": 777, "name": q["name"], "size_in_bytes": len(self.log_body), "expired": False}]})
+        if p == "/repos/owner/repo/actions/artifacts/777/zip":
+            return self.reply(302, {}, {"location": self.log_location})
         if p == "/repos/owner/repo/actions/runs/11/jobs":
             return self.reply(200, {"jobs": [
                 {"id": 7001, "name": "test " + EVIL, "status": "completed", "conclusion": "failure",
@@ -1159,3 +1169,45 @@ class LogsTraceTest(Base):
         (e,) = trace_events()
         self.assertEqual((e["action"], e["outcome"], e["meta"]["log_host_refused"]), ("github.logs", "refused", 1))
         self.assertNotIn("evil", json.dumps(e))
+
+
+class ValidateResultTest(Base):
+    def setUp(self):
+        super().setUp()
+        for f in (pathlib.Path(support.TRACES) / "actions").glob("*.jsonl"):
+            f.unlink()
+
+    def artifact(self, name="test-results.json", body=b'{"v": 1}'):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(name, body)
+        self.api.log_body = stream.getvalue()
+
+    def test_attempt_scoped_artifact_uses_existing_credential_free_hop(self):
+        self.artifact()
+        self.api.no_checks = True
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef"}):
+            result = json.loads(self.ok("validate-result", "repo", "11", "2", HEAD))
+        self.assertEqual((result["summary_status"], result["summary"]), ("ok", '{"v": 1}'))
+        self.assertEqual((result["job"]["id"], result["step"]["name"]), (7001, "Validate"))
+        self.assertEqual(self.api.calls[-1][3], "")
+        self.assertFalse(any("check-runs" in p or p.endswith("/logs") and p.startswith("/repos/")
+                             for _, p, *_ in self.api.calls))
+        (event,) = trace_events()
+        self.assertEqual((event["action"], event["outcome"], event["trace_id"]),
+                         ("github.validate-result", "ok", "t_0123456789abcdef"))
+        self.assertNotIn("test-results.json", json.dumps(event))
+        self.assertNotIn("SIGNED", json.dumps(event))
+
+    def test_invalid_archive_and_foreign_redirect(self):
+        for name, body in (("../test-results.json", b"{}"),
+                           ("test-results.json", b" " * (rg.TEST_SUMMARY_LIMIT + 1))):
+            self.artifact(name, body)
+            result = json.loads(self.ok("validate-result", "repo", "11", "2", HEAD))
+            self.assertEqual(result["summary_status"], "summary_invalid")
+            self.assertNotIn("summary", result)
+        self.artifact()
+        self.api.log_location = "https://other.blob.core.windows.net/archive"
+        result = json.loads(self.ok("validate-result", "repo", "11", "2", HEAD))
+        self.assertEqual(result["summary_status"], "summary_read_failed")
+        self.assertNotIn(self.api.log_location, self.api.urls)

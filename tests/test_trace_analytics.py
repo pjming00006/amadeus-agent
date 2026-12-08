@@ -801,3 +801,52 @@ class GatewayProvidersTest(unittest.TestCase):
         declared = {p.parent.name for p in (ROOT / "host/providers").glob("*/provider.sh")
                     if re.search(r"^USES_MODEL_GATEWAY=1$", p.read_text(), re.M)}
         self.assertEqual(listed, declared)
+
+
+@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+class CiModelsTest(unittest.TestCase):
+    def test_reruns_duplicates_windows_and_weekly_rankings(self):
+        from test_ci_results import CASE, FIXTURE_ERROR, summary
+        from devjobs.ci_results import parse_summary
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        yesterday = now - datetime.timedelta(days=1)
+        older = now - datetime.timedelta(days=10)
+
+        def run(ts, conclusion, attempt, *, source="github", run_id=50, base_sha="b" * 40, tests=None):
+            stamp = ts.isoformat().replace("+00:00", "Z")
+            meta = {"source": source, "repo": "owner/repo", "pr": 12, "pr_numbers": [12], "head_sha": "a" * 40,
+                    "base_sha": base_sha if source == "host" else None, "workflow": "validate", "job": "validate",
+                    "run_id": run_id if source == "github" else None, "attempt": attempt if source == "github" else None,
+                    "conclusion": conclusion, "summary_status": "ok" if tests else "summary_missing",
+                    "tests": parse_summary(json.dumps(tests).encode()) if tests else None}
+            if source == "github":
+                meta["completed_at"] = stamp
+            return {"v": 1, "type": "action", "writer": "agent", "action": "ci.run", "outcome": "ok",
+                    "trace_id": tracing.new_trace_id(), "ts": stamp, "meta": meta}
+
+        failed = run(yesterday, "failure", 1, tests=summary([CASE], [FIXTURE_ERROR]))
+        events = [failed, run(yesterday, "failure", 1),  # redelivery without the artifact
+                  run(yesterday, "success", 2, tests=summary()),
+                  run(yesterday, "failure", 1, run_id=51, tests=summary([CASE])),
+                  run(yesterday, "failure", 1, source="host", tests=summary([CASE])),
+                  run(yesterday + datetime.timedelta(seconds=1), "success", 1, source="host", base_sha="c" * 40,
+                      tests=summary()),
+                  run(older, "failure", 1, run_id=52, tests=summary([CASE]))]
+        fixture = {}
+        for event in events:
+            fixture.setdefault(f"turns/{event['ts'][:10]}.jsonl", []).append(event)
+        with tempfile.TemporaryDirectory() as base:
+            write_fixture(base, fixture=fixture)
+            week = run_cli(base, "ci-week", (now - datetime.timedelta(days=7)).isoformat(), now.isoformat())
+            self.assertEqual(week.returncode, 0, week.stderr)
+            metrics = json.loads(week.stdout)
+            self.assertEqual(metrics["counts"], [{"source": "github", "runs": 3, "failed": 2, "flaky": 1},
+                                                 {"source": "host", "runs": 2, "failed": 1, "flaky": 0}])
+            self.assertEqual(metrics["failing"], [{"test_id": CASE, "failures": 3},
+                                                  {"test_id": FIXTURE_ERROR, "failures": 1}])
+            self.assertEqual(metrics["slowest"], [{"test_id": CASE, "seconds": 3.0}])
+            rows = query(base, "select days, failures, flaky_count, p50_s, max_s from marts.mart_ci_tests "
+                               f"where source = 'github' and test_id = '{CASE}' order by days")
+            self.assertEqual(rows, [{"days": 7, "failures": 2, "flaky_count": 1, "p50_s": 3.0, "max_s": 3.0},
+                                    {"days": 30, "failures": 3, "flaky_count": 1, "p50_s": 3.0, "max_s": 3.0}])
