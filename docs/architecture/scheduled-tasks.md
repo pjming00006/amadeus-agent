@@ -243,8 +243,9 @@ flowchart LR
   `chats` answer), `chat_titles.record_migration` keeps
   `migrated_to` on the old entry of `chat-titles.json` (the new entry gets its title) and writes one
   `chats.migrated` trace action. `known()` then sends the new id only.
-- **The Lambda's part.** The bridge sends at most one notice-only fallback report per stored chat per UTC day.
-  Send refusals still reach the existing migration check. Both go through the agent-tasks path
+- **The Lambda's part.** The bridge sends at most one ordinary fallback report per stored chat per UTC day.
+  A send refusal that identifies a migration can still reach the existing migration check after that report.
+  A cached migration only affects the wording of the fallback line. Reports go through the agent-tasks path
   (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
   "reason", "sent_to"}}`, `tasks.chat_gone_request`; `sent_to`: where the message went instead, only recorded).
   The host's word is only a claim: a task must deliver to that chat, and Telegram's `getChat` on it decides. Only
