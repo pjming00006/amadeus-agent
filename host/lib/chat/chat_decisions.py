@@ -157,6 +157,28 @@ def s3_client():
     return host_config.aws_client("s3")
 
 
+def task_cancelled(kind, task_id, since):
+    """Check for a logged cancellation even if its queue push has yet to arrive. None means unavailable."""
+    if not _bridge:
+        return False
+    bucket = _bridge[0].activity_bucket
+    if not bucket:
+        return None
+    floor = since.strftime("%H%M%S")
+    suffix = re.compile(rf"\d{{6}}-{kind}-cancelled-{re.escape(task_id)}-[0-9a-f]{{8}}\.json")
+    try:
+        pages = s3_client().get_paginator("list_objects_v2")
+        for day in activity.days(since):
+            prefix = f"events/{day:%Y/%m/%d}/"
+            start = prefix + floor if day == since.date() else prefix
+            for page in pages.paginate(Bucket=bucket, Prefix=prefix, StartAfter=start):
+                if any(suffix.fullmatch(obj["Key"].removeprefix(prefix)) for obj in page.get("Contents", ())):
+                    return True
+    except Exception:  # noqa: BLE001 (S3 permissions, network, invalid response)
+        return None
+    return False
+
+
 def read_events(bridge, st, now, local=True, remote=False):
     """New events from either half of the log (problems only logged)."""
     problems, events = [], []

@@ -234,7 +234,7 @@ claude_chat_json() {
   jq -nc '
     def rejection:
       if type != "string" then null
-      elif test("\\A(You[\u0027\u2019]ve hit your [\\w-]+ limit|Usage limit reached)(\\z|[. ·])"; "i") then "quota"
+      elif test("\\A(You[\u0027\u2019]ve hit your (?:[\\w-]+ )?limit|Usage limit reached)(\\z|[. ·])"; "i") then "quota"
       elif test("\\A(?:Please run /login · )?API Error: 401 (?:Unauthorized\\b|\\{[^\\n]*\"authentication_error\")")
         or . == "Failed to authenticate: OAuth session expired and could not be refreshed" then "auth"
       elif test("\\AAPI Error: 429 \\{[^\\n]*\"rate_limit_error\"") then "quota"
