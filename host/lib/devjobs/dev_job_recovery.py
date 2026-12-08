@@ -29,7 +29,7 @@ import string
 import subprocess
 from datetime import datetime, timezone
 
-from devjobs.dev_job_pr import extract_pr_body, format_findings, pr_body
+from devjobs.dev_job_pr import FOLLOWUPS_SECTION, extract_pr_body, format_findings, pr_body
 from chat.telegram_format import shorten
 from tracing import tracing
 
@@ -200,8 +200,11 @@ def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comm
              f"(git diff {base_ref}...HEAD), including whether it does the whole task."]
     if pr_number:
         parts.append(f"Last comment on the PR:\n{last_comment}" if last_comment else "The PR has no comments yet.")
-    body = extract_pr_body(summary) or (summary or "").strip()
+    description, _, followups = (summary or "").partition(FOLLOWUPS_SECTION)
+    body = extract_pr_body(description) or description.strip()
     parts.append(f"Current PR description:\n{body}" if body else "There's no PR description yet.")
+    if followups := followups.strip():
+        parts.append(f"Follow-ups from the previous job:\n{followups}")
     return "\n\n".join(parts)
 
 
