@@ -20,6 +20,8 @@ import job_routes
 import named_profiles
 import task_alerts
 from chat import chat_delivery, task_execution
+from chat.chat_reply import SAFE_RETRY_REASONS
+from chat.chat_turn import current_turn
 import task_preferences
 from chat.telegram_format import md_escape
 from host_config import log
@@ -70,6 +72,8 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             run.fallback_note = "Global chain exhausted."
             return run.not_run(tg, chat_id, label, run.fallback_note, *reasons, trace=trace)
         selected, (session, reply, limit), trace = result
+        if trace.get("outcome") == "aborted":
+            return
         agent, account, model = selected.agent, selected.destination.account, selected.settings.effective_alias
         if limit is not None:
             return run.not_run(tg, chat_id, label, tb.limit_note(selected.label(), limit),
@@ -158,6 +162,14 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
 def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
     """Return the first terminal attempt. Advance only on preflight or a provider replay-safety signal."""
     reasons = []
+    last_rejection = None
+    turn = current_turn()
+
+    def check_cancellation():
+        return tb.chat_decisions.task_cancelled(task_kind, run.task_id, run.queued or run.started)
+
+    replay_check = check_cancellation if task_kind in ("task", "followup") else None
+
     for position, sel in enumerate(candidates, 1):
         meta = {"trace_id": trace["trace_id"], "task_id": trace.get("task_id"), "position": position}
         why = job_routes.problem(sel, agents)
@@ -173,17 +185,39 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
             continue
         job_routes.record(sel, "started", **meta)
         account = sel.destination.account
-        attempt = run.use_fallback(sel.agent, account, trace) if reasons else trace
+        guarded = last_rejection is not None
+        if guarded:
+            launch["replay_check"] = replay_check
+            attempt = dict(trace, fallback=True)
+        else:
+            attempt = run.use_fallback(sel.agent, account, trace) if reasons else trace
         result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=account,
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
         limit = result[2]
-        if limit and limit.get("safe_retry"):
-            job_routes.record(sel, "retry", limit["safe_retry"], **meta)
+        outcome = attempt.get("outcome") or ("error" if limit else "ok")
+        if guarded and attempt.get("reason") == "cancellation_unverified":
+            job_routes.record(sel, "refused", "cancellation_unverified", **meta)
+            return last_rejection
+        aborted = outcome == "aborted" or (turn and turn.aborted)
+        retry = (limit or {}).get("safe_retry")
+        cancelled = replay_check() if replay_check and not aborted and retry in SAFE_RETRY_REASONS else False
+        if aborted or cancelled is True:
+            job_routes.record(sel, "aborted", "cancelled", **meta)
+            attempt["outcome"] = "aborted"
+            return (sel, result, attempt), reasons
+        if guarded:
+            run.use_fallback(sel.agent, account, trace).update(attempt)
+        if retry in SAFE_RETRY_REASONS and cancelled is False:
+            job_routes.record(sel, "retry", retry, **meta)
+            if replay_check:
+                last_rejection = (sel, result, attempt), reasons.copy()
             reasons.append(tb.limit_note(sel.label(), limit))
             continue
-        outcome = attempt.get("outcome") or ("error" if limit else "ok")
-        job_routes.record(sel, outcome, attempt.get("reason"), **meta)
+        reason = "replay_unverified" if limit else attempt.get("reason") or "completed"
+        if cancelled is None:
+            reason = "cancellation_unverified"
+        job_routes.record(sel, outcome, reason, **meta)
         return (sel, result, attempt), reasons
     tracing.write_action("bridge", "route.exhausted", "refused", "no_eligible_candidate", trace["trace_id"],
                          kind=candidates[0].kind, task_id=trace.get("task_id"), candidates=len(candidates))

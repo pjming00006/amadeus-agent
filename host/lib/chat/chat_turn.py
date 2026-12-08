@@ -15,7 +15,7 @@ import job_routes
 import named_profiles
 from chat import chat_idle, chat_selection, conversations
 from chat.chat_history import handoff_prompt, remember, with_summary
-from chat.chat_reply import limit_note
+from chat.chat_reply import limit_note, parse_reply
 from chat.text_turn import InboundText
 from chat.telegram_format import notice
 from ra_common import Failed, destinations
@@ -134,6 +134,29 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
                 pass
             log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
             return "", "", timed_out
+
+
+def guard_replay(p, replay_check, turn, kill_wait):
+    """Stop the wrapper before writing its prompt if cancellation is confirmed or cannot be checked."""
+    cancelled = replay_check()
+    if cancelled is False and not (turn and turn.aborted):
+        return None
+    kill_group(p)
+    collect(p, "", turn, kill_wait, kill_wait)
+    if turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, ""
+    if cancelled is True:
+        return (None, "", None), "aborted", "cancelled", ""
+    return (None, "", None), "error", "cancellation_unverified", ""
+
+
+def provider_result(agent, p, out, err, timed_out, timeout):
+    """Translate a completed provider call into its reply and trace outcome."""
+    if timed_out:
+        duration = f"{timeout // 60} min" if timeout >= 60 and timeout % 60 == 0 else f"{timeout:g} s"
+        return (None, f"{agent} took longer than {duration} and was stopped.", None), "error", "timeout", out
+    result = parse_reply(agent, p.returncode, out, err)
+    return (result, *tracing.reply_outcome(out, result[2] is not None), out)
 
 
 def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,

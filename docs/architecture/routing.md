@@ -91,11 +91,19 @@ Ordered primary routes that use the host's DeepSeek default resolve it before di
 conversations keep their model and profile selection. Dev jobs sign the selected provider and account
 before queuing. DeepSeek declares `DEV_JOBS=no`.
 
-The resolver checks availability, login, account constraints and workload support before dispatch. After
-dispatch, the ordered chat runners can retry an adapter's verified preflight failure or quota or capacity
-rejection before any tool or task output. The pinned Codex CLI's `turn.failed` event carries message text.
-Ordered retries require a recognized provider rejection in that terminal event. Generic events and stderr
-alone stop the route, as do timeouts, ambiguous errors, task failures and refusals.
+The resolver checks availability, login, account constraints and workload support before dispatch.
+Fresh scheduled tasks, follow-ups and email turns share an ordered dispatcher. It advances on a verified
+startup failure or terminal authentication, quota or capacity rejection before any tool or task output.
+Claude's rate-limit and auth status events can accompany a terminal rejection. They do not authorize
+replay on their own. Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
+`turn.failed` event. A 503 needs explicit capacity or pre-call rejection evidence for unattended replay.
+Stderr alone, an incomplete stream, timeouts and task failures stop the route.
+For scheduled work, the dispatcher checks for a durable cancellation intent after a retryable failure
+and again after the next route's preflight, before sending its prompt. An unavailable read stops replay.
+The cancellation handler stores the intent before stopping the schedule. A failed write leaves the schedule in
+place. If Scheduler fails, the intent still blocks replay for the affected run and the owner can retry
+cancellation. An attempt already running can still finish.
+[Claude CLI event types](https://code.claude.com/docs/en/agent-sdk/typescript),
 [Codex 0.173.0 error formats](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs)
 
 Dev jobs only switch during preflight, before signing and queuing. For ordered local dev routes, `/routes`
@@ -114,7 +122,8 @@ another binding receives the owner's new message and attachments. The return com
 When the chain is unset, the bridge uses its legacy `agent_settings.chat_fallback` handoff.
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
-sources, reason and outcome. `route.exhausted` records exhausted plans. Prompts, replies and credentials stay
+sources, a fixed reason and outcome. Attempts share the turn's trace ID.
+`route.exhausted` records exhausted plans. Prompts, replies and credentials stay
 out of routing traces. Telegram uses the same ID order for ranked choices and appends off-chain choices in
 their existing provider order. Usage snapshots are queried once per credential binding. DeepSeek traces with
 alias data are shown per alias and shared estimates or coverage caveats appear once.

@@ -191,7 +191,8 @@ class MoveTest(LambdaBase):
         self.assertIn("🗑 Cancelled", body["text"])
         self.assertEqual(self.sched.schedules[tid], before)
         self.assertEqual(self.events("move")[-1]["outcome"], "discarded")
-        self.assertTrue(tasks.cancel(tid) and not self.sched.schedules, "Cancel on a move card never deleted it")
+        self.assertTrue(tasks.handle_request({"action": "cancel", "id": tid})["ok"] and not self.sched.schedules,
+                        "Cancel on a move card never deleted it")
 
     def test_move_refusals(self):
         tid = self.create(chat_id="-1001")
@@ -218,7 +219,7 @@ class MoveTest(LambdaBase):
         self.assertTrue(self.card()["text"].startswith("⏰ Move follow-up here?"))
         self.tap(f"task:mv2:{fid}", self.card())
         self.assertEqual(self.task(fid)["chat_id"], -1002)
-        tasks.cancel(fid)
+        tasks.handle_request({"action": "cancel", "id": fid})
         self.assertIn("already ran or was cancelled", self.move(fid, "42")["error"])
 
     def test_migrated_groups_use_the_same_rewrite(self):
