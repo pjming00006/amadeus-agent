@@ -48,7 +48,6 @@ anything the owner owns.
 import json
 import os
 import pathlib
-import re
 import secrets
 import shutil
 import subprocess
@@ -57,6 +56,7 @@ import threading
 import time
 
 from chat import chat_delivery, dev_chat
+from devjobs import ci_results
 import host_config  # same directory
 from tracing import tracing
 from chat.telegram_format import notice
@@ -126,7 +126,8 @@ def snapshot(repo, repo_dir, base, base_sha, by_number, ordered, conflicts, busy
                       check=False)
         kind = ("draft" if p["draft"] else "conflicts" if p["number"] in conflicts
                 else "busy" if p["number"] in busy or p["branch"] in busy else "check")
-        prs.append({"number": p["number"], "title": p.get("title") or "", "head": head, "kind": kind})
+        prs.append({"number": p["number"], "title": p.get("title") or "", "head": head,
+                    "kind": kind, "branch": p["branch"]})
     return {"repo": repo, "repo_dir": str(repo_dir), "base": base, "base_sha": base_sha, "prs": prs}
 
 
@@ -316,6 +317,7 @@ def validate(snap, p, trace_id):
     from devjobs.dev_job_sync import repo_check
     repo_dir, started = snap["repo_dir"], time.monotonic()
     result, summary, out, code = "error", "couldn't start", "", None
+    ci_status, tests = "summary_missing", None
     try:
         cleanup_worktrees(repo_dir)
         wt = checkout_merge(repo_dir, snap["base_sha"], p["head"])
@@ -327,8 +329,9 @@ def validate(snap, p, trace_id):
                 result, summary = "error", "no make validate"
             else:
                 result, out, code = run_check(cmd, wt, snap, p)
+                ci_status, tests = ci_results.worktree_summary(wt)
                 summary = None if result == "passed" else (
-                    f"took longer than {TIMEOUT // 60} min" if result == "timeout" else first_failure(out))
+                    f"took longer than {TIMEOUT // 60} min" if result == "timeout" else first_failure(tests))
     except Exception as e:  # noqa: BLE001  (git refused: not cached, the next scan tries again)
         result, summary, out = "error", "couldn't set up the merge", str(e)
     finally:
@@ -343,6 +346,8 @@ def validate(snap, p, trace_id):
                          None if result == "passed" else result, trace_id, repo=snap["repo"], pr=p["number"],
                          head=p["head"][:12], base=snap["base_sha"][:12], result=result, exit_code=code,
                          duration_ms=int(secs * 1000))
+    if result != "conflicts":
+        ci_results.record_host(snap, p, result, trace_id, secs, ci_status, tests)
     return result, summary
 
 
@@ -377,26 +382,9 @@ def run_check(cmd, wt, snap, p):
     return ("passed" if proc.returncode == 0 else "failed"), out, proc.returncode
 
 
-TEST_FAIL = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)", re.M)
-PYTEST_FAIL = re.compile(r"^FAILED (\S+)", re.M)
-MAKE_ERROR = re.compile(r"^g?make(?:\[\d+\])?: \*\*\* ")
-
-
-def first_failure(out):
-    """The first failing test (unittest / pytest), else the last line before make gave up; short."""
-    m = TEST_FAIL.search(out or "")
-    if m:
-        name, where = m[1], m[2]
-        return clip(where if where.endswith("." + name) else f"{where}.{name}")
-    m = PYTEST_FAIL.search(out or "")
-    if m:
-        return clip(m[1])
-    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-    for i, ln in enumerate(lines):
-        if MAKE_ERROR.match(ln):
-            before = [x for x in lines[:i] if not MAKE_ERROR.match(x)]
-            return clip(before[-1] if before else ln)
-    return clip(lines[-1] if lines else "no output")
+def first_failure(tests):
+    ids = tests["failed"] + tests["errors"] if tests else []
+    return clip(ids[0]) if ids else "make validate failed"
 
 
 def clip(text):

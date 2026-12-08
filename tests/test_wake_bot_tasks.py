@@ -884,6 +884,9 @@ class TasksTest(unittest.TestCase):
         tasks.handle_callback(second)
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "confirmed")
         self.assertFalse(tasks.task_settings.write(tid, staged, stale_etag))
+        conflict = ClientError({"Error": {"Code": "ConditionalRequestConflict"}}, "PutObject")
+        with mock.patch.object(s3, "put_object", side_effect=conflict):
+            self.assertIsNone(tasks.task_settings.write(tid, staged, stale_etag))
         tasks.handle_callback(second)
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
         self.assertEqual({k: v for k, v in self.stored(tid).items() if k not in ("chat_id", "chat_title")},

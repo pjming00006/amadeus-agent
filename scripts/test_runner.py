@@ -34,7 +34,7 @@ class TimedResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.durations_by_id = {}
-        self.passed = 0
+        self.passed_tests = []
 
     def startTest(self, test):
         super().startTest(test)
@@ -47,7 +47,7 @@ class TimedResult(unittest.TextTestResult):
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        self.passed += 1
+        self.passed_tests.append(test_id(test))
 
 
 def summary_line(summary):
@@ -82,7 +82,7 @@ class ReportingRunner(unittest.TextTestRunner):
             "started": started,
             "duration_s": duration_s,
             "ran": result.testsRun,
-            "passed": result.passed,
+            "passed": len(result.passed_tests),
             "failed": list(dict.fromkeys(test_id(test) for test, _ in result.failures)),
             "errors": list(dict.fromkeys(test_id(test) for test, _ in result.errors)),
             "skipped": len(result.skipped),
@@ -91,7 +91,8 @@ class ReportingRunner(unittest.TextTestRunner):
             "python": platform.python_version(),
             "slowest": [{"id": name, "s": durations[name]} for name in slowest],
         }
-        write_json(RESULTS, {**summary, "durations": durations}, indent=2, unique_temp=True)
+        write_json(RESULTS, {**summary, "v": 2, "durations": durations, "passed_tests": result.passed_tests},
+                   indent=2, unique_temp=True)
         print("\n" + summary_line(summary), flush=True)
         return result
 

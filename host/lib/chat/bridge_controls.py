@@ -57,7 +57,7 @@ from chat import dev_chat
 from chat import group_cards
 from chat.chat_turn import run_with_typing
 from chat import overview
-from devjobs import dev_job_gates, job_failures
+from devjobs import ci_results, dev_job_gates, job_failures
 from devjobs import pr_sync
 from tracing import tracing
 from host_config import log  # same directory
@@ -417,10 +417,42 @@ class Controls:
         self.tg.send(chat_id, reply)
         return "ok", None
 
+    def init_ci(self, bucket=None, path=None):
+        self.ci_lock = threading.Lock()
+        self.ci_next_replay = 0
+        self.ci_inbox = ci_results.CompletionInbox(bucket, path) if bucket else None
+
+    def ci_worker(self, work):
+        if not self.ci_lock.acquire(blocking=False):
+            return
+
+        def run():
+            try:
+                work()
+            finally:
+                self.ci_lock.release()
+
+        threading.Thread(target=run, name="ci-results", daemon=True).start()
+
+    def ci_tick(self):
+        now = time.monotonic()
+        if self.ci_inbox and now >= self.ci_next_replay and not self.ci_lock.locked():
+            self.ci_next_replay = now + ci_results.REPLAY_INTERVAL
+            self.ci_worker(self.ci_inbox.replay)
+
     def unattended(self, body, receipt):
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
         pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
         a turn, a reply or owner activity."""
+        if body.get("command") == "ci_run":
+            def collect():
+                complete = (self.ci_inbox.collect(body) if self.ci_inbox
+                            else ci_results.record_actions(body) is None)
+                if complete:
+                    self.delete(receipt)
+
+            self.ci_worker(collect)
+            return
         if body.get("command") == "pr_rescan" and body.get("unmerged_close"):
             pr_sync.record_webhook_close(body.get("repo"), body["unmerged_close"], body.get("trace_id"))
         self.delete(receipt)

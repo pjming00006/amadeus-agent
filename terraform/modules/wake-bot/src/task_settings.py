@@ -47,15 +47,8 @@ def write(task_id, state, etag):
         raise ValueError("Task settings storage is unavailable.")
     condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
     state = dict(state, revision=secrets.token_hex(16))
-    try:
-        result = activity.s3().put_object(Bucket=activity.BUCKET, Key=PREFIX + task_id,
-                                          Body=json.dumps(state, sort_keys=True).encode(),
-                                          ContentType="application/json", **condition)
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") in {"PreconditionFailed", "ConditionalRequestConflict", "412", "409"}:
-            return None
-        raise
-    return result["ETag"]
+    result = activity.put_json(PREFIX + task_id, state, conflict_is_stale=True, **condition)
+    return result["ETag"] if result is not None else None
 
 
 def effective(schedule, task, state=None):

@@ -47,6 +47,23 @@ def s3():
     return _client[0]
 
 
+def put_json(key, document, *, conflict_is_stale=False, **condition):
+    """Write JSON and return the S3 response, or None when the write condition fails.
+
+    S3 can return 409 without storing an object. Callers that need a durable receipt must retry it.
+    """
+    try:
+        return s3().put_object(Bucket=BUCKET, Key=key,
+                               Body=json.dumps(document, ensure_ascii=True, separators=(",", ":")).encode(),
+                               ContentType="application/json", **condition)
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code")
+        if condition and (code in ("PreconditionFailed", "412")
+                          or (conflict_is_stale and code in ("ConditionalRequestConflict", "409"))):
+            return None
+        raise
+
+
 def write(ev):
     """Store one event (tests replace this)."""
     if not BUCKET:
@@ -61,12 +78,7 @@ def write(ev):
         # Host reports and Lambda sends share a slot. Readers use the actual timestamp in the body.
         key = f"events/{day}/000000-chat-fallback-{chat}.json"
         conditions["IfNoneMatch"] = "*"
-    try:
-        s3().put_object(Bucket=BUCKET, Key=key, Body=json.dumps(ev, ensure_ascii=True, separators=(",", ":")).encode(),
-                        ContentType="application/json", **conditions)
-    except ClientError as e:
-        if not conditions or e.response.get("Error", {}).get("Code") not in ("PreconditionFailed", "412"):
-            raise
+    put_json(key, ev, **conditions)
 
 
 def begin():

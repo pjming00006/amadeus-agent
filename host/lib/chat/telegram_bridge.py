@@ -749,6 +749,7 @@ class Bridge(Controls, Workers):
         self.running = {}               # lane (chat id) -> the Turn a worker runs there
         self.lane_free = {}             # lane -> monotonic end of its last turn (slot wait, next_message)
         self.stopping = False           # drain(): start nothing new
+        self.init_ci()
         self.album_seen = {}            # chat_album.key -> monotonic arrival of its latest photo
         # A busy marker left by a restart or power-off mid-task (nothing runs yet in a new
         # process) has a stale human_at: fall back to the normal clock from now.
@@ -774,6 +775,7 @@ class Bridge(Controls, Workers):
                 if refresh_allowed and time.monotonic() - refreshed > 300:
                     refreshed = time.monotonic()
                     refresh_allowed()
+                self.ci_tick()
                 self.poll(wait)
                 # spooled turns, decisions, pinned cards, GPU idle and gateway budget notices
                 for feature in (mail_turns, job_failures, chat_decisions, overview, group_cards,
@@ -811,7 +813,7 @@ class Bridge(Controls, Workers):
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return
         if ("reaction" in body or chat_decisions.PUSH_KEY in body  # never a turn, a reply or owner activity
-                or body.get("command") == "pr_rescan"):
+                or body.get("command") in ("pr_rescan", "ci_run")):
             return self.unattended(body, receipt)
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()
@@ -877,6 +879,7 @@ def main():
     chat_titles.set_client(bridge.tg)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
+    bridge.init_ci(bridge.activity_bucket, STATE_FILE.with_name("ci-receipts.json"))
     gpu_idle_notice.start(bridge)  # heads-up before the GPU box stops itself as idle
     bridge.group_cards = group_cards.GroupCards(bridge)
     overview.start(bridge)  # the pinned overview in the owner's private chat: first refresh on the next tick

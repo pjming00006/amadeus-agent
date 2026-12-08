@@ -130,8 +130,8 @@ def remember(tasks, now=None, path=None):
 
 # --- Email -------------------------------------------------------------------------------------
 
-def send_email(subject, body, runner=subprocess.run, *, trace_id=None):
-    """One plain `sudo -n ra-email --subject S --body-file F` (to the owner). Raises when it fails."""
+def send_email(subject, body, runner=subprocess.run, *, trace_id=None, html=False):
+    """Send one email to the owner through ra-email. Raises when it fails."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix="task-email-", suffix=".txt", dir=STATE_DIR)
     try:
@@ -142,8 +142,10 @@ def send_email(subject, body, runner=subprocess.run, *, trace_id=None):
             env["RA_TRACE_ID"] = tid
         else:
             env.pop("RA_TRACE_ID", None)
-        p = runner(["sudo", "-n", RA_EMAIL, "--subject", subject, "--body-file", name],
-                   capture_output=True, text=True, timeout=120, env=env)
+        command = ["sudo", "-n", RA_EMAIL, "--subject", subject, "--body-file", name]
+        if html:
+            command.append("--html")
+        p = runner(command, capture_output=True, text=True, timeout=120, env=env)
         if p.returncode != 0:
             raise RuntimeError(f"ra-email exit {p.returncode}: {one_line(p.stderr, 300)}")
     finally:
