@@ -230,7 +230,7 @@ class RepoBudgetTest(unittest.TestCase):
                 self.assertLessEqual(cb.ps.tokens(len(cb.instructions_text(profile))), rule["effective_green_max"])
 
     def test_agents_md_under_red(self):
-        # Only red fails: AGENTS.md is in the yellow band today (~12K tokens).
+        # Only red fails.
         rule = cb.rule_for("agents_md", cb.load_budgets())
         self.assertLessEqual(cb.ps.tokens(len(cb.AGENTS_MD.read_text())), rule["yellow_max"])
 
