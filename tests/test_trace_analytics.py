@@ -408,7 +408,8 @@ class DbtMissingDirsTest(unittest.TestCase):
             self.assertIn("No trace events in this window.", p.stdout)
             m = json.loads(run_cli(d, "report", "--no-build", "--json", "--today", TODAY).stdout)
             self.assertEqual((m["workloads"], m["processed_input_tokens"], m["output_tokens"]), ([], None, None))
-            for relation in ("staging.stg_model_calls", "marts.mart_dev_job_usage", "marts.fct_trace_stages"):
+            for relation in ("staging.stg_model_calls", "marts.mart_dev_job_usage", "marts.fct_trace_stages",
+                             "marts.mart_turn_start_context"):
                 self.assertEqual(query(d, f"select count(*) as n from {relation}"), [{"n": 0}])
 
 
@@ -427,6 +428,69 @@ def model_call(ts, tid, inp=None, out=None, latency=None, outcome="ok", **kw):
     return dict(v=1, ts=ts, type="model_call", writer="gateway", trace_id=tid, alias="local-test", backend="vllm",
                 call_type="chat", outcome=outcome, usage={"input_tokens": inp, "output_tokens": out},
                 latency_ms=latency, **kw)
+
+
+@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+class TurnStartContextTest(unittest.TestCase):
+    def test_first_call_usage_and_coverage(self):
+        chat, other_chat, zero_cache, missing, tied, shared, keyed, evaluation, unmatched = [
+            f"t_{i:016x}" for i in range(1, 10)
+        ]
+        dev, review, scheduled = "t_0000000000000010", "t_0000000000000011", "t_0000000000000012"
+        turns = [
+            *(turn(d2(20), tid, "telegram", "deepseek", model="local-test")
+              for tid in (chat, other_chat, zero_cache, missing, tied)),
+            turn(d2(20), chat, "telegram", "codex", fallback=True, usage=usage(1000, 5)),
+            turn(d2(20), shared, "dev_job", "local", role="dev"),
+            turn(d2(21), shared, "dev_job", "local", role="review"),
+            turn(d2(20), keyed, "dev_job", "local", role="dev", attempt_id=dev),
+            turn(d2(21), keyed, "dev_job", "local", role="review", attempt_id=review),
+            turn(d2(20), evaluation, "eval", "local"),
+            turn(d2(20), unmatched, "scheduled", "local", attempt_id=scheduled),
+            turn(d2(20), None, "scheduled", "claude", model="claude-test", usage=usage(1000, 5)),
+        ]
+        calls = [
+            model_call(d2(5), chat, 800),
+            model_call(d2(1), chat, outcome="refused"),
+            model_call(d2(2), chat, 100),
+            model_call(d2(2), other_chat, 200),
+            model_call(d2(2), zero_cache, 300),
+            model_call(d2(2), missing, 0, outcome="error"),
+            model_call(d2(3), missing, 600),
+            model_call(d2(2), tied, 100),
+            model_call(d2(2), tied, 900),
+            model_call(d2(2), shared, 400),
+            model_call(d2(1), keyed, 999),
+            model_call(d1(59), keyed, 500, attempt_id=dev),
+            model_call(d2(3), keyed, 700, attempt_id=review),
+            model_call(d2(2), evaluation, 900),
+            model_call(d2(2), unmatched, 900, attempt_id=review),
+        ]
+        calls[2]["usage"]["cache_hit_tokens"] = 50
+        calls[4]["usage"]["cache_hit_tokens"] = 0
+        with tempfile.TemporaryDirectory() as d:
+            write_fixture(d, fixture={"turns/2026-11-21.jsonl": turns, "models/fixture.jsonl": calls})
+            p = run_cli(d, "build")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            rows = query(d, "select * from marts.mart_turn_start_context")
+        self.assertEqual({r["turn_date"] for r in rows}, {TODAY})
+        self.assertEqual(sum(r["turns"] for r in rows), len(turns) - 1)
+        by_key = {(r["entry"], r["role"], r["provider"], r["model"]): r for r in rows}
+        measured = by_key["telegram", None, "deepseek", "local-test"]
+        self.assertEqual((measured["turns"], measured["measured_turns"], measured["source"]),
+                         (5, 3, "gateway_partial"))
+        self.assertEqual((measured["input_tokens_p50"], measured["input_tokens_p90"]), (200, 280))
+        self.assertEqual(measured["cache_read_measured_turns"], 2)
+        self.assertAlmostEqual(measured["cache_read_share"], 50 / 400)
+        for role, tokens in (("dev", 500), ("review", 700)):
+            self.assertEqual(by_key["dev_job", role, "local", "local-test"]["input_tokens_p50"], tokens)
+            self.assertEqual(by_key["dev_job", role, "local", None]["source"], "gateway_unavailable")
+        self.assertEqual(by_key["scheduled", None, "local", None]["source"], "gateway_unavailable")
+        for key in (("telegram", None, "codex", None), ("scheduled", None, "claude", "claude-test")):
+            row = by_key[key]
+            self.assertEqual((row["measured_turns"], row["source"]), (0, "cli_turn_only"))
+            for column in ("input_tokens_p50", "input_tokens_p90", "cache_read_share"):
+                self.assertIsNone(row[column])
 
 
 WORKLOAD_FIXTURE = {
