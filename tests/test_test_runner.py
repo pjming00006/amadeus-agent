@@ -205,3 +205,43 @@ class TestRunnerTest(unittest.TestCase):
         self.assertEqual(set(report["durations"]), {
             "test_one.Cases.test_first", "test_one.Cases.test_second", "test_two.Cases.test_from_module",
         })
+
+    def test_wildcard_reports_module_import_errors(self):
+        self.write_module("test_syntax", "def broken(  # private source")
+        self.write_module("test_runtime", 'raise RuntimeError("private exception")')
+        self.results.parent.mkdir()
+        self.results.write_text('{"stale": true}')
+
+        run = self.run_command(sys.executable, "-m", "scripts.test_runner", "test_*.Cases.test_*")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("SyntaxError", run.stdout)
+        self.assertIn("RuntimeError", run.stdout)
+        report, summary = self.read_report(run.stdout)
+        self.assertEqual(summary["errors"], [
+            "scripts.test_runner.SelectionError.test_runtime",
+            "scripts.test_runner.SelectionError.test_syntax",
+        ])
+        self.assertEqual(report["errors"], summary["errors"])
+        self.assertNotIn("stale", report)
+        for payload in (self.results.read_text(), json.dumps(summary)):
+            self.assertNotIn("private", payload)
+            self.assertNotIn("Traceback", payload)
+
+    def test_overlapping_selectors_run_each_case_once_in_first_seen_order(self):
+        self.write_module("test_one", """
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_first(self):
+                    pass
+                def test_second(self):
+                    pass
+        """)
+        run = self.run_command(
+            sys.executable, "-m", "scripts.test_runner", "test_one.Cases.test_second*",
+            "test_one", "test_one.Cases.test_*",
+        )
+        self.assertEqual(run.returncode, 0, run.stdout)
+        report, summary = self.read_report(run.stdout)
+        self.assertEqual(summary["ran"], 2)
+        self.assertEqual(summary["passed"], 2)
+        self.assertEqual(list(report["durations"]), ["test_one.Cases.test_second", "test_one.Cases.test_first"])

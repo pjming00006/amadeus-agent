@@ -3,7 +3,8 @@
 Run `make dev` once to install the pinned tools. Use `make test` for the offline Python suite.
 To run only the tests you need while editing, pass one or more paths, modules, classes, or methods.
 Use shell-style wildcards (`*`, `?`, or `[abc]`) to match a top-level test module name or a full dotted test ID.
-Quote the `T` value so the shell passes the patterns to the runner.
+Quote the `T` value so the shell passes the patterns to the runner. When selectors overlap, each test
+runs once, in the order the selectors first match it.
 
 ```bash
 make test T=tests/test_mail_turns.py

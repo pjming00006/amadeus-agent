@@ -96,7 +96,35 @@ class ReportingRunner(unittest.TextTestRunner):
         return result
 
 
+class SelectionError(unittest.TestCase):
+    def __init__(self, name, error):
+        super().__init__()
+        self.name = name
+        self.error = error
+
+    def id(self):
+        return f"scripts.test_runner.SelectionError.{self.name}"
+
+    def runTest(self):
+        raise self.error
+
+
+def iter_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_cases(test)
+        else:
+            yield test
+
+
 class SelectionLoader(unittest.TestLoader):
+    def loadTestsFromNames(self, names, module=None):
+        cases = {}
+        for name in names:
+            for test in iter_cases(self.loadTestsFromName(name, module)):
+                cases.setdefault(test_id(test), test)
+        return self.suiteClass(cases.values())
+
     def loadTestsFromName(self, name, module=None):
         if any(char in name for char in "*?["):
             module_pattern, separator, _ = name.partition(".")
@@ -105,12 +133,16 @@ class SelectionLoader(unittest.TestLoader):
                 if fnmatchcase(path.stem, module_pattern)
             ]
             if modules:
-                loader = unittest.TestLoader()
+                loader = SelectionLoader()
                 loader.testNamePatterns = [name] if separator else self.testNamePatterns
                 suite = loader.loadTestsFromNames(modules, module)
                 if suite.countTestCases():
                     return suite
-        return super().loadTestsFromName(name, module)
+        try:
+            return super().loadTestsFromName(name, module)
+        except (Exception, SystemExit) as error:
+            # Like discovery, run uncaught load errors as test cases so they reach the result.
+            return self.suiteClass([SelectionError(name, error)])
 
 
 def main():
