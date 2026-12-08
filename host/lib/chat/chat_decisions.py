@@ -92,7 +92,7 @@ REMOTE_SOURCES = ("task", "followup", "repo", "deploy", "job")  # the Lambda's o
 # traced once by the bridge (tap_trace), from the push or from the log read, whichever comes first ("traced").
 TRACED_SOURCES = ("peer", "chat")
 DECIDED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed", "started")
-NOT_DECISIONS = ("deliver", "move_chat", "fire", "dispatch", "wake", "notify")
+NOT_DECISIONS = ("deliver", "move_chat", "fire", "dispatch", "wake", "notify", "cancel_intent")
 FINAL = tuple(o for o in DECIDED if o not in ("approved", "started"))
 WAKE_PER_DAY, WAKE_GAP = 6, 600
 SUBJECT_CHARS = 80
@@ -158,14 +158,14 @@ def s3_client():
 
 
 def task_cancelled(kind, task_id, since):
-    """Check for a logged cancellation even if its queue push has yet to arrive. None means unavailable."""
+    """Check for a durable cancellation intent or a legacy cancellation. None means unavailable."""
     if not _bridge:
         return False
     bucket = _bridge[0].activity_bucket
     if not bucket:
         return None
     floor = since.strftime("%H%M%S")
-    suffix = re.compile(rf"\d{{6}}-{kind}-cancelled-{re.escape(task_id)}-[0-9a-f]{{8}}\.json")
+    suffix = re.compile(rf"\d{{6}}-{kind}-(?:cancel-intent|cancelled)-{re.escape(task_id)}-[0-9a-f]{{8}}\.json")
     try:
         pages = s3_client().get_paginator("list_objects_v2")
         for day in activity.days(since):
