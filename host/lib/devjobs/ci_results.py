@@ -24,6 +24,7 @@ INBOX_PREFIX = "ci-completions/"
 INBOX_LIMIT = 16 << 10
 INBOX_RETENTION = 30 * 86400
 REPLAY_INTERVAL = 60
+MAX_RETRY_DELAY = 3600
 NAME = re.compile(r"[A-Za-z0-9_ .()/+:,\[\]@-]{1,120}")
 JOB_BRANCH = re.compile(r"agent/[a-z0-9-]+-([a-z0-9]{6})")
 COUNTS = ("ran", "passed", "skipped", "expected_failures", "unexpected_successes")
@@ -188,13 +189,14 @@ def duration_ms(start, end):
     return int((end - start).total_seconds() * 1000) if start and end and end >= start else None
 
 
-def record_actions(message, *, retry=False):
-    """Consume a completed attempt. Keep its receipt for a retry after transient read failures."""
+def record_actions(message):
+    """Record the attempt and return a retry reason, or None when collection is complete."""
     trace_id = tracing.valid_trace_id(message.get("trace_id")) or tracing.new_trace_id()
     repo, run = message.get("repo"), message.get("run")
     if (not match(REPO, repo) or not isinstance(run, dict) or not match(SHA, run.get("head_sha"))
             or not positive_id(run.get("run_id")) or not positive_id(run.get("attempt"))):
-        return tracing.write_action("ci_results", "ci.collect", "refused", "invalid_workflow_run", trace_id)
+        written = tracing.write_action("ci_results", "ci.collect", "refused", "invalid_workflow_run", trace_id)
+        return None if written else "trace_write_failed"
     event = run.get("event") if run.get("event") in ("push", "pull_request") else None
     branch = run.get("branch")
     head_repo = run.get("head_repo") or (repo if event == "push" else None)
@@ -234,9 +236,11 @@ def record_actions(message, *, retry=False):
                 failed_step_duration_ms=duration_ms(step.get("started_at"), step.get("completed_at")))
     read_error = "job_read_failed" if job_status == "job_read_failed" else meta["pr_status"]
     written = record(trace_id, meta, summary_status, summary, read_error=read_error)
-    incomplete = (summary_status == "summary_read_failed" or job_status == "job_read_failed"
-                  or meta["pr_status"] == "pr_read_failed")
-    return written and summary_status != "summary_rate_limited" and not (retry and incomplete)
+    if summary_status in ("summary_rate_limited", "summary_read_failed"):
+        return summary_status
+    if read_error:
+        return read_error
+    return None if written else "trace_write_failed"
 
 
 def completion_key(message):
@@ -254,15 +258,24 @@ class CompletionInbox:
         self.bucket = bucket
         self.path = path
         self.done = load(path)
-        self.failures = {}
+        self.retries = {}
 
     def collect(self, message):
         key = completion_key(message)
         if key in self.done:
             return True
-        if not record_actions(message, retry=self.failures.get(key, 0) < 2):
+        now = time.monotonic()
+        retry_at, read_delay = self.retries.get(key, (0, 0))
+        if now < retry_at:
+            return False
+        if reason := record_actions(message):
             if key:
-                self.failures[key] = min(2, self.failures.get(key, 0) + 1)
+                if reason == "summary_rate_limited":
+                    delay = REPLAY_INTERVAL
+                else:
+                    read_delay = min(MAX_RETRY_DELAY, max(2 * REPLAY_INTERVAL, 2 * read_delay))
+                    delay = read_delay
+                self.retries[key] = (time.monotonic() + delay, read_delay)
             return False
         if key:
             now = int(time.time())
@@ -275,12 +288,13 @@ class CompletionInbox:
                                      message.get("trace_id"))
                 return False
             self.done = done
-            self.failures.pop(key, None)
+            self.retries.pop(key, None)
         return True
 
     def replay(self):
-        """Process a bounded batch. A refused retry waits until the next pass."""
+        """Process a bounded batch and skip receipts waiting for their next retry."""
         trace_id = tracing.new_trace_id()
+        attempted = 0
         collected = 0
         reason = None
         try:
@@ -289,7 +303,7 @@ class CompletionInbox:
             for page in pages:
                 for item in page.get("Contents", []):
                     key = item["Key"]
-                    if key in self.done:
+                    if key in self.done or time.monotonic() < self.retries.get(key, (0, 0))[0]:
                         continue
                     with s3.get_object(Bucket=self.bucket, Key=key)["Body"] as stream:
                         raw = stream.read(INBOX_LIMIT + 1)
@@ -300,10 +314,10 @@ class CompletionInbox:
                     if not isinstance(message, dict) or completion_key(message) != key:
                         reason = "invalid_completion"
                         continue
-                    if not self.collect(message):
-                        return
-                    collected += 1
-                    if collected == 10:
+                    attempted += 1
+                    if self.collect(message):
+                        collected += 1
+                    if attempted == 10:
                         return
         except Exception:  # noqa: BLE001 (a failed listing, read or local write can be retried)
             reason = "inbox_replay_failed"

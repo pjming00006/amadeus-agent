@@ -440,14 +440,14 @@ class Controls:
             self.ci_next_replay = now + ci_results.REPLAY_INTERVAL
             self.ci_worker(self.ci_inbox.replay)
 
-    def unattended(self, body, receipt, *, retry_ci=False):
+    def unattended(self, body, receipt):
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
         pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
         a turn, a reply or owner activity."""
         if body.get("command") == "ci_run":
             def collect():
                 complete = (self.ci_inbox.collect(body) if self.ci_inbox
-                            else ci_results.record_actions(body, retry=retry_ci))
+                            else ci_results.record_actions(body) is None)
                 if complete:
                     self.delete(receipt)
 

@@ -22,7 +22,8 @@ With the repository hook, the subscription stays in the repository's **Webhooks*
 - The signed GitHub webhook saves each completed validate attempt in a 30-day inbox in the existing
   activity bucket, then notifies the host through the chat queue. This leaves the host asleep. The bridge
   replays the inbox when it runs, even after the one-day queue message or the artifact has expired.
-  A local receipt prevents repeat collection. The host retries local GitHub tool throttling.
+  A local receipt prevents repeat collection after a successful or terminal read. The host waits a minute
+  after local throttling and backs off transient read failures for up to an hour between attempts.
 - Actions uploads the full `.build/test-results.json` file for seven days, including on a failed validate
   step if that file exists. `ra-github` reads the jobs for that specific attempt and downloads the matching
   artifact. The signed storage redirect carries no GitHub credential. The archive limit is 256 KiB compressed
