@@ -108,7 +108,9 @@ class RepoCheckAfterSyncTest(JobTest):
         self.assertEqual(job["dev_sessions"], ["s1", "s2", "s3"])  # a fresh session for the fix turn
         self.assertIn("`make validate` passed after a fix turn", self.calls[3][0])
         log = self.job_log()
-        self.assertRegex(log, r"run 1\): failed in \d+ min \d+ s\ncheck: check.txt is not ok")
+        self.assertRegex(log, r"run 1\): failed in \d+ min \d+ s\n")
+        # Nested make can log its working directory before the check output.
+        self.assertIn("\ncheck: check.txt is not ok\n", log)
         self.assertRegex(log, r"run 2\): passed in")
         events = trace_actions("dev_job.check")
         self.assertEqual([(e["outcome"], e["reason"], e["meta"]["attempt"]) for e in events],
