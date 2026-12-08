@@ -111,11 +111,12 @@ Slack surface off. Slack v1 covers the owner DM and the subsequent mention jobs 
   reply-to-switch and Stay undo, `/here`, `/where`, `/chats`, and idle New Conversation
   and Summarize actions for later (`telegram_reply.py`, `chat_selection.py`,
   `conversations.py`, `bridge_controls.py`, `chat_idle.py`).
-- **Degrade** → Owner DM text commands for `/help` (also covers `/start`) and `/new` with
-  the default provider. Keep automatic provider fallback where configured. Explain usage limits
-  where no automatic route exists. Defer `/agent`, provider/account selection, capability
-  cards and Continue/Wait buttons (`telegram_bridge.py`, `bridge_controls.py`,
-  `capability_card.py`, `chat_turn.py`).
+- **Degrade** → In the Slack owner DM, send `agent help` for help and `agent new` to reset
+  the conversation with the default provider. These cover Telegram's `/start`, `/help` and
+  `/new`. Keep automatic provider fallback where configured. Explain usage limits where no
+  automatic route exists. Defer `/agent`, provider/account selection, capability cards and
+  Continue/Wait buttons (`telegram_bridge.py`, `bridge_controls.py`, `capability_card.py`,
+  `chat_turn.py`).
 - **Degrade** → Use allowlisted channels and threads for topic groups. Stop shared delivery
   if permission is lost. Telegram tracks group membership, pin rights, migration and stale
   events and resolves titles and private fallbacks (`handler.py`, `chat_titles.py`,
@@ -229,16 +230,29 @@ Slack's signed HTTPS ingress there. The host can then keep a verification-only p
 Keep privileged Slack actions off until the chosen design is approved and tested. Avoid
 sharing the Telegram HMAC key or manufacturing a numeric Telegram user ID for Slack.
 
-### Coworker mentions
+### Channel mentions
 
 Treat shared-channel messages as untrusted input, including owner mentions. Accept explicit
 mentions from people in approved internal channels. Answer from the supplied text and
-isolated thread state. Use a restricted runner with no tools, private history, owner memory,
-host files, sudo, MCP access or ambient credentials. Give it only the model access required
-for the reply. If isolation is unavailable, return fixed help or decline before invoking a
-model. Keep approvals and owner commands in the enrolled DM. Ignore bot messages, edits
-and Slack Connect channels in v1. Limit replies per actor and channel. Keep replies in the
-originating thread and omit file processing from the pilot.
+isolated thread state. Every channel turn uses a restricted runner with no tools, private
+history, owner memory, host files, sudo, MCP access or ambient credentials. Give it only the
+model access required for the reply. Block access to privileged proposal endpoints at the
+launch boundary. If isolation is unavailable, return fixed help or decline before invoking a
+model. Keep approvals and owner commands in the enrolled DM. Ignore bot messages and edits.
+Limit replies per actor and channel. Keep replies in the originating thread and omit file
+processing from the pilot.
+
+Require a fresh `conversations.info` lookup before accepting a mention and again immediately
+before each reply post, including split replies and retries. Confirm the destination is still
+allowlisted in the enrolled workspace and both `is_ext_shared` and `is_pending_ext_shared`
+are explicitly false. If either flag is true or status is unknown, decline the mention before
+dispatch or withhold the reply. Drop pending replies when either flag is true. Missing fields
+and API errors count as unknown. Any retry must pass a fresh check. Never reroute the reply.
+Slack exposes the lookup and the post as separate calls, so the channel can still change
+between them. A successful post cannot establish who could read it.
+[Slack Connect](https://docs.slack.dev/apis/slack-connect/),
+[Conversation fields](https://docs.slack.dev/reference/objects/conversation-object/),
+[Conversation lookup](https://docs.slack.dev/reference/methods/conversations.info/).
 
 ## Slack documentation checks
 
@@ -250,6 +264,10 @@ scopes, egress and actual client behavior still need live checks.
   and App Home interactions. Acknowledge each envelope and handle connection refresh.
   Socket Mode apps are excluded from the public Marketplace, so customer distribution may
   need HTTP ingress. [Using Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/).
+- **DM commands** → Slack handles slash commands as a separate composer action. Use plain DM
+  text for `agent help` and `agent new` until native commands ship.
+  [Slack slash commands](https://docs.slack.dev/interactivity/implementing-slash-commands/),
+  [DM message events](https://docs.slack.dev/reference/events/message.im/).
 - **Signing** → For HTTP, check `X-Slack-Signature` over the version, timestamp and raw
   request body with the signing secret. Reject stale requests. Slack's example uses five
   minutes. Socket Mode authenticates the connection in place of per-request HTTP signatures.
@@ -322,20 +340,24 @@ are proposed.
    Done when Telegram output matches and a text-only test adapter exercises menu choices,
    edit fallback, skipped files and approval refusal. Ship the contract tests and guard below.
 3. **Slack owner DM chat.** Add `host/lib/chat/slack_*.py` and a service under `host/systemd/`.
-   Done when the enrolled owner can start and reset a text conversation without AWS, retries
-   run once and a reconnect resumes intake. Live-check installation, DM access and delivery.
-   Keep privileged tools gated.
+   Done when the enrolled owner can send `agent help` and `agent new` from the Slack client,
+   see help and reset the conversation without AWS. Verify retries run once and a reconnect
+   resumes intake. Live-check installation, DM access and delivery. Keep privileged tools gated.
 4. **Slack calendar approvals.** Add the trusted interaction path, versioned verifier and
    proposal delivery in `host/rootlib/ra_common/approval.py` and `host/bin/ra-calendar`.
    Done when Approve and Discard work on a test calendar, and forged, wrong-user,
    wrong-install, altered-preview and replayed requests make no changes. If the trust
    decision is deferred, the mention jobs can ship with approvals off.
-5. **Owner mentions and thread replies.** Extend the Slack adapter and core conversation
-   routing. Done when allowlisted mentions get a reply in the right thread, and tests show
-   that the owner DM session and owner-only actions are unavailable from the shared thread.
-   Follow-up turns still require an explicit mention in v1.
-6. **Coworker mentions.** Add the restricted runner in `host/lib/chat/chat_turn.py`
-   and the provider launch boundary. Done when a second alt account can get a scoped
+5. **Owner mentions and thread replies.** Extend the Slack adapter and conversation routing.
+   Add the restricted runner in `host/lib/chat/chat_turn.py` and enforce isolation at the
+   provider launch boundary for every channel turn. Done when an allowlisted owner mention
+   gets a reply in the right thread and tests show that the turn cannot read private history,
+   memory or files, use tools, MCP, sudo or ambient credentials, or submit a privileged proposal. Test
+   that pending external sharing blocks intake and that a channel becoming externally shared
+   during a turn blocks its reply. Test that an unknown status blocks posting. Follow-up
+   turns still require an explicit mention in v1.
+6. **Coworker mentions.** Extend eligibility in the Slack adapter and reuse the restricted
+   runner and channel checks from job 5. Done when a second alt account can get a scoped
    answer and tests show that requests cannot reach owner state, tools or other destinations.
 
 After the pilot, schedule files, private overview and each new approval workflow as separate
@@ -356,7 +378,7 @@ exceptions as callers move. Apply the same API boundary to Slack.
 - Can the work box issue approvals, or does policy require an independent issuer, audit
   writer or executor? Is calendar the right first action, or should the pilot start with chat only?
 - Who installs the app, enrolls or replaces the owner, and revokes credentials? Which channels
-  and people can participate, and what happens when a channel becomes externally shared?
+  and people can participate, and who manages the channel allowlist when sharing changes?
 - Which work data can go to the configured model provider? How long can thread context be
   retained and what usage limits should the pilot have?
 - Which post-pilot feature comes first: files, owner overview, native commands or task notices?
