@@ -1,5 +1,6 @@
 """CI result validation and bridge recording with a fake root reader."""
 
+import io
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ from unittest import mock
 import support  # noqa: F401 (host imports)
 from devjobs import ci_results as ci
 from tracing import task_report
+from ra_common.text import untrusted_block
 
 HEAD = "a" * 40
 TRACE = "t_0123456789abcdef"
@@ -38,6 +40,9 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual((doc["ran"], doc["failed_count"], doc["errors_count"]), (1, 1, 1))
         self.assertEqual(doc["durations"], {CASE: 3.0})
         self.assertEqual(doc["errors"], [FIXTURE_ERROR])
+        self.assertIsNone(doc["passed_tests"])
+        doc = ci.parse_summary(json.dumps(dict(summary(), v=2, passed_tests=[CASE])).encode())
+        self.assertEqual(doc["passed_tests"], [CASE])
 
     def test_invalid_summary(self):
         bad = [b" " * (ci.MAX_SUMMARY + 1), b"{}", b"{", b"\xff", b"[" * 2000,
@@ -45,7 +50,9 @@ class SummaryTest(unittest.TestCase):
         for changes in ({"ran": True}, {"extra": "text"}, {"duration_s": float("nan")},
                         {"failed": ["test_m.T.odd/path"]}, {"errors": ["+2 more"]},
                         {"failed": ["test_m.T.test_💥"]}, {"failed": [CASE, CASE]},
-                        {"slowest": [{"id": CASE, "s": 0}]}, {"durations": {CASE: -1}}):
+                        {"slowest": [{"id": CASE, "s": 0}]}, {"durations": {CASE: -1}}, {"v": 2},
+                        {"v": 2, "passed_tests": []}, {"v": 2, "passed_tests": [CASE], "failed": [CASE]},
+                        {"v": 2, "passed_tests": ["test_m.T.odd/path"]}):
             bad.append(json.dumps(dict(summary(), **changes)).encode())
         for raw in bad:
             with self.subTest(raw=raw[:80]):
@@ -80,7 +87,8 @@ class ActionsTraceTest(unittest.TestCase):
                              "completed_at": "2026-12-08T00:02:00Z"},
                      "step": {"name": "Validate", "started_at": "2026-12-08T00:01:00Z",
                               "completed_at": "2026-12-08T00:01:10Z"}, "log": "Never copy this"}
-        reply = subprocess.CompletedProcess([], 0, json.dumps(root_data).encode(), b"secret")
+        frame = untrusted_block([json.dumps(root_data)], "GitHub data", "validate result")
+        reply = subprocess.CompletedProcess([], 0, ("\n".join(frame) + "\n").encode(), b"secret")
         with mock.patch.object(ci.subprocess, "run", return_value=reply) as call:
             self.assertTrue(ci.record_actions(message()))
         self.assertEqual(call.call_args.kwargs["env"]["RA_TRACE_ID"], TRACE)
@@ -99,7 +107,7 @@ class ActionsTraceTest(unittest.TestCase):
         with mock.patch.object(ci, "read_actions", return_value={"summary_status": "ok", "summary": "odd",
                                                                 "pr_numbers": [9]}) as read:
             self.assertTrue(ci.record_actions(message(head_repo="other/repo", pr_numbers=[])))
-        self.assertEqual(read.call_args.args[-1], "other:agent/change-abc123")
+        self.assertEqual(read.call_args.args[-1], "other/repo:agent/change-abc123")
         e = self.first()
         self.assertEqual((e["outcome"], e["reason"], e["meta"]["pr"]), ("error", "summary_invalid", 9))
         self.assertFalse(e["meta"]["dev_job"])
@@ -114,6 +122,43 @@ class ActionsTraceTest(unittest.TestCase):
         (path,) = (self.traces / "turns").glob("*.jsonl")
         self.assertEqual([json.loads(line)["reason"] for line in path.read_text().splitlines()],
                          ["invalid_workflow_run", "summary_read_failed", "summary_read_failed"])
+
+
+    def test_replays_durable_receipt_after_queue_and_artifact_expire(self):
+        body = message()
+        key = ci.completion_key(body)
+        s3 = mock.Mock()
+        s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": key}]}]
+        s3.get_object.return_value = {"Body": io.BytesIO(json.dumps(body).encode())}
+        ledger = self.traces / "receipts.json"
+        received = ci.utc_time(body["run"]["completed_at"]).timestamp() + 8 * 86400
+        with mock.patch.object(ci.time, "time", return_value=received), mock.patch.object(ci, "aws_client", return_value=s3), \
+                mock.patch.object(ci, "read_actions", return_value={"summary_status": "summary_missing"}) as read:
+            ci.CompletionInbox("activity", ledger).replay()
+            restarted = ci.CompletionInbox("activity", ledger)
+            restarted.replay()
+            self.assertTrue(restarted.collect(body))
+        read.assert_called_once()
+        s3.get_object.assert_called_once_with(Bucket="activity", Key=key)
+        event = self.first()
+        self.assertEqual((event["action"], event["trace_id"], event["reason"]), ("ci.run", TRACE, "summary_missing"))
+        self.assertEqual(event["meta"]["completed_at"], body["run"]["completed_at"])
+        self.assertEqual(event["meta"]["conclusion"], body["run"]["conclusion"])
+
+    def test_rate_limit_stays_retryable_beyond_regular_retry_budget(self):
+        refused = subprocess.CompletedProcess([], 3, b'{"reason":"rate_limit"}\n', b"rate limited")
+        result = untrusted_block([json.dumps({"summary_status": "ok", "summary": json.dumps(summary())})],
+                                 "GitHub data", "validate result")
+        completed = subprocess.CompletedProcess([], 0, ("\n".join(result) + "\n").encode(), b"")
+        inbox = ci.CompletionInbox("activity", self.traces / "receipts.json")
+        with mock.patch.object(ci.subprocess, "run", side_effect=[refused] * 4 + [completed]):
+            for _ in range(4):
+                self.assertFalse(inbox.collect(message()))
+            self.assertTrue(inbox.collect(message()))
+        (path,) = (self.traces / "turns").glob("*.jsonl")
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([e["reason"] for e in events], ["summary_rate_limited"] * 4 + [None])
+        self.assertEqual(events[-1]["meta"]["tests"]["durations"], {CASE: 3.0})
 
 
 class WeeklyTextTest(unittest.TestCase):

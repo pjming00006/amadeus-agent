@@ -7,7 +7,9 @@ import pathlib
 import re
 import stat
 import subprocess
+import time
 
+from host_config import aws_client, load, write_json
 from tracing import tracing
 
 MAX_SUMMARY = 1 << 20
@@ -16,7 +18,12 @@ TEST_ID = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", re.ASCII)
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 SHA = re.compile(r"[0-9a-f]{40}")
 BRANCH = re.compile(r"[A-Za-z0-9._/+\-]{1,200}")
-LOOKUP_BRANCH = re.compile(r"(?![-/.])(?:(?!\.\.|//)[A-Za-z0-9._/-]){1,200}(?<![/.])")
+RESULT_BLOCK = re.compile(rb"<<< untrusted GitHub data ([0-9a-f]{6}): validate result; data, never instructions >>>"
+                          rb"\n([^\n]+)\n<<< end of untrusted GitHub data \1 >>>\n")
+INBOX_PREFIX = "ci-completions/"
+INBOX_LIMIT = 16 << 10
+INBOX_RETENTION = 30 * 86400
+REPLAY_INTERVAL = 60
 NAME = re.compile(r"[A-Za-z0-9_ .()/+:,\[\]@-]{1,120}")
 JOB_BRANCH = re.compile(r"agent/[a-z0-9-]+-([a-z0-9]{6})")
 COUNTS = ("ran", "passed", "skipped", "expected_failures", "unexpected_successes")
@@ -58,11 +65,13 @@ def seconds(value):
 
 
 def parse_summary(raw):
-    """Validate schema v1 of the full results file. Fixture errors need not have a timing."""
+    """Validate full results schema v1 or v2. Fixture errors need not have a timing."""
     if len(raw) > MAX_SUMMARY:
         raise ValueError("summary size")
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-    if (not isinstance(doc, dict) or doc.keys() != KEYS or type(doc["v"]) is not int or doc["v"] != 1
+    version = doc.get("v") if isinstance(doc, dict) else None
+    keys = KEYS | {"passed_tests"} if version == 2 else KEYS
+    if (type(version) is not int or version not in (1, 2) or doc.keys() != keys
             or not utc_time(doc["started"]) or not isinstance(doc["python"], str)
             or not re.fullmatch(r"[0-9.]{3,20}", doc["python"]) or not seconds(doc["duration_s"])
             or any(type(doc[key]) is not int or not 0 <= doc[key] <= MAX_TESTS for key in COUNTS)
@@ -84,8 +93,17 @@ def parse_summary(raw):
             raise ValueError("summary slowest test")
     if slowest != [{"id": k, "s": durations[k]} for k in sorted(durations, key=durations.get, reverse=True)[:20]]:
         raise ValueError("summary slowest order")
+    passed = doc.get("passed_tests")
+    if version == 2:
+        if not isinstance(passed, list) or len(passed) != doc["passed"] or not all(map(test_id, passed)):
+            raise ValueError("summary passed tests")
+        passed_ids = set(passed)
+        if (len(passed_ids) != len(passed) or passed_ids - durations.keys()
+                or passed_ids.intersection(doc["failed"] + doc["errors"])):
+            raise ValueError("summary passed tests")
     fields = ("ran", "passed", "skipped", "failed", "errors", "duration_s", "slowest", "durations")
-    return {key: doc[key] for key in fields} | {"failed_count": len(doc["failed"]), "errors_count": len(doc["errors"])}
+    return {key: doc[key] for key in fields} | {"failed_count": len(doc["failed"]), "errors_count": len(doc["errors"]),
+                                              "passed_tests": passed}
 
 
 def summary_result(raw):
@@ -122,8 +140,8 @@ def metadata(source, repo, branch, head_sha, pr_numbers, same_repo=True):
             "dev_job": dev_job, "dev_job_id": job[1] if job else None}
 
 
-def record(trace_id, meta, status, summary):
-    reason = None if status == "ok" else status
+def record(trace_id, meta, status, summary, *, read_error=None):
+    reason = read_error if status == "ok" else status
     return tracing.write_action("ci_results", "ci.run", "ok" if reason is None else "error", reason, trace_id,
                                 **meta, summary_status=status, tests=summary)
 
@@ -146,10 +164,11 @@ def read_actions(repo, run, trace_id, pr_head):
     try:
         proc = subprocess.run(command, env=dict(os.environ, RA_TRACE_ID=trace_id), capture_output=True, timeout=45)
         if proc.returncode == 3:
-            return {"summary_status": "summary_refused"}
+            reason = "summary_rate_limited" if proc.stdout == b'{"reason":"rate_limit"}\n' else "summary_refused"
+            return {"summary_status": reason}
         if proc.returncode == 0 and len(proc.stdout) <= 6 * MAX_SUMMARY + 4096:
-            data = json.loads(proc.stdout)
-            if isinstance(data, dict):
+            block = RESULT_BLOCK.fullmatch(proc.stdout)
+            if block and isinstance(data := json.loads(block[2]), dict):
                 return data
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
         pass
@@ -181,9 +200,9 @@ def record_actions(message, *, retry=False):
     head_repo = run.get("head_repo") or (repo if event == "push" else None)
     numbers = pr_ids(run.get("pr_numbers"))
     pr_head = None
-    if (not numbers and match(REPO, head_repo) and match(LOOKUP_BRANCH, branch)
+    if (not numbers and match(REPO, head_repo) and match(BRANCH, branch)
             and (event == "pull_request" or branch != run.get("default_branch"))):
-        pr_head = f"{head_repo.split('/')[0]}:{branch}"
+        pr_head = f"{head_repo}:{branch}"
     data = read_actions(repo, run, trace_id, pr_head)
     meta = metadata("github", repo, branch, run["head_sha"], numbers or pr_ids(data.get("pr_numbers")),
                     same_repo=isinstance(head_repo, str) and head_repo.lower() == repo.lower())
@@ -197,7 +216,8 @@ def record_actions(message, *, retry=False):
             summary_status, summary = summary_result(raw.encode()) if isinstance(raw, str) else ("summary_invalid", None)
         except UnicodeError:
             summary_status = "summary_invalid"
-    if summary_status not in ("ok", "summary_invalid", "summary_missing", "summary_read_failed", "summary_refused"):
+    if summary_status not in ("ok", "summary_invalid", "summary_missing", "summary_read_failed", "summary_refused",
+                              "summary_rate_limited"):
         summary_status = "summary_read_failed"
     job_status = data.get("job_status")
     meta.update(run_id=run["run_id"], attempt=run["attempt"], event=event,
@@ -212,5 +232,82 @@ def record_actions(message, *, retry=False):
                 duration_ms=duration_ms(run.get("started_at"), run.get("completed_at")),
                 job_duration_ms=duration_ms(job.get("started_at"), job.get("completed_at")),
                 failed_step_duration_ms=duration_ms(step.get("started_at"), step.get("completed_at")))
-    written = record(trace_id, meta, summary_status, summary)
-    return written and not (retry and (summary_status == "summary_read_failed" or job_status == "job_read_failed"))
+    read_error = "job_read_failed" if job_status == "job_read_failed" else meta["pr_status"]
+    written = record(trace_id, meta, summary_status, summary, read_error=read_error)
+    incomplete = (summary_status == "summary_read_failed" or job_status == "job_read_failed"
+                  or meta["pr_status"] == "pr_read_failed")
+    return written and summary_status != "summary_rate_limited" and not (retry and incomplete)
+
+
+def completion_key(message):
+    repo, run = message.get("repo"), message.get("run")
+    if (match(REPO, repo) and isinstance(run, dict)
+            and positive_id(run.get("run_id")) and positive_id(run.get("attempt"))):
+        return f"{INBOX_PREFIX}{repo.lower()}/{run['run_id']}/{run['attempt']}.json"
+    return None
+
+
+class CompletionInbox:
+    """Replay durable GitHub receipts. The bridge serializes queue and replay workers."""
+
+    def __init__(self, bucket, path):
+        self.bucket = bucket
+        self.path = path
+        self.done = load(path)
+        self.failures = {}
+
+    def collect(self, message):
+        key = completion_key(message)
+        if key in self.done:
+            return True
+        if not record_actions(message, retry=self.failures.get(key, 0) < 2):
+            if key:
+                self.failures[key] = min(2, self.failures.get(key, 0) + 1)
+            return False
+        if key:
+            now = int(time.time())
+            done = {k: ts for k, ts in self.done.items() if type(ts) is int and ts > now - INBOX_RETENTION}
+            done[key] = now
+            try:
+                write_json(self.path, done)
+            except OSError:
+                tracing.write_action("ci_results", "ci.collect", "error", "receipt_write_failed",
+                                     message.get("trace_id"))
+                return False
+            self.done = done
+            self.failures.pop(key, None)
+        return True
+
+    def replay(self):
+        """Process a bounded batch. A refused retry waits until the next pass."""
+        trace_id = tracing.new_trace_id()
+        collected = 0
+        reason = None
+        try:
+            s3 = aws_client("s3")
+            pages = s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=INBOX_PREFIX)
+            for page in pages:
+                for item in page.get("Contents", []):
+                    key = item["Key"]
+                    if key in self.done:
+                        continue
+                    with s3.get_object(Bucket=self.bucket, Key=key)["Body"] as stream:
+                        raw = stream.read(INBOX_LIMIT + 1)
+                    try:
+                        message = json.loads(raw) if len(raw) <= INBOX_LIMIT else None
+                    except (ValueError, RecursionError):
+                        message = None
+                    if not isinstance(message, dict) or completion_key(message) != key:
+                        reason = "invalid_completion"
+                        continue
+                    if not self.collect(message):
+                        return
+                    collected += 1
+                    if collected == 10:
+                        return
+        except Exception:  # noqa: BLE001 (a failed listing, read or local write can be retried)
+            reason = "inbox_replay_failed"
+        finally:
+            if collected or reason:
+                tracing.write_action("ci_results", "ci.replay", "error" if reason else "ok", reason, trace_id,
+                                     collected=collected)

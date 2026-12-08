@@ -34,6 +34,7 @@ with events as (
     try_cast(meta ->> '$.tests.errors_count' as integer) as errors_count,
     try_cast(meta ->> '$.tests.skipped' as integer) as skipped,
     try_cast(meta ->> '$.tests.duration_s' as double) as test_duration_s,
+    try_cast(json_extract(meta, '$.tests.passed_tests') as varchar[]) as passed_tests,
     try_cast(json_extract(meta, '$.tests.failed') as varchar[]) as failed_tests,
     try_cast(json_extract(meta, '$.tests.errors') as varchar[]) as errored_tests,
     json_extract(meta, '$.tests.slowest') as slowest,

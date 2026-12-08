@@ -54,9 +54,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "activity" {
       days = var.activity_retention_days
     }
   }
+
+  rule {
+    id     = "expire-ci-completions"
+    status = "Enabled"
+
+    filter {
+      prefix = "ci-completions/"
+    }
+
+    expiration {
+      days = 30
+    }
+  }
 }
 
-# The host: list and read events, nothing else. Writes are denied explicitly (the boundary denies them too).
+# The host: list and read events and CI completions. Writes are denied explicitly (the boundary denies them too).
 data "aws_iam_policy_document" "host_activity" {
   statement {
     sid       = "ListActivity"
@@ -66,14 +79,14 @@ data "aws_iam_policy_document" "host_activity" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["events/*"]
+      values   = ["events/*", "ci-completions/*"]
     }
   }
 
   statement {
     sid       = "ReadActivity"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.activity.arn}/events/*"]
+    resources = ["${aws_s3_bucket.activity.arn}/events/*", "${aws_s3_bucket.activity.arn}/ci-completions/*"]
   }
 
   statement {

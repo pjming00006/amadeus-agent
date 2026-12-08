@@ -54,6 +54,10 @@ class Lock:
         os.close(self.fd)
 
 
+class RateLimited(Refused):
+    """A refusal that clears when the rolling window moves."""
+
+
 def take_slot(p, parent, now, limit, what, window=86400, per="24 hours"):
     """Rolling `window` seconds (default 24 h; `per` names it in the refusal) of requests, kept in the root-only
     file p: Refused when `limit` were made already, else records `now`. Call with the tool's lock held."""
@@ -65,7 +69,7 @@ def take_slot(p, parent, now, limit, what, window=86400, per="24 hours"):
     if len(times) >= limit:
         free = datetime.datetime.fromtimestamp(min(times) + window).astimezone()
         free = free.strftime("%H:%M:%S" if window < 86400 else "%Y-%m-%d %H:%M")
-        raise Refused(f"rate limit: {limit} {what} per {per} already; next one possible after {free}")
+        raise RateLimited(f"rate limit: {limit} {what} per {per} already; next one possible after {free}")
     files.write_private(p, json.dumps(times + [now]))
 
 

@@ -37,7 +37,7 @@ uses (host/lib/devjobs/github_auth.py); this tool can't import that (root, -I), 
 Read only: check_request() is the one gate in front of http_open. With the repo token it allows only GET, only to
 an explicit list of REST endpoints of the one resolved repo (pulls list/get, pull files, reviews, review comments,
 issues list/get, issue comments, an issue's timeline, a commit's check-runs and status, a check run's annotations, compare, the Actions runs of one full
-commit SHA, a run's jobs, a job's logs, attempt jobs and test artifacts). No generic API path,
+commit SHA and associated PRs, a run's jobs, a job's logs, attempt jobs and test artifacts). No generic API path,
 no POST/PATCH/PUT/DELETE. The one POST is GitHub's
 token mint (/app/installations/<id>/access_tokens, with the App's JWT, asking only for read permissions on the one
 repo); with the JWT the gate allows nothing else but the GET of the repo's installation.
@@ -54,7 +54,7 @@ and file names come from other people (and agents). They are printed only inside
 fresh tag (ra_common.text.untrusted_block, as ra-calendar), hidden/control characters replaced. Outside it are only
 numbers, fixed words, validated SHAs and times (the owner's zone). Job logs are attacker-influenced too (a PR's
 code writes them): ANSI codes and timestamps stripped, each line cleaned, all inside the block.
-`validate-result` is a machine interface: the caller validates the untrusted test results carried in its JSON.
+`validate-result` is a machine interface: its JSON is enclosed in an untrusted GitHub data block.
 
 Each run appends one metadata-only action event to /srv/agent/traces/actions/ (verb, repo, PR or issue number,
 outcome, request count, duration; for logs the job count, bytes and lines; never PR, issue, label or log text). Read-only, so no activity-log line (that log is for changes).
@@ -196,7 +196,7 @@ REF = r"(?![-/.])(?:(?!\.\.|//)[A-Za-z0-9._/-]){1,200}(?<![/.])"  # no "..", "//
 REF_RE = re.compile(REF)
 SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
-PR_HEAD = re.compile(rf"{OWNER}:{REF}")
+PR_HEAD = re.compile(rf"{OWNER}/{NAME}:[A-Za-z0-9._/+\-]{{1,200}}")
 NUMBER_RE = re.compile(r"[1-9][0-9]{0,8}")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
 ID = r"[1-9][0-9]{0,15}"  # run, job and check-run ids
@@ -208,13 +208,13 @@ LABEL_RE = re.compile(r"[^,\s](?:[^,]{0,48}[^,\s])?")  # GitHub label names: at 
 REPO_PATH = re.compile(rf"/repos/({OWNER})/({NAME})(/.*)")
 REPO_GETS = (
     (re.compile(r"/pulls"), {"state", "per_page", "sort", "direction"}, {}),
-    (re.compile(r"/pulls"), {"head", "state", "per_page"}, {"head": PR_HEAD}),
     (re.compile(r"/pulls/[1-9][0-9]{0,8}"), set(), {}),
     (re.compile(r"/pulls/[1-9][0-9]{0,8}/(?:files|reviews|comments)"), {"per_page", "page"}, {}),
     (re.compile(r"/issues"), {"state", "labels", "per_page", "page", "sort", "direction"}, {}),
     (re.compile(r"/issues/[1-9][0-9]{0,8}"), set(), {}),
     (re.compile(r"/issues/[1-9][0-9]{0,8}/(?:comments|timeline)"), {"per_page", "page"}, {}),
     (re.compile(r"/commits/[0-9a-f]{7,40}/(?:check-runs|status)"), {"per_page"}, {}),
+    (re.compile(r"/commits/[0-9a-f]{40}/pulls"), {"per_page"}, {}),
     (re.compile(rf"/check-runs/{ID}/annotations"), {"per_page"}, {}),
     (re.compile(rf"/compare/{REF}\.\.\.{REF}"), {"per_page"}, {}),
     (re.compile(r"/actions/runs"), {"head_sha", "per_page"}, {"head_sha": FULL_SHA}),
@@ -571,15 +571,20 @@ def cmd_validate_result(repo, run_id, attempt, head_sha, pr_head):
 
     if pr_head:
         try:
-            pulls = as_list(c.get("/pulls", head=pr_head, state="all", per_page=100))
-            result["pr_numbers"] = [p.get("number") for p in pulls if (p.get("head") or {}).get("sha") == head_sha]
+            head_repo, branch = pr_head.split(":", 1)
+            pulls = as_list(c.get(f"/commits/{head_sha}/pulls", per_page=100))
+            heads = ((p.get("number"), p.get("head") or {}) for p in pulls)
+            result["pr_numbers"] = [
+                number for number, head in heads if head.get("ref") == branch
+                and str((head.get("repo") or {}).get("full_name") or "").lower() == head_repo.lower()
+            ]
         except (Failed, OSError):
             result["pr_status"] = "pr_read_failed"
     statuses = {key: result[key] for key in ("job_status", "summary_status", "pr_status") if key in result}
     errors = ("summary_invalid", "summary_read_failed", "job_read_failed", "pr_read_failed")
     if reason := next((s for s in statuses.values() if s in errors), None):
         trace(outcome="error", reason=reason)
-    return json.dumps(result), statuses
+    return "\n".join(untrusted_block([json.dumps(result)], "GitHub data", "validate result")), statuses
 
 
 # ---- formatting -----------------------------------------------------------------------------------------------
@@ -1252,7 +1257,7 @@ def parser():
     s.add_argument("run_id")
     s.add_argument("attempt")
     s.add_argument("head_sha")
-    s.add_argument("--pr-head", metavar="OWNER:BRANCH")
+    s.add_argument("--pr-head", metavar="OWNER/REPO:BRANCH")
     s = sub.add_parser("compare", help="ahead/behind, commits and files between two refs")
     s.add_argument("repo")
     s.add_argument("base")
@@ -1275,7 +1280,12 @@ def run(argv):
         raise Failed("needs root; run: sudo ra-github " + " ".join(argv))
     trace(f"github.{args.cmd}")
     RUN["cap"] = REQUEST_CAPS.get(args.cmd, MAX_REQUESTS)
-    rate_slot()
+    try:
+        rate_slot()
+    except approval.RateLimited:
+        if args.cmd == "validate-result":
+            print('{"reason":"rate_limit"}')
+        raise
     if args.cmd == "repos":
         text, details = cmd_repos()
     else:

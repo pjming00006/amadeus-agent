@@ -7,7 +7,9 @@ small fixture dataset, the fct/mart numbers, a missing tools/ (and actions/) dir
 CI has no dbt, so those skip there.
 """
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -803,6 +805,23 @@ class GatewayProvidersTest(unittest.TestCase):
         self.assertEqual(listed, declared)
 
 
+class CiWeekTraceTest(unittest.TestCase):
+    def test_success_and_build_and_query_failures_are_traced(self):
+        trace_id = "t_0123456789abcdef"
+        args = ["ci-week", "2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z"]
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base,
+                                            "RA_TRACE_ID": trace_id}), mock.patch.object(ta, "need_duckdb"), \
+                mock.patch.object(ta, "build", side_effect=[(True, 0, ""), (False, 0, "dbt error"), (True, 0, "")]), \
+                mock.patch.object(ta, "ci_week_metrics", side_effect=[{}, OSError("query details")]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual([ta.main(args) for _ in range(3)], [0, 1, 1])
+            (p,) = (pathlib.Path(base) / "turns").glob("*.jsonl")
+            events = [json.loads(line) for line in p.read_text().splitlines()]
+        self.assertEqual([(e["action"], e["trace_id"], e["outcome"], e["reason"]) for e in events],
+                         [("ci.week", trace_id, "ok", None), ("ci.week", trace_id, "error", "build_failed"),
+                          ("ci.week", trace_id, "error", "query_failed")])
+
+
 @unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
 class CiModelsTest(unittest.TestCase):
     def test_reruns_duplicates_windows_and_weekly_rankings(self):
@@ -827,12 +846,23 @@ class CiModelsTest(unittest.TestCase):
 
         failed = run(yesterday, "failure", 1, tests=summary([CASE], [FIXTURE_ERROR]))
         events = [failed, run(yesterday, "failure", 1),  # redelivery without the artifact
-                  run(yesterday, "success", 2, tests=summary()),
+                  run(yesterday, "success", 2, tests=dict(summary(), v=2, passed_tests=[CASE])),
                   run(yesterday, "failure", 1, run_id=51, tests=summary([CASE])),
                   run(yesterday, "failure", 1, source="host", tests=summary([CASE])),
                   run(yesterday + datetime.timedelta(seconds=1), "success", 1, source="host", base_sha="c" * 40,
                       tests=summary()),
                   run(older, "failure", 1, run_id=52, tests=summary([CASE]))]
+        exclusions = {"test_m.T.test_skip": {"skipped": 1}, "test_m.T.test_expected": {"expected_failures": 1},
+                      "test_m.T.test_legacy": {"passed": 1}}
+        for run_id, (case, outcome) in enumerate(exclusions.items(), 60):
+            timing = {"durations": {case: 5.0}, "slowest": [{"id": case, "s": 5.0}]}
+            before = dict(summary([case]), **timing)
+            after = dict(summary(), **timing)
+            if case != "test_m.T.test_legacy":
+                after.update(v=2, passed=0, passed_tests=[])
+            after.update(outcome)
+            events.extend([run(older, "failure", 1, run_id=run_id, tests=before),
+                           run(older, "success", 2, run_id=run_id, tests=after)])
         fixture = {}
         for event in events:
             fixture.setdefault(f"turns/{event['ts'][:10]}.jsonl", []).append(event)
@@ -840,6 +870,12 @@ class CiModelsTest(unittest.TestCase):
             write_fixture(base, fixture=fixture)
             week = run_cli(base, "ci-week", (now - datetime.timedelta(days=7)).isoformat(), now.isoformat())
             self.assertEqual(week.returncode, 0, week.stderr)
+            flags = query(base, "select test_id, flaky from marts.fct_ci_tests where failed and "
+                                "test_id in ('test_m.T.test_expected', 'test_m.T.test_skip', 'test_m.T.test_legacy') "
+                                "order by test_id")
+            self.assertEqual(flags, [{"test_id": "test_m.T.test_expected", "flaky": False},
+                                     {"test_id": "test_m.T.test_legacy", "flaky": None},
+                                     {"test_id": "test_m.T.test_skip", "flaky": False}])
             metrics = json.loads(week.stdout)
             self.assertEqual(metrics["counts"], [{"source": "github", "runs": 3, "failed": 2, "flaky": 1},
                                                  {"source": "host", "runs": 2, "failed": 1, "flaky": 0}])

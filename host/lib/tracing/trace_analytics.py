@@ -32,6 +32,9 @@ import subprocess
 import sys
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(RA_ROOT / "lib"))
+from tracing import tracing  # noqa: E402
+
 PROJECT = RA_ROOT / "analytics"
 REQUIREMENTS = PROJECT / "requirements.txt"
 STAMP = ".ra-requirements.sha256"
@@ -438,13 +441,33 @@ def cmd_sql(args):
     return 0
 
 
-def cmd_ci_week(args):
+def cmd_ci_week(args, argv):
     """Build the CI models and return metrics for the report's exact local week."""
-    params = [datetime.datetime.fromisoformat(args.start), datetime.datetime.fromisoformat(args.end)]
-    ok, _, tail = build(select="+mart_ci_tests")
-    if not ok:
-        print(tail, file=sys.stderr)
+    trace_id = tracing.current_trace_id() or tracing.new_trace_id()
+    reason = "invalid_window"
+    try:
+        params = [datetime.datetime.fromisoformat(args.start), datetime.datetime.fromisoformat(args.end)]
+        if any(dt.utcoffset() is None for dt in params) or params[0] >= params[1]:
+            raise ValueError("CI metrics require an increasing window with UTC offsets")
+        reason = "dependency_unavailable"
+        need_duckdb(argv)
+        reason = "build_failed"
+        ok, _, tail = build(select="+mart_ci_tests")
+        if not ok:
+            print(tail, file=sys.stderr)
+            return 1
+        reason = "query_failed"
+        print(json.dumps(ci_week_metrics(params)))
+        reason = None
+        return 0
+    except Exception:  # noqa: BLE001 (errors are traced with fixed reasons and the weekly report can continue)
+        print(f"trace analytics: CI metrics unavailable ({reason})", file=sys.stderr)
         return 1
+    finally:
+        tracing.write_action("trace_analytics", "ci.week", "error" if reason else "ok", reason, trace_id)
+
+
+def ci_week_metrics(params):
     with locked(warehouse_dir() / ".lock", shared=True), connect() as con:
         counts = _rows(con, """
             select source, count(*) as runs, count_if(failed) as failed, count_if(flaky) as flaky
@@ -458,8 +481,7 @@ def cmd_ci_week(args):
             select test_id, max(duration_s) as seconds from marts.fct_ci_tests
             where completed_at >= ? and completed_at < ? and duration_s is not null
             group by test_id order by seconds desc, test_id limit 5""", params)
-    print(json.dumps({"counts": counts, "failing": failing, "slowest": slowest}))
-    return 0
+    return {"counts": counts, "failing": failing, "slowest": slowest}
 
 
 def cmd_status(_args):
@@ -492,10 +514,11 @@ def main(argv=None):
         ap.error("--days must be at least 1")
     if args.cmd == "install":
         return 0 if install() else 1
-    if args.cmd in ("report", "sql", "ci-week"):
+    if args.cmd == "ci-week":
+        return cmd_ci_week(args, argv)
+    if args.cmd in ("report", "sql"):
         need_duckdb(argv)
-    return {"build": cmd_build, "report": cmd_report, "sql": cmd_sql, "status": cmd_status,
-            "ci-week": cmd_ci_week}[args.cmd](args)
+    return {"build": cmd_build, "report": cmd_report, "sql": cmd_sql, "status": cmd_status}[args.cmd](args)
 
 
 if __name__ == "__main__":

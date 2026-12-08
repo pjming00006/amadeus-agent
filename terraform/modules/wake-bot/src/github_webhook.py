@@ -16,8 +16,8 @@ Checks, cheapest first (nothing past a failed one runs; no SSM read before step 
 Then only these events ask for a rescan: push to the repo's default branch; pull_request opened / reopened /
 ready_for_review / closed / synchronize / converted_to_draft on a same-repo agent/* branch. ping answers "pong";
 everything else is acknowledged (202) and dropped.
-Completed validate workflows use a separate CI result message. Duplicate deliveries of one run attempt
-coalesce, and each distinct attempt is kept.
+Completed validate workflows are saved in a 30-day S3 inbox before the chat queue is notified.
+An existing receipt coalesces duplicate deliveries of the same attempt.
 
 Coalescing: the rescan goes on the chat queue with DelaySeconds=DELAY, and later events for the same repo within
 DELAY s in this execution environment are dropped ("coalesced"): the delayed message hasn't been read yet, so
@@ -42,6 +42,8 @@ import re
 import time
 from datetime import datetime, timezone
 
+from botocore.exceptions import ClientError
+
 import activity
 
 SECRET_NAME = "github-webhook-secret"
@@ -57,7 +59,7 @@ DELIVERY = re.compile(r"[0-9A-Fa-f-]{8,64}")
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 SHA = re.compile(r"[0-9a-f]{40}")
 
-_hits, _refused, _last_rescan, _last_ci = [], [], {}, {}
+_hits, _refused, _last_rescan = [], [], {}
 
 
 def allowed_repos(environ=None):
@@ -134,13 +136,29 @@ def validate_run(payload):
     path = str(run.get("path", "")).partition("@")[0]
     if payload.get("action") != "completed" or path != ".github/workflows/validate.yml":
         return None
-    return {"run_id": run.get("id"), "attempt": run.get("run_attempt"),
-            "event": run.get("event"), "head_sha": run.get("head_sha"), "branch": run.get("head_branch"),
-            "head_repo": (run.get("head_repository") or {}).get("full_name"),
-            "default_branch": (payload.get("repository") or {}).get("default_branch"),
-            "pr_numbers": [pr.get("number") for pr in (run.get("pull_requests") or [])[:100]],
-            "workflow": run.get("name"), "conclusion": run.get("conclusion"),
-            "started_at": run.get("run_started_at"), "completed_at": run.get("updated_at")}
+    fields = {"event": run.get("event"), "head_sha": run.get("head_sha"), "branch": run.get("head_branch"),
+              "head_repo": (run.get("head_repository") or {}).get("full_name"),
+              "default_branch": payload["repository"].get("default_branch"),
+              "workflow": run.get("name"), "conclusion": run.get("conclusion"),
+              "started_at": run.get("run_started_at"), "completed_at": run.get("updated_at")}
+    result = {k: v for k, v in fields.items() if isinstance(v, str) and v.isascii() and len(v) <= 200}
+    numbers = [pr.get("number") for pr in (run.get("pull_requests") or [])[:100]]
+    return dict(result, run_id=run.get("id"), attempt=run.get("run_attempt"),
+                pr_numbers=[n for n in numbers if type(n) is int and 0 < n < 10**16])
+
+
+def store_completion(message):
+    """Keep one receipt per repo/run/attempt, including the original trace ID."""
+    run = message["run"]
+    key = f"ci-completions/{message['repo'].lower()}/{run['run_id']}/{run['attempt']}.json"
+    try:
+        activity.s3().put_object(Bucket=activity.BUCKET, Key=key, Body=json.dumps(message).encode(),
+                                 ContentType="application/json", IfNoneMatch="*")
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") in ("PreconditionFailed", "412"):
+            return False
+        raise
+    return True
 
 
 def handle(event, headers, now=None):
@@ -196,7 +214,7 @@ def handle(event, headers, now=None):
     ci = validate_run(payload) if kind == "workflow_run" else None
     if ci is not None and not (type(ci["run_id"]) is int and 0 < ci["run_id"] < 10**16
                                and type(ci["attempt"]) is int and 0 < ci["attempt"] < 10**9
-                               and SHA.fullmatch(str(ci["head_sha"]))):
+                               and SHA.fullmatch(ci.get("head_sha", ""))):
         return refuse(400, "workflow_run", repo)
     ok, why = ((ci is not None, "completed" if ci is not None else "action")
                if kind == "workflow_run" else wanted(kind, payload))
@@ -207,35 +225,42 @@ def handle(event, headers, now=None):
                         dict(facts, reason=why))
         return h.http(202, "ignored")
     closure = unmerged_close(kind, why, payload, now)
-    recent, key = _last_rescan, repo.lower()
-    if ci:
-        recent, key = _last_ci, (repo.lower(), ci["run_id"], ci["attempt"])
-        for expired in [k for k, queued_at in recent.items() if now - queued_at >= DELAY]:
-            del recent[expired]
-    if not closure and now - recent.get(key, -DELAY) < DELAY:
+    key = repo.lower()
+    if not ci and not closure and now - _last_rescan.get(key, -DELAY) < DELAY:
         activity.record("github", "webhook", "noop", delivery, "system", f"{label}: already queued",
                         dict(facts, reason="coalesced"))
         return h.http(202, "coalesced")
-    if not h.CHAT_QUEUE_URL:
+    if not ci and not h.CHAT_QUEUE_URL:
         activity.record("github", "webhook", "failed", delivery, "system", f"{label}: chat not set up",
                         dict(facts, reason="not_setup"))
         return h.http(503, "chat not set up")
     trace_id = activity.new_trace_id()
+    message = {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}
+    if ci:
+        message.update(command="ci_run", run=ci)
+        try:
+            stored = store_completion(message)
+        except Exception as e:  # noqa: BLE001 (GitHub can redeliver if we did not persist the receipt)
+            print(f"github webhook: completion not stored ({e.__class__.__name__})")
+            activity.record("github", "webhook", "failed", delivery, "system", f"{label}: not stored",
+                            dict(facts, trace_id=trace_id, reason="inbox_write_failed"))
+            return h.http(502, "not stored")
+        if not stored:
+            activity.record("github", "webhook", "noop", delivery, "system", f"{label}: already stored",
+                            dict(facts, reason="coalesced"))
+            return h.http(202, "coalesced")
+    elif closure:
+        message["unmerged_close"] = closure
     try:
-        message = {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}
-        if ci:
-            message.update(command="ci_run", run=ci)
-        elif closure:
-            message["unmerged_close"] = closure
         h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=0 if closure else DELAY,
                            MessageBody=json.dumps(message))
-    except Exception as e:  # noqa: BLE001 (SQS trouble: GitHub shows the delivery failed; redeliver from there)
+    except Exception as e:  # noqa: BLE001
         print(f"github webhook: {kind} not queued ({e.__class__.__name__})")
         activity.record("github", "webhook", "failed", delivery, "system", f"{label}: not queued",
-                        dict(facts, trace_id=trace_id, reason=e.__class__.__name__))
-        return h.http(502, "not queued")
-    if not closure:
-        recent[key] = now
+                        dict(facts, trace_id=trace_id, reason="queue_write_failed" if ci else e.__class__.__name__))
+        return h.http(202, "stored") if ci else h.http(502, "not queued")
+    if not ci and not closure:
+        _last_rescan[key] = now
     queued = "CI result queued" if ci else "rescan queued"
     activity.record("github", "webhook", "started", delivery, "system", f"{label}: {queued}",
                     dict(facts, trace_id=trace_id))

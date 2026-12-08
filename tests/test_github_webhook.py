@@ -70,7 +70,6 @@ class WebhookTest(unittest.TestCase):
         for name in ("_hits", "_refused"):
             getattr(gw, name).clear()
         gw._last_rescan.clear()
-        gw._last_ci.clear()
         h._secret_rechecked.clear()
         p = mock.patch.object(gw.activity, "record", lambda *a, **k: self.records.append(a))
         p.start()
@@ -111,6 +110,19 @@ class WebhookTest(unittest.TestCase):
         self.assertEqual(self.started, [])  # never wakes the host
 
     def test_workflow_completion_preserves_distinct_attempts(self):
+        stored = {}
+
+        def put_object(**obj):
+            self.assertEqual(obj["IfNoneMatch"], "*")
+            key = obj["Key"]
+            if key in stored:
+                raise self.gw.ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            stored[key] = json.loads(obj["Body"])
+
+        s3 = types.SimpleNamespace(put_object=put_object)
+        patch = mock.patch.object(self.gw.activity, "s3", return_value=s3)
+        patch.start()
+        self.addCleanup(patch.stop)
         run = {"id": 333, "run_attempt": 1, "head_sha": "a" * 40, "name": "validate", "head_branch": "agent/test",
                "path": ".github/workflows/validate.yml", "conclusion": "failure", "pull_requests": [{"number": 7}],
                "display_title": "No PR text in the queue"}
@@ -127,6 +139,16 @@ class WebhookTest(unittest.TestCase):
         self.assertEqual((second["run"]["attempt"], second["run"]["conclusion"]), (2, "success"))
         self.assertNotIn("No PR text", json.dumps(first))
         self.assertNotEqual(first["trace_id"], second["trace_id"])
+        self.assertEqual(stored, {f"ci-completions/{REPO}/333/1.json": first,
+                                  f"ci-completions/{REPO}/333/2.json": second})
+        run.update(run_attempt=3)
+        self.h.sqs.send_message = mock.Mock(side_effect=OSError)
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "stored")
+        self.assertIn(f"ci-completions/{REPO}/333/3.json", stored)
+        with mock.patch.object(s3, "put_object", side_effect=OSError):
+            run.update(run_attempt=4)
+            self.assertEqual(self.post(payload, "workflow_run")["statusCode"], 502)
+        self.h.sqs.send_message.assert_called_once()
         self.assertFalse(self.started)
 
     def test_bad_and_missing_signatures_are_refused(self):

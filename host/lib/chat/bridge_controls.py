@@ -77,7 +77,6 @@ def record_queued_here(body, outcome, reason):
 class Controls:
     tb = None  # the bridge module (set by Bridge)
     BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities", "release_job")
-    ci_slots = threading.BoundedSemaphore(2)
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -418,21 +417,36 @@ class Controls:
         self.tg.send(chat_id, reply)
         return "ok", None
 
+    def ci_worker(self, work):
+        if not self.ci_lock.acquire(blocking=False):
+            return
+
+        def run():
+            try:
+                work()
+            finally:
+                self.ci_lock.release()
+
+        threading.Thread(target=run, name="ci-results", daemon=True).start()
+
+    def ci_tick(self):
+        now = time.monotonic()
+        if self.ci_inbox and now >= self.ci_next_replay and not self.ci_lock.locked():
+            self.ci_next_replay = now + ci_results.REPLAY_INTERVAL
+            self.ci_worker(self.ci_inbox.replay)
+
     def unattended(self, body, receipt, *, retry_ci=False):
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
         pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
         a turn, a reply or owner activity."""
         if body.get("command") == "ci_run":
-            # Let SQS make excess work visible again. A bridge restart before the trace write does the same.
-            if self.ci_slots.acquire(blocking=False):
-                def collect():
-                    try:
-                        if ci_results.record_actions(body, retry=retry_ci):
-                            self.delete(receipt)
-                    finally:
-                        self.ci_slots.release()
+            def collect():
+                complete = (self.ci_inbox.collect(body) if self.ci_inbox
+                            else ci_results.record_actions(body, retry=retry_ci))
+                if complete:
+                    self.delete(receipt)
 
-                threading.Thread(target=collect, name="ci-results", daemon=True).start()
+            self.ci_worker(collect)
             return
         if body.get("command") == "pr_rescan" and body.get("unmerged_close"):
             pr_sync.record_webhook_close(body.get("repo"), body["unmerged_close"], body.get("trace_id"))
