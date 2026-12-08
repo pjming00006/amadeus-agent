@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 
@@ -82,9 +83,12 @@ class SlackBridge:
         self.instruction = instruction
         self.wake = asyncio.Event()
         self.verified = asyncio.Event()
+        self.stopping = asyncio.Event()
 
     async def receive(self, socket, bot_user):
         async for frame in socket:
+            if self.stopping.is_set():
+                return
             try:
                 envelope = json.loads(frame)
             except ValueError:
@@ -129,9 +133,10 @@ class SlackBridge:
         for row in self.store.interrupted():
             if row["phase"] == "running":
                 self.trace_turn(row, "aborted", "interrupted")
+                self.store.requeue(row)
             else:
                 action("post", "error", row["trace"], "delivery_unknown")
-            self.store.finish(row)
+                self.store.finish(row)
 
     def trace_turn(self, row, outcome, reason=None, resumed=None, started=None):
         tracing.write_turn(row["trace"], "slack", "openai", outcome, reason=reason, resumed=resumed,
@@ -144,6 +149,8 @@ class SlackBridge:
         except SlackError as exc:
             action("dispatch", "refused", row["trace"], exc.reason)
             self.store.finish(row, discard_prompt=True)
+            return
+        if self.stopping.is_set():
             return
         if self.model is None:
             action("dispatch", "refused", row["trace"], "model_not_configured")
@@ -166,9 +173,17 @@ class SlackBridge:
 
     async def deliver(self, row, destination):
         start = row["sent_chars"]
-        part = row["reply"][start:start + PART_SIZE]
+        # Keep one entry per source character so the saved offset never counts an entity twice.
+        escaped_chars = []
+        escaped_length = 0
+        for char in row["reply"][start:start + PART_SIZE]:
+            escaped = escape(char, quote=False)
+            if escaped_length + len(escaped) > PART_SIZE:
+                break
+            escaped_chars.append(escaped)
+            escaped_length += len(escaped)
         try:
-            await self.api.post(destination, escape(part, quote=False),
+            await self.api.post(destination, "".join(escaped_chars),
                                 before_post=lambda: self.store.sending(row))
         except RateLimited as exc:
             action("post", "error", row["trace"], exc.reason)
@@ -181,12 +196,12 @@ class SlackBridge:
             action("post", "refused" if refused else "error", row["trace"], exc.reason)
             self.store.finish(row)
         else:
-            self.store.sent(row, len(part))
-            action("post", "ok", row["trace"], message_chars=len(part))
+            self.store.sent(row, len(escaped_chars))
+            action("post", "ok", row["trace"], message_chars=len(escaped_chars))
 
     async def work(self):
         self.recover()
-        while True:
+        while not self.stopping.is_set():
             self.wake.clear()
             row = self.store.pending()
             if row is None:
@@ -199,7 +214,16 @@ class SlackBridge:
             elif row["phase"] == "queued":
                 await self.dispatch(row, destination)
             else:
-                await asyncio.sleep(max(0, row["retry_at"] - time.time()))
+                delay = row["retry_at"] - time.time()
+                if delay > 0:
+                    try:
+                        await asyncio.wait_for(self.stopping.wait(), delay)
+                    except TimeoutError:
+                        pass
+                    else:
+                        return
+                if self.stopping.is_set():
+                    return
                 await self.deliver(row, destination)
 
     async def connect(self, websocket):
@@ -245,9 +269,21 @@ class SlackBridge:
             await self.verified.wait()
             await self.work()
 
-        async with asyncio.TaskGroup() as group:
-            group.create_task(self.connect(websocket))
-            group.create_task(work_when_verified())
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, self.stopping.set)
+        try:
+            async with asyncio.TaskGroup() as group:
+                intake = group.create_task(self.connect(websocket))
+                worker = group.create_task(work_when_verified())
+                await self.stopping.wait()
+                intake.cancel()
+                if not self.verified.is_set():
+                    worker.cancel()
+                # Wake an idle worker. An in-flight operation can save its result
+                # before systemd's stop timeout.
+                self.wake.set()
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def read_object(path):

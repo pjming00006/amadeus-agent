@@ -110,6 +110,9 @@ class TurnStore:
     def running(self, row):
         self._write("UPDATE mentions SET phase='running' WHERE seq=?", row["seq"])
 
+    def requeue(self, row):
+        self._write("UPDATE mentions SET phase='queued' WHERE seq=?", row["seq"])
+
     def ready(self, row, reply, *, notice=False):
         self._write("UPDATE mentions SET phase='ready', reply=?, notice=? WHERE seq=?",
                     reply, notice, row["seq"])

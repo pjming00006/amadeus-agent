@@ -81,9 +81,11 @@ with a fresh `@agent` mention from the enrolled owner. The reply stays in that S
 
 Thread text and metadata-only traces live under the private systemd state directory
 `/var/lib/remote-agent-slack`. Completed events and context age out after seven days
-(on restart or when accepting a new mention). A turn interrupted while the model is
-running, or a reply with an uncertain post outcome, is closed without replay. Queued turns
-and replies that can safely resume stay on disk. Send a fresh mention if a turn stops.
+(on restart or when accepting a new mention). On shutdown the service stops intake and
+allows the current operation up to 60 seconds to finish. Queued turns and saved replies
+resume on restart. If the model result was interrupted before it was saved, the service
+runs the model again. If a Slack post has an uncertain outcome, the service closes the
+reply. Check the thread and send a fresh mention if you still need an answer.
 
 The offline fixture covers Slack response shapes and disconnects. Verify app installation,
 scopes, channel metadata, client mention and thread behavior, and model access in your

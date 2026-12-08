@@ -29,7 +29,7 @@ flowchart LR
 | Service | When it restarts |
 |---|---|
 | `remote-agent-chat` (Telegram bridge) | every deploy while Telegram is enabled; running replies (up to 2) get up to 90 s to finish first (the deploy waits for them), and a chat whose reply is still running then gets "⚠️ Reply interrupted" |
-| `remote-agent-slack` (Slack pilot) | every deploy when enabled in systemd; queued turns and safe reply progress resume from disk |
+| `remote-agent-slack` (Slack pilot) | every deploy when enabled in systemd. Shutdown gives the current operation up to 60 s to finish. Queued turns, interrupted model work and saved replies resume from disk |
 | `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker starts no new job and exits by itself once no job runs, if its code changed |
 | `remote-agent-home-line.path` (browser home line outbox) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-homeline`. `ra-homeline --install` restarts `ra-mcp@browser` only when the home line's drop-in or credential changed |

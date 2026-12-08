@@ -3,13 +3,16 @@
 import asyncio
 from contextlib import asynccontextmanager, closing
 import copy
+from html import escape, unescape
 from http.client import RemoteDisconnected
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -273,16 +276,23 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
         posted = self.remote.posts[0]
         self.assertEqual(posted["thread_ts"], "000.0001")
         self.assertTrue(posted["text"].startswith("&lt;@UOTHER&gt;"))
-        self.assertEqual(self.rows()[0]["sent_chars"], slack_bridge.PART_SIZE)
+        delivered = unescape(posted["text"])
+        self.assertEqual(self.rows()[0]["sent_chars"], len(delivered))
+        self.assertEqual(self.remote.reply[:len(delivered)], delivered)
 
     async def test_split_reply_posts_all_parts_to_the_original_root(self):
-        self.remote.reply = "a" * slack_bridge.PART_SIZE + "last part"
+        self.remote.reply = "&<>" * 400 + "last part"
         await self.receive(mention("E1", root="000.0001", ts="000.0030"))
         async with run_background(self.bridge.work()):
             await until(lambda: self.rows()[0]["phase"] == "done")
-        self.assertEqual("".join(post["text"] for post in self.remote.posts), self.remote.reply)
+        parts = [post["text"] for post in self.remote.posts]
+        self.assertTrue(all(0 < len(part) <= slack_bridge.PART_SIZE for part in parts))
+        self.assertEqual("".join(unescape(part) for part in parts), self.remote.reply)
+        self.assertEqual("".join(parts), escape(self.remote.reply, quote=False))
         self.assertEqual([(post["channel"], post["thread_ts"], post["reply_broadcast"])
                           for post in self.remote.posts], [("C1", "000.0001", False)] * 2)
+        routes = [route for route, _ in self.remote.requests]
+        self.assertEqual(routes[-4:], ["/api/conversations.info", "/api/chat.postMessage"] * 2)
         self.assertEqual(self.rows()[0]["sent_chars"], len(self.remote.reply))
 
     async def test_explicit_rate_limit_is_durable_and_retry_rechecks_channel(self):
@@ -311,13 +321,78 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.remote.posts), 1)
         self.assertEqual(self.rows()[0]["sent_chars"], 0)
 
-    async def test_unknown_post_and_interrupted_attempts_are_never_replayed(self):
+    async def test_sigterm_saves_running_model_result_for_restart(self):
+        socket = Socket(mention("E1"), store=self.store)
+        socket_closed = asyncio.Event()
+        model_started = threading.Event()
+        release_model = threading.Event()
+
+        def hold_model():
+            model_started.set()
+            assert release_model.wait(5)
+
+        @asynccontextmanager
+        async def connect(*args, **kwargs):
+            try:
+                yield socket
+            finally:
+                socket_closed.set()
+
+        self.remote.after_model = hold_model
+        service = asyncio.create_task(self.bridge.run(connect))
+        try:
+            await until(model_started.is_set)
+            self.assertEqual(self.rows()[0]["phase"], "running")
+            self.assertEqual(socket.acks, ["envelope-E1"])
+            os.kill(os.getpid(), signal.SIGTERM)
+            await until(socket_closed.is_set)
+            self.assertFalse(service.done())
+        finally:
+            release_model.set()
+            await asyncio.wait_for(service, 5)
+        self.assertEqual(self.rows()[0]["phase"], "ready")
+        self.assertEqual(self.remote.posts, [])
+        self.store.close()
+        self.reopen()
+        await self.receive(mention("E1"))
+        async with run_background(self.bridge.work()):
+            await until(lambda: self.rows()[0]["phase"] == "done")
+        self.assertEqual(len(self.remote.model), 1)
+        self.assertEqual([post["text"] for post in self.remote.posts], [self.remote.reply])
+
+    async def test_restart_requeues_model_result_lost_in_a_forced_stop(self):
+        model_started = threading.Event()
+        release_model = threading.Event()
+
+        def hold_model():
+            model_started.set()
+            assert release_model.wait(5)
+
+        self.remote.after_model = hold_model
+        await self.receive(mention("E1"))
+        try:
+            async with run_background(self.bridge.work()):
+                await until(model_started.is_set)
+        finally:
+            release_model.set()
+        self.assertEqual(self.rows()[0]["phase"], "running")
+        self.remote.after_model = lambda: None
+        self.store.close()
+        self.reopen()
+        await self.receive(mention("E1"))
+        async with run_background(self.bridge.work()):
+            await until(lambda: self.rows()[0]["phase"] == "done")
+        self.assertEqual(len(self.remote.model), 2)
+        self.assertEqual([post["text"] for post in self.remote.posts], [self.remote.reply])
+        traces = "".join(f.read_text() for f in self.trace_dir.rglob("*.jsonl"))
+        self.assertIn('"outcome":"aborted"', traces)
+
+    async def test_unknown_posts_are_never_replayed(self):
         self.remote.post_results = [RemoteDisconnected()]
-        await self.receive(mention("E1"), mention("E2", ts="002"), mention("E3", ts="003"))
+        await self.receive(mention("E1"), mention("E2", ts="002"))
         rows = self.rows()
-        self.store.running(rows[1])
-        self.store.ready(rows[2], "reply")
-        self.store.sending(rows[2])
+        self.store.ready(rows[1], "reply")
+        self.store.sending(rows[1])
         self.store.close()
         self.reopen()
         async with run_background(self.bridge.work()):
@@ -326,7 +401,6 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.remote.posts), 1)
         traces = "".join(f.read_text() for f in self.trace_dir.rglob("*.jsonl"))
         self.assertIn('"reason":"delivery_unknown"', traces)
-        self.assertIn('"outcome":"aborted"', traces)
 
     async def test_missing_model_returns_setup_help_without_model_access(self):
         self.bridge.model = slack_bridge.restricted_model({"backend": "owner-agent"}, {"model_key": MODEL_KEY})
