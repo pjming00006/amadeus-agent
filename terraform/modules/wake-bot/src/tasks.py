@@ -694,6 +694,7 @@ def todo_body(s, t, trace_id, now=None):
     return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "user_id": t.get("user_id"),
             "trace_id": trace_id,
             "todo": {"id": t["id"], "text": t.get("prompt") or "", "summary": t.get("summary") or "",
+                     **({"chat_title": t["chat_title"]} if t.get("chat_title") else {}),
                      "due": utc(when).strftime("%Y-%m-%dT%H:%M:%SZ"),
                      "recurring": not is_one_time(s)}}
 
@@ -1112,11 +1113,14 @@ def chat_gone_request(req):
         if t is not None and str(t.get("chat_id")) != chat:
             raise ValueError(f"task {rid} doesn't deliver to chat {chat}")
     answer = h.telegram_answer("getChat", chat_id=int(chat))
-    new = migrated_to(chat, answer)  # a getChat or getChatMember refusal naming the supergroup
+    # A route check can report a private delivery without triggering the existing send-refusal migration path.
+    new = None if req.get("notice_only") is True else migrated_to(chat, answer)
     refused = isinstance(answer, dict) and not answer.get("ok") or bool(new)
     details = {"chat": chat, "reason": " ".join(str(req.get("reason") or "").split())[:160] or None,
                "telegram": answer.get("description") if refused and not answer.get("ok") else None,
                "sent_to": sent_to or None}
+    if req.get("daily_fallback") is True:
+        details["daily_fallback"] = True
     summary = (t or {}).get("summary") or ""
     if new:
         items = ([(s, t)] if t is not None else []) + live(list_all())  # the reporter even if no longer live

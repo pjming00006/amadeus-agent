@@ -15,7 +15,7 @@ import support
 from support import FakeTelegram
 
 support.stub_boto3()
-from chat import chat_delivery  # noqa: E402
+from chat import chat_delivery, chat_titles  # noqa: E402
 import task_alerts  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 
@@ -43,7 +43,10 @@ class AlertTest(unittest.TestCase):
             (task_alerts, "ALERTS", d / "task-alerts.json"), (task_alerts, "REGISTRY", d / "tasks-seen.json"),
             (task_alerts, "send_email", lambda s, b, **kw: self.emails.append((s, b))),
             (task_alerts, "list_tasks", lambda: self.listed),
-            (chat_delivery, "report", lambda what, chat, reason, sent_to=None: self.reports.append((what, chat, reason))),
+            (chat_delivery, "claim_report", lambda chat: True),
+            (chat_titles, "migrations", lambda: {}),
+            (chat_titles, "cached_title", lambda chat: None),
+            (chat_delivery, "report", lambda what, chat, reason, sent_to=None, **kw: self.reports.append((what, chat, reason))),
         ]
         self.reports = []
         for mod, k, v in patches:
@@ -153,11 +156,12 @@ class AlertTest(unittest.TestCase):
     def test_a_gone_chat_sends_the_result_to_the_owner_and_emails(self):
         self.tg.refuse["-1009"] = FakeTelegram.GONE
         state = {}
-        self.task(chat_id=-1009, state=state)
+        self.task(chat_id=-1009, state=state, chat_title="Trips")
         self.assertEqual([m["chat_id"] for m in self.tg.sent], [-1009, USER])
         text = self.tg.sent[-1]["text"]
-        self.assertTrue(text.startswith("**⏰ t1 · Daily digest**\n↪️ Sent here: task t1's chat isn't reachable "
-                                        "\\(Forbidden: bot was kicked from the group chat\\)\\.\n\nall good"), text)
+        self.assertTrue(text.startswith('**⏰ t1 · Daily digest**\n↪️ Sent here: task t1 chat "Trips" is not usable '
+                                        r"\(bot removed\); Ask the agent to move the task to the group\."
+                                        "\n\nall good"), text)
         self.assertEqual(self.reports, [(("task", "t1"), "-1009", self.KICKED)], "the Lambda records it")
         self.assertIn(str(self.tg.sent[-1]["ids"][0]), state[USER]["msgs"], "the owner replies to it to go on")
         self.assertNotIn("-1009", state)
@@ -192,9 +196,9 @@ class AlertTest(unittest.TestCase):
         self.tg.refuse["-1009"] = FakeTelegram.GONE
         self.task(chat_id=-1009, agent="gemini")
         self.assertEqual(self.tg.sent[-1]["chat_id"], USER)
-        self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n↪️ Sent here: task t1's chat isn't "
-                                                       "reachable (Forbidden: bot was kicked from the group chat).\n"
-                                                       "❌ Not run\nReason: agent gemini"), self.tg.texts()[-1])
+        self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n↪️ Sent here: task t1 chat is not usable "
+                         "(bot removed); Ask the agent to move the task to the group.\n"
+                         "❌ Not run\nReason: agent gemini"), self.tg.texts()[-1])
         self.assertEqual(len(self.emails), 1)
         subject, f = self.body()
         self.assertEqual(subject, "[remote-agent] ❌ Task t1 failed: Daily digest")

@@ -10,3 +10,6 @@ carry ("Process"), still accepted for the same action.
 PEER_BUTTONS = ((("p", "New Conversation"), ("h", "Later"), ("i", "Ignore")),)
 RESUME_BUTTONS = ((("r", "Resume Conversation"),),) + PEER_BUTTONS
 OLD_LABELS = {"p": "Process"}
+
+# Peer card delivery can append this footer after the exact approval preview.
+FALLBACK_PREFIX = "↪️ Sent here: "

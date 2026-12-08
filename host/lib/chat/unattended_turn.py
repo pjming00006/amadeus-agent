@@ -27,12 +27,12 @@ from tracing import tracing
 
 
 def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None, owner=None, what=None,
-         check_migration=None):
+         check_migration=None, **delivery):
     """The labeled reply: bold label, an optional note line, the agent's reply. owner, what: chat_delivery.send's
     fallback (owner None: none). -> chat_delivery.Delivery (ids: the sent message ids, chat_id: where)."""
     head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
     return chat_delivery.send(tg, chat_id, f"{head}\n\n{tb.labeled(agent, reply, account)}", owner,
-                              what or ("task", "?"), check_migration=check_migration, markdown=True, buttons=buttons)
+                              what or ("task", "?"), check_migration=check_migration, markdown=True, buttons=buttons, **delivery)
 
 
 def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session, text, reply):
@@ -57,11 +57,10 @@ def scheduled_refusal(trace, reason, **meta):
 
 
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
-        lock=None, buttons=None, chat_note=None, route=None, candidates=None):
-    """chat_note: a line under the label saying why it's in this chat (lib/chat/dev_chat.py away_note).
-    route: the primary selection on the legacy path. candidates: ordered routing plan when configured."""
+        lock=None, buttons=None, route=None, candidates=None):
+    """Run a turn with its primary route or an ordered routing plan."""
     chat_id = msg["chat_id"]
-    note = chat_note or ""
+    note = ""
     model = route.settings.effective_alias if route else None
     if candidates is not None:
         result, reasons = dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates)
@@ -128,7 +127,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
                 scheduled_refusal(trace, reason, agent=fb)
             return run.not_run(tg, chat_id, label, f"{hit}, and {tb.limit_note(fb, limit)} too", trace=trace)
         destination_label = (trace.get("execution") or {}).get("model_alias") or fb
-        note, agent = "\n".join(filter(None, (chat_note, f"Ran on {destination_label}: {ran_why}."))), fb
+        note, agent = f"Ran on {destination_label}: {ran_why}.", fb
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return
@@ -137,9 +136,12 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
         destination_note = (f"Destination: {alias}" if alias and not model and execution["account"] is None
                             and not trace.get("fallback") else None)
         note = "\n".join(filter(None, (note, destination_note, task_execution.result_line(execution))))
-    reply_chat = run.reply_chat(tg, chat_id) if hasattr(run, "reply_chat") else chat_id
+    reply_chat, fallback = (run.reply_route(tg, chat_id) if hasattr(run, "reply_route")
+                            else (chat_id, msg.get("delivery_fallback")))
+    what = getattr(run, "what", (task_kind or "mail", task.get("id")))
     sent = send(tb, tg, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
-                (task_kind or "mail", task.get("id")), check_migration=getattr(run, "check_migration", None))
+                what, check_migration=getattr(run, "check_migration", None), fallback=fallback,
+                group_title=task.get("chat_title") or getattr(run, "group_title", None), trace_id=trace.get("trace_id"))
     if sent.reason and hasattr(run, "chat_gone"):
         run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert

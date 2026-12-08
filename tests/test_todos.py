@@ -10,15 +10,17 @@ from zoneinfo import ZoneInfo
 
 import support  # noqa: F401  (sys.path for host/lib, wake-bot src)
 import test_group_cards as gc
-from chat import group_cards, todos
+from chat import chat_titles, group_cards, todos
 from tracing import task_report
 
 OWNER, FIRST, SECOND = gc.OWNER, gc.FIRST, gc.SECOND
 
 
-def todo_body(task_id="t1a2b", due="2026-12-07T17:00:00Z", chat=FIRST, text="Call the dentist", recurring=False):
+def todo_body(task_id="t1a2b", due="2026-12-07T17:00:00Z", chat=FIRST, text="Call the dentist", recurring=False,
+              chat_title=None):
     return {"group_card_event": "todo_fire", "chat_id": chat, "user_id": OWNER, "trace_id": "t_0123456789abcdef",
-            "todo": {"id": task_id, "text": text, "summary": "Mon 09:00", "due": due, "recurring": recurring}}
+            "todo": {"id": task_id, "text": text, "summary": "Mon 09:00", "due": due, "recurring": recurring,
+                     **({"chat_title": chat_title} if chat_title else {})}}
 
 
 def wake_bot_tests():
@@ -74,8 +76,9 @@ class TodoLambdaTest(unittest.TestCase):
 
     def test_one_time_fire_queues_a_card_not_a_prompt_and_deletes_the_schedule(self):
         sent = self.fire_setup()
-        tid = tasks.create("-1009", "42", "auto", "Call the dentist", "Tonight", "at(2026-11-24T20:30:00)",
-                           enabled=True, kind="todo")
+        with mock.patch.object(tasks, "chat_title", return_value="Trips"):
+            tid = tasks.create("-1009", "42", "auto", "Call the dentist", "Tonight", "at(2026-11-24T20:30:00)",
+                               enabled=True, kind="todo")
         self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
         h.handle_scheduled(self.stored(tid))
         [m] = sent
@@ -83,7 +86,7 @@ class TodoLambdaTest(unittest.TestCase):
         self.assertNotIn("task", m)
         self.assertNotIn("text", m)
         self.assertEqual(m["todo"], {"id": tid, "text": "Call the dentist", "summary": "Tonight",
-                                     "due": "2026-11-25T04:30:00Z", "recurring": False})
+                                     "due": "2026-11-25T04:30:00Z", "recurring": False, "chat_title": "Trips"})
         self.assertEqual(tasks.activity.RECORDED[-1]["details"]["kind"], "todo")
         self.assertNotIn(tid, self.sched.schedules)
         h.handle_scheduled({"id": tid})
@@ -283,6 +286,22 @@ class TodoCardTest(unittest.TestCase):
     def test_private_chat_todo_clears_from_its_card(self):
         self.fire(chat=int(OWNER))
         [sent] = self.todo_cards(int(OWNER))
+        self.assertNotIn("↪️ Sent here:", sent["text"])
+        self.clear_tap(self.oid(), sent["ids"][-1], chat=int(OWNER))
+        self.assertEqual(self.cards.todos.get(self.oid())["state"], "cleared")
+
+    def test_unusable_group_todo_has_one_fallback_line_and_still_clears(self):
+        self.promote()
+        self.tg.refuse = {str(FIRST): support.FakeTelegram.GONE}
+        with mock.patch.object(group_cards.chat_delivery, "report"), \
+                mock.patch.object(chat_titles, "migrations", return_value={}), \
+                mock.patch.object(chat_titles, "cached_title", return_value=None):
+            self.fire(chat_title="Trips")
+        [sent] = self.todo_cards(OWNER)
+        self.assertEqual(sent["text"].count("↪️ Sent here:"), 1)
+        self.assertIn('to-do t1a2b chat "Trips" is not usable (bot removed); Ask the agent to move the to-do',
+                      sent["text"])
+        self.assertEqual(self.cards.todos.get(self.oid())["delivery"], "fell_back")
         self.clear_tap(self.oid(), sent["ids"][-1], chat=int(OWNER))
         self.assertEqual(self.cards.todos.get(self.oid())["state"], "cleared")
 

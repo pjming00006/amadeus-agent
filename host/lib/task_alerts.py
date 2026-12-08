@@ -220,7 +220,8 @@ class Run:
         from chat import chat_delivery  # lazy: the report doesn't need it
         from chat.telegram_format import notice
         sent = chat_delivery.send(tg, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
-                                  (self.kind, self.task_id))
+                                  (self.kind, self.task_id), group_title=self.task.get("chat_title"),
+                                  trace_id=(trace or {}).get("trace_id"))
         self.failed(reason, trace, gone=sent if sent.reason and not sent.moved_to else None)
 
     def chat_gone(self, sent, trace=None):

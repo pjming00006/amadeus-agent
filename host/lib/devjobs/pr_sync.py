@@ -72,7 +72,7 @@ import threading
 import time
 
 import accounts  # same directory
-from chat import dev_chat
+from chat import chat_delivery, dev_chat
 from devjobs import dev_job_gates, pr_validate
 import host_config  # same directory
 from tracing import tracing
@@ -309,7 +309,7 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     with _scan_lock:
         try:
             refresh_job_prs(repo, gh, trace_id, recover_open_closures=trigger == "start")
-            sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh, owner, note)
+            sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh, owner, note, trace_id)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
             raise
@@ -317,13 +317,13 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     if was_dev:  # the card's send may have followed a migrated dev chat
         chat_id = dev_chat.get() or chat_id
     try:  # pre-merge checks of the clean PRs (own thread; lib/devjobs/pr_validate.py)
-        pr_validate.request(snap, tg, chat_id, trace_id, owner)
+        pr_validate.request(snap, tg, chat_id, trace_id, owner, note)
     except Exception as e:  # noqa: BLE001  (never fails the scan)
         log(f"pre-merge check request for {repo}: {e!r}")
     return sent
 
 
-def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None):
+def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=None):
     dj.git(repo_dir, "fetch", "--quiet", "origin")
     base = dj.default_branch(repo_dir)
     base_ref = f"origin/{base}"
@@ -364,7 +364,8 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None):
             return None, meta, snap
         card = secrets.token_hex(4)
         text, buttons = card_message(repo, base, base_sha, dict(target, **extra), card, len(waiting))
-        sent = dev_chat.deliver(tg, chat_id, text, owner, ("devchat", f"pr{target['number']}"), note, buttons=buttons)
+        sent = dev_chat.deliver(tg, chat_id, text, owner, ("devchat", f"pr{target['number']}"), note,
+                                buttons=buttons, trace_id=trace_id)
         ids = sent.ids
         if ids == []:  # Telegram refused it: try again on the next event
             meta["card"] = "refused"
@@ -372,6 +373,9 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None):
         if sent.reason or note:
             meta["delivered"] = "moved" if sent.moved_to else "fallback"
         landed = sent.chat_id if sent.moved_to or sent.fell_back else chat_id  # taps and edits go there
+        if sent.fallback:
+            text = chat_delivery.with_note(text, chat_delivery.fallback_note(
+                ("devchat", f"pr{target['number']}"), sent.fallback))
         state["cards"][card] = {"repo": repo, "chat_id": landed, "base": base, "base_sha": base_sha,
                                 "created": int(time.time()), "status": "open", "text": text,
                                 "message_id": (ids or [None])[0],

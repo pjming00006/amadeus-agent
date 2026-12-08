@@ -16,7 +16,7 @@ bridge checks the user again and writes the trace event. STATE is the agent user
 user), so before using it route() asks Telegram whether the owner is in that chat (getChatMember, owner_in):
   - a member: the dev chat (cached CHECK_TTL);
   - left or kicked: not used (cached); the message goes to the job's chat with one line under its title,
-    "↪️ Sent here: you aren't in the dev chat "Dev"; /devchat here in a group sets a new one." (away_note);
+    built by chat_delivery for the owner_absent reason;
   - a group that became a supergroup (Telegram's parameters.migrate_to_chat_id, on getChatMember or on a send):
     follow() points STATE at the new id (title and set_at kept, migrated_at + migrated_from added), writes one
     devchat.migrated trace action (old and new id) and reports it to the Lambda (chat_delivery.report, kind
@@ -38,11 +38,10 @@ from chat import chat_delivery
 from chat import chat_titles
 import host_config  # same directory
 from tracing import tracing
+from chat.telegram_api import membership_status
 from chat.telegram_format import notice
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/dev-chat.json"
-MEMBER = ("creator", "administrator", "member", "restricted")
-NOT_MEMBER = ("left", "kicked")
 CHECK_TTL = 3600
 _checked = {}  # (chat, owner) -> (monotonic time, True/False); None answers aren't kept
 log = host_config.log
@@ -86,13 +85,8 @@ def owner_in(tg, chat_id, owner, follow_migration=True, cached=True):
             return owner_in(tg, new, owner, follow_migration=False)
         log(f"dev chat {chat_id}: getChatMember refused ({r.get('description')}); not cached")
         return None
-    member = r.get("result") or {}
-    status = member.get("status")
-    if status in NOT_MEMBER or (status == "restricted" and member.get("is_member") is False):
-        ok = False
-    elif status in MEMBER:
-        ok = True
-    else:
+    ok = membership_status(r)
+    if ok is None:
         return None
     _checked[key] = (time.monotonic(), ok)
     return ok
@@ -119,14 +113,9 @@ def follow(old, new, reason=None, report=True):
     return new
 
 
-def away_note():
-    """The line under the title of a dev-job message that went to the job's chat: the owner isn't in the dev chat."""
-    return f"↪️ Sent here: you aren't in the dev chat {where_text(get(), title())}; /devchat here in a group sets a new one."
-
-
 def route(tg, default, owner=None):
     """Where a dev-job message goes -> (chat, note): the dev chat when one is set (and the owner is in it, when
-    owner and tg are given), else (default, None); default with away_note() when the owner isn't in the dev chat."""
+    owner and tg are given), else (default, None); default with a fallback when the owner is absent."""
     dev = get()
     if not dev:
         return default, None
@@ -135,7 +124,7 @@ def route(tg, default, owner=None):
         if str(dev) == str(default or ""):
             return default, None
         log(f"dev chat {dev}: the owner isn't in it; using the job's chat")
-        return default, away_note()
+        return default, chat_delivery.Fallback(dev, "owner_absent", title())
     return get() or dev, None
 
 
@@ -144,15 +133,17 @@ def target(tg, default, owner=None):
     return route(tg, default, owner)[0]
 
 
-def deliver(tg, chat, text, owner, what, note=None, **kw):
-    """tg.send(chat, text, **kw) for a route() answer -> chat_delivery.Delivery. note: route()'s line, put under the
-    title. The dev chat goes through chat_delivery (owner: the fallback; what: its (kind, id)), and a migration it
+def deliver(tg, chat, text, owner, what, note=None, *, trace_id=None, **kw):
+    """tg.send(chat, text, **kw) for a route() answer -> chat_delivery.Delivery. note: route()'s fallback when
+    it skipped a stored chat. The dev chat goes through chat_delivery, and a migration it
     hits moves STATE too (follow())."""
-    if note:
-        text = chat_delivery.with_note(text, note, kw.get("markdown"))
     dev = get()
+    if note:
+        kind = "devchat" if note.reason == "owner_absent" else what[0]
+        return chat_delivery.send(tg, chat, text, owner, (kind, what[1]), fallback=note, trace_id=trace_id, **kw)
     if dev and str(chat) == dev and str(chat) != str(owner or ""):
-        d = chat_delivery.send(tg, chat, text, owner, what, **kw)
+        d = chat_delivery.send(tg, chat, text, owner, ("devchat", what[1]),
+                               group_title=title(), report_what=what, trace_id=trace_id, **kw)
         if d.moved_to:
             follow(chat, d.moved_to, d.reason, report=False)  # chat_delivery reported it already
         return d

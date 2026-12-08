@@ -38,7 +38,13 @@ sequenceDiagram
   chat) uses it only if it's a group where you (the owner: the first allowlisted ID) are a member
   (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else
   (any private chat, even another allowlisted user's), a missing chat or a failed check means the owner's private
-  chat. A group with other people in it gets a content-free "↪️ Approval sent to your private chat" notice.
+  chat. Previews and outcomes that move to private because the stored group failed the check carry one
+  `↪️ Sent here` line with a reason and a repair hint. They share one delivery activity event per stored
+  group per UTC day. Fallback traces keep the request or approval trace ID when available and record the
+  delivery result. A group with other people in it gets a content-free "↪️ Approval sent to your private chat" notice.
+  For previews verified by root tools, the Lambda adds the routing line after the preview and signs only
+  the original preview text on a tap. If the preview fills the message, the line is sent just before it.
+  Repository approvals store the fallback reason and verify the full rendering, including the line.
   Taps count in either chat, but only yours: the callback checks the tapper is the owner (`is_owner`), not just
   allowlisted; other allowlisted users can chat, never approve (owner decision, 2026-12-02). `/homeline on|off`
   is owner-only the same way. The same goes for Drive shares, calendar

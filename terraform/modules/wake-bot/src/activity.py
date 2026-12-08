@@ -20,8 +20,11 @@ while it's off the event waits in the queue; the bucket stays the record.
 
 import json
 import os
+import re
 import secrets
 import sys
+
+from botocore.exceptions import ClientError
 
 import activity_event
 
@@ -49,9 +52,21 @@ def write(ev):
     if not BUCKET:
         print(f"activity: no ACTIVITY_BUCKET, not stored: {ev['source']} {ev['action']} {ev['outcome']}")
         return
-    s3().put_object(Bucket=BUCKET, Key=activity_event.object_key(ev, secrets.token_hex(4)),
-                    Body=json.dumps(ev, ensure_ascii=True, separators=(",", ":")).encode(),
-                    ContentType="application/json")
+    key = activity_event.object_key(ev, secrets.token_hex(4))
+    details = ev["details"]
+    conditions = {}
+    chat = str(details.get("chat") or "")
+    if ev["action"] == "deliver" and details.get("daily_fallback") is True and re.fullmatch(r"-?[0-9]{1,20}", chat):
+        day = ev["ts"][:10].replace("-", "/")
+        # Host reports and Lambda sends share a slot. Readers use the actual timestamp in the body.
+        key = f"events/{day}/000000-chat-fallback-{chat}.json"
+        conditions["IfNoneMatch"] = "*"
+    try:
+        s3().put_object(Bucket=BUCKET, Key=key, Body=json.dumps(ev, ensure_ascii=True, separators=(",", ":")).encode(),
+                        ContentType="application/json", **conditions)
+    except ClientError as e:
+        if not conditions or e.response.get("Error", {}).get("Code") not in ("PreconditionFailed", "412"):
+            raise
 
 
 def begin():
