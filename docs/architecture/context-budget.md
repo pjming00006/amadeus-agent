@@ -59,14 +59,16 @@ agentctl traces sql "select turn_date, entry, role, provider, model, turns, meas
 
 - `gateway` and `gateway_partial` mark full or partial input coverage for `deepseek` and `local`.
   The first call's alias supplies the model when present. Calls match by trace and attempt ID.
-  Without an attempt ID on either event, calls match a single gateway turn on the trace or
-  the one turn whose wall-time window contains the request start. Dev and review turns can
-  share a trace ID.
-- The gateway records LiteLLM's request start. Older calls estimate it from the completion
-  callback timestamp minus latency. Callback delay can shift that estimate. Tied starts,
-  overlapping matches, or missing timing that prevents ordering or attribution leave input
-  unknown. Gateway refusals are skipped. Missing usage or zero input on a failed first call
-  leaves input unknown even if a later call has usage.
+  When both events lack an attempt ID, they match by trace alone if it has one gateway turn.
+  For shared traces, such as dev and review, the recorded request start must fall within
+  exactly one turn's wall-time window.
+- The gateway records LiteLLM's request start. For calls matched by attempt ID or to a single
+  gateway turn, older events use callback time minus latency to estimate call order. On shared
+  traces without attempt IDs, callback delay can move that estimate into a later turn. These
+  older events leave first-call input unknown for any turn that could have made the call.
+  Tied starts and overlapping matches also leave input unknown. Gateway refusals are skipped.
+  A first call with missing usage, or a failed first call with zero input, leaves input unknown
+  even if a later call has usage.
 - `gateway_unavailable` means no first-call input was measured in the group. Cache read share
   divides cached input by total input across the first calls with both counts and positive input.
   It stays null without those counts. Check both coverage columns before comparing groups.
