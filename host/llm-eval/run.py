@@ -29,9 +29,12 @@ events share; that's where Luna's cost and the local model's tokens come from.
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -44,18 +47,22 @@ sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deplo
 sys.path.insert(0, str(HERE))
 import coding  # noqa: E402
 import evalbox  # noqa: E402  (puts host/lib on sys.path)
+import host_config  # noqa: E402
 import scoring  # noqa: E402
 from chat import gpu_wake  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 CASES = HERE / "cases.json"
-STATE = pathlib.Path.home() / ".local/state/remote-agent/llm-eval"
+STATE = evalbox.STATE
+REQUEST = evalbox.INBOX / "request.json"
 CLAUDE_DIR = STATE / "claude"
 GATEWAY_CLIENT = "/etc/remote-agent/model-gateway.json"
 GPU_PRICE_PER_HOUR = 0.805  # g6.xlarge on-demand, us-west-2 (docs/architecture/gpu-model.md "Cost")
 GPU_IDLE_MINUTES = 10  # the box stops itself after this long without requests (gpu-model-server.md)
 GPU_WAKE_MINUTES = 10
 TURN_TIMEOUT_MIN = 20
+DETACHED_ARGS = ("track", "agents", "cases", "timeout_min")
+DETACHED_RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{12}")
 
 
 class Agent:
@@ -457,9 +464,9 @@ def cmd_check(args):
     return 1 if bad else 0
 
 
-def wake_gpu(a, why):
+def wake_gpu(a, why, *, allow_wake=True):
     """Wake the GPU box for a self-hosted alias -> (why not ready or None, wake time or None)."""
-    if why is not None or not self_hosted(a):
+    if why is not None or not allow_wake or not self_hosted(a):
         return why, None
     print(f"{a.name}: waking the GPU box (sudo ra-gpu start --wait)...", flush=True)
     woke = datetime.datetime.now()
@@ -496,12 +503,12 @@ def write_run(run_dir, meta, rows, partial=False):
     print(f"Report: {run_dir / 'report.md'}")
 
 
-def cmd_run(args):
+def cmd_run(args, run_dir=None, *, allow_gpu_wake=True):
     if args.track == "coding":
-        return cmd_run_coding(args)
+        return cmd_run_coding(args, run_dir, allow_gpu_wake=allow_gpu_wake)
     data = load_cases(args.cases_file, [c for c in (args.cases or "").split(",") if c] or None)
     agents = [agent(n) for n in args.agents.split(",")]
-    run_dir = out_dir(args.out)
+    run_dir = run_dir or out_dir(args.out)
     problem = evalbox.selftest(run_dir, agents[0], eval_now(data), data["timezone"], CLAUDE_DIR)
     if problem:
         print(f"Not run: the isolation self-test failed: {problem}", file=sys.stderr)
@@ -511,7 +518,7 @@ def cmd_run(args):
             "judge": args.judge}
     rows = []
     for a in agents:
-        why, woke = wake_gpu(a, readiness(a))
+        why, woke = wake_gpu(a, readiness(a), allow_wake=allow_gpu_wake)
         for case in data["cases"]:
             if why:
                 row = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"],
@@ -567,10 +574,10 @@ def run_coding_case(a, case, run_dir, runtime, minutes, run_turn=coding.run_turn
                 tests={k: v for k, v in details.items() if k != "diff"})
 
 
-def cmd_run_coding(args):
+def cmd_run_coding(args, run_dir=None, *, allow_gpu_wake=True):
     data = coding.load_cases(args.coding_cases_file, [c for c in (args.cases or "").split(",") if c] or None)
     agents = [agent(n) for n in args.agents.split(",")]
-    run_dir = out_dir(args.out)
+    run_dir = run_dir or out_dir(args.out)
     problem = coding.selftest()
     if problem:
         print(f"Not run: the coding sandbox doesn't work here: {problem}", file=sys.stderr)
@@ -585,7 +592,7 @@ def cmd_run_coding(args):
             "cases": [c["id"] for c in data["cases"]], "gpu": {}, "judge": args.judge, "timeout_min": minutes}
     rows = []
     for a in agents:
-        why, woke = wake_gpu(a, readiness(a))
+        why, woke = wake_gpu(a, readiness(a), allow_wake=allow_gpu_wake)
         for case in data["cases"]:
             if why:
                 row = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"],
@@ -647,7 +654,7 @@ def cmd_login(args):
         return 2
     CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
     CLAUDE_DIR.chmod(0o700)
-    print(f"Signing in Claude for the eval only (config in {CLAUDE_DIR}, not ~/.claude).")
+    print(f"Signing in Claude for the eval with config in {CLAUDE_DIR}.")
     env = dict(os.environ, CLAUDE_CONFIG_DIR=str(CLAUDE_DIR))
     for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
         env.pop(k, None)
@@ -664,25 +671,170 @@ def cmd_list(args):
     return 0
 
 
+def detached_args(values):
+    """Accept only the four detached options, using the same agents and cases as the foreground runner."""
+    if not isinstance(values, dict) or values.keys() != set(DETACHED_ARGS):
+        raise ValueError("Invalid detached options.")
+    track, agents, cases, minutes = (values[key] for key in DETACHED_ARGS)
+    if track not in ("chat", "coding") or not isinstance(agents, str):
+        raise ValueError("Invalid track or agents.")
+    if minutes is not None and (type(minutes) is not int or not 1 <= minutes <= 360):
+        raise ValueError("--timeout-min must be between 1 and 360.")
+    if cases is not None and (not isinstance(cases, str) or not all(cases.split(","))):
+        raise ValueError("--cases must contain comma-separated case IDs.")
+    selected = [agent(name).dirname for name in agents.split(",")]
+    if len(set(selected)) != len(selected):
+        raise ValueError("Select each agent once, with distinct sandbox names.")
+    only = cases.split(",") if cases else None
+    if track == "coding":
+        coding.load_cases(coding.CASES, only)
+    else:
+        load_cases(CASES, only)
+    return argparse.Namespace(**values, cases_file=CASES, coding_cases_file=coding.CASES,
+                              stop_gpu=False, judge=None, gateway_traces=None)
+
+
+def detached_now(timezone):
+    tz = host_config.zone(timezone) if timezone else None
+    return datetime.datetime.now(datetime.UTC).astimezone(tz).isoformat(timespec="seconds")
+
+
+def detached_trace(action, outcome, reason=None, trace_id=None, **meta):
+    tracing.write_action("llm-eval", f"eval.detached.{action}", outcome, reason, trace_id, **meta)
+
+
+def cmd_start_detached(args):
+    trace_id = tracing.current_trace_id() or tracing.new_trace_id()
+    values = {key: getattr(args, key) for key in DETACHED_ARGS}
+    try:
+        detached_args(values)
+    except (SystemExit, ValueError) as exc:
+        detached_trace("queue", "refused", "invalid_arguments", trace_id)
+        print(f"run.py: {exc}", file=sys.stderr)
+        return 2
+    try:
+        runs = STATE / "runs"
+        runs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        REQUEST.parent.mkdir(mode=0o700, exist_ok=True)
+        with REQUEST.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if REQUEST.exists():
+                detached_trace("queue", "refused", "busy", trace_id)
+                print("run.py: An eval is already queued or running. Check runs/latest/status.json.", file=sys.stderr)
+                return 3
+            run_id = f"{evalbox.stamp()}-{secrets.token_hex(6)}"
+            run_dir = out_dir(runs / run_id)
+            host_config.write_json(run_dir / "status.json",
+                                   dict(status="queued", started_at=None, ended_at=None, args=values,
+                                        exit_code=None, report=None), indent=2, mode=0o600)
+            pending_latest = runs / f".latest-{run_id}"
+            pending_latest.symlink_to(run_id)
+            pending_latest.replace(runs / "latest")
+            host_config.write_json(REQUEST, dict(run_id=run_id, args=values, trace_id=trace_id), mode=0o600)
+    except OSError as exc:
+        detached_trace("queue", "error", "state_write", trace_id)
+        print(f"run.py: Could not queue the eval. {exc}", file=sys.stderr)
+        return 1
+    detached_trace("queue", "ok", trace_id=trace_id)
+    print(run_dir)
+    return 0
+
+
+def detached_request():
+    request = json.loads(REQUEST.read_text())
+    if not isinstance(request, dict) or request.keys() != {"run_id", "args", "trace_id"}:
+        raise ValueError("Invalid eval request.")
+    run_id, trace_id = request["run_id"], tracing.valid_trace_id(request["trace_id"])
+    if not isinstance(run_id, str) or not DETACHED_RUN_ID.fullmatch(run_id) or not trace_id:
+        raise ValueError("Invalid eval request ID or trace ID.")
+    return STATE / "runs" / run_id, request["args"], trace_id
+
+
+def cmd_detached_worker():
+    """ExecStart. The request stays in place until systemd has stopped the entire service."""
+    trace_id = None
+    try:
+        run_dir, values, trace_id = detached_request()
+        status_file = run_dir / "status.json"
+        status = json.loads(status_file.read_text())
+        if status["status"] != "queued":
+            raise ValueError("The eval was already started.")
+        with (run_dir / "run.log").open("a") as log:
+            os.dup2(log.fileno(), sys.stdout.fileno())
+            os.dup2(log.fileno(), sys.stderr.fileno())
+        args = detached_args(values)
+        timezone = host_config.owner_tz_name()
+        host_config.write_json(status_file, dict(status, status="running", timezone=timezone,
+                                                 started_at=detached_now(timezone)), indent=2)
+    except (OSError, ValueError, KeyError, TypeError, SystemExit) as exc:
+        detached_trace("start", "error", "invalid_request", trace_id)
+        print(f"run.py: Could not start the eval. {exc}", file=sys.stderr)
+        return 1
+    os.environ["RA_TRACE_ID"] = trace_id
+    detached_trace("start", "ok", trace_id=trace_id)
+    return cmd_run(args, run_dir, allow_gpu_wake=False)
+
+
+def cmd_detached_finish():
+    """ExecStopPost. systemd calls this on success, failure and timeout."""
+    trace_id = None
+    if not REQUEST.exists():
+        return 0
+    try:
+        run_dir, _, trace_id = detached_request()
+        status_file = run_dir / "status.json"
+        status = json.loads(status_file.read_text())
+        if status["status"] in ("done", "failed"):
+            return 0
+        result = os.environ.get("SERVICE_RESULT")
+        code = int(os.environ["EXIT_STATUS"]) if os.environ.get("EXIT_CODE") == "exited" else None
+        report_path = run_dir / "report.md"
+        report = str(report_path) if report_path.is_file() else None
+        done = result == "success" and code == 0 and report is not None
+        ended_at = detached_now(status.get("timezone"))
+        host_config.write_json(status_file, dict(status, status="done" if done else "failed",
+                                                 ended_at=ended_at, exit_code=code, report=report), indent=2)
+        reason = None if done else "timeout" if result == "timeout" else "run_failed"
+        detached_trace("finish", "ok" if done else "error", reason, trace_id, exit_code=code)
+    except FileNotFoundError:
+        if REQUEST.exists():
+            detached_trace("finish", "error", "missing_status", trace_id)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        detached_trace("finish", "error", "invalid_request", trace_id)
+        print(f"run.py: Could not save the eval status. {exc}", file=sys.stderr)
+        return 1
+    finally:
+        REQUEST.unlink(missing_ok=True)
+    return 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["detached-worker"]:
+        return cmd_detached_worker()
+    if argv == ["detached-finish"]:
+        return cmd_detached_finish()
     p = argparse.ArgumentParser(prog="run.py", description="Compare agents on the host's own workload.")
     p.add_argument("--cases-file", default=str(CASES), help=argparse.SUPPRESS)
     p.add_argument("--coding-cases-file", default=str(coding.CASES), help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("check", "run", "verify", "list"):
+    for name in ("check", "run", "verify", "list", "start-detached"):
         s = sub.add_parser(name)
         s.add_argument("--track", choices=("chat", "coding"), default="chat",
                        help="chat (cases.json, default) or coding (replayed PRs, coding_cases.json)")
         if name == "list":
             continue
-        s.add_argument("--out", help="output dir (default: a new dir under ~/.local/state/remote-agent/llm-eval/runs)")
+        if name != "start-detached":
+            s.add_argument("--out", help="output dir (default: a new dir under ~/.local/state/remote-agent/llm-eval/runs)")
         if name != "verify":
             s.add_argument("--agents", default="local-qwen,luna,claude")
     sub.choices["verify"].add_argument("--cases", help="comma-separated case ids (default: all)")
+    for name in ("run", "start-detached"):
+        s = sub.choices[name]
+        s.add_argument("--cases", help="comma-separated case ids (default: all)")
+        s.add_argument("--timeout-min", type=int, help=f"per turn (default {TURN_TIMEOUT_MIN}; coding "
+                                                       f"{coding.TURN_TIMEOUT_MIN})")
     r = sub.choices["run"]
-    r.add_argument("--cases", help="comma-separated case ids (default: all)")
-    r.add_argument("--timeout-min", type=int, help=f"per turn (default {TURN_TIMEOUT_MIN}; coding "
-                                                   f"{coding.TURN_TIMEOUT_MIN})")
     r.add_argument("--stop-gpu", action="store_true", help="stop the GPU box after its cases (else it idles 10 min)")
     r.add_argument("--judge", metavar="ALIAS", help="extra 1-5 score from this gateway alias (sends replies to it)")
     r.add_argument("--gateway-traces", help=argparse.SUPPRESS)
@@ -690,9 +842,14 @@ def main(argv=None):
     rep.add_argument("run_dir")
     lg = sub.add_parser("login")
     lg.add_argument("agent")
-    args = p.parse_args(argv)
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as exc:
+        if argv[:1] == ["start-detached"] and exc.code == 2:
+            detached_trace("queue", "refused", "invalid_arguments")
+        raise
     return {"check": cmd_check, "run": cmd_run, "report": cmd_report, "login": cmd_login, "list": cmd_list,
-            "verify": cmd_verify}[args.cmd](args)
+            "verify": cmd_verify, "start-detached": cmd_start_detached}[args.cmd](args)
 
 
 if __name__ == "__main__":
