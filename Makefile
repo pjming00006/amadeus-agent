@@ -324,7 +324,7 @@ fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
 validate_step = $(if $(filter 1,$(V)),,@./scripts/validate-step.sh "$(1)")
-test_command = PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m unittest discover -s tests
+test_command = env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m scripts.test_runner
 
 .PHONY: validate
 validate: ## fmt check + validate every root module (no backend needed), offline plan tests, lint, offline tests
@@ -339,19 +339,12 @@ validate: ## fmt check + validate every root module (no backend needed), offline
 	$(call validate_step,ShellCheck) $(SHELLCHECK) -x $(SH_FILES)
 	$(call validate_step,Python syntax) env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
 	$(call validate_step,Ruff) env RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
-ifeq ($(filter 1,$(V)),1)
-	$(MAKE) --no-print-directory test
-else
-	@$(MAKE) --no-print-directory test VALIDATE_QUIET_TEST=1
-endif
+	$(call validate_step,unittest) $(test_command)
 
 .PHONY: test
-test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
-ifeq ($(VALIDATE_QUIET_TEST),1)
-	@./scripts/validate-step.sh unittest env $(test_command) -b -q
-else
-	$(test_command)
-endif
+test: export T := $(T)
+test: ## Offline Python tests (T="files, dotted names, or patterns" to select tests)
+	set -f; $(test_command) $$T
 
 .PHONY: help
 help:

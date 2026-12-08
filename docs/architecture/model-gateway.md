@@ -42,8 +42,8 @@ flowchart LR
   it (it must match vLLM's `--served-model-name`).
 - `luna` → OpenAI `gpt-6-luna` (OpenAI's model page lists that id), key `openai_api_key`, for the comparison.
 - `deepseek-flash` → `deepseek/deepseek-flash`, `deepseek-pro` → `deepseek/deepseek-v4-pro`, key
-  `deepseek_api_key`, for the `deepseek` provider ([deepseek-provider.md](deepseek-provider.md)). Their
-  `cost_per_mtok` is the peak-hour cache-miss price, an upper bound; `deepseek-pro` has `"vision": false`.
+  `deepseek_api_key`, for the `deepseek` provider. Both use cache-hit and off-peak rates.
+  `deepseek-pro` has `"vision": false`. See [DeepSeek pricing](deepseek-provider.md#aliases).
 
 An alias that isn't ready (no base URL yet, an invalid one, or its key not set) stays listed, and every request
 for it gets a 503 that says why, e.g. `local-qwen isn't set up yet: agent_settings.local_model_base_url isn't set`.
@@ -57,8 +57,19 @@ and storing a key (`make gpu-key`, `make gateway-secret`, i.e. `agentctl gateway
 too: a key set after the deploy works without another deploy (first live test: requests went to the egress
 proxy and got 403).
 
-`cost_per_mtok` (USD per million tokens, `[input, output]`) is what the trace events' `cost_usd` uses; LiteLLM's
-own price map is never fetched (offline mode). `local-qwen` costs `0` per token: its cost is the GPU's hours.
+The gateway prices successful calls for `model_call.cost_usd` and the daily budget ledger using these alias fields.
+
+- `cost_per_mtok` gives the input cache-miss and output rates as `[input, output]`, in USD per million tokens.
+- Optional `cost_per_mtok_cache_hit` gives the cached input rate in the same units. Without it, all input uses
+  the input rate in `cost_per_mtok`. Missing cache-hit counts are priced as all misses. Reported hits are capped
+  at the input token count.
+- Optional `discount_schedule` names a schedule from `gateway_pricing.py`. `deepseek_offpeak` halves all token
+  rates off-peak, based on the call's start time in UTC. Missing start times use peak rates.
+
+All rates must be finite and non-negative. The formula is
+`(miss tokens × miss rate + hit tokens × hit rate + output tokens × output rate) × schedule factor / 1,000,000`.
+The factor defaults to 1. The gateway uses its configured rates in LiteLLM offline mode.
+`local-qwen` costs zero per token. Its cost comes from the GPU's hours.
 
 `vision: false` marks an alias whose model can't read images; the client file lists those as `text_only`, and a
 harness doesn't take images for them. `BACKENDS[...]["params"]` are fixed LiteLLM params for every call of a
@@ -154,10 +165,12 @@ group. The deploy repairs existing daily files and the trace pruner keeps 90 day
 {"v": 1, "ts": "...", "trace_id": "t_..." | null, "type": "model_call", "writer": "gateway",
  "alias": "luna", "backend": "openai", "call_type": "acompletion" | "aresponses" | null, "stream": false,
  "outcome": "ok" | "error" | "refused", "reason": null | "<code>", "status": 200, "upstream_status": null,
- "usage": {"input_tokens": 812, "output_tokens": 95, "cache_hit_tokens": 640}, "latency_ms": 1420, "ttft_ms": null,
+ "usage": {"input_tokens": 812, "output_tokens": 95, "cache_hit_tokens": 640},
+ "start_epoch_s": 1796695200.125, "latency_ms": 1420, "ttft_ms": null,
  "cost_usd": 0.000129}
 ```
 
+- `start_epoch_s` is LiteLLM's request start in Unix seconds. Older events and gateway refusals omit it.
 - `usage.cache_hit_tokens`: input tokens the backend served from its cache, from LiteLLM's usage dict
   (`metadata.usage_object`, `prompt_tokens_details.cached_tokens`; for DeepSeek its `prompt_cache_hit_tokens`).
   `null` when the backend didn't say. Events written before this field have no key. `cost_usd` and the daily

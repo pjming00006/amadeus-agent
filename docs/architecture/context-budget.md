@@ -39,8 +39,45 @@ Estimators: `chars/4` for text, `chars/3.2` for JSON tool schemas, `fixed estima
 tools, `sum of parts` for chat totals. The model's own count can differ by about 10-20%: good enough to compare
 parts, profiles and days.
 
-This is the static floor of a turn. What a real turn spends step by step (history, tool output, compaction)
-comes from the trace-derived token analytics in [Tracing](tracing.md#tracing), not from here.
+#### Measured vs estimated
+
+The script estimates fixed prompt parts. `marts.mart_turn_start_context` shows the median and p90
+of actual input tokens at the first recorded model call, including any history and cached input.
+The mart groups provider invocations by the turn event's local day, `entry`, `role`, provider and model.
+`telegram` is chat. `scheduled` covers tasks and follow-ups because their traces share that entry.
+`dev_job` uses the recorded `dev`, `review` or `sync` role. Other entries, such as `mail`, keep
+their recorded values. The mart excludes `eval`.
+
+```bash
+agentctl traces build
+agentctl traces sql "select turn_date, entry, role, provider, model, turns, measured_turns,
+                            input_tokens_p50, input_tokens_p90, cache_read_measured_turns,
+                            cache_read_share, source
+                     from marts.mart_turn_start_context
+                     order by turn_date desc, entry, role, provider, model limit 30"
+```
+
+- `gateway` and `gateway_partial` mark full or partial input coverage for `deepseek` and `local`.
+  The first call's alias supplies the model when present. Calls match by trace and attempt ID.
+  When both events lack an attempt ID, they match by trace alone if it has one gateway turn.
+  For shared traces, such as dev and review, the recorded request start must fall within
+  exactly one turn's wall-time window.
+- The gateway records LiteLLM's request start. For calls matched by attempt ID or to a single
+  gateway turn, older events use callback time minus latency to estimate call order. On shared
+  traces without attempt IDs, callback delay can move that estimate into a later turn. These
+  older events leave first-call input unknown for any turn that could have made the call.
+  Tied starts and overlapping matches also leave input unknown. Gateway refusals are skipped.
+  A first call with missing usage, or a failed first call with zero input, leaves input unknown
+  even if a later call has usage.
+- `gateway_unavailable` means no first-call input was measured in the group. Cache read share
+  divides cached input by total input across the first calls with both counts and positive input.
+  It stays null without those counts. Check both coverage columns before comparing groups.
+- `cli_turn_only` means first-call percentiles and cache share are null. Claude records invocation
+  totals and Codex records CLI usage counters from `turn.completed`. To measure these providers,
+  extend their stream parsers to emit one optional first-request usage record with the turn.
+  For Claude, verify per-request assistant usage and deduplicate by message ID. For Codex, verify
+  that the first request's usage is available from the CLI or session events, or expose it in the
+  CLI event stream. Keep only model and token counts, including cached input when reported.
 
 #### Budgets and why
 
@@ -80,8 +117,7 @@ It exits 0 even on red unless `--check` is given. The summary is bold label → 
 `make validate` (`tests/test_context_budget.py`) checks the static parts offline: the lean profile's
 repo-file parts (lean instructions + lean memory rules + Codex tools estimate) stay under the lean budget, the
 host instructions core (both profiles) stays under its green budget, and
-`AGENTS.md` stays under its red threshold (14K). `AGENTS.md` is in the yellow band today (about 12K), so the
-check fails only on red.
+`AGENTS.md` stays under its red threshold (14K). The detailed [code map](code-map.md) is read on demand.
 
 #### Snapshots (for the nightly review)
 
@@ -95,14 +131,14 @@ Top-level keys: `version`, `date`, `timezone`, `generated_at` (UTC), `budgets_ve
 `measured`, `status` (green, yellow, red, no budget, not measured), `budget`, and when known `parts`,
 `partial`, `previous_tokens`, `growth`, `grew`, `note`).
 
-The nightly review (task t688b) should run, as the agent user on the host:
+Part 7 of the nightly review (task t688b) runs this as the agent user on the host.
 
 ```
 python3 ~/workspace/remote-agent/scripts/context-budget.py
 ```
 
-then use the printed summary, or read `summary` from `~/reports/context-budget/<today>.json`: report red and
-yellow items and anything in `grew`. Not wired yet: the owner adds it to the task after this ships.
+The review reports red and yellow items and anything in `grew`. Snapshots in
+`~/reports/context-budget/` date back to 2026-12-06.
 
 #### Improvement levers
 

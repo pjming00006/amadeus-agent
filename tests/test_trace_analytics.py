@@ -408,7 +408,8 @@ class DbtMissingDirsTest(unittest.TestCase):
             self.assertIn("No trace events in this window.", p.stdout)
             m = json.loads(run_cli(d, "report", "--no-build", "--json", "--today", TODAY).stdout)
             self.assertEqual((m["workloads"], m["processed_input_tokens"], m["output_tokens"]), ([], None, None))
-            for relation in ("staging.stg_model_calls", "marts.mart_dev_job_usage", "marts.fct_trace_stages"):
+            for relation in ("staging.stg_model_calls", "marts.mart_dev_job_usage", "marts.fct_trace_stages",
+                             "marts.mart_turn_start_context"):
                 self.assertEqual(query(d, f"select count(*) as n from {relation}"), [{"n": 0}])
 
 
@@ -427,6 +428,96 @@ def model_call(ts, tid, inp=None, out=None, latency=None, outcome="ok", **kw):
     return dict(v=1, ts=ts, type="model_call", writer="gateway", trace_id=tid, alias="local-test", backend="vllm",
                 call_type="chat", outcome=outcome, usage={"input_tokens": inp, "output_tokens": out},
                 latency_ms=latency, **kw)
+
+
+@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+class TurnStartContextTest(unittest.TestCase):
+    def test_first_call_usage_and_coverage(self):
+        chat, other_chat, zero_cache, missing, tied, shared, keyed, evaluation, unmatched, overlap, untimed, delayed = [
+            f"t_{i:016x}" for i in range(1, 13)
+        ]
+        dev, review, scheduled = "t_0000000000000010", "t_0000000000000011", "t_0000000000000012"
+
+        def start_epoch(minute):
+            return datetime.datetime.fromisoformat(d2(minute)).timestamp()
+
+        turns = [
+            *(turn(d2(20), tid, "telegram", "deepseek", model="local-test")
+              for tid in (chat, other_chat, zero_cache, missing, tied)),
+            turn(d2(20), chat, "telegram", "codex", fallback=True, usage=usage(1000, 5)),
+            turn(d2(10), shared, "dev_job", "local", role="dev", wall=600_000),
+            turn(d2(21), shared, "dev_job", "local", role="review", wall=600_000),
+            turn(d2(10), delayed, "dev_job", "local", role="dev", wall=600_000, model="legacy-shared"),
+            turn(d2(21), delayed, "dev_job", "local", role="review", wall=600_000, model="legacy-shared"),
+            turn(d2(20), overlap, "dev_job", "local", role="dev", wall=300_000),
+            turn(d2(22), overlap, "dev_job", "local", role="review", wall=180_000),
+            turn(d2(20), keyed, "dev_job", "local", role="dev", attempt_id=dev),
+            turn(d2(21), keyed, "dev_job", "local", role="review", attempt_id=review),
+            turn(d2(20), evaluation, "eval", "local"),
+            turn(d2(20), unmatched, "scheduled", "local", attempt_id=scheduled),
+            turn(d2(20), untimed, "mail", "local"),
+            turn(d2(20), None, "scheduled", "claude", model="claude-test", usage=usage(1000, 5)),
+        ]
+        calls = [
+            # The explicit start wins over both completion order and the latency estimate.
+            model_call(d2(5), chat, 100, latency=1, start_epoch_s=start_epoch(0)),
+            model_call(d2(1), chat, outcome="refused"),
+            model_call(d2(2), chat, 800, latency=60_000),
+            # Older events can also finish out of start order.
+            model_call(d2(4), other_chat, 200, latency=240_000),
+            model_call(d2(2), other_chat, 800, latency=60_000),
+            model_call(d2(2), zero_cache, 300),
+            model_call(d2(2), missing, 0, latency=60_000, outcome="error"),
+            model_call(d2(3), missing, 600, latency=60_000),
+            model_call(d2(2), tied, 100, latency=60_000),
+            model_call(d2(3), tied, 900, latency=120_000),
+            model_call(d2(2), shared, 400, start_epoch_s=start_epoch(1)),
+            model_call(d2(14), shared, 600, start_epoch_s=start_epoch(13)),
+            # A dev callback arrived late enough that subtracting latency puts its
+            # inferred start in review, before review's first recorded request.
+            model_call(d2(14), delayed, 900, latency=60_000),
+            model_call(d2(16), delayed, 700, start_epoch_s=start_epoch(15)),
+            model_call(d2(20), overlap, 800, start_epoch_s=start_epoch(19)),
+            model_call(d2(21), overlap, 900, start_epoch_s=start_epoch(20)),
+            model_call(d2(1), keyed, 999),
+            model_call(d1(59), keyed, 500, attempt_id=dev),
+            model_call(d2(3), keyed, 700, attempt_id=review),
+            model_call(d2(2), evaluation, 900),
+            model_call(d2(2), unmatched, 900, attempt_id=review),
+            model_call(d2(2), untimed, 900, latency=60_000),
+            model_call(d2(3), untimed, 800),
+        ]
+        calls[0]["usage"]["cache_hit_tokens"] = 50
+        calls[2]["usage"]["cache_hit_tokens"] = 800
+        calls[5]["usage"]["cache_hit_tokens"] = 0
+        with tempfile.TemporaryDirectory() as d:
+            write_fixture(d, fixture={"turns/2026-11-21.jsonl": turns, "models/fixture.jsonl": calls})
+            p = run_cli(d, "build")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            rows = query(d, "select * from marts.mart_turn_start_context")
+        self.assertEqual({r["turn_date"] for r in rows}, {TODAY})
+        self.assertEqual(sum(r["turns"] for r in rows), len(turns) - 1)
+        by_key = {(r["entry"], r["role"], r["provider"], r["model"]): r for r in rows}
+        measured = by_key["telegram", None, "deepseek", "local-test"]
+        self.assertEqual((measured["turns"], measured["measured_turns"], measured["source"]),
+                         (5, 3, "gateway_partial"))
+        self.assertEqual((measured["input_tokens_p50"], measured["input_tokens_p90"]), (200, 280))
+        self.assertEqual(measured["cache_read_measured_turns"], 2)
+        self.assertAlmostEqual(measured["cache_read_share"], 50 / 400)
+        for role, tokens in (("dev", 450), ("review", 650)):
+            row = by_key["dev_job", role, "local", "local-test"]
+            self.assertEqual((row["measured_turns"], row["input_tokens_p50"]), (2, tokens))
+            self.assertEqual(by_key["dev_job", role, "local", None]["source"], "gateway_unavailable")
+            legacy = by_key["dev_job", role, "local", "legacy-shared"]
+            self.assertEqual((legacy["measured_turns"], legacy["source"]), (0, "gateway_unavailable"))
+            self.assertIsNone(legacy["input_tokens_p50"])
+        self.assertEqual(by_key["scheduled", None, "local", None]["source"], "gateway_unavailable")
+        self.assertEqual(by_key["mail", None, "local", None]["source"], "gateway_unavailable")
+        for key in (("telegram", None, "codex", None), ("scheduled", None, "claude", "claude-test")):
+            row = by_key[key]
+            self.assertEqual((row["measured_turns"], row["source"]), (0, "cli_turn_only"))
+            for column in ("input_tokens_p50", "input_tokens_p90", "cache_read_share"):
+                self.assertIsNone(row[column])
 
 
 WORKLOAD_FIXTURE = {

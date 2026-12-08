@@ -25,7 +25,7 @@ import support  # (sys.path, env scrub)
 from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
-from devjobs import dev_jobs, job_failures  # noqa: E402
+from devjobs import dev_job_pr, dev_jobs, job_failures  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 
 TIMEOUT, LIMITED = "timeout", "limited"
@@ -356,6 +356,18 @@ class ContinueTest(GitJobTest):
         self.assertEqual(self.sh(self.origin, "branch", "--format=%(refname:short)").split(), [self.BRANCH, "main"])
         self.assert_actions(job, "push", ("ok", None, {"stage": "fix"}))
         self.assert_actions(job, "update_pr_body", ("ok", None, {"stage": "fix", "pr": 49}))
+
+    def test_continued_review_gets_followups_even_with_an_unrelated_last_comment(self):
+        finding = {"severity": "followup", "file": "g.txt", "line": 1,
+                   "issue": "A late webhook could be missed."}
+        self.pr["body"] = dev_job_pr.add_followups(self.pr["body"], [finding])
+        FakeGitHub.comment_text = "Owner: Ready for another look."
+        self.steps = ["```json\n" + json.dumps({"verdict": "approve", "findings": [finding]}) + "\n```"]
+        job = self.run_job(continues={"pr": 49})
+        self.assertEqual((job["status"], job["verdict"], job["followups"]), ("done", "approve", 1))
+        self.assertIn(FakeGitHub.comment_text, self.calls[0][0])
+        self.assertIn(f"- g.txt:1: {finding['issue']}", self.calls[0][0])
+        self.assertEqual(self.gh.bodies(), [])
 
     def test_continue_a_branch_finds_its_open_pr(self):
         FakeGitHub.by_head = {self.BRANCH: self.pr}
