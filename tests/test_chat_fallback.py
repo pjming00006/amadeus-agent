@@ -57,10 +57,15 @@ def jsonl(*events):
 
 CLAUDE_INIT = {"type": "system", "subtype": "init", "session_id": "claude-thread"}
 CLAUDE_LIMIT = {"type": "result", "subtype": "success", "is_error": True, "permission_denials": [],
-                "result": "You've hit your 5-hour limit · resets 9pm (UTC)", "session_id": "claude-thread"}
+                "result": "You've hit your 5-hour limit · resets 9pm (UTC)", "session_id": "claude-thread",
+                "num_turns": 1, "usage": {"input_tokens": 0, "output_tokens": 0}, "modelUsage": {}}
 CLAUDE_LIMIT_UNQUALIFIED = CLAUDE_LIMIT | {"result": "You've hit your limit · resets 9pm (UTC)"}
+CLAUDE_WORK_LIMIT = CLAUDE_LIMIT | {
+    "result": "You've hit your team's pooled group budget · resets Mon 9pm (UTC) · ask your admin for a higher limit"}
 CLAUDE_RATE_STATUS = {"type": "rate_limit_event", "session_id": "claude-thread",
                       "rate_limit_info": {"status": "rejected", "resetsAt": 1796770800}}
+CLAUDE_EXTRA_STATUS = {"type": "system", "subtype": "session_state_changed", "state": "idle",
+                       "session_id": "claude-thread"}
 CLAUDE_OAUTH = 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}'
 GATEWAY_ADMISSION_REFUSAL = ('unexpected status 503 Service Unavailable: '
                              '{"detail":{"error":"model budget unavailable","by":"ra-gateway"}}')
@@ -106,6 +111,18 @@ class ClaudeLimitTest(unittest.TestCase):
         for stream, expected in (
             (jsonl(*status, CLAUDE_LIMIT), "quota"),
             (jsonl(*status, CLAUDE_LIMIT_UNQUALIFIED), "quota"),
+            (jsonl(*status, CLAUDE_EXTRA_STATUS, CLAUDE_WORK_LIMIT), "quota"),
+            (jsonl(CLAUDE_INIT, {"type": "new_status", "status": "ready"},
+                   CLAUDE_RATE_STATUS | {"rate_limit_info": {"status": "new_status"}},
+                   CLAUDE_LIMIT | {"result": "You've hit your org's monthly spend limit."}), "quota"),
+            (jsonl(*status, {"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 2,
+                            "retry_delay_ms": 500, "error_status": 429, "error": "rate_limit"}, CLAUDE_LIMIT), "quota"),
+            (jsonl(*status, claude_assistant("New provider quota wording", "rate_limit", is_api_error_message=True),
+                   CLAUDE_LIMIT | {"result": "New provider quota wording"}), "quota"),
+            (jsonl(*status, CLAUDE_LIMIT | {"result": None, "subtype": "error_during_execution"}), "quota"),
+            (jsonl(*status, CLAUDE_RATE_STATUS | {"rate_limit_info": {"status": "allowed"}},
+                   CLAUDE_LIMIT | {"result": None, "subtype": "error_during_execution"}), None),
+            (jsonl(*status, CLAUDE_LIMIT | {"result": "Task output", "api_error_status": 429}), None),
             (jsonl(*status, oauth, claude_assistant(CLAUDE_LIMIT["result"], "rate_limit"), CLAUDE_LIMIT), "quota"),
             (jsonl(CLAUDE_INIT, {"type": "auth_status", "isAuthenticating": False, "output": []},
                    oauth, terminal), "auth"),
@@ -116,6 +133,12 @@ class ClaudeLimitTest(unittest.TestCase):
             (jsonl(*status, terminal | {"result": "API Error: 500 Diagnostic mentioned 401"}), None),
             (jsonl(*status, terminal | {"subtype": "error_max_turns"}), None),
             (jsonl(*status, terminal | {"is_error": False}), None),
+            (jsonl(*status, CLAUDE_LIMIT | {"usage": {"output_tokens": 1}}), None),
+            (jsonl(*status, CLAUDE_LIMIT | {"modelUsage": {"model": {"outputTokens": 1}}}), None),
+            (jsonl(*status, CLAUDE_LIMIT | {"structured_output": {"value": "Task output"}}), None),
+            (jsonl(*status, CLAUDE_LIMIT | {"result": {"value": "Task output"}}), None),
+            (jsonl(*status, CLAUDE_LIMIT | {"deferred_tool_use": {"name": "Bash"}}), None),
+            (jsonl(*status) + "malformed event\n" + jsonl(CLAUDE_LIMIT), None),
             (jsonl(*status, False, CLAUDE_LIMIT), None),
             (jsonl(*status, CLAUDE_LIMIT, {"type": "system", "subtype": "task_started"}), None),
         ):
@@ -128,6 +151,8 @@ class ClaudeLimitTest(unittest.TestCase):
             {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
             {"type": "system", "subtype": "task_started"},
             {"type": "system", "subtype": "hook_started"},
+            CLAUDE_EXTRA_STATUS | {"content": "Task output"},
+            {"type": "new_status", "event": {"delta": {"type": "text_delta", "text": "Task output"}}},
             {"type": "tool_progress"},
             claude_assistant("Task finished"),
             claude_assistant("Task finished", "rate_limit"),
@@ -138,6 +163,39 @@ class ClaudeLimitTest(unittest.TestCase):
                 parsed = provider_call("claude", "claude_chat_json", jsonl(*status, event, CLAUDE_LIMIT), ROUTE_ENV)
                 self.assertTrue(parsed["limited"])
                 self.assertNotIn("safe_retry", parsed)
+
+    def test_unverified_ordered_failures_write_redacted_event_summaries(self):
+        tool = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "private-command"}},
+            {"type": "text", "text": "private assistant text"}]}}
+        trace_id, attempt_id = "t_0123456789abcdef", "t_9876543210fedcba"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = ROUTE_ENV | {"RA_TRACES": tmp, "RA_TRACE_ID": trace_id, "RA_ATTEMPT_ID": attempt_id}
+            for terminal in (
+                CLAUDE_WORK_LIMIT | {"result": CLAUDE_WORK_LIMIT["result"] + " · https://example.com/private"},
+                CLAUDE_LIMIT | {"result": "private exception message"},
+                CLAUDE_LIMIT | {"result": 'API Error: 401 {"type":"authentication_error","message":"private body"}'},
+            ):
+                parsed = provider_call("claude", "claude_chat_json",
+                                       jsonl(CLAUDE_INIT, CLAUDE_RATE_STATUS, tool, terminal), env)
+                self.assertNotIn("safe_retry", parsed)
+                self.assertEqual(parsed["error"], terminal["result"])
+            provider_call("claude", "claude_chat_json", jsonl(CLAUDE_INIT, CLAUDE_WORK_LIMIT), env)
+            rows = [json.loads(line) for path in (pathlib.Path(tmp) / "turns").glob("*.jsonl")
+                    for line in path.read_text().splitlines()]
+        self.assertEqual(len(rows), 3)
+        self.assertNotIn("private", json.dumps(rows))
+        for row in rows:
+            self.assertEqual((row["action"], row["trace_id"], row["meta"]["attempt_id"]),
+                             ("route.claude_rejection", trace_id, attempt_id))
+            init, rate, assistant, result = row["meta"]["events"]
+            self.assertEqual((init["type"], init["subtype"]), ("system", "init"))
+            self.assertEqual(rate["rate_limit_info"], CLAUDE_RATE_STATUS["rate_limit_info"])
+            self.assertEqual(assistant, {"type": "assistant", "tool_use_blocks": 1, "assistant_text_blocks": 1})
+            self.assertTrue(result["is_error"])
+            self.assertEqual(result["subtype"], "success")
+        labels = [row["meta"]["events"][-1].get("result") for row in rows]
+        self.assertEqual(labels, ["You've hit your team's pooled group budget", None, "Authentication rejected"])
 
     def test_interactive_quota_remains_a_limit_and_auth_stays_a_provider_error(self):
         ordered = {"RA_ORDERED_ROUTE": "1", "RA_UNATTENDED_ROUTE": ""}
@@ -1050,8 +1108,9 @@ class UnattendedReplayTest(unittest.TestCase):
                 if e.get("action") == "route.resolve" and e["outcome"] != "started"]
 
     def test_work_limit_then_personal_limit_then_codex_work(self):
-        replies = {("claude", "alt"): self.claude(claude_assistant(CLAUDE_OAUTH, "authentication_failed"),
-                                                  terminal=CLAUDE_LIMIT_UNQUALIFIED),
+        replies = {("claude", "alt"): self.claude(CLAUDE_EXTRA_STATUS,
+                                                  claude_assistant(CLAUDE_WORK_LIMIT["result"], "rate_limit"),
+                                                  terminal=CLAUDE_WORK_LIMIT),
                    ("claude", "main"): self.claude(), ("codex", "alt"): self.codex()}
         for saved in ({}, {"kind": "followup"}):
             calls, events, notices, failures = self.execute(replies, saved=saved)
@@ -1123,7 +1182,10 @@ class UnattendedReplayTest(unittest.TestCase):
 
     def test_activity_timeout_stderr_cutoff_and_task_failure_all_stop(self):
         for response, reason in (
-            (self.claude({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}}),
+            (self.claude(CLAUDE_EXTRA_STATUS,
+                         {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+                         {"type": "user", "message": {"content": [{"type": "tool_result", "content": "done"}]}},
+                         terminal=CLAUDE_WORK_LIMIT),
              "replay_unverified"),
             (self.claude(claude_assistant("Saved the report")), "replay_unverified"),
             (self.claude(rc=137), "replay_unverified"),
