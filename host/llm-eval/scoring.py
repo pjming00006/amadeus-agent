@@ -15,7 +15,7 @@ import sys
 import pathlib
 
 sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deploy bundle) or here
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "host/lib"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 from chat.chat_reply import no_update  # noqa: E402  (the bridge's own NO_UPDATE rule)
 
 CJK = re.compile(r"[㐀-䶿一-鿿豈-﫿]")

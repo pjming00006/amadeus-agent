@@ -47,6 +47,24 @@ set. `check` says which of these is missing per agent.
 - **Optional LLM judge:** `--judge ALIAS` adds a 1-5 score per reply from a gateway alias, reported as an extra
   line that never changes pass/fail. Off by default: it sends each prompt and reply to that alias's model.
 
+#### Run in the background
+
+After deploying, run this from the agent session. The coding track uses the Git history and the
+`make dev` environment in `~/workspace/remote-agent`.
+
+```bash
+/usr/bin/python3 -I /opt/remote-agent/llm-eval/run.py start-detached --track coding --agents claude --cases calendar-token-form --timeout-min 45
+```
+
+The command prints the run directory and returns. The system service runs the eval as the agent user and keeps
+it running after the chat turn ends. It accepts one request at a time and caps the whole run at six hours.
+`--timeout-min` sets the time per turn. Detached runs use the normal default agents and cases when omitted,
+including the usual GPU wake for self-hosted models.
+
+Open `~/.local/state/remote-agent/llm-eval/runs/latest/status.json` in a later session. It shows
+`queued`, `running`, `done`, or `failed`, with local start and end times, options, exit code and report path.
+Read `report.md` and `results.jsonl` in the same directory, or `run.log` for stdout and stderr.
+
 #### The test set
 
 `scripts/llm-eval/cases.json` (`"version": 1`; change the version when a change makes old results incomparable).

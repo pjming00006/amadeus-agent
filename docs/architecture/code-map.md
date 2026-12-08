@@ -391,7 +391,9 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
                             command on the host
 scripts/prompt-size.py      on the host: a chat turn's prompt size per part (Codex base, instructions, memory, skills,
                             MCP tool schemas), full vs lean profile, estimated tokens
-scripts/llm-eval/           LLM evaluation on the host (docs/architecture/llm-eval.md): run.py (check/run/report/login),
+host/llm-eval/              LLM evaluation on the host (docs/architecture/llm-eval.md); also at scripts/llm-eval/.
+                            run.py (check/run/report/login,
+                            start-detached via host/systemd/remote-agent-llm-eval.path and .service),
                             cases.json (versioned test set), evalbox.py (isolated sandbox: scratch HOME, setpriv
                             --no-new-privs, no AWS creds), stub.py (records + fakes every side-effecting tool),
                             scoring.py (deterministic checks), fixtures/ (synthetic memory, mail, calendar, files);

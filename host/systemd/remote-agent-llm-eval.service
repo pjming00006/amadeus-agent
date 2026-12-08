@@ -1,0 +1,21 @@
+[Unit]
+Description=Run a detached LLM eval
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/srv/agent
+
+[Service]
+Type=exec
+User=@AGENT_USER@
+WorkingDirectory=/srv/agent/home
+Environment=HOME=/srv/agent/home
+Environment=PATH=/srv/agent/home/.local/bin:/usr/local/bin:/usr/bin:/bin
+# The coding track reads the case history and uses the test venv from this checkout.
+Environment=RA_EVAL_REPO=/srv/agent/home/workspace/remote-agent
+EnvironmentFile=/etc/remote-agent/env
+UMask=0077
+ExecStart=/usr/bin/python3 -I -u @RA_ROOT@/llm-eval/run.py detached-worker
+ExecStopPost=/usr/bin/python3 -I -u @RA_ROOT@/llm-eval/run.py detached-finish
+RuntimeMaxSec=6h
+KillMode=control-group
+TimeoutStopSec=10s

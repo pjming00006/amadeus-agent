@@ -555,5 +555,123 @@ class TestRunner(unittest.TestCase):
         self.assertIsNone(run.judge("luna", CASES["no-table"], "", opener))
 
 
+class TestDetachedRun(unittest.TestCase):
+    TRACE_ID = "t_1234567890abcdef"
+
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.home = pathlib.Path(tmp)
+        self.state = self.home / ".local/state/remote-agent/llm-eval"
+        self.request = self.state / "runs/.request.json"
+        self.env = dict(HOME=tmp, RA_TRACES=str(self.home / "traces"), RA_TRACE_ID=self.TRACE_ID,
+                        RA_EVAL_REPO=str(ROOT))
+
+    def cli(self, *args, **env):
+        return subprocess.run(
+            [sys.executable, "-I", "-u", str(EVAL / "run.py"), *args],
+            env=dict(os.environ, **(self.env | env)), capture_output=True, text=True, check=False, timeout=10,
+        )
+
+    def queue(self):
+        proc = self.cli("start-detached", "--agents", "luna", "--cases", "no-update", "--timeout-min", "1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return pathlib.Path(proc.stdout.strip())
+
+    def status(self, path):
+        return json.loads((path / "status.json").read_text())
+
+    def finish(self, result="success", exit_code="exited", exit_status="0"):
+        proc = self.cli("detached-finish", SERVICE_RESULT=result, EXIT_CODE=exit_code, EXIT_STATUS=exit_status)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.request.exists())
+
+    def test_rejects_invalid_options_before_writing_a_request(self):
+        for argv in (("--track", "other"), ("--agents", "local:../../tmp"), ("--agents", "luna,"),
+                     ("--agents", "claude,claude"), ("--cases", "missing"), ("--cases", "no-update,"),
+                     ("--track", "coding", "--cases", "no-update"), ("--timeout-min", "0"),
+                     ("--timeout-min", "361"), ("--out", "/tmp/example")):
+            with self.subTest(argv=argv):
+                proc = self.cli("start-detached", *argv)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse(self.state.exists())
+
+    def test_request_lifecycle_and_trace(self):
+        path = self.queue()
+        self.assertEqual((path.parent / "latest").resolve(), path)
+        self.assertEqual(self.status(path)["status"], "queued")
+        self.assertEqual(json.loads(self.request.read_text())["trace_id"], self.TRACE_ID)
+        busy = self.cli("start-detached")
+        self.assertEqual(busy.returncode, 3)
+        self.assertIn("already queued or running", busy.stderr)
+
+        # Run the actual worker in another process. Only the model call is faked.
+        worker = """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import run
+
+def fake_case(agent, case, data, run_dir, timeout):
+    assert (agent.name, case["id"], timeout) == ("luna", "no-update", 60)
+    print("fake provider stderr", file=sys.stderr)
+    return {"agent": agent.name, "case": case["id"], "outcome": "pass", "wall_ms": 1, "checks": [],
+            "trace_id": "t_0123456789abcdef", "metrics": {}}
+
+with patch.object(run.evalbox, "selftest", return_value=None), patch.object(run, "readiness", return_value=None), \\
+        patch.object(run, "self_hosted", return_value=False), patch.object(run, "run_case", fake_case):
+    sys.exit(run.main(["detached-worker"]))
+"""
+        proc = subprocess.run([sys.executable, "-I", "-B", "-u", "-c", worker, str(EVAL.resolve())],
+                              env=dict(os.environ, **self.env), capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr + (path / "run.log").read_text())
+        self.assertEqual(proc.stdout + proc.stderr, "")
+        self.assertEqual(self.status(path)["status"], "running")
+        self.assertIn("fake provider stderr", (path / "run.log").read_text())
+        self.assertIn("Report:", (path / "run.log").read_text())
+        self.assertTrue((path / "results.jsonl").is_file())
+        self.finish()
+        status = self.status(path)
+        self.assertEqual((status["status"], status["exit_code"], status["report"]), ("done", 0, str(path / "report.md")))
+        self.assertIsNotNone(datetime.datetime.fromisoformat(status["started_at"]).utcoffset())
+        self.assertIsNotNone(datetime.datetime.fromisoformat(status["ended_at"]).utcoffset())
+        events = [json.loads(line) for f in (self.home / "traces/turns").glob("*.jsonl")
+                  for line in f.read_text().splitlines()]
+        self.assertEqual([(e["action"], e["outcome"], e["trace_id"]) for e in events], [
+            (f"eval.detached.{action}", outcome, self.TRACE_ID)
+            for action, outcome in (("queue", "ok"), ("queue", "refused"), ("start", "ok"), ("finish", "ok"))
+        ])
+        self.assertNotIn(str(path), json.dumps(events))
+        self.assertNotIn("no-update", json.dumps(events))
+        self.assertNotEqual(self.queue(), path)
+
+    def test_worker_refuses_tampered_options_and_finishes_failed(self):
+        path = self.queue()
+        request = json.loads(self.request.read_text())
+        request["args"]["out"] = str(self.home / "elsewhere")
+        self.request.write_text(json.dumps(request))
+        self.assertEqual(self.cli("detached-worker").returncode, 1)
+        self.assertFalse((self.home / "elsewhere").exists())
+        self.assertFalse((path / "report.md").exists())
+        self.finish("exit-code", exit_status="1")
+        self.assertEqual((self.status(path)["status"], self.status(path)["exit_code"]), ("failed", 1))
+
+    def test_malformed_request_is_removed(self):
+        self.request.parent.mkdir(parents=True)
+        self.request.write_text("not JSON")
+        self.assertEqual(self.cli("detached-worker").returncode, 1)
+        self.assertEqual(self.cli("detached-finish").returncode, 1)
+        self.assertFalse(self.request.exists())
+        self.queue()
+
+    def test_timeout_clears_request_and_marks_failure(self):
+        path = self.queue()
+        status = dict(self.status(path), status="running", started_at="2026-12-08T09:00:00-08:00")
+        (path / "status.json").write_text(json.dumps(status))
+        self.finish("timeout", exit_code="killed", exit_status="TERM")
+        self.assertEqual(self.status(path)["status"], "failed")
+        self.assertEqual(self.status(path)["started_at"], status["started_at"])
+        self.assertIsNone(self.status(path)["report"])
+
+
 if __name__ == "__main__":
     unittest.main()

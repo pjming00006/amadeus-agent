@@ -84,12 +84,16 @@ prefix_rule(pattern=["agent-tasks"], decision="allow")
 prefix_rule(pattern=["agent-dev"], decision="allow")
 prefix_rule(pattern=["activity"], decision="allow")'
 codex_ensure_rules() {
-  local dir f tmp
+  local dir f tmp rules=$CODEX_RULES
+  # Let host turns submit an eval without giving the sandbox write access to the eval state.
+  if [ -z "${RA_EVAL_CALLS:-}" ]; then
+    rules+=$'\nprefix_rule(pattern=["/usr/bin/python3", "-I", "/opt/remote-agent/llm-eval/run.py", "start-detached"], decision="allow")'
+  fi
   dir="$(account_dir)/rules" || return 1 # the account's CODEX_HOME (lib/accounts.py)
   f="$dir/remote-agent.rules"
-  [ "$(cat "$f" 2>/dev/null)" = "$CODEX_RULES" ] && return 0
+  [ "$(cat "$f" 2>/dev/null)" = "$rules" ] && return 0
   mkdir -p "$dir" && tmp=$(mktemp "$dir/.remote-agent.XXXXXX") || return 1
-  if printf '%s\n' "$CODEX_RULES" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$f"; then
+  if printf '%s\n' "$rules" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$f"; then
     return 0
   fi
   rm -f "$tmp"
