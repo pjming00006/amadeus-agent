@@ -10,6 +10,8 @@ questions: make sensible choices and say what you chose in your final reply.
   describe its deployment. Your CLI may load one of them on its own; read the others yourself.
 - Commit your work on this branch with clear messages. Don't push, switch branches, merge, rebase onto
   other branches, or touch the default branch: the job runner pushes and opens the PR.
+- While iterating, run the repo's targeted tests for the files you touched. Run the full repo check
+  (such as `make validate`) before each review commit and handoff for push. Reviewers expect the full check.
 - One exception: a sync turn. When the runner's prompt says it is a sync turn, `git merge` of the default
   branch it names is allowed in that turn only, as a merge commit (never a rebase, reset or force-push).
 - Sync turns and check fix turns (the runner's prompt says which) differ in two more ways. The runner runs

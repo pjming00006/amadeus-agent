@@ -1,0 +1,40 @@
+# Testing
+
+Run `make dev` once to install the pinned tools. Use `make test` for the offline Python suite.
+To run only the tests you need while editing, pass one or more paths, modules, classes, or methods.
+Use shell-style wildcards (`*`, `?`, or `[abc]`) to match a top-level test module name or a full dotted test ID.
+Quote the `T` value so the shell passes the patterns to the runner. When selectors overlap, each test
+runs once, in the order the selectors first match it.
+
+```bash
+make test T=tests/test_mail_turns.py
+make test T="test_mail_turns.SpoolTest test_telegram_bridge.ConcurrencyTest.test_cap_holds_with_three_chats"
+make test T='test_mail_turns.SpoolTest.test_*'
+```
+
+Run `make validate` before committing or handing off for review. It checks Terraform, shell scripts,
+and Python, and always runs the full Python suite.
+
+## Python test results
+
+Each completed run replaces the gitignored `.build/test-results.json` and prints a final
+`RA_TEST_SUMMARY ` line followed by compact JSON. Unittest still prints its usual progress and
+failure details to the console and sets the exit code.
+
+Both outputs use schema version `v: 1`.
+
+- `started` is the UTC timestamp at the start of suite execution. `duration_s` is elapsed seconds for
+  that execution, including suite fixtures but excluding discovery.
+- `ran` is unittest's test count. `passed` counts successful test cases. `skipped`,
+  `expected_failures`, and `unexpected_successes` are unittest's outcome counts.
+- `failed` and `errors` list distinct dotted unittest IDs for failures and errors in each category.
+  Subtests use their parent case ID. Suite fixture errors use the dotted module or class name with
+  the fixture method appended.
+- `python` gives the Python version. `slowest` contains up to 20 entries sorted by elapsed time, each
+  with a test `id` and seconds `s`.
+- The file also has `durations`, an object mapping each executed test's ID to seconds, including
+  skipped cases. Timings cover each case's setup, test, teardown, and cleanup.
+
+The summary line fits within 4 KiB. Long failure and error lists end with a `+N more` string, and the
+slowest list can be shorter to fit. The file keeps every failure and error ID and every test timing.
+Both outputs contain metadata only.

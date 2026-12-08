@@ -125,8 +125,9 @@ this repo's details for them (and for anyone writing a PR here).
 - File leases at pushes and syncs already prevent textual conflicts between running jobs. Keep waits for
   running holders in memory. A job blocked by an unresolved PR saves its branch and ends. A signed
   continuation starts after the holder's PR merges.
-- **Validation:** `make validate` (fmt, validate, ruff, shellcheck, tests) before committing. Say what was NOT
-  tested (e.g. "not run against real AWS/GitHub/Telegram").
+- **Validation:** while iterating, run the tests for the files you touched with `make test T="tests/test_example.py"`.
+  Run the full `make validate` (fmt, validate, ruff, shellcheck, tests) before each review commit or push.
+  Reviewers expect the full check. Say what was NOT tested (e.g. "not run against real AWS/GitHub/Telegram").
 - **Deployment section of the PR description:**
   - Only docs, tests, `.github/` or laptop-side `scripts/` changed: "No deploy needed".
   - `host/` or `terraform/envs/prod` (or modules it uses) changed: "`/deploy <merge sha>` after merge"
