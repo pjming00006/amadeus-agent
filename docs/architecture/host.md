@@ -55,6 +55,8 @@ line: `{"session_id", "text", "error"}`. When the provider's usage limit is hit 
 `"limited": true` and `"resets": "<when, as the CLI words it>"` (claude: "You've hit your 5-hour/weekly
 limit · resets …"; codex: "You've hit your usage limit … try again at …"). The bridge uses that to offer
 the fallback agent (section 3).
+For ordered routes, Claude emits a JSON event stream. The adapter uses its terminal result and preceding
+events to decide whether the dispatcher can replay safely. See [Job routing](routing.md).
 
 Codex's `provider_chat` is `codex exec --json --skip-git-repo-check -C DIR --sandbox MODE [-c
 developer_instructions=…] [resume ID] -`. It reads the JSONL events: `thread.started` (session id), the
