@@ -28,7 +28,8 @@ flowchart LR
 
 | Service | When it restarts |
 |---|---|
-| `remote-agent-chat` (Telegram bridge) | every deploy; running replies (up to 2) get up to 90 s to finish first (the deploy waits for them), and a chat whose reply is still running then gets "⚠️ Reply interrupted" |
+| `remote-agent-chat` (Telegram bridge) | every deploy while Telegram is enabled; running replies (up to 2) get up to 90 s to finish first (the deploy waits for them), and a chat whose reply is still running then gets "⚠️ Reply interrupted" |
+| `remote-agent-slack` (Slack pilot) | every deploy when enabled in systemd; queued turns and safe reply progress resume from disk |
 | `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker starts no new job and exits by itself once no job runs, if its code changed |
 | `remote-agent-home-line.path` (browser home line outbox) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-homeline`. `ra-homeline --install` restarts `ra-mcp@browser` only when the home line's drop-in or credential changed |
@@ -50,10 +51,10 @@ writes `host/lib/needrestart.conf` to `/etc/needrestart/conf.d/remote-agent.conf
 runs sets `NEEDRESTART_MODE=l` (list only; agentctl `apt_get`, `lib/mcp_host/mcp_runtime.py` `apt_get`). Only the table
 above decides restarts; a service picks up upgraded libraries at its next one.
 
-Every host update ends with a health check (`remote-agent`, `remote-agent-chat` and `remote-agent-jobs` up and
-staying up). If it fails, the host puts the
-previous `host/` bundle back and reinstalls it, so a broken change can't take the agent offline. Terraform changes
-(including the config in SSM) are not rolled back. The failed bundle stays in `/opt/remote-agent.bad`.
+Every host update checks that `remote-agent`, `remote-agent-jobs` and the enabled Telegram bridge
+stay up. If that check fails, the host reinstalls the previous `host/` bundle and leaves
+the failed bundle in `/opt/remote-agent.bad`. Terraform changes (including the config in SSM)
+are not rolled back. Check the optional Slack service separately.
 
 `make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a Deploy button,
 runs the same steps in CodeBuild:

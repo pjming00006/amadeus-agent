@@ -1,0 +1,22 @@
+[Unit]
+Description=Slack mention pilot for remote-agent
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/remote-agent/slack.json
+
+[Service]
+DynamicUser=yes
+StateDirectory=remote-agent-slack
+StateDirectoryMode=0700
+LoadCredential=slack.tokens:/etc/remote-agent/slack.credentials.json
+ExecStart=/usr/bin/python3 -I /opt/remote-agent/lib/chat/slack_bridge.py
+Restart=always
+RestartSec=5
+ProtectHome=yes
+InaccessiblePaths=-/srv/agent
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

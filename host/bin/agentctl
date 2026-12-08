@@ -61,6 +61,8 @@ UNIT=remote-agent.service
 TMUX_SOCKET=agent
 IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 CHAT_UNIT=remote-agent-chat.service
+SLACK_UNIT=remote-agent-slack.service
+TELEGRAM_DISABLED=/etc/remote-agent/telegram.disabled
 EVAL_UNIT=remote-agent-llm-eval.service
 EVAL_PATH=remote-agent-llm-eval.path
 # Nightly git backup of ~/agent-memory (lib/memory-backup.sh, as the agent user, no LLM).
@@ -486,7 +488,7 @@ cmd_mcp() {
 
 install_unit() {
   local u
-  for u in "$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH"; do
+  for u in "$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHAT_UNIT" "$SLACK_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH"; do
     sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
       "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
   done
@@ -502,11 +504,7 @@ install_unit() {
   # it picks up new bridge code. On stop it lets running turns finish (up to 90 s,
   # telegram_bridge.DRAIN_SECONDS; the unit's TimeoutStopSec covers it), then tells the
   # chats of any still running that their reply was interrupted.
-  systemctl enable "$CHAT_UNIT" >/dev/null
-  local turns; turns=$(bridge_turns)
-  [ "$turns" -eq 0 ] || log "chat bridge: $turns turn(s) running; waiting up to 90 s for them before it restarts"
-  systemctl restart "$CHAT_UNIT"
-  deploy_note restarted "$CHAT_UNIT"
+  install_chat_units
   # Don't kill a running job: the worker exits by itself after the job when its code changed.
   systemctl enable "$JOBS_UNIT" >/dev/null
   local jobs
@@ -520,6 +518,21 @@ install_unit() {
   install_report_timer
   install_mail_archive_timer
   install_gpu_stop_unit
+}
+
+install_chat_units() {
+  if [ -e "$TELEGRAM_DISABLED" ]; then
+    systemctl disable --now "$CHAT_UNIT" >/dev/null
+  else
+    systemctl enable "$CHAT_UNIT" >/dev/null
+    local turns; turns=$(bridge_turns)
+    [ "$turns" -eq 0 ] || log "chat bridge: $turns turn(s) running; waiting up to 90 s for them before it restarts"
+    systemctl restart "$CHAT_UNIT"
+    deploy_note restarted "$CHAT_UNIT"
+  fi
+  if systemctl is-enabled --quiet "$SLACK_UNIT"; then
+    systemctl restart "$SLACK_UNIT"
+  fi
 }
 
 # Started once (ExecStart is /bin/true), never restarted by a deploy: its ExecStop runs at power-off. Installed
@@ -920,22 +933,35 @@ cmd_install() {
   fi
 }
 
-# After an install, all three services must be up and stay up for a few seconds
-# (a broken agentctl, bridge or job worker makes them exit or crash-loop).
+# After an install, the agent, job worker and enabled Telegram bridge must stay up.
 health_check() {
-  local _
+  local _ units=("$UNIT")
+  [ -e "$TELEGRAM_DISABLED" ] || units+=("$CHAT_UNIT")
+  units+=("$JOBS_UNIT")
   for _ in $(seq 1 12); do
-    if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT" && systemctl is-active --quiet "$JOBS_UNIT"; then
+    if install_services_active "${units[@]}"; then
       sleep 10
-      if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT" && systemctl is-active --quiet "$JOBS_UNIT"; then
+      if install_services_active "${units[@]}"; then
         log "health check: services active"
         return 0
       fi
     fi
     sleep 5
   done
-  log "health check failed: $UNIT $(systemctl is-active "$UNIT"), $CHAT_UNIT $(systemctl is-active "$CHAT_UNIT"), $JOBS_UNIT $(systemctl is-active "$JOBS_UNIT")"
+  local unit status=()
+  for unit in "${units[@]}"; do
+    status+=("$unit $(systemctl is-active "$unit")")
+  done
+  local IFS=,
+  log "health check failed: ${status[*]}"
   return 1
+}
+
+install_services_active() {
+  local unit
+  for unit in "$@"; do
+    systemctl is-active --quiet "$unit" || return 1
+  done
 }
 
 # The ids of the running dev jobs, space-separated (marker names in jobs/active/, "job" for an older worker's
