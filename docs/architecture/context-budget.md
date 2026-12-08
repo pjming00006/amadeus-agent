@@ -80,8 +80,7 @@ It exits 0 even on red unless `--check` is given. The summary is bold label → 
 `make validate` (`tests/test_context_budget.py`) checks the static parts offline: the lean profile's
 repo-file parts (lean instructions + lean memory rules + Codex tools estimate) stay under the lean budget, the
 host instructions core (both profiles) stays under its green budget, and
-`AGENTS.md` stays under its red threshold (14K). `AGENTS.md` is in the yellow band today (about 12K), so the
-check fails only on red.
+`AGENTS.md` stays under its red threshold (14K). The detailed [code map](code-map.md) is read on demand.
 
 #### Snapshots (for the nightly review)
 

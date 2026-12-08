@@ -1,4 +1,4 @@
-"""Repo tidiness checks: settings are documented, host/bin tools are listed in AGENTS.md,
+"""Repo tidiness checks: settings are documented, host/bin tools are listed in the code map,
 and host/lib modules stay small enough to read. Pure file reads, no host code runs.
 """
 
@@ -24,16 +24,15 @@ class RepoTidyTest(unittest.TestCase):
                     self.assertRegex(example, rf"\b{key}\b",
                                      f"document agent_settings key {key!r} in terraform.tfvars.example")
 
-    def test_host_bin_tools_listed_in_agents_md(self):
-        text = (ROOT / "AGENTS.md").read_text()
-        layout = re.search(r"^## Layout\n(.*?)(?=^## )", text, re.S | re.M)
-        self.assertIsNotNone(layout, "AGENTS.md has no '## Layout' section")
+    def test_host_bin_tools_listed_in_code_map(self):
+        code_map = "docs/architecture/code-map.md"
+        text = (ROOT / code_map).read_text()
         tools = sorted(p.name for p in (ROOT / "host/bin").iterdir() if p.is_file())
         self.assertIn("agentctl", tools)
         for tool in tools:
             with self.subTest(tool=tool):
-                self.assertRegex(layout.group(1), rf"host/bin/{re.escape(tool)}\b",
-                                 f"add host/bin/{tool} to the Layout section of AGENTS.md")
+                self.assertRegex(text, rf"(?m)^host/bin/{re.escape(tool)}[ \t]",
+                                 f"add host/bin/{tool} to {code_map}")
 
     def test_host_lib_modules_are_small(self):
         for path in sorted(LIB.glob("**/*.py")):
