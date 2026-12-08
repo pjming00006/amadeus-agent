@@ -17,6 +17,7 @@
 - host_config.TF_PLUGIN_CACHE (the shared Terraform provider cache) -> a temporary dir
 - lib/devjobs/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
+- lib/mcp_host/mcp_runtime.py: download progress stays out of unattended stderr and is available to test captures
 - lib/chat/dev_chat.py (the /devchat setting), lib/chat/chat_titles.py (group titles seen) and lib/chat/overview.py
   (the pinned overview's message id and on/off) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
@@ -77,6 +78,19 @@ for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_D
 _guard = os.environ.pop("RA_CLI_GUARD", None)
 if _guard:
     os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if d != _guard)
+
+# Keep routine download progress available to explicit captures and unittest's failure buffer.
+from mcp_host import mcp_runtime  # noqa: E402
+
+_mcp_log = mcp_runtime.log
+
+
+def _log_mcp(msg):
+    if not msg.startswith("downloading ") or sys.stderr is not sys.__stderr__:
+        _mcp_log(msg)
+
+
+mcp_runtime.log = _log_mcp
 
 # Trace events (lib/tracing/tracing.py) from code under test go to a throwaway dir, never /srv/agent/traces.
 TRACES = tempfile.mkdtemp(prefix="ra-traces-")
