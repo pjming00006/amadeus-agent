@@ -13,7 +13,8 @@ an approved job failed with "couldn't read the reviewer's verdict".
 import time
 
 from devjobs.dev_job_cards import MAX_ROUNDS
-from devjobs.dev_job_pr import EARLIER, FINAL, REASK, find_review, format_findings
+from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
+from devjobs.job_queue import job_action
 from tracing import tracing
 
 # Where review_turn found the verdict -> the dev_job.verdict trace event's "source".
@@ -72,6 +73,11 @@ class ReviewSteps:
                           reason="review_publication")
             self.update(review_published=True)
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
+        if rnd != "merge":
+            self.followup_findings.clear()  # full reviews report all still-open follow-ups
+        for finding in result["findings"]:
+            if finding.get("severity") == "followup" and finding not in self.followup_findings:
+                self.followup_findings.append(finding)
         return result
 
     def verify_pr(self, stage, pr=None):
@@ -110,6 +116,30 @@ class ReviewSteps:
                              self.job.get("trace_id"), job_id=self.job["id"], pr=number, stage=stage)
         if reason:
             self.fail(message, reason=reason)
+        return pr
+
+    def publish_followups(self, pr=None):
+        """Update the final PR description and return the number of follow-ups from this job."""
+        findings = self.followup_findings
+        sync = self.job.get("sync")
+        if self.gh and self.pr_number and (findings or (self.result and self.job.get("continues") and not sync)):
+            if pr is None:
+                try:
+                    pr = self.gh.get_pr(self.pr_number)
+                except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+                    job_action(self.job, "update_pr_body", "error", "github_error", stage="followups", pr=self.pr_number)
+                    self.note(f"couldn't read the PR description: {str(e)[:300]}")
+                    return len(findings)
+            # A review result belongs to the reviewed head and target.
+            if (pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == self.base
+                    and (pr.get("head") or {}).get("sha") == self.job.get("review_commit")):
+                body = pr.get("body") or ""
+                updated = add_followups(body, findings, keep_existing=sync)
+                if body != updated:
+                    self.patch_pr_body(self.gh, self.pr_number, updated, stage="followups")
+            else:
+                job_action(self.job, "update_pr_body", "refused", "pr_changed", stage="followups", pr=self.pr_number)
+        return len(findings)
 
 
 def format_review(rnd, result):

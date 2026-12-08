@@ -66,6 +66,7 @@ unrelated changes don't edit the same file.
 - [7. Security boundaries](architecture/security.md#7-security-boundaries)
 - [8. Cost](architecture/cost.md#8-cost)
 - [9. Where things live](architecture/where-things-live.md#9-where-things-live)
+- [Code map](architecture/code-map.md)
 
 ## 1. System overview
 
