@@ -13,8 +13,8 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
    With Claude the reviewer runs on Sonnet (`claude-sonnet-5-5`) to save usage. Change it with `review_model`
    in `agent_settings`, or set it to `default` to use Claude's default model.
-4. On "changes", a **new** dev session gets the task, the findings and a summary of the branch so far, fixes
-   and pushes, and the reviewer (resuming its own conversation) looks again. A fresh session is cheaper than
+4. On "changes", a **new** dev session gets the task, the blocking findings and a summary of the branch so far.
+   It fixes and pushes, then the reviewer checks the fixes and changed code. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
    At most **3 review rounds** and **120 minutes** per job.
@@ -32,7 +32,12 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    that still conflicts is a blocker, never approved. If it can't be made clean (or the merge needs your
    call), the job ends **⚠️ needs attention** with the conflicting files instead of "Merge, then /deploy".
 6. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left, or needs
-   attention). You merge the PR and `/deploy`. Jobs never merge into or push the default branch, or deploy.
+   attention). Minor findings and rare issues marked as follow-ups can ship with approval. The final card
+   shows how many follow-ups remain and the PR description lists them. You merge the PR and `/deploy`.
+   Jobs never merge into or push the default branch, or deploy.
+
+Queue one complete feature per job. For a request with several separable features, queue them with
+`--after` to set the order up front. State non-goals and any rare cases that can wait.
 
 **Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
 it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
