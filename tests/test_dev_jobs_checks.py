@@ -236,6 +236,12 @@ class RulesTest(unittest.TestCase):
 
 
 EARLIER_APPROVE = "Done reading.\n" + REVIEW_APPROVE
+FOLLOWUP = {"severity": "followup", "file": "f.txt", "line": 1, "issue": "A late webhook could be missed."}
+MINOR = {"severity": "minor", "issue": "Polish wording."}
+
+
+def review_reply(*findings, verdict="changes"):
+    return "```json\n" + json.dumps({"verdict": verdict, "findings": findings}) + "\n```"
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -252,6 +258,33 @@ class VerdictTest(JobTest):
         self.assertIn("verdict approve (round 1), found in: final message", self.job_log())
         (e,) = trace_actions("dev_job.verdict")
         self.assertEqual((e["outcome"], e["meta"]["source"], e["meta"]["verdict"]), ("ok", "final", "approve"))
+
+    def test_advisory_findings_approve_and_append_followups(self):
+        self.steps = [self.dev(), review_reply(FOLLOWUP, MINOR)]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"], job["followups"]), ("done", "approve", 1))
+        self.assertEqual(self.roles(), ["dev", "review"])
+        ((number, body),) = self.gh.bodies()
+        self.assertEqual(number, 7)
+        self.assertTrue(body.startswith("## Why"))
+        self.assertIn("## Follow-ups\n", body)
+        self.assertTrue(body.endswith("- f.txt:1: A late webhook could be missed."))
+        self.assertNotIn(MINOR["issue"], body)
+        self.assertIn("Follow-ups: 1", self.tg.texts()[-1])
+        self.assertIn("Follow-ups: 1", dev_jobs.job_card(job))
+
+    def test_fix_turn_gets_only_blocking_findings(self):
+        mixed = review_reply(FOLLOWUP, MINOR, {"severity": "major", "issue": "Loop count is off."})
+        self.steps = [self.dev(), mixed, PR_BODY.format(what="x"), review_reply(FOLLOWUP, verdict="approve")]
+        job = self.run_job()
+        self.assertEqual((job["verdict"], job["round"], job["followups"]), ("approve", 2, 1))
+        self.assertEqual(self.roles(), ["dev", "review", "dev", "review"])
+        fix = self.calls[2][0]
+        self.assertIn("Loop count is off.", fix)
+        self.assertNotIn(FOLLOWUP["issue"], fix)
+        self.assertNotIn(MINOR["issue"], fix)
+        self.assertIn("Check the previous fixes and changed code with `git diff ", self.calls[3][0])
+        self.assertIn("## Follow-ups", self.gh.bodies()[-1][1])
 
     def test_verdict_only_in_an_earlier_message(self):
         # Job 13h31h: the block, then a wait on a backgrounded make validate, then a final message without one.
@@ -306,6 +339,12 @@ class VerdictTest(JobTest):
 
 
 class FindReviewTest(unittest.TestCase):
+    def test_followup_and_minor_findings_are_nonblocking(self):
+        result = dev_job_pr.parse_review(review_reply(FOLLOWUP, MINOR))
+        self.assertEqual(result["findings"], [FOLLOWUP, MINOR])
+        self.assertEqual(dev_job_pr.blocking_findings(result), [])
+        self.assertEqual(result["verdict"], "approve")
+
     def test_sources(self):
         approve = dev_job_pr.verdict_block(REVIEW_APPROVE)
         self.assertEqual(dev_job_pr.find_review(REVIEW_APPROVE, ["x"]), (approve, dev_job_pr.FINAL))

@@ -2,7 +2,7 @@
 
 from chat.telegram_format import shorten
 from devjobs.dev_job_cards import MAX_ROUNDS
-from devjobs.dev_job_pr import extract_pr_body, pr_body
+from devjobs.dev_job_pr import blocking_findings, extract_pr_body, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.job_queue import job_action
 
@@ -68,6 +68,7 @@ class JobSteps:
         job, branch, base_ref, dev_dir, gh = self.job, self.branch, self.base_ref, self.dev_dir, self.gh
         cont = job.get("continues")
         verdict = None
+        first_review_commit = None
         for rnd in range(first, MAX_ROUNDS + 1):
             self.update(round=rnd)
             # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
@@ -79,10 +80,16 @@ class JobSteps:
                 ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
                        f"PR description by the dev agent:\n{summary}")
             else:
-                ask = (f"Review round {rnd} of {MAX_ROUNDS}: the dev agent pushed fixes for your findings. "
-                       f"Review the whole change again (git diff {base_ref}...HEAD). Dev agent says:\n{summary}")
+                previous = job["review_commit"]
+                ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and changed code with "
+                       f"`git diff {previous} HEAD`. The task diff is `git diff {base_ref}...HEAD`.")
+                if first_review_commit and first_review_commit != previous:
+                    ask += f" Round 1 reviewed commit `{first_review_commit}`."
+                ask += f" Dev agent says:\n{summary}"
             ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
             result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
+            if rnd == 1:
+                first_review_commit = job["review_commit"]
             verdict = result["verdict"]
             self.update(verdict=verdict)
             if verdict == "approve":
@@ -91,7 +98,7 @@ class JobSteps:
             if rnd == MAX_ROUNDS:
                 self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
                 break
-            self.tell(f"review {rnd} has findings", ("Findings", len(result["findings"])), "The dev agent is fixing them.",
+            self.tell(f"review {rnd} has findings", ("Findings", len(blocking_findings(result))), "The dev agent is fixing them.",
                       emoji="🔁")
             head = self._git(dev_dir, "rev-parse", "HEAD")
             # A fresh dev session per fix round (module docstring, step 5): the prompt carries everything.

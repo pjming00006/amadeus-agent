@@ -247,6 +247,7 @@ class QueueTraceTest(unittest.TestCase):
             mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),
             mock.patch.object(dev_jobs, "code_hash", return_value="same"),
             mock.patch.object(dev_jobs.leases, "mem_available_mb", return_value=4096),
+            mock.patch.object(support.turn_record, "migrate_job", return_value=None),
             mock.patch.object(dev_jobs.time, "sleep", side_effect=[None, Stop]),
             mock.patch.object(dev_jobs, "root_checked", side_effect=check),
             mock.patch.object(dev_jobs, "spawn") as spawn,
