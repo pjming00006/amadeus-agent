@@ -1406,19 +1406,19 @@ def handler(event, context):
         return email_approval.handle_proposal(event["drive_proposal"], "drive")
     if "drive_notice" in event:
         import email_approval
-        return email_approval.handle_notice(event["drive_notice"])
+        return email_approval.handle_notice(event["drive_notice"], "drive")
     if "app_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["app_proposal"], "app")
     if "app_notice" in event:
         import email_approval
-        return email_approval.handle_notice(event["app_notice"])
+        return email_approval.handle_notice(event["app_notice"], "app")
     if "calendar_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["calendar_proposal"], "calendar")
     if "calendar_notice" in event:
         import email_approval
-        return email_approval.handle_notice(event["calendar_notice"])
+        return email_approval.handle_notice(event["calendar_notice"], "calendar")
     if "homeline_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["homeline_proposal"], "homeline")

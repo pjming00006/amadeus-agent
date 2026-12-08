@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 
 from chat import telegram_format
+from chat.telegram_failures import chat_failure_reason
 from host_config import log  # noqa: F401  (same directory)
 
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
@@ -29,6 +30,37 @@ def chat_gone(answer):
     if answer.get("error_code") == 403 or any(t in desc.lower() for t in GONE_TEXT):
         return desc or "forbidden", None
     return None
+
+
+def membership_status(answer):
+    """True/False for a known membership, None if Telegram couldn't check."""
+    member = (answer.get("result") or {}) if isinstance(answer, dict) and answer.get("ok") else {}
+    if not isinstance(member, dict):
+        return None
+    status = member.get("status")
+    if status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False):
+        return False
+    if status in ("creator", "administrator", "member", "restricted"):
+        return True
+    return None
+
+
+def private_group_failure(tg, chat, owner):
+    """Reason the existing owner-and-bot check failed, or None when it passed."""
+    try:
+        answer = tg.call("getChatMember", chat_id=int(chat), user_id=int(owner))
+        member = membership_status(answer)
+        if member is False:
+            return "owner_absent"
+        if member is None:
+            return chat_failure_reason(answer)
+        answer = tg.call("getChatMemberCount", chat_id=int(chat))
+    except Exception:  # noqa: BLE001
+        return "check_failed"
+    if isinstance(answer, dict) and answer.get("ok"):
+        count = answer.get("result")
+        return None if type(count) is int and count == 2 else "check_failed"
+    return chat_failure_reason(answer)
 
 
 class Telegram:

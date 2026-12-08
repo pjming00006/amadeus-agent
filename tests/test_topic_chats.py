@@ -310,6 +310,16 @@ class ChatsTest(LambdaBase):
         self.assertEqual(self.task(tid)["chat_id"], -1006)
         self.assertEqual([e["outcome"] for e in self.events("move_chat")], ["done"])
 
+    def test_mail_route_check_reports_the_fallback_without_moving_tasks(self):
+        tid = self.migrate()
+        out = tasks.handle_request({"action": "chat_gone", "kind": "mail", "id": "mail-123", "chat_id": "-5405",
+                                    "reason": "migrated", "sent_to": OWNER, "notice_only": True})
+        self.assertTrue(out["ok"])
+        self.assertEqual(self.task(tid)["chat_id"], -5405)
+        self.assertEqual(self.events("move_chat"), [])
+        (ev,) = self.events("deliver")
+        self.assertEqual((ev["source"], ev["outcome"], ev["details"]["reason"]), ("chat", "failed", "migrated"))
+
     def service(self, **msg):
         msg = dict({"message_id": 1, "date": 0, "from": {"id": 7}}, **msg)
         with mock.patch.object(h, "matches_secret", lambda *a: True), \
@@ -779,10 +789,11 @@ class DevChatTest(HostBase):
         tg = FakeBotAPI(members={(-1001, 42): "member"}, refuse={"-1001": support.FakeTelegram.GONE})
         dev_chat.save("-1001", "Dev")
         reports = []
-        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None: reports.append((what, chat))):
+        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None, **kw: reports.append((what, chat))), \
+                mock.patch.object(chat_delivery, "claim_report", return_value=True):
             dev_chat.send(tg, OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
-        self.assertIn("↪️ Sent here: job ab12cd's chat isn't reachable", tg.sent[-1]["text"])
+        self.assertIn('↪️ Sent here: dev chat "Dev" is not usable (bot removed)', tg.sent[-1]["text"])
         self.assertEqual(reports, [(("job", "ab12cd"), "-1001")])
         self.assertEqual(tasks.GONE_SOURCES["job"], "chat", "the Lambda takes the report")
 
@@ -794,7 +805,7 @@ class DevChatTest(HostBase):
 
     def reports(self):
         reports = []
-        p = mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None: reports.append((what, chat, reason)))
+        p = mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None, **kw: reports.append((what, chat, reason)))
         p.start()
         self.addCleanup(p.stop)
         return reports
@@ -837,8 +848,8 @@ class DevChatTest(HostBase):
         dev_chat.save("-1001", "Dev")
         dev_chat.send(tg, OWNER, "✅ Job ab12cd done\nRepo: r", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
-        self.assertEqual(tg.sent[-1]["text"], '✅ Job ab12cd done\n↪️ Sent here: you aren\'t in the dev chat "Dev"; '
-                                              '/devchat here in a group sets a new one.\nRepo: r')
+        self.assertEqual(tg.sent[-1]["text"], '✅ Job ab12cd done\n↪️ Sent here: dev chat "Dev" is not usable '
+                         '(owner not in it); Run /devchat here in the group.\nRepo: r')
         self.assertEqual(dev_chat.route(tg, "-1001", OWNER), ("-1001", None), "the job's own chat is the dev chat")
         tg.members[(-1001, 42)] = "kicked"
         self.assertFalse(dev_chat._checked[("-1001", OWNER)][1], "a real answer is cached")

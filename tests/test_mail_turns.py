@@ -193,10 +193,33 @@ class BridgeTest(Base):
             mail_turns.tick(self.bridge, NOW + 1)
             self.assertEqual(self.tg.sent[-1]["chat_id"], OWNER)
             self.assertIn("untrusted@example.com (unverified)", self.tg.sent[-1]["text"])
+            self.assertEqual(self.tg.sent[-1]["text"].splitlines()[1],
+                             "↪️ Sent here: mail chat is not usable (bot removed); "
+                             "Run /mailchat here in the group with just you and the bot.")
+            (event,) = [c for c in traces.call_args_list if c.args[1] == "mailchat.fallback"]
+            self.assertEqual(event.args[2:4], ("ok", "bot_removed"))
+            self.assertEqual(event.kwargs, {"kind": "mail"})
             self.assertNotIn("ignored", self.tg.sent[-1]["text"])
             self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off"))
             self.assertEqual([c.args[1] for c in traces.call_args_list if c.args[1] != "route.resolve"],
-                             ["mailchat.set", "mailchat.off"])
+                             ["mailchat.set", "mailchat.fallback", "mailchat.off"])
+
+    def test_mail_turn_keeps_the_fallback_selected_at_queue_time(self):
+        old, new = "-123", -100123
+        spool_file([fwd()])
+        mail_turns.host_config.write_json(mail_turns.CHAT, {"chat_id": old})
+        self.tg.answers = {"getChatMember": {"ok": False, "parameters": {"migrate_to_chat_id": new}}}
+        with mock.patch.object(mail_turns.tracing, "write_action") as traces:
+            mail_turns.tick(self.bridge, NOW)
+            self.work_once()
+        self.assertEqual([str(s["chat_id"]) for s in self.tg.sent], [OWNER])
+        text = self.tg.texts()[-1]
+        self.assertEqual(text.count("↪️ Sent here:"), 1)
+        self.assertIn(r"mail chat is not usable \(group moved to a new id\); Run /mailchat here in the new group", text)
+        (event,) = [c for c in traces.call_args_list if c.args[1] == "mailchat.fallback"]
+        self.assertEqual(event.args[2:4], ("ok", "migrated"))
+        self.assertEqual(event.args[4], self.calls[-1]["trace"]["trace_id"])
+        self.assertEqual(mail_turns.group(), old)
 
     def test_mailchat_here_with_a_slow_membership_check_never_overrides_a_later_off(self):
         checking, release = threading.Event(), threading.Event()
@@ -255,7 +278,8 @@ class BridgeTest(Base):
             mail_turns.tick(self.bridge, NOW)
         self.assertIn(("getChatMemberCount", {"chat_id": int(new)}), self.tg.calls)
         self.assertEqual([str(s["chat_id"]) for s in self.tg.sent], [old, str(OWNER)])
-        self.assertEqual(self.tg.sent[-1]["text"], preview)
+        self.assertEqual(self.tg.sent[-1]["text"], preview + "\n↪️ Sent here: mail chat is not usable "
+                         "(group moved to a new id); Run /mailchat here in the new group with just you and the bot.")
         self.assertEqual(self.tg.sent[-1]["buttons"], self.tg.sent[0]["buttons"])
         self.assertFalse(self.tg.sent[-1]["title"])
 
@@ -279,6 +303,7 @@ class BridgeTest(Base):
         self.assertIn("Pay it", call["text"])
         self.assertTrue(self.tg.sent[0]["text"].startswith("**📨 Forwarded email**"))
         self.assertEqual(self.tg.sent[0]["chat_id"], OWNER)
+        self.assertNotIn("↪️ Sent here:", self.tg.texts()[0])
         convs = self.bridge.state[OWNER]["convs"]
         self.assertTrue(any(c["title"].startswith("📨 Forwarded email ×2") for c in convs.values()))
 

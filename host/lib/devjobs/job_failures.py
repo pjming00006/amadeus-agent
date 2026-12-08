@@ -26,7 +26,7 @@ same account; parked as its own conversation). Either way the reply is its own l
 ("🛠 Job <id> failed · <title>") with a Retry button, the owner replies to it to go on there, and which
 conversation is current never changes. With a dev chat set (/devchat, lib/chat/dev_chat.py) the turn and its notices go
 there instead (route_of): the origin conversation is resumed only when it is in that chat. A dev chat the owner isn't
-in is skipped with a "↪️ Sent here" line under the label (the body's "chat_note").
+in is skipped with a "↪️ Sent here" line under the label.
 
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
 the job again, once, as a new job with the same task, title, repo, agent, account, chat and origin:
@@ -187,10 +187,13 @@ def waiting(now=None):
 def route_of(bridge, job):
     """(chat, note): the dev chat when the owner set one (/devchat, lib/chat/dev_chat.py route(): checked that the
     owner is in it, a migrated group followed), else the job's chat when it's an allowlisted one (the record is the
-    agent's), else the owner's; note: the "↪️ Sent here" line when the owner isn't in the dev chat, else None."""
+    agent's), else the owner's. Keep the skipped group's failure for the reply or failure notice."""
     cid = str(job.get("chat_id") or "")
     default = cid if cid in bridge.allowed else bridge.owner
-    return dev_chat.route(bridge.tg, default, bridge.owner)
+    chat, fallback = dev_chat.route(bridge.tg, default, bridge.owner)
+    if not fallback and cid.startswith("-") and str(chat) == str(bridge.owner):
+        fallback = chat_delivery.Fallback(cid, "check_failed")
+    return chat, fallback
 
 
 def chat_of(bridge, job):
@@ -222,13 +225,14 @@ def _tick(bridge, now):
             dev_chat.deliver(bridge.tg, chat_id, notice(f"🛠 Job {job_id} not investigated", ("Reason", f"{PER_DAY} "
                              "investigations in the last 24 h already"),
                              "Ask about it in chat (/job for its log), or tap Retry."),
-                             bridge.owner, (KIND, job_id), chat_note, buttons=retry_buttons(job_id))
+                             bridge.owner, (KIND, job_id), chat_note, buttons=retry_buttons(job_id),
+                             trace_id=job.get("trace_id"))
             continue
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": job_id,
                                  "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: {"job": job_id},
-                                          **({"chat_note": chat_note} if chat_note else {})}})
+                                          "delivery_fallback": chat_note}})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id), activity, now))
         log(f"investigation of failed job {job_id} queued")
 
@@ -297,13 +301,18 @@ class Run:
     """unattended_turn's bookkeeping: a "❌ Not run" notice with the Retry button, no emails. owner: the owner's
     private chat, for a chat that's gone (lib/chat/chat_delivery.py)."""
 
-    def __init__(self, job, owner=None):
+    def __init__(self, job, owner=None, fallback=None, chat=None):
         self.job, self.fallback_note, self.owner = job, None, owner
+        self.delivery_fallback = fallback
+        is_dev = fallback.reason == "owner_absent" if fallback else str(chat) == dev_chat.get()
+        self.what = ("devchat" if is_dev else KIND, job["id"])
+        self.group_title = dev_chat.title() if is_dev else None
 
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
         chat_delivery.send(tg, chat_id, notice(label, "❌ Not investigated", ("Reason", reason), *extra,
                                                "Ask about it in chat (/job for its log), or tap Retry."),
-                           self.owner, (KIND, self.job["id"]), buttons=retry_buttons(self.job["id"]))
+                           self.owner, self.what, fallback=self.delivery_fallback, trace_id=(trace or {}).get("trace_id"),
+                           group_title=self.group_title, report_what=(KIND, self.job["id"]), buttons=retry_buttons(self.job["id"]))
 
     def use_fallback(self, agent, account, trace):
         return dict(trace, fallback=True)
@@ -329,7 +338,7 @@ def resumable(state, lock, chat_id, job, agents):
     return cid, agent, account, conv["session"], conv.get("model"), conv.get("profile_id")
 
 
-def resume(tb, tg, msg, job, origin, label, trace, state, lock):
+def resume(tb, tg, msg, job, origin, label, trace, state, lock, run):
     """The turn in the origin conversation. -> False when it couldn't run there (go fresh instead)."""
     cid, agent, account, session, model, profile_id = origin
     try:
@@ -348,9 +357,9 @@ def resume(tb, tg, msg, job, origin, label, trace, state, lock):
     if tb.no_update(reply):
         log(f"job {job['id']}: {tb.NO_UPDATE}, nothing sent")
         return True
-    sent = unattended_turn.send(tb, tg, chat_id, label, msg.get("chat_note"), agent, reply, account,
-                                retry_buttons(job["id"]),
-                                msg.get("user_id"), (KIND, job["id"]))
+    sent = unattended_turn.send(tb, tg, chat_id, label, None, agent, reply, account, retry_buttons(job["id"]),
+                                msg.get("user_id"), run.what, fallback=run.delivery_fallback,
+                                trace_id=trace["trace_id"], group_title=run.group_title, report_what=(KIND, job["id"]))
     unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, dict(task(job), run_profile_id=profile_id),
                                  agent, account, new_session, text,
                                  reply)
@@ -364,20 +373,21 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     why = why_not(job, int(time.time()))
     if why:
         return log(f"investigation of job {job_id} skipped: {why}")
-    chat_id, t, r = msg["chat_id"], task(job), Run(job, msg.get("user_id"))
+    chat_id, t = msg["chat_id"], task(job)
+    r = Run(job, msg.get("user_id"), msg.get("delivery_fallback"), chat_id)
     label = f"🛠 Job {job_id} failed" + (f" · {job['title']}" if job.get("title") else "")
     trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": t["id"], "attachments": 0}
     origin = resumable(state, lock, chat_id, job, agents)
-    if origin and resume(tb, tg, msg, job, origin, label, trace, state, lock):
+    if origin and resume(tb, tg, msg, job, origin, label, trace, state, lock, r):
         return
     o = job.get("origin") if isinstance(job.get("origin"), dict) else {}
     agent = o.get("agent") if o.get("agent") in agents else tb.default_agent()
     if agent not in agents:
-        return r.not_run(tg, chat_id, label, f"agent {agent} isn't available here")
+        return r.not_run(tg, chat_id, label, f"agent {agent} isn't available here", trace=trace)
     account = accounts.pick(agent, o.get("account") or job.get("account"))
     log(f"investigating failed job {job_id} with {accounts.label(agent, account)} in a fresh conversation")
     unattended_turn.run(tb, tg, agents, msg, r, label, prompt(job), agent, account, trace, t, KIND, state, lock,
-                        buttons=retry_buttons(job_id), chat_note=msg.get("chat_note"))
+                        buttons=retry_buttons(job_id))
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------

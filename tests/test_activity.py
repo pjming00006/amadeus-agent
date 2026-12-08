@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -109,6 +110,30 @@ class WritersTest(unittest.TestCase):
         self.assertEqual({**host, "ts": None}, {**lam, "ts": None})
         self.assertEqual(self.local(), [host])
         self.assertEqual(support.LAMBDA_ACTIVITY, [lam])
+
+    def test_delivery_fallbacks_share_one_activity_slot_per_chat_and_day(self):
+        from botocore.exceptions import ClientError
+
+        write = runpy.run_path(str(ROOT / "terraform/modules/wake-bot/src/activity.py"))["write"]
+        objects = {}
+
+        def put_object(Key, Body, IfNoneMatch, **kwargs):
+            self.assertEqual(IfNoneMatch, "*")
+            if Key in objects:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            objects[Key] = json.loads(Body)
+
+        store = types.SimpleNamespace(put_object=put_object)
+        with mock.patch.dict(write.__globals__, {"BUCKET": "test", "s3": lambda: store}):
+            details = {"daily_fallback": True, "chat": "-1001", "reason": "check_failed"}
+            write(activity_event.make("chat", "deliver", "failed", details=details, ts="2026-12-03T01:00:00Z"))
+            write(activity_event.make("task", "deliver", "failed", "t1234", details=details,
+                                      ts="2026-12-03T03:04:05Z"))
+            write(activity_event.make("chat", "deliver", "failed", details=details, ts="2026-12-04T01:00:00Z"))
+            write(activity_event.make("chat", "deliver", "failed", details=dict(details, chat="-1002"),
+                                      ts="2026-12-03T01:00:00Z"))
+        self.assertEqual(len(objects), 3)
+        self.assertEqual(objects["events/2026/12/03/000000-chat-fallback--1001.json"]["source"], "chat")
 
     def test_host_files_are_root_style_and_append_only(self):
         e = activity.record("power", "sleep", "started", None, "agent", "power off in 1 min")

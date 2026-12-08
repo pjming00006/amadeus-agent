@@ -311,8 +311,9 @@ flowchart LR
   clock, never aborted by `/new`) that resumes the conversation with its pending lines and
   `lib/prompts/decision-wake.md`; the reply comes as "🔔 After your decision" (NO_UPDATE sends nothing). At most 6 a
   day and one per conversation per 10 min; when limited, or the conversation can't be resumed, the line waits
-  for the next turn. That turn approves nothing: approvals stay the owner's taps. A group that's gone by then:
-  the reply goes to the owner's private chat (`lib/chat/chat_delivery.py`, section 4 "When the task's chat is gone").
+  for the next turn. That turn approves nothing: approvals stay the owner's taps. If the stored group
+  is unknown or the send fails because the group is unusable, the private reply gets one `↪️ Sent here` line
+  with a reason and where to make the next request.
 
 ### What happened elsewhere
 
@@ -583,8 +584,8 @@ reason codes and trace IDs.
 A confirmed to-do (`agent-tasks create --todo`, [Scheduled tasks](scheduled-tasks.md#to-dos-owner-action-items-no-agent-run))
 fires as `{"group_card_event": "todo_fire"}` with its text and scheduled time; no agent runs. The card worker
 (`lib/chat/todos.py`, state in `todos.json`, written only by the worker) keeps one occurrence per
-(task, scheduled time), sends its **⏰ To-do** card with **Clear** through `chat_delivery` (a gone or migrated chat
-as for task results), and lists the group's open ones under the pinned card's **To-dos** menu (5 per page,
+(task, scheduled time), sends its **⏰ To-do** card with **Clear** through `chat_delivery`
+(private fallbacks explain how to move the to-do), and lists the group's open ones under the pinned card's **To-dos** menu (5 per page,
 **Previous** / **Next**, an item opens its detail with **Clear**, **Resend** and **Back**).
 
 - The occurrence is saved before its card goes out. A retried firing, an SQS re-delivery or a restart finds it and

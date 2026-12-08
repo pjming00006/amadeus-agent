@@ -1,36 +1,40 @@
-"""Unattended messages to a stored chat id: when that chat is gone, they still reach the owner.
+"""Deliver unattended messages to stored chats and explain private fallbacks."""
 
-Scheduled task and follow-up runs (lib/chat/unattended_turn.py, lib/task_alerts.py), failed-job investigations
-(lib/devjobs/job_failures.py), decision turns (lib/chat/chat_decisions.py) and dev-job messages to the dev chat (lib/chat/dev_chat.py
-deliver(): kind "job", or "devchat" for PR cards and pre-merge checks; a migrated dev chat moves dev-chat.json) send to a chat id stored long before. When
-Telegram refuses it because the chat itself is gone or unusable (telegram_api.chat_gone: chat not found, bot
-kicked, not a member or blocked, no right to post, a group migrated to a supergroup), send() delivers it anyway:
-
-- a migrated group: the same message to the new supergroup (Telegram's migrate_to_chat_id);
-- otherwise, or when that fails too: the owner's private chat, with one line under the title:
-  "↪️ Sent here: task t1a2b's chat isn't reachable (Forbidden: bot was kicked from the group chat)."
-
-Every such case is reported to the wake-bot Lambda through the agent-tasks path ({"task_request":
-{"action": "chat_gone", "kind", "id", "chat_id", "reason", "sent_to"}}, tasks.chat_gone_request). The bridge runs as the
-agent user and can't write the activity log; the Lambda can. It asks Telegram about the chat itself (getChat),
-records the event (with "sent_to": where the message went instead), and for a migrated group moves every task and
-follow-up on the old id to the new one at once, so later runs of all of them go straight there. A report that fails is only logged: the message was delivered either way.
-
-The caller gets a Delivery (where it went and why): task_alerts.Run emails the owner when a task's chat is gone,
-and the callers park the reply's conversation in the chat that actually got it.
-"""
-
+import datetime
+import fcntl
 import json
+import pathlib
 from dataclasses import dataclass, field
 
-import host_config  # same directory
-from chat import chat_titles
-from chat.telegram_api import chat_gone
-from chat.telegram_format import md_escape
+from peer_keyboard import FALLBACK_PREFIX
 
-NOUNS = {"task": "task", "followup": "follow-up", "jobfail": "job", "decision": "conversation", "job": "job",
-         "devchat": "dev chat"}  # devchat: lib/chat/dev_chat.py's own messages (PR cards, checks) and migrations
-log = host_config.log
+REASONS = {
+    "bot_removed": "bot removed",
+    "owner_absent": "owner not in it",
+    "migrated": "group moved to a new id",
+    "cannot_post": "cannot post",
+    "check_failed": "check failed",
+}
+DESTINATIONS = {
+    "approval": ("{id} approval", "Make your next request in {group} with just you and the bot."),
+    "mail": ("mail", "Run /mailchat here in {group} with just you and the bot."),
+    "peer_mail": ("mail", "Run /mailchat here in {group} with just you and the bot."),
+    "devchat": ("dev", "Run /devchat here in {group}."),
+    "job": ("dev", "Run /devchat here in {group}."),
+    "jobfail": ("job {id}", "Run /devchat here in {group} for future job messages."),
+    "decision": ("conversation {id}", "Continue in {group} and make the next request there."),
+    "task": ("task {id}", "Ask the agent to move the task to {group}."),
+    "followup": ("follow-up {id}", "Ask the agent to move the follow-up to {group}."),
+    "todo": ("to-do {id}", "Ask the agent to move the to-do to {group}."),
+}
+REPORT_STATE = pathlib.Path.home() / ".local/state/remote-agent/chat-fallback-reports.json"
+
+
+@dataclass(frozen=True)
+class Fallback:
+    chat_id: str
+    reason: str
+    title: str = None
 
 
 @dataclass
@@ -41,65 +45,136 @@ class Delivery:
     moved_to: str = None      # a migrated group's new id, when it went there
     fell_back: bool = False   # sent to the owner's private chat instead
     asked: str = ""           # the stored chat id it was meant for
+    fallback: Fallback = None  # kept with later messages for a delivery already routed elsewhere
 
 
-def note(what, reason):
-    """The one line in front of a message that came to the owner's chat instead."""
+def fallback_reason(fallback):
+    from chat import chat_titles
+
+    return "migrated" if str(fallback.chat_id) in chat_titles.migrations() else fallback.reason
+
+
+def note(what, reason, title=None):
+    """The shared line for a delivery that went to another chat."""
     kind, ident = what
-    if kind == "devchat":
-        return f"↪️ Sent here: the dev chat isn't reachable ({reason})."
-    return f"↪️ Sent here: {NOUNS.get(kind, kind)} {ident}'s chat isn't reachable ({reason})."
+    noun, hint = DESTINATIONS[kind]
+    titled = f' "{title}"' if title else ""
+    group = "the new group" if reason == "migrated" else "the group"
+    return (f"{FALLBACK_PREFIX}{noun.format(id=ident)} chat{titled} is not usable "
+            f"({REASONS[reason]}); {hint.format(group=group)}")
+
+
+def fallback_note(what, fallback, *, reason=None):
+    """Add a cached title and migration hint without making a chat API call."""
+    from chat import chat_titles
+
+    title = chat_titles.clean(fallback.title) or chat_titles.cached_title(fallback.chat_id)
+    return note(what, reason or fallback_reason(fallback), title)
 
 
 def with_note(text, line, markdown=False):
     """text with `line` after its first line (the title), escaped for Markdown text."""
     head, _, rest = text.partition("\n")
-    line = md_escape(line) if markdown else line
+    if markdown:
+        from chat.telegram_format import md_escape
+        line = md_escape(line)
     return f"{head}\n{line}" + (f"\n{rest}" if rest else "")
 
 
-def report(what, chat_id, reason, sent_to=None):
-    """Tell the Lambda (activity log; a migrated group's tasks all move to its new id). sent_to: the chat that got
-    the message instead (None: none). Never raises."""
+def report(what, chat_id, reason, sent_to=None, *, notice_only=False, daily_fallback=False):
+    """Tell the Lambda where the send went. A notice-only report records the route check in the activity log."""
+    import host_config
+
     kind, ident = what
     try:
         cfg = host_config.chat_config()
         req = {"action": "chat_gone", "kind": kind, "id": str(ident), "chat_id": str(chat_id), "reason": reason}
+        if notice_only:
+            req["notice_only"] = True
+        if daily_fallback:
+            req["daily_fallback"] = True
         if sent_to:
             req["sent_to"] = str(sent_to)
         r = host_config.aws_client("lambda").invoke(FunctionName=cfg["function_name"],
                                                     Payload=json.dumps({"task_request": req}).encode())
         out = json.loads(r["Payload"].read() or "null")
-        log(f"{kind} {ident}: chat {chat_id} gone; Lambda: {json.dumps(out)[:300]}")
+        host_config.log(f"{kind} {ident}: chat {chat_id} gone; Lambda: {json.dumps(out)[:300]}")
     except Exception as e:  # noqa: BLE001  (the message went out anyway)
-        log(f"{kind} {ident}: couldn't report chat {chat_id} as gone: {e!r}")
+        host_config.log(f"{kind} {ident}: couldn't report chat {chat_id} as gone: {e!r}")
 
 
-def send(tg, chat_id, text, owner, what, *, exact=False, check_migration=None, **kw):
-    """tg.send(chat_id, text, **kw), falling back as the module docstring says. owner: the owner's private
-    chat (an allowlisted user id; None: no fallback). what: (kind, id) with kind a NOUNS key.
-    check_migration, when supplied, must verify a migrated destination before any send. -> Delivery."""
+def claim_report(chat_id):
+    """Claim the destination's daily report across bridge and worker processes."""
+    import host_config
+
+    REPORT_STATE.parent.mkdir(parents=True, exist_ok=True)
+    with REPORT_STATE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        day = datetime.datetime.now(datetime.UTC).date().isoformat()
+        state = host_config.load(REPORT_STATE)
+        chats = state.get("chats", []) if state.get("day") == day else []
+        if not isinstance(chats, list):
+            chats = []
+        if str(chat_id) in chats:
+            return False
+        host_config.write_json(REPORT_STATE, {"day": day, "chats": [*chats, str(chat_id)]})
+        return True
+
+
+def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None, report_what=None,
+                  raw_reason=None, **kw):
+    """Send to the already selected alternate chat and record the fallback."""
+    import host_config
+    from tracing import tracing
+
+    reason = fallback_reason(fallback)
+    line = fallback_note(what, fallback, reason=reason)
+    # Peer approvals hash the original preview. The adapter removes only this footer before signing.
+    text = f"{text}\n{line}" if exact else with_note(text, line, kw.get("markdown"))
+    ids = tg.send(chat, text, **kw) or []
+    action = "mailchat.fallback" if what[0] in ("mail", "peer_mail") else "chat_delivery.fallback"
+    tracing.write_action("chat_delivery", action, "ok" if ids else "error", reason,
+                         tracing.valid_trace_id(trace_id) or tracing.current_trace_id() or tracing.new_trace_id(),
+                         kind=what[0])
+    try:
+        if claim_report(fallback.chat_id):
+            report(report_what or what, str(fallback.chat_id), raw_reason or reason,
+                   sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True)
+    except OSError as e:
+        host_config.log(f"chat fallback: couldn't claim report: {e!r}")
+    return Delivery(ids, str(chat), raw_reason or reason, fell_back=True, asked=str(fallback.chat_id),
+                    fallback=fallback)
+
+
+def send(tg, chat_id, text, owner, what, *, exact=False, check_migration=None, fallback=None,
+         group_title=None, trace_id=None, report_what=None, **kw):
+    """Send to the selected chat, or use the existing migration and private fallback routes."""
+    import host_config
+    from chat import chat_titles, telegram_api
+    from chat.telegram_failures import chat_failure_reason
+
+    if fallback:
+        return send_fallback(tg, chat_id, text, what, fallback, exact=exact, trace_id=trace_id,
+                             report_what=report_what, **kw)
     errors = []
     ids = tg.send(chat_id, text, errors=errors, **kw) or []
-    gone = chat_gone(errors[-1]) if errors and not ids else None
+    gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
     if not gone:
         return Delivery(ids, str(chat_id), asked=str(chat_id))
     reason, new = gone
+    code = chat_failure_reason(errors[-1])
     if new and (check_migration is None or check_migration(tg, new, owner)):
-        chat_titles.record_migration(chat_id, new)  # `agent-tasks chats` / --chat fold the old id into it
+        chat_titles.record_migration(chat_id, new)
         errors = []
         ids = tg.send(new, text, errors=errors, **kw) or []
         if ids:
-            log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
-            report(what, str(chat_id), reason, sent_to=new)
+            host_config.log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
+            report(report_what or what, str(chat_id), reason, sent_to=new)
             return Delivery(ids, new, reason, moved_to=new, asked=str(chat_id))
-        again = chat_gone(errors[-1]) if errors else None
+        again = telegram_api.chat_gone(errors[-1]) if errors else None
         reason = again[0] if again else reason
     if not owner or str(owner) == str(chat_id):
-        report(what, str(chat_id), reason)
+        report(report_what or what, str(chat_id), reason)
         return Delivery([], str(chat_id), reason, asked=str(chat_id))
-    fallback = text if exact else with_note(text, note(what, reason), kw.get("markdown"))
-    ids = tg.send(owner, fallback, **kw) or []
-    log(f"{what[0]} {what[1]}: chat {chat_id} gone ({reason}); sent to the owner's chat")
-    report(what, str(chat_id), reason, sent_to=owner if ids else None)
-    return Delivery(ids, str(owner), reason, fell_back=True, asked=str(chat_id))
+    return send_fallback(tg, owner, text, what, Fallback(str(chat_id), code, group_title), exact=exact,
+                         trace_id=trace_id, report_what=report_what, raw_reason=reason, **kw)

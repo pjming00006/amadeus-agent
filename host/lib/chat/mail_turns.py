@@ -41,6 +41,7 @@ from tracing import tracing
 from chat import chat_delivery, conversations, dev_chat, unattended_turn
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
+from chat.telegram_api import private_group_failure
 from chat.telegram_format import notice
 
 SPOOL = pathlib.Path("/srv/agent/mail-turns")
@@ -80,21 +81,18 @@ def group():
 
 
 def private_group(tg, chat, owner):
-    try:
-        if dev_chat.owner_in(tg, chat, owner, follow_migration=False, cached=False) is not True:
-            return False
-        result = tg.call("getChatMemberCount", chat_id=int(chat)) or {}
-    except Exception:  # noqa: BLE001
-        return False
-    if not isinstance(result, dict):
-        return False
-    count = result.get("result")
-    return result.get("ok") and type(count) is int and count == 2
+    return private_group_failure(tg, chat, owner) is None
+
+
+def route(tg, chat, owner):
+    if not chat or str(chat) == str(owner):
+        return owner, None
+    reason = private_group_failure(tg, chat, owner)
+    return (owner, chat_delivery.Fallback(str(chat), reason)) if reason else (chat, None)
 
 
 def target(tg, owner):
-    chat = group()
-    return chat if chat and private_group(tg, chat, owner) else owner
+    return route(tg, group(), owner)
 
 
 # /mailchat here|off run on their own threads (here waits on Telegram's membership checks), so the routing
@@ -270,13 +268,13 @@ def send_fallback(tg, owner, card, reason, what, trace_id=None, at="dispatch"):
     """The original conversation can't take a matched reply: say so in the mail chat and show ra-mail's fallback
     card (New Conversation, Later, Ignore; nothing from that conversation). -> sent?"""
     tracing.write_action("bridge", "peer.fallback", "refused", reason, trace_id=trace_id, at=at)
-    chat = target(tg, owner)
+    chat, fallback = target(tg, owner)
     chat_delivery.send(tg, chat, notice("⚠️ Original conversation unavailable", ("Request", card["id"]),
                                         ("Reason", REASONS.get(reason, reason)),
                                         "Tap New Conversation to handle it fresh."),
-                       owner, what, check_migration=private_group)
+                       owner, what, check_migration=private_group, fallback=fallback, trace_id=trace_id)
     return bool(chat_delivery.send(tg, chat, card["text"], owner, what, exact=True, check_migration=private_group, title=False,
-                                   buttons=card_buttons(card, PEER_BUTTONS)).ids)
+                                   fallback=fallback, trace_id=trace_id, buttons=card_buttons(card, PEER_BUTTONS)).ids)
 
 
 def spooled(pattern, now, spool, done_path):
@@ -342,18 +340,16 @@ def send_notices(bridge, now):
         return
     owner = bridge.owner
     for name, text in notices:
-        chat = target(bridge.tg, owner)
         body = notice_text(text, tz)
         if body and json.loads(text).get("group_only") and not group():
             body = None
         if not body:
             mark_done(name, now)
-        elif str(chat) == str(owner):
-            if bridge.tg.send(owner, body):
+        else:
+            chat, fallback = target(bridge.tg, owner)
+            if chat_delivery.send(bridge.tg, chat, body, owner, ("mail", name.split(".", 1)[0]),
+                                  check_migration=private_group, fallback=fallback).ids:
                 mark_done(name, now)
-        elif chat_delivery.send(bridge.tg, chat, body, owner, ("mail", name.split(".", 1)[0]),
-                                check_migration=private_group).ids:
-            mark_done(name, now)
     for name, text in cards:
         try:
             card = clean_card(json.loads(text)["card"])
@@ -362,7 +358,7 @@ def send_notices(bridge, now):
         if not card:
             mark_done(name, now)
             continue
-        chat = target(bridge.tg, owner)
+        chat, fallback = target(bridge.tg, owner)
         preview, letters = card["text"], PEER_BUTTONS
         if card.get("resume"):
             why, _conv = resume_problem(bridge.tg, getattr(bridge, "state", None), getattr(bridge, "lock", None),
@@ -373,7 +369,7 @@ def send_notices(bridge, now):
             else:
                 letters = RESUME_BUTTONS
         sent = chat_delivery.send(bridge.tg, chat, preview, owner, ("mail", card["id"]), exact=True,
-                                  check_migration=private_group, title=False, buttons=card_buttons(card, letters))
+                                  check_migration=private_group, fallback=fallback, title=False, buttons=card_buttons(card, letters))
         if sent.ids:
             mark_done(name, now)
 
@@ -464,11 +460,12 @@ def tick(bridge, now=None):
                 continue
         resume = (batch.get("peer") or {}).get("resume")
         # A matched reply runs in its conversation's own chat, i.e. that chat's turn queue (run() checks it again).
-        chat = resume["chat"] if resume else target(bridge.tg, bridge.owner)
+        chat, fallback = (resume["chat"], None) if resume else target(bridge.tg, bridge.owner)
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "mail_name": name,
-                                 "body": {"chat_id": chat, "user_id": bridge.owner, "mail": batch}})
+                                 "body": {"chat_id": chat, "user_id": bridge.owner, "mail": batch,
+                                          "delivery_fallback": fallback}})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task(batch)["id"], activity, now))
         log(f"forwarded-email turn {name} queued ({len(batch.get('forwards') or [batch])} email(s))")
 
@@ -485,20 +482,23 @@ def taken(item):
 class Run:
     """unattended_turn's bookkeeping for a forwarded-email turn: a "❌ Not run" notice, no emails."""
 
-    def __init__(self, batch, owner=None):
-        self.owner = owner
+    def __init__(self, batch, owner=None, fallback=None):
+        self.owner, self.delivery_fallback = owner, fallback
+        self.what = ("mail", f"mail-{batch.get('id') or 'turn'}")
         self.emails = ("Email", ", ".join(f["id"] for f in batch.get("forwards", [batch.get("peer")])))
         self.fallback_note = None
 
-    def reply_chat(self, tg, chat):
-        if self.owner and str(chat) != str(self.owner) and not private_group(tg, chat, self.owner):
-            return self.owner
-        return chat
+    def reply_route(self, tg, chat):
+        if self.owner and not self.delivery_fallback:
+            return route(tg, chat, self.owner)
+        return chat, self.delivery_fallback
 
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
-        chat_delivery.send(tg, self.reply_chat(tg, chat_id), notice(label, "❌ Not run", ("Reason", reason), self.emails, *extra,
+        chat, fallback = self.reply_route(tg, chat_id)
+        chat_delivery.send(tg, chat, notice(label, "❌ Not run", ("Reason", reason), self.emails, *extra,
                                 "The emails are archived in ~/mail/archive/: ask about them in chat."),
-                           self.owner, ("mail", self.emails[1]), check_migration=private_group)
+                           self.owner, self.what, check_migration=private_group, fallback=fallback,
+                           trace_id=(trace or {}).get("trace_id"))
 
     check_migration = staticmethod(private_group)
 
@@ -541,7 +541,7 @@ def resume(tb, tg, agents, msg, state, lock):
     if tb.no_update(reply):
         return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, tg, chat_id, f"{RESUME_LABEL} · {peer['name']}", None, agent, reply, account,
-                                owner=owner, what=what)
+                                owner=owner, what=what, trace_id=trace["trace_id"])
     result_task = dict(task(msg["mail"]), run_profile_id=conv.get("profile_id"))
     unattended_turn.park_resumed(tb, state, lock, chat_id, r["conv"], sent, result_task, agent, account,
                                  new_session, text, reply)
@@ -553,9 +553,10 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     owner = msg.get("user_id")
     if (batch.get("peer") or {}).get("resume"):
         return resume(tb, tg, agents, msg, state, lock)
-    if owner and str(msg["chat_id"]) != str(owner) and not private_group(tg, msg["chat_id"], owner):
-        msg = dict(msg, chat_id=owner)
-    t, r = task(batch), Run(batch, owner)
+    r = Run(batch, owner, msg.get("delivery_fallback"))
+    chat, r.delivery_fallback = r.reply_route(tg, msg["chat_id"])
+    msg = dict(msg, chat_id=chat)
+    t = task(batch)
     kind = "peer_mail" if batch.get("peer") else "mail"  # RA_TASK_KIND: root records both (ra_common/turn.py)
     trace = {"trace_id": tracing.new_trace_id(), "entry": kind, "task_id": t["id"], "attachments": 0}
     try:
@@ -563,7 +564,7 @@ def run(tb, tg, agents, msg, state=None, lock=None):
         sel = candidates[0]
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
-        return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})")
+        return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})", trace=trace)
     agent, account = sel.agent, sel.account
     if sel.ordered:
         return unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t,
@@ -571,9 +572,9 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     why = job_routes.problem(sel, agents)
     if why:
         job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=t["id"])
-        return r.not_run(tg, msg["chat_id"], label(batch), f"{sel.label()} can't run it: {why}", sel.note())
+        return r.not_run(tg, msg["chat_id"], label(batch), f"{sel.label()} can't run it: {why}", sel.note(), trace=trace)
     if agent not in agents:
-        return r.not_run(tg, msg["chat_id"], label(batch), f"agent {agent} isn't available here")
+        return r.not_run(tg, msg["chat_id"], label(batch), f"agent {agent} isn't available here", trace=trace)
     job_routes.record(sel, "ok", None, trace["trace_id"], task_id=t["id"])
     log(f"running forwarded-email turn {t['id']} with {sel.label()}" + (" (routing rule)" if sel.strict else ""))
     unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t, kind, state, lock,

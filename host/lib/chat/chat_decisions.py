@@ -66,7 +66,7 @@ from datetime import datetime, timezone
 
 import accounts  # same directory
 import named_profiles
-from chat import chat_elsewhere
+from chat import chat_delivery, chat_elsewhere
 from chat import chat_reactions
 from chat import conversations
 import host_config  # same directory
@@ -551,11 +551,15 @@ def queue_wake(bridge, st, where, key, now):
     if len(recent) >= WAKE_PER_DAY or any(w[1] == conv and now - w[0] < WAKE_GAP for w in recent):
         log(f"decisions: {key}: wake limit reached, the line waits for conversation {conv}'s next turn")
         return False
+    asked = str(st["reqs"][key].get("chat") or "")
+    fallback = (chat_delivery.Fallback(asked, "check_failed")
+                if asked.startswith("-") and chat_key == str(bridge.owner) else None)
     st["wakes"] = recent + [[now, conv]]
     seen_activity = bridge.activity()  # outside the lock: runs provider.sh
     with bridge.cond:
         bridge.enqueue(f"{KIND}:{key}:{now}", {"handle": None, "sent": now * 1000,
                                                "body": {"chat_id": chat_key, "user_id": bridge.owner,
+                                                        "delivery_fallback": fallback,
                                                         KIND: {"conv_id": conv, "key": key,
                                                                "origin_trace_id": st["reqs"][key].get("origin_trace_id")}}})
         bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(conv), seen_activity, now))
@@ -609,7 +613,8 @@ def run(tb, tg, agents, msg, state, lock):
     if tb.no_update(reply):
         return log(f"decisions: conversation {cid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, tg, chat_id, "🔔 After your decision", None, agent, reply, account,
-                                owner=msg.get("user_id"), what=(KIND, cid))
+                                owner=msg.get("user_id"), what=(KIND, cid), trace_id=trace["trace_id"],
+                                fallback=msg.get("delivery_fallback"))
     unattended_turn.park_resumed(tb, state, lock, key, cid, sent, {"id": task_id(cid), "summary": "After your decision",
                                                                    "icon": "🔔", "run_profile_id": conv.get("profile_id")},
                                  agent, account, new_session, text, reply)
