@@ -112,6 +112,8 @@ host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -
                             levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+                                legacy text intake, reply routing and text reply delivery for Telegram
+host/lib/chat/text_turn.py       scoped text turn identities, message references and text reply operation
 host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, private + groups, no wake) -> kept per conversation,
                             context lines in front of its next turn
 host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (pushed by the Lambda's activity.push(), plus

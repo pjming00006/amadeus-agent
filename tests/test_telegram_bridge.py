@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import support
 from support import FakeTelegram
@@ -117,6 +118,98 @@ class BridgeTest(unittest.TestCase):
         while not until():
             self.assertLess(time.monotonic(), end, f"timed out; sent={self.tg.texts()}")
             self.bridge.poll(wait=0.05)
+
+    def text_turn(self, saved, **payload):
+        tb.STATE_FILE.write_text(json.dumps(saved))
+        self.bridge.state = tb.load_state()
+        transport = FakeTelegram()
+        sent_ids = []
+        message_ids = iter((1011, 1023, 1055))
+
+        def send_message(_params):
+            mid = next(message_ids)
+            sent_ids.append(mid)
+            return {"ok": True, "result": {"message_id": mid}}
+
+        transport.answers = {"sendMessage": send_message}
+        self.bridge.tg = tb.Telegram("test-token")
+        self.bridge.tg.call = transport.call
+        paragraph = " ".join(["More detail."] * 200)
+        reply = f"**Answer**\n\n{paragraph}\n\n{paragraph}"
+        send = tb.telegram_reply.TelegramTextReply.send
+        with (patch.object(tb, "run_agent", return_value=("resumed", reply, None)) as agent,
+              patch.object(tb, "load_route_state", return_value={}),
+              patch.object(tb.chat_selection, "check_resume"),
+              patch.object(tb, "chat_turn", wraps=tb.chat_turn) as execute,
+              patch.object(tb.telegram_reply.TelegramTextReply, "send", autospec=True, side_effect=send) as port):
+            self.sqs.send("  follow up  ", **payload)
+            self.pump(lambda: not self.sqs.messages and self.idle())
+
+        _, destination, text = port.call_args.args
+        target = port.call_args.kwargs["reply_to"]
+        chat_id = payload["chat_id"]
+        self.assertEqual((destination.install_id, destination.platform, destination.chat_id),
+                         (tb.RA_NAME, "telegram", str(chat_id)))
+        self.assertEqual((target.destination, target.message_id), (destination, "23"))
+        self.assertEqual(text, reply)
+        inbound = execute.call_args.kwargs["inbound"]
+        self.assertEqual((inbound.actor.install_id, inbound.actor.platform, inbound.actor.user_id),
+                         (destination.install_id, destination.platform, USER))
+        self.assertEqual(inbound.event_id, str(payload["update_id"]) if "update_id" in payload else None)
+        self.assertEqual(inbound.message, target)
+
+        sent = [params for method, params in transport.calls if method == "sendMessage"]
+        parts = [part for part in sent if part.get("parse_mode") == "HTML"]
+        self.assertEqual(len(parts), 2)
+        self.assertEqual([part["chat_id"] for part in parts], [chat_id, chat_id])
+        self.assertIn("<b>Answer</b>", parts[0]["text"])
+        self.assertEqual(parts[0]["reply_parameters"]["message_id"], 23)
+        self.assertNotIn("reply_parameters", parts[1])
+        chat = tb.load_state()[str(chat_id)]
+        self.assertEqual(chat["msgs"]["23"][0], chat["conv_id"])
+        reply_ids = [mid for mid, params in zip(sent_ids, sent) if params.get("parse_mode") == "HTML"]
+        self.assertEqual(len(reply_ids), 2)
+        for mid in reply_ids:
+            self.assertEqual(chat["msgs"][str(mid)][0], chat["conv_id"])
+        self.assertEqual(chat["reply_msg"]["id"], reply_ids[-1])
+        self.assertEqual(chat["reply_msg"]["text"], parts[-1]["text"])
+        self.assertTrue(chat["reply_msg"]["html"])
+        return agent.call_args, chat, sent
+
+    def test_private_text_resumes_legacy_session_through_text_reply_port(self):
+        call, chat, sent = self.text_turn({"42": {"agent": "fake", "session": "private-s"}},
+                                          chat_id=42, message_id=23, date=1730000000)
+        self.assertEqual(call.args, ("fake", "private-s", "follow up", 42, USER))
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(chat["session"], "resumed")
+
+    def test_text_from_unknown_user_never_crosses_the_text_turn_boundary(self):
+        with patch.object(tb.telegram_reply, "inbound_text", wraps=tb.telegram_reply.inbound_text) as normalize:
+            self.sqs.send("hello", user_id="999", chat_id=-1001234, group_interaction=True)
+            self.pump(lambda: not self.sqs.messages and self.idle())
+        normalize.assert_not_called()
+        self.assertEqual((self.agent_log, self.tg.sent, self.bridge.state), ([], [], {}))
+
+    def test_topic_group_quote_switches_to_saved_conversation_through_text_reply_port(self):
+        chat_id = -1001234
+        saved = {str(chat_id): {"agent": "fake", "session": "current-s", "conv_id": "current",
+                               "convs": {"old": {"agent": "fake", "session": "old-s", "conv_id": "old"}},
+                               "msgs": {"19": ["old", int(time.time())]}}}
+        trace_id = "t_" + "a" * 16
+        call, chat, sent = self.text_turn(
+            saved, chat_id=chat_id, message_id=23, date=1730000000, group_interaction=True, update_id=81,
+            trace_id=trace_id,
+            reply_to={"message_id": 19, "from": "bot", "text": "earlier answer", "partial": True,
+                      "name": None, "media": None},
+        )
+        self.assertEqual(call.args, ("fake", "old-s", "[Replying to part of the bot's message:]\n"
+                                    "> earlier answer\n\nfollow up", chat_id, USER))
+        self.assertEqual(call.kwargs["trace"]["trace_id"], trace_id)
+        self.assertEqual(call.kwargs["trace"]["entry"], "telegram")
+        self.assertEqual(chat["conv_id"], "old")
+        self.assertEqual(chat["switch"]["message_id"], 23)
+        self.assertEqual(sent[0]["reply_parameters"]["message_id"], 23)
+        self.assertTrue(sent[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].startswith("chat:stay:"))
 
     def test_host_answered_during_slow_agent_turn_and_chat_kept_in_order(self):
         start = time.monotonic()
