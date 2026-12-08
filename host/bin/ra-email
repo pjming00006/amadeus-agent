@@ -1239,8 +1239,9 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
         log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
                   sender=mode, sender_choice=how, expires=meta["expires"], **({"from": addr} if addr else {}),
                   **({"attachments": meta["attachments"]} if attachments else {}))
-        invoke_bot({"email_proposal": approval.with_chat({"id": did, "hash": h, "text": preview,
-                                                          "allow": bool(meta["allow"])}, chat)})
+        invoke_bot({"email_proposal": approval.with_chat(
+            {"id": did, "hash": h, "text": preview,
+             "allow": bool(meta["allow"])}, chat, trace_id=current_trace_id())})
     except (OSError, Failed, Refused) as e:
         with Lock("email-pending"):
             for kind in ("json", "eml"):
@@ -1534,7 +1535,8 @@ def cmd_approval(stdin):
     notified = True
     try:
         if show:
-            invoke_bot({"email_notice": approval.with_chat({"text": text}, chat)})
+            invoke_bot({"email_notice": approval.with_chat(
+                {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))

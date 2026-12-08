@@ -227,5 +227,5 @@ def root_checked(job, tg, default_chat, locked=False):
     host_config.log(f"job {job.get('id')} not run: {problem}")
     msg = "❌ " + notice(f"Job {job.get('id')} not run", ("Reason", problem[:500]),
                          "Only jobs queued with agent-dev (or Retry / Sync) run.")
-    tg and dev_chat.send(tg, saved.get("chat_id") or default_chat, msg, default_chat, jid)
+    tg and dev_chat.send(tg, saved.get("chat_id") or default_chat, msg, default_chat, jid, trace_id=tid)
     return False

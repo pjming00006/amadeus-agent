@@ -191,14 +191,14 @@ A task delivers to the chat it was created in; `/tasks` shows it on each card (`
 title in quotes, kept from `getChat` when the task was created, else the id; `agent-tasks list`: `chat`). When
 Telegram refuses a send because that chat is gone or unusable (chat not found, bot kicked, not a member or
 blocked, no right to post, a group migrated to a supergroup: `telegram_api.chat_gone`), `host/lib/chat/chat_delivery.py`
-delivers it anyway. Every unattended sender that targets a stored chat id goes through it: task and follow-up
-results and their "❌ Not run" notices, failed-job investigations (and their notices), decision wake turns.
+delivers it anyway. Task and follow-up results and failure notices, to-do cards, job investigations,
+decision wake replies, dev status and PR checks, and mail all use the same fallback line.
 
 ```mermaid
 flowchart LR
   send["bridge: result to the stored chat"] -->|"Telegram refuses: chat gone"| kind{"migrate_to_chat_id?"}
   kind -->|yes| new["same message to the new supergroup"]
-  kind -->|"no (or that fails too)"| owner["owner's private chat,<br/>'↪️ Sent here: task t1a2b's chat isn't reachable (…)'"]
+  kind -->|"no (or that fails too)"| owner["owner's private chat,<br/>'↪️ Sent here: task t1a2b chat is not usable (…)'"]
   owner --> mail["task_alerts: email (⚠️ Task t1a2b: chat not reachable)"]
   new --> rep["Lambda: task_request chat_gone"]
   owner --> rep
@@ -208,7 +208,10 @@ flowchart LR
 ```
 
 - **Owner's chat.** The message goes to the private chat of the run's user (`user_id`, an allowlisted user) with
-  one `↪️ Sent here: task t1a2b's chat isn't reachable (<Telegram's reason>).` line under its title; buttons stay.
+  one line with the destination, a plain reason and a repair hint. For example, `↪️ Sent here: task t1a2b chat
+  "Trips" is not usable (bot removed); Ask the agent to move the task to the group.` Buttons stay.
+  Scheduled turns and to-do cards carry the title from Scheduler when it has one. A known migration points
+  the hint to the new group.
   The reply's conversation is parked there, so replying to it goes on as usual. When the stored chat is the
   owner's own, there's nowhere else to go: logged only.
 - **Failure email** (tasks and follow-ups): `⚠️ Task t1a2b: chat not reachable: <summary>` (❌ when the owner's
@@ -240,14 +243,17 @@ flowchart LR
   `chats` answer), `chat_titles.record_migration` keeps
   `migrated_to` on the old entry of `chat-titles.json` (the new entry gets its title) and writes one
   `chats.migrated` trace action. `known()` then sends the new id only.
-- **The Lambda's part.** The bridge runs as the agent user and can't write the activity log, so it reports every
-  case through the agent-tasks path (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
+- **The Lambda's part.** The bridge sends at most one ordinary fallback report per stored chat per UTC day.
+  A send refusal that identifies a migration can still reach the existing migration check after that report.
+  A cached migration only affects the wording of the fallback line. Reports go through the agent-tasks path
+  (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
   "reason", "sent_to"}}`, `tasks.chat_gone_request`; `sent_to`: where the message went instead, only recorded).
   The host's word is only a claim: a task must deliver to that chat, and Telegram's `getChat` on it decides. Only
   a `migrate_to_chat_id` from Telegram moves tasks (all of the old id's); a refusal is
   recorded as `deliver failed` by `system`, a chat Telegram still knows (e.g. no right to post) as the agent's
-  report. Failed-job and decision cases are recorded under source `chat`. No new AWS permissions (the Lambda
-  already updates schedules for Confirm).
+  report. Fallbacks selected before a send report the routing outcome without asking the Lambda to move tasks.
+  Each delivery attempt still gets a reason-code trace action. Failed-job and decision cases are recorded
+  under source `chat`.
 
 ### Topic groups: which chat a turn is in, moving a task
 

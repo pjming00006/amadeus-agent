@@ -78,6 +78,7 @@ new dev jobs elsewhere; the owner's own /routes is in routes.py) the same way, i
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import time
@@ -85,7 +86,10 @@ import unicodedata
 
 import activity
 import handler as h
-from peer_keyboard import OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
+from activity_event import valid_trace_id
+from chat.chat_delivery import REASONS, note as delivery_note, with_note
+from chat.telegram_failures import chat_failure_reason
+from peer_keyboard import FALLBACK_PREFIX, OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
@@ -104,6 +108,12 @@ HOMELINE_ACTIONS = {"a": "approve", "d": "discard"}
 ROUTES_CALLBACK_RE = re.compile(r"routes:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 ROUTES_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
+MAIL_FALLBACK_FOOTER = re.compile(
+    re.escape(FALLBACK_PREFIX)
+    + r'mail chat(?: "[^"\r\n]{1,64}")? is not usable '
+    + r'\((?:bot removed|owner not in it|group moved to a new id|cannot post|check failed)\); '
+    + r'Run /mailchat here in the (?:new )?group with just you and the bot\.'
+)
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
 # expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
 AUTO_ENTITIES = {"url", "email", "phone_number", "mention", "hashtag", "cashtag", "bot_command"}
@@ -225,42 +235,31 @@ MEMBER_STATUSES = {"creator", "administrator", "member"}
 OWNER_ONLY_GROUP = 2  # the owner and the bot
 
 
-def bot_result(method, **params):
-    """A Bot API call's "result", or None when it failed in any way (a 400 for an unknown chat raises)."""
-    try:
-        r = h.telegram_api(method, **params)
-    except Exception as e:  # noqa: BLE001
-        print(f"{method} failed: {e.__class__.__name__}")
-        return None
-    return r.get("result") if isinstance(r, dict) and r.get("ok") else None
-
-
-def is_member(chat, user_id):
-    m = bot_result("getChatMember", chat_id=chat, user_id=int(user_id))
-    status = m.get("status") if isinstance(m, dict) else None
-    return status in MEMBER_STATUSES or (status == "restricted" and m.get("is_member") is True)
+def approval_route(asked):
+    """The request's destination, group to notify, and a reason if its group check failed."""
+    owner = owner_chat()
+    if type(asked) is not int or asked >= 0 or owner is None:
+        return owner, None, None
+    answer = h.telegram_answer("getChatMember", chat_id=asked, user_id=owner)
+    member = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
+    status = member.get("status") if isinstance(member, dict) else None
+    allowed = status in MEMBER_STATUSES or (status == "restricted" and member.get("is_member") is True)
+    if not allowed:
+        absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
+        return owner, None, "owner_absent" if absent else chat_failure_reason(answer)
+    answer = h.telegram_answer("getChatMemberCount", chat_id=asked)
+    count = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
+    if type(count) is int:
+        if 0 < count <= OWNER_ONLY_GROUP:
+            return asked, None, None
+        return owner, asked, "cannot_post"
+    return owner, None, chat_failure_reason(answer)
 
 
 def approval_chat(asked):
-    """Where a request from the chat `asked` (from the host: untrusted) is shown -> (chat, moved_from).
-    chat: `asked` if it's a group holding the owner and the bot only; else the owner's private chat (owner_chat,
-    None when there is none). Never another user's private chat, allowlisted or not. moved_from: the group the
-    request came from when it was moved because other people are in it (it gets a content-free notice).
-    The one place that decides the target chat: guests in a group (later) would be decided here too."""
-    owner = owner_chat()
-    chat = asked if type(asked) is int else None
-    if chat is None or chat == owner:
-        return owner, None
-    if chat > 0 or owner is None:  # a private chat (its ID is the user's) that isn't the owner's
-        return owner, None
-    if not is_member(chat, owner):
-        print(f"chat {chat}: the owner isn't a member; using the owner's private chat")
-        return owner, None
-    count = bot_result("getChatMemberCount", chat_id=chat)
-    if type(count) is int and 0 < count <= OWNER_ONLY_GROUP:
-        return chat, None
-    print(f"chat {chat}: {count} members; using the owner's private chat")
-    return owner, (chat if type(count) is int else None)
+    """For a live proposal, use the group only when it holds the owner and the bot."""
+    chat, moved_from, _ = approval_route(asked)
+    return chat, moved_from
 
 
 MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "this group has other members."))
@@ -280,6 +279,28 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
+def send_routed(chat, text, *, asked, kind, reason, trace_id, separate_line=None, **extra):
+    """Send an approval and record the private fallback, including refused sends."""
+    if reason is None:
+        return h.telegram_send(chat, text, **extra)
+    sent = False
+    trace_id = valid_trace_id(trace_id) or activity.new_trace_id()
+    try:
+        if separate_line:
+            result = h.telegram_send(chat, separate_line, title=False)
+            if not (result or {}).get("ok"):
+                return result
+        result = h.telegram_send(chat, text, **extra)
+        sent = bool((result or {}).get("ok"))
+        return result
+    finally:
+        print(json.dumps({"type": "action", "action": "approval.fallback", "trace_id": trace_id,
+                          "kind": kind, "outcome": "ok" if sent else "error", "reason": reason}))
+        activity.record("chat", "deliver", "failed", actor="system",
+                        details={"chat": str(asked), "sent_to": str(chat) if sent else None, "reason": reason,
+                                 "trace_id": trace_id, "daily_fallback": True})
+
+
 def handle_proposal(req, kind="email"):
     """Direct invoke from the host: show a draft (email), share request (drive), app request (app) or calendar
     change (calendar) to the owner with its buttons."""
@@ -289,7 +310,8 @@ def handle_proposal(req, kind="email"):
     if not (isinstance(did, str) and ID_RE.fullmatch(did) and isinstance(dh, str) and HASH_RE.fullmatch(dh)
             and isinstance(text, str) and text.strip() and utf16_len(text) <= TG_MAX):
         return {"ok": False, "error": f"bad {kind}_proposal"}
-    chat, moved_from = approval_chat(req.get("chat"))
+    asked = req.get("chat")
+    chat, moved_from, reason = approval_route(asked)
     if not chat:
         return {"ok": False, "error": "no Telegram user is allowlisted"}
     # An email draft whose To addresses are all allowlisted already gets no "Send + Allow To" button
@@ -298,8 +320,16 @@ def handle_proposal(req, kind="email"):
                                                 and any(letter == "a" for letter, _ in row))]
     buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
                for row in rows]
+    separate_line = None
+    if reason:
+        line = delivery_note(("approval", kind), reason)
+        if utf16_len(text) + 1 + utf16_len(line) <= TG_MAX:
+            text = f"{text}\n{line}"
+        else:
+            separate_line = line  # Keep a full-size preview intact and show its routing line just before it.
     # No bold title: the tap checks the preview has only Telegram's automatic entities.
-    r = h.telegram_send(chat, text, title=False, reply_markup={"inline_keyboard": buttons})
+    r = send_routed(chat, text, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"),
+                    separate_line=separate_line, title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
         return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
     tell_moved(moved_from)
@@ -307,15 +337,23 @@ def handle_proposal(req, kind="email"):
     return {"ok": True, "message_id": r["result"].get("message_id")}
 
 
-def handle_notice(req):
+def handle_notice(req, kind="email"):
     """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice / app_notice /
     calendar_notice), in the request's chat when approval_chat allows it (no group notice: the proposal gave it)."""
-    text = (req or {}).get("text") if isinstance(req, dict) else None
-    chat = approval_chat(req.get("chat"))[0] if isinstance(req, dict) else owner_chat()
-    if not isinstance(text, str) or not text.strip() or not chat:
+    req = req if isinstance(req, dict) else {}
+    text, asked = req.get("text"), req.get("chat")
+    if not isinstance(text, str) or not text.strip():
         return {"ok": False, "error": "bad notice"}
-    r = h.telegram_send(chat, text[:TG_MAX])
-    return {"ok": bool((r or {}).get("ok"))}
+    chat, _, reason = approval_route(asked)
+    if not chat:
+        return {"ok": False, "error": "bad notice"}
+    line = delivery_note(("approval", kind), reason) if reason else None
+    room = TG_MAX - (1 + utf16_len(line) if line else 0)
+    text = text.encode("utf-16-le")[:2 * room].decode("utf-16-le", errors="ignore")
+    if line:
+        text = with_note(text, line)
+    result = send_routed(chat, text, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"))
+    return {"ok": bool((result or {}).get("ok"))}
 
 
 def answer(cq, text):
@@ -396,6 +434,14 @@ def handle_callback(cq, headers, kind="email"):
         record("failed", "approvals aren't set up")
         return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
     record("discarded" if action == "discard" else "approved")
+    if str(chat_id) == str(user_id):
+        preview, _, footer = text.rpartition("\n")
+        if kind == "peer":
+            recognized = MAIL_FALLBACK_FOOTER.fullmatch(footer)
+        else:
+            recognized = any(footer == delivery_note(("approval", kind), reason) for reason in REASONS)
+        if preview and recognized:
+            text = preview  # Root compares the signed hash with its complete original preview.
     token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
     token["sig"] = k["sign"](key, token)

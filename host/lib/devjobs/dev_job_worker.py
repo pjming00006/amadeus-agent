@@ -60,7 +60,8 @@ def recover_interrupted(job, tg, default_chat, reason, error):
     held = job in gates.held_leases(dj.list_jobs(), gates.load())
     msg = "❌ " + dj.notice(f"Job {job['id']} failed", ("Reason", error), gates.hold_notice(job) if held else None)
     buttons = {"buttons": gates.release_buttons(job, "lease")} if held else {}
-    tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"], **buttons)
+    tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"],
+                            trace_id=job.get("trace_id"), **buttons)
 
 
 def spawn(job, tg, default_chat):

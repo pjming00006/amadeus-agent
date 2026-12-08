@@ -275,6 +275,26 @@ class StatesTest(ValidateCase):
 
 
 class RenderTest(unittest.TestCase):
+    def test_status_edits_and_later_failure_sends_keep_the_fallback_line(self):
+        from chat import chat_delivery, chat_titles, dev_chat
+
+        tg = FakeTelegram(ids=True, refuse={"-1007": FakeTelegram.GONE})
+        where, state = {"chat": "-1007"}, {"repos": {}}
+        snap = {"repo": "r", "base": "main", "base_sha": "b" * 40, "prs": []}
+        with mock.patch.object(dev_chat, "get", return_value="-1007"), \
+                mock.patch.object(dev_chat, "title", return_value="Dev"), \
+                mock.patch.object(chat_delivery, "report"), \
+                mock.patch.object(chat_titles, "migrations", return_value={}), \
+                mock.patch.object(pr_validate, "save_state"):
+            self.assertEqual(pr_validate.show(tg, where, snap, state, {}, None, owner=1), "sent")
+            self.assertEqual(pr_validate.show(tg, where, dict(snap, base_sha="c" * 40), state, {}, None, owner=1),
+                             "edited")
+            pr_validate.notify_failed(tg, where, snap, {"number": 5}, "check", None, owner=1)
+        self.assertEqual([str(item["chat_id"]) for item in tg.sent], ["-1007", "1", "1"])
+        line = '↪️ Sent here: dev chat "Dev" is not usable (bot removed); Run /devchat here in the group.'
+        for text in (tg.texts()[1], tg.texts()[2], tg.edits[0][2]):
+            self.assertEqual(text.count(line), 1)
+
     def test_status_lines(self):
         snap = {"repo": "r", "base": "main", "base_sha": "b" * 40, "prs": [
             {"number": 9, "head": "9" * 40, "kind": "check"}, {"number": 3, "head": "3" * 40, "kind": "check"},

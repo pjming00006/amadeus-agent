@@ -389,7 +389,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         msg = notice(head or f"Job {self.job['id']} {title}", *lines)
         self.note(msg)
         if self.tg:
-            dev_chat.send(self.tg, self.chat_id, f"{emoji} {msg}", self.owner, self.job["id"], **buttons)
+            dev_chat.send(self.tg, self.chat_id, f"{emoji} {msg}", self.owner, self.job["id"],
+                          trace_id=self.job.get("trace_id"), **buttons)
 
     def update(self, **kw):
         self.job.update(kw)

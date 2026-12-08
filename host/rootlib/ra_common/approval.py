@@ -148,8 +148,10 @@ def request_chat(environ=None):
     return int(v) if CHAT_ID(v) else None
 
 
-def with_chat(body, chat):
-    """A proposal / notice body for the Lambda, with the request's chat when there is one."""
+def with_chat(body, chat, *, trace_id=None):
+    """A proposal / notice body for the Lambda, with the request's chat and current trace when available."""
+    if trace_id:
+        body = dict(body, trace_id=trace_id)
     return dict(body, chat=chat) if chat is not None else body
 
 

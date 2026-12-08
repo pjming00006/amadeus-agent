@@ -290,8 +290,14 @@ class CorrespondentApprovalTest(EmailBase):
             self.tap(f"peer:r:{rid}:{digest}", preview,
                      markup=support.approval_markup(f"peer:r:{rid}:{digest}", label="Later"))
             self.assertEqual(self.queued, [], "a Resume tap on a relabelled button")
-            resume = tap("r", rid, digest, preview)
+            footer = ('↪️ Sent here: mail chat "Mailbox" is not usable (group moved to a new id); '
+                      'Run /mailchat here in the new group with just you and the bot.')
+            tampered = tap("r", rid, digest, preview + "\nChanged preview\n" + footer)
+            with self.assertRaisesRegex(mail.Refused, "isn't this card's own text"):
+                mail.apply_card(tampered, key, now)
+            resume = tap("r", rid, digest, preview + "\n" + footer)
             self.assertEqual(resume["a"], "resume")
+            self.assertEqual(resume["p"], mail.approval.preview_sha(preview))
             peers = mail.load_peers()
             peers["off"]["muse"] = now
             mail.save_peers(peers)
@@ -1460,6 +1466,7 @@ class EndToEndTest(EmailBase):
                     return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
 
                 email_relay.run_email_approval(bridge_tg, body, run)
+                self.assertEqual(self.bot.calls[-1]["email_notice"]["trace_id"], body["trace_id"])
                 events = [call.args[0] for call in activity.call_args_list]
                 request = next(e for e in events if e["outcome"] == "proposed")
                 self.assertEqual((request["request_id"], request["details"]["trace_id"]), (did, origin))
