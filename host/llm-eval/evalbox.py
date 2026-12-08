@@ -28,8 +28,8 @@ import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parent.parent
-HOST = REPO / "host"
+HOST = HERE.parent
+REPO = pathlib.Path(os.environ.get("RA_EVAL_REPO") or HOST.parent)
 sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deploy bundle) or here
 sys.path.insert(0, str(HOST / "lib"))
 import accounts  # noqa: E402
@@ -192,7 +192,7 @@ class Sandbox:
 
     def account_dir(self):
         if self.agent.provider == "claude" and self.claude_dir:
-            return self.claude_dir  # the eval's own Claude login (run.py login claude), never ~/.claude
+            return self.claude_dir  # the eval's own Claude login (run.py login claude)
         return accounts.config_dir(self.agent.provider, accounts.DEFAULT, self.home, self.ra_root) or self.home / ".eval-account"
 
     def account_setup(self):

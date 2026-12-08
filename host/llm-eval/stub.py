@@ -27,7 +27,7 @@ import zoneinfo
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deploy bundle) or here
-sys.path.insert(0, str(HERE.parent.parent / "host/lib"))
+sys.path.insert(0, str(HERE.parent / "lib"))
 import task_schedule  # noqa: E402  (host/lib: the host's one schedule expander)
 
 # Keep in step with ROOT_TOOLS in host/bin/agentctl (the codex exec-policy rule lists the same names).

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for a detached LLM eval request
+RequiresMountsFor=/srv/agent
+
+[Path]
+PathExists=/srv/agent/home/.local/state/remote-agent/llm-eval/runs/.request.json
+
+[Install]
+WantedBy=multi-user.target

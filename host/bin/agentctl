@@ -61,6 +61,8 @@ UNIT=remote-agent.service
 TMUX_SOCKET=agent
 IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 CHAT_UNIT=remote-agent-chat.service
+EVAL_UNIT=remote-agent-llm-eval.service
+EVAL_PATH=remote-agent-llm-eval.path
 # Nightly git backup of ~/agent-memory (lib/memory-backup.sh, as the agent user, no LLM).
 BACKUP_UNITS=(remote-agent-memory-backup.service remote-agent-memory-backup.timer)
 BACKUP_STATUS=$AGENT_HOME/.local/state/remote-agent/memory-backup.status
@@ -214,6 +216,7 @@ ensure_user() {
 cd ~
 set -euo pipefail
 mkdir -p ~/workspace ~/.ssh && chmod 700 ~/.ssh
+mkdir -p -m 700 ~/.local/state/remote-agent/llm-eval/runs
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "remote-agent@$(hostname)" -f ~/.ssh/id_ed25519
 # Pinned GitHub host key (public; SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU, see
 # docs.github.com "GitHub's SSH key fingerprints"; same key as terraform/modules/deployer/deploy.sh).
@@ -483,7 +486,7 @@ cmd_mcp() {
 
 install_unit() {
   local u
-  for u in "$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT"; do
+  for u in "$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH"; do
     sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
       "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
   done
@@ -494,6 +497,7 @@ install_unit() {
   # 23:30 America/Los_Angeles, Persistent (a missed run happens at the next boot).
   # Skips itself (exit 0) until ~/workspace/remote-agent-memory is cloned.
   systemctl enable --now remote-agent-memory-backup.timer >/dev/null
+  systemctl enable --now "$EVAL_PATH" >/dev/null
   # The chat bridge idles by itself when the wake bot isn't deployed. Restarting
   # it picks up new bridge code. On stop it lets running turns finish (up to 90 s,
   # telegram_bridge.DRAIN_SECONDS; the unit's TimeoutStopSec covers it), then tells the
@@ -1191,6 +1195,8 @@ cmd_idle_check() {
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
   # A dev job is running (it can sit in a long build without writing transcripts).
   if running_jobs >/dev/null; then last=$now; busy=1; fi
+  # A detached eval can wait on a provider without writing transcripts.
+  if systemctl is-active --quiet "$EVAL_UNIT"; then last=$now; busy=1; fi
   # A chat-bridge turn is running, in any chat (a long tool call can go minutes without transcript writes).
   if [ "$(bridge_turns)" -gt 0 ]; then last=$now; busy=1; fi
   # An app with secrets is running (sudo ra-app: a long sync, a venv build or an approved apply the
