@@ -51,7 +51,7 @@ class Aliases(unittest.TestCase):
 
     def test_deepseek_aliases(self):
         # Both on DeepSeek's own API (LiteLLM's deepseek/ prefix; its default api_base is on api.deepseek.com,
-        # the backend's egress host), one key; cost = the peak-hour cache-miss price (an upper bound).
+        # the backend's egress host), with one key.
         models = mg.load_models(ROOT / "host")
         flash, pro = models["deepseek-flash"], models["deepseek-pro"]
         self.assertEqual((flash["backend"], flash["model"], flash["key"]), ("deepseek", "deepseek-flash", "deepseek_api_key"))
@@ -96,6 +96,24 @@ class Aliases(unittest.TestCase):
                 (pathlib.Path(d) / "gateway/models.json").write_text(json.dumps(raw))
                 with self.assertRaises(mg.GatewayError):
                     mg.load_models(pathlib.Path(d))
+
+    def test_invalid_pricing_fields(self):
+        bad_rates = (None, True, "0.006", -1, float("nan"), float("inf"), 10**400)
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            path = root / mg.MODELS
+            path.parent.mkdir()
+            for field, values in (
+                ("cost_per_mtok", [[rate, 1] for rate in bad_rates]),
+                ("cost_per_mtok_cache_hit", bad_rates),
+                ("discount_schedule", (None, True, [], "unknown")),
+            ):
+                for value in values:
+                    with self.subTest(field=field, value=value):
+                        spec = {"backend": "deepseek", "model": "m", "key": "k_key", field: value}
+                        path.write_text(json.dumps({"aliases": {"x": spec}}))
+                        with self.assertRaisesRegex(mg.GatewayError, field):
+                            mg.load_models(root)
 
     def test_enabled(self):
         self.assertFalse(mg.enabled({}))
@@ -470,6 +488,7 @@ class Hooks(unittest.TestCase):
         ev = gateway_hooks.call_event(slo, True, self.ALIASES, "t_0123456789abcdef")
         self.assertEqual(ev["alias"], "luna")
         self.assertEqual(ev["backend"], "openai")
+        self.assertEqual(ev["start_epoch_s"], 100.0)
         self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200, "cache_hit_tokens": None})
         self.assertEqual((ev["latency_ms"], ev["ttft_ms"]), (1500, 250))
         self.assertAlmostEqual(ev["cost_usd"], (1000 * 0.1 + 200 * 0.5) / 1e6)
@@ -488,11 +507,37 @@ class Hooks(unittest.TestCase):
         self.assertEqual(hits({"prompt_cache_hit_tokens": 640, "prompt_cache_miss_tokens": 360}), 640)
         self.assertEqual(hits({"input_tokens_details": {"cached_tokens": 12}}), 12)
         self.assertEqual(hits({"prompt_tokens_details": {"cached_tokens": 0}}), 0)
-        for unknown in ({}, None, {"prompt_tokens_details": None}, {"prompt_tokens_details": {"cached_tokens": -1}},
-                        {"prompt_tokens_details": {"cached_tokens": 1001}}):
+        self.assertEqual(hits({"prompt_tokens_details": {"cached_tokens": 1001}}), 1000)
+        for unknown in ({}, None, {"prompt_tokens_details": None}, {"prompt_tokens_details": {"cached_tokens": -1}}):
             self.assertIsNone(hits(unknown), unknown)
         self.assertIsNone(hits({"prompt_cache_hit_tokens": 5}, tokens_in=None))
         self.assertIsNone(gateway_hooks.refusal_event("route")["usage"]["cache_hit_tokens"])
+
+    def test_cached_input_pricing(self):
+        models = mg.load_models(ROOT / "host")
+        flash = models["deepseek-flash"]
+        self.assertEqual(gateway_hooks.cost_usd(flash, 1_000_000, 1_000_000, 500_000), 1.353)
+        for hits in (None, 0, -1):
+            with self.subTest(hits=hits):
+                self.assertEqual(gateway_hooks.cost_usd(flash, 1_000_000, 1_000_000, hits), 1.50)
+        self.assertEqual(gateway_hooks.cost_usd(flash, 1_000_000, 0, 2_000_000), 0.006)
+        self.assertEqual(gateway_hooks.cost_usd(models["luna"], 1_000_000, 1_000_000, 500_000), 0.60)
+        self.assertEqual(gateway_hooks.cost_usd(models["local-qwen"], 1_000_000, 1_000_000, 500_000), 0)
+
+    def test_deepseek_pro_pricing_at_utc_boundaries(self):
+        pro = mg.load_models(ROOT / "host")["deepseek-pro"]
+        # Aggregate usage from t_5f8b5303e69bbb7c, priced as if all calls fell in each window.
+        for day, hour, minute, expected in (
+            (7, 0, 59, 0.09685368), (7, 1, 0, 0.19370736),
+            (7, 3, 59, 0.19370736), (7, 4, 0, 0.09685368),
+            (7, 5, 59, 0.09685368), (7, 6, 0, 0.19370736),
+            (7, 9, 59, 0.19370736), (7, 10, 0, 0.09685368),
+            (5, 2, 0, 0.09685368), (5, 8, 0, 0.09685368),
+        ):
+            start = datetime.datetime(2026, 12, day, hour, minute, tzinfo=datetime.timezone.utc)
+            with self.subTest(start=start):
+                self.assertEqual(gateway_hooks.cost_usd(pro, 1_528_365, 14_597, 1_474_560, start.timestamp()),
+                                 expected)
 
     def test_failure_event_reason_codes(self):
         def fail(**err):
@@ -632,6 +677,27 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             await self.call(proxy_server_request={"headers": {
                 "x-ra-trace-id": "t_123456789abcdef0", "x-ra-attempt-id": attempt}})
         self.assertEqual(self.write.call_args.args[0]["attempt_id"], attempt)
+
+    async def test_deepseek_settles_ledger_at_corrected_cost(self):
+        start = datetime.datetime(2026, 12, 7, 0, 59, 59, tzinfo=datetime.timezone.utc)
+        self.clock.return_value = start
+        data = await self.call("deepseek-pro")
+        end = start + datetime.timedelta(seconds=5)
+        self.clock.return_value = end
+        await self.logger.async_log_success_event({
+            "litellm_params": {"litellm_metadata": data["litellm_metadata"]},
+            "standard_logging_object": {
+                "startTime": start, "endTime": end,
+                "prompt_tokens": 1_528_365, "completion_tokens": 14_597,
+                "metadata": {"usage_object": {"prompt_cache_hit_tokens": 1_474_560}},
+            },
+        }, None, start, end)
+        event = self.write.call_args.args[0]
+        self.assertEqual(event["cost_usd"], 0.09685368)
+        self.assertEqual(event["usage"]["cache_hit_tokens"], 1_474_560)
+        ledger = gateway_budget.read(gateway_budget.STATE_DIR / "deepseek-pro.json")
+        self.assertEqual(ledger["spent"], event["cost_usd"])
+        await self.call("deepseek-pro")
 
     async def test_cap_persists_across_gateway_restarts_and_resets_the_next_day(self):
         data = await self.call(metadata={"ra_budget_id": "spoof", "custom": "value"})
