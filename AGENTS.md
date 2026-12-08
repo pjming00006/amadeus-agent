@@ -10,6 +10,15 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
    Auth uses the owner's **subscription** (interactive login), never API keys.
 4. **Reachable from the Claude phone app** (Claude Code Remote Control). No inbound ports. Admin access through SSM only.
 5. **Shared AWS account.** Every resource is tagged so it's identifiable as this project's.
+6. **Generic, not built for one platform or one owner.** The goal is that the host can later be deployed for other
+   people (one box per person). So it stays:
+   - **agent-agnostic**: see 3; no feature may only work with one provider unless it's marked as provider-specific.
+   - **chat-platform-agnostic**: Telegram is one chat channel, not the system; Slack, Discord and others should be
+     able to plug in later. Don't add Telegram API calls outside the chat adapter (`host/lib/chat/telegram_*.py`,
+     the wake bot); describe approvals, cards, buttons and commands in platform-neutral terms in new code and
+     prompts. A change that deepens Telegram coupling must say so in its PR.
+   - **owner-agnostic**: no owner-specific values in code or prompts (names, emails, repos, chat IDs, time zone,
+     personal apps); read them from per-install config. Existing hardcoded ones are known debt, not a pattern.
 
 ## Layout
 
