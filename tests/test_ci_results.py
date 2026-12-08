@@ -90,7 +90,7 @@ class ActionsTraceTest(unittest.TestCase):
         frame = untrusted_block([json.dumps(root_data)], "GitHub data", "validate result")
         reply = subprocess.CompletedProcess([], 0, ("\n".join(frame) + "\n").encode(), b"secret")
         with mock.patch.object(ci.subprocess, "run", return_value=reply) as call:
-            self.assertTrue(ci.record_actions(message()))
+            self.assertIsNone(ci.record_actions(message()))
         self.assertEqual(call.call_args.kwargs["env"]["RA_TRACE_ID"], TRACE)
         self.assertEqual(call.call_args.args[0][-4:], ["Owner/Repo", "11", "2", HEAD])
         e = self.first()
@@ -106,7 +106,7 @@ class ActionsTraceTest(unittest.TestCase):
     def test_invalid_summary_is_traced_and_fork_pr_can_be_recovered(self):
         with mock.patch.object(ci, "read_actions", return_value={"summary_status": "ok", "summary": "odd",
                                                                 "pr_numbers": [9]}) as read:
-            self.assertTrue(ci.record_actions(message(head_repo="other/repo", pr_numbers=[])))
+            self.assertIsNone(ci.record_actions(message(head_repo="other/repo", pr_numbers=[])))
         self.assertEqual(read.call_args.args[-1], "other/repo:agent/change-abc123")
         e = self.first()
         self.assertEqual((e["outcome"], e["reason"], e["meta"]["pr"]), ("error", "summary_invalid", 9))
@@ -114,15 +114,13 @@ class ActionsTraceTest(unittest.TestCase):
         self.assertIsNone(e["meta"]["tests"])
 
     def test_refused_message_and_failed_root_read_leave_events(self):
-        self.assertTrue(ci.record_actions(message(attempt=True)))
+        self.assertIsNone(ci.record_actions(message(attempt=True)))
         self.assertEqual(self.first()["outcome"], "refused")
         with mock.patch.object(ci.subprocess, "run", side_effect=subprocess.TimeoutExpired("ra-github", 45)):
-            self.assertFalse(ci.record_actions(message(), retry=True))
-            self.assertTrue(ci.record_actions(message()))
+            self.assertEqual(ci.record_actions(message()), "summary_read_failed")
         (path,) = (self.traces / "turns").glob("*.jsonl")
         self.assertEqual([json.loads(line)["reason"] for line in path.read_text().splitlines()],
-                         ["invalid_workflow_run", "summary_read_failed", "summary_read_failed"])
-
+                         ["invalid_workflow_run", "summary_read_failed"])
 
     def test_replays_durable_receipt_after_queue_and_artifact_expire(self):
         body = message()
@@ -145,19 +143,38 @@ class ActionsTraceTest(unittest.TestCase):
         self.assertEqual(event["meta"]["completed_at"], body["run"]["completed_at"])
         self.assertEqual(event["meta"]["conclusion"], body["run"]["conclusion"])
 
-    def test_rate_limit_stays_retryable_beyond_regular_retry_budget(self):
+    def test_throttling_and_transient_read_failures_leave_receipt_for_replay(self):
         refused = subprocess.CompletedProcess([], 3, b'{"reason":"rate_limit"}\n', b"rate limited")
         result = untrusted_block([json.dumps({"summary_status": "ok", "summary": json.dumps(summary())})],
                                  "GitHub data", "validate result")
         completed = subprocess.CompletedProcess([], 0, ("\n".join(result) + "\n").encode(), b"")
-        inbox = ci.CompletionInbox("activity", self.traces / "receipts.json")
-        with mock.patch.object(ci.subprocess, "run", side_effect=[refused] * 4 + [completed]):
-            for _ in range(4):
-                self.assertFalse(inbox.collect(message()))
-            self.assertTrue(inbox.collect(message()))
+        body = message()
+        key = ci.completion_key(body)
+        s3 = mock.Mock()
+        s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": key}]}]
+        s3.get_object.side_effect = lambda **_: {"Body": io.BytesIO(json.dumps(body).encode())}
+        ledger = self.traces / "receipts.json"
+        inbox = ci.CompletionInbox("activity", ledger)
+        timeout = subprocess.TimeoutExpired("ra-github", 45)
+        with (mock.patch.object(ci.subprocess, "run", side_effect=[refused] * 2 + [timeout] * 3 + [completed]) as read,
+              mock.patch.object(ci, "aws_client", return_value=s3), mock.patch.object(ci.time, "monotonic") as clock):
+            clock.return_value = 0
+            self.assertFalse(inbox.collect(body))
+            for when in (60, 120, 240, 480):
+                clock.return_value = when
+                inbox.replay()
+                self.assertNotIn(key, inbox.done)
+            clock.return_value = 959
+            inbox.replay()
+            self.assertEqual(read.call_count, 5)
+            self.assertFalse(ledger.exists())
+            clock.return_value = 960
+            inbox.replay()
+            self.assertIn(key, ci.CompletionInbox("activity", ledger).done)
         (path,) = (self.traces / "turns").glob("*.jsonl")
-        events = [json.loads(line) for line in path.read_text().splitlines()]
-        self.assertEqual([e["reason"] for e in events], ["summary_rate_limited"] * 4 + [None])
+        events = [e for e in map(json.loads, path.read_text().splitlines()) if e["action"] == "ci.run"]
+        self.assertEqual([e["reason"] for e in events], ["summary_rate_limited"] * 2 + ["summary_read_failed"] * 3
+                         + [None])
         self.assertEqual(events[-1]["meta"]["tests"]["durations"], {CASE: 3.0})
 
 

@@ -556,11 +556,18 @@ class BridgeTest(unittest.TestCase):
         body = dict(message(), command="ci_run")
         self.bridge.ci_inbox = ci_results.CompletionInbox("activity", self.tmp / "receipts.json")
         replies = [{"summary_status": s} for s in ("summary_rate_limited", "summary_missing")]
-        with mock.patch.dict(os.environ, {"RA_TRACES": str(self.tmp / "traces")}), \
-                mock.patch.object(ci_results, "read_actions", side_effect=replies) as read:
+        with (mock.patch.dict(os.environ, {"RA_TRACES": str(self.tmp / "traces")}),
+              mock.patch.object(ci_results, "read_actions", side_effect=replies) as read,
+              mock.patch.object(ci_results, "time", wraps=time) as clock):
+            clock.monotonic.return_value = 0
             self.dispatch(body)
             self.wait(lambda: not self.bridge.ci_lock.locked())
             self.assertEqual(self.sqs.deleted, [])
+            self.dispatch(body)
+            self.wait(lambda: not self.bridge.ci_lock.locked())
+            self.assertEqual(self.sqs.deleted, [])
+            self.assertEqual(read.call_count, 1)
+            clock.monotonic.return_value = ci_results.REPLAY_INTERVAL
             self.dispatch(body)
             self.wait(lambda: self.sqs.deleted)
             self.assertEqual(read.call_count, 2)

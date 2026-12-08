@@ -20,6 +20,8 @@ import types
 import unittest
 from unittest import mock
 
+from botocore.exceptions import ClientError
+
 import support
 
 support.stub_boto3()
@@ -116,8 +118,9 @@ class WebhookTest(unittest.TestCase):
             self.assertEqual(obj["IfNoneMatch"], "*")
             key = obj["Key"]
             if key in stored:
-                raise self.gw.ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
             stored[key] = json.loads(obj["Body"])
+            return {"ETag": "receipt"}
 
         s3 = types.SimpleNamespace(put_object=put_object)
         patch = mock.patch.object(self.gw.activity, "s3", return_value=s3)
@@ -149,6 +152,12 @@ class WebhookTest(unittest.TestCase):
             run.update(run_attempt=4)
             self.assertEqual(self.post(payload, "workflow_run")["statusCode"], 502)
         self.h.sqs.send_message.assert_called_once()
+        conflict = ClientError({"Error": {"Code": "ConditionalRequestConflict"}}, "PutObject")
+        with mock.patch.object(s3, "put_object", side_effect=conflict):
+            self.assertEqual(self.post(payload, "workflow_run")["statusCode"], 502)
+            self.assertEqual(self.outcome(), ("failed", "inbox_write_failed"))
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "stored")
+        self.assertIn(f"ci-completions/{REPO}/333/4.json", stored)
         self.assertFalse(self.started)
 
     def test_bad_and_missing_signatures_are_refused(self):

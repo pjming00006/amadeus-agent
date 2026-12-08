@@ -42,8 +42,6 @@ import re
 import time
 from datetime import datetime, timezone
 
-from botocore.exceptions import ClientError
-
 import activity
 
 SECRET_NAME = "github-webhook-secret"
@@ -151,14 +149,7 @@ def store_completion(message):
     """Keep one receipt per repo/run/attempt, including the original trace ID."""
     run = message["run"]
     key = f"ci-completions/{message['repo'].lower()}/{run['run_id']}/{run['attempt']}.json"
-    try:
-        activity.s3().put_object(Bucket=activity.BUCKET, Key=key, Body=json.dumps(message).encode(),
-                                 ContentType="application/json", IfNoneMatch="*")
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") in ("PreconditionFailed", "412"):
-            return False
-        raise
-    return True
+    return activity.put_json(key, message, IfNoneMatch="*") is not None
 
 
 def handle(event, headers, now=None):
