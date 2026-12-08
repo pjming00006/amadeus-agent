@@ -417,6 +417,11 @@ class Controls:
         self.tg.send(chat_id, reply)
         return "ok", None
 
+    def init_ci(self, bucket=None, path=None):
+        self.ci_lock = threading.Lock()
+        self.ci_next_replay = 0
+        self.ci_inbox = ci_results.CompletionInbox(bucket, path) if bucket else None
+
     def ci_worker(self, work):
         if not self.ci_lock.acquire(blocking=False):
             return
