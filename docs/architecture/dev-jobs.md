@@ -37,7 +37,7 @@ conversation is resumed only when it's in that chat). The file is the agent user
 `getChatMember` whether the owner is in that chat first:
 - a member: the dev chat (cached 1 h);
 - `left` or `kicked`: not used (cached 1 h); the message goes to the job's chat with one line under its title,
-  `↪️ Sent here: you aren't in the dev chat "Dev"; /devchat here in a group sets a new one.`;
+  `↪️ Sent here: dev chat "Dev" is not usable (owner not in it); Run /devchat here in the group.`
 - a group that became a supergroup (Telegram's `parameters.migrate_to_chat_id`): `dev-chat.json` moves to the new id
   (title and `set_at` kept, `migrated_at` and `migrated_from` added), one `devchat.migrated` trace action (old and
   new id), a `chat_gone` report to the Lambda (kind `devchat`, source `chat`: the activity log), then the new id is
@@ -47,8 +47,11 @@ conversation is resumed only when it's in that chat). The file is the agent user
 
 Every send to the dev chat goes through `dev_chat.deliver()` and so `lib/chat/chat_delivery.py`: a migrated group
 gets the message at its new id (and `dev-chat.json` follows), a gone one falls back to the owner's private chat with
-a `↪️ Sent here` line (kind `job` for job messages and investigations, `devchat` for PR cards and pre-merge checks;
-reported to the Lambda as source `chat`). A PR card that landed elsewhere keeps that chat for its taps and edits.
+one `↪️ Sent here` line. Job progress and results, worker restart and queue notices, investigations,
+PR conflict cards and pre-merge status and failure notices all use the shared line. Pre-merge updates
+carry it through later sends and edits in the same run. A PR conflict card keeps its delivery chat for taps
+and edits. A job investigation that already had to skip its stored origin group also names that group
+when it goes to private chat.
 Telegram
 `/deploy` results don't follow it: the deploy build gets its chat from the `/deploy` command, and the setting lives
 on the host, where neither the Lambda nor the build can read it without new permissions (an SSM parameter would

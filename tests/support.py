@@ -276,6 +276,7 @@ atexit.register(shutil.rmtree, MAIL_TURNS, True)
 def _isolate_mail_turns():
     from chat import mail_turns  # host/lib
 
+    mail_turns.CHAT = MAIL_TURNS / "mail-chat.json"
     mail_turns.SPOOL = MAIL_TURNS / "spool"
     mail_turns.DONE = MAIL_TURNS / "mail-turns.json"
 
@@ -303,12 +304,14 @@ def _isolate_chat_files():
     """lib/chat/dev_chat.py's setting and lib/chat/chat_titles.py's cache: never the host's (a dev chat the owner set
     would send test jobs' messages elsewhere)."""
     from chat import chat_titles  # host/lib
+    from chat import chat_delivery  # host/lib
     from chat import dev_chat  # host/lib
     from chat import overview  # host/lib
 
     dev_chat.STATE = CHAT_FILES / "dev-chat.json"
     overview.STATE = CHAT_FILES / "overview.json"
     chat_titles.STATE = CHAT_FILES / "chat-titles.json"
+    chat_delivery.REPORT_STATE = CHAT_FILES / "chat-fallback-reports.json"
     chat_titles.set_client(None)
 
 

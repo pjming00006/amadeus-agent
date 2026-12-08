@@ -368,13 +368,15 @@ class ActiveTest(Base):
                     env=dict(ORIGIN, RA_CHAT_ID=GROUP, RA_CONV_ID="0a0b0c0d"))
         self.record("repo", "discard", "discarded", "aa11bb22cc33")
         reports = []
-        with mock.patch("chat.chat_delivery.report", lambda what, chat, reason, sent_to=None: reports.append((what, chat, reason))):
+        with mock.patch("chat.chat_delivery.report", lambda what, chat, reason, sent_to=None, **kw: reports.append((what, chat, reason))), \
+                mock.patch("chat.chat_delivery.claim_report", return_value=True), \
+                mock.patch("chat.chat_titles.migrations", return_value={}):
             self.tick()
             self.work_once()
         self.assertEqual([s["chat_id"] for s in self.tg.sent], [GROUP, OWNER])
         text = self.tg.sent[1]["text"]
-        self.assertTrue(text.startswith("**🔔 After your decision**\n↪️ Sent here: conversation 0a0b0c0d's chat "
-                                        "isn't reachable \\(Forbidden: bot was kicked from the group chat\\)\\."), text)
+        self.assertTrue(text.startswith("**🔔 After your decision**\n↪️ Sent here: conversation 0a0b0c0d chat "
+                                        r"is not usable \(bot removed\); Continue in the group and make the next request there\."), text)
         self.assertEqual(reports, [(("decision", "0a0b0c0d"), GROUP, "Forbidden: bot was kicked from the group chat")])
         self.assertEqual(group["convs"]["0a0b0c0d"]["session"], "s-grp-old+", "the group's conversation keeps the session")
         msgs = self.chat["msgs"]

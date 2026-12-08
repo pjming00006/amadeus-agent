@@ -269,9 +269,13 @@ message time and update ID to disambiguate commands sent in the same second.
 the bot. Replies and proposals made during those turns inherit that chat. `here` and `off`
 are ordered by Telegram's message time and update ID: a `here` still checking membership
 when a later `/mailchat off` arrives doesn't commit, and an older command arriving late is
-refused. Delivery falls
-back to the owner's private chat when the group cannot be used. A migrated group must pass
-the same membership check before receiving any mail content. Proposals made from
+refused. Each card, notice, turn reply or turn failure sent to private because the stored mail
+group is unusable gets a `↪️ Sent here` line with the reason and `/mailchat here` instructions.
+If the check or the title cache shows a migration, the line points to the new group. Without a
+mail group, private is the configured destination. The existing send retry to a migrated group
+still checks membership before sending any mail. Peer cards put the line in a footer. The wake
+bot signs the exact preview above that footer and root checks the preview against the stored
+request. The bridge records `mailchat.fallback` with a fixed reason code. Proposals made from
 other chats retain their existing approval routing.
 
 See [Mail correspondents setup](../setup/mail-correspondents.md#mail-correspondents) for the

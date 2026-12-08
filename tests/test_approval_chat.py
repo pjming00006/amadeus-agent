@@ -67,6 +67,31 @@ class RoutingTest(unittest.TestCase):
     def test_group_with_others_moves_to_the_private_chat(self):
         self.assertEqual(ea.approval_chat(SHARED), (OWNER, SHARED))
 
+    def test_migrated_stored_approval_outcomes_each_get_a_line(self):
+        original = self.api
+
+        def migrated(method, **params):
+            if method == "getChatMember":
+                return {"ok": False, "parameters": {"migrate_to_chat_id": -1009}}
+            return original(method, **params)
+
+        with mock.patch.object(h, "telegram_api", migrated), mock.patch.object(ea.activity, "record") as record:
+            for kind in ("email", "drive", "calendar", "app"):
+                self.assertTrue(ea.handle_notice({"chat": GROUP, "text": "Outcome\nDetail"}, kind)["ok"])
+                chat, text = original.sent()[-1]
+                self.assertEqual(chat, OWNER)
+                self.assertEqual(text.count("↪️ Sent here:"), 1)
+                self.assertEqual(text.splitlines()[1], f"↪️ Sent here: {kind} approval chat is not usable "
+                                 "(group moved to a new id); Make your next request in the new group with just "
+                                 "you and the bot.")
+                self.assertEqual(record.call_args.kwargs["details"]["reason"], "migrated")
+                self.assertTrue(record.call_args.kwargs["details"]["daily_fallback"])
+
+    def test_ordinary_stored_approval_outcome_has_no_fallback_line(self):
+        for asked in (GROUP, None):
+            self.assertTrue(ea.handle_notice({"chat": asked, "text": "Outcome"})["ok"])
+        self.assertEqual(self.api.sent(), [(GROUP, "Outcome"), (OWNER, "Outcome")])
+
     def test_unknown_chat_or_owner_not_a_member_falls_back_quietly(self):
         for asked in (-999, STRANGERS):
             self.assertEqual(ea.approval_chat(asked), (OWNER, None), asked)

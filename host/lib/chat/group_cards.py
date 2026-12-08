@@ -633,7 +633,8 @@ class GroupCards:
         """The occurrence's own card (delivery or the menu's Resend) with its Clear button. -> sent or not."""
         item = self.todos.items[oid]
         sent = chat_delivery.send(self.bridge.tg, int(item["chat"]), todos.card_text(item, self.bridge.tb.TIMEZONE),
-                                  self.bridge.owner, ("task", item["task"]), buttons=todos.clear_button(oid))
+                                  self.bridge.owner, ("todo", item["task"]), report_what=("task", item["task"]),
+                                  trace_id=trace, buttons=todos.clear_button(oid))
         if sent.ids:
             if sent.chat_id != item["chat"]:
                 self.due.pop(item["chat"], None)

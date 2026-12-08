@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import support  # noqa: F401  (sys.path for host/lib, wake-bot src)
 import test_group_cards as gc
-from chat import group_cards, todos
+from chat import chat_titles, group_cards, todos
 from tracing import task_report
 
 OWNER, FIRST, SECOND = gc.OWNER, gc.FIRST, gc.SECOND
@@ -283,6 +283,20 @@ class TodoCardTest(unittest.TestCase):
     def test_private_chat_todo_clears_from_its_card(self):
         self.fire(chat=int(OWNER))
         [sent] = self.todo_cards(int(OWNER))
+        self.assertNotIn("↪️ Sent here:", sent["text"])
+        self.clear_tap(self.oid(), sent["ids"][-1], chat=int(OWNER))
+        self.assertEqual(self.cards.todos.get(self.oid())["state"], "cleared")
+
+    def test_unusable_group_todo_has_one_fallback_line_and_still_clears(self):
+        self.promote()
+        self.tg.refuse = {str(FIRST): support.FakeTelegram.GONE}
+        with mock.patch.object(group_cards.chat_delivery, "report"), \
+                mock.patch.object(chat_titles, "migrations", return_value={}):
+            self.fire()
+        [sent] = self.todo_cards(OWNER)
+        self.assertEqual(sent["text"].count("↪️ Sent here:"), 1)
+        self.assertIn("is not usable (bot removed); Ask the agent to move the to-do", sent["text"])
+        self.assertEqual(self.cards.todos.get(self.oid())["delivery"], "fell_back")
         self.clear_tap(self.oid(), sent["ids"][-1], chat=int(OWNER))
         self.assertEqual(self.cards.todos.get(self.oid())["state"], "cleared")
 

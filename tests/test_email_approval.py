@@ -290,8 +290,14 @@ class CorrespondentApprovalTest(EmailBase):
             self.tap(f"peer:r:{rid}:{digest}", preview,
                      markup=support.approval_markup(f"peer:r:{rid}:{digest}", label="Later"))
             self.assertEqual(self.queued, [], "a Resume tap on a relabelled button")
-            resume = tap("r", rid, digest, preview)
+            footer = ('↪️ Sent here: mail chat "Mailbox" is not usable (group moved to a new id); '
+                      'Run /mailchat here in the new group with just you and the bot.')
+            tampered = tap("r", rid, digest, preview + "\nChanged preview\n" + footer)
+            with self.assertRaisesRegex(mail.Refused, "isn't this card's own text"):
+                mail.apply_card(tampered, key, now)
+            resume = tap("r", rid, digest, preview + "\n" + footer)
             self.assertEqual(resume["a"], "resume")
+            self.assertEqual(resume["p"], mail.approval.preview_sha(preview))
             peers = mail.load_peers()
             peers["off"]["muse"] = now
             mail.save_peers(peers)

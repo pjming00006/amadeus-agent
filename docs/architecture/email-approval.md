@@ -38,7 +38,9 @@ sequenceDiagram
   chat) uses it only if it's a group where you (the owner: the first allowlisted ID) are a member
   (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else
   (any private chat, even another allowlisted user's), a missing chat or a failed check means the owner's private
-  chat. A group with other people in it gets a content-free "↪️ Approval sent to your private chat" notice.
+  chat. An outcome sent to private because the request's stored group failed the check carries one
+  `↪️ Sent here` line with a reason and a repair hint. These outcomes share the delivery activity
+  limit of one event per stored group per UTC day. A group with other people in it gets a content-free "↪️ Approval sent to your private chat" notice.
   Taps count in either chat, but only yours: the callback checks the tapper is the owner (`is_owner`), not just
   allowlisted; other allowlisted users can chat, never approve (owner decision, 2026-12-02). `/homeline on|off`
   is owner-only the same way. The same goes for Drive shares, calendar
