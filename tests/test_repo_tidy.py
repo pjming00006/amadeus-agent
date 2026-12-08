@@ -1,5 +1,6 @@
-"""Repo tidiness checks: settings are documented, host/bin tools are listed in the code map,
-and host/lib modules stay small enough to read. Pure file reads, no host code runs.
+"""Check settings documentation, code-map coverage for host tools and modules, and module size.
+
+Pure file reads, no host code runs.
 """
 
 import re
@@ -24,15 +25,17 @@ class RepoTidyTest(unittest.TestCase):
                     self.assertRegex(example, rf"\b{key}\b",
                                      f"document agent_settings key {key!r} in terraform.tfvars.example")
 
-    def test_host_bin_tools_listed_in_code_map(self):
+    def test_host_tools_and_modules_listed_in_code_map(self):
         code_map = "docs/architecture/code-map.md"
         text = (ROOT / code_map).read_text()
-        tools = sorted(p.name for p in (ROOT / "host/bin").iterdir() if p.is_file())
-        self.assertIn("agentctl", tools)
-        for tool in tools:
-            with self.subTest(tool=tool):
-                self.assertRegex(text, rf"(?m)^host/bin/{re.escape(tool)}[ \t]",
-                                 f"add host/bin/{tool} to {code_map}")
+        tools = {path for path in (ROOT / "host/bin").iterdir() if path.is_file()}
+        self.assertIn(ROOT / "host/bin/agentctl", tools)
+        modules = {path for path in LIB.rglob("*.py") if path.is_file()}
+        self.assertIn(LIB / "host_config.py", modules)
+        for path in sorted(tools | modules):
+            name = path.relative_to(ROOT).as_posix()
+            with self.subTest(file=name):
+                self.assertRegex(text, rf"(?m)^{re.escape(name)}[ \t]", f"add {name} to {code_map}")
 
     def test_host_lib_modules_are_small(self):
         for path in sorted(LIB.glob("**/*.py")):
