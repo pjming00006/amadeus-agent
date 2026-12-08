@@ -1267,45 +1267,130 @@ class UnattendedReplayTest(unittest.TestCase):
                                                           (2, "claude-main", "aborted", "cancelled")])
                 self.assertEqual((notices, failures), ([], 0))
 
-    def test_failed_cancel_write_never_acknowledges_cancellation_even_with_healthy_read(self):
-        from test_wake_bot_tasks import FakeScheduler, tasks
+    def test_cancellation_orders_storage_before_scheduler_and_blocks_in_flight_replay(self):
+        from datetime import datetime, timezone
 
-        scheduler = FakeScheduler()
-        scheduler.create_schedule(Name="t1234", Target={"Input": '{"scheduled_task":{"id":"t1234"}}'})
-        activity = tasks.activity
-        decisions = tb.chat_decisions
-        bridge = types.SimpleNamespace(activity_bucket="activity-bucket")
+        from test_wake_bot_tasks import NOW, FakeScheduler, tasks
 
-        def write(event):
-            if event["outcome"] == "cancelled":
-                raise OSError("storage unavailable")
+        for entry, task_id, kind in (("command", "t1234", "task"), ("button", "f1234", "followup"),
+                                     ("request", "t1234", "task")):
+            for failure in (None, "storage", "scheduler"):
+                with self.subTest(entry=entry, failure=failure):
+                    scheduler = FakeScheduler()
+                    task = {"id": task_id, "kind": kind}
+                    scheduler.create_schedule(Name=task_id, State="ENABLED", ScheduleExpression="at(2026-11-25T20:30:00)",
+                                              Target={"Input": json.dumps({"scheduled_task": task})})
+                    activity = tasks.activity
+                    decisions = tb.chat_decisions
+                    bridge = types.SimpleNamespace(activity_bucket="activity-bucket")
+                    since = datetime.now(timezone.utc)
+                    objects = {}
+                    before_write = []
+                    attempts = []
+                    prompts = []
 
-        paginator = mock.Mock()
-        paginator.paginate.return_value = [{"Contents": []}]
-        s3 = mock.Mock()
-        s3.get_paginator.return_value = paginator
+                    def paginate(Bucket, Prefix, StartAfter):
+                        self.assertEqual(Bucket, bridge.activity_bucket)
+                        return [{"Contents": [{"Key": key} for key in objects if key.startswith(Prefix)
+                                               and key > StartAfter]}]
 
-        def cancel():
-            if "t1234" not in scheduler.schedules:
-                return
-            response = tasks.handle_command("cancel", "/cancel t1234", 1, USER)
-            self.assertIn("Cancellation unverified", response)
-            self.assertNotIn("Task cancelled", response)
+                    def write(ev):
+                        if ev["action"] == "cancel_intent":
+                            # The PUT is still in progress. A healthy reader cannot see its object yet.
+                            before_write.append((scheduler.schedules[task_id]["State"],
+                                                 decisions.task_cancelled(kind, task_id, since)))
+                            if failure == "storage":
+                                raise OSError("storage unavailable")
+                        objects[activity.event_key(ev)] = ev
 
-        with mock.patch.object(tasks, "sched", scheduler), \
-                mock.patch.object(activity, "push") as push, \
-                mock.patch.object(activity, "write", side_effect=write), \
-                mock.patch.object(decisions, "_bridge", [bridge]), \
-                mock.patch.object(decisions, "s3_client", return_value=s3):
-            calls, events, _, _ = self.execute({
-                ("claude", "alt"): self.claude(),
-                ("claude", "main"): self.claude(rc=0, terminal=CLAUDE_LIMIT | {
-                    "is_error": False, "result": "NO_UPDATE"}),
-            }, during_attempt=cancel)
-        paginator.paginate.assert_called()
-        self.assertEqual(calls, [("claude", "alt"), ("claude", "main")])
-        self.assertEqual(self.decisions(events)[0], (1, "claude-alt", "retry", "quota"))
-        self.assertEqual([call.args[0]["outcome"] for call in push.call_args_list], ["failed"])
+                    def mutate(**kwargs):
+                        # A replay reading at the Scheduler boundary can already see the intent.
+                        self.assertIs(decisions.task_cancelled(kind, task_id, since), True)
+                        self.assertFalse(any(ev["outcome"] == "cancelled" for ev in objects.values()))
+                        attempts.append(task_id)
+                        if failure == "scheduler" and len(attempts) == 1:
+                            raise RuntimeError("Scheduler throttled the request")
+                        change_schedule(**kwargs)
+
+                    def cancel():
+                        if entry == "command":
+                            return tasks.handle_command("cancel", f"/cancel {task_id}", 1, USER)
+                        if entry == "button":
+                            response = tasks.h.handle_callback_query(
+                                {"id": "cq", "from": {"id": USER}, "data": f"task:del:{task_id}",
+                                 "message": {"chat": {"id": 1}, "message_id": 5}}, {})
+                            if response["body"] == "ok":
+                                observe_group.assert_not_called()
+                                return toast.call_args.args[1]
+                            return json.loads(response["body"])["text"]
+                        return tasks.handle_request({"action": "cancel", "id": task_id})
+
+                    def check_result(result, ok):
+                        if entry == "request":
+                            self.assertIs(result["ok"], ok)
+                            if not ok:
+                                self.assertIs(result["retryable"], True)
+                                self.assertIn("Try again", result["error"])
+                                self.assertIn("Scheduler throttled" if failure == "scheduler" else "still in place",
+                                              result["error"])
+                        elif ok:
+                            self.assertRegex(result, r"Task cancelled|Cancelled")
+                        else:
+                            self.assertIn("Try again", result)
+                            self.assertIn("Scheduler" if failure == "scheduler" else "still in place", result)
+
+                    def logged_in(agent, account, *_args, **_kwargs):
+                        if (agent, account) == ("claude", "main"):
+                            check_result(cancel(), failure is None)
+                        return True
+
+                    def outcomes():
+                        return [(ev["action"], ev["outcome"]) for ev in objects.values()]
+
+                    s3 = types.SimpleNamespace(get_paginator=lambda _: types.SimpleNamespace(paginate=paginate))
+                    method = "update_schedule" if kind == "followup" else "delete_schedule"
+                    change_schedule = getattr(scheduler, method)
+                    with mock.patch.object(tasks, "sched", scheduler), \
+                            mock.patch.object(tasks, "now_local", return_value=NOW), \
+                            mock.patch.object(tasks, "is_owner", return_value=True), \
+                            mock.patch.object(tasks.h, "observe_group") as observe_group, \
+                            mock.patch.object(tasks.h, "answer_callback") as toast, \
+                            mock.patch.object(scheduler, method, side_effect=mutate), \
+                            mock.patch.object(activity, "push"), \
+                            mock.patch.object(activity, "write", side_effect=write), \
+                            mock.patch.object(decisions, "_bridge", [bridge]), \
+                            mock.patch.object(decisions, "s3_client", return_value=s3):
+                        calls, events, notices, failures = self.execute(
+                            {("claude", "alt"): self.claude(),
+                             ("claude", "main"): self.claude(rc=0, terminal=CLAUDE_LIMIT | {
+                                 "is_error": False, "result": "NO_UPDATE"})},
+                            saved=task, login_check=logged_in, prompts=prompts)
+                        self.assertEqual(calls, [("claude", "alt"), ("claude", "main")])
+                        self.assertEqual((notices, failures), ([], 0))
+                        self.assertEqual(before_write, [("ENABLED", False)])
+                        if failure:
+                            self.assertEqual(scheduler.schedules[task_id]["State"], "ENABLED")
+                        if failure == "storage":
+                            self.assertEqual(attempts, [])
+                            self.assertEqual(outcomes(), [("cancel", "failed")])
+                            self.assertEqual(prompts, calls)
+                            self.assertIs(decisions.task_cancelled(kind, task_id, since), False)
+                            continue
+                        self.assertEqual(attempts, [task_id])
+                        self.assertEqual(prompts, [("claude", "alt")])
+                        self.assertEqual(self.decisions(events), [(1, "claude-alt", "retry", "quota"),
+                                                                  (2, "claude-main", "aborted", "cancelled")])
+                        if failure == "scheduler":
+                            self.assertEqual(outcomes(), [("cancel_intent", "done"), ("cancel", "failed")])
+                            self.assertIs(decisions.task_cancelled(kind, task_id, since), True)
+                            check_result(cancel(), True)
+                            self.assertEqual(before_write, [("ENABLED", False), ("ENABLED", True)])
+                            self.assertEqual(attempts, [task_id, task_id])
+                        self.assertEqual(outcomes()[-1], ("cancel", "cancelled"))
+                        if kind == "followup":
+                            self.assertEqual(scheduler.schedules[task_id]["State"], "DISABLED")
+                        else:
+                            self.assertNotIn(task_id, scheduler.schedules)
 
 
 if __name__ == "__main__":

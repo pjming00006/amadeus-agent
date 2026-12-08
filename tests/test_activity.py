@@ -627,8 +627,9 @@ class CommandTest(LambdaBase):
             tasks.handle_command("cancel", "/cancel t0000", 42, OWNER)
             tasks.handle_command("every", "/every day 09:00: summary", 42, OWNER)
         got = [(e["action"], e["outcome"]) for e in self.events("task")]
-        self.assertEqual(got, [("at", "done"), ("cancel", "cancelled"), ("cancel", "noop"), ("every", "done")])
-        self.assertEqual(self.events("task")[1]["request_id"], tid)
+        self.assertEqual(got, [("at", "done"), ("cancel_intent", "done"), ("cancel", "cancelled"),
+                               ("cancel", "noop"), ("every", "done")])
+        self.assertEqual([e["request_id"] for e in self.events("task")[1:3]], [tid, tid])
 
     def test_task_taps_and_agent_requests(self):
         import tasks
@@ -646,6 +647,7 @@ class CommandTest(LambdaBase):
             tasks.handle_request({"action": "cancel", "id": "t0000"})
         got = [(e["action"], e["outcome"], e["actor"], e["subject"]) for e in self.events("task")]
         self.assertEqual(got, [("create", "proposed", "agent", "Daily digest"),
+                               ("cancel_intent", "done", "owner", "Daily digest"),
                                ("cancel", "cancelled", "owner", "Daily digest"),
                                ("cancel", "noop", "owner", ""), ("cancel", "noop", "agent", "")])
 

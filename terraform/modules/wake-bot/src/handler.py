@@ -365,8 +365,10 @@ def handle_callback_query(cq, headers):
     activity.begin()
     try:
         result = run(cq, headers)
-        if prefix not in ("gcard", "todo") and any(e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled",
-                                                      "discarded", "noop", "sent") for e in activity.RECORDED):
+        if prefix not in ("gcard", "todo") and any(
+                e["action"] != "cancel_intent"
+                and e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled", "discarded", "noop", "sent")
+                for e in activity.RECORDED):
             user_id, msg, _ = callback_parts(cq)
             observe_group(msg, user_id, date=int(time.time()))
         return result

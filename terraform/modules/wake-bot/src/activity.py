@@ -5,7 +5,7 @@ host's ra_common/activity_event.py).
 Each event is one small JSON object in the activity bucket (ACTIVITY_BUCKET, activity.tf) under
 events/YYYY/MM/DD/: this function may only put objects there, the host role may only list and read them, so
 the agent on the host sees what the owner did but can't add, change or delete a record. Writes are best
-effort by default. Callers can require storage before acknowledging a cancellation.
+effort by default. Task cancellation requires a durable intent before changing the schedule.
 
 handler.handle_telegram calls begin() before a button's handler and checks RECORDED after it: a tap that
 recorded nothing gets a plain "tap" event, so a new button can't go unlogged (tests/test_activity.py also
@@ -66,10 +66,10 @@ def put_json(key, document, *, conflict_is_stale=False, **condition):
 
 def event_key(ev):
     suffix = secrets.token_hex(4)
-    if (ev["source"] in ("task", "followup") and ev["action"] == "cancel" and ev["outcome"] == "cancelled"
+    if (ev["source"] in ("task", "followup") and ev["action"] == "cancel_intent" and ev["outcome"] == "done"
             and re.fullmatch(r"[tf][0-9a-f]{4}", ev["request_id"] or "")):
-        # A running task can check for a cancellation before replay, without reading unrelated event bodies.
-        suffix = f"cancelled-{ev['request_id']}-{suffix}"
+        # A running task can check for this intent before replay without reading event bodies.
+        suffix = f"cancel-intent-{ev['request_id']}-{suffix}"
     return activity_event.object_key(ev, suffix)
 
 
@@ -118,7 +118,7 @@ def push(ev):
     handler = sys.modules.get("handler")  # the Lambda's entry module, which owns the chat queue
     mail_tap = ev["source"] == "peer" and ev["details"].get("tap") is True
     mailchat_refusal = ev["source"] == "chat" and ev["action"] == "mailchat" and ev["outcome"] == "refused"
-    if (ev["action"] == "fire" or not (ev["source"] in PUSHED or mail_tap or mailchat_refusal)
+    if (ev["action"] in ("fire", "cancel_intent") or not (ev["source"] in PUSHED or mail_tap or mailchat_refusal)
             or handler is None or not getattr(handler, "CHAT_QUEUE_URL", "")):
         return False
     try:
