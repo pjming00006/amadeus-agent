@@ -339,9 +339,10 @@ are proposed.
    edit fallback, skipped files and approval refusal. Ship the contract tests and guard below.
 3. **Slack mention pilot.** Run `remote-agent-slack.service` with its own config and
    credentials. Validate the app, workspace, enrolled owner and internal channel. Persist
-   each accepted event before acknowledging it and dedupe by event ID. Resume queued
-   work on restart and preserve delivered context by thread. Close uncertain sends without
-   replay and retry explicit Slack rate limits only after a fresh eligibility check.
+   each accepted event before acknowledging it and dedupe by event ID. Resume queued and
+   interrupted model work on restart and preserve delivered context by thread. Close
+   uncertain sends without replay and retry explicit Slack rate limits only after a
+   fresh eligibility check.
 4. **Later.** Owner DMs, coworker enrollment and privileged actions are separate jobs.
    Any approval workflow needs the trust decision above and its own execution and refusal tests.
 
