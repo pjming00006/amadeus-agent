@@ -121,6 +121,12 @@ data "aws_iam_policy_document" "bot" {
   }
 
   statement {
+    sid       = "StoreCiCompletions"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.activity.arn}/ci-completions/*"]
+  }
+
+  statement {
     sid       = "QueueChatMessages"
     actions   = ["sqs:SendMessage"]
     resources = [aws_sqs_queue.chat.arn]

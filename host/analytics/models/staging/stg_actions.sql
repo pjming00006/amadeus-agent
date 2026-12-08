@@ -33,7 +33,7 @@ select
   action,
   split_part(action, '.', 1) as action_family,
   writer = 'agent' and action = 'bridge.scheduled' and outcome = 'refused' as is_scheduled_refusal,
-  (writer = 'root' and action not in ('power.idle_stop', 'gpu.refresh')) or action = 'dev_job.timing' or is_scheduled_refusal or split_part(action, '.', 1) in (
+  (writer = 'root' and action not in ('power.idle_stop', 'gpu.refresh', 'github.validate-result')) or action = 'dev_job.timing' or is_scheduled_refusal or split_part(action, '.', 1) in (
     {%- for f in agent_request_families() %}'{{ f }}'{{ ", " if not loop.last }}{% endfor -%}
   ) as counts_as_request,
   outcome,

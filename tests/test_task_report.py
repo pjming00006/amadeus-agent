@@ -5,6 +5,7 @@
 import contextlib
 import datetime
 import io
+import html
 import json
 import os
 import pathlib
@@ -137,6 +138,8 @@ class ReportTest(unittest.TestCase):
         self.addCleanup(os.environ.__setitem__, "RA_TRACES", os.environ["RA_TRACES"])
         os.environ["RA_TRACES"] = str(self.traces)
         self.listed = []
+        self.addCleanup(setattr, task_report, "ci_metrics", task_report.ci_metrics)
+        task_report.ci_metrics = lambda *_: {"counts": [], "failing": [], "slowest": []}
         self.addCleanup(setattr, task_report, "owner_tz", task_report.owner_tz)
         task_report.owner_tz = lambda: ("America/Los_Angeles", LA)  # no SSM
 
@@ -161,7 +164,7 @@ class ReportTest(unittest.TestCase):
         out = []
         self.addCleanup(setattr, task_alerts, "send_email", task_alerts.send_email)
         self.addCleanup(setattr, task_alerts, "list_tasks", task_alerts.list_tasks)
-        task_alerts.send_email = lambda s, b: out.append((s, b))
+        task_alerts.send_email = lambda s, b, **kw: out.append((s, b, kw))
 
         def lister():
             if not listed:
@@ -170,7 +173,10 @@ class ReportTest(unittest.TestCase):
         task_alerts.list_tasks = lister
         self.assertEqual(task_report.main(["--now", NOW.isoformat()]), 0)
         self.assertEqual(len(out), 1)
-        return out[0]
+        subject, body, options = out[0]
+        self.assertEqual(options, {"html": True})
+        self.assertIn("<strong>Runs</strong> → 0 (GitHub 0, host 0)", body)
+        return subject, html.unescape(body.split("</div>", 1)[0].removeprefix("<div>").replace("<br>", ""))
 
     def test_week_window(self):
         for now in (NOW, at(30, 0, 1), datetime.datetime(2026, 12, 1, 15, tzinfo=LA), at(29, 23)):

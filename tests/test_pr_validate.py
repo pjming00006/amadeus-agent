@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 
 import support
+from test_ci_results import CASE, summary
 from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
@@ -35,7 +36,9 @@ GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUT
            "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
 # Fails only when both x.txt and y.txt exist: main adds one, a PR the other -> each passes alone, the merge fails.
 MAKEFILE = ("validate:\n\t@if [ -e x.txt ] && [ -e y.txt ]; then echo 'FAIL: test_both (test_m.T.test_both)'; "
-            "exit 1; fi\n")
+            "mkdir -p .build; "
+            f"echo '{json.dumps(summary([CASE]))}' > .build/test-results.json; exit 1; fi\n")
+
 
 
 def pr(number, branch, draft=False):
@@ -188,6 +191,12 @@ class FailureTest(ValidateCase):
         self.assertIn(f"Base: main {base[:7]}", loud[0]["text"])
         self.assertIn("Failed: test_m.T.test_both", loud[0]["text"])
         self.assertEqual(self.runs()[-1]["reason"], "failed")
+        ci = events("ci.run")[-1]
+        self.assertEqual(ci["trace_id"], self.runs()[-1]["trace_id"])
+        self.assertEqual((ci["meta"]["source"], ci["meta"]["repo"], ci["meta"]["dev_job_id"]),
+                         ("host", "owner/repo", "aaaaaa"))
+        self.assertEqual(ci["meta"]["tests"]["failed"], [CASE])
+        self.assertEqual(events("ci.run")[0]["reason"], "summary_missing")
         self.assertIn("FAIL: test_both", (self.tmp / "logs/r-76.log").read_text())
         # Still failing after main moves again: re-run, but no second loud message.
         self.commit("origin/main", {"g.txt": "g\n"}, "main")
@@ -205,14 +214,10 @@ class FailureTest(ValidateCase):
 
     def test_first_failure(self):
         ff = pr_validate.first_failure
-        self.assertEqual(ff("ok\nFAIL: test_a (test_x.Case.test_a)\nERROR: test_b (test_x.Case.test_b)\n"),
-                         "test_x.Case.test_a")
-        self.assertEqual(ff("ERROR: test_a (test_x.Case)\n"), "test_x.Case.test_a")
-        self.assertEqual(ff("FAILED tests/test_x.py::test_a - assert 1\n"), "tests/test_x.py::test_a")
-        self.assertEqual(ff("shellcheck x\nIn host/x.sh line 3: SC2086\nmake: *** [Makefile:262: validate] Error 1\n"),
-                         "In host/x.sh line 3: SC2086")
-        self.assertEqual(ff(""), "no output")
-        self.assertLessEqual(len(ff("x" * 500)), pr_validate.SUMMARY_CHARS)
+        self.assertEqual(ff({"failed": [CASE], "errors": ["test_m.T.setUpClass"]}), CASE)
+        self.assertEqual(ff(None), "make validate failed")
+        self.assertLessEqual(len(ff({"failed": ["x" * 500], "errors": []})), pr_validate.SUMMARY_CHARS)
+
 
 
 class StatesTest(ValidateCase):

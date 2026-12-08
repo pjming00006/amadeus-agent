@@ -32,6 +32,9 @@ import subprocess
 import sys
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(RA_ROOT / "lib"))
+from tracing import tracing  # noqa: E402
+
 PROJECT = RA_ROOT / "analytics"
 REQUIREMENTS = PROJECT / "requirements.txt"
 STAMP = ".ra-requirements.sha256"
@@ -160,15 +163,17 @@ def dbt_env(environ=None):
     return env
 
 
-def build(venv=None):
+def build(venv=None, *, select=None):
     """dbt build (models + tests). Returns (ok, warnings, output tail)."""
     venv = pathlib.Path(venv or venv_dir())
     if not installed(venv):
         return False, 0, NOT_INSTALLED
     warehouse_dir().mkdir(parents=True, exist_ok=True)
+    cmd = [str(venv / "bin/dbt"), "build", "--project-dir", str(PROJECT)]
+    if select:
+        cmd += ["--select", select]
     with locked(warehouse_dir() / ".lock"):
-        p = subprocess.run([str(venv / "bin/dbt"), "build", "--project-dir", str(PROJECT)],
-                           env=dbt_env(), capture_output=True, text=True, preexec_fn=lambda: os.nice(10))
+        p = subprocess.run(cmd, env=dbt_env(), capture_output=True, text=True, preexec_fn=lambda: os.nice(10))
     out = (p.stdout or "") + (p.stderr or "")
     m = re.search(r"\bWARN=(\d+)", out)
     tail = "\n".join(out.strip().splitlines()[-25:])
@@ -436,6 +441,49 @@ def cmd_sql(args):
     return 0
 
 
+def cmd_ci_week(args, argv):
+    """Build the CI models and return metrics for the report's exact local week."""
+    trace_id = tracing.current_trace_id() or tracing.new_trace_id()
+    reason = "invalid_window"
+    try:
+        params = [datetime.datetime.fromisoformat(args.start), datetime.datetime.fromisoformat(args.end)]
+        if any(dt.utcoffset() is None for dt in params) or params[0] >= params[1]:
+            raise ValueError("CI metrics require an increasing window with UTC offsets")
+        reason = "dependency_unavailable"
+        need_duckdb(argv)
+        reason = "build_failed"
+        ok, _, tail = build(select="+mart_ci_tests")
+        if not ok:
+            print(tail, file=sys.stderr)
+            return 1
+        reason = "query_failed"
+        print(json.dumps(ci_week_metrics(params)))
+        reason = None
+        return 0
+    except Exception:  # noqa: BLE001 (errors are traced with fixed reasons and the weekly report can continue)
+        print(f"trace analytics: CI metrics unavailable ({reason})", file=sys.stderr)
+        return 1
+    finally:
+        tracing.write_action("trace_analytics", "ci.week", "error" if reason else "ok", reason, trace_id)
+
+
+def ci_week_metrics(params):
+    with locked(warehouse_dir() / ".lock", shared=True), connect() as con:
+        counts = _rows(con, """
+            select source, count(*) as runs, count_if(failed) as failed, count_if(flaky) as flaky
+            from marts.mart_ci_runs where completed_at >= ? and completed_at < ?
+            group by source order by source""", params)
+        failing = _rows(con, """
+            select test_id, count(*) as failures from marts.fct_ci_tests
+            where completed_at >= ? and completed_at < ? and (failed or errored)
+            group by test_id order by failures desc, test_id limit 3""", params)
+        slowest = _rows(con, """
+            select test_id, max(duration_s) as seconds from marts.fct_ci_tests
+            where completed_at >= ? and completed_at < ? and duration_s is not null
+            group by test_id order by seconds desc, test_id limit 5""", params)
+    return {"counts": counts, "failing": failing, "slowest": slowest}
+
+
 def cmd_status(_args):
     w = warehouse()
     print(f"venv: {venv_dir()} ({'installed' if installed() else 'not installed'})")
@@ -457,12 +505,17 @@ def main(argv=None):
     s = sub.add_parser("sql", help="one read-only query")
     s.add_argument("--json", action="store_true", help="return all result columns as JSON")
     s.add_argument("query")
+    ci = sub.add_parser("ci-week", help="build and read CI metrics for a time window")
+    ci.add_argument("start")
+    ci.add_argument("end")
     sub.add_parser("status", help="install state and warehouse size")
     args = ap.parse_args(argv)
     if args.cmd == "report" and args.days < 1:
         ap.error("--days must be at least 1")
     if args.cmd == "install":
         return 0 if install() else 1
+    if args.cmd == "ci-week":
+        return cmd_ci_week(args, argv)
     if args.cmd in ("report", "sql"):
         need_duckdb(argv)
     return {"build": cmd_build, "report": cmd_report, "sql": cmd_sql, "status": cmd_status}[args.cmd](args)

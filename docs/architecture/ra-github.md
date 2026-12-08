@@ -36,14 +36,16 @@ flowchart LR
   (`state`, `labels`, `sort`, `direction`, `per_page`, `page`), `issues/N`, `issues/N/{comments,timeline}`,
   `commits/SHA/{check-runs,status}`, `check-runs/ID/annotations`, `compare/BASE...HEAD`,
   `actions/runs?head_sha=<full SHA>` (only `head_sha` and `per_page`), `actions/runs/ID/jobs`,
-  `actions/jobs/ID/logs`, each with a fixed set of query keys; with the JWT only `GET /repos/<repo>/installation`
+  `actions/jobs/ID/logs`, and the [CI result reads](../setup/ci-results.md). Each has a fixed set of query keys.
+  With the JWT only `GET /repos/<repo>/installation`
   and `POST /app/installations/ID/access_tokens`. Nothing else (no passthrough, no `PATCH`/`PUT`/`DELETE`, no
   other `POST`).
-- **The one redirect hop.** `actions/jobs/ID/logs` answers 302 with a short-lived signed URL on GitHub's log
-  storage. `Client.job_log()` hands exactly that `Location` to the gate once (kind `log`): https only, host on
+- **The one redirect hop.** Job logs and artifact downloads can answer 302 with a short-lived signed URL on
+  Actions storage. `Client.actions_download()` hands exactly that `Location` to the gate once (kind `log`): https only, host on
   `LOG_HOSTS` (`productionresultssa<N>.blob.core.windows.net`, `*.actions.githubusercontent.com`; GitHub's meta
   API lists these for job logs), no user, password or port, `GET`, and **no `Authorization` header** (the signed
-  URL is its own credential); same timeout, request count and 4 MB cap. A Location elsewhere is refused (traced
+  URL is its own credential). The same timeout and request count apply, with 4 MB for logs and 256 KiB for
+  artifact downloads. A Location elsewhere is refused (traced
   `log_host_refused`), a second redirect is not followed, and the signed URL is never printed or traced.
 - **Failure details.** `checks` and `pr` list the newest Actions run of each workflow for the head commit (at most
   3), and for failed runs their failed jobs with failed step names (Actions: Read). With readable check runs (the
@@ -60,10 +62,12 @@ flowchart LR
   argument (1-50 characters, no commas, no hidden characters) is checked before any request.
 - **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests per run
   (20 for `pr`, `checks` and `logs`), 15 s per request, 4 MB per response, about 30 KB of untrusted text per
-  answer (60 KB for `logs`).
+  answer (60 KB for `logs`). The machine caller of `validate-result` gets a fixed `rate_limit` reason
+  with exit 3 when the local rolling limit is full.
 - **Untrusted output.** Titles, bodies, comments, reviews, labels, commit messages, branch/check/file names and
   logins go inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced,
-  `ra_common.text`); outside it only numbers, fixed words, validated SHAs and times in the owner's zone.
+  `ra_common.text`). The same block encloses the single JSON line from `validate-result`, with controls
+  escaped by JSON. Outside a block are only numbers, fixed words, validated SHAs and times in the owner's zone.
 - **Missing check permissions** (the App or token without Checks / Commit statuses / Actions read): the checks
   or failed-jobs line says so and names the permission; the rest of the answer still comes. `logs` without
   Actions read fails with the same note. Without **Issues: Read** `issues` and `issue` fail with one plain line

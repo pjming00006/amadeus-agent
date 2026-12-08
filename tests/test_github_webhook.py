@@ -20,6 +20,8 @@ import types
 import unittest
 from unittest import mock
 
+from botocore.exceptions import ClientError
+
 import support
 
 support.stub_boto3()
@@ -108,6 +110,55 @@ class WebhookTest(unittest.TestCase):
                                                                  "system"))
         self.assertEqual(details["trace_id"], body["trace_id"])
         self.assertEqual(self.started, [])  # never wakes the host
+
+    def test_workflow_completion_preserves_distinct_attempts(self):
+        stored = {}
+
+        def put_object(**obj):
+            self.assertEqual(obj["IfNoneMatch"], "*")
+            key = obj["Key"]
+            if key in stored:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            stored[key] = json.loads(obj["Body"])
+            return {"ETag": "receipt"}
+
+        s3 = types.SimpleNamespace(put_object=put_object)
+        patch = mock.patch.object(self.gw.activity, "s3", return_value=s3)
+        patch.start()
+        self.addCleanup(patch.stop)
+        run = {"id": 333, "run_attempt": 1, "head_sha": "a" * 40, "name": "validate", "head_branch": "agent/test",
+               "path": ".github/workflows/validate.yml", "conclusion": "failure", "pull_requests": [{"number": 7}],
+               "display_title": "No PR text in the queue"}
+        payload = {"repository": {"full_name": REPO}, "action": "completed", "workflow_run": run}
+        self.assertEqual(self.post(payload, "workflow_run", signature=sign(b"other"))["statusCode"], 401)
+        self.assertEqual(self.post(dict(payload, action="requested"), "workflow_run")["body"], "ignored")
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "queued")
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "coalesced")
+        run.update(run_attempt=2, conclusion="success")
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "queued")
+        self.assertEqual(self.post(push())["body"], "queued")
+        first, second = [json.loads(item["MessageBody"]) for item in self.sent[:2]]
+        self.assertEqual((first["command"], first["run"]["pr_numbers"], first["run"]["attempt"]), ("ci_run", [7], 1))
+        self.assertEqual((second["run"]["attempt"], second["run"]["conclusion"]), (2, "success"))
+        self.assertNotIn("No PR text", json.dumps(first))
+        self.assertNotEqual(first["trace_id"], second["trace_id"])
+        self.assertEqual(stored, {f"ci-completions/{REPO}/333/1.json": first,
+                                  f"ci-completions/{REPO}/333/2.json": second})
+        run.update(run_attempt=3)
+        self.h.sqs.send_message = mock.Mock(side_effect=OSError)
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "stored")
+        self.assertIn(f"ci-completions/{REPO}/333/3.json", stored)
+        with mock.patch.object(s3, "put_object", side_effect=OSError):
+            run.update(run_attempt=4)
+            self.assertEqual(self.post(payload, "workflow_run")["statusCode"], 502)
+        self.h.sqs.send_message.assert_called_once()
+        conflict = ClientError({"Error": {"Code": "ConditionalRequestConflict"}}, "PutObject")
+        with mock.patch.object(s3, "put_object", side_effect=conflict):
+            self.assertEqual(self.post(payload, "workflow_run")["statusCode"], 502)
+            self.assertEqual(self.outcome(), ("failed", "inbox_write_failed"))
+        self.assertEqual(self.post(payload, "workflow_run")["body"], "stored")
+        self.assertIn(f"ci-completions/{REPO}/333/4.json", stored)
+        self.assertFalse(self.started)
 
     def test_bad_and_missing_signatures_are_refused(self):
         r = self.post(push(), signature=sign(b"other body"))

@@ -79,7 +79,8 @@ also sends one normal message. Merging stays yours on GitHub
 Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the
 webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` for a new one) and prints what to
 enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`<wake URL>/github`), content type
-`application/json`, the secret, and the events (**Pushes** and **Pull requests** only). The repo must be on the
+`application/json`, the secret, and the events (**Pushes**, **Pull requests**, and **Workflow runs** for
+[CI results](ci-results.md)). The repo must be on the
 allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default: `github_repo` only; then
 `make apply`). Without a webhook a repo is still checked when the bridge starts, nothing more.
 
