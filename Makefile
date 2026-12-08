@@ -337,7 +337,7 @@ validate: ## fmt check + validate every root module (no backend needed), offline
 
 .PHONY: test
 test: export T := $(T)
-test: ## Offline Python tests (T="file or dotted test names" to select tests)
+test: ## Offline Python tests (T="files, dotted names, or patterns" to select tests)
 	set -f; PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m scripts.test_runner $$T
 
 .PHONY: help

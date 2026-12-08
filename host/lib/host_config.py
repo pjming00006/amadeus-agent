@@ -24,6 +24,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 
 HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 ENV_FILE = pathlib.Path("/etc/remote-agent/env")
@@ -172,15 +173,24 @@ def zone(tz_name):
         return timezone.utc
 
 
-def write_json(path, obj, indent=None, *, mode=None):
-    """Write obj as JSON to path atomically (sibling .tmp file, then rename); creates the parent."""
+def write_json(path, obj, indent=None, *, mode=None, unique_temp=False):
+    """Write JSON atomically and create its parent. Use unique_temp for concurrent writers."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(obj, indent=indent)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, indent=indent))
-    if mode is not None:
-        tmp.chmod(mode)
-    os.replace(tmp, path)
+    if unique_temp:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+                                         delete=False) as output:
+            tmp = pathlib.Path(output.name)
+    try:
+        tmp.write_text(data)
+        if mode is not None:
+            tmp.chmod(mode)
+        os.replace(tmp, path)
+    finally:
+        if unique_temp:
+            tmp.unlink(missing_ok=True)
 
 
 def main(argv=None):

@@ -3,11 +3,14 @@
 import json
 import platform
 import sys
-import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host/lib"))
+from host_config import write_json  # noqa: E402
 
 RESULTS = Path(".build/test-results.json")
 SUMMARY_PREFIX = "RA_TEST_SUMMARY "
@@ -64,20 +67,6 @@ def summary_line(summary):
         limits[largest] -= 1
 
 
-def write_results(data):
-    RESULTS.parent.mkdir(parents=True, exist_ok=True)
-    # Publish a complete file even if two invocations finish at the same time.
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=RESULTS.parent, delete=False) as output:
-        temp_path = Path(output.name)
-        try:
-            json.dump(data, output, indent=2)
-            output.write("\n")
-            output.close()
-            temp_path.replace(RESULTS)
-        finally:
-            temp_path.unlink(missing_ok=True)
-
-
 class ReportingRunner(unittest.TextTestRunner):
     resultclass = TimedResult
 
@@ -102,9 +91,26 @@ class ReportingRunner(unittest.TextTestRunner):
             "python": platform.python_version(),
             "slowest": [{"id": name, "s": durations[name]} for name in slowest],
         }
-        write_results({**summary, "durations": durations})
-        print(summary_line(summary), flush=True)
+        write_json(RESULTS, {**summary, "durations": durations}, indent=2, unique_temp=True)
+        print("\n" + summary_line(summary), flush=True)
         return result
+
+
+class SelectionLoader(unittest.TestLoader):
+    def loadTestsFromName(self, name, module=None):
+        if any(char in name for char in "*?["):
+            module_pattern, separator, _ = name.partition(".")
+            modules = [
+                path.stem for path in sorted(Path("tests").glob("test*.py"))
+                if fnmatchcase(path.stem, module_pattern)
+            ]
+            if modules:
+                loader = unittest.TestLoader()
+                loader.testNamePatterns = [name] if separator else self.testNamePatterns
+                suite = loader.loadTestsFromNames(modules, module)
+                if suite.countTestCases():
+                    return suite
+        return super().loadTestsFromName(name, module)
 
 
 def main():
@@ -118,6 +124,7 @@ def main():
         module=None,
         argv=[sys.argv[0], *(selections or ["discover", "-s", "tests"])],
         testRunner=ReportingRunner,
+        testLoader=SelectionLoader(),
     )
 
 
