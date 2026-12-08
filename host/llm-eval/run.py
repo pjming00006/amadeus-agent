@@ -53,7 +53,8 @@ from chat import gpu_wake  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 CASES = HERE / "cases.json"
-STATE = pathlib.Path.home() / ".local/state/remote-agent/llm-eval"
+STATE = evalbox.STATE
+REQUEST = evalbox.INBOX / "request.json"
 CLAUDE_DIR = STATE / "claude"
 GATEWAY_CLIENT = "/etc/remote-agent/model-gateway.json"
 GPU_PRICE_PER_HOUR = 0.805  # g6.xlarge on-demand, us-west-2 (docs/architecture/gpu-model.md "Cost")
@@ -463,9 +464,9 @@ def cmd_check(args):
     return 1 if bad else 0
 
 
-def wake_gpu(a, why):
+def wake_gpu(a, why, *, allow_wake=True):
     """Wake the GPU box for a self-hosted alias -> (why not ready or None, wake time or None)."""
-    if why is not None or not self_hosted(a):
+    if why is not None or not allow_wake or not self_hosted(a):
         return why, None
     print(f"{a.name}: waking the GPU box (sudo ra-gpu start --wait)...", flush=True)
     woke = datetime.datetime.now()
@@ -502,9 +503,9 @@ def write_run(run_dir, meta, rows, partial=False):
     print(f"Report: {run_dir / 'report.md'}")
 
 
-def cmd_run(args, run_dir=None):
+def cmd_run(args, run_dir=None, *, allow_gpu_wake=True):
     if args.track == "coding":
-        return cmd_run_coding(args, run_dir)
+        return cmd_run_coding(args, run_dir, allow_gpu_wake=allow_gpu_wake)
     data = load_cases(args.cases_file, [c for c in (args.cases or "").split(",") if c] or None)
     agents = [agent(n) for n in args.agents.split(",")]
     run_dir = run_dir or out_dir(args.out)
@@ -517,7 +518,7 @@ def cmd_run(args, run_dir=None):
             "judge": args.judge}
     rows = []
     for a in agents:
-        why, woke = wake_gpu(a, readiness(a))
+        why, woke = wake_gpu(a, readiness(a), allow_wake=allow_gpu_wake)
         for case in data["cases"]:
             if why:
                 row = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"],
@@ -573,7 +574,7 @@ def run_coding_case(a, case, run_dir, runtime, minutes, run_turn=coding.run_turn
                 tests={k: v for k, v in details.items() if k != "diff"})
 
 
-def cmd_run_coding(args, run_dir=None):
+def cmd_run_coding(args, run_dir=None, *, allow_gpu_wake=True):
     data = coding.load_cases(args.coding_cases_file, [c for c in (args.cases or "").split(",") if c] or None)
     agents = [agent(n) for n in args.agents.split(",")]
     run_dir = run_dir or out_dir(args.out)
@@ -591,7 +592,7 @@ def cmd_run_coding(args, run_dir=None):
             "cases": [c["id"] for c in data["cases"]], "gpu": {}, "judge": args.judge, "timeout_min": minutes}
     rows = []
     for a in agents:
-        why, woke = wake_gpu(a, readiness(a))
+        why, woke = wake_gpu(a, readiness(a), allow_wake=allow_gpu_wake)
         for case in data["cases"]:
             if why:
                 row = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"],
@@ -694,7 +695,7 @@ def detached_args(values):
 
 
 def detached_now():
-    tz = host_config.settings().get("timezone") or host_config.DEFAULT_TZ
+    tz = host_config.owner_tz_name()
     return datetime.datetime.now(host_config.zone(tz)).isoformat(timespec="seconds")
 
 
@@ -714,10 +715,10 @@ def cmd_start_detached(args):
     try:
         runs = STATE / "runs"
         runs.mkdir(mode=0o700, parents=True, exist_ok=True)
-        request = runs / ".request.json"
-        with (runs / ".request.lock").open("a") as lock:
+        REQUEST.parent.mkdir(mode=0o700, exist_ok=True)
+        with REQUEST.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if request.exists():
+            if REQUEST.exists():
                 detached_trace("queue", "refused", "busy", trace_id)
                 print("run.py: An eval is already queued or running. Check runs/latest/status.json.", file=sys.stderr)
                 return 3
@@ -729,7 +730,7 @@ def cmd_start_detached(args):
             pending_latest = runs / f".latest-{run_id}"
             pending_latest.symlink_to(run_id)
             pending_latest.replace(runs / "latest")
-            host_config.write_json(request, dict(run_id=run_id, args=values, trace_id=trace_id), mode=0o600)
+            host_config.write_json(REQUEST, dict(run_id=run_id, args=values, trace_id=trace_id), mode=0o600)
     except OSError as exc:
         detached_trace("queue", "error", "state_write", trace_id)
         print(f"run.py: Could not queue the eval. {exc}", file=sys.stderr)
@@ -740,7 +741,7 @@ def cmd_start_detached(args):
 
 
 def detached_request():
-    request = json.loads((STATE / "runs" / ".request.json").read_text())
+    request = json.loads(REQUEST.read_text())
     if not isinstance(request, dict) or request.keys() != {"run_id", "args", "trace_id"}:
         raise ValueError("Invalid eval request.")
     run_id, trace_id = request["run_id"], tracing.valid_trace_id(request["trace_id"])
@@ -769,14 +770,13 @@ def cmd_detached_worker():
         return 1
     os.environ["RA_TRACE_ID"] = trace_id
     detached_trace("start", "ok", trace_id=trace_id)
-    return cmd_run(args, run_dir)
+    return cmd_run(args, run_dir, allow_gpu_wake=False)
 
 
 def cmd_detached_finish():
     """ExecStopPost. systemd calls this on success, failure and timeout."""
     trace_id = None
-    request = STATE / "runs" / ".request.json"
-    if not request.exists():
+    if not REQUEST.exists():
         return 0
     try:
         run_dir, _, trace_id = detached_request()
@@ -794,14 +794,14 @@ def cmd_detached_finish():
         reason = None if done else "timeout" if result == "timeout" else "run_failed"
         detached_trace("finish", "ok" if done else "error", reason, trace_id, exit_code=code)
     except FileNotFoundError:
-        if request.exists():
+        if REQUEST.exists():
             detached_trace("finish", "error", "missing_status", trace_id)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         detached_trace("finish", "error", "invalid_request", trace_id)
         print(f"run.py: Could not save the eval status. {exc}", file=sys.stderr)
         return 1
     finally:
-        request.unlink(missing_ok=True)
+        REQUEST.unlink(missing_ok=True)
     return 0
 
 

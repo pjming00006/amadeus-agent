@@ -216,7 +216,7 @@ ensure_user() {
 cd ~
 set -euo pipefail
 mkdir -p ~/workspace ~/.ssh && chmod 700 ~/.ssh
-mkdir -p -m 700 ~/.local/state/remote-agent/llm-eval/runs
+mkdir -p -m 700 ~/.local/state/remote-agent/llm-eval/{runs,inbox}
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "remote-agent@$(hostname)" -f ~/.ssh/id_ed25519
 # Pinned GitHub host key (public; SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU, see
 # docs.github.com "GitHub's SSH key fingerprints"; same key as terraform/modules/deployer/deploy.sh).

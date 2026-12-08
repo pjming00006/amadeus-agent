@@ -14,6 +14,8 @@ Environment=PATH=/srv/agent/home/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=RA_EVAL_REPO=/srv/agent/home/workspace/remote-agent
 EnvironmentFile=/etc/remote-agent/env
 UMask=0077
+# The service cannot inherit the requester's authorization to wake the GPU.
+NoNewPrivileges=yes
 ExecStart=/usr/bin/python3 -I -u @RA_ROOT@/llm-eval/run.py detached-worker
 ExecStopPost=/usr/bin/python3 -I -u @RA_ROOT@/llm-eval/run.py detached-finish
 RuntimeMaxSec=6h
