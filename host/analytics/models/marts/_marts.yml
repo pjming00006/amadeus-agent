@@ -33,6 +33,47 @@ models:
   - name: mart_dev_job_usage
     description: Observed usage and coverage per job ID, with one total row and one row for each observed phase.
 
+  - name: mart_turn_start_context
+    description: First model call input and coverage by local turn date, entry, role, provider and model. Shared traces without attempt IDs require a recorded request start. Eval turns are excluded.
+    data_tests:
+      - unique:
+          arguments:
+            column_name: "row(turn_date, entry, role, provider, model)"
+    columns:
+      - name: turn_date
+        description: Local date of the turn event.
+        data_tests: [not_null]
+      - name: entry
+        description: Turn entry from staging. Scheduled tasks and follow-ups both use scheduled.
+      - name: role
+        description: Turn role from staging. Dev job phases use dev, review or sync.
+      - name: provider
+        data_tests: [not_null]
+      - name: model
+        description: First call gateway alias when available, otherwise the turn's reported model or null.
+      - name: turns
+        description: All recorded provider invocations in the group, including those without call usage.
+        data_tests: [not_null]
+      - name: measured_turns
+        description: Turns with known first call input tokens.
+        data_tests: [not_null]
+      - name: input_tokens_p50
+        description: Median first call input tokens, including cached input, among measured turns.
+      - name: input_tokens_p90
+        description: 90th percentile of first call input tokens, including cached input, among measured turns.
+      - name: cache_read_measured_turns
+        description: Turns whose first call has positive input and a known cache read count.
+        data_tests: [not_null]
+      - name: cache_read_share
+        description: Sum of cache read tokens divided by total input tokens for first calls with known cache reads.
+      - name: source
+        description: Gateway with full, partial or absent first call input coverage, or CLI turn totals only.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [gateway, gateway_partial, gateway_unavailable, cli_turn_only]
+
   - name: fct_trace_stages
     description: Observed turn, queue, runner, tool and model timing records keyed by trace ID. Stages can overlap.
 

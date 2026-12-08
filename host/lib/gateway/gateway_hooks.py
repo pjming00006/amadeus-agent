@@ -6,7 +6,7 @@ auth: the only key LiteLLM accepts is the harnesses' client key (RA_GATEWAY_CLIE
 logger: before a call, refuses an alias that isn't in /etc/ra-gateway/aliases.json or isn't set up yet (with the
   reason, e.g. the GPU box's address isn't configured), and takes the caller's trace id from the x-ra-trace-id
   header; after it, one "model_call" event per request into /srv/agent/traces/models/ (lib/tracing/tracing.py):
-  alias, backend, outcome, status, tokens in/out (+ cache-hit input tokens), latency, cost. Metadata only: never messages, completions,
+  alias, backend, outcome, status, tokens in/out (+ cache-hit input tokens), request start, latency, cost. Metadata only: never messages, completions,
   tool arguments, keys or URLs. Refusals write one too (outcome "refused", a fixed reason code).
 
 The event and check logic is plain Python (tests/test_model_gateway.py runs it without LiteLLM); only the class
@@ -243,6 +243,7 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None,
         "stream": bool(slo.get("stream")), "outcome": "ok" if ok else "error",
         "reason": reason, "status": status, "upstream_status": upstream_status,
         "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out, "cache_hit_tokens": cache_hit},
+        "start_epoch_s": start if start and 0 < start < math.inf else None,
         "latency_ms": int((end - start) * 1000) if start and end and end >= start else None,
         "ttft_ms": int((first - start) * 1000) if slo.get("stream") and start and first and first >= start else None,
         "cost_usd": metered_cost(slo, ok, info, tokens_in, tokens_out, cache_hit, start),

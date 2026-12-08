@@ -488,6 +488,7 @@ class Hooks(unittest.TestCase):
         ev = gateway_hooks.call_event(slo, True, self.ALIASES, "t_0123456789abcdef")
         self.assertEqual(ev["alias"], "luna")
         self.assertEqual(ev["backend"], "openai")
+        self.assertEqual(ev["start_epoch_s"], 100.0)
         self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200, "cache_hit_tokens": None})
         self.assertEqual((ev["latency_ms"], ev["ttft_ms"]), (1500, 250))
         self.assertAlmostEqual(ev["cost_usd"], (1000 * 0.1 + 200 * 0.5) / 1e6)
