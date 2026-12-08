@@ -37,6 +37,7 @@ host/providers/deepseek/    the local provider under another name (sources it; L
 host/lib/                   generic helpers at the top; the rest in packages (`from chat import telegram_api`,
                             host/lib on sys.path): chat/ (bridge + Telegram), devjobs/ (dev jobs, PRs, GitHub),
                             mcp_host/ (MCP servers), tracing/ (traces, turn records, task report), prompts/ (*.md)
+host/lib/cli_guard.py        prepares the agent CLI stubs used by dev and review sessions
 host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir,
                             account_dir, share_into)
 host/lib/needrestart.conf   -> /etc/needrestart/conf.d (agentctl install): needrestart never restarts our units;
@@ -85,6 +86,8 @@ host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspac
                             force; secret-looking files held back); systemd/remote-agent-memory-backup.timer, no LLM;
                             seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)
 host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
+host/lib/chat/__init__.py        Telegram bridge package
+host/lib/chat/telegram_api.py   outbound Telegram Bot API client for the bridge, dev jobs and tg-send
 host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
 host/lib/chat/chat_delivery.py   unattended sends to a stored chat id (tasks, follow-ups, job investigations, decision
                             turns): a gone chat -> the owner's private chat (+ note), a migrated group -> its new
@@ -135,6 +138,8 @@ host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minu
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
 host/lib/chat/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
                             at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM
+host/lib/tracing/__init__.py        tracing package
+host/lib/tracing/tool_markers.py   tracks Claude tool call starts until they finish or are recorded as unfinished
 host/lib/tracing/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with
                             host/rootlib/ra_common/trace.py; tool events -> tools/ (tool_event, shell_programs),
@@ -198,12 +203,22 @@ host/lib/gateway/           model_gateway.py (root: install from agentctl, confi
                             gateway_pricing.py (schedules shared with the DeepSeek spend report), egress.py
                             (ra-gateway-egress: the hostname-allowlist proxy, sandbox_net);
                             units systemd/ra-gateway.service + ra-gateway-egress.service; off unless model_gateway=on
+host/lib/gateway/__init__.py        model gateway package
+host/lib/gateway/egress.py         runs the gateway's hostname-allowlist proxy
+host/lib/gateway/gateway_budget.py records daily hosted-model spend
+host/lib/gateway/gateway_hooks.py handles client authentication, routing and model call tracing in LiteLLM
+host/lib/gateway/gateway_pricing.py pricing schedules shared by metering and spend reports
+host/lib/gateway/model_gateway.py  installs the gateway and reports its status
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
+host/lib/skills.py          installs repo skills into provider skill directories
+host/lib/mcp_host/__init__.py       shared MCP server package
 host/lib/mcp_host/mcp_apparmor.py    AppArmor userns profile for a server's pinned Chromium ("chromium_sandbox"; mcp_runtime install)
 host/lib/mcp_host/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
                             ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
+host/lib/mcp_host/mcp_runtime.py    installs, runs and probes local MCP servers
+host/lib/mcp_host/mcp_sync.py       registers shared MCP servers in provider accounts
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
                             except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
@@ -214,6 +229,9 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
 host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
+host/lib/sandbox_net.py     egress proxy shared by sandboxed tools
+host/lib/sandbox_relay.py   relays sandbox TCP connections to the proxy's Unix socket
+host/lib/sandbox_review.py  builds the static review checklist for fetched code
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch);
                             lib/devjobs/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
                             session per fix round; generic job rules in lib/prompts/dev-job-rules.md + lib/prompts/review-rules.md,
@@ -245,6 +263,20 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             lib/devjobs/pr_validate.py: after each scan, `make validate` on main + each clean PR (merge-tree
                             checkout, one at a time, nice 10, cached per head+main SHA, waits on low memory during a job)
                             -> ONE silent status message per repo, edited in place; a newly failing PR notifies once)
+host/lib/devjobs/__init__.py         background dev-job package
+host/lib/devjobs/dev_jobs.py        runs the dev and review loop for each job
+host/lib/devjobs/dev_job_gates.py   tracks PR-based scheduling gates and owner releases
+host/lib/devjobs/dev_job_leases.py  manages file-scope leases for parallel jobs
+host/lib/devjobs/dev_job_pr.py      formats PR descriptions and parses review verdicts
+host/lib/devjobs/dev_job_recovery.py saves work from interrupted jobs and prepares continuations
+host/lib/devjobs/dev_job_review.py  runs review turns and collects verdicts
+host/lib/devjobs/dev_job_steps.py   publishes job changes and coordinates review
+host/lib/devjobs/dev_job_sync.py    checks the base branch and reconciles changes from it
+host/lib/devjobs/dev_job_worker.py  claims and runs queued jobs
+host/lib/devjobs/github_auth.py     selects the GitHub identity and provides the PR client
+host/lib/devjobs/job_queue.py       queues signed jobs and serializes claims and cancellation
+host/lib/devjobs/pr_sync.py         manages sync cards for open PRs with merge conflicts
+host/lib/devjobs/pr_validate.py     runs and reports pre-merge checks for open PRs
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/site-ladder        agent's web-ladder memory: get/record/list/forget per site (no sudo; action events, metadata)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
