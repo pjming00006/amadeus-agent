@@ -16,6 +16,7 @@ import named_profiles
 from chat import chat_idle, chat_selection, conversations
 from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note
+from chat.text_turn import InboundText
 from chat.telegram_format import notice
 from ra_common import Failed, destinations
 from tracing import tracing
@@ -226,7 +227,8 @@ def next_route(tb, plan, limit, needs, agents, trace_id):
     return "Global chain exhausted."
 
 
-def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=None):
+def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=None, *,
+                 inbound: InboundText | None = None):
     """'Continue with <agent>' was tapped: new conversation with it, history as context,
     then the message the previous agent couldn't answer. A stale button (the stalled message
     was answered since, or /new reset the chat) changes nothing. why: chat_turn's automatic
@@ -288,7 +290,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
                 tb.save_state(state)
             if route.get("target"):
                 return switch_agent(tb, tg, state, key, dict(msg, agent=route["target"], route_offer=route["offer"]),
-                                    agents, turn, why, trace_id)
+                                    agents, turn, why, trace_id, inbound=inbound)
             tb.offer_fallback(tg, msg, current, limit, (None, None), old_account, routed=route, note=note)
             return
         target = selected.destination
@@ -411,16 +413,17 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
         return
     if route is not None and limit is not None:
-        return continue_route(tb, tg, state, key, msg, agents, turn, route, agent, account, limit, note, trace_id)
-    parts = []
-    ids = tg.send(chat_id, tb.labeled(agent, reply, account), markdown=True, sent=parts)
-    conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids or [], reply, parts if limit is None else None)
+        return continue_route(tb, tg, state, key, msg, agents, turn, route, agent, account, limit, note, trace_id,
+                              inbound=inbound)
+    ids, parts = tb.send_turn_reply(tg, msg, tb.labeled(agent, reply, account), inbound, in_reply_to=False)
+    conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts if limit is None else None)
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(tg, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
 
 
-def continue_route(tb, tg, state, key, msg, agents, turn, route, agent, account, limit, note, trace_id):
+def continue_route(tb, tg, state, key, msg, agents, turn, route, agent, account, limit, note, trace_id, *,
+                   inbound: InboundText | None = None):
     if limit.get("unavailable") and route.get("target"):
         return switch_agent(tb, tg, state, key, dict(msg, agent=route["target"], route_offer=route["offer"]),
-                            agents, turn, route["reason"], trace_id)
+                            agents, turn, route["reason"], trace_id, inbound=inbound)
     tb.offer_fallback(tg, msg, agent, limit, (None, None), account, routed=route, note=note)

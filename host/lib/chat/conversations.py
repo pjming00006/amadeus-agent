@@ -24,7 +24,7 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
   "carry"               a quote waiting for the owner's next message: {"reply": reply_to, "conv_id", "sent"}.
                         A bare /new or /here sent as a reply keeps it (carry); the next chat message in
                         that conversation gets it as its own reply_to, with "here" so it never switches
-                        (take_carry, from switch_for_reply). Used once; any /new (start_new) drops an unused one
+                        (take_carry). Used once; any /new (start_new) drops an unused one
   "reactions"           the owner's emoji reactions waiting for their conversation's next turn (lib/chat/chat_reactions.py)
   "new_at", "owner_sent", "idle"   chat-level watermarks (/new; the owner's latest chat message's
                         SentTimestamp; the idle or size notice, lib/chat/chat_idle.py)
@@ -226,16 +226,15 @@ def title(conv):
     return (conv or {}).get("title") or ("new conversation" if not nonempty(conv) else UNTITLED)
 
 
-def route(chat, reply, here, agents, check=None, *, defer_preflight=False):
-    """Where an owner message replying to `reply` runs. -> (plan, conv_id, reason):
+def route(chat, reply_id, here, agents, check=None, *, defer_preflight=False):
+    """Where an owner message replying to `reply_id` runs. -> (plan, conv_id, reason):
     ("stay", None, None)        current conversation, as before (not a reply, /here, the replied-to
                                 message is in the current conversation or not indexed)
     ("switch", conv_id, None)   continue the replied-to message's conversation
     ("fallback", conv_id, why)  it's another conversation, but it can't be continued here
     check(target) raises ValueError when the saved launch binding can't be used. Ordered routing
     selects the saved conversation and checks its destination at dispatch."""
-    mid = reply.get("message_id") if isinstance(reply, dict) else None
-    cid = conv_of(chat, mid)
+    cid = conv_of(chat, reply_id)
     if here or not cid or cid == chat.get("conv_id") or cid not in (chat.get("convs") or {}):
         return "stay", None, None
     if defer_preflight:
@@ -347,20 +346,18 @@ def stay_check(chat, token, newer_message):
     return sw
 
 
-def switch_for_reply(chat, msg, sent, agents, tz=None, check=None, *, defer_preflight=False):
+def switch_for_reply(chat, message_id, reply_id, here, sent, agents, tz=None, check=None, *, defer_preflight=False):
     """Route an owner message (route) and, for "switch", make that conversation current.
     -> (switch id or None, (notice, buttons) or None)."""
     chat["owner_sent"] = max(chat.get("owner_sent") or 0, sent or 0)
-    take_carry(chat, msg, sent)
-    plan, cid, why = route(chat, msg.get("reply_to"), msg.get("here"), agents, check,
-                           defer_preflight=defer_preflight)
+    plan, cid, why = route(chat, reply_id, here, agents, check, defer_preflight=defer_preflight)
     if plan == "fallback":
         return None, (fallback_notice(chat["convs"][cid], chat, why), None)
     if plan != "switch":
         return None, None
     prev = current(chat)
     activate(chat, cid)
-    sw = begin_switch(chat, prev.get("conv_id"), sent, msg.get("message_id"))
+    sw = begin_switch(chat, prev.get("conv_id"), sent, message_id)
     return sw, (switch_notice(current(chat), prev, tz), [(STAY_LABEL, f"chat:stay:{sw}")])
 
 
