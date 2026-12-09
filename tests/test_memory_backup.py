@@ -47,18 +47,31 @@ class MemoryBackup(unittest.TestCase):
         lib.mkdir(parents=True)
         for name in (SCRIPT.name, "agent_memory.py", "host_config.py"):
             shutil.copyfile(LIB / name, lib / name)
+        env_file = self.home / "host.env"
+        env_file.write_text("RA_NAME=work-host\nAWS_REGION=eu-west-2\n")
+        host_config = lib / "host_config.py"
+        host_config.write_text(host_config.read_text().replace('"/etc/remote-agent/env"', repr(str(env_file))))
         for name in ("prompts", "tracing"):
             (lib / name).symlink_to(LIB / name, target_is_directory=True)
         (lib / "trace_id.py").symlink_to(LIB / "trace_id.py")
         (lib / "devjobs").mkdir()
-        (lib / "devjobs/github_auth.py").write_text(
+        (lib / "boto3.py").write_text(
             'import os\n'
-            'class GitHubAuth:\n'
-            '    def __init__(self, repo, note):\n'
-            '        self.repo = repo\n'
-            '    def token(self):\n'
-            '        return "test-token" if os.environ["TEST_VISIBILITY"] != "no-token" else None\n'
+            'class SSM:\n'
+            '    def get_parameter(self, *, Name, WithDecryption):\n'
+            '        assert WithDecryption\n'
+            '        token = ""\n'
+            '        if Name == "/work-host/secrets/github-pr-token" and os.environ["TEST_VISIBILITY"] != "no-token":\n'
+            '            token = "test-token"\n'
+            '        return {"Parameter": {"Value": token}}\n'
+            'def client(service, *, region_name):\n'
+            '    assert service == "ssm" and region_name == "eu-west-2"\n'
+            '    return SSM()\n'
+        )
+        (lib / "devjobs/github_auth.py").write_text(
+            (LIB / "devjobs/github_auth.py").read_text() + '\n\n'
             'def github_request(method, path, token):\n'
+            '    import os\n'
             '    assert method == "GET" and token == "test-token"\n'
             '    visibility = os.environ["TEST_VISIBILITY"]\n'
             '    if visibility == "unavailable":\n'
@@ -95,6 +108,8 @@ class MemoryBackup(unittest.TestCase):
 
     def run_backup(self, code=0, **overrides):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("RA_MEMORY", "GIT_"))}
+        env.pop("RA_NAME", None)
+        env.pop("AWS_REGION", None)
         env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                    RA_TRACES=str(self.home / "traces"), RA_TRACE_ID="t_12345678", TEST_VISIBILITY="private")
         env.update(overrides)

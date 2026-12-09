@@ -194,6 +194,10 @@ def check_backup_clone(backup, repo):
 
 
 def check_backup_privacy(repo):
+    from host_config import env_file_defaults
+
+    # The service and sudo install check may lack the host name and AWS region.
+    env_file_defaults()
     from devjobs.github_auth import GitHubAuth, github_request
 
     try:
