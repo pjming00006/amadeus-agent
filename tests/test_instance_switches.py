@@ -1,6 +1,7 @@
 """Per-install policy, legacy channel behavior, and startup gating without live services."""
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -291,6 +292,8 @@ class SwitchPolicyTest(unittest.TestCase):
                      '{"channels": {"slack": true, "slack": false}}'):
             with self.subTest(data=data):
                 self.file.write_text(data)
+                with self.assertRaises(instance_switches.SwitchError):
+                    instance_switches.load_channels()
                 for args in (("channel-start", "slack"), ("channel-start", "telegram"), ("channel-policy",)):
                     code, out, err = self.command(*args)
                     self.assertEqual(code, 1)
@@ -332,6 +335,30 @@ class SwitchPolicyTest(unittest.TestCase):
             self.assertEqual(slack_bridge.main(), 3)
             read.assert_not_called()
             self.assertEqual(action.call_args.args[3], "channel_disabled")
+
+    def test_slack_channel_check_skips_inaccessible_vault_identity(self):
+        vault = {"enabled": True, "repo": "owner/notes", "clone_path": str(self.root / "notes")}
+        self.file.write_text(json.dumps({"channels": {"telegram": False, "slack": True}, "vault": vault}))
+        self.identity.write_text(json.dumps({"repo": vault["repo"], "clone_path": vault["clone_path"]}))
+        lstat = Path.lstat
+
+        def sandbox_lstat(path):
+            if path == self.identity:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return lstat(path)
+
+        umask = os.umask(0o077)
+        self.addCleanup(os.umask, umask)
+        with (mock.patch.object(Path, "lstat", sandbox_lstat),
+              mock.patch.dict(os.environ, {"STATE_DIRECTORY": str(self.root)}),
+              mock.patch.object(slack_bridge, "load_install", side_effect=FileNotFoundError) as load_install,
+              mock.patch.object(slack_bridge, "action") as action):
+            self.assertEqual(slack_bridge.main(), 1)
+            load_install.assert_called_once()
+            self.assertEqual(action.call_args.args[3], "startup_failed")
+            with self.assertRaisesRegex(instance_switches.SwitchError, "vault-identity.json.*Permission denied"):
+                instance_switches.load()
+            self.assertEqual(instance_switches.load_channels(), {"telegram": False, "slack": True})
 
     def test_explicit_slack_fails_for_missing_config_or_credentials(self):
         self.write(slack=True)

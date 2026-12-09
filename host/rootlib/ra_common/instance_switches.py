@@ -79,11 +79,19 @@ def _check_directory(path):
         raise SwitchError(f"{path} must be a root-owned directory with no group or other write access")
 
 
-def load(root=HOST_ROOT):
-    """Return effective policy, including any previously applied vault identity."""
+def _load_config():
     try:
         data = _read(PATH)
         _validate(data or {}, SCHEMA)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SwitchError(f"{PATH}: {exc}") from None
+    return data
+
+
+def load(root=HOST_ROOT):
+    """Return effective policy, including any previously applied vault identity."""
+    data = _load_config()
+    try:
         if data is not None and "vault" in data:
             _validate_vault(data["vault"])
         if data is not None and "memory" in data:
@@ -249,6 +257,11 @@ def channels(policy):
     configured = (policy or {}).get("channels", {})
     telegram = configured.get("telegram", True) and not TELEGRAM_DISABLED.exists()
     return {"telegram": telegram, "slack": configured.get("slack")}
+
+
+def load_channels():
+    """Read channel switches without resolving vault paths or reading the retained identity."""
+    return channels(_load_config())
 
 
 def require_telegram():
