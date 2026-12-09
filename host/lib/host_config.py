@@ -27,6 +27,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 ENV_FILE = pathlib.Path("/etc/remote-agent/env")
@@ -49,13 +51,53 @@ def tf_plugin_cache():
     return str(TF_PLUGIN_CACHE)
 
 
+_turn_settings = ContextVar("turn_settings", default=None)
+
+
+@contextmanager
+def turn_settings():
+    """Keep one generation of each settings source for this logical turn and its attempts."""
+    if _turn_settings.get() is not None:
+        yield
+        return
+    token = _turn_settings.set({})
+    try:
+        load()
+        yield
+    finally:
+        _turn_settings.reset(token)
+
+
+def turn_value(key, read):
+    """Snapshot a settings source, including failures, only inside a turn."""
+    snapshot = _turn_settings.get()
+    if snapshot is None:
+        return read()
+    if key not in snapshot:
+        try:
+            snapshot[key] = (read(), None)
+        except Exception as error:  # noqa: BLE001
+            snapshot[key] = (None, error)
+    value, error = snapshot[key]
+    if error is not None:
+        raise error
+    return value
+
+
 def load(path=None):
     """config.json as a dict ({} when missing or invalid)."""
-    try:
-        v = json.loads(pathlib.Path(path or HOST_CONFIG).read_text())
-        return v if isinstance(v, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    if path is None and _turn_settings.get() is not None:
+        path = os.environ.get("RA_CONFIG")
+    path = pathlib.Path(path or HOST_CONFIG)
+
+    def read():
+        try:
+            v = json.loads(path.read_text())
+            return v if isinstance(v, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    return turn_value(("host_config", path), read)
 
 
 def instance_policy():

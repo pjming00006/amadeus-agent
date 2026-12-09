@@ -16,9 +16,10 @@ import route_dispatch
 from chat import chat_idle, chat_selection, conversations
 from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
+from chat import settings_barrier
 from chat.text_turn import InboundText
 from chat.telegram_format import notice
-from ra_common import Failed, destinations
+from ra_common import Failed
 from tracing import tracing
 from host_config import log  # same directory
 
@@ -68,6 +69,7 @@ class Turn:
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
         self.conv_id = None     # the conversation it runs in: RA_CONV_ID (agent-dev's job origin)
         self.started_at = time.monotonic()  # Bridge.next_message: when its worker took it
+        self.settings_waited = False
         self.exclusive = False  # a read-only turn that runs alone (Bridge.pick)
         self.queue = {}         # Bridge.next_message: queue_ms, slot_wait_ms, concurrency (turn trace event)
         self._plock = threading.Lock()
@@ -210,11 +212,10 @@ def load_route_state(trace_id):
         return None
 
 
-def plan_route(state, profile_id, target, registry, account):
+def plan_route(state, selected, registry, account):
     """Snapshot the fallback IDs for this message."""
+    profile_id = selected.candidate.id
     ids, mode = chat_selection.fallback_ids(state, profile_id, registry, account)
-    selected = job_routes.make_selection("chat", target, "selected", "selected", ordered=True,
-                                         ref=destinations.Ref(profile_id))
     return replace(selected, mode=mode), {"mode": mode, "remaining": ids, "start": profile_id}
 
 
@@ -304,13 +305,18 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         old_profile = chat_selection.profile_id(old, tb.default_agent())
         old_account = tb.chat_account(old)
 
+    # This tap already occupies the ordinary chat lane. Bound the readiness check
+    # before it changes profiles. Once it switches, the retried reply is a regular turn.
+    deadline = None if why else (turn.started_at + settings_barrier.WAIT_SECONDS
+                                 - turn.queue.get("queue_ms", 0) / 1000)
     needs = set(stalled.get("needs") or ())
     selected = registry = None
     skip_reason = "preflight"
     try:
         profiles, registry = chat_selection.catalog()
         selected, = job_routes.chat_candidates([id_], registry, route["mode"])
-        problem = job_routes.problem(selected, agents)
+        timeout = {} if deadline is None else {"login_timeout": max(0.01, deadline - time.monotonic())}
+        problem = job_routes.problem(selected, agents, **timeout)
         if not problem and needs and not needs.issubset(
             tb.agent_features(selected.agent, selected.settings.effective_alias)
         ):
@@ -319,6 +325,12 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         options = named_profiles.launch_args(profiles, selected.destination)
     except (Failed, ValueError) as e:
         problem = str(e)
+    if deadline is not None and time.monotonic() >= deadline:
+        record("error", "timeout")
+        if not turn.aborted:
+            tg.send(chat_id, notice(settings_barrier.unchanged(chat_selection.name(old_profile, registry))),
+                    reply_to=msg.get("message_id"))
+        return
     if problem:
         record("refused", "profile_unavailable")
         limit = {"unavailable": problem, "safe_retry": "provider_preflight", "resets": stalled.get("resets")}

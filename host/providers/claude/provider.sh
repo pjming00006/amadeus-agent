@@ -191,16 +191,24 @@ PY
 
 provider_probe_model() {
   local model=$1 dir out err rc=0 observed
+  local binding=(env -u CLAUDE_CONFIG_DIR)
   local substitution="restricted by your organization.s settings|not in your organization.s allowed models"
   dir=$(account_dir) || return 1
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    [ "$CLAUDE_CONFIG_DIR" = "$dir" ] || return 4
+    binding=(env "CLAUDE_CONFIG_DIR=$dir")
+  else
+    # Personal uses Claude's default layout, including ~/.claude.json.
+    [ "$dir" = "$HOME/$ACCOUNT_DIR" ] || return 4
+  fi
   # 4 = skipped: managed policy (Team/Enterprise) or an unrecognized login. No pinned-CLI flag turns off
   # managed hooks, so the CLI doesn't start; the launch-failure path reports a refused model later.
   claude_probe_is_unmanaged "$dir" /etc/claude-code || return 4
   err=$(mktemp .model-probe.XXXXXX) || return 1
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
-  # Known follow-up: the login and policy are read again at startup, so a login swap or new policy
-  # in the seconds between could still run managed hooks. Rare and owner-triggered.
-  out=$(claude --safe-mode -p "Reply with OK." --model "$model" --output-format stream-json --verbose --max-turns 1 \
+  # Use the config directory checked above even for the default binding. Claude can still reread
+  # its credentials and discover managed settings at startup.
+  out=$("${binding[@]}" claude --safe-mode -p "Reply with OK." --model "$model" --output-format stream-json --verbose --max-turns 1 \
     --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence \
     --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]}' 2>"$err") || rc=$?
   if grep -Eiq "$CLAUDE_MODEL_REFUSAL|$substitution" "$err" ||

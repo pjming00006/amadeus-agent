@@ -491,10 +491,10 @@ class BridgeTest(unittest.TestCase):
         self.pump(lambda: self.agent_log == ["first"])
         self.sqs.send("second")
         self.sqs.send("/new fake work")  # That profile is unknown or retired.
-        self.pump(lambda: any(t.startswith("❌ Nothing changed\nReason: ") for t in self.tg.texts()))
+        self.pump(lambda: "❌ Not changed, still using legacy:fake:main" in self.tg.texts())
         self.pump(lambda: "reply to second" in self.tg.texts())
         self.assertEqual((self.aborted, self.agent_log), ([], ["first", "second"]))
-        self.assertIn("That profile is unknown or retired.", self.tg.texts()[0])
+        self.assertIn("❌ Not changed, still using legacy:fake:main", self.tg.texts())
 
     def test_replayed_new_is_not_revalidated(self):
         # Applied before a restart (the account was usable then); its message never ran.
@@ -570,6 +570,37 @@ class RunAgentTest(unittest.TestCase):
         for k, v in kw.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
+
+    def test_provider_uses_host_settings_captured_before_preflight(self):
+        cfg = self.tmp / "config.json"
+        cfg.write_text('{"settings":{"model":"before"}}')
+        common = support.ROOT / "host/lib/common.sh"
+        (self.tmp / "lib/common.sh").write_text(common.read_text())
+        support.write_provider(self.tmp, "fake", """
+provider_chat() {
+    cat >/dev/null
+    [ -z "${RA_LAUNCH_SETTINGS+x}" ] || return 1
+    jq -nc --arg model "$(setting model default)" '{session_id:"s1",text:$model,error:null}'
+}
+""")
+        read_text = pathlib.Path.read_text
+        reads = []
+
+        def read(path, *args, **kwargs):
+            if path == cfg:
+                reads.append(path)
+            return read_text(path, *args, **kwargs)
+
+        def preflight(*_):
+            cfg.write_text('{"settings":{"model":"after"}}')
+
+        with (patch.object(tb.host_config, "HOST_CONFIG", cfg),
+              patch.object(pathlib.Path, "read_text", read),
+              patch.object(tb.gpu_wake, "before_turn", side_effect=preflight)):
+            self.assertEqual(tb.run_agent("fake", None, "first")[1], "before")
+            self.assertEqual(reads, [cfg])
+            self.assertEqual(tb.run_agent("fake", None, "second")[1], "after")
+            self.assertEqual(reads, [cfg, cfg])
 
     def test_abort_does_not_hang_on_a_detached_descendant(self):
         self.patch(KILL_WAIT=0.3)
