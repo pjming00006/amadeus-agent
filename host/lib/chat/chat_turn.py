@@ -3,11 +3,14 @@ a worker's provider_chat (its whole process group) and throw its result away; co
 for its output and gives up on a killed one. Each worker thread knows its turn (current_turn()),
 so calls that don't pass it along (unattended turns) still trace its queue wait."""
 
+import json
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
 import accounts
@@ -100,6 +103,41 @@ class Turn:
 
 
 RUN_TIMEOUT = 30 * 60
+KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
+
+
+@contextmanager
+def route_diagnostics(env, ordered):
+    """Give an ordered provider a temporary file descriptor for redacted event summaries (JSONL)."""
+    env["RA_ROUTE_TRACE_FD"] = None
+    spool, options = None, {}
+    with ExitStack() as stack:
+        if ordered:
+            if not env["RA_ATTEMPT_ID"]:
+                env["RA_ATTEMPT_ID"] = tracing.new_trace_id()
+            try:
+                spool = stack.enter_context(tempfile.TemporaryFile())
+            except OSError:
+                log("Couldn't open provider route diagnostics")
+            if spool is not None:
+                options["pass_fds"] = (spool.fileno(),)
+                env["RA_ROUTE_TRACE_FD"] = str(spool.fileno())
+        yield spool, options
+
+
+def record_route_timeout(spool, agent, env, timed_out):
+    """Finalize diagnostics from complete redacted rows the adapter flushed before termination."""
+    if not timed_out or spool is None:
+        return
+    try:
+        spool.seek(0)
+        events = [json.loads(line) for line in spool if line.endswith(b"\n")]
+    except (OSError, ValueError):
+        log("Couldn't read provider route diagnostics")
+        return
+    if events:
+        tracing.write_action(agent, "route.provider_timeout", "error", "timeout", env["RA_TRACE_ID"],
+                             attempt_id=env["RA_ATTEMPT_ID"], events=events)
 
 
 def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
@@ -150,8 +188,10 @@ def guard_replay(p, replay_check, turn, kill_wait):
     return (None, "", None), "error", "cancellation_unverified", ""
 
 
-def provider_result(agent, p, out, err, timed_out, timeout):
+def provider_result(agent, p, out, err, timed_out, timeout, turn=None):
     """Translate a completed provider call into its reply and trace outcome."""
+    if turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, out
     if timed_out:
         duration = f"{timeout // 60} min" if timeout >= 60 and timeout % 60 == 0 else f"{timeout:g} s"
         return (None, f"{agent} took longer than {duration} and was stopped.", None), "error", "timeout", out
