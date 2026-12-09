@@ -155,21 +155,45 @@ provider_last_activity() {
 CLAUDE_MODEL_REFUSAL="^(There.s|There is) an issue with the selected model|^Model .+ (is not (available|supported)|is not allowed)|^API Error: (400|403|404) .*([Mm]odel not found|do not have access to (the |this )?model|model_not_found|not_found_error.*model:)"
 
 provider_probe_model() {
-  local model=$1 out rc=0
+  local model=$1 out err rc=0 observed
+  local substitution="restricted by your organization.s settings|not in your organization.s allowed models"
+  err=$(mktemp .model-probe.XXXXXX) || return 1
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
-  out=$(claude -p "Reply only with OK." --model "$model" --output-format json --max-turns 1 \
+  out=$(claude -p "Reply with OK." --model "$model" --output-format stream-json --verbose --max-turns 1 \
     --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence \
-    --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]}' 2>&1) || rc=$?
-  if [ "$rc" = 0 ] && jq -e '.type == "result" and .is_error == false and (.result | test("^\\s*OK\\s*$"))' \
-      >/dev/null 2>&1 <<<"$out"; then
-    return 0
-  fi
-  if jq -e --arg refusal "$CLAUDE_MODEL_REFUSAL" '
-      .is_error == true and any(.result, .errors[]?; type == "string" and test($refusal; "i"))' \
-      >/dev/null 2>&1 <<<"$out" || grep -Eiq "$CLAUDE_MODEL_REFUSAL" <<<"$out"; then
+    --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]}' 2>"$err") || rc=$?
+  if grep -Eiq "$CLAUDE_MODEL_REFUSAL|$substitution" "$err" ||
+      jq -es --arg refusal "$CLAUDE_MODEL_REFUSAL" --arg substitution "$substitution" '
+        any(.[]; (.type == "result" and .is_error == true and
+            any(.result, .errors[]?; type == "string" and test($refusal; "i"))) or
+          (.type == "system" and any(.. | strings; test($substitution; "i"))))' >/dev/null 2>&1 <<<"$out"; then
+    rm -f "$err"
     return 3
   fi
-  return 1
+  rm -f "$err"
+  [ "$rc" = 0 ] || return 1
+  observed=$(jq -esr '
+    select(.[-1].type == "result" and .[-1].subtype == "success" and .[-1].is_error == false)
+    | [.[] | select(.type == "assistant" and .parent_tool_use_id == null and .error == null)
+        | .message.model | select(type == "string" and length > 0 and . != "<synthetic>")]
+    | unique | select(length == 1) | .[0]' 2>/dev/null <<<"$out") || return 1
+  # Family aliases resolve to versioned IDs. Refuse documented substitutions even within a family.
+  case "$model" in
+    best) model=opus ;;
+    opusplan) model=sonnet ;; # This probe runs outside plan mode.
+  esac
+  case "$model" in
+    default) return 0 ;; # Explicitly selects the account's runtime default.
+    sonnet|opus|haiku|fable)
+      [[ "$observed" =~ ^claude-([0-9]+(-[0-9]+)*-)?${model}-[0-9] ]] && return 0 ;;
+    *-latest)
+      [ "$observed" = "$model" ] && return 0
+      if [[ "${observed%-*}" = "${model%-latest}" && "${observed##*-}" =~ ^[0-9]{8}$ ]]; then
+        return 0
+      fi ;;
+    *) [ "$observed" = "$model" ] && return 0 ;;
+  esac
+  return 3
 }
 
 provider_chat() {

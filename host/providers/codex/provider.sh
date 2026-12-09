@@ -187,18 +187,26 @@ CODEX_MODEL_REFUSAL="model_not_found|^The .+ model is not supported when using C
 
 provider_probe_model() {
   local model=$1 out err rc=0
-  err=$(mktemp) || return 1
-  # Keep the selected CODEX_HOME for OAuth, while excluding its MCP and hook configuration.
-  out=$(codex exec --json --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules \
-    --sandbox read-only -c 'approval_policy="never"' -c 'web_search="disabled"' \
-    -c features.shell_tool=false -c features.code_mode=false -c features.apps=false \
-    -c features.multi_agent=false -m "$model" "Reply only with OK." 2>"$err") || rc=$?
+  err=$(mktemp .model-probe.XXXXXX) || return 1
+  # Keep CODEX_HOME for OAuth. Disable the execution environment before inference, including for
+  # tools that the model catalog can still advertise (e.g. apply_patch).
+  out=$(CODEX_EXEC_SERVER_URL=none codex exec --json --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules \
+    --sandbox read-only -c 'approval_policy="never"' -c 'web_search="disabled"' -c project_doc_max_bytes=0 \
+    -c tools.experimental_request_user_input.enabled=false -c tools.update_plan.enabled=false \
+    -c features.shell_tool=false -c features.view_image=false -c features.image_generation=false \
+    -c features.code_mode=false -c features.code_mode_only=false -c features.apps=false -c features.plugins=false \
+    -c features.multi_agent=false -c features.multi_agent_v2=false -c features.memories=false \
+    -c features.sleep_tool=false -c features.standalone_web_search=false \
+    -m "$model" "Reply with OK." 2>"$err") || rc=$?
   local reply
   reply=$(RA_MODEL="$model" codex_parse "" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out")
   rm -f "$err"
-  if [ "$rc" = 0 ] && jq -e '.error == null and (.text | test("^\\s*OK\\s*$"))' >/dev/null <<<"$reply" &&
-      jq -es 'all(.[]; (.type | startswith("item.") | not) or
-        (.item.type == "agent_message" or .item.type == "reasoning"))' >/dev/null <<<"$out"; then
+  if [ "$rc" = 0 ] && jq -e '.error == null' >/dev/null <<<"$reply" &&
+      jq -es '.[-1].type == "turn.completed" and
+        any(.[]; .type == "item.completed" and .item.type == "agent_message") and
+        all(.[]; .type == "thread.started" or .type == "turn.started" or .type == "turn.completed" or
+          ((.type == "item.started" or .type == "item.updated" or .type == "item.completed") and
+           (.item.type == "agent_message" or .item.type == "reasoning")))' >/dev/null <<<"$out"; then
     return 0
   fi
   if jq -e '.model_refused == true' >/dev/null <<<"$reply"; then
