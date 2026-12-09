@@ -392,7 +392,7 @@ class SyncSteps:
                         files=bullets(sync["files"]), merge=sync["merge"], later=later,
                         check=self.merge_check(saved_base),
                         validate=sync.get("check") or "not run", reply=reply or "(nothing)")
-        return self.review_turn("merge", ask, base_ref=saved_base)
+        return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=sync["files"])
 
     def final_check(self):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module

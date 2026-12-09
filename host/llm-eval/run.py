@@ -50,6 +50,8 @@ import evalbox  # noqa: E402  (puts host/lib on sys.path)
 import host_config  # noqa: E402
 import scoring  # noqa: E402
 from chat import gpu_wake  # noqa: E402
+from devjobs.dev_job_pr import SEVERITIES, verdict_block  # noqa: E402
+from devjobs.review_policy import POLICY_PATH, ReviewPolicy  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 CASES = HERE / "cases.json"
@@ -243,23 +245,86 @@ CODING_JUDGE_PROMPT = ("You grade a developer's change for a task in their repo.
                        "does the task (5 = correct, complete, tidy). Answer with the number only.")
 
 
+def gateway_reply(client, alias, messages, max_tokens, trace_id, opener):
+    body = json.dumps({"model": alias, "max_tokens": max_tokens, "messages": messages}).encode()
+    req = urllib.request.Request(client["base_url"].rstrip("/") + "/chat/completions", data=body, headers={
+        "Authorization": f"Bearer {client['api_key']}", "Content-Type": "application/json",
+        client.get("trace_header") or "x-ra-trace-id": trace_id})
+    try:
+        with opener(req, timeout=120) as resp:
+            return json.loads(resp.read())["choices"][0]["message"]["content"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
 def judge(alias, case, reply, opener=urllib.request.urlopen, template=JUDGE_PROMPT):
     """1-5 from a gateway alias, or None. Sends the case prompt and the reply to that alias's model."""
     client = gateway_client()
     if not client or not reply:
         return None
-    body = json.dumps({"model": alias, "max_tokens": 5, "messages": [
-        {"role": "user", "content": template.format(prompt=case["prompt"], reply=reply[:6000])}]}).encode()
-    req = urllib.request.Request(client["base_url"].rstrip("/") + "/chat/completions", data=body, headers={
-        "Authorization": f"Bearer {client['api_key']}", "Content-Type": "application/json",
-        client.get("trace_header") or "x-ra-trace-id": tracing.new_trace_id()})
-    try:
-        with opener(req, timeout=120) as resp:
-            text = json.loads(resp.read())["choices"][0]["message"]["content"]
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return None
+    messages = [{"role": "user", "content": template.format(prompt=case["prompt"], reply=reply[:6000])}]
+    text = gateway_reply(client, alias, messages, 5, tracing.new_trace_id(), opener)
     digits = [ch for ch in str(text) if ch in "12345"]
     return int(digits[0]) if digits else None
+
+
+def review_case(client, alias, policy, rules, case, opener):
+    """Give the reviewer the observed issue and brief context, with the answer fields held back."""
+    task = case.get("task", "")
+    file = case["facts"]["file"]
+    selected = policy.select([file])
+    prompt = (f"Classify this one historical review finding from the evidence supplied. You have no tools in "
+              f"this exercise. Return one finding and include your proposed severity.\n\n"
+              f"Task context: {task or 'No special requirement supplied.'}\n"
+              f"File: {file}, line {case['facts']['line']}\nIssue: {case['issue']}")
+    trace_id = tracing.new_trace_id()
+    reply = gateway_reply(client, alias, [
+        {"role": "system", "content": rules + policy.prompt(selected, task)},
+        {"role": "user", "content": prompt},
+    ], 2048, trace_id, opener)
+    result = verdict_block(reply) if isinstance(reply, str) else None
+    findings = result["findings"] if result else []
+    severity = proposed = None
+    if len(findings) == 1:
+        finding = findings[0]
+        proposed = finding.get("severity")
+        try:
+            severity = policy.grade(finding, task)
+        except ValueError:
+            pass
+    tracing.write_turn(trace_id, "eval", "gateway", "ok" if severity else "error",
+                       reason=None if severity else "invalid_review_eval_reply")
+    return severity, proposed if proposed in SEVERITIES else None
+
+
+def cmd_review(args):
+    client = gateway_client()
+    if not client:
+        print("llm-eval: error: model gateway client is unavailable", file=sys.stderr)
+        return 1
+    repo = pathlib.Path(args.repo)
+    try:
+        policy = ReviewPolicy((repo / POLICY_PATH).read_text())
+        rules = (repo / "host/lib/prompts/review-rules.md").read_text()
+        cases = json.loads((HERE / "review_cases.json").read_text())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"llm-eval: error: {exc}", file=sys.stderr)
+        return 1
+    rules = rules.replace("{BRANCH}", "historical").replace("{REPO}", repo.name).replace("{BASE_REF}", "base")
+    computed_matches = proposed_matches = graded = proposed_count = 0
+    for case in cases:
+        computed, proposed = review_case(client, args.alias, policy, rules, case, urllib.request.urlopen)
+        expected = case["expected"]
+        graded += computed is not None
+        proposed_count += proposed is not None
+        computed_matches += computed == expected
+        proposed_matches += proposed == expected
+        if computed != expected or proposed != expected:
+            print(f"{case['id']} · PR #{case['pr']} · expected {expected} · computed {computed or 'missing'}"
+                  f" · proposed {proposed or 'missing'}")
+    print(f"Computed severity agreement: {computed_matches}/{len(cases)} ({graded} graded)")
+    print(f"Proposed severity agreement: {proposed_matches}/{proposed_count} ({len(cases)} cases)")
+    return int(graded != len(cases))
 
 
 # ---- report --------------------------------------------------------------------------------------
@@ -840,6 +905,9 @@ def main(argv=None):
     r.add_argument("--gateway-traces", help=argparse.SUPPRESS)
     rep = sub.add_parser("report")
     rep.add_argument("run_dir")
+    review = sub.add_parser("review", help="compare reviewer grades with historical labels")
+    review.add_argument("--alias", required=True, help="model gateway alias")
+    review.add_argument("--repo", default=str(evalbox.REPO), help="checkout with the review policy and prompt")
     lg = sub.add_parser("login")
     lg.add_argument("agent")
     try:
@@ -849,7 +917,7 @@ def main(argv=None):
             detached_trace("queue", "refused", "invalid_arguments")
         raise
     return {"check": cmd_check, "run": cmd_run, "report": cmd_report, "login": cmd_login, "list": cmd_list,
-            "verify": cmd_verify, "start-detached": cmd_start_detached}[args.cmd](args)
+            "verify": cmd_verify, "start-detached": cmd_start_detached, "review": cmd_review}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -95,3 +95,62 @@ to keep is a functional bug. Apply the same bar to tests for those requirements.
 - **Followup** · A rare S3 conditional-write conflict leaves a CI completion receipt missing until
   someone requests webhook redelivery.
   [PR #206](https://github.com/pjming00006/remote-agent/pull/206)
+
+## How the runner computes severity
+
+The runner reads this policy from the review base and selects area rules using the changed paths.
+The reviewer reports the effect, trigger and any special policy case. The runner looks up the
+severity, applies any minimum, and uses the result for approval. Put `Review: strict rare cases` on
+its own line in a brief to grade all rare triggers as normal. A requirement for a particular rare
+condition applies to that finding alone.
+
+```json review-policy
+{
+  "strict_rare_marker": "Review: strict rare cases",
+  "rules": {
+    "R-OBS-1": {
+      "global": false,
+      "globs": ["host/lib/tracing/**", "host/analytics/**", "host/lib/devjobs/ci_results.py",
+        "host/bin/activity", "host/rootlib/ra_common/activity*", "host/rootlib/ra_common/trace.py",
+        "terraform/modules/wake-bot/activity.tf", "terraform/modules/wake-bot/src/activity*",
+        "terraform/modules/wake-bot/src/github_webhook.py", "host/lib/common.sh",
+        "host/lib/chat/chat_decisions.py", "host/lib/chat/overview.py", "host/lib/gateway/model_gateway.py",
+        "host/bin/agentctl", "host/bin/ra-app", "host/bin/ra-calendar", "host/bin/ra-drive",
+        "host/bin/ra-email", "host/bin/ra-gpu", "host/bin/ra-homeline", "host/bin/ra-mail",
+        "host/bin/ra-repo", "host/bin/ra-routes", "host/bin/ra-sleep", "host/bin/ra-turn",
+        "terraform/modules/wake-bot/src/deploy.py", "terraform/modules/wake-bot/src/email_approval.py",
+        "terraform/modules/wake-bot/src/handler.py", "terraform/modules/wake-bot/src/homeline.py",
+        "terraform/modules/wake-bot/src/repo_create.py", "terraform/modules/wake-bot/src/routes.py",
+        "terraform/modules/wake-bot/src/task_settings.py", "terraform/modules/wake-bot/src/tasks.py"]
+    },
+    "R-CHAT-1": {"global": false, "globs": ["host/lib/chat/**"]},
+    "R-DEV-1": {
+      "global": false,
+      "globs": ["host/lib/devjobs/**", "host/bin/agent-dev", "host/lib/prompts/review-*.md",
+        "host/lib/prompts/dev-job-rules.md"]
+    },
+    "R-LEGACY-1": {"global": true, "globs": ["**"]},
+    "R-API-1": {"global": true, "globs": ["**"]},
+    "R-TEST-1": {"global": true, "globs": ["**"]},
+    "R-STRICT-1": {"global": true, "globs": ["**"]}
+  },
+  "matrix": {
+    "security": {"normal": "blocker", "rare": "blocker"},
+    "duplicate_or_skipped_execution": {"normal": "blocker", "rare": "blocker"},
+    "data": {"normal": "major", "rare": "followup"},
+    "functional": {"normal": "major", "rare": "followup"},
+    "observability": {"normal": "minor", "rare": "followup"},
+    "docs": {"normal": "minor", "rare": "minor"}
+  },
+  "cases": {
+    "money_or_owner_data": {"minimum": "major"},
+    "owner_data_loss": {"minimum": "blocker"},
+    "broken_deploy": {"minimum": "blocker"},
+    "merge_conflict": {"minimum": "blocker"},
+    "wrong_chat": {"trigger": "normal"},
+    "required_record": {"effects": {"observability": "functional"}},
+    "required_behavior": {"trigger": "normal", "effects": {"observability": "functional"}},
+    "required_tests": {"minimum": "major"}
+  }
+}
+```
