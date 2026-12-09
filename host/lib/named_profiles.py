@@ -25,12 +25,14 @@ def route_status(profiles, state):
     if not profiles:
         return []
     lines = [f"Saved profiles: {sum(not p.retired for p in profiles.values())}"]
+    settings = accounts.sandbox_settings()
     for profile in profiles.values():
         refs = agent_profiles.route_references(state, profile.id)
         if profile.retired and refs:
             lines.append(f"⚠️ Retired profile {profile.id}: " + ", ".join(refs))
         elif not profile.retired:
-            lines.append(f"{profile.name} · {profile.id}")
+            sandbox = agent_profiles.sandbox_label(profile.agent, profile.sandbox, settings)
+            lines.append(f"{profile.name} · {profile.id}{sandbox}")
     return lines
 
 
@@ -64,12 +66,18 @@ def launch_args(profiles, destination):
     if destination is None:
         return {}
     id_ = destination.ref.id
+    options = {"destination": destination}
+    if destination.sandbox:
+        # Old gateway Work sessions omit the destination to keep their legacy login directory.
+        options["sandbox"] = destination.sandbox
     if not agent_profiles.PROFILE_ID.fullmatch(id_):
-        return {"destination": destination}
+        return options
     profile = agent_profiles.active(profiles, id_)
-    if (profile.agent, profile.account, profile.alias) != (destination.agent, destination.account, destination.alias):
+    if (profile.agent, profile.account, profile.alias, profile.sandbox) != (
+        destination.agent, destination.account, destination.alias, destination.sandbox
+    ):
         raise Refused("The resolved profile does not match its saved destination.")
-    return {"destination": destination, "execution_defaults": dict(profile.defaults)}
+    return dict(options, execution_defaults=dict(profile.defaults))
 
 
 def available():
@@ -118,7 +126,7 @@ def route_launch(selection):
             raise ValueError("Saved profiles are unavailable.")
         return {}
     if not is_profile(dest.ref.id):
-        return {"destination": dest}
+        return launch_args({}, dest)
     try:
         return launch_args(load(), dest)
     except (Failed, Refused) as e:

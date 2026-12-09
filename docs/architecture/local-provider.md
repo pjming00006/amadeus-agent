@@ -46,7 +46,7 @@ fails with the same words.
 - `local_model_alias`: the gateway alias every turn asks for (default `local-qwen`; `luna` for the comparison).
   It's read per turn, so switching it needs a deploy but no restart; a running conversation continues on the
   new alias.
-- `local_chat_sandbox`: like `codex_chat_sandbox` (default `workspace-write`, with network).
+- `local_chat_sandbox`: deprecated default for profiles with no [sandbox override](../setup/agent-profiles.md#sandbox).
 - `local_turn_timeout_minutes`: a turn running longer is stopped and falls back (default 15).
 - `local_wake_timeout_minutes`: how long to wait for the GPU box to be healthy (default 10).
 - `tool_trace`: shared with codex.

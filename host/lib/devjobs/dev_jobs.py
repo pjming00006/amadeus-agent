@@ -400,7 +400,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                                account=self.account, role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000),
-                               requested_model=state.get("requested_model"))
+                               requested_model=state.get("requested_model"), sandbox=state.get("sandbox"))
 
     def wait_killable(self, p, text=None, limit=None):
         """communicate() in short slices: keeps draining the pipes (a full pipe would hang the process)
@@ -428,6 +428,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent
+        sandbox = accounts.codex_sandbox(agent, self.sandbox, readonly=readonly)
+        state["sandbox"] = sandbox
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
         extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
                      RA_READONLY="1" if readonly else "", RA_REPLY_TEXTS="1" if readonly else "",
@@ -435,6 +437,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
         extra.update(RA_ORDERED_ROUTE="1" if self.ordered_start else None,
                      RA_UNATTENDED_ROUTE="1" if self.ordered_start else None,
+                     RA_CODEX_SANDBOX=sandbox,
                      RA_MODEL=None if readonly else self.model)
         self.last_texts = []
         try:

@@ -6,7 +6,7 @@
 # codex session alive in tmux; reach it with `make attach`.
 #
 # Settings (agent_settings in Terraform):
-#   codex_chat_sandbox  sandbox for Telegram chats: read-only | workspace-write | danger-full-access
+#   codex_chat_sandbox  deprecated default for profiles with no sandbox setting
 #                       (default workspace-write, with network access turned on so the agent can
 #                       git fetch/push with the repos' deploy keys and install packages; it still
 #                       can't write outside the working directory, /tmp, the shared
@@ -227,19 +227,19 @@ provider_chat() {
     esac
   fi
   unset RA_REASONING_EFFORT
-  codex_chat "$(setting codex_chat_sandbox workspace-write)" "$model" "${1:-}" "${effort[@]}"
+  codex_chat "$model" "${1:-}" "${effort[@]}"
 }
 
-# codex_chat SANDBOX MODEL [SESSION [EXEC_OPTION...]]: provider_chat's turn with the sandbox and model ("" =
-# codex's default) given, so the local provider (providers/local/provider.sh) runs the same turn with its own
-# settings and gateway options (EXEC_OPTION: extra `codex exec` options, e.g. -c model_provider=...).
+# codex_chat MODEL SESSION [EXEC_OPTION...]: the shared Codex turn, with optional extra exec flags for gateways.
+# RA_CODEX_SANDBOX is the effective profile level. Direct callers without a route (for example, the eval
+# harness) still use the provider's legacy default. RA_READONLY always takes precedence.
 # Prints the provider_chat JSON line and leaves codex's exit code in CODEX_RC (call it without $(...) to read
 # it). CODEX_TIMEOUT (seconds, optional): codex is stopped after that long (timeout --foreground: it stays in
 # provider_chat's process group, so the bridge's /new still kills it); CODEX_RC is then 124 (or 137 after
 # the KILL). CODEX_TRACE_PROVIDER: the provider name on the tool trace events (default codex).
 codex_chat() {
-  local sandbox=$1 model=$2 session=${3:-}
-  shift 3 2>/dev/null || shift $#
+  local model=$1 session=$2 sandbox
+  shift 2
   CODEX_RC=0
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
@@ -257,6 +257,11 @@ codex_chat() {
       [ -n "$mcp" ] && args+=(-c "mcp_servers.$mcp.enabled=false")
     done < <(codex_mcp_names)
   else
+    sandbox=${RA_CODEX_SANDBOX:-$(setting "${CODEX_TRACE_PROVIDER:-codex}_chat_sandbox" workspace-write)}
+    case "$sandbox" in
+      read-only|workspace-write|danger-full-access) ;;
+      *) sandbox=workspace-write ;;
+    esac
     args+=(--sandbox "$sandbox")
     if [ "$sandbox" = workspace-write ]; then
       args+=(-c sandbox_workspace_write.network_access=true)

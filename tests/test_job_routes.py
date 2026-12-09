@@ -317,7 +317,7 @@ class OwnerCommandTest(RaRoutesBase):
         state = self.rt.load_rules()
         self.assertEqual(state["chain"], ["claude-alt", "deepseek-pro", "codex-main"])
         self.assertEqual(state["rules"]["email"]["ref"], "deepseek-pro")
-        self.assertIn("Fresh email turns: DeepSeek Pro · rank 2 · Fallback: down · ready",
+        self.assertIn("Fresh email turns: DeepSeek Pro · rank 2 · Sandbox: workspace-write · Fallback: down · ready",
                       job_routes.status_lines(state=state, check_login=False))
         for command, value in (("/routes set chain empty", []), ("/routes reset chain", None)):
             (body,), _ = self.command(command)
@@ -618,9 +618,11 @@ class RelayTest(unittest.TestCase):
         with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, *args, **kwargs: agent == "deepseek"):
             email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         lines = tg.texts()[-1].splitlines()
-        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: deepseek-flash · Fallback: down · ready",
+        self.assertEqual(lines[:5], ["🧭 Job routing",
+                                     "Fresh email turns: deepseek-flash · Sandbox: workspace-write · Fallback: down · ready",
                                      "Scheduled tasks: claude-main · Fallback: down · ⚠️ claude-main isn't logged in or ready", "Follow-ups: claude-main · Fallback: down · ⚠️ claude-main isn't logged in or ready",
-                                     "New dev jobs: codex-alt · Fallback: down · ⚠️ codex isn't available on this host"])
+                                     "New dev jobs: codex-alt · Sandbox: workspace-write · Fallback: down · "
+                                     "⚠️ codex isn't available on this host"])
         pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")
         email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=[])
         self.assertTrue(tg.texts()[-1].startswith("❌ Routing rules unreadable"))
@@ -642,7 +644,7 @@ class RelayTest(unittest.TestCase):
         load.assert_called_once()
         lines = tg.texts()[-1].splitlines()
         self.assertIn("Fresh email turns: Research · rank 1 · Fallback: down · ready", lines)
-        self.assertIn("Scheduled tasks: local-luna · rank 2 · Fallback: down · ready", lines)
+        self.assertIn("Scheduled tasks: local-luna · rank 2 · Sandbox: workspace-write · Fallback: down · ready", lines)
         self.assertIn(f"Follow-ups: {retired.id} · rank 3 · Fallback: down · ⚠️ profile isn't available", lines)
         self.assertIn(f"Global chain: 1. Research → 2. local-luna → 3. {retired.id} → 4. claude-main", lines)
         self.assertNotIn("⚠️ Research: unavailable for dev jobs", lines)

@@ -39,7 +39,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -113,6 +113,7 @@ SECRETS_DIR = "/srv/agent/secrets"
 STATE_DIR = os.path.join(SECRETS_DIR, "routes")
 KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
 ENV_FILE = "/etc/remote-agent/env"
+CONFIG_FILE = "/etc/remote-agent/config.json"
 PROVIDERS_DIR = "/opt/remote-agent/providers"  # the deployed bundle (root-owned)
 ROUTES_DIR = routes.ROUTES_DIR
 ROUTES_FILE = routes.ROUTES_FILE
@@ -131,7 +132,7 @@ USAGE = ("usage: ra-routes list | propose KIND PROFILE [down|top|none] | propose
          "propose chain PROFILE …|empty|--reset | --approval < TOKEN | "
          f"profiles [propose …] (KIND: {', '.join(routes.KINDS)})")
 PROFILE_USAGE = ("usage: ra-routes profiles [propose create PROFILE NAME [SETTINGS_JSON] [--model MODEL] | "
-                 "propose model PROFILE MODEL|--clear | "
+                 "propose model PROFILE MODEL|--clear | propose sandbox PROFILE LEVEL|--clear | "
                  "references ID | propose rename PROFILE NAME | propose settings PROFILE SETTINGS_JSON | propose retire PROFILE]")
 # The audit-log events that become activity (activity.from_audit): None for action = the line's own "action"
 # (set / reset).
@@ -372,8 +373,17 @@ def load_profiles():
     return agent_profiles.load(ROUTES_DIR, lambda value: profile_settings().validate(value), owner=os.geteuid())
 
 
-def profile_card(p):
-    return agent_profiles.describe(p, profile_settings().summary)
+def profile_host_settings():
+    try:
+        config = json.loads(files.read_private(CONFIG_FILE, limit=256 * 1024, exact_owner=0))
+    except (OSError, ValueError, Failed):
+        return {}
+    settings = config.get("settings") if isinstance(config, dict) else None
+    return settings if isinstance(settings, dict) else {}
+
+
+def profile_card(p, settings):
+    return agent_profiles.describe(p, profile_settings().summary, settings)
 
 
 def saved_profile_references(id_):
@@ -426,9 +436,11 @@ def profile_list():
     trace("routes.profiles.list")
     profiles = load_profiles()
     state = load_rules()
+    settings = profile_host_settings()
     lines = ["🤖 Profiles"]
     for dest in routing_registry().values():
-        lines.append(f"{dest.label} · {dest.ref.id}" if dest.label != dest.ref.id else dest.ref.id)
+        label = f"{dest.label} · {dest.ref.id}" if dest.label != dest.ref.id else dest.ref.id
+        lines.append(label + agent_profiles.sandbox_label(dest.agent, dest.sandbox, settings))
     for profile in profiles.values():
         if profile.retired:
             lines.append(f"{profile.name} · {profile.id} · Retired")
@@ -497,6 +509,9 @@ def profile_change(op, args, model=None):
         else:
             if op == "rename":
                 changes = {"name": agent_profiles.validate_name(args[1], profiles, id_)}
+            elif op == "sandbox":
+                value = None if args[1] == "--clear" else args[1]
+                changes = {"sandbox": agent_profiles.validate_sandbox(target.agent, value)}
             else:
                 if not agent_profiles.PROFILE_ID.fullmatch(id_):
                     raise Refused("Built-in profiles support renaming. Create a profile to set execution defaults.")
@@ -511,9 +526,11 @@ def profile_change(op, args, model=None):
         raise Refused(str(e)) from None
     refs = retirement_references(after.id) if after.retired else []
     source = {"profile_source": f"{target.label} · {id_}" if target.label != id_ else id_} if op == "create" else {}
-    return {**source, "profile_id": after.id, "profile_before": asdict(before) if before else None,
-            "profile_after": asdict(after), "profile_was": profile_card(baseline) if baseline else "No profile",
-            "profile_new": "Retired" if after.retired else profile_card(after),
+    settings = profile_host_settings()
+    return {**source, "profile_id": after.id, "profile_before": agent_profiles.encode(before) if before else None,
+            "profile_after": agent_profiles.encode(after),
+            "profile_was": profile_card(baseline, settings) if baseline else "No profile",
+            "profile_new": "Retired" if after.retired else profile_card(after, settings),
             "profile_refs": refs[:12], "profile_ref_count": len(refs),
             "profile_ref_hash": approval.request_hash(refs)}
 
@@ -580,7 +597,7 @@ def apply_profile_tap(meta, token):
     if after.retired:
         return "\n".join([f"✅ Profile retired\nProfile: {profile_id}",
                           *reference_summary(profile_id, len(refs), refs[:12])])
-    return f"✅ Profile saved\nProfile: {profile_id} · {profile_card(after)}"
+    return f"✅ Profile saved\nProfile: {profile_id} · {profile_card(after, profile_host_settings())}"
 
 def proposal_refusal():
     """Refused when the caller is part of a turn started by untrusted input (root's turn record) or detached."""
@@ -930,7 +947,7 @@ def run(argv, stdin=None):
             refs = retirement_references(id_)
             print("\n".join([f"Profile: {id_}", f"References: {len(refs)}", *refs]))
             return 0
-        counts = {"create": (2, 3), "rename": (2,), "model": (2,), "settings": (2,), "retire": (1,)}
+        counts = {"create": (2, 3), "rename": (2,), "model": (2,), "sandbox": (2,), "settings": (2,), "retire": (1,)}
         words, model = args[2:], None
         if args[:2] == ["propose", "create"] and len(words) >= 4 and words[-2] == "--model":
             model, words = words[-1], words[:-2]

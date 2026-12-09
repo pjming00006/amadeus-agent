@@ -13,6 +13,9 @@ from ra_common.text import hidden_char
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
 ALIAS = re.compile(r"[A-Za-z0-9_.-]{1,96}")
 NATIVE_MODEL_AGENTS = ("claude", "codex")
+CODEX_AGENTS = ("codex", "deepseek", "local")
+SANDBOX_LEVELS = ("workspace-write", "danger-full-access")
+EFFECTIVE_SANDBOX_LEVELS = (*SANDBOX_LEVELS, "read-only")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 # IDs are shared with the capability catalog. The adapter owns the alias for each model word.
 LOCAL_DESTINATION_IDS = {"qwen": "local-qwen", "luna": "local-luna",
@@ -32,6 +35,29 @@ class Profile:
     defaults: dict
     revision: int = 1
     retired: bool = False
+    sandbox: str | None = None
+
+
+def validate_sandbox(agent, value):
+    if agent not in CODEX_AGENTS:
+        raise ValueError("Sandbox settings are supported for Codex, DeepSeek and local profiles.")
+    if value is not None and value not in SANDBOX_LEVELS:
+        raise ValueError("Use workspace-write or danger-full-access.")
+    return value
+
+
+def effective_sandbox(agent, sandbox, settings, *, readonly=False):
+    if agent not in CODEX_AGENTS:
+        return None
+    if readonly:
+        return "read-only"
+    legacy = settings.get(f"{agent}_chat_sandbox")
+    return sandbox or (legacy if legacy in EFFECTIVE_SANDBOX_LEVELS else "workspace-write")
+
+
+def sandbox_label(agent, sandbox, settings):
+    level = effective_sandbox(agent, sandbox, settings)
+    return f" · Sandbox: {level}" if level else ""
 
 
 def validate_name(value, profiles, id_=None):
@@ -89,7 +115,8 @@ def apply_edit(profiles, before, after):
 
 
 def decode(record, validate_preferences):
-    if not isinstance(record, dict) or record.keys() != Profile.__dataclass_fields__.keys():
+    fields = Profile.__dataclass_fields__.keys()
+    if not isinstance(record, dict) or record.keys() - {"sandbox"} != fields - {"sandbox"}:
         raise ValueError("Invalid profile record.")
     p = Profile(**record)
     if (not isinstance(p.id, str) or not (PROFILE_ID.fullmatch(p.id) or Ref(p.id) in BUILTINS
@@ -105,7 +132,18 @@ def decode(record, validate_preferences):
         hidden_char(c) for c in p.name
     ):
         raise ValueError("Invalid profile name.")
+    if "sandbox" in record:
+        if p.sandbox is None:
+            raise ValueError("Use workspace-write or danger-full-access.")
+        validate_sandbox(p.agent, p.sandbox)
     return replace(p, defaults=validate_defaults(p.defaults, validate_preferences))
+
+
+def encode(profile):
+    record = asdict(profile)
+    if profile.sandbox is None:
+        del record["sandbox"]
+    return record
 
 
 def load(directory, validate_preferences, owner=0):
@@ -132,7 +170,7 @@ def load(directory, validate_preferences, owner=0):
 
 def save(directory, profiles):
     files.ensure_dir(directory, mode=0o755)
-    data = {"v": 1, "profiles": [asdict(profiles[key]) for key in sorted(profiles)]}
+    data = {"v": 1, "profiles": [encode(profiles[key]) for key in sorted(profiles)]}
     files.write_private(os.path.join(directory, FILENAME), json.dumps(data, ensure_ascii=False), mode=0o644)
 
 
@@ -152,9 +190,10 @@ def registry(profiles, destinations, local_provider=None):
     for p in profiles.values():
         ref = destinations.Ref(p.id)
         if ref in result:
-            result[ref] = replace(result[ref], name=p.name)
+            dest = result[ref]
+            result[ref] = replace(dest, name=p.name, sandbox=p.sandbox if dest.agent == p.agent else None)
         elif not p.retired and PROFILE_ID.fullmatch(p.id):
-            result[ref] = destinations.Destination(ref, p.agent, p.account, p.alias, p.name)
+            result[ref] = destinations.Destination(ref, p.agent, p.account, p.alias, p.name, p.sandbox)
     return result
 
 
@@ -179,6 +218,8 @@ def route_references(state, id_):
     return kinds
 
 
-def describe(profile, summarize_defaults):
+def describe(profile, summarize_defaults, settings):
     model = f" · Model: {profile.alias}" if profile.agent in NATIVE_MODEL_AGENTS and profile.alias else ""
-    return f"{profile.name}{model} · {summarize_defaults(profile.defaults)}"
+    sandbox = sandbox_label(profile.agent, profile.sandbox, settings)
+    inherited = " (default)" if sandbox and profile.sandbox is None else ""
+    return f"{profile.name}{model}{sandbox}{inherited} · {summarize_defaults(profile.defaults)}"
