@@ -113,6 +113,7 @@ class FirstRouteTest(JobHarness):
             with self.subTest(safe=safe):
                 job = {"id": "abcdef", "agent": "claude", "account": "main",
                        "route_id": "claude-main", "route_mode": "down",
+                       "trace_id": "t_0123456789abcdef",
                        "route_remaining": ["codex-alt"], "task": "Change", "repo": "r"}
                 runner = dev_jobs.Runner(job, None, None)
                 self.addCleanup(runner.logf.close)

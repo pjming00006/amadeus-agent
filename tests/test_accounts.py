@@ -25,6 +25,7 @@ from support import LIB, ROOT, FakeTelegram
 support.stub_boto3()
 import accounts  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
+from devjobs import pr_sync  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
@@ -509,7 +510,7 @@ class BridgeAccountTest(TempHome):
         cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
         from ra_common import agent_profiles, destinations
         target = destinations.resolve(destinations.Ref("codex-alt"))
-        saved = agent_profiles.new_profile("Work research", target, {}, {})
+        saved = agent_profiles.new_profile("default", target, {}, {})
         env = {"RA_CHAT_ID": "-1007", "RA_USER_ID": "42", "RA_AGENT": "claude", "RA_ACCOUNT": "alt"}
         commands = (
             ["create", "--at", "2026-12-12 09:00", "--summary", "Weekly", "--prompt", "Check"],
@@ -532,6 +533,14 @@ class BridgeAccountTest(TempHome):
                             mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
                         tool.main()
                     self.assertIn("Use --profile NAME_OR_ID", err.getvalue())
+            with mock.patch.object(sys, "argv", ["agent-tasks", *commands[2], "--clear-profile"]):
+                self.assertEqual(tool.main(), 0)
+            self.assertIn("profile_id", calls[-1])
+            self.assertIsNone(calls[-1]["profile_id"])
+            with mock.patch.object(sys, "argv", ["agent-tasks", *commands[2], "--clear-profile",
+                                                 "--profile", "default"]), \
+                    mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                tool.main()
 
     def test_agent_report_shows_the_chats_account(self):
         self.new("/new claude work")
@@ -689,40 +698,73 @@ class DevJobAccountTest(TempHome):
         job, said = self.start_plain()
         self.assertEqual(job["route_id"], "codex-alt")
         self.assertEqual(job["route_remaining"], ["claude-alt", "claude-main"])
-        self.assertIn("on codex (alt)", said)
+        self.assertIn("First profile: codex (alt)", said)
         job, _ = self.start_plain("--profile", "claude-main")
         self.assertEqual(job["profile_id"], "claude-main")
         self.assertEqual(job["route_remaining"], chain[:-1])
 
-    def test_dev_none_reports_start_failure(self):
+    def launch(self, job):
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        runner.base_dev_rules = "rules"
+        with mock.patch.object(runner, "attempt", return_value=("s", "done")):
+            runner.agent_turn(None, "task", self.home, "rules")
+        return job["run_profile_id"]
+
+    def test_dev_none_reports_start_failure_at_launch(self):
         support.write_routes({"dev": {"ref": "codex-alt", "mode": "none"}}, chain=["claude-main"])
         self.addCleanup(support.write_routes, {})
-        with self.assertRaisesRegex(SystemExit, "Fallback is disabled"):
-            self.start_plain()
-        self.assertEqual(dev_jobs.list_jobs(), [])
+        job, _ = self.start_plain()
+        with self.assertRaisesRegex(dev_jobs.JobError, "Fallback is disabled"):
+            self.launch(job)
+        self.assertNotIn("run_profile_id", job)
 
-    def test_dev_order_skips_unavailable_profiles_before_queue(self):
+    def test_dev_order_skips_unavailable_profiles_at_launch(self):
         support.write_routes({}, chain=["deepseek-pro", "codex-alt", "claude-main"])
         self.addCleanup(support.write_routes, {})
         with mock.patch.object(ul, "live_limit", return_value=False):
             job, _ = self.start_plain("--profile", "codex-alt")
-        self.assertEqual((job["profile_id"], job["route_id"]), ("codex-alt", "claude-main"))
-        events = [e for e in support.agent_actions("route.resolve") if e.get("tool") == "agent-dev"][-2:]
+            self.assertEqual(self.launch(job), "claude-main")
+        self.assertEqual((job["profile_id"], job["route_id"]), ("codex-alt", "codex-alt"))
+        self.assertEqual(job["route_remaining"], ["claude-main"])
+        events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("job_id") == job["id"]]
         self.assertEqual([(e["meta"]["candidate"], e["reason"]) for e in events],
                          [("codex-alt", "not_ready"), ("claude-main", None)])
 
-    def test_dev_live_quota_skips_before_signing(self):
+    def test_dev_pin_recovers_while_waiting_for_dependency(self):
         self.logins.add(("codex", "main"))
         support.write_routes({}, chain=["codex-main", "claude-main"])
         self.addCleanup(support.write_routes, {})
-        with mock.patch.object(ul, "live_limit", side_effect=lambda agent, *a: agent == "codex"):
-            job, _ = self.start_plain()
-        self.assertEqual(job["agent"], "claude")
-        self.assertEqual(len(dev_jobs.list_jobs()), 1)
-        self.assertEqual(support.agent_actions("route.resolve")[-2]["reason"], "quota")
+        dependency, _ = self.start_plain()
+        limited = True
+        with mock.patch.object(ul, "live_limit", side_effect=lambda agent, *a: limited and agent == "codex") as quota, \
+                mock.patch.object(pr_sync, "refresh_dependencies"):
+            job, _ = self.start_plain("--after", dependency["id"], "--profile", "codex-main")
+            self.assertEqual((job["route_id"], job["route_remaining"]), ("codex-main", ["claude-main"]))
+            self.assertTrue(job["signed"])
+            self.assertEqual(job["after"], [dependency["id"]])
+            quota.assert_not_called()
+            limited = False
+            self.assertEqual(self.launch(job), "codex-main")
+            quota.assert_called_once()
+
+    def test_dev_worker_skips_a_retired_starting_profile(self):
+        from dataclasses import replace
+        from ra_common import agent_profiles, destinations
+
+        target = destinations.resolve(destinations.Ref("codex-main"))
+        saved = agent_profiles.new_profile("Dev alternate", target, {}, {})
+        support.write_routes({}, chain=["claude-main"])
+        self.addCleanup(support.write_routes, {})
+        with mock.patch.object(self.agent_dev.named_profiles, "load", return_value={saved.id: saved}):
+            job, _ = self.start_plain("--profile", saved.name)
+        with mock.patch.object(self.agent_dev.named_profiles, "load", return_value={saved.id: replace(saved, retired=True)}):
+            self.assertEqual(self.launch(job), "claude-main")
+        events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("job_id") == job["id"]]
+        self.assertEqual((events[0]["meta"]["candidate"], events[0]["reason"]), (saved.id, "unregistered"))
 
     @unittest.skipUnless(shutil.which("jq"), "jq is required for gateway status")
-    def test_dev_skips_unready_gateway_alias_before_signing(self):
+    def test_dev_skips_unready_gateway_alias_at_launch(self):
         support.write_routes({}, chain=["local", "codex-main"])
         self.addCleanup(support.write_routes, {})
         self.logins.add(("codex", "main"))
@@ -752,10 +794,11 @@ class DevJobAccountTest(TempHome):
                         tg = FakeTelegram()
                         tb.email_relay.run_routes_status(tg, {"chat_id": 42}, agents=["local", "codex"])
                         job, _ = self.start_plain()
+                        selected = self.launch(job)
                     readiness = "ready" if expected == "local" else "⚠️ login or gateway isn't ready"
                     self.assertIn(f"New dev jobs: local · rank 1 · Fallback: down · {readiness}",
                                   tg.texts()[-1].splitlines())
-                    self.assertEqual(job["agent"], expected)
+                    self.assertEqual(selected, "local" if expected == "local" else "codex-main")
                     if expected == "codex":
                         skipped, queued = support.agent_actions("route.resolve")[-2:]
                         self.assertEqual((skipped["meta"]["candidate"], skipped["reason"]), ("local", "not_ready"))
@@ -764,14 +807,13 @@ class DevJobAccountTest(TempHome):
     def test_deepseek_never_runs_dev_jobs(self):
         support.write_routes({"dev": {"ref": "deepseek-pro", "mode": "none"}})
         self.addCleanup(support.write_routes, {})
-        with self.assertRaises(SystemExit) as cm:
-            self.start_plain("--profile", "deepseek-pro")
-        self.assertIn("doesn't run dev jobs", str(cm.exception.code))
+        job, _ = self.start_plain("--profile", "deepseek-pro")
+        with self.assertRaisesRegex(dev_jobs.JobError, "doesn't run dev jobs"):
+            self.launch(job)
         support.write_routes({"dev": {"agent": "deepseek", "account": "main", "mode": "none"}})
-        with self.assertRaises(SystemExit) as cm:
-            self.start_plain()
-        self.assertIn("deepseek doesn't run dev jobs", str(cm.exception.code))
-        self.assertEqual(dev_jobs.list_jobs(), [])
+        job, _ = self.start_plain()
+        with self.assertRaisesRegex(dev_jobs.JobError, "doesn't run dev jobs"):
+            self.launch(job)
 
     def test_old_jobs_show_personal(self):
         self.assertIn("Agent: claude (main)", dev_jobs.describe({"id": "abcdef", "status": "done",

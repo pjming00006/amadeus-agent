@@ -28,7 +28,7 @@ defaults to the task of the earlier job on that PR/branch (required when there's
 --after JOB_ID (repeatable) waits for each named job's PR to merge.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
-The job records its route before queuing. Fallback is available before work starts.
+The job records its route before queuing and checks readiness at launch.
 
 A job queued in a Telegram chat turn records that conversation (RA_CONV_ID, RA_AGENT, RA_ACCOUNT:
 job["origin"]); if the job fails, the bridge resumes it for one read-only investigation turn
@@ -46,7 +46,6 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
-from devjobs import dev_job_routing  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
@@ -60,22 +59,6 @@ NO_JOBFAIL = ("error: this turn investigates a failed job: it can't start or can
 def refuse_start(reason, message):
     dj.job_action({}, "start", "refused", reason)
     sys.exit(f"error: {message}")
-
-
-def next_dev_route(candidates):
-    """Find the first ready profile and save the remaining order for launch."""
-    skipped = []
-    for position, sel in enumerate(candidates, 1):
-        why, reason = dev_job_routing.route_problem(sel, dj.RA_ROOT)
-        if not why:
-            job_routes.record(sel, "ok", tool="agent-dev", position=position)
-            return sel, candidates[position:], skipped
-        job_routes.record(sel, "skipped", reason, tool="agent-dev", position=position)
-        skipped.append(f"Skipped {sel.label()} · {why}")
-    job_routes.tracing.write_action("agent-dev", "route.exhausted", "refused", "no_eligible_candidate",
-                                    kind="dev", candidates=len(candidates))
-    why = "Fallback is disabled." if candidates[0].mode == "none" else "Global chain exhausted."
-    refuse_start("route_exhausted", "\n".join([f"{why} Nothing queued.", *skipped]))
 
 
 def cmd_start(a):
@@ -97,7 +80,7 @@ def cmd_start(a):
     except (job_routes.RouteError, named_profiles.Failed) as e:
         job_routes.record(None, "error", "rules_unreadable", tool="agent-dev")
         refuse_start("rules_unreadable", f"the routing rules can't be read ({e}); nothing queued")
-    sel, remaining, skipped = next_dev_route(candidates)
+    sel, *remaining = candidates
     task, title, cont = (a.task or "").strip(), (a.title or "").strip(), None
     if a.continue_ref:
         try:
@@ -130,8 +113,6 @@ def cmd_start(a):
     if after:
         from devjobs import pr_sync
         pr_sync.refresh_dependencies(after, job["trace_id"])
-    for line in skipped:
-        print(line)
     jobs = dj.list_jobs()
     ahead = dj.jobs_ahead(jobs, job_id)  # the running jobs + those before it in the queue order
     start, waits = dj.startable(jobs, leases.mem_available_mb())
@@ -143,7 +124,7 @@ def cmd_start(a):
         if wait:
             where += f" · {wait}" if wait.startswith("Blocked: ") else f"; waits: {wait}"
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
-    print(f"Queued job {job_id}{what} on {sel.label()} ({where}). Progress comes on Telegram. "
+    print(f"Queued job {job_id}{what} ({where}). First profile: {sel.label()}. Progress comes on Telegram. "
           f"/jobs lists jobs, /stopjob {job_id} cancels.")
 
 def main():

@@ -167,17 +167,20 @@ class TaskAttemptTest(unittest.TestCase):
         self.assertIsNone(launch.call_args.kwargs["account"])
         self.assertIn("t1234 uses legacy routing (profile claude-alt)", log.call_args.args[0])
 
-    def test_legacy_agent_only_and_inherited_login_start_at_kind_default(self):
+    def test_legacy_agent_only_and_unverified_or_inherited_login_use_kind_default(self):
         msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
         route = {"rules": {"task": {"ref": "codex-main"}}, "chain": ["claude-alt"]}
         with mock.patch.object(job_routes, "load", return_value=route), \
                 mock.patch.object(accounts, "logged_in", return_value=True), \
-                mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch:
-            for fields in ({}, {"account": "alt", "account_source": "inherited"}):
-                task = {"id": "t1234", "agent": "claude", **fields}
+                mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch, \
+                mock.patch("chat.unattended_turn.log") as log:
+            for fields in ({}, {"account": "alt", "account_source": "inherited"}, {"account": "alt"}):
+                task = {"id": "t1234", "agent": "codex", **fields}
                 bridge.run_task(support.FakeTelegram(), ["claude", "codex"], msg, task)
                 self.assertEqual(launch.call_args.args[0], "codex")
                 self.assertEqual(launch.call_args.kwargs["account"], "main")
+                self.assertEqual("Check whether its old login was intentional." in log.call_args.args[0],
+                                 fields == {"account": "alt"})
 
     def assert_ordered_refusal(self, events, notices):
         self.assertEqual([e.get("action") for e in events[-2:]], ["route.exhausted", "bridge.scheduled"])

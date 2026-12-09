@@ -48,7 +48,7 @@ Rules:
   and create it again correctly.
 - New tasks stay inactive until the owner taps Confirm in Telegram. After creating one, tell them that
   in one line with the next run; don't repeat the other details (the confirmation message shows them).
-- Use `agent-tasks edit ID --profile NAME_OR_ID` to change a task pin, or `--profile default` to clear it.
+- Use `agent-tasks edit ID --profile NAME_OR_ID` to change a task pin, or `--clear-profile` to clear it.
   Use `agent-tasks edit ID` for execution settings and `agent-tasks move ID` for delivery.
   Cancel and recreate the task for changes to its schedule or prompt.
 - A task delivers to the chat it was created in, or the one named with `--chat` (`agent-tasks list` shows `chat`: `private`, the group's title in

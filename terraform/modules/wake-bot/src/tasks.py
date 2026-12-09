@@ -95,7 +95,7 @@ import handler as h
 import email_approval
 import task_preferences
 import task_settings
-from destinations import legacy_task_pin, task_profile_id
+from destinations import legacy_task_account_unverified, legacy_task_pin, task_profile_id
 from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
 from tgfmt import BUTTON, notice, shorten, title_entities
 
@@ -845,6 +845,8 @@ def as_dict(s, t, now=None, inspect_settings=False):
     return {
         **({"preferences": prefs} if prefs else {}),
         **({"legacy_routing": True} if legacy and not is_todo(t) else {}),
+        **({"legacy_account_unverified": True} if legacy and not is_todo(t) and not profile
+           and legacy_task_account_unverified(routing) else {}),
         "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
         "state": "active" if s["State"] == "ENABLED" else "cancelled" if followup else "pending",
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),

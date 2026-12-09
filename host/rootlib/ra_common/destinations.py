@@ -89,14 +89,13 @@ def task_profile_id(value):
 
 
 def legacy_task_pin(task):
-    """Read an older task's pin. Some old records omitted the main account field."""
+    """Keep verified older pins. Explicit main logins omitted the account field."""
     agent = task.get("agent")
     if not isinstance(agent, str) or not agent or agent == "auto":
         return None
     if re.fullmatch(r"p-[0-9a-f]{24}", agent):
         return agent
-    source = task.get("account_source")
-    if source == "inherited" or (source != "explicit" and not task.get("account")):
+    if task.get("account_source") != "explicit":
         return None
     account = task.get("account") or "main"
     if account == "main" and agent in ("local", "deepseek"):
@@ -104,6 +103,10 @@ def legacy_task_pin(task):
     else:
         target = find(agent, account)
     return target.ref.id if target else None
+
+
+def legacy_task_account_unverified(task):
+    return bool(task.get("account") and task.get("account_source") not in ("explicit", "inherited"))
 
 
 def chain_ids(value):
@@ -124,15 +127,14 @@ def chain_argument(words):
 def route_argument(kind, words):
     """Parse a destination with optional legacy login/model shorthand and fallback mode."""
     words = list(words)
-    mode = words.pop() if (len(words) > 1 or kind == CHAT) and words and words[-1] in FALLBACK_MODES else ""
+    mode = words.pop().lower() if (len(words) > 1 or kind == CHAT) and words and words[-1].lower() in FALLBACK_MODES else ""
     if kind == CHAT and mode and not words:
         return "", "", mode
-    if kind != CHAT and 1 <= len(words) <= 2 and ID.fullmatch(words[0]):
-        agent, *binding = words
-        login = binding[0] if binding else ""
+    if kind != CHAT and len(words) == 2 and ID.fullmatch(words[0].lower()):
+        agent, login = (word.lower() for word in words)
         if agent == "deepseek" and login in ("flash", "pro"):
             return f"deepseek-{login}", "", mode
-        if login in ("", "main", "alt"):
+        if login in ("main", "alt"):
             return agent, login, mode
     if kind != CHAT and len(words) == 1 and valid_profile_name(words[0]):
         return words[0], "", mode
