@@ -2,7 +2,7 @@
 """ra-routes: job routing rules, root side (docs/architecture/routing.md, docs/setup/routing.md).
 
   sudo ra-routes list                       the rules: which provider and account runs each kind of background work
-  sudo ra-routes propose KIND DESTINATION [down|top|none]
+  sudo ra-routes propose KIND PROFILE [down|top|none]
                                             ask the owner to set a destination and fallback mode in Telegram
   sudo ra-routes propose chat down|top|none
   sudo ra-routes propose KIND --reset       ask the owner to drop KIND's rule (back to the default behaviour)
@@ -126,11 +126,11 @@ MAX_PER_DAY = 10
 NONCE = re.compile(r"[0-9a-f]{32}")
 KIND_WORDS = {"mail": "an email", "peer_mail": "a correspondent's email", "task": "a scheduled task",
               "followup": "a follow-up", "jobfail": "a failed job's investigation"}
-USAGE = ("usage: ra-routes list | propose KIND DESTINATION [down|top|none] | propose chat down|top|none | propose KIND --reset | "
-         "propose chain ID …|empty|--reset | --approval < TOKEN | "
+USAGE = ("usage: ra-routes list | propose KIND PROFILE [down|top|none] | propose chat down|top|none | propose KIND --reset | "
+         "propose chain PROFILE …|empty|--reset | --approval < TOKEN | "
          f"profiles [propose …] (KIND: {', '.join(routes.KINDS)})")
-PROFILE_USAGE = ("usage: ra-routes profiles [propose create BUILTIN NAME [SETTINGS_JSON] | "
-                 "references ID | propose rename ID NAME | propose settings ID SETTINGS_JSON | propose retire ID]")
+PROFILE_USAGE = ("usage: ra-routes profiles [propose create PROFILE NAME [SETTINGS_JSON] | "
+                 "references ID | propose rename PROFILE NAME | propose settings PROFILE SETTINGS_JSON | propose retire PROFILE]")
 # The audit-log events that become activity (activity.from_audit): None for action = the line's own "action"
 # (set / reset).
 EVENTS = {"proposed": ("request", "proposed", "agent"), "approved": (None, "approved", "owner"),
@@ -228,7 +228,7 @@ def route_target(value):
         if not target:
             raise Refused("This profile is retired or unknown." if profile else "This destination is unavailable.")
         return target
-    return destinations.resolve(ref)
+    return destinations.resolve(ref, routing_registry())
 
 
 def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
@@ -247,7 +247,7 @@ def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
         if any(ref not in registry for ref in refs):
             registry = routing_registry()
         if account or any(ref not in registry for ref in refs):
-            raise Refused("use known destination IDs in the chain")
+            raise Refused("use known profile IDs in the chain")
         return
     if kind == destinations.CHAT:
         if agent or account or not mode:
@@ -257,6 +257,8 @@ def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
     agent = agent.lower()
     if dest is None:
         dest = route_target(agent)
+    if dest is None and not account and resolve_names:
+        raise Refused("That profile is unknown or retired. Use /profiles.")
     if kind == "dev" and dest and dest.alias:
         raise Refused("Model aliases aren't supported for dev jobs.")
     if dest and account and not (agent == dest.agent and dest.account is None and account == routes.DEFAULT_ACCOUNT):
@@ -271,6 +273,16 @@ def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
 def split_chain(argument):
     try:
         return destinations.chain_ids(argument.split(",") if argument else [])
+    except ValueError as e:
+        raise Refused(str(e)) from None
+
+
+def resolve_chain(argument, registry):
+    if not argument:
+        return argument
+    ids = [agent_profiles.resolve_name(registry, word).ref.id for word in argument.split(",")]
+    try:
+        return ",".join(destinations.chain_ids(ids))
     except ValueError as e:
         raise Refused(str(e)) from None
 
@@ -291,13 +303,14 @@ def status_lines(state):
         rule = rules.get(kind)
         mode = (rule or {}).get("mode", "down")
         out.append(f"{routes.LABELS[kind]}: {routes.rule_text(rule, registry)} · Fallback: {mode}")
-    fallback = routes.chat_fallback_text(state)
-    out.append(f"Telegram chats: selected conversation · Fallback: {fallback}")
+    out.append(f"Telegram chats: current profile · Fallback: {routes.chat_fallback_text(state)}")
     return out
 
 
 def apply_change(op, kind, agent, account, at, by, via, mode=""):
     """Apply the already authorized change with the lock held."""
+    if kind == destinations.CHAIN and op == "set" and via == "command":
+        agent = resolve_chain(agent, routing_registry())
     dest = check_change(op, kind, agent, account, mode, resolve_names=not via.startswith("proposal:"))
     state = load_rules()
     if kind == destinations.CHAIN:
@@ -411,46 +424,48 @@ def profile_list():
     trace("routes.profiles.list")
     profiles = load_profiles()
     state = load_rules()
-    lines = ["🤖 Agent profiles"]
+    lines = ["🤖 Profiles"]
+    for dest in routing_registry().values():
+        lines.append(f"{dest.label} · {dest.ref.id}" if dest.label != dest.ref.id else dest.ref.id)
     for profile in profiles.values():
-        refs = agent_profiles.route_references(state, profile.id)
-        status = " · Retired" if profile.retired else ""
-        lines.append(f"{profile.id}{status} · {profile_card(profile)}")
-        if refs:
-            lines.append("  Used by: " + ", ".join(refs))
-    return "\n".join(lines if profiles else [*lines, "No saved profiles."])
+        if profile.retired:
+            lines.append(f"{profile.name} · {profile.id} · Retired")
+        if refs := agent_profiles.route_references(state, profile.id):
+            lines.append(f"  {profile.id} used by " + ", ".join(refs))
+    return "\n".join(lines)
 
 
 def profile_change(op, args):
     """Build a before/after proposal under the root routing lock."""
     destinations, preferences = profile_modules()
     profiles = load_profiles()
-    before = None
+    registry = agent_profiles.registry(profiles, destinations, provider_text("local"))
+    target = agent_profiles.resolve_name(registry, args[0])
+    id_ = target.ref.id
+    before = profiles.get(id_)
+    baseline = before or agent_profiles.Profile(id_, target.label, target.agent, target.account, target.alias, {},
+                                                revision=0)
     try:
         if op == "create":
-            ref, name, *value = args
-            target = agent_profiles.builtins(destinations, provider_text("local")).get(destinations.Ref(ref))
-            if target is None:
-                raise Refused("Use a built-in destination ID.")
-            if target.account is None and target.alias is None:
-                raise Refused("Choose a destination with an exact gateway model alias.")
+            name, *value = args[1:]
             defaults = parse_profile_defaults(value[0] if value else "{}", preferences)
-            after = agent_profiles.new_profile(agent_profiles.validate_name(name), target, defaults, profiles)
+            after = agent_profiles.new_profile(agent_profiles.validate_name(name, profiles), target, defaults, profiles)
+            before, baseline = None, None
         else:
-            id_, *value = args
-            before = agent_profiles.active(profiles, id_)
             if op == "rename":
-                changes = {"name": agent_profiles.validate_name(value[0])}
-            elif op == "settings":
-                changes = {"defaults": parse_profile_defaults(value[0], preferences)}
+                changes = {"name": agent_profiles.validate_name(args[1], profiles, id_)}
             else:
-                changes = {"retired": True}
-            after = agent_profiles.prepare_edit(before, **changes)
+                if not agent_profiles.PROFILE_ID.fullmatch(id_):
+                    raise Refused("Built-in profiles support renaming. Create a profile to set execution defaults.")
+                changes = ({"defaults": parse_profile_defaults(args[1], preferences)} if op == "settings"
+                           else {"retired": True})
+            after = agent_profiles.prepare_edit(baseline, **changes)
     except ValueError as e:
         raise Refused(str(e)) from None
     refs = retirement_references(after.id) if after.retired else []
-    return {"profile_id": after.id, "profile_before": asdict(before) if before else None,
-            "profile_after": asdict(after), "profile_was": profile_card(before) if before else "No profile",
+    source = {"profile_source": f"{target.label} · {id_}" if target.label != id_ else id_} if op == "create" else {}
+    return {**source, "profile_id": after.id, "profile_before": asdict(before) if before else None,
+            "profile_after": asdict(after), "profile_was": profile_card(baseline) if baseline else "No profile",
             "profile_new": "Retired" if after.retired else profile_card(after),
             "profile_refs": refs[:12], "profile_ref_count": len(refs),
             "profile_ref_hash": approval.request_hash(refs)}
@@ -476,6 +491,7 @@ def profile_preview(meta, h):
     return "\n".join([
         f"🤖 Change agent profile? (request {meta['id']})",
         f"Profile: {meta['profile_id']}",
+        *([f"Based on: {meta['profile_source']}"] if "profile_source" in meta else []),
         f"Now: {meta['profile_was']}",
         f"New: {meta['profile_new']}",
         *references,
@@ -497,7 +513,10 @@ def apply_profile_tap(meta, token):
     before = meta["profile_before"]
     before = agent_profiles.decode(before, preferences.validate) if before else None
     after = agent_profiles.decode(meta["profile_after"], preferences.validate)
-    profiles = agent_profiles.apply_edit(load_profiles(), before, after)
+    try:
+        profiles = agent_profiles.apply_edit(load_profiles(), before, after)
+    except ValueError as e:
+        raise Refused(str(e)) from None
     refs = retirement_references(after.id) if after.retired else []
     if after.retired:
         unchanged = (approval.request_hash(refs) == meta["profile_ref_hash"] if "profile_ref_hash" in meta
@@ -572,8 +591,9 @@ def render_preview(meta, h):
     extra = []
     if meta["kind"] == destinations.CHAIN:
         legacy = meta["v"] < 3
-        previous = routes.chain_text(meta["before_chain"], legacy_preview=legacy)
-        new = routes.chain_text(split_chain(meta["agent"]) if meta["op"] == "set" else None, legacy_preview=legacy)
+        previous = meta.get("before_chain_label") or routes.chain_text(meta["before_chain"], legacy_preview=legacy)
+        new = meta.get("new_chain_label") or routes.chain_text(
+            split_chain(meta["agent"]) if meta["op"] == "set" else None, legacy_preview=legacy)
     elif meta["kind"] == destinations.CHAT:
         previous, new = meta["was"], meta.get("mode") or "down"
     else:
@@ -611,16 +631,19 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
-def propose(op, kind, agent, account, now, profile_args=(), mode=""):
+def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_request=None):
     """Freeze a proposal and show it to the owner in Telegram. -> the request id."""
     trace("routes.propose", kind=kind if kind in (*routes.RULE_KINDS, "all", destinations.CHAIN, "profile") else None,
           op=op)
-    proposal_refusal()
-    dest = check_change(op, kind, agent, account, mode) if kind != "profile" else None
+    if owner_request is None:
+        proposal_refusal()
     if kind == "all":
         raise Refused("propose one kind at a time")
-    chat = approval.request_chat()
+    chat = approval.request_chat() if owner_request is None else None
     with lock():
+        if kind == destinations.CHAIN and op == "set":
+            agent = resolve_chain(agent, routing_registry())
+        dest = check_change(op, kind, agent, account, mode) if kind != "profile" else None
         housekeeping(now)
         if len(pending_requests()) >= MAX_PENDING:
             raise Refused(f"{MAX_PENDING} routing proposals are already waiting for the owner")
@@ -629,7 +652,7 @@ def propose(op, kind, agent, account, now, profile_args=(), mode=""):
         else:
             state = load_rules()
             current = state["rules"].get(kind)
-            was = (current or {}).get("mode", "down") if kind == destinations.CHAT else routes.rule_text(current)
+            was = (current or {}).get("mode", "down") if kind == destinations.CHAT else routes.rule_text(current, routing_registry())
             if dest:
                 agent, account = dest.ref.id, ""
             change = {"agent": agent if op == "set" else "", "account": account if op == "set" else "", "was": was}
@@ -637,10 +660,13 @@ def propose(op, kind, agent, account, now, profile_args=(), mode=""):
                 change["mode"] = mode
             if kind == destinations.CHAIN:
                 change["before_chain"] = state.get("chain")
+                registry = routing_registry()
+                change["before_chain_label"] = routes.chain_text(state.get("chain"), registry)
+                change["new_chain_label"] = routes.chain_text(split_chain(agent) if op == "set" else None, registry)
             elif op == "set" and agent_profiles.PROFILE_ID.fullmatch(agent):
                 profile = agent_profiles.active(load_profiles(), agent)
                 change["profile_route_label"] = f"{profile.name} · {profile.id}"
-            elif dest and dest.ref not in destinations.BUILTINS:
+            elif dest:
                 change["route_label"] = dest.label
         approval.take_slot(path("proposed.json"), STATE_DIR, now, MAX_PER_DAY, "routing proposals")
         rid = secrets.token_hex(6)
@@ -657,7 +683,8 @@ def propose(op, kind, agent, account, now, profile_args=(), mode=""):
     change = {"profile_id": meta["profile_id"]} if kind == "profile" else change_metadata(meta)
     trace("routes.propose", kind=kind, op=op, request_id=rid, **change)
     try:
-        outcome("proposed", request=rid, action=op, kind=kind, expires=meta["expires"], **change)
+        outcome("proposed", request=rid, action=op, kind=kind, expires=meta["expires"],
+                by_telegram=owner_request, **change)
         invoke_bot({"routes_proposal": approval.with_chat(
             {"id": rid, "hash": h, "text": preview}, chat, trace_id=current_trace_id())})
     except (OSError, Failed, Refused) as e:
@@ -732,10 +759,33 @@ def command_signing_input(t):
 
 COMMAND_SHAPE = {"v": lambda v: v == 1, "act": "routes".__eq__, "op": OPS.__contains__,
                  "kind": (*routes.RULE_KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: isinstance(v, str) and (not v or destinations.valid_profile_name(v)
-                     or len(v) <= 800 and all(routes.AGENT.fullmatch(x) for x in v.split(","))),
+                     or len(v) <= 800 and all(destinations.ID.fullmatch(x.lower()) for x in v.split(","))),
                  "account": lambda v: v in ("", *routes.ACCOUNTS), "n": NONCE.fullmatch,
                  "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
                  "sig": approval.HEX64}
+
+
+def consume_command(token):
+    """Use a signed command nonce once, under the routing lock."""
+    used = read_json(path("nonces.json"), [])
+    used = used if isinstance(used, list) else []
+    if token["n"] in used:
+        raise Refused("This command was used already.")
+    files.write_private(path("nonces.json"), json.dumps((used + [token["n"]])[-200:]))
+
+
+def request_profile(token, now):
+    shape = {k: COMMAND_SHAPE[k] for k in ("v", "n", "iat", "exp", "u", "sig")}
+    shape.update(act="profiles".__eq__, op=("create", "rename").__contains__,
+                 source=destinations.valid_profile_name, name=destinations.valid_profile_name)
+    token = approval.check_signed_command(token, approval.load_approval_key(KEY_FILE, SECRETS_DIR), now,
+                                          shape, destinations.profile_command_input, "/profiles", "/profiles command")
+    with lock():
+        consume_command(token)
+    rid, _ = propose(token["op"], "profile", "", "", now, profile_args=(token["source"], token["name"]),
+                     owner_request=token["u"])
+    trace("routes.profile.command", request_id=rid)
+    return f"⏳ Waiting for approval\nRequest: {rid}"
 
 
 def apply_command(token, now):
@@ -749,13 +799,9 @@ def apply_command(token, now):
     if op == "set" and ((not agent and kind not in (destinations.CHAIN, destinations.CHAT)) or kind == "all"):
         raise Refused("/routes set needs one kind and a profile")
     with lock():
-        used = read_json(path("nonces.json"), [])
-        used = used if isinstance(used, list) else []
-        if token["n"] in used:
-            raise Refused("this /routes command was used already")
         if token["iat"] < load_rules()["changed"]:
             raise Refused("a newer routing change was made since this command; send /routes again")
-        files.write_private(path("nonces.json"), json.dumps((used + [token["n"]])[-200:]))
+        consume_command(token)
         return apply_change(op, kind, agent, account, token["iat"], f"telegram:{token['u']}", "command", token.get("mode", ""))
 
 
@@ -772,7 +818,11 @@ def cmd_approval(stdin):
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
-        if isinstance(token, dict) and "act" in token:
+        if isinstance(token, dict) and token.get("act") == "profiles":
+            verified["kind"] = "profile"
+            trace("routes.profile.command", via="telegram")
+            text = request_profile(token, now)
+        elif isinstance(token, dict) and "act" in token:
             trace("routes.command", via="telegram")
             text = apply_command(token, now)
         else:

@@ -761,7 +761,7 @@ class BridgeCommandTest(LambdaBase):
         got = [(e["action"], e["outcome"], e["request_id"], e["actor"],
                 {k: v for k, v in e["details"].items() if k != "trace_id"}) for e in events]
         self.assertEqual(got, [
-            ("new", "started", None, "owner", {"account": "alt", "args": True, "reply": False}),
+            ("new", "started", None, "owner", {"args": True, "reply": False}),
             ("stopjob", "started", "ab12cd", "owner", {"args": True}),
             ("here", "started", None, "owner", {"with_message": True, "reply": True}),
             ("go", "started", None, "owner", {"pick": "2"}),

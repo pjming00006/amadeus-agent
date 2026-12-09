@@ -78,7 +78,8 @@ class ConversationTestBase(unittest.TestCase):
         return self.seq
 
     def new(self, text="/new"):
-        tb.new_conversation(self.state, "1", text, tb.chat_agents())
+        tb.new_conversation(self.state, "1", text.removeprefix("/new ").strip() if text != "/new"
+                            else tb.chat_selection.profile_id(self.state.get("1")))
 
     def chat(self):
         return self.state["1"]
@@ -122,7 +123,7 @@ class RegistryTest(ConversationTestBase):
         self.assertIn(task_conv, chat["convs"])
         conv = chat["convs"][task_conv]
         self.assertTrue(conv["title"].startswith("⏰ Daily news "))
-        self.assertEqual((conv["agent"], conv["session"]), ("claude", "claude-2"))
+        self.assertEqual((conv["profile_id"], conv["session"]), ("claude-main", "claude-2"))
 
     def test_no_update_task_registers_nothing(self):
         tb.run_agent = lambda *a, **k: ("s", "NO_UPDATE", None)
@@ -150,17 +151,17 @@ class RegistryTest(ConversationTestBase):
         self.say("second topic")
         text = cv.where_report(self.chat(), "UTC", "claude")
         self.assertTrue(text.startswith("💬 Current conversation\nConversation: \"second topic\"\n"), text)
-        self.assertIn("Agent: claude", text)
+        self.assertIn("Profile: claude-main", text)
         self.assertIn("Started: ", text)
         self.assertIn("1 other conversation", text)
 
 
 class SwitchTest(ConversationTestBase):
     def two_conversations(self):
-        """Conversation A (claude), then /new codex -> B. -> A's bot reply id."""
+        """Conversation A (claude), then /new codex-main -> B. -> A's bot reply id."""
         self.say("topic A: gardening")
         a_reply = self.last_reply_id()
-        self.new("/new codex")
+        self.new("/new codex-main")
         self.say("topic B: taxes")
         return a_reply
 
@@ -171,7 +172,7 @@ class SwitchTest(ConversationTestBase):
         notice, answer = self.tg.sent[n], self.tg.sent[n + 1]
         self.assertTrue(notice["text"].startswith("↩️ Switched conversation\nConversation: \"topic A: gardening\"\n"),
                         notice["text"])
-        self.assertIn("\nAgent: claude (main) (was codex (main))\n", notice["text"],
+        self.assertIn("\nProfile: claude-main (was codex-main)\n", notice["text"],
                       "agent change is mentioned")
         self.assertIn("Your previous conversation \"topic B: taxes\" is kept", notice["text"])
         self.assertEqual(notice["buttons"][0][0], "Stay in Previous")
@@ -180,7 +181,7 @@ class SwitchTest(ConversationTestBase):
         self.assertIn("[Replying to the bot's message:]", self.calls[-1][2])
         self.assertEqual(answer["text"], "claude: more on that")
         chat = self.chat()
-        self.assertEqual((chat["agent"], chat["title"]), ("claude", "topic A: gardening"))
+        self.assertEqual((chat["profile_id"], chat["title"]), ("claude-main", "topic A: gardening"))
         self.assertEqual(cv.conv_of(chat, answer["ids"][0]), chat["conv_id"])
         # Replying to B's message goes back.
         b_conv = next(c for c, v in chat["convs"].items() if v.get("title") == "topic B: taxes")
@@ -219,7 +220,7 @@ class SwitchTest(ConversationTestBase):
         tb.chat_agents = lambda: ["codex"]
         self.say("more", reply_to=a_reply)
         self.assertTrue(self.tg.sent[-2]["text"].startswith("↪️ Not switched\nConversation: \"topic A: gardening\"\n"))
-        self.assertIn("Reason: its agent claude isn't available here", self.tg.sent[-2]["text"])
+        self.assertIn("Reason: claude-main is unavailable here", self.tg.sent[-2]["text"])
         self.assertIsNone(self.tg.sent[-2]["buttons"])
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.assertIn("> quoted", self.calls[-1][2])
@@ -234,26 +235,20 @@ class SwitchTest(ConversationTestBase):
         self.assertIn("Reason: it has no session to resume", self.tg.sent[-2]["text"])
         self.assertEqual(self.calls[-1][1], "claude-1")
 
-    def test_resume_error_goes_back_and_runs_in_previous(self):
+    def test_resume_error_does_not_replay_in_previous(self):
         a_reply = self.two_conversations()
         self.gone.add("claude-1")
         self.say("more", reply_to=a_reply)
-        texts = self.tg.texts()
-        self.assertTrue(texts[-3].startswith("↩️ Switched conversation"))
-        self.assertTrue(texts[-2].startswith("↪️ Back to previous conversation\nConversation: \"topic B: taxes\"\n"),
-                        texts[-2])
-        self.assertIn("Reason: \"topic A: gardening\": the claude session can't be resumed", texts[-2])
-        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"), "re-run in B")
-        self.assertEqual(self.chat()["title"], "topic B: taxes")
-        self.assertNotIn("switch", self.chat())
+        self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"))
+        self.assertIn("No conversation found", self.tg.texts()[-1])
 
-    def test_limit_goes_back_and_runs_in_previous(self):
+
+    def test_unverified_quota_does_not_replay_in_previous(self):
         a_reply = self.two_conversations()
         self.limited.add("claude")
         self.say("more", reply_to=a_reply)
-        self.assertIn("claude hit its usage limit", self.tg.texts()[-2])
-        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
-        self.assertEqual(self.tg.texts()[-1], "[codex] codex: more")
+        self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"))
+        self.assertIn("did not confirm a safe retry", self.tg.texts()[-1])
 
 
 class FakeBridgeSQS:
@@ -269,7 +264,7 @@ class BridgeControlsTest(ConversationTestBase):
 
     def setUp(self):
         super().setUp()
-        self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state)
+        self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
         self.addCleanup(setattr, chat_idle, "minutes", chat_idle.minutes)
         chat_idle.minutes = lambda cfg=None: 30
         self.addCleanup(setattr, chat_idle, "nudge_tokens", chat_idle.nudge_tokens)
@@ -288,10 +283,10 @@ class BridgeControlsTest(ConversationTestBase):
             self.bridge.finished(turn, item["body"])
 
     def switched(self):
-        """A, /new codex -> B, then a reply to A that switched (turn not run yet). -> (stay data, turn)."""
+        """A, /new codex-main -> B, then a reply to A that switched (turn not run yet). -> (stay data, turn)."""
         self.say("topic A: gardening")
         a_reply = self.last_reply_id()
-        self.new("/new codex")
+        self.new("/new codex-main")
         self.say("topic B: taxes")
         return a_reply
 
@@ -321,7 +316,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.run_pending()
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"), "re-run in B")
         self.assertIn("> quoted", self.calls[-1][2])
-        self.assertEqual(self.tg.texts()[-1], "[codex] codex: more on that")
+        self.assertEqual(self.tg.texts()[-1], "[codex-main] codex: more on that")
         self.assertEqual(self.chat()["title"], "topic B: taxes")
 
     def test_stale_stay_tap(self):
@@ -348,7 +343,7 @@ class BridgeControlsTest(ConversationTestBase):
     def test_bridge_command_and_button_outcomes_share_queue_trace(self):
         tid = "t_0123456789abcdef"
         with mock.patch.object(tb.tracing, "write_action") as trace:
-            self.dispatch({"text": "/new private first message", "trace_id": tid}, 900)
+            self.dispatch({"text": "/new -- private first message", "trace_id": tid}, 900)
             self.dispatch({"text": "/here", "trace_id": tid}, 901)
             self.dispatch({"command": "go", "token": "a1b2c3d4", "trace_id": tid}, 902)
             self.dispatch({"text": "/chats 15", "trace_id": tid}, 903)
@@ -384,9 +379,10 @@ class BridgeControlsTest(ConversationTestBase):
             with self.subTest(available=available), mock.patch.object(tb.tracing, "write_action") as trace:
                 self.dispatch({"text": "/here compare", "trace_id": tid}, 900)
                 trace.assert_not_called()
-                with mock.patch.object(tb, "chat_agents", return_value=["claude"] if available else ["codex"]):
+                with mock.patch.object(tb, "chat_agents", return_value=["claude"] if available else ["codex"]), \
+                        mock.patch.object(tb.host_config, "chat_fallback", return_value=[]):
                     self.run_pending()
-            expected = ("ok", "turn_handled") if available else ("refused", "agent_unavailable")
+            expected = ("ok", "turn_handled") if available else ("refused", "profile_unavailable")
             self.assertEqual([call.args[1:5] for call in trace.call_args_list if call.args[1] == "bridge.here"],
                              [("bridge.here", *expected, tid)])
         self.assertEqual(len(self.calls), 1)
@@ -417,8 +413,8 @@ class BridgeControlsTest(ConversationTestBase):
         self.work_home(".codex-alt")
         self.say("topic A: gardening")
         a_reply, a_conv = self.last_reply_id(), self.chat()["conv_id"]
-        self.dispatch({"text": "/new codex work hello", "reply_to": self.quote(a_reply)}, 10 ** 6)
-        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: codex (alt)\n"
+        self.dispatch({"text": "/new codex-alt -- hello", "reply_to": self.quote(a_reply)}, 10 ** 6)
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nProfile: codex-alt\n"
                                               "Reply to an old message to go back to it.")
         self.run_pending()
         agent, session, prompt = self.calls[-1]
@@ -426,15 +422,15 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertIn("[Replying to the bot's message:]\n> the A answer\n\nhello", prompt)
         self.assertFalse(any(t.startswith(("↩️", "↪️")) for t in self.tg.texts()), "no switch, no fallback")
         chat = self.chat()
-        self.assertEqual((chat["agent"], chat["account"], chat["title"]), ("codex", "alt", "hello"))
+        self.assertEqual((chat["profile_id"], chat["title"]), ("codex-alt", "hello"))
         self.assertIn(a_conv, chat["convs"])
         self.assertNotIn("carry", chat)
 
     def test_reply_with_bare_new_carries_the_quote_to_the_next_message(self):
         self.say("topic A: gardening")
         a_reply, a_conv = self.last_reply_id(), self.chat()["conv_id"]
-        self.dispatch({"text": "/new codex", "reply_to": self.quote(a_reply)}, 10 ** 6)
-        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: codex (main)\n"
+        self.dispatch({"text": "/new codex-main", "reply_to": self.quote(a_reply)}, 10 ** 6)
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nProfile: codex-main\n"
                                               "The quoted message goes along with your next message.\n"
                                               "Reply to an old message to go back to it.")
         self.assertEqual(self.bridge.pending, {}, "nothing to run yet")
@@ -473,7 +469,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.run_pending()
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.assertIn("[Replying to the bot's message:]\n> the A answer\n\ncompare", self.calls[-1][2])
-        self.assertEqual(self.tg.texts()[n:], ["[codex] codex: compare"], "no switch notice")
+        self.assertEqual(self.tg.texts()[n:], ["[codex-main] codex: compare"], "no switch notice")
         self.assertEqual(self.chat()["title"], "topic B: taxes")
 
     def test_reply_with_bare_here_carries_the_quote_to_the_next_message(self):
@@ -487,7 +483,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.run_pending()
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.assertIn("> the A answer\n\ncompare", self.calls[-1][2])
-        self.assertEqual(self.tg.texts()[n:], ["[codex] codex: compare"], "no switch notice")
+        self.assertEqual(self.tg.texts()[n:], ["[codex-main] codex: compare"], "no switch notice")
         self.dispatch({"text": "more"}, 902)
         self.run_pending()
         self.assertNotIn("Replying to", self.calls[-1][2], "used once")
@@ -507,13 +503,13 @@ class BridgeControlsTest(ConversationTestBase):
 
     def test_chats_lists_and_switches(self):
         self.say("topic A: gardening in a small backyard")
-        self.new("/new codex")
+        self.new("/new codex-main")
         self.say("topic B: taxes")
         self.dispatch({"text": "/chats"}, 10 ** 6)
         sent = self.tg.sent[-1]
         lines = sent["text"].splitlines()
         self.assertEqual(lines[0], "💬 Recent conversations")
-        self.assertTrue(lines[1].startswith("1. topic B: taxes · ") and lines[1].endswith(" · codex ← current"), lines)
+        self.assertTrue(lines[1].startswith("1. topic B: taxes · ") and lines[1].endswith(" · codex-main ← current"), lines)
         self.assertTrue(lines[2].startswith("2. topic A: garden… · "), lines)
         a_id = self.chat()["recent"][1]
         self.assertEqual([b[0] for b in sent["buttons"]], ["1", "2"])
@@ -549,9 +545,9 @@ class BridgeControlsTest(ConversationTestBase):
     def test_new_says_old_is_reachable(self):
         self.say("hello")
         self.dispatch({"text": "/new"}, 10 ** 6)
-        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: claude (main)\nReply to an old message to go back to it.")
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nProfile: claude-main\nReply to an old message to go back to it.")
         self.dispatch({"text": "/new"}, 10 ** 6 + 1)
-        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: claude (main)", "the empty one isn't kept")
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nProfile: claude-main", "the empty one isn't kept")
 
     # --- Part B: idle notice ---
 
@@ -776,8 +772,8 @@ class BridgeControlsTest(ConversationTestBase):
             self.run_pending()
         agent.assert_called_once()
         actions.assert_any_call("bridge", "chat.handoff_summary", "ok", None, trace_id)
-        self.assertEqual((self.chat()["agent"], self.chat()["account"], self.chat()["session"]),
-                         ("claude", "alt", None))
+        self.assertEqual((self.chat()["profile_id"], self.chat()["session"]),
+                         ("claude-alt", None))
         self.assertEqual(cv.conv_of(self.chat(), old_reply), old)
         self.assertEqual(self.chat()["convs"][old]["session"], "claude-1")
         self.assertEqual(tb.load_state()["1"]["previous_summary"], "Open PR #12\nRun the tests next.")
@@ -821,10 +817,10 @@ class BridgeControlsTest(ConversationTestBase):
         t = self.idle_chat()
         self.bridge.idle_tick(t + 31 * 60)
         self.dispatch({"command": "idle_summary", "token": self.idle_token()}, (t + 32 * 60) * 1000)
-        self.dispatch({"text": "/new codex"}, (t + 33 * 60) * 1000)
+        self.dispatch({"text": "/new codex-main"}, (t + 33 * 60) * 1000)
         self.run_pending()
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.chat()["agent"], "codex")
+        self.assertEqual(self.chat()["profile_id"], "codex-main")
 
     def test_summary_tap_becomes_stale_after_an_earlier_message_is_delivered_late(self):
         t = self.idle_chat()
@@ -914,9 +910,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.bridge.idle_tick(t0 + 40 * 60)
         self.dispatch({"command": "idle_new", "token": self.idle_token(), "text": ""}, (t0 + 41 * 60) * 1000)
         chat = self.chat()
-        self.assertTrue(self.tg.texts()[-1].startswith("🆕 New conversation\nAgent: claude (alt)\n"), self.tg.texts()[-1])
+        self.assertTrue(self.tg.texts()[-1].startswith("🆕 New conversation\nProfile: claude-alt\n"), self.tg.texts()[-1])
         self.assertIn("Reply to an old message to go back to it.", self.tg.texts()[-1])
-        self.assertEqual((chat["agent"], chat["account"], chat["session"]), ("claude", "alt", None))
+        self.assertEqual((chat["profile_id"], chat["session"]), ("claude-alt", None))
         self.assertIn(old, chat["convs"], "the old one stays reachable by reply")
         self.assertEqual(self.bridge.pending, {}, "no stray message queued")
 
@@ -976,8 +972,9 @@ class BridgeControlsTest(ConversationTestBase):
     def switched_file_message(self, receive):
         """Reply to A with a file (receive: fake telegram_files.receive_many). -> the turn's Turn."""
         a_reply = self.switched()
-        self.addCleanup(setattr, tb.telegram_files, "receive_many", tb.telegram_files.receive_many)
-        tb.telegram_files.receive_many = receive
+        self.addCleanup(setattr, tb.telegram_files, "save_many", tb.telegram_files.save_many)
+        tb.telegram_files.save_many = receive
+        self.enterContext(mock.patch.object(tb, "agent_features", return_value={"documents"}))
         msg = {"chat_id": 1, "user_id": USER, "text": "see file", "message_id": 77, "file": self.FILE,
                "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
         tb.handle(self.tg, {USER}, self.state, msg, tb.Turn("1", "chat", self.bridge.lock, 500, msg))
@@ -987,9 +984,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"command": "stay", "token": token, "text": ""}, 600)
 
     def test_stay_tapped_while_the_file_downloads_runs_in_previous(self):
-        def receive(tg, msg, files, caption, *a):
+        def receive(tg, msg, files, *a):
             self.tap_stay_now()  # the owner taps while the file downloads
-            return f"[file]\n{caption}", []
+            return [("/tmp/a.pdf", self.FILE)]
 
         self.switched_file_message(receive)
         n = 2  # A and B
@@ -1003,9 +1000,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertNotIn("switch", self.chat())
 
     def test_stay_and_a_file_that_fails(self):
-        def receive_fails_after_tap(tg, msg, files, caption, *a):
+        def receive_fails_after_tap(tg, msg, files, *a):
             self.tap_stay_now()
-            return None, None
+            return []
 
         self.switched_file_message(receive_fails_after_tap)
         n = 2  # A and B; the failed file never runs
@@ -1013,7 +1010,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual((len(self.calls), self.chat()["title"]), (n, "topic B: taxes"))
 
     def test_stay_tapped_after_a_file_failed_goes_back(self):
-        self.switched_file_message(lambda *a: (None, None))
+        self.switched_file_message(lambda *a: [])
         self.assertEqual(self.chat()["title"], "topic A: gardening")
         n = len(self.calls)
         self.tap_stay_now()
@@ -1023,8 +1020,8 @@ class BridgeControlsTest(ConversationTestBase):
 
     def test_here_as_a_file_caption_never_switches(self):
         a_reply = self.switched()
-        self.addCleanup(setattr, tb.telegram_files, "receive_many", tb.telegram_files.receive_many)
-        tb.telegram_files.receive_many = lambda tg, msg, files, caption, *a: (f"[file]\n{caption}", [])
+        self.enterContext(mock.patch.object(tb.telegram_files, "save_many", return_value=[("/tmp/a.pdf", self.FILE)]))
+        self.enterContext(mock.patch.object(tb, "agent_features", return_value={"documents"}))
         self.dispatch({"text": "/here compare", "file": self.FILE,
                        "reply_to": {"from": "bot", "text": "q", "message_id": a_reply}}, 900)
         body = next(iter(self.bridge.pending.values()))["body"]

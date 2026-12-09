@@ -16,22 +16,12 @@ Codex's device login only worked in a private window last time (a window signed 
 account gets in the way); the same trick helps with Claude. Logging in to a alt account doesn't touch
 Remote Control or your main logins.
 
-**Pick per chat from Telegram:** every Telegram chat (your DM with the bot, a group, ...) has its own agent
-*and* account, so one chat can talk to claude/personal while another talks to claude/work.
-`/new codex work`, `/new work`, `/new claude` (words in either order; what you leave out is kept, the
-account falling back to main when the new agent doesn't have it) start a fresh conversation in that chat
-only. It's refused, with the login command, when the alt account isn't set up. `/agent` shows this chat's
-agent and account (▶), whether every agent's accounts are logged in, and what each agent supports.
+Pick a profile with `/new codex-alt` or `/new claude-main`. Use `/profiles` to see its current name.
+`/agent` shows the selected profile's login. `/usage` reports usage for each login.
 
-**What uses which account:**
-
-| Caller | Account |
-|---|---|
-| Telegram chat turns | the chat's account, picked with `/new` and kept until the next `/new`; replies on work are labeled `[claude (alt)]` |
-| Chat fallback | the same account on the fallback provider when it has one, else personal (then without the chat history, and the button says so: "Continue with codex (main)") |
-| Background work | the login of the profile chosen by [job routing](routing.md) |
-| Remote Control (Claude app) | `agent_settings.remote_control_account` (default `main`); `/new` never changes or restarts it |
-| `/agent`, `/usage` | show the account; `/usage` lists each logged-in account |
+Chat fallback uses the offered profile's login and carries history only between matching login bindings.
+Background work uses its own [routing](routing.md). Remote Control keeps
+`agent_settings.remote_control_account` (default `main`).
 
 The work dirs get your non-secret setup as symlinks to the personal one: `CLAUDE.md` / `AGENTS.md`
 (→ `~/agent-memory/INSTRUCTIONS.md`), Claude's `settings.json` (permissions, shared memory folder), skills.

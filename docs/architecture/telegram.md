@@ -77,11 +77,11 @@ flowchart LR
   worker -->|"delete, then provider_chat<br/>(own process group)"| tg
 ```
 
-- `/new [agent] [message]` takes effect at once, even mid-turn: there's one current conversation per chat, so the
+- `/new [PROFILE] [-- message]` takes effect at once, even mid-turn: there's one current conversation per chat, so the
   bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
   sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
-  messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
-  message; the old conversation is parked, reachable by reply) and replies "🆕 New conversation" + "Agent: X"
+  messages and "Continue with" taps from SQS, resets the chat (profile, conversation, history, stalled
+  message; the old conversation is parked, reachable by reply) and replies "🆕 New conversation" + "Profile: X"
   ("Reply to an old message to go back to it." when the old one had anything, "Stopped the unfinished reply."
   if one was killed). A
   message after `/new` becomes the next turn. Sent as a reply, `/new` passes the quote to the new conversation
@@ -93,10 +93,8 @@ flowchart LR
   started is restarted in the new conversation instead of being lost. A killed turn whose output pipes
   stay open (a detached child) is given up on after 10 s, so the worker can't hang. Scheduled task runs aren't conversation and are left alone,
   and background dev jobs run in their own service.
-- `/new <agent> <model>` (a provider with `CHAT_MODELS` in its provider.sh: `/new deepseek flash|pro`) keeps
-  the alias as the conversation's `model` (chat state, parked and restored with the conversation); every turn in
-  it, and the feature check for its files, passes `RA_MODEL` to provider.sh. "Model: …" in the 🆕 notice and
-  `/agent`. Details: [deepseek-provider.md](deepseek-provider.md#per-conversation-model).
+- Each conversation stores its profile ID. The bridge resolves launch settings and file capabilities
+  from the profile before dispatch.
 - `/agent` reads the chat state under the same lock as `/new` and the worker, so it's right straight
   after a `/new`.
 - After each poll the main loop also reads two spools: forwarded email with an owner's note
@@ -153,7 +151,7 @@ flowchart LR
   memory file right before a small edit. The CLIs' own account dirs were already shared by Remote Control,
   bridge turns and dev jobs running side by side; the host's own writes into them are atomic
   (`codex_ensure_rules`: temp file + rename) or install-time only (`mcp_sync`, skills).
-- Commands are deleted on receipt and answered. `/new <message>` instead stays in SQS as the pending turn
+- Commands are deleted on receipt and answered. `/new PROFILE -- message` instead stays in SQS as the pending turn
   for `<message>`; if the bridge restarts before it runs, the `/new` is simply done again.
 
 The bridge keeps each chat's conversations in `~/.local/state/remote-agent/telegram-chats.json` and
@@ -429,7 +427,7 @@ Unknown context skips the nudge. The size nudge counts as the notice for that re
 receives `[Context: ~150K tokens per call]` under the time and chat headers if the previous reply's estimate
 was at least 80,000. The bridge omits this header from fallback history and strips it from echoed replies.
 
-**New Conversation** (`chat:idlenew:<token>`) runs `/new <agent> <account>`. **New + Summary**
+**New Conversation** (`chat:idlenew:<token>`) runs `/new`. **New + Summary**
 (`chat:idlesummary:<token>`) queues one turn in the current session, parks it and starts a conversation on the
 same agent and account. The bridge stores the summary with the new conversation and quotes it as background
 on the first owner turn there. A summary error starts a plain conversation. `bridge.idle_summary` records the
@@ -514,43 +512,9 @@ Telegram-facing module.
 
 ### Usage-limit fallback
 
-With a configured chain, the bridge uses [ordered chat fallback](routing.md#resolution-and-dispatch)
-after a verified rejection. The flow below applies when the chain is unset.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant U as You (Telegram)
-  participant L as Lambda
-  participant Q as SQS
-  participant B as Bridge (host)
-  participant C as claude
-  participant X as codex
-
-  U->>B: message (via Lambda + SQS)
-  B->>C: provider_chat
-  C-->>B: {"error", "limited": true, "resets": "9pm (UTC)"}
-  Note over B: keeps the unanswered message;<br/>chat_fallback codex is logged in?
-  B-->>U: "⏳ Usage limit reached" (Agent: claude, Resets: 9pm (UTC))<br/>[Continue with codex] [Wait]
-  U->>L: taps "Continue with codex" (callback chat:fallback:codex)
-  L->>Q: {"command": "fallback", "agent": "codex"} (allowlisted user only)
-  L-->>U: edits the message: "Continuing with codex…"
-  Q->>B: command
-  B-->>U: "Switched to codex … claude resets 9pm (UTC); /new claude switches back."
-  B->>X: new conversation: earlier messages (labeled context) + the unanswered message
-  X-->>B: reply
-  B-->>U: "[codex] …"
-```
-
-"Wait" is answered by the Lambda alone (nothing queued). Replies from an agent other than
-`agent_provider` are prefixed with `[agent]`. If no fallback is configured or logged in, the limit message
-says so instead of showing buttons.
-The unanswered message is dropped once a later turn succeeds (or on `/new`), so tapping an old "Continue"
-button afterwards only replies that it's out of date: no agent switch, no turn, chat state unchanged.
-A reply that says `"unavailable"` (the agent couldn't reach its model, e.g. `local` with the gateway off) does
-the same handoff at once, without buttons, after one line saying why
-([local-provider.md](local-provider.md#fallback-when-the-model-is-unavailable)).
-
+The bridge uses [chat fallback](routing.md#resolution-and-dispatch) after a verified rejection. The
+Continue button shows the next profile by name and carries its stable ID and stalled-turn token.
+The bridge checks both before replaying. The previous conversation stays reachable by reply.
 
 ### Group conversation cards
 

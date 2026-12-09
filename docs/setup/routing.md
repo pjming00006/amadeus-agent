@@ -6,8 +6,8 @@ with the conversation.
 
 - `/routes` shows the defaults, order and readiness.
 - `/routes set task codex-alt none` sets the task default and stops on a refusal from the start profile.
-- `/routes set email "DeepSeek Pro" top` accepts a profile name. Quote names with spaces.
-- `/routes set chain claude-alt deepseek-flash codex-main` saves the order by profile ID.
+- `/routes set email pro top` uses the name `pro` after you rename a profile.
+- `/routes set chain claude-alt deepseek-flash codex-main` sets the order. Names and IDs work here.
 - `/routes reset KIND` clears a kind default. `/routes reset chain` or `/routes set chain empty` gives
   background work a one-profile chain containing the host default.
 
@@ -21,11 +21,11 @@ and defaults. Auto starts at the top and walks the chain.
 Fallback requires a refusal before any tools ran or output was produced. The owner can set routes directly
 or approve an agent's `sudo ra-routes propose KIND PROFILE [down|top|none]` proposal.
 
-### Telegram chat fallback
+### Chat fallback
 
-Switch the current chat profile with `/new`. Set chat fallback separately with `/routes set chat down|top|none`.
-With an unset chain, chats use `agent_settings.chat_fallback`. An explicitly empty chain gives chats no
-fallback profiles. Parked conversations and resumed email replies use their recorded selection.
+Switch with `/new PROFILE`. Set chat fallback with `/routes set chat down|top|none`. The chat
+uses the global order when configured. With an unset chain, existing install fallback settings supply
+the order. Set an empty chain to give chats no fallback. Parked conversations keep their profile ID.
 
 ### Smoke test after deploy
 

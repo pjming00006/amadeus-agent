@@ -21,11 +21,8 @@ Every caller gets its environment from env() (Python) or `accounts.py env` (shel
 RA_ACCOUNT, RA_ACCOUNT_DIR (provider.sh reads it through common.sh account_dir), RA_PERSONAL_DIR
 (where a work dir links its shared, non-secret setup from) and the CLI's own variable.
 
-Selection: there is no host-wide "active" account. Each Telegram chat picks its own
-(agent, account) with /new (lib/chat/telegram_bridge.py keeps it in the chat state), so two chats can
-use claude-main and claude-alt side by side. A chat turn exports RA_ACCOUNT, and agent-dev /
-agent-tasks run from it default to that account (pick(): falls back to personal when the
-provider doesn't have it). Remote Control (agentctl serve) uses
+Chat profiles select the login for each conversation. Background routing resolves its own profile.
+Remote Control (agentctl serve) uses
 agent_settings.remote_control_account (default main).
 
 Stdlib only; never reads or prints credentials (logged_in() asks provider_status).

@@ -15,7 +15,7 @@ The bridge's functions are reached through `tb` (the bridge module), so tests th
 import job_routes
 import named_profiles
 import task_alerts
-from chat import chat_delivery, task_execution
+from chat import chat_delivery, chat_selection, task_execution
 from chat.chat_reply import SAFE_RETRY_REASONS
 from chat.chat_turn import current_turn
 import task_preferences
@@ -30,7 +30,7 @@ def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None, owne
     """The labeled reply: bold label, an optional note line, the agent's reply. owner, what: chat_delivery.send's
     fallback (owner None: none). -> chat_delivery.Delivery (ids: the sent message ids, chat_id: where)."""
     head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
-    body = reply if profile else tb.labeled(agent, reply, account)
+    body = reply if profile else tb.labeled(chat_selection.name(chat_selection.legacy_id(agent, account)), reply)
     return chat_delivery.send(tg, chat_id, f"{head}\n\n{body}", owner,
                               what or ("task", "?"), check_migration=check_migration, markdown=True, buttons=buttons, **delivery)
 
@@ -43,7 +43,7 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
     here = sent.chat_id == str(key)
     with lock:
         chat = state.setdefault(str(key), {})
-        resumed = tb.conversations.add_turn(chat, cid, session, text, reply, agent, sent.ids if here else [])
+        resumed = tb.conversations.add_turn(chat, cid, session, text, reply, sent.ids if here else [])
         if sent.ids and (not here or not resumed):
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, text,
                                       reply, sent.ids, tb.TIMEZONE)
@@ -74,15 +74,12 @@ def run(tb, tg, agents, msg, run, label, prompt, trace, task, task_kind, state=N
         return run.not_run(tg, chat_id, label, tb.limit_note(selected.label(), limit),
                            *reasons, "The route stopped after dispatch.", trace=trace)
     where = f"Profile: {selected.label()}" if trace.get("outcome") == "error" else f"Ran on {selected.label()}."
-    note = "\n".join((where, *reasons)) if reasons or model or named_profiles.is_profile(selected.candidate.id) else ""
+    note = "\n".join((where, *reasons))
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return
     if execution := trace.get("execution"):
-        alias = execution["model_alias"]
-        destination_note = (f"Destination: {alias}" if alias and not model and execution["account"] is None
-                            and not trace.get("fallback") else None)
-        note = "\n".join(filter(None, (note, destination_note, task_execution.result_line(execution))))
+        note = "\n".join(filter(None, (note, task_execution.result_line(execution))))
     reply_chat, fallback = (run.reply_route(tg, chat_id) if hasattr(run, "reply_route")
                             else (chat_id, msg.get("delivery_fallback")))
     what = getattr(run, "what", (task_kind or "mail", task.get("id")))
@@ -95,9 +92,7 @@ def run(tb, tg, agents, msg, run, label, prompt, trace, task, task_kind, state=N
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
     if session and sent.ids and state is not None:
         with lock:
-            id_ = (trace.get("execution") or {}).get("destination_id")
-            if named_profiles.is_profile(id_):
-                task = dict(task, run_profile_id=id_)
+            task = dict(task, run_profile_id=selected.candidate.id)
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
                                       reply, sent.ids, tb.TIMEZONE, model=model)
             tb.save_state(state)

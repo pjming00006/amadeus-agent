@@ -4,7 +4,7 @@ Job: {JOB}
 Repo: {REPO} (clone: ~/workspace/{REPO})
 Branch: {BRANCH}
 Link: {LINK}
-Agent: {AGENT}
+Profile: {PROFILE}
 Queued: {CREATED} (UTC)
 Failed: {FINISHED} (UTC)
 

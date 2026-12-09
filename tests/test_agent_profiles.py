@@ -1,7 +1,6 @@
 """Exercise named profiles through the existing signed routing approval path."""
 
-from collections import namedtuple
-from importlib.util import find_spec
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,13 +9,10 @@ from unittest import mock
 
 import test_job_routes as routing
 import named_profiles
-from ra_common import Failed, Refused, agent_profiles
+from ra_common import Failed, Refused, agent_profiles, destinations
+from ra_common.destinations import Ref
 
-Ref = namedtuple("Ref", "id")
-Destination = namedtuple("Destination", "ref agent account alias label")
-PRO = Destination(Ref("deepseek-pro"), "deepseek", None, "deepseek-pro", "DeepSeek Pro")
-WORK = Destination(Ref("claude-alt"), "claude", "alt", None, "claude (alt)")
-DESTINATIONS = SimpleNamespace(Ref=Ref, Destination=Destination, BUILTINS={d.ref: d for d in (PRO, WORK)})
+PRO = destinations.BUILTINS[Ref("deepseek-pro")]
 
 
 class AgentProfilesTest(routing.RaRoutesBase):
@@ -26,7 +22,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
         super().setUp()
         # Stub only the predecessor interfaces. The approval token comes from the real wake bot.
         preferences = SimpleNamespace(validate=dict, summary=lambda value: json.dumps(value, sort_keys=True))
-        for name, replacement in {"profile_modules": lambda: (DESTINATIONS, preferences),
+        for name, replacement in {"profile_modules": lambda: (destinations, preferences),
                                   "profile_settings": lambda: preferences}.items():
             patch = mock.patch.object(self.rt, name, replacement)
             patch.start()
@@ -41,24 +37,63 @@ class AgentProfilesTest(routing.RaRoutesBase):
         line = next(line for line in result["text"].splitlines() if line.startswith("Profile: "))
         return line.split()[1]
 
+    def test_owner_chat_can_rename_builtin_after_approval(self):
+        [body], _ = self.command("/profiles rename deepseek-pro Pro")
+        token = body["routes_approval"]
+        self.assertEqual(self.apply(dict(token, name="wrong"))[0], 3)
+        self.assertEqual(self.apply(token)[0], 0)
+        self.assertEqual(self.apply(token)[0], 3)
+        self.assertEqual(self.rt.load_profiles(), {})
+        [tap] = self.tap()
+        self.assertEqual(self.apply(tap["routes_approval"])[0], 0)
+        self.assertEqual(named_profiles.resolve_pin("pRO", self.rt.load_profiles()).ref.id, "deepseek-pro")
+        self.assertEqual(named_profiles.resolve_pin("deepseek-pro", self.rt.load_profiles()).label, "Pro")
+        [chain], _ = self.command("/routes set chain pro claude-main")
+        self.assertEqual(self.apply(chain["routes_approval"])[0], 0)
+        [rule], _ = self.command("/routes set task PRO top")
+        self.assertEqual(self.apply(rule["routes_approval"])[0], 0)
+        self.set_profile("rename", "pro", "Long")
+        self.assertEqual(self.rt.load_rules()["chain"], ["deepseek-pro", "claude-main"])
+        self.assertEqual(self.rules()["task"]["ref"], "deepseek-pro")
+        self.assertIn("Scheduled tasks: Long · Fallback: top", self.run_it("list")[1])
+        self.assertFalse(self.command("/profiles rename Long Other", user="99")[0])
+        self.assertTrue(any(e["action"] == "routes.profile.command" for e in routing.root_actions()))
+
+    def test_old_ambiguous_names_need_the_id(self):
+        a = agent_profiles.new_profile("Duplicate", PRO, {}, {})
+        b = agent_profiles.new_profile("duplicate", PRO, {}, {a.id: a})
+        catalog = {p.id: p for p in (a, b)}
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            named_profiles.resolve_pin("DUPLICATE", catalog)
+        self.assertEqual(named_profiles.resolve_pin(a.id, catalog).ref.id, a.id)
+
+    def test_uniqueness_at_preview_and_at_approval(self):
+        self.assertEqual(self.run_it("profiles", "propose", "create", "claude-alt", "local-luna")[0], 3)
+        self.assertEqual(self.run_it("profiles", "propose", "create", "claude-alt", "two words")[0], 3)
+        self.assertEqual(self.run_it("profiles", "propose", "create", "claude-alt", "Review")[0], 0)
+        [late] = self.tap()
+        self.set_profile("create", "claude-alt", "review")
+        self.assertEqual(self.apply(late["routes_approval"])[0], 3)
+        self.assertEqual(self.run_it("profiles", "propose", "rename", "local", "REVIEW")[0], 3)
+
     def test_independent_profiles_settings_and_rename(self):
-        first = self.set_profile("create", "deepseek-pro", "DeepSeek Pro Max", '{"turn_timeout_seconds": 90}')
-        second = self.set_profile("create", "deepseek-pro", "Ordinary DeepSeek Pro")
+        first = self.set_profile("create", "deepseek-pro", "pro-max", '{"turn_timeout_seconds": 90}')
+        second = self.set_profile("create", "deepseek-pro", "ordinary-pro")
         self.assertNotEqual(first, second)
-        self.assertEqual(self.set_profile("rename", first, "More time"), first)
+        self.assertEqual(self.set_profile("rename", first, "more-time"), first)
         self.assertEqual(self.set_profile("settings", first, '{"turn_timeout_seconds": 45}'), first)
         profiles = self.rt.load_profiles()
         self.assertEqual(profiles[first].revision, 3)
-        registry = agent_profiles.registry(profiles, DESTINATIONS)
-        self.assertEqual(registry[PRO.ref], PRO)
+        registry = agent_profiles.registry(profiles, destinations)
+        self.assertEqual(registry[PRO.ref].ref, PRO.ref)
         a, b = registry[Ref(first)], registry[Ref(second)]
         self.assertEqual((a.agent, a.alias, a.account), (b.agent, b.alias, b.account))
-        self.assertEqual(a.label, "More time")
+        self.assertEqual(a.label, "more-time")
         self.assertEqual(named_profiles.launch_args(profiles, a)["execution_defaults"], {"turn_timeout_seconds": 45})
         self.assertEqual(named_profiles.launch_args(profiles, b)["execution_defaults"], {})
         self.assertEqual(self.rules(), {})
-        self.assertNotIn("main", self.run_it("profiles")[1])
-        self.assertFalse(any("More time" in str(e) for e in routing.root_actions()))
+        self.assertIn("claude-main", self.run_it("profiles")[1])
+        self.assertFalse(any("more-time" in str(e) for e in routing.root_actions()))
         self.assertTrue(any(e.get("action") == "rename" and e.get("outcome") == "done"
                             for e in routing.routes_activity()))
 
@@ -80,7 +115,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.rt.load_profiles(), {})
         text = self.shown[-1]["text"]
-        self.assertIn("claude (alt)", text)
+        self.assertIn("New: Research", text)
         [edited] = self.tap(text=text.replace("Research", "Personal"))
         self.assertEqual(self.apply(edited["routes_approval"])[0], 3)
         self.assertEqual(self.rt.load_profiles(), {})
@@ -93,9 +128,9 @@ class AgentProfilesTest(routing.RaRoutesBase):
 
     def test_stale_proposal_and_referenced_retirement(self):
         id_ = self.set_profile("create", "deepseek-pro", "Pro")
-        self.assertEqual(self.run_it("profiles", "propose", "rename", id_, "Old edit")[0], 0)
+        self.assertEqual(self.run_it("profiles", "propose", "rename", id_, "old-edit")[0], 0)
         [old] = self.tap()
-        self.set_profile("rename", id_, "New name")
+        self.set_profile("rename", id_, "new-name")
         self.assertEqual(self.apply(old["routes_approval"])[0], 3)
         state = {"rules": {"task": {"ref": id_}}, "chain": ["deepseek-pro", id_]}
         with mock.patch.object(self.rt, "load_rules", return_value=state), \
@@ -104,12 +139,12 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertIn("Global chain rank 2", self.shown[-1]["text"])
             self.assertIn("Retired", self.run_it("profiles")[1])
         saved = self.rt.load_profiles()
-        self.assertEqual(saved[id_].name, "New name")
-        self.assertNotIn(Ref(id_), agent_profiles.registry(saved, DESTINATIONS))
+        self.assertEqual(saved[id_].name, "new-name")
+        self.assertNotIn(Ref(id_), agent_profiles.registry(saved, destinations))
         self.assertIn(id_, named_profiles.route_status(saved, state)[-1])
         self.assertEqual(state["rules"]["task"]["ref"], id_)
         with self.assertRaises(Refused):
-            named_profiles.launch_args(saved, PRO._replace(ref=Ref(id_)))
+            named_profiles.launch_args(saved, replace(PRO, ref=Ref(id_)))
 
     def test_retirement_preview_requires_fresh_references(self):
         id_ = self.set_profile("create", "deepseek-pro", "Pro")
@@ -126,7 +161,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertFalse(self.rt.load_profiles()[id_].retired)
 
     def test_large_retirement_preview_shows_count_and_rechecks_hidden_references(self):
-        id_ = self.set_profile("create", "deepseek-pro", "🤖" * 60)
+        id_ = self.set_profile("create", "deepseek-pro", "extra-long-profile-name")
         refs = [f"Conversation {i:08x}" for i in range(800)]
         with mock.patch.object(self.rt, "saved_profile_references", return_value=refs):
             self.assertEqual(self.run_it("profiles", "propose", "retire", id_)[0], 0)
@@ -142,18 +177,14 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertEqual(self.set_profile("retire", id_), id_)
 
     def test_route_proposal_acknowledges_the_profile(self):
-        if find_spec("ra_common.destinations"):
-            from ra_common import destinations
-        else:
-            destinations = DESTINATIONS
         for builtin in ("deepseek-pro", "claude-alt"):
-            id_ = self.set_profile("create", builtin, "Research")
+            id_ = self.set_profile("create", builtin, f"research-{builtin}")
             with mock.patch.object(self.rt, "routing_registry",
                                    side_effect=lambda: agent_profiles.registry(self.rt.load_profiles(), destinations)):
                 code, out, err = self.run_it("propose", "task", id_)
                 self.assertEqual(code, 0, err)
-                self.assertIn(f"Research · {id_}", out)
-                self.assertIn(f"Research · {id_}", self.shown[-1]["text"])
+                self.assertIn(f"research-{builtin} · {id_}", out)
+                self.assertIn(f"research-{builtin} · {id_}", self.shown[-1]["text"])
                 self.assertNotIn("main", out)
                 [tap] = self.tap("d")
                 self.assertEqual(self.apply(tap["routes_approval"])[0], 0)
@@ -166,7 +197,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
         from chat import chat_selection
 
         provider = 'CHAT_MODELS="pro=not=an-alias pro=deepseek-pro-v2 pro=deepseek-pro-v3"'
-        changed = agent_profiles.builtins(DESTINATIONS, provider)
+        changed = agent_profiles.builtins(destinations, provider)
         self.assertEqual(changed[Ref("local-deepseek-pro")].alias, "deepseek-pro-v2")
         with mock.patch.object(chat_selection.accounts, "provider_text", return_value=provider):
             self.assertEqual(chat_selection.models_of("local"), {"pro": "deepseek-pro-v2"})

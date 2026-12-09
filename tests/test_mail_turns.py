@@ -468,7 +468,7 @@ class BridgeTest(Base):
         mail_turns.tick(self.bridge, NOW)
         self.work_once()
         text = self.tg.sent[-1]["text"]
-        self.assertIn("claude (main) hit its usage limit", text)
+        self.assertIn("claude-main hit its usage limit", text)
         self.assertIn("Email: m1, m2", text)
         self.assertIn("~/mail/archive/", text)
         self.assertEqual(support.TASK_EMAILS, emails)
@@ -513,8 +513,8 @@ class BridgeTest(Base):
         call, = self.calls
         self.assertEqual((call["agent"], call["model"]), ("deepseek", "deepseek-pro"))
         parked, = self.bridge.state[OWNER]["convs"].values()
-        self.assertEqual(parked["model"], "deepseek-pro")
-        self.assertIn("Ran on DeepSeek Pro", self.tg.texts()[-1])
+        self.assertEqual(parked["profile_id"], "deepseek-pro")
+        self.assertIn("Ran on deepseek\\-pro", self.tg.texts()[-1])
 
     def test_empty_chain_pins_the_host_alias_on_a_parked_conversation(self):
         self.route_email()
@@ -527,7 +527,7 @@ class BridgeTest(Base):
             self.work_once()
         reply_id = self.tg.sent[-1]["ids"][-1]
         parked, = self.bridge.state[OWNER]["convs"].values()
-        self.assertEqual(parked["model"], "deepseek-pro")
+        self.assertEqual(parked["profile_id"], "deepseek-pro")
         event = support.agent_actions("route.resolve")[-1]
         self.assertEqual((event["meta"]["candidate"], event["meta"]["alias"]), ("deepseek-pro", "deepseek-pro"))
         with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-flash"}):
@@ -550,7 +550,7 @@ class BridgeTest(Base):
             self.work_once()
         self.assertEqual([(c["agent"], c["account"], c["task_kind"]) for c in self.calls],
                          [("deepseek", None, "mail")] * 3 + [("deepseek", None, "peer_mail")])
-        self.assertTrue(all("Ran on DeepSeek Flash" in m["text"] for m in self.tg.sent))
+        self.assertTrue(all("Ran on deepseek\\-flash" in m["text"] for m in self.tg.sent))
         events = [e for e in support.agent_actions("route.resolve") if (e["meta"].get("task_id") or "").startswith("mail-")]
         self.assertEqual([(e["outcome"], e["meta"]["kind"], e["meta"]["agent"], e["meta"]["strict"],
                            e["meta"]["agent_source"]) for e in events[-8:] if e["outcome"] == "ok"], [("ok", "email", "deepseek", True, "route")] * 4)
@@ -567,7 +567,7 @@ class BridgeTest(Base):
         self.assertEqual([c["agent"] for c in self.calls], ["deepseek"], "no other agent ran it")
         text = self.tg.sent[-1]["text"]
         self.assertIn("Reason: Fallback is disabled.", text)
-        self.assertIn("DeepSeek Flash hit its usage limit", text)
+        self.assertIn("deepseek-flash hit its usage limit", text)
 
     def test_a_routed_email_turn_that_cant_run_says_so_and_runs_nothing(self):
         self.route_email("codex", "alt", logged_in=False)
@@ -576,7 +576,7 @@ class BridgeTest(Base):
         self.work_once()
         self.assertEqual(self.calls, [])
         text = self.tg.sent[-1]["text"]
-        self.assertIn("Skipped codex (alt) · codex (alt) isn't logged in or ready", text)
+        self.assertIn("Skipped codex-alt · codex-alt isn't logged in or ready", text)
         self.assertEqual(support.agent_actions("route.resolve")[-1]["reason"], "not_ready")
 
     def test_unreadable_rules_stop_the_turn_visibly(self):

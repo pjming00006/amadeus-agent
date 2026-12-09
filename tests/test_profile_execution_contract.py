@@ -45,11 +45,13 @@ class ProfileContractTest(unittest.TestCase):
         self.assertEqual(gateway.selectable_logins, ())
         self.assertEqual(gateway.observed_model_alias, "deepseek-pro")
 
+        from chat import chat_selection
         with mock.patch.object(named_profiles, "load", return_value=self.catalog), \
                 mock.patch.object(job_routes, "load", return_value=state):
-            lines = named_profiles.chat_options({"profile_id": self.first.id}, ["deepseek"])
-        self.assertIn(f"▶ 2. Pro Max · deepseek · /new {self.first.id}", lines)
-        self.assertIn(f"3. Ordinary Pro · deepseek · /new {self.second.id}", lines)
+            report = chat_selection.agent_report({"profile_id": self.first.id}, ["deepseek"], "claude",
+                                                 checker=lambda *_: True)
+        self.assertIn("▶ Pro Max · Ready", report)
+        self.assertIn("Chat fallback (down): Ordinary Pro → deepseek-flash", report)
 
         state["rules"]["task"]["ref"] = self.second.id
         state["chain"] = ["claude-alt", self.first.id]
@@ -239,9 +241,11 @@ class ProfileDispatchTest(unittest.TestCase):
         profile = agent_profiles.new_profile("Work Research", target, {}, {})
         trace_id = tracing.new_trace_id()
         state, launches, events = {"42": {}}, [], []
-        bridge.conversations.start_new(state["42"], "claude", "alt", profile_id=profile.id,
+        bridge.conversations.start_new(state["42"], profile.id,
                                        history=[{"role": "user", "text": "past work context"}])
-        state["42"]["stalled"] = {"text": "question", "trace_id": trace_id, "agent": "claude"}
+        state["42"]["stalled"] = {"text": "question", "message": "question", "trace_id": trace_id,
+                                  "route": {"offer": "deadbeef", "target": "deepseek-pro", "remaining": [],
+                                            "mode": "top", "reason": "quota"}}
         tg = support.FakeTelegram()
 
         def start(agent, account, session, env, *args, **kwargs):
@@ -254,15 +258,18 @@ class ProfileDispatchTest(unittest.TestCase):
 
         with mock.patch.object(host_config, "load", return_value={"settings": {"deepseek_model_alias": "deepseek-pro"}}), \
                 mock.patch.object(bridge, "save_state"), \
+                mock.patch.object(named_profiles, "load", return_value={profile.id: profile}), \
+                mock.patch.object(bridge.accounts, "logged_in", return_value=True), \
                 mock.patch.object(bridge.accounts, "start_chat", side_effect=start), \
                 mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
                 mock.patch.object(bridge, "collect", side_effect=collect), \
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(bridge.turn_record, "kill_strays"), \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            bridge.switch_agent(tg, state, "42", {"chat_id": 42, "user_id": 42, "agent": "deepseek"}, ["deepseek"])
+            bridge.switch_agent(tg, state, "42", {"chat_id": 42, "user_id": 42, "agent": "deepseek-pro",
+                                               "route_offer": "deadbeef"}, ["deepseek"])
 
-        self.assertIn(f"/new {profile.id} switches back.", tg.texts()[0])
+        self.assertIn("/new Work Research switches back.", tg.texts()[0])
         self.assertNotIn("main", tg.texts()[0])
         launch, = launches
         self.assertEqual(launch[:3], ("deepseek", "main", "deepseek-pro"))
@@ -271,7 +278,7 @@ class ProfileDispatchTest(unittest.TestCase):
         self.assertEqual((attempt["trace_id"], attempt["destination_id"], attempt["account"], attempt["attempt_id"]),
                          (trace_id, "deepseek-pro", None, launch[3]))
         self.assertTrue(attempt["fallback"])
-        self.assertEqual(state["42"]["model"], "deepseek-pro")
+        self.assertEqual(state["42"]["profile_id"], "deepseek-pro")
 
     def test_saved_profiles_dispatch_concurrently_with_one_alias(self):
         from concurrent.futures import ThreadPoolExecutor

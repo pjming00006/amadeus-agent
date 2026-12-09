@@ -16,8 +16,8 @@ COMMAND_DOMAIN = "ra-routes-command/v1"
 KINDS = ("email", "task", "followup", "dev")
 RULE_KINDS = (*KINDS, destinations.CHAT)
 USAGE = ("/routes, /routes set KIND PROFILE [down|top|none], /routes set chat down|top|none, "
-         "/routes reset KIND|chat|all, /routes set chain ID …|empty, /routes reset chain")
-CHAIN_LINE = "IDs: claude-alt, codex-alt, claude-main, deepseek-flash, deepseek-pro, codex-main, local."
+         "/routes reset KIND|chat|all, /routes set chain PROFILE …|empty, /routes reset chain")
+CHAIN_LINE = "Use /profiles to find names and IDs."
 KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs)."
 
 
@@ -47,7 +47,7 @@ def parse(text):
     kind, args = words[1], words[2:]
     try:
         if kind == destinations.CHAIN:
-            return "set", kind, destinations.chain_argument([arg.lower() for arg in args]), "", ""
+            return "set", kind, destinations.chain_argument(args), "", ""
         if kind in RULE_KINDS:
             return "set", kind, *destinations.route_argument(kind, args)
     except ValueError:
@@ -96,3 +96,47 @@ def cmd_routes(text, chat_id, user_id):
     print(f"routes {op} {kind} by {user_id}")
     note = h.queue_for_bridge({"routes_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})
     return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms
+
+
+def cmd_profiles(text, chat_id, user_id):
+    trace_id = activity.new_trace_id()
+
+    def record(outcome, reason=None):
+        activity.record("routes", "profile_request" if words else "profiles", outcome, actor=h.who(user_id),
+                        details={"trace_id": trace_id, "reason": reason})
+
+    try:
+        words = shlex.split(text)[1:]
+    except ValueError:
+        words = ["invalid"]
+    if not is_owner(user_id):
+        record("refused", "not_owner")
+        return h.telegram_reply(chat_id, notice("⛔ Owner only"))
+    body = {"chat_id": chat_id, "user_id": user_id, "text": "", "trace_id": trace_id}
+    if not words:
+        body["profiles_status"] = True
+    elif (len(words) == 3 and words[0] in ("create", "rename")
+          and all(destinations.valid_profile_name(word) for word in words[1:])):
+        key = approval_key()
+        if not key or not str(user_id).isdigit():
+            record("failed", "missing_approval_key")
+            return h.telegram_reply(chat_id, notice("❌ Profile request failed", "Approval is unavailable."))
+        now = int(time.time())
+        token = {"v": 1, "act": "profiles", "op": words[0], "source": words[1], "name": words[2],
+                 "n": secrets.token_hex(16), "iat": now, "exp": now + APPROVAL_TTL, "u": str(user_id)}
+        token["sig"] = hmac.new(key, destinations.profile_command_input(token), hashlib.sha256).hexdigest()
+        body["routes_approval"] = token
+    else:
+        record("refused", "invalid_command")
+        return h.telegram_reply(chat_id, notice("❓ Profile commands", "/profiles",
+                                                "/profiles create PROFILE NAME", "/profiles rename PROFILE NAME"))
+    if not h.CHAT_QUEUE_URL:
+        record("failed", "missing_chat_queue")
+        return h.telegram_reply(chat_id, notice("⚠️ Chat queue unavailable"))
+    try:
+        note = h.queue_for_bridge(body)
+    except Exception:
+        record("failed", "dispatch_failed")
+        raise
+    record("started")
+    return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")
