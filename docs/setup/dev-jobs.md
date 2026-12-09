@@ -7,6 +7,9 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
 
 1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch, runs
    `make validate` locally and commits. The same check is required before each review fix commit.
+   It reads code in a targeted way (search first, then line ranges) and reviews its own diff with the
+   reviewer's rules before handing off, in the first turn and in each fix turn
+   ([why](../architecture/dev-jobs.md#background-dev-jobs)).
 2. The branch is pushed (repo deploy key) and a **GitHub PR** is opened. Its description is the dev agent's
    final reply in four sections, **Why / What / Validation / Deployment** (the last says `/deploy <sha>` vs
    `/deploy <sha> now`, what restarts, and any laptop-only steps). A reply without them is wrapped under What.
