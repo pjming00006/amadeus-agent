@@ -110,6 +110,8 @@ runner, PR sync/validate, the pre-push guard):
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `mcp.start`, `mcp.stop`, `mcp.registration.prune`, `mcp.registration.sync` and `mcp.skill.disable`
   record switch checks, service stops and cleanup of provider accounts and skills;
+  `vault.hook.reconcile` records pre-push guard setup for the configured clone. `vault.skill.disable`
+  records removal of a managed skill when the vault is off. Neither event includes a repository or path.
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `chats.migrated` (tool
   `chat_titles`: the host recorded a group's supergroup migration, meta `old` and `new` chat ids, once per pair); `devchat.set`,

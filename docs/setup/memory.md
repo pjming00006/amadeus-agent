@@ -17,7 +17,7 @@ Details in docs/ARCHITECTURE.md.
 
 What goes in memory: your **preferences and working context** (how you like agents to work, corrections,
 standing decisions, ongoing projects with agents, pointers). Not your knowledge base: diaries, learning and
-reading notes, reflections go in the `my-vault` vault; memory only points to them. `README.md` in the
+reading notes and reflections go where you specify. Memory only points to them. `README.md` in the
 folder (created by the backup if absent, never overwritten) explains the format and how any future agent
 CLI should use the folder.
 

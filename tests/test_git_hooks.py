@@ -240,7 +240,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.hook(repo, ".local").read_text(), "#!/bin/sh\necho b\n")
 
     def test_exempt_repos_get_no_guard(self):
-        for name in ("my-vault", "remote-agent-memory", "notes-repo", "owner-Brain"):
+        for name in ("remote-agent-memory", "notes-repo", "Notes-Repo"):
             with self.subTest(name=name):
                 repo = self.clone(name)
                 r = self.install(repo)
@@ -248,9 +248,9 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse(self.hook(repo).exists())
 
     def test_exempt_repo_loses_an_earlier_guard_and_gets_its_own_hook_back(self):
-        repo = self.clone("my-vault")
+        repo = self.clone("notes-repo")
         self.hook(repo).write_text(LEGACY)
-        self.assertIn("removed from my-vault", self.install(repo).stdout)
+        self.assertIn("removed from notes-repo", self.install(repo).stdout)
         self.assertFalse(self.hook(repo).exists())
         shutil.copy(HOOK, self.hook(repo))
         self.hook(repo, ".local").write_text("#!/bin/sh\necho mine\n")
@@ -264,7 +264,7 @@ class InstallTest(unittest.TestCase):
     def test_exempt_list_covers_every_repo_that_pushes_main(self):
         text = INSTALL.read_text()
         exempt = re.search(r"^EXEMPT=\(([^)]*)\)", text, re.M).group(1).split()
-        self.assertEqual(sorted(exempt), ["my-vault", "notes-repo", "remote-agent-memory"])
+        self.assertEqual(sorted(exempt), ["notes-repo", "remote-agent-memory"])
         # memory-backup.sh pushes the backup clone's main
         backup = (ROOT / "host/lib/memory-backup.sh").read_text()
         self.assertIn("workspace/remote-agent-memory", backup)
@@ -280,21 +280,21 @@ class InstallTest(unittest.TestCase):
 class AgentctlTest(unittest.TestCase):
     def test_clone_installs_the_guard_before_allowing_the_repo(self):
         body = (ROOT / "host/bin/agentctl").read_text().split("cmd_clone() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertTrue(body.rstrip().endswith('install_pre_push "$1"\n  github_repo_allow "$1"'))
+        self.assertTrue(body.rstrip().endswith('install_pre_push "$1" "$dest" || return 1\n  github_repo_allow "$1"'))
         install = (ROOT / "host/bin/agentctl").read_text().split("cmd_install() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("\n  ensure_git_hooks\n", install)
+        self.assertIn("\n  ensure_git_hooks || return 1\n", install)
 
     def test_install_reapplies_to_every_listed_clone(self):
         with tempfile.TemporaryDirectory() as d:
             home = pathlib.Path(d, "home")
             ws = home / "workspace"
             ws.mkdir(parents=True)
-            for name in ("remote-agent", "exampleApp", "my-vault"):
+            for name in ("remote-agent", "exampleApp", "personal-notes"):
                 git(d, "init", "-q", "-b", "main", str(ws / name))
             (ws / "exampleApp/.git/hooks/pre-push").write_text(LEGACY)
-            (ws / "my-vault/.git/hooks/pre-push").write_text(LEGACY)
+            (ws / "personal-notes/.git/hooks/pre-push").write_text(LEGACY)
             repos = pathlib.Path(d, "repos")
-            repos.write_text("o/remote-agent\no/exampleApp\no/my-vault\no/not-cloned\no/..\nbad line\n")
+            repos.write_text("o/remote-agent\no/exampleApp\no/personal-notes\no/not-cloned\no/..\nbad line\n")
             script = (f"AGENT_USER=agent; AGENT_HOME='{home}'; RA_ROOT='{ROOT / 'host'}'; GITHUB_REPOS_FILE='{repos}'\n"
                       'log() { echo "LOG $*"; }\n'
                       'sudo() { [ "$1 $2 $3" = "-u agent -H" ] || exit 9; shift 3; "$@"; }\n'
@@ -304,13 +304,67 @@ class AgentctlTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             for name in ("remote-agent", "exampleApp"):
                 self.assertEqual((ws / name / ".git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
-            self.assertFalse((ws / "my-vault/.git/hooks/pre-push").exists())
+            self.assertEqual((ws / "personal-notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
             self.assertNotIn("LOG", r.stdout)  # no warnings: not-cloned and bad lines are skipped quietly
 
     def test_install_without_a_repo_list(self):
         script = ("GITHUB_REPOS_FILE=/nonexistent/repos\n" + agentctl_function("ensure_git_hooks")
                   + "ensure_git_hooks && echo ok\n")
         self.assertEqual(subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout, "ok\n")
+
+    def test_only_the_configured_vault_clone_is_exempt(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            for clone in (root / "custom notes", workspace / "notes"):
+                git(root, "init", "-q", str(clone))
+                git(clone, "remote", "add", "origin", "git@github.com:owner/notes.git")
+            repo_list = root / "repos"
+            repo_list.write_text("other/notes\n")
+            vault_hook = root / "custom notes/.git/hooks/pre-push"
+            vault_hook.write_text(LEGACY)
+            env = {**GIT_ENV, "RA_TRACES": str(root / "traces"), "RA_TRACE_ID": "t_0123456789abcdef"}
+            functions = agentctl_function("install_pre_push") + agentctl_function("ensure_git_hooks")
+            script = r"""
+AGENT_HOME=$1 RA_ROOT=$2 GITHUB_REPOS_FILE="$1/repos" AGENT_USER=agent
+VAULT_REPO=Owner/Notes VAULT_PATH="$1/custom notes" VAULT_ENABLED=$3
+log() { echo "$*" >&2; }
+sudo() { shift 3; "$@"; }
+""" + functions + "\nensure_git_hooks"
+            for enabled in ("true", "false"):
+                r = subprocess.run(["bash", "-eu", "-c", script, "_", d, str(ROOT / "host"), enabled],
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(vault_hook.exists(), enabled == "false")
+                self.assertEqual((workspace / "notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
+            git(root / "custom notes", "remote", "set-url", "origin", "git@github.com:other/notes.git")
+            r = subprocess.run(["bash", "-eu", "-c", script, "_", d, str(ROOT / "host"), "true"],
+                               capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("clone of vault.repo", r.stderr)
+            self.assertTrue(vault_hook.exists())
+            [log] = (root / "traces/turns").glob("*.jsonl")
+            events = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([e["outcome"] for e in events], ["ok", "ok", "error"])
+            for event in events:
+                self.assertEqual((event["action"], event["trace_id"], event["meta"]),
+                                 ("vault.hook.reconcile", "t_0123456789abcdef", {}))
+
+    def test_disabled_vault_clone_request_does_not_run_git(self):
+        script = r"""
+AGENT_HOME=/home/agent
+repo_check() { :; }
+load_channel_switches() { VAULT_REPO=owner/notes VAULT_PATH=/some/notes VAULT_ENABLED=false; }
+die() { echo "$*" >&2; exit 1; }
+as_agent_repo() { echo "would clone"; }
+install_pre_push() { :; }
+github_repo_allow() { :; }
+""" + agentctl_function("cmd_clone") + "\ncmd_clone OWNER/Notes"
+        result = subprocess.run(["bash", "-eu", "-c", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("vault is disabled", result.stderr)
 
 
 class DevJobPushTest(unittest.TestCase):

@@ -14,9 +14,8 @@ This is the agents' memory of the owner's **preferences and working context**:
 - ongoing projects with agents, and their goals and constraints;
 - pointers to resources (repos, dashboards, documents, notes).
 
-It is **not** the owner's personal knowledge base. Diaries, learning notes, reflections, experiences and
-reading notes belong in the owner's separate notes vault (the `my-vault` Obsidian repo). Memory holds
-at most a short pointer to such a note, never the note itself.
+Keep diaries, learning notes, reflections, experiences and reading notes where the owner specifies.
+Agent memory holds at most a short pointer to each note.
 
 ## File format
 

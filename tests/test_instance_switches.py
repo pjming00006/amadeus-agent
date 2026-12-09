@@ -13,6 +13,7 @@ from unittest import mock
 
 import support
 from ra_common import approval, instance_switches, trace
+import agent_memory
 import host_config
 import job_routes
 import named_profiles
@@ -49,7 +50,8 @@ class SwitchPolicyTest(unittest.TestCase):
             with mock.patch.object(host_config.subprocess, "run", return_value=SimpleNamespace(returncode=enabled)):
                 code, out, _ = self.command("instance-switches")
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out), {"channels": {"telegram": True, "slack": enabled == 0}})
+            self.assertEqual(json.loads(out), {"channels": {"telegram": True, "slack": enabled == 0},
+                                              "vault": {"enabled": False}})
         self.flag.touch()
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
         self.assertEqual(self.command("channel-start", "slack")[0], 0)
@@ -60,7 +62,8 @@ class SwitchPolicyTest(unittest.TestCase):
         self.write(telegram=False, slack=True)
         code, out, _ = self.command("instance-switches")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), {"channels": {"telegram": False, "slack": True}})
+        self.assertEqual(json.loads(out), {"channels": {"telegram": False, "slack": True},
+                                          "vault": {"enabled": False}})
         self.assertEqual(self.command("channel-start", "slack")[0], 0)
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
         self.trace.assert_called_with("agentctl", 3, action="telegram.start", reason="channel_disabled")
@@ -71,6 +74,40 @@ class SwitchPolicyTest(unittest.TestCase):
                     read(*args)
             client.assert_not_called()
             root_aws.assert_not_called()
+
+    def test_vault_policy_and_memory_prompt_profiles(self):
+        vault = {"enabled": True, "repo": "owner/my-notes", "clone_path": "/srv/notes/Personal Notes"}
+        with mock.patch.object(agent_memory, "memory_dir", return_value=self.root):
+            for configured in (vault, {**vault, "enabled": False}, {"enabled": False}):
+                self.file.write_text(json.dumps({"channels": {"slack": False}, "vault": configured}))
+                self.assertEqual(json.loads(self.command("instance-switches")[1])["vault"], configured)
+                for profile in ("lean", "full"):
+                    prompt = agent_memory.memory_section("codex", profile)
+                    for value in ("vault", "my-notes", vault["clone_path"]):
+                        self.assertEqual(value in prompt, configured["enabled"], prompt)
+                    self.assertNotIn("{PERSONAL_NOTES}", prompt)
+            self.file.unlink()
+            self.assertNotIn("vault", agent_memory.memory_section("codex", "full"))
+
+    def test_vault_rejects_missing_or_invalid_enabled_configuration(self):
+        for config, error in (
+            ({}, "vault.enabled"),
+            ({"enabled": "yes"}, "JSON boolean"),
+            ({"enabled": True}, "vault.repo"),
+            ({"enabled": True, "repo": "notes"}, "vault.repo"),
+            ({"enabled": True, "repo": "owner/.."}, "vault.repo"),
+            ({"enabled": True, "repo": "owner/notes"}, "vault.clone_path"),
+            ({"enabled": True, "repo": "owner/notes", "clone_path": "~/notes"}, "vault.clone_path"),
+            ({"enabled": True, "repo": "owner/notes", "clone_path": "/srv/../notes"}, "vault.clone_path"),
+        ):
+            with self.subTest(config=config):
+                self.file.write_text(json.dumps({"vault": config}))
+                code, out, err = self.command("channel-policy")
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(error, err)
+                with self.assertRaisesRegex(instance_switches.SwitchError, error):
+                    agent_memory.memory_section("codex", "full")
 
     def test_mcp_allowlist_validation(self):
         self.assertIsNone(instance_switches.mcp_allowlist(instance_switches.load()))

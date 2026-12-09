@@ -237,12 +237,13 @@ class ReadmeTemplate(unittest.TestCase):
         rules = (LIB / "prompts/agent-memory.md").read_text()
         self.assertEqual(block.search(readme).group(0), block.search(rules).group(0))
         self.assertNotIn("{MEMORY_DIR}", readme)
-        for word in ("INSTRUCTIONS.md", "MEMORY.md", "my-vault", "nightly"):
+        for word in ("INSTRUCTIONS.md", "MEMORY.md", "nightly"):
             self.assertIn(word, readme)
+        self.assertNotIn("vault", readme)
 
     def test_boundary_in_agent_rules(self):
         rules = (LIB / "prompts/agent-memory.md").read_text()
-        self.assertIn("my-vault", rules)
+        self.assertIn("{PERSONAL_NOTES}", rules)
         self.assertIn("nightly backup", rules)
         self.assertNotIn("or commit it to a repo.", rules)
 

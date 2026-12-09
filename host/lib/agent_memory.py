@@ -41,11 +41,20 @@ def memory_section(agent, profile=None):
     if native_memory(agent):
         return ""
     import prompt_profile  # same directory; imported here: host_config isn't needed for native agents
+    from host_config import instance_policy
+
+    switches = instance_policy()
+    vault = switches.vault(switches.load())
     lean = (profile or prompt_profile.profile(agent)) == "lean"
     try:
         template = (prompt_profile.MEMORY["lean"] if lean else TEMPLATE).read_text()
     except OSError:
         return ""
+    notes = ""
+    if vault["enabled"]:
+        notes = TEMPLATE.with_name("agent-memory-vault.md").read_text().replace(
+            "{VAULT_REPO}", vault["repo"].split("/")[1]).replace("{VAULT_PATH}", vault["clone_path"])
+    template = template.replace("{PERSONAL_NOTES}\n", notes)
     if lean:
         return template.replace("{MEMORY_DIR}", str(memory_dir())).replace("{FULL_RULES}", str(TEMPLATE))
     d = memory_dir()

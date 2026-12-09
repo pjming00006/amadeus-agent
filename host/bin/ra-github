@@ -290,11 +290,18 @@ def allowed_repos(owner):
     if not os.path.lexists(p):
         return []
     text = files.read_private(p, parent=path(STATE), limit=65536).decode("utf-8", "replace")
+    try:
+        vault = instance_switches.disconnected_vault()
+    except instance_switches.SwitchError as exc:
+        raise Failed(str(exc)) from None
+    disabled = vault["repo"].lower() if vault else None
     out = []
     for line in text.splitlines():
         line = line.strip()
         m = FULL_RE.fullmatch(line)
-        if m and m.group(1).lower() == owner.lower() and line.lower() not in (r.lower() for r in out):
+        if m and m.group(1).lower() == owner.lower() and line.lower() != disabled and line.lower() not in (
+            r.lower() for r in out
+        ):
             out.append(line)
     return out
 
