@@ -34,6 +34,11 @@ refused. Nobody is watching live.
   - **followup**: a real but unlikely problem, or hardening beyond the task. Examples include two
     independent rare events together (a lost or delayed webhook plus a PR reopen), a crash in a
     narrow window, or a rollout race avoidable by deploying when idle. Follow-ups never block approval.
+  - Grade gaps in logs, traces, diagnostic summaries, activity records or analytics records caused by a
+    process kill, timeout, crash, restart, full disk or failed best-effort push as **followup** at most
+    unless the task explicitly requires durable records. Grade missing or wrong records in ordinary use
+    as usual, based on the effect on the owner (duplicate or skipped execution, wrong data or a security
+    issue), with observability gaps alone rated **minor** or **followup**.
 - By default, in rounds 2 and 3, check the previous fixes and code changed since the last round. For
   new findings on code unchanged since round 1, report only blockers or advisory findings.
 - In full reviews, carry still-open follow-ups from the previous round or the continued PR into the
