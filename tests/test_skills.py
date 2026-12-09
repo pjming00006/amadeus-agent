@@ -220,14 +220,14 @@ class StatusAndCliTest(TempRoot):
         """End to end with the real host/ tree: what agentctl install runs."""
         env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         for _ in range(2):
-            p = subprocess.run([sys.executable, "-I", str(LIB / "skills.py"), "install", "claude", "codex"],
+            p = subprocess.run(support.tool_argv(LIB / "skills.py", "install", "claude", "codex"),
                                capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stderr, "", "second run is quiet")
         for d in (".claude", ".codex"):
             script = self.home / d / "skills/award-trip-search/scripts/rank_trips.py"
             self.assertTrue(os.access(script, os.X_OK), script)
-        p = subprocess.run([sys.executable, "-I", str(LIB / "skills.py"), "status", "claude", "codex"],
+        p = subprocess.run(support.tool_argv(LIB / "skills.py", "status", "claude", "codex"),
                            capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.count(" ok\n"), 2 * len(skills.repo_skills()), p.stdout)

@@ -16,7 +16,7 @@ support.stub_boto3()
 import prompt_profile  # noqa: E402
 
 SECTIONS = {"activity", "calendar", "deploy-logs", "dev-jobs", "drive", "email", "files", "followups", "gpu", "mail",
-            "mcp", "power", "ra-app", "ra-github", "ra-repo", "sandbox", "tasks", "todos"}
+            "power", "ra-app", "ra-github", "ra-repo", "sandbox", "tasks", "todos"}
 
 # One rule per tool file that must survive the move (whitespace-normalized).
 KEPT = {
@@ -53,7 +53,7 @@ class HostToolsTest(unittest.TestCase):
 
     def test_every_tool_file(self):
         self.assertEqual(set(self.sections), SECTIONS)
-        for name, path in self.sections.items():
+        for name, path in {**self.sections, "mcp": prompt_profile.MCP_GUIDE}.items():
             with self.subTest(name):
                 text = path.read_text()
                 self.assertTrue(text.startswith("# "), name)
@@ -68,6 +68,7 @@ class HostToolsTest(unittest.TestCase):
         for agent in ("claude", "local"):
             text = prompt_profile.instructions(agent, "America/Los_Angeles", "Sat 12:00", "/f", {})
             self.assertIn(f"{prompt_profile.TOOLS_DIR}/", text)
+            self.assertIn(str(prompt_profile.MCP_GUIDE), text)
             self.assertTrue(prompt_profile.TOOLS_DIR.is_absolute())
             self.assertNotRegex(text, r"\{[A-Z_]+\}")
 
@@ -84,7 +85,7 @@ class HostToolsTest(unittest.TestCase):
                 self.assertIn(want, core)
         # Every tool a tool file tells the agent to run with sudo is in the core's sudo list.
         sudo_list = core[core.index("`sudo` works only for exactly"):core.index("don't try anything else")]
-        for path in self.sections.values():
+        for path in (*self.sections.values(), prompt_profile.MCP_GUIDE):
             for tool in set(re.findall(r"sudo (ra-[a-z]+)", path.read_text())) - {"ra-turn"}:  # agent-tasks runs it
                 self.assertIn(f"`{tool}`", sudo_list, f"{path.name}: {tool}")
             # A tool file that repeats the sudo list repeats it whole.

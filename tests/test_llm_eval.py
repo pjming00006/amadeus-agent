@@ -108,11 +108,11 @@ class TestCases(unittest.TestCase):
         # evalbox.instructions() and telegram_bridge.instructions() both fill them through lib/prompt_profile.py.
         prompts = ROOT / "host/lib/prompts"
         found = set(re.findall(r"\{[A-Z_]+\}", (prompts / "agent-tasks.md").read_text()))
-        self.assertEqual(found, {"{TIMEZONE}", "{NOW}", "{FILES_DIR}", "{TOOLS_DIR}"})
+        self.assertEqual(found, {"{TIMEZONE}", "{NOW}", "{FILES_DIR}", "{TOOLS_DIR}", "{MCP_GUIDE}"})
         found |= set(re.findall(r"\{[A-Z_]+\}", (prompts / "agent-tasks-lean.md").read_text()))
         profile = (ROOT / "host/lib/prompt_profile.py").read_text()
         for name in found:
-            self.assertIn(f'replace("{name}"', profile)
+            self.assertRegex(profile, rf'replace\("{re.escape(name)}(?:\\n)?"')
         for f in ("host/lib/chat/telegram_bridge.py", "scripts/llm-eval/evalbox.py"):
             self.assertIn("prompt_profile.instructions(agent,", (ROOT / f).read_text())
 

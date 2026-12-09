@@ -30,7 +30,8 @@ PROFILES = ("full", "lean")
 TASKS = {"full": PROMPTS / "agent-tasks.md", "lean": PROMPTS / "agent-tasks-lean.md"}
 MEMORY = {"full": PROMPTS / "agent-memory.md", "lean": PROMPTS / "agent-memory-lean.md"}
 TOOLS_DIR = PROMPTS / "host-tools"
-MCP_GUIDE_LINE = "- MCP tools and `sudo ra-homeline`: read mcp.md.\n"
+# Keep the unfiltered guide outside the directory agents are sent to for on-demand reads.
+MCP_GUIDE = PROMPTS / "mcp.md"
 
 
 def sections(tools_dir=TOOLS_DIR):
@@ -71,10 +72,11 @@ def instructions(agent, timezone, now, files_dir, settings=None):
         text = TASKS[profile(agent, settings)].read_text()
     else:
         text = (PROMPTS / "channel-independent.md").read_text()
+    guide_link = f"- MCP tools and `sudo ra-homeline`: read {MCP_GUIDE}." if telegram and allowed is None else ""
+    text = text.replace("{MCP_GUIDE}\n", guide_link + "\n" if guide_link else "")
     if allowed is not None:
-        text = text.replace(MCP_GUIDE_LINE, "")
         enabled = {s["name"] for s in mcp_registry.enabled(mcp_registry.load(allowlist=allowed))}
         if enabled:
-            text += "\n" + mcp_registry.filter_guidance((TOOLS_DIR / "mcp.md").read_text(), enabled)
+            text += "\n" + mcp_registry.filter_guidance(MCP_GUIDE.read_text(), enabled)
     return (text.replace("{TIMEZONE}", timezone).replace("{NOW}", now).replace("{FILES_DIR}", str(files_dir))
             .replace("{CORE_RULES}", str(TASKS["full"])).replace("{TOOLS_DIR}", str(TOOLS_DIR)))

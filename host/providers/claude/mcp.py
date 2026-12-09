@@ -12,6 +12,8 @@ permission prompt for them.
 
 Ownership: the state remembers which servers (and the exact entry) and which rules this file
 added. It only ever removes those, and leaves an entry the owner changed or added alone.
+An explicit instance opt-out also removes registration entries that the owner added. Permission
+rules still use the ownership ledger.
 """
 
 import json
@@ -108,7 +110,6 @@ def _sync(ctx, servers, state, blocked):
                 if servers is not None else added[kind])
         want = [r for r in want if allowed(r)]
         have = [r for r in perms.get(kind, []) if isinstance(r, str)] if isinstance(perms.get(kind), list) else []
-        have = [r for r in have if allowed(r)]
         others = [r for r in perms.get(kind, []) if not isinstance(r, str)] if isinstance(perms.get(kind), list) else []
         mine = [r for r in added[kind] if r in want]  # ours and still wanted
         have = [r for r in have if r in want or r not in added[kind]]  # drop ours that aren't wanted

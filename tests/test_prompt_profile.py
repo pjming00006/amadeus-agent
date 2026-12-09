@@ -51,6 +51,7 @@ class ProfileTest(unittest.TestCase):
         self.assertLess(len(lean), len(full) / 2)
         self.assertEqual(full, prompt_profile.TASKS["full"].read_text().replace("{TIMEZONE}", "America/Los_Angeles")
                          .replace("{NOW}", "Sat 12:00").replace("{FILES_DIR}", "/f")
+                         .replace("{MCP_GUIDE}", f"- MCP tools and `sudo ra-homeline`: read {prompt_profile.MCP_GUIDE}.")
                          .replace("{TOOLS_DIR}", str(prompt_profile.TOOLS_DIR)))
         # Every host tool the full rules tell the agent to run is named in the lean list.
         for tool in ("agent-tasks", "agent-dev", "ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-github",

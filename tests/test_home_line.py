@@ -1061,6 +1061,26 @@ class SetupInstallTest(RootBase):
         load.assert_not_called()
         join.assert_not_called()
 
+    def test_laptop_only_install_uses_its_pairing_without_the_proxy_token(self):
+        self.as_root()
+        config = rh.path("config.json")
+        pairing = {"address": "100.64.0.2", "token": "invalid", "laptop_token": TOKEN, "laptop_port": 8790}
+        rh.write_private(config, json.dumps(pairing))
+        stale = rh.path("browser.json")
+        rh.write_private(stale, "stale browser credential")
+        with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": ["laptop-browser"]}}),
+              mock.patch.object(rh, "join_tailnet", return_value=("100.64.0.7", "joined")),
+              mock.patch.object(rh, "systemctl") as systemctl):
+            code, out, err = self.main("--install")
+        self.assertEqual(code, 0, err)
+        self.assertIn("laptop browser: Mac 100.64.0.2:8790", out)
+        self.assertEqual(json.loads(rh.read_private(rh.path("laptop-browser.json"))),
+                         {"address": "100.64.0.2", "port": 8790, "token": TOKEN, "tz": rh.TZ_NAME})
+        self.assertEqual(json.loads(rh.read_private(config)), pairing)
+        self.assertFalse(os.path.exists(stale))
+        systemctl.assert_any_call("try-restart", rh.LAPTOP_UNIT)
+        self.assertNotIn(mock.call("try-restart", rh.BROWSER_UNIT), systemctl.call_args_list)
+
     def test_install_joins_and_gives_the_browser_its_config(self):
         self.as_root()
         rh.write_private(rh.path("config.json"), json.dumps({"address": "100.64.0.2", "port": 8787, "token": TOKEN}))
