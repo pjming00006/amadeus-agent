@@ -12,6 +12,8 @@ from ra_common.text import hidden_char
 
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
 ALIAS = re.compile(r"[A-Za-z0-9_.-]{1,96}")
+NATIVE_MODEL_AGENTS = ("claude", "codex")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 # IDs are shared with the capability catalog. The adapter owns the alias for each model word.
 LOCAL_DESTINATION_IDS = {"qwen": "local-qwen", "luna": "local-luna",
                          "flash": "local-deepseek-flash", "pro": "local-deepseek-pro"}
@@ -178,4 +180,5 @@ def route_references(state, id_):
 
 
 def describe(profile, summarize_defaults):
-    return f"{profile.name} · {summarize_defaults(profile.defaults)}"
+    model = f" · Model: {profile.alias}" if profile.agent in NATIVE_MODEL_AGENTS and profile.alias else ""
+    return f"{profile.name}{model} · {summarize_defaults(profile.defaults)}"

@@ -152,6 +152,26 @@ provider_last_activity() {
 # RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
 # away the file-editing tools (the job reviewer).
 
+CLAUDE_MODEL_REFUSAL="^(There.s|There is) an issue with the selected model|^Model .+ (is not (available|supported)|is not allowed)|^API Error: (400|403|404) .*([Mm]odel not found|do not have access to (the |this )?model|model_not_found|not_found_error.*model:)"
+
+provider_probe_model() {
+  local model=$1 out rc=0
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+  out=$(claude -p "Reply only with OK." --model "$model" --output-format json --max-turns 1 \
+    --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence \
+    --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]}' 2>&1) || rc=$?
+  if [ "$rc" = 0 ] && jq -e '.type == "result" and .is_error == false and (.result | test("^\\s*OK\\s*$"))' \
+      >/dev/null 2>&1 <<<"$out"; then
+    return 0
+  fi
+  if jq -e --arg refusal "$CLAUDE_MODEL_REFUSAL" '
+      .is_error == true and any(.result, .errors[]?; type == "string" and test($refusal; "i"))' \
+      >/dev/null 2>&1 <<<"$out" || grep -Eiq "$CLAUDE_MODEL_REFUSAL" <<<"$out"; then
+    return 3
+  fi
+  return 1
+}
+
 provider_chat() {
   cd "${RA_WORKDIR:-$(workdir)}" || { provider_start_failed "the working directory couldn't be opened"; return; }
   local msg; msg=$(cat)
@@ -173,7 +193,7 @@ provider_chat() {
     [ "$model" != default ] && args+=(--model "$model")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
-    if [ "${RA_TASK_KIND:-}" = task ] && [ -n "${RA_MODEL:-}" ]; then
+    if [ -n "${RA_MODEL:-}" ]; then
       args+=(--model "$RA_MODEL")
     fi
     # Telegram files (lib/chat/telegram_files.py): read what the owner sent, delete on request.
@@ -202,10 +222,29 @@ provider_chat() {
     bin=claude
   fi
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    claude_chat_json env "PATH=$(cli_guard_path)" "$bin" "${args[@]}"
+    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}"
   else
-    PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+    claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" | claude_chat_json
   fi
+}
+
+# A rejected model can exit before emitting JSON.
+claude_chat_command() {
+  if [ -z "${RA_MODEL:-}" ] || [ "${RA_READONLY:-}" = 1 ]; then
+    "$@"
+    return
+  fi
+  local err out rc=0
+  err=$(mktemp) || return 1
+  out=$("$@" 2>"$err") || rc=$?
+  if [ "$rc" = 1 ] && [ -z "$out" ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err"; then
+    jq -nc '{type:"result", is_error:true, raw_model_refusal:true, result:"There is an issue with the selected model"}'
+  else
+    [ -z "$out" ] || printf '%s\n' "$out"
+    cat "$err" >&2
+  fi
+  rm -f "$err"
+  return "$rc"
 }
 
 # Dev jobs (RA_CLI_GUARD, lib/devjobs/dev_jobs.py): Bash deny rules, one per line, that keep the session
@@ -251,7 +290,7 @@ claude_chat_json() {
 }
 
 claude_parse() {
-  jq -nc "$@" '
+  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" "$@" '
     # Match known quota wording for classification.
     def quota_label:
       if type == "string" then
@@ -260,6 +299,8 @@ claude_parse() {
         | [capture("\\A(?<label>You[\u0027\u2019]ve hit your (?:(?:(?:\($windows)) )?limit|team[\u0027\u2019]s pooled group budget)|You[\u0027\u2019]re out of usage credits|Your org is out of usage|Usage is paused for your organization|Usage limit reached)(?=\\z|[. ·])"; "i").label]
         | first // null
       else null end;
+    def model_rejected:
+      ($ENV.RA_MODEL // "") != "" and $ENV.RA_READONLY != "1" and test($model_refusal; "i");
     def rejection:
       if type != "string" then null
       elif quota_label != null then "quota"
@@ -267,6 +308,7 @@ claude_parse() {
         or . == "Failed to authenticate: OAuth session expired and could not be refreshed" then "auth"
       elif test("\\AAPI Error: 429 \\{[^\\n]*\"rate_limit_error\"") then "quota"
       elif test("\\AAPI Error: 529 \\{[^\\n]*\"overloaded_error\"") then "capacity"
+      elif model_rejected then "model_refused"
       else null end;
     def terminal_text:
       if (.result | type == "string" and length > 0) then .result
@@ -295,12 +337,13 @@ claude_parse() {
       and (.message.stop_reason | rejection_stop)
       and (.message.stop_sequence == null or .message.stop_sequence == "")
       and (matching_quota_error($terminal; $rate_rejected) or
-        (.error as $tag | .message.content | type == "array" and length > 0 and all(.[];
+        (.error as $tag | .is_api_error_message as $api | .message.content | type == "array" and length > 0 and all(.[];
         type == "object" and .type == "text" and (.text | type == "string") and
         ((.text | rejection) as $reason |
           ($tag == "rate_limit" and $reason == "quota") or
           ($tag == "authentication_failed" and $reason == "auth") or
-          (($tag == "overloaded" or $tag == "server_error") and $reason == "capacity")))));
+          (($tag == "overloaded" or $tag == "server_error") and $reason == "capacity") or
+          ($reason == "model_refused" and $api == true and .text == $terminal)))));
     def status_token:
       type == "string" and test("\\A[A-Za-z0-9_-]{1,64}\\z");
     def envelope:
@@ -339,6 +382,7 @@ claude_parse() {
       end;
     def terminal_rejection:
       type == "object" and .type == "result" and .is_error == true and
+      .raw_model_refusal != true and
       (.subtype == null or .subtype == "success" or .subtype == "error_during_execution") and
       (.terminal_reason | . == null or . == "completed" or . == "api_error") and
       .interrupted_by_shutdown != true and .stopped_by_permission_check != true and
@@ -420,9 +464,16 @@ claude_parse() {
     | if (.error // "" | (rejection == "quota" or test("hit your .*limit|usage limit reached"; "i"))) then
         . + {limited: true, resets: ([.error | capture("resets? (?<r>[^·]+?)\\.? *(?:·|$)"; "i") | .r] | first)}
       else . end
+    | if (.error // "" | model_rejected) then
+        del(.limited, .resets)
+        | . + {model_refused: true, error: "This account can\u0027t use model \($ENV.RA_MODEL). Change or retire the profile.",
+               session_id: null}
+      else . end
     | if $ordered then
         (try retry_reason($stream) catch null) as $reason
         | if $reason == "quota" then . + {safe_retry: "quota", limited: true, error: (.error // "Usage limit reached")}
+          elif $reason == "model_refused" and .model_refused then
+            . + {safe_retry: "model_refused", unavailable: .error}
           elif $ENV.RA_UNATTENDED_ROUTE != "1" then .
           elif $reason == "auth" then
             . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}

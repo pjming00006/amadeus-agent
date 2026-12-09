@@ -40,6 +40,7 @@ from chat import chat_selection
 import named_profiles
 from tracing import tracing
 from chat import chat_delivery, conversations, dev_chat, unattended_turn
+from chat.chat_reply import model_refusal
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
 from chat.telegram_api import private_group_failure
@@ -265,13 +266,13 @@ REASONS = {"not_owner_chat": "that chat isn't your private chat", "owner_not_in_
            "account_changed": "its profile login changed", "not_run": "the turn couldn't run there"}
 
 
-def send_fallback(tg, owner, card, reason, what, trace_id=None, at="dispatch"):
+def send_fallback(tg, owner, card, reason, what, trace_id=None, at="dispatch", *, detail=None):
     """The original conversation can't take a matched reply: say so in the mail chat and show ra-mail's fallback
     card (New Conversation, Later, Ignore; nothing from that conversation). -> sent?"""
     tracing.write_action("bridge", "peer.fallback", "refused", reason, trace_id=trace_id, at=at)
     chat, fallback = target(tg, owner)
     chat_delivery.send(tg, chat, notice("⚠️ Original conversation unavailable", ("Request", card["id"]),
-                                        ("Reason", REASONS.get(reason, reason)),
+                                        ("Reason", detail or REASONS.get(reason, reason)),
                                         "Tap New Conversation to handle it fresh."),
                        owner, what, check_migration=private_group, fallback=fallback, trace_id=trace_id)
     return bool(chat_delivery.send(tg, chat, card["text"], owner, what, exact=True, check_migration=private_group, title=False,
@@ -535,6 +536,9 @@ def resume(tb, tg, agents, msg, state, lock):
     text = prompt(msg["mail"])
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, owner, account=account, trace=trace,
                                              task_kind="peer_mail", conv_id=r["conv"], model=dest.alias, **options)
+    if trace.get("reason") == "model_refused" and dest.alias:
+        return send_fallback(tg, owner, peer["fallback"], "model_refused", what, trace["trace_id"],
+                             detail=model_refusal(dest.alias))
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])

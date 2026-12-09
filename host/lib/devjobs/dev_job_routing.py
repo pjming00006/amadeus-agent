@@ -35,6 +35,7 @@ class RouteSteps:
     def init_route(self, job, root):
         self.dev_rules = self.base_dev_rules = None
         self.agent, self.account = job.get("agent"), job_account(job)
+        self.model = None
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
         self.route_pending = bool(self.route_id)
@@ -78,6 +79,7 @@ class RouteSteps:
                     reasons.append(f"Skipped {sel.label()} · {why}")
                     continue
                 self.agent, self.account, self.route_id = sel.agent, sel.account, id_
+                self.model = sel.settings.effective_alias
                 self.dev_rules = self.with_dev_memory(self.base_dev_rules)
                 self.update(run_profile_id=id_)
                 self.record_route("started", None, id_, mode)
