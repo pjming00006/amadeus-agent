@@ -36,6 +36,7 @@ Custom Claude and Codex profiles can pin a model accepted by their selected logi
 checks the model before the approval card appears. Use `/new PROFILE` to start with that model.
 Use `--clear` to restore the usual CLI selection. `/agent` shows the current profile's pin.
 
-Claude model checks require an identifiable Pro or Max subscription without managed settings.
-Use an unpinned profile when managed settings apply. The proposal stops before Claude starts
-because managed startup hooks can run even in safe mode.
+Claude checks the model only for an identifiable Pro or Max login without managed settings.
+Managed settings can run startup hooks even in safe mode. Team and Enterprise logins
+skip the check and still get the pin. The approval card says the check was skipped.
+If the model is refused, the error appears when the profile first runs.

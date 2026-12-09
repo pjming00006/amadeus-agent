@@ -467,12 +467,13 @@ def probe_profile_model(profile):
     if result.returncode == 3:
         raise Refused(f"The {profile['agent']} {profile['account']} account can't use model {profile['alias']}.")
     if result.returncode == 4:
-        raise Refused(f"Could not check model {profile['alias']} for the {profile['agent']} {profile['account']} account. "
-                      "The check requires an unmanaged Claude Pro or Max login so startup hooks stay off. "
-                      "Use an unpinned profile if managed settings apply.")
+        # Managed (Team/Enterprise) logins: no CLI flag keeps managed hooks off, so the check doesn't run.
+        # The card says so and the launch-failure path reports a refused model later.
+        return "skipped"
     if result.returncode:
         raise Failed(f"Could not verify model {profile['alias']} for the {profile['agent']} {profile['account']} account. "
                      "Check the login and try again.")
+    return "checked"
 
 
 def profile_change(op, args, model=None):
@@ -541,6 +542,9 @@ def profile_preview(meta, h):
         f"Now: {meta['profile_was']}",
         f"New: {meta['profile_new']}",
         *references,
+        *(["Model check: skipped (managed login, startup hooks can't be turned off).",
+           "A refused model shows when the profile first runs."]
+          if meta.get("profile_model_check") == "skipped" else []),
         *(["Saved references keep this ID. The retired profile cannot run."] if meta["op"] == "retire" else []),
         f"Expires: {moment(meta['expires'])}  ·  hash {h}",
         "Nothing changes until you tap Approve."])
@@ -732,8 +736,13 @@ def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_reque
     try:
         if kind == "profile" and op in ("create", "model"):
             after = meta["profile_after"]
-            if after["agent"] in agent_profiles.NATIVE_MODEL_AGENTS and after["alias"]:
-                probe_profile_model(after)
+            if after["agent"] in agent_profiles.NATIVE_MODEL_AGENTS and after["alias"] and \
+                    probe_profile_model(after) == "skipped":
+                with lock():
+                    meta["profile_model_check"] = "skipped"
+                    h = approval.request_hash(meta)
+                    preview = render_preview(meta, h)
+                    files.write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
         offered = True
         outcome("proposed", request=rid, action=op, kind=kind, expires=meta["expires"],
                 by_telegram=owner_request, **change)

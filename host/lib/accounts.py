@@ -275,7 +275,7 @@ def require_logged_in(provider, account, root=RA_ROOT):
 
 
 def probe_model(provider, account, model, root=RA_ROOT):
-    """Check a proposed model with its login. The adapter returns 0, 3 for model refusal, 4 for unsafe checks, or 1."""
+    """Check a proposed model with its login. -> 0, 3 (model refused), 4 (skipped: managed login) or 1."""
     from ra_common.agent_profiles import MODEL, NATIVE_MODEL_AGENTS
     from tracing import tracing
 
@@ -295,7 +295,7 @@ def probe_model(provider, account, model, root=RA_ROOT):
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
                 try:
                     code = p.wait(timeout=20)
-                    reason = {0: None, 3: "model_refused", 4: "probe_hooks_unverified"}.get(code, "provider_error")
+                    reason = {0: None, 3: "model_refused", 4: "probe_skipped_managed"}.get(code, "provider_error")
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(p.pid, signal.SIGKILL)
