@@ -304,6 +304,11 @@ def main():
             route.add_argument("--clear-profile", action="store_true", help="use the routing default")
         parser.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
     a = p.parse_args()
+    policy = host_config.instance_policy()
+    try:
+        policy.require_telegram()
+    except policy.SwitchError as exc:
+        return refuse(a.action, str(exc), "channel_policy")
     if getattr(a, "old_route", None) is not None:
         sub.choices[a.action].error("--agent and --account were removed. Use --profile NAME_OR_ID.")
     # Root's record of this turn (lib/tracing/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.

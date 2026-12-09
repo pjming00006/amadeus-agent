@@ -264,6 +264,7 @@ class Base(unittest.TestCase):
         self.ssm = {rg.APP_ID_PARAM: "12345", rg.APP_KEY_PARAM: APP_KEY, rg.PAT_PARAM: PAT}
         self.slept = []
         for target, value in (("SECRETS_DIR", str(self.tmp / "secrets")), ("WORKSPACE", str(self.ws)),
+                              ("HOST_CONFIG", str(self.tmp / "config.json")),
                               ("is_root", lambda: True), ("http_open", self.api),
                               ("chat_config", lambda: {"github_owner": "owner"}),
                               ("ssm_secret", lambda n: rg.keep_secret(self.ssm.get(n))),
@@ -304,6 +305,23 @@ def allow(tmp, *repos):
 
 
 class RepoAllowlistTest(Base):
+    def test_prs_and_issues_with_telegram_off_use_install_owner_and_allowlist(self):
+        pathlib.Path(rg.HOST_CONFIG).touch()
+        private_read = rg.files.read_private
+
+        def read(path, *args, **kwargs):
+            if path == rg.HOST_CONFIG:
+                return b'{"github_owner":"owner"}'
+            return private_read(path, *args, **kwargs)
+
+        with (mock.patch.object(rg.instance_switches, "load", return_value={"channels": {"telegram": False}}),
+              mock.patch.object(rg.files, "read_private", side_effect=read),
+              mock.patch.object(rg, "chat_config") as chat_config):
+            self.ok("prs", "repo")
+            self.ok("issues", "repo")
+            self.assertIn("isn't one of the owner's repos", self.refused("issues", "outside/repo"))
+            chat_config.assert_not_called()
+
     def test_only_roots_list_of_the_owners_repos(self):
         allow(self.tmp, "owner/repo", "Owner/Other", "someoneelse/repo", "owner/../etc", "# note", "owner/repo")
         self.assertEqual(rg.allowed_repos("owner"), ["owner/repo", "Owner/Other"])

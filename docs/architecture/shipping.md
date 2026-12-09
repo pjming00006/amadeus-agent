@@ -52,9 +52,10 @@ runs sets `NEEDRESTART_MODE=l` (list only; agentctl `apt_get`, `lib/mcp_host/mcp
 above decides restarts; a service picks up upgraded libraries at its next one.
 
 Every host update checks that `remote-agent`, `remote-agent-jobs`, the enabled Telegram bridge
-and Slack when explicitly opted in stay up. If that check fails, the host reinstalls the previous `host/` bundle and leaves
-the failed bundle in `/opt/remote-agent.bad`. Terraform changes (including the config in SSM)
-are not rolled back. Check the optional Slack service separately.
+and Slack when explicitly opted in stay up. If that check fails, the host reinstalls the previous
+`host/` bundle and leaves the failed bundle in `/opt/remote-agent.bad` when the previous bundle
+supports the current channel policy. An explicit switch requires a switch-aware rollback target.
+The local switch file and Terraform changes stay in place. Check legacy Slack separately.
 
 `make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a Deploy button,
 runs the same steps in CodeBuild:

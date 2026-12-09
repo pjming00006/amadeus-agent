@@ -14,6 +14,9 @@ from unittest import mock
 import support
 from ra_common import approval, instance_switches, trace
 import host_config
+import job_routes
+import named_profiles
+import prompt_profile
 
 support.stub_boto3()
 from chat import slack_bridge, telegram_bridge  # noqa: E402
@@ -73,6 +76,60 @@ class SwitchPolicyTest(unittest.TestCase):
         self.write(telegram=True)
         self.flag.touch()
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
+
+    def test_slack_only_entry_preserves_service_only_legacy_flag(self):
+        self.flag.touch()
+        self.write(slack=True)
+        self.assertEqual(self.command("channel-start", "telegram")[0], 3)
+        fake_ssm = mock.Mock()
+        fake_ssm.get_parameter.return_value = {"Parameter": {"Value": '{"function_name":"test"}'}}
+        self.assertEqual(host_config.chat_config(fake_ssm), {"function_name": "test"})
+        boto = mock.Mock()
+        boto.client.return_value = fake_ssm
+        with mock.patch.object(approval, "aws", return_value=(boto, None, "test")):
+            self.assertEqual(approval.chat_config("/unused"), {"function_name": "test"})
+
+    def test_disabled_policy_omits_telegram_tools_from_both_prompt_profiles(self):
+        self.write(telegram=False)
+        for agent in ("claude", "local"):
+            text = prompt_profile.instructions(agent, "UTC", "12:00", "/files", {})
+            for term in ("Telegram", "agent-tasks", "tg-send", "tasks.md"):
+                self.assertNotIn(term, text)
+            self.assertIn("ra-github.md", text)
+
+    def test_bundle_commands_refuse_even_when_called_by_path(self):
+        self.write(telegram=False)
+        tasks, send = support.load_tool("agent-tasks"), support.load_tool("tg-send")
+        out, err = io.StringIO(), io.StringIO()
+        with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+              mock.patch.object(send, "read_file") as read,
+              mock.patch.object(tasks.task_execution, "task_attempts") as attempts,
+              mock.patch.object(host_config.sys, "argv", ["agent-tasks", "results", "t0001"])):
+            self.assertNotEqual(tasks.main(), 0)
+            self.assertEqual(send.main(["unused"]), 3)
+            attempts.assert_not_called()
+            read.assert_not_called()
+        self.assertIn("Telegram is disabled", out.getvalue())
+        self.assertIn("Telegram is disabled", err.getvalue())
+
+    def test_telegram_fallback_is_gated_but_existing_routes_and_profiles_are_retained(self):
+        self.write(telegram=False)
+        cfg = {"provider": "claude", "settings": {"chat_fallback": "codex, deepseek, local"}}
+        config = self.root / "config.json"
+        config.write_text(json.dumps(cfg))
+        args = (str(config), str(host_config.RA_ROOT), "claude")
+        self.assertEqual(self.command("fallback-providers", *args)[:2], (0, ""))
+        self.assertEqual(
+            self.command("configured-fallback-providers", *args)[:2], (0, "codex\ndeepseek\nlocal\n"))
+        state = {"chain": ["codex-alt"], "rules": {"dev": {"ref": "deepseek-flash"}}}
+        with (mock.patch.object(job_routes, "load", return_value=state),
+              mock.patch.object(named_profiles, "load", return_value={})):
+            self.assertEqual(host_config.routed_fallback_providers(cfg), ["codex", "deepseek"])
+            registry = named_profiles.registry({})
+            with (mock.patch.object(named_profiles, "registry", return_value=registry),
+                  mock.patch.object(named_profiles, "load",
+                                    return_value={"p-test": SimpleNamespace(agent="local", retired=False)})):
+                self.assertEqual(host_config.routed_fallback_providers(cfg), ["codex", "deepseek", "local"])
 
     def test_invalid_files_fail_before_start(self):
         for data in ('{', 'null', '{"telegram": true}', '{"channels": []}', '{"channels": {"mastodon": false}}',
@@ -212,3 +269,133 @@ trace_channel_stop() { test "$2" -eq 0; }
             content = (units / f"remote-agent-{unit}.service").read_text()
             self.assertIn(f"Requires=remote-agent-channel-check@{channel}.service", content)
             self.assertIn(f"After=remote-agent-channel-check@{channel}.service", content)
+
+
+class InstallerTest(unittest.TestCase):
+    def test_install_removes_telegram_command_links_on_transition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            toolbox = Path(tmp) / "bin"
+            toolbox.mkdir()
+            config = Path(tmp) / "config.json"
+            config.write_text('{"host_telegram_access": false}')
+            functions = "\n".join(support.agentctl_function(name) for name in
+                                  ("cmd_install", "install_tool_links", "check_telegram_iam"))
+            script = r"""
+RA_ROOT=$1
+LOCAL_BIN=$2
+CONFIG=$3
+AGENT_USER=agent
+ROOT_TOOLS=(ra-github)
+SLACK_SWITCH=null
+UNIT=remote-agent.service
+for name in need_root remove_disabled_channels ensure_needrestart_conf refresh_config set_hostname \
+            dpkg ensure_bwrap ensure_sandbox ensure_swap ensure_no_sshd ensure_user ensure_apps prune_traces \
+            ensure_shared_memory ensure_skills ensure_git_hooks refresh_work_accounts install_unit ensure_mcp \
+            ensure_gateway remove_browser_experiment ensure_home_line ensure_analytics log deploy_note; do
+  eval "$name() { :; }"
+done
+load_channel_switches() { TELEGRAM_CONFIGURED=$mode; }
+fingerprint() { echo same; }
+provider_name() { echo claude; }
+fallback_providers() { if [ "$mode" != false ]; then echo codex; fi; }
+gateway_providers() { :; }
+route_providers() { if [ "$mode" = false ]; then echo deepseek; fi; }
+as_provider() { if [ "$2" = provider_install ]; then echo "$1"; fi; }
+as_agent() { return 1; }
+service_account() { echo personal; }
+""" + functions + r"""
+mode=true
+cmd_install
+test -L "$LOCAL_BIN/tg-send"
+test -L "$LOCAL_BIN/agent-tasks"
+mode=false
+cmd_install
+test ! -e "$LOCAL_BIN/tg-send"
+test ! -e "$LOCAL_BIN/agent-tasks"
+test -L "$LOCAL_BIN/agent-dev"
+"""
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "_", str(support.ROOT / "host"), str(toolbox), str(config)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["claude", "codex", "claude", "deepseek"])
+
+    def test_aws_install_requires_applied_iam_revocation(self):
+        func = support.agentctl_function("check_telegram_iam")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.json"
+            for raw, expected in [('{}', 1), ('{"host_telegram_access":true}', 1),
+                                  ('{"host_telegram_access":"false"}', 1), ('{"host_telegram_access":false}', 0)]:
+                config.write_text(raw)
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", 'log() { echo "$*" >&2; }\n' + func
+                     + '\nTELEGRAM_CONFIGURED=false CONFIG=$1 check_telegram_iam', "_", str(config)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected)
+
+
+class UpdaterTest(unittest.TestCase):
+    def update(self, telegram, slack, *, candidate_aware, previous_aware=True, fail=False):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bundle = self.root / "host"
+        candidate = self.root / "candidate"
+        local_bin = self.root / "bin"
+        local_bin.mkdir()
+        for target, label, aware in ((bundle, "previous", previous_aware), (candidate, "candidate", candidate_aware)):
+            (target / "bin").mkdir(parents=True)
+            agentctl = target / "bin/agentctl"
+            status = int(label == "candidate" and fail)
+            agentctl.write_text(f'#!/bin/bash\necho "{label} $*"\nexit {status}\n')
+            agentctl.chmod(0o755)
+            if aware:
+                marker = target / "rootlib/ra_common/instance_switches.py"
+                marker.parent.mkdir(parents=True)
+                marker.touch()
+        functions = "\n".join(support.agentctl_function(name) for name in (
+            "cmd_update", "switch_aware_bundle", "compatible_bundle", "restore_previous_bundle", "rollback",
+            "updated_bundle_healthy",
+        ))
+        script = r"""
+HOST_BUNDLE=$1
+LOCAL_BIN=$2
+CANDIDATE=$3
+need_root() { :; }
+TELEGRAM_CONFIGURED=$4
+SLACK_SWITCH=$5
+load_channel_switches() { :; }
+health_check() { echo 'legacy health check'; }
+log() { echo "$*" >&2; }
+activity_record() { :; }
+fetch_host_bundle() { mv "$HOST_BUNDLE" "$HOST_BUNDLE.old"; mv "$CANDIDATE" "$HOST_BUNDLE"; }
+"""
+        return subprocess.run(
+            ["bash", "-eu", "-c", script + functions + "\ncmd_update", "_",
+             str(bundle), str(local_bin), str(candidate), telegram, slack],
+            capture_output=True, text=True,
+        )
+
+    def test_legacy_target_runs_with_the_updaters_health_check(self):
+        result = self.update("null", "null", candidate_aware=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["candidate install", "legacy health check"])
+
+    def test_legacy_target_rejected_without_running_its_installer(self):
+        result = self.update("false", "null", candidate_aware=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("current policy", result.stderr)
+        self.assertIn("previous", (self.root / "host/bin/agentctl").read_text())
+
+    def test_automatic_rollback_keeps_channel_off_and_skips_legacy_installer(self):
+        result = self.update("null", "false", candidate_aware=True, previous_aware=False, fail=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.splitlines(), ["candidate install"])
+        self.assertIn("current policy", result.stderr)
+        self.assertIn("candidate", (self.root / "host/bin/agentctl").read_text())
+
+    def test_automatic_rollback_reinstalls_switch_aware_previous_bundle(self):
+        result = self.update("false", "null", candidate_aware=True, fail=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.splitlines(), ["candidate install", "previous install --now"])

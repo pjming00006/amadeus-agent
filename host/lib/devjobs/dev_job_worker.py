@@ -28,6 +28,8 @@ def telegram():
     """(Telegram client, default chat id) from the bridge's SSM config, or (None, None)."""
     dj = _dj()
     try:
+        if not dj.host_config.instance_policy().telegram_clients_enabled():
+            return None, None
         sys.path.insert(0, str(dj.RA_ROOT / "lib"))
         from chat import telegram_bridge as tb
         cfg = tb.load_chat_config()
@@ -45,6 +47,11 @@ def code_hash():
     h = hashlib.sha256()
     for p in sorted((_dj().RA_ROOT / "lib").glob("**/*.py")):
         h.update(p.read_bytes())
+    policy = _dj().host_config.instance_policy()
+    try:
+        h.update(str(policy.telegram_clients_enabled()).encode())
+    except policy.SwitchError:
+        h.update(b"invalid")
     return h.hexdigest()
 
 

@@ -154,6 +154,25 @@ def fallback_providers(cfg=None, root=None, main=None, warn=None):
     return out
 
 
+def routed_fallback_providers(cfg=None):
+    """Keep legacy fallback providers used by a saved profile or non-chat route."""
+    import job_routes
+    import named_profiles
+    from ra_common import destinations
+
+    profiles = named_profiles.load()
+    registry = named_profiles.registry(profiles)
+    state = job_routes.load()
+    needed = {profile.agent for profile in profiles.values() if not profile.retired}
+    for ref in state.get("chain", ()):
+        if dest := destinations.resolve(destinations.Ref(ref), registry):
+            needed.add(dest.agent)
+    for kind in job_routes.KINDS:
+        if (rule := state["rules"].get(kind)) and (dest := job_routes.from_rule(rule, registry=registry)):
+            needed.add(dest.agent)
+    return [provider for provider in fallback_providers(cfg) if provider in needed]
+
+
 def env_file_defaults(path=None, environ=None):
     """Fill missing KEY=VALUE pairs from /etc/remote-agent/env into the environment."""
     environ = os.environ if environ is None else environ
@@ -253,15 +272,31 @@ def main(argv=None):
         len(argv) == 2 and argv[0] == "channel-start" and argv[1] in ("telegram", "slack")
     ):
         return switch_command(argv)
-    if len(argv) != 4 or argv[0] != "fallback-providers":
-        print("usage: host_config.py fallback-providers CONFIG ROOT MAIN", file=sys.stderr)
-        return 2
-    _, config, root, main_provider = argv
-    for p in fallback_providers(load(config), root, main_provider,
-                                warn=lambda p: print(f"[agentctl] chat_fallback: unknown provider '{p}'",
-                                                     file=sys.stderr)):
-        print(p)
-    return 0
+    if argv == ["route-providers"] or (
+        len(argv) == 4 and argv[0] in ("fallback-providers", "configured-fallback-providers")
+    ):
+        policy = instance_policy()
+        try:
+            enabled = policy.telegram_clients_enabled()
+            if argv == ["route-providers"]:
+                if not enabled:
+                    sys.path.insert(0, str(RA_ROOT / "lib"))
+                    for provider in routed_fallback_providers():
+                        print(provider)
+                return 0
+            if enabled or argv[0] == "configured-fallback-providers":
+                _, config, root, main_provider = argv
+                for provider in fallback_providers(
+                    load(config), root, main_provider,
+                    warn=lambda name: print(f"[agentctl] chat_fallback: unknown provider '{name}'", file=sys.stderr),
+                ):
+                    print(provider)
+            return 0
+        except Exception as exc:  # noqa: BLE001 (routing and policy both report errors to agentctl)
+            print(f"agentctl: error: {exc}", file=sys.stderr)
+            return 1
+    print("usage: host_config.py fallback-providers CONFIG ROOT MAIN | route-providers", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
