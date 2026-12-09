@@ -86,6 +86,11 @@ no AWS account.
 - Server-specific setup is in [MCP.md](../MCP.md). Setup errors with an explicit allowlist
   surface during install or in the server unit's journal. Existing server data and owner
   credentials stay on disk for re-enabling the server.
+- If the host already has a Mac pairing and you enable only one of `browser` and
+  `laptop-browser`, run `make home-line-setup` on the Mac after deploying this bundle
+  and before applying the allowlist on the host. This creates separate pairing files
+  so provisioning reads only the enabled browser's credential. A host browser with
+  no Mac pairing can run without the home line.
 - Claude.ai account connectors such as Zocdoc and Credit Karma are out of scope. Manage
   them in the Claude account. The MCP switch covers the browser server entries. The
   separate home line and laptop browser controls have their own settings.

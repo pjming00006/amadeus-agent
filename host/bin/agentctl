@@ -652,7 +652,8 @@ install_report_timer() {
 # $HOME_LINE_CONFIG through `ra-homeline --setup`, then runs `agentctl homeline`). Then: Tailscale from its apt
 # repo (keyring sha256-pinned), `ra-homeline --install` (joins the tailnet as tag:ra-host with shields up, gives
 # the browser its config), and the path unit that hands the browser's outbox to `ra-homeline --spool`. The path
-# unit is always installed (it waits for files that only a set-up browser writes). Never fatal. The same pairing
+# unit is always installed (it waits for files that only a set-up browser writes). Provisioning errors are fatal
+# with an explicit MCP allowlist. The same pairing
 # gives the laptop browser (docs/architecture/laptop-browser.md) its config, and its outbox its own path unit.
 HOME_LINE_CONFIG=$SECRETS_DIR/home-line/config.json
 HOME_LINE_UNITS=(remote-agent-home-line.path remote-agent-home-line.service remote-agent-laptop-browser.path
@@ -692,7 +693,10 @@ ensure_home_line() {
   if [ -f "$HOME_LINE_CONFIG" ]; then
     ensure_tailscale || log "warning: Tailscale isn't installed; the home line stays offline"
   fi
-  /usr/local/bin/ra-homeline --install || log "warning: ra-homeline --install reported a problem (see above)"
+  if ! /usr/local/bin/ra-homeline --install; then
+    log "warning: ra-homeline --install reported a problem (see above)"
+    [ "${MCP_CONFIGURED:-false}" = false ] || return 1
+  fi
 }
 
 # No sshd: admin access is SSM only (make shell, the SSM agent needs no sshd) and the security group has no
@@ -1014,7 +1018,7 @@ cmd_install() {
   fi
   ensure_gateway
   remove_browser_experiment
-  ensure_home_line
+  ensure_home_line || return 1
   ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
     deploy_note not-logged-in "$UNIT"
@@ -1531,7 +1535,7 @@ case "${1:-}" in
   skills) cmd_skills "${@:2}" ;;
   traces) cmd_traces "${@:2}" ;;
   # The home line, now (make home-line-setup runs this after storing its config): Tailscale, join, browser config.
-  homeline) need_root homeline; ensure_home_line ;;
+  homeline) need_root homeline; load_channel_switches && ensure_home_line ;;
   # Runs the nightly memory backup now (as the agent user, via its unit) and prints the result.
   memory-backup)
     need_root memory-backup
