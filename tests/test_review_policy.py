@@ -23,12 +23,13 @@ class ReviewPolicyTest(unittest.TestCase):
                 self.assertIn(facts["rule"], POLICY.select([facts["file"]]) | {"none"})
 
     def test_selects_multiple_areas_and_keeps_global_rules(self):
-        global_rules = {"R-API-1", "R-LEGACY-1", "R-STRICT-1", "R-TEST-1"}
+        global_rules = {"R-LEGACY-1", "R-STRICT-1", "R-TEST-1"}
         self.assertEqual(POLICY.select([]), global_rules)
         self.assertEqual(POLICY.select(["README.md", "host/bin/activity.bak", "host/lib/prompts/folder/review-fix.md"]),
                          global_rules)
+        self.assertEqual(POLICY.select(["host/bin/activity/nested"]), global_rules)
         selected = POLICY.select(["host/lib/chat/bridge.py", "host/lib/devjobs/ci_results.py"])
-        self.assertEqual(selected, global_rules | {"R-CHAT-1", "R-DEV-1", "R-OBS-1"})
+        self.assertEqual(selected, global_rules | {"R-API-1", "R-CHAT-1", "R-DEV-1", "R-OBS-1"})
         self.assertEqual(POLICY.select(["host/lib/prompts/review-fix.md"]), global_rules | {"R-DEV-1"})
         self.assertEqual(POLICY.select(["host/lib/tracing/nested/reader.py"]), global_rules | {"R-OBS-1"})
         prompt = POLICY.prompt(POLICY.select(["host/lib/chat/bridge.py"]), "")
@@ -36,6 +37,15 @@ class ReviewPolicyTest(unittest.TestCase):
         self.assertIn("R-CHAT-1", prompt)
         self.assertNotIn("R-DEV-1", prompt)
         self.assertNotIn("R-OBS-1", prompt)
+
+    def test_external_api_rule_applies_only_to_configured_paths(self):
+        for path in ("host/lib/chat/telegram_api.py", "host/bin/ra-app", "terraform/envs/prod/main.tf",
+                     "docs/architecture/chat-channels.md"):
+            with self.subTest(path=path):
+                self.assertIn("R-API-1", POLICY.prompt(POLICY.select([path]), ""))
+        for path in ("README.md", "docs/setup/routing.md", "host/lib/devjobs/review_policy.py"):
+            with self.subTest(path=path):
+                self.assertNotIn("R-API-1", POLICY.prompt(POLICY.select([path]), ""))
 
     def test_strict_brief_and_special_cases(self):
         facts = {"effect": "data", "trigger": "rare", "rule": "none", "trigger_reason": "A restart interrupts it."}

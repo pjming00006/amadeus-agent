@@ -104,6 +104,14 @@ class MainMoves:
 @unittest.skipUnless(shutil.which("git"), "needs git")
 class SyncInJobTest(MainMoves, GitJobTest):
 
+    def install_review_policy(self):
+        path = "docs/REVIEW-POLICY.md"
+        (self.clone / path).parent.mkdir()
+        shutil.copyfile(support.ROOT / path, self.clone / path)
+        self.sh(self.clone, "add", path)
+        self.sh(self.clone, "commit", "--quiet", "-m", "Add review policy")
+        self.sh(self.clone, "push", "--quiet", "origin", "main")
+
     def defer_to_holder(self, *, running=False, mixed=False):
         holder = {"id": "hold01", "status": "running" if running else "done", "verdict": "changes",
                   "repo": "r", "pr_number": 193, "lease": ["f.txt"]}
@@ -338,12 +346,26 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertIn("never a rebase, reset or force-push", rules)
 
     def test_final_check_syncs_when_main_moves_during_the_last_review(self):
-        self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],
+        self.install_review_policy()
+
+        def edit_pr(cwd):
+            chat = cwd / "host/lib/chat/telegram_api.py"
+            chat.parent.mkdir(parents=True)
+            chat.write_text("# Branch change\n")
+            run(cwd, "add", str(chat))
+            edit_f("branch version\n", "the change")(cwd)
+
+        self.steps = [[edit_pr, PR_BODY.format(what="x")],
                       [self.moves_main(), REVIEW_APPROVE],
                       [merge_main(), "merged"],
                       REVIEW_APPROVE]
         job = self.run_job()
         self.assertEqual(self.roles(), ["dev", "review", "dev", "review"])
+        full_rules, merge_rules = [self.calls[i][1]["RA_INSTRUCTIONS"] for i in (1, 3)]
+        for rule in ("R-CHAT-1", "R-API-1"):
+            self.assertIn(rule, full_rules)
+            self.assertNotIn(rule, merge_rules)
+        self.assertIn("R-STRICT-1", merge_rules)
         merge_review = self.calls[3][0]
         for text in ("Review of a merge resolution only", "git show --cc", "^1", "^2", "make validate",
                      "Merge check now: the branch merges cleanly"):
@@ -351,6 +373,31 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual(job["status"], "done")
         self.assertIn("Merge, then /deploy.", self.tg.texts()[-1])
         self.assertTrue(any("merge resolution: ✅ Approve" in c for c in self.gh.comments()))
+
+    def test_merge_review_selects_rules_for_resolution_edits_and_later_fixes(self):
+        self.install_review_policy()
+
+        def resolve_and_fix(cwd):
+            run(cwd, "merge", "--no-edit", "origin/main", check=False)
+            (cwd / "f.txt").write_text("resolved\n")
+            resolution = cwd / "host/lib/chat/chat_turn.py"
+            resolution.parent.mkdir(parents=True)
+            resolution.write_text("# Merge resolution edit\n")
+            run(cwd, "add", "-A")
+            run(cwd, "commit", "--quiet", "--no-edit")
+            fix = cwd / "host/lib/tracing/tracing.py"
+            fix.parent.mkdir(parents=True)
+            fix.write_text("# Follow-on fix\n")
+            run(cwd, "add", str(fix))
+            run(cwd, "commit", "--quiet", "-m", "Fix check")
+
+        self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],
+                      [self.moves_main(), REVIEW_APPROVE], [resolve_and_fix, "merged"], REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual(job["status"], "done")
+        for rule in ("R-CHAT-1", "R-OBS-1"):
+            self.assertNotIn(rule, self.calls[1][1]["RA_INSTRUCTIONS"])
+            self.assertIn(rule, self.calls[3][1]["RA_INSTRUCTIONS"])
 
     def test_final_check_that_cant_be_made_clean_needs_attention(self):
         self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],

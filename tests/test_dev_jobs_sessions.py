@@ -126,7 +126,8 @@ class StructuredReviewTest(JobHarness):
         finding = {"file": "host/lib/chat/bridge.py", "line": 20, "issue": "Trace field missing.",
                    "effect": "observability", "trigger": "normal", "rule": "R-CHAT-1", "severity": "major"}
         verdict = "```json\n" + json.dumps({"verdict": "changes", "findings": [finding]}) + "\n```"
-        self.replies[1:] = [("rev-1", "Trace field missing."), ("rev-1", verdict)]
+        malformed = 'Trace field missing.\n```json\n{"verdict":"changes","findings":[null]}\n```'
+        self.replies[1:] = [("rev-1", malformed), ("rev-1", verdict)]
         job, computed = self.run_job()
         self.assertEqual(computed, "approve")
         self.assertEqual(job["verdict"], "approve")

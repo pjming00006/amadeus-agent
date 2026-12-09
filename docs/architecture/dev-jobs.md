@@ -74,11 +74,13 @@ count on the job card. A merge-only review can add follow-ups while retaining th
 
 **Review policy.** When the target base contains the machine-readable block in
 [REVIEW-POLICY.md](../REVIEW-POLICY.md), the worker matches changed paths against its globs and
-supplies the matching rules and global rules. Merge reviews also include conflict paths. The reviewer
-reports the effect, trigger, reason for a rare trigger and applicable rule ID. The worker applies
+supplies the matching rules and global rules. Merge-only reviews select rules from conflict paths,
+merge resolution edits and later fixes. The reviewer reports the effect, trigger, reason for a rare
+trigger and applicable rule ID. The worker applies
 the policy matrix and brief overrides, logs the model and computed severities, and uses the computed
 grade in the PR comment and approval gate. Findings from older reviewers use their proposed
-severity. Repos without a machine-readable policy keep the generic review flow.
+severity. A malformed findings list follows the verdict retry flow. Repos without a machine-readable
+policy keep the generic review flow.
 
 The offline tests check 25 labelled findings from prior reviews against the matrix. To measure how
 a gateway model classifies the same findings, run

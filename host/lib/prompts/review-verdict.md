@@ -1,4 +1,4 @@
-Your review turn ended without the verdict block, so the runner can't read your verdict. Reply now with
+Your review turn ended without a readable verdict block. Reply now with
 only one fenced ```json block, in the format the rules give:
   {"verdict": "approve" | "changes", "summary": "one paragraph",
     "findings": [{"file": "path", "line": 0, "issue": "...", "fix": "...",
