@@ -236,11 +236,15 @@ claude_guard_rules() {
 # messages (parent_tool_use_id set) are left out.
 claude_chat_json() {
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    local parsed status=0
+    local parsed status=0 helper trace_fd=${RA_ROUTE_TRACE_FD:-}
+    helper="$(dirname "${BASH_SOURCE[0]}")/route_trace.py"
     if [ "$#" = 0 ]; then set -- cat; fi
-    # Wait for the CLI and parser before deciding whether to write diagnostics.
-    parsed=$(set -o pipefail; "$@" | claude_parse -R) || status=$?
-    python3 -I "$(dirname "${BASH_SOURCE[0]}")/route_trace.py" "$status" <<< "$parsed"
+    # Publish only redacted summaries while the CLI is still running.
+    parsed=$(set -o pipefail
+      (if [[ "$trace_fd" =~ ^[0-9]+$ ]]; then exec {trace_fd}>&-; fi; unset RA_ROUTE_TRACE_FD; "$@") |
+        claude_parse -R --unbuffered | python3 -I "$helper" capture
+    ) || status=$?
+    python3 -I "$helper" "$status" <<< "$parsed"
     return "$status"
   else
     claude_parse
@@ -271,8 +275,14 @@ claude_parse() {
       elif .subtype == "error_during_execution" and (.errors | type == "array" and length == 1)
         and (.errors[0] | type == "string") then .errors[0]
       else null end;
+    def zero_count: . == null or . == 0;
+    def zero_server_tool_counts: . == null or (type == "object" and all(.[]; zero_count));
+    def no_server_tools:
+      (.usage.server_tool_use | zero_server_tool_counts) and
+      (.modelUsage == null or (.modelUsage | type == "object" and all(.[];
+        type == "object" and (.webSearchRequests | zero_count))));
     def zero_output:
-      . == null or (type == "object" and (.output_tokens == null or .output_tokens == 0));
+      . == null or (type == "object" and (.output_tokens | zero_count));
     # Synthetic Claude API error messages can report stop_sequence with an empty sequence.
     def rejection_stop:
       . == null or . == "end_turn" or . == "stop_sequence";
@@ -283,7 +293,8 @@ claude_parse() {
       (.message.content | type == "array" and length == 1 and .[0].type == "text" and .[0].text == $terminal);
     def assistant_rejection($terminal; $rate_rejected):
       .type == "assistant" and .parent_tool_use_id == null and .agent_id == null and .aborted != true
-      and (.message.usage | zero_output) and (.message.stop_reason | rejection_stop)
+      and (.message.usage | zero_output and (.server_tool_use | zero_server_tool_counts))
+      and (.message.stop_reason | rejection_stop)
       and (.message.stop_sequence == null or .message.stop_sequence == "")
       and (matching_quota_error($terminal; $rate_rejected) or
         (.error as $tag | .message.content | type == "array" and length > 0 and all(.[];
@@ -336,8 +347,8 @@ claude_parse() {
       (.stop_reason | rejection_stop) and
       (.result == null or (.result | type == "string")) and
       (.errors == null or .errors == [] or .errors == [terminal_text]) and
-      (.usage | zero_output) and
-      (.modelUsage == null or (.modelUsage | type == "object" and all(.[]; .outputTokens == null or .outputTokens == 0))) and
+      (.usage | zero_output) and no_server_tools and
+      (.modelUsage == null or (.modelUsage | all(.[]; .outputTokens | zero_count))) and
       (.num_turns == null or .num_turns == 0 or .num_turns == 1) and
       (.permission_denials == null or .permission_denials == []) and
       .structured_output == null and .deferred_tool_use == null and .local_command == null and
@@ -346,7 +357,8 @@ claude_parse() {
       [$stream | to_entries[] | select(.value | type == "object" and .type == "result")] as $results
       | $results[0].value as $end
       | if ($results | length == 1) and ($end | terminal_rejection) and
-           (any($stream[] | .. | objects; .type == "tool_use" or .type == "tool_result") | not) then
+           (any($stream[] | .. | objects; .type == "tool_use" or .type == "tool_result" or
+             .type == "server_tool_use") | not) then
           $results[0].key as $index
           | $stream[:$index] as $before
           | ($end | terminal_text) as $text
@@ -381,13 +393,13 @@ claude_parse() {
         + (if .type == "rate_limit_event" then
              {rate_limit_info: ((.rate_limit_info | objects // {}) |
                {status: (.status | event_label), resetsAt: (.resetsAt | numbers // null)})}
-           elif .type == "result" then {result: redacted_result}
+           elif .type == "result" then {result: redacted_result,
+             server_tool_activity: (try (no_server_tools | not) catch null)}
            else {} end)
         | with_entries(select(.value != null))
       end;
-    ($ENV.RA_ORDERED_ROUTE == "1") as $ordered
-    | (if $ordered then [inputs | select(test("\\S")) | (try fromjson catch null)] else [inputs] end) as $stream
-    | [$stream[] | objects] as $ev
+    def reply($stream; $ordered):
+    [$stream[] | objects] as $ev
     | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
         | .message? | objects | .content? | arrays | .[] | objects | select(.type == "text") | .text | select(. != "")]) as $texts
     | ([$ev[] | select(.type == "result" or (has("type") | not))] | last) as $result
@@ -415,8 +427,10 @@ claude_parse() {
             . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
           else . end
       else . end
-    end
-    | if $ordered then
-        {reply: ., events: (if . == null or .error != null or .limited then [$stream[] | summary] else null end)}
-      else objects end'
+    end;
+    if $ENV.RA_ORDERED_ROUTE == "1" then
+      foreach ((inputs | select(test("\\S")) | {event: (try fromjson catch null)}), {}) as $item
+        ([]; if $item | has("event") then . + [$item.event] else . end;
+         if $item | has("event") then {event: ($item.event | summary)} else {reply: reply(.; true)} end)
+    else reply([inputs]; false) | objects end'
 }

@@ -98,7 +98,8 @@ Claude accepts personal and Team quota messages, structured `usage_limit_reached
 errors corroborated by a rejected rate-limit status. It requires one terminal result and allows an
 idle session status on either side of it. Tool calls, hook or task activity, interrupted terminal
 reasons, assistant output beyond provider rejection messages, and positive output-token counts block
-replay. Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
+replay. Server tool counts in total or per-model usage also block replay, even without separate tool events.
+Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
 `turn.failed` event. A 503 needs explicit capacity or pre-call rejection evidence for unattended replay.
 Stderr alone, an incomplete stream, timeouts and task failures stop the route.
 For scheduled work, the dispatcher checks for a durable cancellation intent after a retryable failure
@@ -129,7 +130,10 @@ sources, a fixed reason and outcome. Attempts share the turn's trace ID.
 `route.claude_rejection` records the event shapes for unverified Claude failures in the same daily trace
 file, including after an abnormal CLI exit. It includes the attempt ID, exit code, event types and
 subtypes, rate-limit status and reset timestamp, terminal reason and API error codes, the result's
-error flag, recognized rejection phrases, and counts of tool-use and assistant text blocks.
+error flag, recognized rejection phrases, server tool activity, and counts of tool-use and assistant text blocks.
+The adapter flushes redacted summaries to a temporary file as events arrive. If the bridge stops the
+process group on timeout, it records the flushed rows as `route.provider_timeout` under the same trace
+and attempt IDs.
 Message contents, tool payloads, and the rest of the result text are omitted.
 `route.exhausted` records exhausted plans. Prompts, replies and credentials stay
 out of routing traces. Telegram uses the same ID order for ranked choices and appends off-chain choices in
