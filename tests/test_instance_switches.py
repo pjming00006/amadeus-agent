@@ -13,6 +13,7 @@ from unittest import mock
 
 import support
 from ra_common import approval, instance_switches, trace
+import accounts
 import agent_memory
 import host_config
 import job_routes
@@ -53,7 +54,9 @@ class SwitchPolicyTest(unittest.TestCase):
                 code, out, _ = self.command("instance-switches")
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out), {"channels": {"telegram": True, "slack": enabled == 0},
-                                              "vault": {"enabled": False}})
+                                              "vault": {"enabled": False},
+                                              "memory": {"enabled": True, "backup": True,
+                                                         "timezone": "America/Los_Angeles"}})
         self.flag.touch()
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
         self.assertEqual(self.command("channel-start", "slack")[0], 0)
@@ -65,7 +68,9 @@ class SwitchPolicyTest(unittest.TestCase):
         code, out, _ = self.command("instance-switches")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), {"channels": {"telegram": False, "slack": True},
-                                          "vault": {"enabled": False}})
+                                          "vault": {"enabled": False},
+                                          "memory": {"enabled": True, "backup": True,
+                                                     "timezone": "America/Los_Angeles"}})
         self.assertEqual(self.command("channel-start", "slack")[0], 0)
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
         self.trace.assert_called_with("agentctl", 3, action="telegram.start", reason="channel_disabled")
@@ -76,6 +81,40 @@ class SwitchPolicyTest(unittest.TestCase):
                     read(*args)
             client.assert_not_called()
             root_aws.assert_not_called()
+
+    def test_memory_policy_controls_full_and_lean_prompts(self):
+        for enabled, backup in ((True, True), (True, False), (False, False)):
+            config = {"enabled": enabled, "backup": backup}
+            if backup:
+                config.update(repo="work/memory", timezone="America/New_York")
+            with self.subTest(config=config), mock.patch.object(agent_memory, "memory_dir", return_value=self.root):
+                self.file.write_text(json.dumps({"memory": config}))
+                self.assertEqual(json.loads(self.command("instance-switches")[1])["memory"], config)
+                for profile in ("lean", "full"):
+                    self.assertEqual(bool(agent_memory.memory_section("codex", profile)), enabled)
+                    self.assertEqual(agent_memory.memory_section("claude", profile), "")
+
+    def test_invalid_memory_policy_fails_without_legacy_defaults(self):
+        for config, error in (
+            ({}, "memory.enabled"),
+            ({"enabled": True, "backup": "yes"}, "JSON boolean"),
+            ({"enabled": True, "backup": True}, "memory.repo"),
+            ({"enabled": True, "backup": True, "repo": "owner/.."}, "memory.repo"),
+            ({"enabled": False, "backup": True, "repo": "work/memory"}, "requires memory.enabled"),
+            ({"enabled": True, "timezone": "Unknown/Zone"}, "memory.timezone"),
+        ):
+            with self.subTest(config=config):
+                self.file.write_text(json.dumps({"memory": config}))
+                code, out, err = self.command("channel-policy")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(error, err)
+
+    def test_chat_launcher_drops_the_shared_memory_grant_when_disabled(self):
+        self.file.write_text('{"memory":{"enabled":false}}')
+        with (mock.patch("accounts.subprocess.Popen") as spawn,
+              mock.patch("tracing.turn_record.started", return_value=None)):
+            accounts.start_chat("codex", "main", None, {"RA_SHARED_MEMORY_ENABLED": "1"})
+        self.assertEqual(spawn.call_args.kwargs["env"]["RA_SHARED_MEMORY_ENABLED"], "0")
 
     def test_vault_policy_and_memory_prompt_profiles(self):
         vault = {"enabled": True, "repo": "owner/my-notes", "clone_path": "/srv/notes/Personal Notes"}
@@ -403,7 +442,7 @@ AGENT_USER=agent
 ROOT_TOOLS=(ra-github)
 SLACK_SWITCH=null
 UNIT=remote-agent.service
-for name in need_root remove_disabled_channels ensure_needrestart_conf refresh_config set_hostname \
+for name in need_root remove_disabled_channels remove_disabled_memory_backup ensure_needrestart_conf refresh_config set_hostname \
             dpkg ensure_bwrap ensure_sandbox ensure_swap ensure_no_sshd ensure_user ensure_apps prune_traces \
             ensure_shared_memory ensure_skills ensure_git_hooks refresh_work_accounts install_unit ensure_mcp \
             ensure_gateway remove_browser_experiment ensure_home_line ensure_analytics log deploy_note; do

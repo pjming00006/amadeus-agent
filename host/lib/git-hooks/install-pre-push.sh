@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-pre-push.sh DIR REPO [VAULT_MODE]: puts the pre-push guard (pre-push next to this file) into the clone DIR of
+# install-pre-push.sh DIR REPO [MODE]: puts the pre-push guard (pre-push next to this file) into the clone DIR of
 # the repo REPO. Run as the agent user by agentctl: `agentctl clone` (make repo-add, ra-repo --created) and
 # `agentctl install` (every deploy, for each clone on root's repo list). Prints a line only when it changes
 # something or skips; exit 0 unless DIR is unusable.
@@ -13,7 +13,7 @@ set -euo pipefail
 HOOK="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/pre-push"
 
 # Repos whose workflow pushes their main on purpose: no guard. The one list (agentctl clone/install).
-#   remote-agent-memory  host/lib/memory-backup.sh pushes the nightly memory backup to its main.
+#   remote-agent-memory  the legacy nightly memory backup. Explicit policy supplies its own target.
 #   notes-repo    the owner's reading log (no code): its AGENTS.md has the agent commit and push
 #                        main after every reading check-in.
 EXEMPT=(remote-agent-memory notes-repo)
@@ -21,7 +21,7 @@ EXEMPT=(remote-agent-memory notes-repo)
 dir=${1:?usage: install-pre-push.sh DIR REPO}
 repo=${2:?usage: install-pre-push.sh DIR REPO}
 name=${repo#*/}
-vault_mode=${3:-}
+mode=${3:-}
 
 say() { printf 'pre-push guard: %s\n' "$*"; }
 
@@ -31,7 +31,7 @@ trace_vault_guard() {
   python3 -I "${HOOK%/*}/../tracing/tracing.py" action agentctl vault.hook.reconcile "$outcome" \
     </dev/null >/dev/null 2>&1 || true
 }
-if [ -n "$vault_mode" ]; then
+if [[ "$mode" = enabled || "$mode" = disabled ]]; then
   trap 'trace_vault_guard "$?"' EXIT
 fi
 
@@ -40,9 +40,9 @@ ours() { grep -qF -e "remote-agent pre-push guard" -e "Push an agent/* branch an
 
 exempt() {
   local e
-  case "$vault_mode" in
-    enabled) return 0 ;;
-    disabled) return 1 ;;
+  case "$mode" in
+    enabled|memory) return 0 ;;
+    disabled|guarded) return 1 ;;
   esac
   for e in "${EXEMPT[@]}"; do [ "${name,,}" = "$e" ] && return 0; done
   return 1
@@ -50,7 +50,7 @@ exempt() {
 
 common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
   { echo "pre-push guard: $dir is not a git clone; skipped" >&2; exit 1; }
-if [ "$vault_mode" = enabled ]; then
+if [ "$mode" = enabled ]; then
   if [ "$(git -C "$dir" rev-parse --is-inside-work-tree --show-prefix)" != true ]; then
     echo "pre-push guard: vault.clone_path must be the root of the clone" >&2
     exit 1

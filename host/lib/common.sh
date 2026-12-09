@@ -20,7 +20,9 @@ workdir() {
 # Shared memory folder for every agent (lib/shared-memory.sh sets it up; lib/agent_memory.py
 # describes it to providers without native memory). Same default in both.
 memory_dir() {
-  printf '%s' "${RA_MEMORY_DIR:-$HOME/agent-memory}"
+  if [ "${RA_SHARED_MEMORY_ENABLED:-1}" = 1 ]; then
+    printf '%s' "${RA_MEMORY_DIR:-$HOME/agent-memory}"
+  fi
 }
 
 # Files the owner sends in Telegram (lib/chat/telegram_files.py FILES_DIR: ~/files/YYYY-MM-DD/).

@@ -107,6 +107,8 @@ def switch_command(argv):
                 ).returncode == 0
             print(json.dumps({"channels": channels,
                               "vault": (configured or {}).get("vault") if internal else vault,
+                              "memory": policy.memory(configured),
+                              **({"memory_configured": "memory" in (configured or {})} if internal else {}),
                               **({"vault_identity_supported": True} if internal else {}),
                               **({"mcp": configured["mcp"]} if configured and "mcp" in configured else {})},
                              indent=2))

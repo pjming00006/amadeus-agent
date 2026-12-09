@@ -52,11 +52,13 @@ if [ "${1:-}" = instance-switches ]; then
   [ "$#" -eq 1 ] || { echo "usage: agentctl instance-switches" >&2; exit 2; }
   exec python3 -I "$RA_ROOT/lib/host_config.py" instance-switches
 fi
-# /etc/remote-agent/env is written by cloud-init on the host.
-set -a
-# shellcheck source=/dev/null
-. /etc/remote-agent/env
-set +a
+# /etc/remote-agent/env is written by cloud-init. Export also works without AWS.
+if [ "${1:-}" != memory ]; then
+  set -a
+  # shellcheck source=/dev/null
+  . /etc/remote-agent/env
+  set +a
+fi
 
 AGENT_USER=agent
 AGENT_UID=2000 # fixed so file ownership on the persistent volume survives rebuilds
@@ -398,8 +400,27 @@ prune_traces() {
 # lib/shared-memory.sh (idempotent) sets Claude's autoMemoryDirectory, migrates the old
 # per-project Claude memory and links ~/.claude/CLAUDE.md + ~/.codex/AGENTS.md.
 ensure_shared_memory() {
-  sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" ||
-    { log "warning: shared memory setup failed; agents keep their old memory until the next install"; return 0; }
+  local mode=legacy
+  if [ "$MEMORY_ENABLED" = false ]; then
+    local rc=0
+    sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" disabled || rc=$?
+    trace_memory_action memory.disconnect "$rc"
+    return "$rc"
+  fi
+  [ "$MEMORY_CONFIGURED" = false ] || mode=enabled
+  if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" "$mode"; then
+    if [ "$mode" = legacy ]; then
+      log "warning: shared memory setup failed; agents keep their old memory until the next install"
+      return 0
+    fi
+    echo "agentctl: error: could not set up shared memory" >&2
+    return 1
+  fi
+  if [ -n "$MEMORY_REPO" ]; then
+    sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" "$AGENT_HOME/agent-memory" \
+      "$AGENT_HOME/workspace/${MEMORY_REPO#*/}"
+    return
+  fi
   sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" "$AGENT_HOME/agent-memory"
 }
 
@@ -517,20 +538,25 @@ cmd_mcp() {
 }
 
 install_unit() {
-  local u units=("$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHANNEL_CHECK_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH")
+  local u tz=${MEMORY_TIMEZONE:+ $MEMORY_TIMEZONE}
+  local units=("$UNIT" "${IDLE_UNITS[@]}" "$CHANNEL_CHECK_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH")
+  [ "$MEMORY_BACKUP" = false ] || units+=("${BACKUP_UNITS[@]}")
   [ "$TELEGRAM_CONFIGURED" = false ] || units+=("$CHAT_UNIT")
   [ "$SLACK_SWITCH" = false ] || units+=("$SLACK_UNIT")
   for u in "${units[@]}"; do
-    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g; s#@MEMORY_TIMEZONE@#$tz#g" \
       "$RA_ROOT/systemd/$u" >"$SYSTEMD_DIR/$u"
   done
   systemctl daemon-reload
   systemctl enable "$UNIT" >/dev/null
   # The timer always runs; idle-check itself does nothing when idle_stop_minutes is 0.
   systemctl enable --now remote-agent-idle.timer >/dev/null
-  # 23:30 America/Los_Angeles, Persistent (a missed run happens at the next boot).
-  # Skips itself (exit 0) until ~/workspace/remote-agent-memory is cloned.
-  systemctl enable --now remote-agent-memory-backup.timer >/dev/null
+  if [ "$MEMORY_BACKUP" = true ]; then
+    local rc=0
+    systemctl enable --now remote-agent-memory-backup.timer >/dev/null || rc=$?
+    trace_memory_action memory_backup.enable "$rc"
+    [ "$rc" -eq 0 ] || return "$rc"
+  fi
   systemctl enable --now "$EVAL_PATH" >/dev/null
   # The chat bridge idles by itself when the wake bot isn't deployed. Restarting
   # it picks up new bridge code. On stop it lets running turns finish (up to 90 s,
@@ -564,6 +590,39 @@ load_channel_switches() {
   VAULT_ENABLED=$(jq -r '.vault.enabled // false' <<<"$policy")
   VAULT_REPO=$(jq -r '.vault.repo // empty' <<<"$policy")
   VAULT_PATH=$(jq -r '.vault.clone_path // empty' <<<"$policy")
+  MEMORY_CONFIGURED=$(jq -r '.memory_configured' <<<"$policy")
+  MEMORY_ENABLED=$(jq -r '.memory.enabled' <<<"$policy")
+  MEMORY_BACKUP=$(jq -r '.memory.backup' <<<"$policy")
+  MEMORY_REPO=$(jq -r '.memory.repo // empty' <<<"$policy")
+  MEMORY_TIMEZONE=$(jq -r '.memory.timezone // empty' <<<"$policy")
+}
+
+remove_disabled_memory_backup() {
+  [ "${MEMORY_BACKUP:-true}" = false ] || return 0
+  local unit rc
+  # Stop the timer first so it can't start the service while we remove it.
+  for unit in "${BACKUP_UNITS[1]}" "${BACKUP_UNITS[0]}"; do
+    if systemctl cat "$unit" >/dev/null 2>&1; then
+      rc=0
+      systemctl disable --now "$unit" >/dev/null || rc=$?
+      trace_memory_action memory_backup.disable "$rc" "$unit"
+      [ "$rc" -eq 0 ] || return "$rc"
+    fi
+    rm -f "$SYSTEMD_DIR/$unit" || return 1
+  done
+  systemctl daemon-reload
+}
+
+trace_memory_action() {
+  python3 -I - "$RA_ROOT/rootlib" "$@" <<'EOF' || true
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ra_common import trace
+
+trace.trace_write("agentctl", int(sys.argv[3]), action=sys.argv[2],
+                  meta={"unit": sys.argv[4]} if len(sys.argv) > 4 else {})
+EOF
 }
 
 check_telegram_iam() {
@@ -962,6 +1021,7 @@ cmd_install() {
   esac
   load_channel_switches || return 1
   remove_disabled_channels || return 1
+  remove_disabled_memory_backup || return 1
   install_tool_links
   local before; before=$(fingerprint)
   ensure_needrestart_conf
@@ -972,8 +1032,9 @@ cmd_install() {
   dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
     apt_get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
-  # rsync: the memory backup (lib/memory-backup.sh).
-  dpkg -s make python3-venv rsync >/dev/null 2>&1 || apt_get install -y -q make python3-venv rsync >/dev/null
+  local packages=(make python3-venv)
+  if [ "${MEMORY_BACKUP:-true}" = true ]; then packages+=(rsync); fi
+  dpkg -s "${packages[@]}" >/dev/null 2>&1 || apt_get install -y -q "${packages[@]}" >/dev/null
   if [ "$SLACK_SWITCH" = true ]; then
     dpkg -s python3-websockets >/dev/null 2>&1 || apt_get install -y -q python3-websockets >/dev/null
   fi
@@ -1126,6 +1187,11 @@ switch_aware_bundle() {
 }
 
 compatible_bundle() {
+  if [ "${MEMORY_CONFIGURED:-false}" = true ] &&
+     ! python3 -I "$1/lib/host_config.py" channel-policy | jq -e '.memory_configured == true' >/dev/null; then
+    log "this host bundle cannot apply the current memory policy"
+    return 1
+  fi
   if [ "${VAULT_CONFIGURED:-false}" = true ] &&
      ! python3 -I "$1/lib/host_config.py" channel-policy | jq -e '.vault_identity_supported == true' >/dev/null; then
     log "this host bundle cannot apply the current vault policy"
@@ -1258,7 +1324,7 @@ cmd_status() {
   python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" brief 2>/dev/null || true
   python3 -I "$RA_ROOT/$GATEWAY_PY" brief 2>/dev/null || true
   gpu_status
-  memory_backup_status
+  load_channel_switches && memory_backup_status
   echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
   for p in $(provider_name) $(fallback_providers); do
@@ -1280,6 +1346,10 @@ gpu_status() {
 
 # "memory backup: <time> ok: sync 2026-11-30: 3 changed, pushed abc1234" (last run, from the status file).
 memory_backup_status() {
+  if [ "$MEMORY_BACKUP" = false ]; then
+    echo "memory backup: off"
+    return
+  fi
   local last="never run"
   [ -r "$BACKUP_STATUS" ] && last=$(head -1 "$BACKUP_STATUS")
   echo "memory backup: $last (next: $(systemctl show -P NextElapseUSecRealtime remote-agent-memory-backup.timer 2>/dev/null || echo '?'))"
@@ -1540,11 +1610,17 @@ cmd_clone() {
 # and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh
 # (which holds the list of other exempt repos that push their main on purpose).
 install_pre_push() {
-  local repo=$1 dest=$2 mode='' vault_repo=${VAULT_REPO:-}
+  local repo=$1 dest=$2 name=${1#*/} mode='' vault_repo=${VAULT_REPO:-}
   if [ "${repo,,}" = "${vault_repo,,}" ]; then
     mode=disabled
     if [ "${VAULT_ENABLED:-false}" = true ] && [ "$dest" = "$VAULT_PATH" ]; then
       mode=enabled
+    fi
+  elif [ "${MEMORY_CONFIGURED:-false}" = true ]; then
+    if [ "${repo,,}" = "${MEMORY_REPO,,}" ] && [ "$dest" = "$AGENT_HOME/workspace/${MEMORY_REPO#*/}" ]; then
+      mode=memory
+    elif [ "${name,,}" = remote-agent-memory ]; then
+      mode=guarded
     fi
   fi
   if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/git-hooks/install-pre-push.sh" "$dest" "$repo" "$mode" </dev/null; then
@@ -1563,14 +1639,37 @@ ensure_git_hooks() {
   if [ -n "${VAULT_REPO:-}" ]; then
     load_channel_switches apply-vault-policy || return 1
   fi
+  if [ -n "${MEMORY_REPO:-}" ]; then
+    install_pre_push "$MEMORY_REPO" "$AGENT_HOME/workspace/${MEMORY_REPO#*/}" || return 1
+  fi
   [ -f "$GITHUB_REPOS_FILE" ] && [ ! -L "$GITHUB_REPOS_FILE" ] || return 0
   while IFS= read -r repo || [ -n "$repo" ]; do
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || continue
     case "${repo#*/}" in . | ..) continue ;; esac
     dest="$AGENT_HOME/workspace/${repo#*/}"
     [ -d "$dest" ] && [ "$dest" != "${VAULT_PATH:-}" ] || continue
+    [ -z "${MEMORY_REPO:-}" ] || [ "$dest" != "$AGENT_HOME/workspace/${MEMORY_REPO#*/}" ] || continue
     install_pre_push "$repo" "$dest" || return 1
   done <"$GITHUB_REPOS_FILE"
+}
+
+cmd_memory_export() {
+  local rc=0 outcome="done"
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "agentctl: refused: run sudo agentctl memory export DIRECTORY" >&2
+    python3 -I "$RA_ROOT/lib/tracing/tracing.py" action agentctl memory_backup.export refused --reason root_required || true
+    return 3
+  fi
+  if [ "$#" -ne 2 ] || [ "$1" != export ]; then
+    echo "usage: agentctl memory export DIRECTORY" >&2
+    trace_memory_action memory_backup.export 2
+    return 2
+  fi
+  sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" export "$2" || rc=$?
+  trace_memory_action memory_backup.export "$rc"
+  [ "$rc" -eq 0 ] || outcome=failed
+  activity_record memory export "$outcome" owner "shared memory export"
+  return "$rc"
 }
 
 case "${1:-}" in
@@ -1595,12 +1694,22 @@ case "${1:-}" in
   # Runs the nightly memory backup now (as the agent user, via its unit) and prints the result.
   memory-backup)
     need_root memory-backup
-    systemctl start remote-agent-memory-backup.service || true
+    load_channel_switches || exit 1
+    if [ "$MEMORY_BACKUP" = false ]; then
+      echo "agentctl: refused: memory backup is disabled on this install" >&2
+      trace_memory_action memory_backup.run 3
+      exit 3
+    fi
+    rc=0
+    systemctl start remote-agent-memory-backup.service || rc=$?
     memory_backup_status
+    [ "$MEMORY_CONFIGURED" = true ] || rc=0
+    exit "$rc"
     ;;
+  memory) cmd_memory_export "${@:2}" ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -u 'ra-gateway*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|instance-switches|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|instance-switches|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|memory export DIRECTORY|restart|logs}" >&2
     exit 2
     ;;
 esac
