@@ -15,6 +15,9 @@ shared `INSTRUCTIONS.md` through `~/.codex/AGENTS.md`, but does not receive the 
 are kept under a new name; conflicting index notes are archived under `.migration/` and logged in the deploy output).
 Details in docs/ARCHITECTURE.md.
 
+Use the [instance switches](../architecture/instance-switches.md#shared-memory-and-backup)
+to keep shared memory local, set a backup target or turn off shared memory.
+
 What goes in memory: your **preferences and working context** (how you like agents to work, corrections,
 standing decisions, ongoing projects with agents, pointers). Not your knowledge base: diaries, learning and
 reading notes and reflections go where you specify. Memory only points to them. `README.md` in the
@@ -23,7 +26,7 @@ absent and refreshes its generated notes guidance when the vault setting changes
 
 ### Nightly backup to GitHub
 
-Every day at 23:30 America/Los_Angeles (or at the next boot, if the host was stopped then) the
+With the default policy, every day at 23:30 America/Los_Angeles (or at the next boot, if the host was stopped then) the
 `remote-agent-memory-backup.timer` runs `host/lib/memory-backup.sh` as the agent user: plain bash, git and
 rsync, no agent turn, no credits. It mirrors `~/agent-memory/` into the clone
 `~/workspace/remote-agent-memory`, commits `sync YYYY-MM-DD: N changed` only when something changed, and
@@ -32,9 +35,17 @@ AWS, Anthropic, OpenAI, Slack, Google or Telegram token formats) are held back a
 `.migration/` and editor/tmp files are ignored. It doesn't keep the host up: it writes no agent
 transcripts and is done in seconds.
 
-One-time setup: ask the agent for the repo (`sudo ra-repo` for `remote-agent-memory`) and tap Create in
-Telegram; the host clones it with a write deploy key. Until then each run logs "remote not set up" and exits 0.
+For the legacy policy, provision `remote-agent-memory` using the
+[repo setup](repos.md#giving-the-agent-repos). Until then each run logs "remote not set up" and exits 0.
+With an explicit backup policy, provision the private repo in `memory.repo` before applying the switch.
 
 - `sudo agentctl status` shows `memory backup: <time> <ok|skipped|warning|error>: …` and the next run.
 - `sudo agentctl memory-backup` runs it now. Logs: `journalctl -u remote-agent-memory-backup`.
 - If it says "diverged" (someone pushed other commits), fix the clone by hand; it never force-pushes.
+
+### Manual export
+
+Run `sudo agentctl memory export DIRECTORY` with an existing directory writable by the agent
+outside the shared memory folder. It prints the path of the dated, unencrypted `tar.gz` archive.
+The archive includes the entire folder, including hidden files, and preserves symlinks as links.
+The command works with nightly backup disabled.

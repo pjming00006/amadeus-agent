@@ -19,6 +19,36 @@ INSTR=$MEM/INSTRUCTIONS.md
 
 log() { printf '[shared-memory] %s\n' "$*" >&2; }
 
+# Remove the wiring created by this script while preserving the shared files and
+# unrelated provider settings. Alt accounts may have their own settings files.
+if [ "${1:-}" = disabled ]; then
+  shared=$(realpath -m -- "$MEM")
+  shopt -s nullglob
+  for settings in "$HOME"/.claude{,-work}/settings.json; do
+    [ -s "$settings" ] || continue
+    settings=$(realpath -- "$settings")
+    current=$(jq -r 'if type == "object" then .autoMemoryDirectory // empty else error("Expected a JSON object") end' "$settings")
+    if [[ "$current" = \~/* ]]; then current=$HOME/${current:2}; fi
+    if [[ "$current" = /* ]]; then
+      current=$(realpath -m -- "$current")
+      if [[ "$current" = "$shared" || "$current" = "$shared/"* ]]; then
+        tmp=$(mktemp "$settings.XXXXXX")
+        jq 'del(.autoMemoryDirectory)' "$settings" >"$tmp"
+        chmod --reference="$settings" "$tmp"
+        mv -- "$tmp" "$settings"
+      fi
+    fi
+  done
+  for link in "$HOME"/.claude{-work,}/CLAUDE.md "$HOME"/.codex{-work,}/AGENTS.md \
+              "$HOME"/.claude{,-work}/projects/*/memory; do
+    if [ -L "$link" ]; then
+      current=$(realpath -m -- "$link")
+      if [[ "$current" = "$shared" || "$current" = "$shared/"* ]]; then rm -- "$link"; fi
+    fi
+  done
+  exit 0
+fi
+
 # --- 1. folder + Claude setting ------------------------------------------------
 mkdir -p "$MEM"
 chmod 700 "$MEM"
@@ -39,6 +69,7 @@ if jq -e 'type == "object"' "$settings" >/dev/null 2>&1; then
   fi
 else
   log "warning: $settings is not a JSON object; left alone (set autoMemoryDirectory=$MEM by hand)"
+  if [ "${1:-}" = enabled ]; then exit 1; fi
 fi
 
 # --- 2. migrate per-project Claude memory --------------------------------------

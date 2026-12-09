@@ -7,8 +7,8 @@ the file.
 
 The file is a JSON object. The optional `channels` object accepts `telegram` and `slack`.
 Each optional switch takes the JSON boolean `true` or `false`. Unknown keys, duplicate keys,
-wrong types and unsafe file permissions make validation fail. The file holds switches.
-Keep settings and credentials in the sources described in each setup guide.
+wrong types and unsafe file permissions make validation fail. Keep credentials in the
+sources described in each setup guide.
 Agent profiles and routing still use their existing configuration.
 
 The optional `mcp.enabled` array lists the shared MCP servers this host can use. Use server
@@ -19,6 +19,12 @@ disconnect every shared server. Provider and account filters still apply within 
 The optional `vault` object controls the personal knowledge vault. Set `enabled` to
 `true` and supply `repo` as a GitHub `owner/name` and `clone_path` as an absolute path.
 Omitting `vault` or setting `"vault": {"enabled": false}` turns it off.
+
+The optional `memory` object controls shared agent memory and its nightly Git backup.
+Set `enabled` to `true` to share memory across providers. Set `backup` to `true` to
+enable the nightly push and supply `repo` as a private GitHub `owner/name`. An explicit
+memory section defaults to backup off. Omitting the entire section keeps the legacy
+shared folder, backup checkout and Pacific schedule.
 
 ## Personal install
 
@@ -32,6 +38,12 @@ Omitting `vault` or setting `"vault": {"enabled": false}` turns it off.
     "enabled": true,
     "repo": "pjming00006/my-vault",
     "clone_path": "/srv/agent/home/workspace/my-vault"
+  },
+  "memory": {
+    "enabled": true,
+    "backup": true,
+    "repo": "pjming00006/remote-agent-memory",
+    "timezone": "America/Los_Angeles"
   }
 }
 ```
@@ -52,6 +64,10 @@ Slack needs the [Slack pilot settings and credentials](../setup/slack-pilot.md).
   },
   "vault": {
     "enabled": false
+  },
+  "memory": {
+    "enabled": true,
+    "backup": false
   }
 }
 ```
@@ -66,7 +82,7 @@ no AWS account.
   systemd enablement and local config. The old Telegram flag takes precedence even over
   `"telegram": true` for bridge startup. Host tools keep their legacy access with that
   flag. Remove the flag when you want to start the bridge again.
-- Run `agentctl instance-switches` to print effective channel and vault switches and any
+- Run `agentctl instance-switches` to print effective channel, vault and memory switches and any
   configured MCP allowlist as JSON. On a
   standalone host use `/opt/remote-agent/bin/agentctl instance-switches`. For a legacy Slack
   install the command reports systemd enablement. The output describes policy and boot
@@ -113,9 +129,9 @@ With the vault enabled, the host's memory prompts identify the configured reposi
 clone path. The flight-price baseline skill uses that clone when Google Flights is
 available. The configured clone can push to its main branch under the owner's vault rules.
 The host installer checks the clone and its origin before applying the exemption.
-The vault path must be separate from shared agent memory and its nightly backup checkout
-(`/srv/agent/home/workspace/remote-agent-memory`), including paths that resolve there
-through symlinks.
+The vault path must be separate from shared agent memory and any backup checkout,
+including paths that resolve there through symlinks. The legacy backup checkout is
+`/srv/agent/home/workspace/remote-agent-memory`.
 For a new clone, use [`make repo-add`](../setup/repos.md#giving-the-agent-repos) after
 setting the policy. Deploys do not create or sync the clone.
 
@@ -147,6 +163,30 @@ personal example above. Keep the existing channel and MCP selections and file pe
 Check `agentctl instance-switches`, then run `sudo agentctl install` and
 `sudo agentctl health-check`. Later releases can use the normal deploy command.
 
+## Shared memory and backup
+
+Deploy a bundle that supports memory switches before adding the `memory` object. Run
+`sudo agentctl install` after editing the file on a full host. Start a new Remote Control
+session to reload provider settings.
+
+- With `backup` off, the installer stops, disables and removes the backup units. Shared
+  memory stays local and needs no GitHub repo or deploy key. You can leave `repo` in the
+  policy when you switch backup off.
+- With `enabled` off, the host omits memory prompts and removes the links and Claude
+  settings that point at the shared folder. The folder and its contents stay on disk.
+- With `backup` on, provision the configured private repo and its write deploy key using
+  the [repo setup](../setup/repos.md#giving-the-agent-repos). The checkout lives at
+  `~/workspace/<repo-name>` under the agent account. The installer checks that it exists
+  and that its fetch and push URLs both match `memory.repo`. The backup checks again at
+  each run. Missing or mismatched targets fail with an error.
+- Backup runs at 23:30 in `memory.timezone`, an optional IANA time zone such as
+  `America/New_York`. With an explicit memory policy and no time zone, it uses the
+  host's local time. A run missed while the host was off runs at the next boot.
+- While memory is enabled, run `sudo agentctl memory export DIRECTORY` for a manual
+  backup. Use an existing directory writable by the agent, outside the shared memory
+  folder. The command prints the dated `tar.gz` path. The private archive includes hidden
+  files and holds symlinks as links. It is unencrypted.
+
 ## AWS access and rollback
 
 On an existing AWS host, deploy the switch-aware bundle before creating `instance.json`.
@@ -163,7 +203,7 @@ Then set `host_telegram_access = true` and run `make apply ALLOW_HOST_TELEGRAM_A
 from the laptop. Run `sudo agentctl install` again to start the bridge.
 
 Rollback to a bundle from before instance switches is available on legacy installs.
-Once you explicitly set a channel, MCP allowlist, or vault policy, roll back to a bundle that supports
+Once you explicitly set a channel, MCP allowlist, vault or memory policy, roll back to a bundle that supports
 those switches.
 Telegram and laptop deploys reject plans that drop the applied Telegram restriction
 before running Terraform apply. For a laptop rollback, run `make deploy TF_DIR=<target>/terraform/envs/prod`
