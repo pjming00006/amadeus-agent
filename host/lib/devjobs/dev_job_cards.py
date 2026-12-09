@@ -163,6 +163,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     route = (("Profile pin", chat_selection.name(pin) if pin else "Default"),
              ("Selected profile", profile_label(job)))
     for label, value in (*route,
+                         ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
                          ("Error", job.get("error"))):

@@ -66,6 +66,15 @@ so a fix round cost more than the first round (traces of 2026-11-28: $4.60 vs $3
 reviewer still resumes its own session: its context is small and it remembers what it asked for. The job
 file keeps `dev_session` (round 0), `dev_sessions` (every dev turn, in order) and `review_session`.
 
+The shared route dispatcher chooses the profile at the first agent turn. The worker keeps that provider,
+account and the profile's model pins for later turns. The dev pin applies to dev, fix, sync and check-fix
+turns. Claude review uses the review pin, then `review_model` (Sonnet by default). Codex review uses the
+review pin, then `codex_review_model`, then the dev model. A refused review model goes through ordinary
+job failure, including when a continuation opens with a review. A replay-safe quota refusal at the first
+turn can advance the whole job through the saved chain. A later quota refusal stops the job.
+Turn traces carry the role, provider, account and model metadata. Job details show the models reported
+by successful turns or their requested pins when the provider omits the model.
+
 The default review rules reserve blocking findings for blockers and major issues. Minor findings and
 follow-ups are advisory. Later rounds check previous fixes and changed code. A new finding on code
 unchanged since round 1 can block only at blocker severity. The reviewer carries forward open
@@ -350,7 +359,8 @@ flowchart LR
   [activity log](activity-log.md#activity-log) (`activity.record` with `who()`; a Sync only once the queue has it, `failed` if
   it refused, and the buttons then stay). On the host, `pr_sync.tap` queues only from the repo's live, open card
   (else `⚠️ Card out of date` with the reason, nothing queued). A sync job (`job["sync"]`) continues the PR with
-  the earlier job's task, agent and account, runs only the sync turn against the default branch as it is then, a
+  the earlier job's task and selected profile (or its agent and account for older jobs). It runs the sync
+  turn against the default branch as it is then, a
   merge-only review and the final check, and ends `✅ PR #N synced` + "Ready to merge." (or `merges cleanly`).
   Sync jobs jump the queue: they start as soon as a slot and their lease (the PR's changed files) allow, ahead of
   queued normal jobs.

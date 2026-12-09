@@ -15,8 +15,6 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    `/deploy <sha> now`, what restarts, and any laptop-only steps). A reply without them is wrapped under What.
 3. A reviewer agent, in its own conversation and with read-only tools (reading files, `git diff/log/show/status`,
    `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
-   With Claude the reviewer runs on Sonnet (`claude-sonnet-5-5`) to save usage. Change it with `review_model`
-   in `agent_settings`, or set it to `default` to use Claude's default model.
 4. On "changes", a **new** dev session gets the task, the blocking findings and a summary of the branch so far.
    It fixes and pushes, then the reviewer checks the fixes and changed code. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.
@@ -39,6 +37,22 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    attention). Minor findings and rare issues marked as follow-ups can ship with approval. The final card
    shows how many follow-ups remain and the PR description lists them. You merge the PR and `/deploy`.
    Jobs never merge into or push the default branch, or deploy.
+
+**Reviewer model.** All turns in a job share one agent and login. The job can try the next profile in its
+saved route before work starts. Once work starts, a usage limit stops the job.
+
+Use a custom Claude or Codex profile to choose a cheaper review model. Ask in chat for the change or have
+the agent run `sudo ra-routes profiles propose review-model PROFILE MODEL`, then tap **Approve**.
+Use `--clear` in place of the model to restore the provider default. When creating a profile, pass
+`--review-model MODEL`. The proposal uses the same model check as a dev model pin, including the
+[managed Claude login exception](agent-profiles.md).
+
+- Claude uses `agent_settings.review_model` when the profile has no review pin. It defaults to
+  `claude-sonnet-5-5`. Set it to `default` to use Claude's own default.
+- Codex uses `agent_settings.codex_review_model` when the profile has no review pin. Leave it
+  unset to use the dev model.
+- Dev fixes, syncs and fixes after a failed repo check use the dev model. If the account refuses the
+  review model at launch, the job fails with the model name. `/job ID` shows the models after their turns run.
 
 Queue one complete feature per job. For a request with several separable features, queue them with
 `--after` to set the order up front. State non-goals and any rare cases that can wait.
