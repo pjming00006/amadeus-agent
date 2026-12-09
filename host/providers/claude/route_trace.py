@@ -9,15 +9,19 @@ from tracing import tracing  # noqa: E402
 
 
 def main():
+    status = int(sys.argv[1])
     line = sys.stdin.readline()
     try:
         parsed = json.loads(line) if line else {}
     except ValueError:
         parsed = {}
     reply, events = parsed.get("reply"), parsed.get("events")
-    if events is not None or not parsed:
+    # The bridge accepts replay signals only on exit 0 or 1.
+    if reply is not None and status not in (0, 1):
+        reply.pop("safe_retry", None)
+    if not parsed or (events is not None and not (reply or {}).get("safe_retry")):
         tracing.write_action("claude", "route.claude_rejection", "error", "replay_unverified",
-                             attempt_id=tracing.current_attempt_id(), events=events or [])
+                             attempt_id=tracing.current_attempt_id(), exit_code=status, events=events or [])
     if reply is not None:
         print(json.dumps(reply))
 

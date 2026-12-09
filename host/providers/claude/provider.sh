@@ -201,7 +201,11 @@ provider_chat() {
     fi
     bin=claude
   fi
-  PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+  if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
+    claude_chat_json env "PATH=$(cli_guard_path)" "$bin" "${args[@]}"
+  else
+    PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+  fi
 }
 
 # Dev jobs (RA_CLI_GUARD, lib/devjobs/dev_jobs.py): Bash deny rules, one per line, that keep the session
@@ -232,7 +236,12 @@ claude_guard_rules() {
 # messages (parent_tool_use_id set) are left out.
 claude_chat_json() {
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    claude_parse -R | python3 -I "$(dirname "${BASH_SOURCE[0]}")/route_trace.py"
+    local parsed status=0
+    if [ "$#" = 0 ]; then set -- cat; fi
+    # Wait for the CLI and parser before deciding whether to write diagnostics.
+    parsed=$(set -o pipefail; "$@" | claude_parse -R) || status=$?
+    python3 -I "$(dirname "${BASH_SOURCE[0]}")/route_trace.py" "$status" <<< "$parsed"
+    return "$status"
   else
     claude_parse
   fi
@@ -264,20 +273,33 @@ claude_parse() {
       else null end;
     def zero_output:
       . == null or (type == "object" and (.output_tokens == null or .output_tokens == 0));
+    # Synthetic Claude API error messages can report stop_sequence with an empty sequence.
+    def rejection_stop:
+      . == null or . == "end_turn" or . == "stop_sequence";
+    def matching_quota_error($terminal; $rate_rejected):
+      .type == "assistant" and .is_api_error_message == true and
+      (.api_error == "usage_limit_reached" or ($rate_rejected and .error == "rate_limit")) and
+      ($terminal | type == "string" and length > 0 and (rejection == null or rejection == "quota")) and
+      (.message.content | type == "array" and length == 1 and .[0].type == "text" and .[0].text == $terminal);
     def assistant_rejection($terminal; $rate_rejected):
       .type == "assistant" and .parent_tool_use_id == null and .agent_id == null and .aborted != true
-      and (.message.usage | zero_output) and (.message.stop_reason != "tool_use")
-      and (. as $event | .message.content | type == "array" and length > 0 and all(.[];
+      and (.message.usage | zero_output) and (.message.stop_reason | rejection_stop)
+      and (.message.stop_sequence == null or .message.stop_sequence == "")
+      and (matching_quota_error($terminal; $rate_rejected) or
+        (.error as $tag | .message.content | type == "array" and length > 0 and all(.[];
         type == "object" and .type == "text" and (.text | type == "string") and
         ((.text | rejection) as $reason |
-          ($event.error == "rate_limit" and
-            ($reason == "quota" or ($rate_rejected and $event.is_api_error_message == true and .text == $terminal))) or
-          ($event.error == "authentication_failed" and $reason == "auth") or
-          (($event.error == "overloaded" or $event.error == "server_error") and $reason == "capacity"))));
+          ($tag == "rate_limit" and $reason == "quota") or
+          ($tag == "authentication_failed" and $reason == "auth") or
+          (($tag == "overloaded" or $tag == "server_error") and $reason == "capacity")))));
     def status_token:
       type == "string" and test("\\A[A-Za-z0-9_-]{1,64}\\z");
     def envelope:
       del(.type, .subtype, .uuid, .session_id);
+    def session_state:
+      .type == "system" and .subtype == "session_state_changed" and
+      ([.uuid, .session_id] | all(.[]; . == null or status_token)) and
+      (envelope | del(.state) == {});
     def status_only:
       if .type == "rate_limit_event" then
         (.rate_limit_info | type == "object" and (.status | type == "string"))
@@ -290,6 +312,8 @@ claude_parse() {
         and (.error_status == null or (.error_status | type == "number"))
         and (.error | status_token)
         and (envelope | del(.attempt, .max_retries, .retry_delay_ms, .error_status, .error) == {})
+      elif .type == "system" and .subtype == "session_state_changed" then
+        session_state and (.state == "idle" or .state == "running")
       elif .type == "system" and .subtype == "init" then
         # Init is the CLI configuration snapshot. Work and message events have
         # their own types and must never pass through the generic status case.
@@ -307,26 +331,32 @@ claude_parse() {
     def terminal_rejection:
       type == "object" and .type == "result" and .is_error == true and
       (.subtype == null or .subtype == "success" or .subtype == "error_during_execution") and
+      (.terminal_reason | . == null or . == "completed" or . == "api_error") and
+      .interrupted_by_shutdown != true and .stopped_by_permission_check != true and
+      (.stop_reason | rejection_stop) and
       (.result == null or (.result | type == "string")) and
+      (.errors == null or .errors == [] or .errors == [terminal_text]) and
       (.usage | zero_output) and
       (.modelUsage == null or (.modelUsage | type == "object" and all(.[]; .outputTokens == null or .outputTokens == 0))) and
       (.num_turns == null or .num_turns == 0 or .num_turns == 1) and
       (.permission_denials == null or .permission_denials == []) and
       .structured_output == null and .deferred_tool_use == null and .local_command == null and
-      .message == null and .content == null and .stop_reason != "tool_use";
+      .message == null and .content == null;
     def retry_reason($stream):
-      $stream[-1] as $end
-      | if ($end | terminal_rejection) and
+      [$stream | to_entries[] | select(.value | type == "object" and .type == "result")] as $results
+      | $results[0].value as $end
+      | if ($results | length == 1) and ($end | terminal_rejection) and
            (any($stream[] | .. | objects; .type == "tool_use" or .type == "tool_result") | not) then
-          ($end | terminal_text) as $text
-          | ([$stream[:-1][] | objects | select(.type == "rate_limit_event") |
+          $results[0].key as $index
+          | $stream[:$index] as $before
+          | ($end | terminal_text) as $text
+          | ([$before[] | objects | select(.type == "rate_limit_event") |
               .rate_limit_info | objects | .status] | last == "rejected") as $rate_rejected
-          | if all($stream[:-1][]; type == "object" and (status_only or assistant_rejection($text; $rate_rejected))) then
+          | if all($before[]; type == "object" and (status_only or assistant_rejection($text; $rate_rejected))) and
+               all($stream[$index + 1:][]; type == "object" and session_state and .state == "idle") then
               ($text | rejection) //
-              (if $rate_rejected and
-                  (($text == null and ($end.errors == null or $end.errors == [])) or
-                   any($stream[:-1][]; .type == "assistant" and .error == "rate_limit" and
-                       .is_api_error_message == true and any(.message.content[]; .text == $text)))
+              (if $end.api_error == "usage_limit_reached" or ($rate_rejected and $text == null) or
+                  any($before[]; matching_quota_error($text; $rate_rejected))
                then "quota" else null end)
             else null end
         else null end;
@@ -343,6 +373,7 @@ claude_parse() {
     def summary:
       if type != "object" then {type: "invalid"} else
         {type: (.type | event_label), subtype: (.subtype | event_label), is_error: (.is_error | if type == "boolean" then . else null end),
+         api_error: (.api_error | event_label), terminal_reason: (.terminal_reason | event_label),
          tool_use_blocks: ([.. | objects | select(.type == "tool_use")] | length),
          assistant_text_blocks: (if .type == "assistant" then
            ([.message? | objects | .content? | arrays | .[] | objects | select(.type == "text")] | length)
@@ -386,7 +417,6 @@ claude_parse() {
       else . end
     end
     | if $ordered then
-        {reply: ., events: (if .safe_retry == null and
-          (. == null or .error != null or .limited) then [$stream[] | summary] else null end)}
+        {reply: ., events: (if . == null or .error != null or .limited then [$stream[] | summary] else null end)}
       else objects end'
 }

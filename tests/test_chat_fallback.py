@@ -31,11 +31,11 @@ USER = "42"
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
 
 
-def provider_call(provider, snippet, stdin="", env=None):
+def provider_call(provider, snippet, stdin="", env=None, *, expected_rc=0):
     script = f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; {snippet}"
     p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input=stdin, capture_output=True,
                        text=True, env=dict(os.environ, **(env or {})), timeout=30)
-    if p.returncode:
+    if p.returncode != expected_rc:
         raise AssertionError(f"exit {p.returncode}: {p.stderr}")
     return json.loads(p.stdout.strip().splitlines()[-1])
 
@@ -112,6 +112,7 @@ class ClaudeLimitTest(unittest.TestCase):
             (jsonl(*status, CLAUDE_LIMIT), "quota"),
             (jsonl(*status, CLAUDE_LIMIT_UNQUALIFIED), "quota"),
             (jsonl(*status, CLAUDE_EXTRA_STATUS, CLAUDE_WORK_LIMIT), "quota"),
+            (jsonl(*status, CLAUDE_WORK_LIMIT, CLAUDE_EXTRA_STATUS), "quota"),
             (jsonl(CLAUDE_INIT, {"type": "new_status", "status": "ready"},
                    CLAUDE_RATE_STATUS | {"rate_limit_info": {"status": "new_status"}},
                    CLAUDE_LIMIT | {"result": "You've hit your org's monthly spend limit."}), "quota"),
@@ -140,12 +141,15 @@ class ClaudeLimitTest(unittest.TestCase):
             (jsonl(*status, CLAUDE_LIMIT | {"deferred_tool_use": {"name": "Bash"}}), None),
             (jsonl(*status) + "malformed event\n" + jsonl(CLAUDE_LIMIT), None),
             (jsonl(*status, False, CLAUDE_LIMIT), None),
+            (jsonl(*status, CLAUDE_LIMIT, CLAUDE_LIMIT), None),
             (jsonl(*status, CLAUDE_LIMIT, {"type": "system", "subtype": "task_started"}), None),
+            (jsonl(*status, CLAUDE_LIMIT, CLAUDE_EXTRA_STATUS | {"state": "running"}), None),
+            (jsonl(*status, CLAUDE_LIMIT, CLAUDE_EXTRA_STATUS | {"content": "Task output"}), None),
+            (jsonl(*status, CLAUDE_EXTRA_STATUS | {"state": "requires_action"}, CLAUDE_LIMIT), None),
         ):
             with self.subTest(stream=stream):
                 parsed = provider_call("claude", "claude_chat_json", stream, ROUTE_ENV)
                 self.assertEqual(parsed.get("safe_retry"), expected)
-
         for event in (
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
             {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
@@ -162,6 +166,34 @@ class ClaudeLimitTest(unittest.TestCase):
             with self.subTest(event=event):
                 parsed = provider_call("claude", "claude_chat_json", jsonl(*status, event, CLAUDE_LIMIT), ROUTE_ENV)
                 self.assertTrue(parsed["limited"])
+                self.assertNotIn("safe_retry", parsed)
+
+    def test_structured_usage_limit_can_supply_new_wording(self):
+        message = "The account cannot start more requests today."
+        assistant = claude_assistant(message, "rate_limit", is_api_error_message=True,
+                                     api_error="usage_limit_reached")
+        assistant["message"].update(stop_reason="stop_sequence", stop_sequence="", usage={"output_tokens": 0})
+        terminal = CLAUDE_LIMIT | {"result": message, "terminal_reason": "api_error", "stop_reason": "stop_sequence"}
+        for events, expected in (
+            ((assistant, terminal), "quota"),
+            ((terminal | {"api_error": "usage_limit_reached"},), "quota"),
+            ((assistant, terminal | {"result": "Unrelated task output"}), None),
+            ((assistant | {"is_api_error_message": False}, terminal), None),
+            ((assistant, terminal | {"stop_reason": "max_tokens"}), None),
+            ((assistant, terminal | {"usage": {"output_tokens": 2}}), None),
+            ((assistant, claude_assistant("Task output"), terminal), None),
+        ):
+            with self.subTest(events=events):
+                parsed = provider_call("claude", "claude_chat_json", jsonl(CLAUDE_INIT, *events), ROUTE_ENV)
+                self.assertEqual(parsed.get("safe_retry"), expected)
+
+    def test_terminal_activity_blocks_replay_without_separate_activity_events(self):
+        for reason in ("aborted_tools", "hook_stopped", "stop_hook_prevented", "aborted_streaming"):
+            with self.subTest(reason=reason):
+                terminal = CLAUDE_LIMIT | {"result": None, "subtype": "error_during_execution",
+                                           "terminal_reason": reason}
+                parsed = provider_call("claude", "claude_chat_json",
+                                       jsonl(CLAUDE_INIT, CLAUDE_RATE_STATUS, terminal), ROUTE_ENV)
                 self.assertNotIn("safe_retry", parsed)
 
     def test_unverified_ordered_failures_write_redacted_event_summaries(self):
@@ -196,6 +228,24 @@ class ClaudeLimitTest(unittest.TestCase):
             self.assertEqual(result["subtype"], "success")
         labels = [row["meta"]["events"][-1].get("result") for row in rows]
         self.assertEqual(labels, ["You've hit your team's pooled group budget", None, "Authentication rejected"])
+
+    def test_abnormal_cli_exit_traces_an_otherwise_retryable_limit(self):
+        trace_id, attempt_id = "t_0123456789abcdef", "t_9876543210fedcba"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = ROUTE_ENV | {"RA_TRACES": tmp, "RA_TRACE_ID": trace_id, "RA_ATTEMPT_ID": attempt_id}
+            stream = jsonl(CLAUDE_INIT, CLAUDE_RATE_STATUS, CLAUDE_LIMIT, CLAUDE_EXTRA_STATUS)
+            normal = provider_call("claude", "claude_chat_json bash -c 'cat; exit 1'", stream, env, expected_rc=1)
+            self.assertEqual(normal["safe_retry"], "quota")
+            parsed = provider_call("claude", "claude_chat_json bash -c 'cat; exit 137'", stream, env, expected_rc=137)
+            rows = [json.loads(line) for path in (pathlib.Path(tmp) / "turns").glob("*.jsonl")
+                    for line in path.read_text().splitlines()]
+        self.assertTrue(parsed["limited"])
+        self.assertNotIn("safe_retry", parsed)
+        row, = rows
+        self.assertEqual((row["action"], row["trace_id"], row["meta"]["attempt_id"], row["meta"]["exit_code"]),
+                         ("route.claude_rejection", trace_id, attempt_id, 137))
+        self.assertEqual([event["type"] for event in row["meta"]["events"]],
+                         ["system", "rate_limit_event", "result", "system"])
 
     def test_interactive_quota_remains_a_limit_and_auth_stays_a_provider_error(self):
         ordered = {"RA_ORDERED_ROUTE": "1", "RA_UNATTENDED_ROUTE": ""}
