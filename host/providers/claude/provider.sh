@@ -297,7 +297,7 @@ provider_chat() {
   fi
 }
 
-# A rejected model can exit before emitting JSON.
+# A rejected model can exit before emitting a result, even after a review stream starts.
 claude_chat_command() {
   if [ -z "${RA_MODEL:-}" ]; then
     "$@"
@@ -306,10 +306,13 @@ claude_chat_command() {
   local err out rc=0
   err=$(mktemp) || return 1
   out=$("$@" 2>"$err") || rc=$?
-  if [ "$rc" = 1 ] && [ -z "$out" ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err"; then
+  [ -z "$out" ] || printf '%s\n' "$out"
+  if [ "$rc" = 1 ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err" &&
+    { [ -z "$out" ] || { [ "${RA_READONLY:-}" = 1 ] &&
+      jq -Rne 'all(inputs | (try fromjson catch null) | objects; .type != "result" and has("type"))' \
+        <<<"$out" >/dev/null; }; }; then
     jq -nc '{type:"result", is_error:true, raw_model_refusal:true, result:"There is an issue with the selected model"}'
   else
-    [ -z "$out" ] || printf '%s\n' "$out"
     cat "$err" >&2
   fi
   rm -f "$err"

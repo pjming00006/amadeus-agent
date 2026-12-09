@@ -109,6 +109,42 @@ class JobHarness(unittest.TestCase):
 
 
 class FirstRouteTest(JobHarness):
+    @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+    def test_unpinned_codex_turns_trace_model_selection(self):
+        job = {"id": "abcdef", "agent": "codex", "account": "alt", "task": "Change"}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/codex/provider.sh'; "
+                  "codex_parse '' 0 ''")
+        base_events = [
+            '{"type":"thread.started","thread_id":"test-thread"}',
+            '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}',
+        ]
+
+        def start(_, __, session, extra, root):
+            stream = "\n".join([*base_events, '{"type":"turn.completed"}'])
+            parsed = subprocess.run(["bash", "-c", script], input=stream, capture_output=True, text=True,
+                                    env={**os.environ, "RA_CLI_GUARD": extra["RA_CLI_GUARD"]},
+                                    check=True, timeout=30)
+            proc = mock.Mock(returncode=0)
+            proc.communicate.return_value = parsed.stdout, parsed.stderr
+            return proc
+
+        trace_dir = self.tmp / "traces"
+        with mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=start), \
+                mock.patch.dict(os.environ, {"RA_TRACES": str(trace_dir)}):
+            runner.agent_turn(None, "Change", self.tmp, "rules")
+            runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+            base_events.insert(1, '{"type":"item.completed","item":{"type":"error",'
+                                  '"message":"model rerouted: gpt-default -> gpt-resolved (HighRiskCyberActivity)"}}')
+            runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+
+        turns = [json.loads(line) for path in (trace_dir / "turns").glob("*.jsonl")
+                 for line in path.read_text().splitlines()]
+        self.assertEqual([(e["role"], e["model"], e["account"]) for e in turns],
+                         [("dev", "CLI-managed", "alt"), ("review", "CLI-managed", "alt"),
+                          ("review", "gpt-resolved", "alt")])
+
     def test_profile_models_follow_roles_on_one_binding(self):
         profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini", {},
                                          review_model="gpt-review")
@@ -424,6 +460,26 @@ class ProviderGuardTest(unittest.TestCase):
                                f'printf "%s\\n" "{refusal}" >&2\nexit 1\n')
                 self.chat(provider, ro="1", models={"RA_REVIEW_MODEL": "test"}, expected_rc=rc,
                           error="This account can't use review model test.")
+
+    def test_claude_reviewer_refusal_after_stream_init(self):
+        cli = self.tmp / ".local/bin/claude"
+        cli.write_text('''#!/bin/bash
+printf '%s\\n' "$@" >"$HOME/args"
+printf '%s' "$PATH" >"$HOME/path"
+printf '%s\\n' '{"type":"system","subtype":"init","session_id":"review-thread"}'
+[ -z "${TEST_CLAUDE_TERMINAL:-}" ] || printf '%s\\n' "$TEST_CLAUDE_TERMINAL"
+printf '%s\\n' 'There is an issue with the selected model' >&2
+exit 1
+''')
+        for ordered in ("", "1"):
+            with self.subTest(ordered=ordered):
+                self.chat("claude", ro="1", models={"RA_REVIEW_MODEL": "test", "RA_REPLY_TEXTS": "1",
+                                                   "RA_ORDERED_ROUTE": ordered}, expected_rc=1,
+                          error="This account can't use review model test.")
+                self.chat("claude", ro="1", models={"RA_REVIEW_MODEL": "test", "RA_REPLY_TEXTS": "1",
+                                                   "RA_ORDERED_ROUTE": ordered, "TEST_CLAUDE_TERMINAL": json.dumps({
+                                                       "type": "result", "result": "ok", "is_error": False,
+                                                   })}, expected_rc=1)
 
 
 class RulesTextTest(unittest.TestCase):

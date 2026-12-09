@@ -73,7 +73,8 @@ review pin, then `codex_review_model`, then the dev model. A refused review mode
 job failure, including when a continuation opens with a review. A replay-safe quota refusal at the first
 turn can advance the whole job through the saved chain. A later quota refusal stops the job.
 Turn traces carry the role, provider, account and model metadata. Job details show the models reported
-by successful turns or their requested pins when the provider omits the model.
+by successful turns or their requested pins when the provider omits the model. Codex reports a model
+from a reroute notice when present. Turns without a notice or a model override show `CLI-managed`.
 
 The default review rules reserve blocking findings for blockers and major issues. Minor findings and
 follow-ups are advisory. Later rounds check previous fixes and changed code. A new finding on code
