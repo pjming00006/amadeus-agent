@@ -42,7 +42,7 @@ follow-ups can ship.
   are `followup`. Loss of incidental diagnostics on kill, crash or timeout is at most `followup`.
 - **R-CHAT-1 · Chat bridge.** `host/lib/chat/**`. Races between taps, messages or commands and
   out-of-order queue delivery are `followup` unless they lose an owner action, deliver to the wrong
-  chat or leak content. Grade those effects at normal severity.
+  chat or leak content. Grade those effects at normal severity, subject to `R-STRICT-1`.
 - **R-DEV-1 · Dev jobs.** `host/lib/devjobs/**`, `host/bin/agent-dev`, `host/lib/prompts/review-*.md`
   and `host/lib/prompts/dev-job-rules.md`. Keep normal job and review paths correct. The owner can
   see failures, cancel and rerun. Treat rare stuck states as `followup` and ask for at most a manual
@@ -81,10 +81,12 @@ If the brief explicitly requires durability or handling a rare condition, grade 
 requirement as normal use. Failure to retain records the brief explicitly requires the feature
 to keep is a functional bug. Apply the same bar to tests for those requirements.
 
-When the original job brief explicitly accepts a specific risk or assigns it `followup`, report
-the matching finding with `accepted_by_brief` set to a verbatim one-line quote of that decision.
-The runner verifies the quote against the original brief and caps the finding at `followup`, even
-in a strict review. Keep each open accepted risk in the PR's follow-ups.
+Write an acceptance on its own line in the original brief, for example
+`Owner decision 2026-12-09: Grade the Claude preflight race as followup.` Use `Grade` or `Accept`,
+name the risk, and end with `as followup`. The `Owner decision` prefix and date are optional.
+Report the matching finding with the whole line quoted verbatim in `accepted_by_brief`. The runner
+checks the wording and the exact line, then caps the grade at `followup` even in a strict review.
+Keep each open accepted risk in the PR's follow-ups.
 
 Use `owner_only_rare` when the rare trigger requires the owner's own action on their host. If a
 third party, web content, email, repo content or another agent can trigger it, report `normal` or
@@ -94,8 +96,8 @@ third party, web content, email, repo content or another agent can trigger it, r
 
 - **Followup** · The owner switches their own Claude login or installs managed policy between
   the provider preflight and CLI startup. [PR #229](https://github.com/pjming00006/remote-agent/pull/229)
-- **Followup** · Only the owner can race an approval-policy read by changing protected host
-  settings while starting their own command.
+- **Followup** · Only the owner can cause a reply to land in the wrong chat by racing two of their
+  own commands. The brief leaves this race outside its strict requirements.
 - **Blocker** · An approval bypass can be triggered by a third party during a rare delivery race.
 - **Followup** · The bridge timeout kills the process group before the diagnostic summary is saved.
   [PR #212](https://github.com/pjming00006/remote-agent/pull/212)
