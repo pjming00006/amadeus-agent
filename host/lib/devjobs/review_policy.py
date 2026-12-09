@@ -10,6 +10,7 @@ POLICY_PATH = "docs/REVIEW-POLICY.md"
 POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
 RULE_BULLET = re.compile(r"^- \*\*(R-[A-Z]+-\d+) · ", re.M)
 STRUCTURED_FIELDS = {"effect", "trigger", "rule"}
+TRIGGERS = ("normal", "rare", "owner_only_rare")
 
 
 class ReviewPolicy:
@@ -21,6 +22,7 @@ class ReviewPolicy:
         self.matrix = config["matrix"]
         self.cases = config["cases"]
         self.strict_marker = config["strict_rare_marker"]
+        self.honor_brief_acceptance = config.get("honor_brief_acceptance") is True
         self.rules = config["rules"]
 
         prose = text[:block.start()]
@@ -59,15 +61,22 @@ class ReviewPolicy:
         effect, trigger = finding["effect"], finding["trigger"]
         case = finding.get("policy_case", "none")
         reason = finding.get("trigger_reason")
-        if (not isinstance(effect, str) or effect not in self.matrix or trigger not in ("normal", "rare")
+        if (not isinstance(effect, str) or effect not in self.matrix or trigger not in TRIGGERS
                 or not isinstance(case, str) or (case != "none" and case not in self.cases)
-                or (trigger == "rare" and (not isinstance(reason, str) or len(reason.splitlines()) != 1
-                                          or not reason.strip()))):
+                or (trigger != "normal" and (not isinstance(reason, str) or len(reason.splitlines()) != 1
+                                             or not reason.strip()))):
             raise ValueError("Invalid structured finding facts")
+        quote = finding.get("accepted_by_brief")
+        if (self.honor_brief_acceptance and case != "merge_conflict" and isinstance(quote, str)
+                and quote.strip() and quote.splitlines() == [quote] and quote in task):
+            return "followup"
         override = self.cases.get(case, {})
         trigger = override.get("trigger", "normal" if self.strict_rare(task) else trigger)
         effect = override.get("effects", {}).get(effect, effect)
-        severity = self.matrix[effect][trigger]
+        grades = self.matrix[effect]
+        if trigger == "owner_only_rare" and trigger not in grades:
+            trigger = "rare"
+        severity = grades[trigger]
         return max(severity, override.get("minimum", severity), key=SEVERITIES.index)
 
     def apply(self, result, selected, task, note):
