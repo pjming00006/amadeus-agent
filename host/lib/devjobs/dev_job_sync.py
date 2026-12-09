@@ -401,7 +401,7 @@ class SyncSteps:
         ask = self.load("review_merge", base_ref=saved_base or self.base_ref, base=self.base, branch=self.branch,
                         files=bullets(sync["files"]), merge=sync["merge"], later=later,
                         check=self.merge_check(saved_base),
-                        validate=sync.get("check") or "not run", reply=reply or "(nothing)")
+                        validate=sync.get("check") or "not run", reply=reply or "(nothing)", task=self.job["task"])
         return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=paths)
 
     def final_check(self):

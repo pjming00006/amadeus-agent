@@ -345,6 +345,22 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertIn("a sync turn", rules)
         self.assertIn("never a rebase, reset or force-push", rules)
 
+    def test_brief_accepted_finding_approves_and_appears_in_pr_followups(self):
+        self.install_review_policy()
+        task = "Owner decision: Grade the login change during preflight as followup."
+        finding = {"file": "f.txt", "line": 1, "issue": "A login change can race startup.", "severity": "blocker",
+                   "effect": "security", "trigger": "rare", "trigger_reason": "A login changes during preflight.",
+                   "rule": "R-STRICT-1", "accepted_by_brief": task}
+        review = {"verdict": "changes", "summary": "One finding.", "findings": [finding]}
+        self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],
+                      f"```json\n{json.dumps(review)}\n```"]
+        job = self.run_job(task=task)
+        self.assertEqual((job["verdict"], job["round"], job["followups"]), ("approve", 1, 1))
+        self.assertEqual(self.roles(), ["dev", "review"])
+        ((_, body),) = self.gh.bodies()
+        self.assertIn("## Follow-ups\n", body)
+        self.assertTrue(body.endswith("- f.txt:1: A login change can race startup."))
+
     def test_final_check_syncs_when_main_moves_during_the_last_review(self):
         self.install_review_policy()
 
@@ -368,7 +384,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertIn("R-STRICT-1", merge_rules)
         merge_review = self.calls[3][0]
         for text in ("Review of a merge resolution only", "git show --cc", "^1", "^2", "make validate",
-                     "Merge check now: the branch merges cleanly"):
+                     "Merge check now: the branch merges cleanly", job["task"]):
             self.assertIn(text, merge_review)
         self.assertEqual(job["status"], "done")
         self.assertIn("Merge, then /deploy.", self.tg.texts()[-1])

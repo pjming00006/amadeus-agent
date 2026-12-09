@@ -10,6 +10,38 @@ POLICY_PATH = "docs/REVIEW-POLICY.md"
 POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
 RULE_BULLET = re.compile(r"^- \*\*(R-[A-Z]+-\d+) · ", re.M)
 STRUCTURED_FIELDS = {"effect", "trigger", "rule"}
+TRIGGERS = ("normal", "rare", "owner_only_rare")
+OWNER_DECISION = r"Owner decision(?: \d{4}-\d{2}-\d{2})?: "
+BRIEF_RISK = r"[^.!?;:\s][^.!?;:]*"
+BRIEF_ACCEPTANCE = re.compile(
+    rf"(?:[-*] )?(?:(?:{OWNER_DECISION})?(?:Grade|Accept) {BRIEF_RISK} as"
+    rf"|{OWNER_DECISION}(?:The|This|That) {BRIEF_RISK} is) (?:a )?follow-?up\.?", re.I
+)
+BRIEF_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def brief_accepts(task, quote):
+    if not isinstance(quote, str) or not BRIEF_ACCEPTANCE.fullmatch(quote):
+        return False
+    fence = ""
+    quoted = False
+    for line in task.splitlines():
+        marker = BRIEF_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            quoted = False
+        elif line.lstrip().startswith(">"):
+            # A block quote's paragraph can continue without the > marker.
+            quoted = True
+        elif not line.strip():
+            quoted = False
+        elif not quoted and line == quote:
+            return True
+    return False
 
 
 class ReviewPolicy:
@@ -21,6 +53,7 @@ class ReviewPolicy:
         self.matrix = config["matrix"]
         self.cases = config["cases"]
         self.strict_marker = config["strict_rare_marker"]
+        self.honor_brief_acceptance = config.get("honor_brief_acceptance") is True
         self.rules = config["rules"]
 
         prose = text[:block.start()]
@@ -59,15 +92,25 @@ class ReviewPolicy:
         effect, trigger = finding["effect"], finding["trigger"]
         case = finding.get("policy_case", "none")
         reason = finding.get("trigger_reason")
-        if (not isinstance(effect, str) or effect not in self.matrix or trigger not in ("normal", "rare")
+        if (not isinstance(effect, str) or effect not in self.matrix or trigger not in TRIGGERS
                 or not isinstance(case, str) or (case != "none" and case not in self.cases)
-                or (trigger == "rare" and (not isinstance(reason, str) or len(reason.splitlines()) != 1
-                                          or not reason.strip()))):
+                or (trigger != "normal" and (not isinstance(reason, str) or len(reason.splitlines()) != 1
+                                             or not reason.strip()))):
             raise ValueError("Invalid structured finding facts")
+        quote = finding.get("accepted_by_brief")
+        if self.honor_brief_acceptance and case != "merge_conflict" and brief_accepts(task, quote):
+            return "followup"
         override = self.cases.get(case, {})
-        trigger = override.get("trigger", "normal" if self.strict_rare(task) else trigger)
         effect = override.get("effects", {}).get(effect, effect)
-        severity = self.matrix[effect][trigger]
+        grades = self.matrix[effect]
+        if self.strict_rare(task):
+            trigger = "normal"
+        # Forced normal grading for wrong-chat delivery yields to the security matrix's owner-only grade.
+        if not (case == "wrong_chat" and trigger == "owner_only_rare" and trigger in grades):
+            trigger = override.get("trigger", trigger)
+        if trigger == "owner_only_rare" and trigger not in grades:
+            trigger = "rare"
+        severity = grades[trigger]
         return max(severity, override.get("minimum", severity), key=SEVERITIES.index)
 
     def apply(self, result, selected, task, note):

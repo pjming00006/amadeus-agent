@@ -11,6 +11,9 @@ A sync turn merged `{BASE_REF}` into the branch: merge commit `{MERGE}`{LATER}. 
 - The repo's check: the runner ran it after the sync turn: {VALIDATE}. Run `make validate` again only
   if the resolution makes you doubt that, in the foreground.
 
+Original job brief for grading findings in the merge resolution:
+{TASK}
+
 Merge check now: {CHECK}
 An unresolved conflict with `{BASE_REF}` is a blocker. Earlier review findings about the change itself
 are out of scope here. Sync turn says:

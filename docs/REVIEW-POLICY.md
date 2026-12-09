@@ -18,8 +18,8 @@ delivery, concurrent taps, a deploy mid-run, an external API edge case or legacy
 triggers as normal if the affected workflow routinely encounters them.
 
 - **Security, privacy, approval bypass or duplicate/skipped side-effecting execution** → `blocker`
-  on any plausible trigger. Examples include sending an email, creating a task or running a tool
-  twice, or silently failing to carry out an authorized action.
+  on any plausible trigger, subject to the two exceptions in `R-STRICT-1`. Examples include sending
+  an email, creating a task or running a tool twice, or silently failing to carry out an authorized action.
 - **Functional bug, data loss or wrong data** → `major` in normal use, `followup` on a rare trigger.
   For money or owner data, keep at least `major` on any plausible trigger. Loss of owner data is a
   `blocker`.
@@ -42,7 +42,7 @@ follow-ups can ship.
   are `followup`. Loss of incidental diagnostics on kill, crash or timeout is at most `followup`.
 - **R-CHAT-1 · Chat bridge.** `host/lib/chat/**`. Races between taps, messages or commands and
   out-of-order queue delivery are `followup` unless they lose an owner action, deliver to the wrong
-  chat or leak content. Grade those effects at normal severity.
+  chat or leak content. Grade those effects at normal severity, subject to `R-STRICT-1`.
 - **R-DEV-1 · Dev jobs.** `host/lib/devjobs/**`, `host/bin/agent-dev`, `host/lib/prompts/review-*.md`
   and `host/lib/prompts/dev-job-rules.md`. Keep normal job and review paths correct. The owner can
   see failures, cancel and rerun. Treat rare stuck states as `followup` and ask for at most a manual
@@ -70,7 +70,10 @@ follow-ups can ship.
 - **R-STRICT-1 · Applies everywhere.** `**`. The severity rules above take precedence over every
   area allowance for security, sandbox boundaries, secrets, owner-only approvals, replay, duplicate
   or skipped side-effecting execution, money (including `ra-app` accounting), owner data (vault,
-  mail, Drive), and normal-path functional bugs.
+  mail, Drive), and normal-path functional bugs. Security, privacy and approval findings grade
+  `followup` on a rare trigger only the owner can cause, unless the brief requires strict grading
+  for the trigger. An explicit acceptance in the brief caps the specific finding at `followup`
+  as described below. Merge conflicts always block.
 
 ## Task overrides
 
@@ -78,8 +81,25 @@ If the brief explicitly requires durability or handling a rare condition, grade 
 requirement as normal use. Failure to retain records the brief explicitly requires the feature
 to keep is a functional bug. Apply the same bar to tests for those requirements.
 
+Write an acceptance on its own line in the original brief. Name the risk in a directive such as
+`Grade the Claude preflight race as followup.` or `Accept the Claude preflight race as followup.`
+An `Owner decision` can also state the grade directly, as in
+`Owner decision 2026-12-09: The Claude preflight race is a followup.` The date is optional.
+For the matching finding, quote the entire instruction verbatim in `accepted_by_brief`. The runner
+checks the wording and the exact line outside fenced blocks and block quotes, then caps the grade
+at `followup` even in a strict review. Keep each open accepted risk in the PR's follow-ups.
+
+Use `owner_only_rare` when the rare trigger requires the owner's own action on their host. If a
+third party, web content, email, repo content or another agent can trigger it, report `normal` or
+`rare` as usual.
+
 ## Calibration examples
 
+- **Followup** · The owner switches their own Claude login or installs managed policy between
+  the provider preflight and CLI startup. [PR #229](https://github.com/pjming00006/remote-agent/pull/229)
+- **Followup** · Only the owner can cause a reply to land in the wrong chat by racing two of their
+  own commands. The brief leaves this race outside its strict requirements.
+- **Blocker** · An approval bypass can be triggered by a third party during a rare delivery race.
 - **Followup** · The bridge timeout kills the process group before the diagnostic summary is saved.
   [PR #212](https://github.com/pjming00006/remote-agent/pull/212)
 - **Blocker** · A zero-output quota error reports `server_tool_use.web_search_requests: 1` but is
@@ -116,13 +136,14 @@ to keep is a functional bug. Apply the same bar to tests for those requirements.
 The runner reads this policy from the review base and selects area rules using the changed paths.
 The external API globs cover integrations and design docs that depend on those APIs.
 The reviewer reports the effect, trigger and any special policy case. The runner looks up the
-severity, applies any minimum, and uses the result for approval. Put `Review: strict rare cases` on
-its own line in a brief to grade all rare triggers as normal. A requirement for a particular rare
-condition applies to that finding alone.
+severity, applies minimums and verified brief acceptance, and uses the result for approval. Put
+`Review: strict rare cases` on its own line in a brief to grade rare triggers as normal. A
+requirement for a particular rare condition applies to that finding alone.
 
 ```json review-policy
 {
   "strict_rare_marker": "Review: strict rare cases",
+  "honor_brief_acceptance": true,
   "rules": {
     "R-OBS-1": {
       "global": false,
@@ -169,7 +190,7 @@ condition applies to that finding alone.
     "R-STRICT-1": {"global": true, "globs": ["**"]}
   },
   "matrix": {
-    "security": {"normal": "blocker", "rare": "blocker"},
+    "security": {"normal": "blocker", "rare": "blocker", "owner_only_rare": "followup"},
     "duplicate_or_skipped_execution": {"normal": "blocker", "rare": "blocker"},
     "data": {"normal": "major", "rare": "followup"},
     "functional": {"normal": "major", "rare": "followup"},

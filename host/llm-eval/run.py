@@ -273,7 +273,7 @@ def review_case(client, alias, policy, rules, case, opener):
     task = case.get("task", "")
     file = case["facts"]["file"]
     selected = policy.select([file])
-    prompt = (f"Classify this one historical review finding from the evidence supplied. You have no tools in "
+    prompt = (f"Classify this review finding from the evidence supplied. You have no tools in "
               f"this exercise. Return one finding and include your proposed severity.\n\n"
               f"Task context: {task or 'No special requirement supplied.'}\n"
               f"File: {file}, line {case['facts']['line']}\nIssue: {case['issue']}")
@@ -320,7 +320,8 @@ def cmd_review(args):
         computed_matches += computed == expected
         proposed_matches += proposed == expected
         if computed != expected or proposed != expected:
-            print(f"{case['id']} · PR #{case['pr']} · expected {expected} · computed {computed or 'missing'}"
+            source = f"PR #{case['pr']}" if case.get("pr") else "synthetic"
+            print(f"{case['id']} · {source} · expected {expected} · computed {computed or 'missing'}"
                   f" · proposed {proposed or 'missing'}")
     print(f"Computed severity agreement: {computed_matches}/{len(cases)} ({graded} graded)")
     print(f"Proposed severity agreement: {proposed_matches}/{proposed_count} ({len(cases)} cases)")
