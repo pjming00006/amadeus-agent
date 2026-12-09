@@ -444,8 +444,9 @@ flowchart LR
   in any 24 h (more get a `🛠 Job <id> not investigated` notice with Retry), the task idle clock, trace entry
   `jobfail`. The origin conversation is resumed when it still exists (current or parked) with a session on
   the same agent and account; the reply is indexed there. Otherwise, or when the resume errors or hits the
-  usage limit, a fresh conversation runs it through `lib/chat/unattended_turn.py` (fallback on the same account)
-  and is parked like a task result. Either way it is its own labeled message, which conversation is current
+  usage limit, a fresh conversation runs it through `lib/chat/unattended_turn.py`. It walks the failed job's saved
+  chain (`route_id` + `route_remaining`), or the global chain for a job without one, and is parked like a task
+  result. Either way it is its own labeled message, which conversation is current
   never changes, and the owner replies to it to go on there.
 - **Read and report only.** The prompt says so, and the host enforces most of it with a turn record the agent
   can't change ([Read-only turns](#read-only-turns)): during the turn every side effect of the root ra-* tools

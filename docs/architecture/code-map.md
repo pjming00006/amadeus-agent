@@ -52,6 +52,8 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             provider_script/start_chat: the one way Python calls provider.sh functions
 host/lib/job_routes.py      plans background attempts from stable destination IDs and explicit job selections;
                             preflight checks, route traces and shared Telegram ordering (docs/architecture/routing.md)
+host/lib/route_dispatch.py  the one fallback dispatcher: plan() / saved() build each entry's candidate chain, dispatch()
+                            walks it and advances only on a replay-safe refusal (tests/test_route_dispatch.py)
 host/rootlib/ra_common/destinations.py   built-in destination registry and ID validation, bundled with the wake bot
 host/bin/agent-capabilities read-only JSON reports by built-in destination ID, also shown under /agent
 host/lib/model_capabilities.py shared typed settings vocabulary and read-only provider adapters
@@ -175,8 +177,8 @@ host/lib/execution_settings.py  pure per-attempt resolver and versioned executio
 host/lib/chat/task_execution.py  scheduled launch policy, capability identity and result notes
 host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Telegram notice first, then `sudo ra-email`
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
-host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
-                            fallback on the same account, NO_UPDATE, labeled reply, parked conversation
+host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task, follow-up, forwarded email, failed-job
+                            investigation): walks its chain through route_dispatch, NO_UPDATE, labeled reply, parked conversation
 host/lib/chat/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
                             turn: reads ra-mail's spool (/srv/agent/mail-turns, root:agent), done-state, prompt from
                             lib/prompts/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)

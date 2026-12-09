@@ -709,7 +709,7 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         from tracing import tracing
         batch = {"forwards": [{"id": "m1"}]}
         with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
-            candidates = tb.named_profiles.plan("email", "claude")
+            candidates = tb.route_dispatch.plan("email", "claude")
             unattended_turn.run(tb, self.tg, tb.chat_agents(), {"chat_id": 1, "user_id": USER}, mail_turns.Run(batch),
                                 "📧 Email", "the note", {"entry": "mail", "trace_id": tracing.new_trace_id()},
                                 {"id": "mail-m1"}, "mail", candidates=candidates)
