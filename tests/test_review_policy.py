@@ -40,6 +40,7 @@ class ReviewPolicyTest(unittest.TestCase):
 
     def test_external_api_rule_applies_only_to_configured_paths(self):
         for path in ("host/lib/chat/telegram_api.py", "host/bin/ra-app", "terraform/envs/prod/main.tf",
+                     "terraform/modules/deployer/deploy.sh", "host/rootlib/ra_common/approval.py",
                      "docs/architecture/chat-channels.md"):
             with self.subTest(path=path):
                 self.assertIn("R-API-1", POLICY.prompt(POLICY.select([path]), ""))

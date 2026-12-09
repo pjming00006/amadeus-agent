@@ -10,4 +10,4 @@ started didn't finish, say so in the summary and decide without it.
 With a supplied policy, give the policy facts using the allowed values in the review rules. Include a
 one-line trigger reason for rare findings. The policy case and proposed severity are optional. Without
 a supplied policy, include severity and omit the policy fields. Say "approve" when no blocker or major
-findings remain.
+findings remain. A "changes" verdict must include at least one finding.

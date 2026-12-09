@@ -139,6 +139,16 @@ class StructuredReviewTest(JobHarness):
             self.assertNotIn("R-OBS-1", rules)
         self.assertIn("model major, policy minor", (self.tmp / "jobs/abcdef.log").read_text())
 
+    def test_empty_changes_verdict_reasks_and_cannot_approve(self):
+        reply = '```json\n{"verdict":"changes","summary":"The loop skips the final item.","findings":[]}\n```'
+        self.replies[1:] = [("rev-1", reply), ("rev-1", reply)]
+        with self.assertRaisesRegex(dev_jobs.JobError, "couldn't read the reviewer's verdict in round 1"):
+            self.run_job()
+        self.assertEqual(len(self.calls), 3)
+        session, reask, _ = self.calls[2]
+        self.assertEqual(session, "rev-1")
+        self.assertIn('A "changes" verdict must include at least one finding.', reask)
+
 
 class FixRoundSessionTest(JobHarness):
     def test_fix_round_starts_a_fresh_self_contained_session(self):

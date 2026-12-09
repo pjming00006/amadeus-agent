@@ -140,9 +140,10 @@ condition applies to that finding alone.
         "host/lib/chat/telegram_bridge.py", "host/lib/chat/telegram_files.py", "host/lib/chat/email_relay.py",
         "host/lib/devjobs/github_auth.py", "host/lib/devjobs/ci_results.py", "host/lib/devjobs/dev_jobs.py",
         "host/lib/devjobs/dev_job_review.py", "host/lib/devjobs/pr_sync.py", "host/lib/devjobs/pr_validate.py",
-        "host/rootlib/ra_common/google.py", "host/llm-eval/run.py", "scripts/wake-setup.sh",
+        "host/rootlib/ra_common/approval.py", "host/rootlib/ra_common/google.py",
+        "host/llm-eval/run.py", "scripts/wake-setup.sh",
         "terraform/**/*.tf", "terraform/modules/wake-bot/src/**", "terraform/modules/deployer/*.py",
-        ".github/workflows/**", "docs/architecture/chat-channels.md"]
+        "terraform/modules/deployer/deploy.sh", ".github/workflows/**", "docs/architecture/chat-channels.md"]
     },
     "R-TEST-1": {"global": true, "globs": ["**"]},
     "R-STRICT-1": {"global": true, "globs": ["**"]}
