@@ -417,6 +417,12 @@ class AgentSideTest(unittest.TestCase):
                                                       "--prompt-file", str(path)])
                     self.assertEqual((code, sent), (1, []))
                     self.assertIn(expected, json.loads(out)["error"])
+            fifo = pathlib.Path(directory, "prompt.fifo")
+            os.mkfifo(fifo)
+            code, sent, out = self.run_tasks(["followup", "--in", "2d", "--reason", "Reply",
+                                              "--prompt-file", str(fifo)])
+            self.assertEqual((code, sent), (1, []))
+            self.assertIn("needs a regular file", json.loads(out)["error"])
             sign.assert_not_called()
 
     def test_queue_job_is_refused_in_a_jobfail_turn(self):

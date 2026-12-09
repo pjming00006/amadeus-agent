@@ -431,34 +431,15 @@ def drop_privileges(uid, gid, groups):
 
 
 def open_regular(p, limit, what="attachment", big=too_big):
-    """fd of p if it's a regular file of at most `limit` bytes. Symlinks are followed with the current
-    (already dropped) privileges; O_NONBLOCK so a FIFO can't hang the open, fstat decides the type.
-    `what` names the file in refusals, big(p) is the Refused for one over the limit."""
+    """Open with current privileges and report errors in the context of the email."""
     try:
-        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+        return files.open_regular(p, limit)
     except OSError as e:
         raise Refused(f"{what} {p!r}: can't read it ({e.strerror})") from None
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
-        os.close(fd)
-        raise Refused(f"{what} {p!r}: not a regular file (directory, device, FIFO or socket)")
-    if st.st_size > limit:
-        os.close(fd)
-        raise big(p)
-    os.set_blocking(fd, True)
-    return fd
-
-
-def read_fd(fd, limit):
-    """Up to limit + 1 bytes (one more than allowed, so the caller notices a file that grew)."""
-    chunks, n = [], 0
-    while n <= limit:
-        chunk = os.read(fd, min(1 << 16, limit + 1 - n))
-        if not chunk:
-            break
-        chunks.append(chunk)
-        n += len(chunk)
-    return b"".join(chunks)
+    except files.NotRegularFile:
+        raise Refused(f"{what} {p!r}: not a regular file (directory, device, FIFO or socket)") from None
+    except files.FileTooLarge:
+        raise big(p) from None
 
 
 def write_all(fd, data):
@@ -475,13 +456,11 @@ def read_as_caller(p, ident, limit, what="attachment", big=too_big):
     without sudo): read in-process as root."""
     if ident is None:
         fd = open_regular(p, limit, what, big)
-        try:
-            data = read_fd(fd, limit)
-        finally:
-            os.close(fd)
-        if len(data) > limit:
-            raise big(p)
-        return data
+        with os.fdopen(fd, "rb") as f:
+            try:
+                return files.read_limited(f, limit)
+            except files.FileTooLarge:
+                raise big(p) from None
     r, w = os.pipe()
     pid = os.fork()
     if pid == 0:  # child: never returns into the caller's code
@@ -503,20 +482,18 @@ def read_as_caller(p, ident, limit, what="attachment", big=too_big):
         finally:
             os._exit(code)
     os.close(w)
-    chunks, n, error, over = [], 0, None, False
+    data, error, over = b"", None, False
     try:
         with os.fdopen(r, "rb") as f:
             tag = f.read(1)
             if tag == b"E":
                 error = f.read(2000).decode("utf-8", "replace")
             elif tag == b"O":
-                while chunk := f.read(1 << 16):
-                    n += len(chunk)
-                    if n > limit:
-                        over = True
-                        os.kill(pid, signal.SIGKILL)
-                        break
-                    chunks.append(chunk)
+                try:
+                    data = files.read_limited(f, limit)
+                except files.FileTooLarge:
+                    over = True
+                    os.kill(pid, signal.SIGKILL)
     finally:
         status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     if error is not None:
@@ -525,7 +502,7 @@ def read_as_caller(p, ident, limit, what="attachment", big=too_big):
         raise big(p)
     if tag != b"O" or status != 0:
         raise Failed(f"{what} {p!r}: reading it failed (reader exit status {status})")
-    return b"".join(chunks)
+    return data
 
 
 def read_attachments(paths):

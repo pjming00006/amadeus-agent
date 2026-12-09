@@ -1,4 +1,4 @@
-"""Root-only files, the sudo caller and the audit log, shared by the root ra-* tools.
+"""File handling, the sudo caller and the audit log, shared by host tools.
 
 The tools keep their own SECRETS_DIR, path() and is_root() (tests point them elsewhere) and pass them in;
 nothing here reads a location from the environment.
@@ -96,6 +96,45 @@ def read_private(p, parent=None, owners=None, limit=None, private=False, text=Fa
     if limit is not None and len(data) > limit:
         raise Failed(f"{p}: larger than {limit} bytes")
     return data.decode("utf-8") if text else data
+
+
+class NotRegularFile(Exception):
+    """The opened descriptor is not a regular file."""
+
+
+class FileTooLarge(Exception):
+    """The file or stream exceeds the byte limit."""
+
+
+def open_regular(p, limit):
+    """Open as the current user, following symlinks. The caller owns the returned descriptor.
+
+    Use a nonblocking open so a FIFO cannot hang before fstat checks the type. Check the
+    size again with read_limited, since the file may grow or report a size of zero (e.g. procfs).
+    """
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise NotRegularFile
+        if st.st_size > limit:
+            raise FileTooLarge
+        os.set_blocking(fd, True)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_limited(stream, limit):
+    """Read a buffered binary stream, raising FileTooLarge if it exceeds limit bytes."""
+    chunks, remaining = [], limit
+    while chunk := stream.read(min(1 << 16, remaining + 1)):
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise FileTooLarge
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 # ---- the user who ran sudo ----------------------------------------------------------------------------

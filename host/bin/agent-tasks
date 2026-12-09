@@ -70,7 +70,6 @@ import json
 import os
 import pathlib
 import re
-import stat
 import sys
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
@@ -82,6 +81,7 @@ import host_config  # noqa: E402
 import task_preferences  # noqa: E402
 from tracing import tracing  # noqa: E402
 from tracing import turn_record  # noqa: E402
+from ra_common import files  # noqa: E402
 from ra_common.signed import MAX_REQUEST  # noqa: E402
 
 
@@ -254,15 +254,14 @@ def prompt_arguments(parser, help_text):
 def read_prompt_file(path):
     """Read as the CLI user before signing. The Lambda validates the prompt as usual."""
     try:
-        # Avoid waiting on a FIFO before checking that the opened file is regular.
-        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                raise ValueError("--prompt-file needs a regular file.")
-            data = f.read(MAX_REQUEST + 1)
+        with os.fdopen(files.open_regular(path, MAX_REQUEST), "rb") as f:
+            data = files.read_limited(f, MAX_REQUEST)
+    except files.NotRegularFile as e:
+        raise ValueError("--prompt-file needs a regular file.") from e
+    except files.FileTooLarge as e:
+        raise ValueError("--prompt-file is too large to sign.") from e
     except OSError as e:
         raise ValueError(f"Can't read --prompt-file: {e.strerror}.") from e
-    if len(data) > MAX_REQUEST:
-        raise ValueError("--prompt-file is too large to sign.")
     try:
         prompt = data.decode("utf-8")
     except UnicodeDecodeError as e:
