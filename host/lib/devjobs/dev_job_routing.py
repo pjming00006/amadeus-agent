@@ -33,7 +33,7 @@ class RouteSteps:
     def init_route(self, job, root):
         self.dev_rules = self.base_dev_rules = None
         self.agent, self.account = job.get("agent"), job_account(job)
-        self.model = None
+        self.model = self.review_model = None
         self.sandbox = None
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
@@ -75,6 +75,7 @@ class RouteSteps:
             def attempt(sel, _, step):
                 self.agent, self.account, self.route_id = sel.agent, sel.account, sel.candidate.id
                 self.model = sel.settings.effective_alias
+                self.review_model = sel.destination.review_model
                 self.sandbox = sel.destination.sandbox
                 self.dev_rules = self.with_dev_memory(self.base_dev_rules)
                 self.update(run_profile_id=sel.candidate.id)

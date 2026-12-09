@@ -33,6 +33,7 @@ agent_provider = "claude"
 # For codex (as a chat agent):
 #   codex_chat_sandbox = deprecated profile default (docs/setup/agent-profiles.md#sandbox)
 #   codex_model        = optional model override
+#   codex_review_model = optional dev-job reviewer model (default: the dev model)
 # For local (Codex on the model gateway, needs model_gateway = "on"; docs/architecture/local-provider.md):
 #   local_model_alias  = gateway alias: local-qwen (default) | luna
 #   local_chat_sandbox = deprecated profile default

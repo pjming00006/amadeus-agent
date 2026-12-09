@@ -85,6 +85,7 @@ class DeployTest(unittest.TestCase):
         SSM.params = {"/agent-deploy/last-sha": LAST, "/agent/secrets/github-pr-token": "tok"}
         CODEBUILD.builds, CODEBUILD.error = [], None
         deploy._token.clear()
+        handler._secret_read_at.pop("telegram-webhook-secret", None)
         handler._secrets["telegram-webhook-secret"] = "s"
         self.gh = FakeGitHub()
         self.tg = []

@@ -72,6 +72,7 @@ import threading
 import time
 
 import accounts  # same directory
+import named_profiles
 from chat import chat_delivery, dev_chat
 from devjobs import dev_job_gates, pr_validate
 from devjobs.dev_job_git import vault_git_disabled
@@ -630,14 +631,19 @@ def card_origins(card_id, pr=None):
 
 
 def queue_sync(card, pr, chat_id, trace_id=None):
-    """Queue one sync job for PR `pr` of the card: the earlier job's task, agent and account when there is one
+    """Queue one sync job for PR `pr` of the card: the earlier job's task and selected profile when there is one
     (else the host's default agent, personal). ValueError when that account isn't logged in or root didn't sign
     the job (dev_jobs.queue_job). trace_id: the tap's, the job's origin_trace_id."""
     dj = dev_jobs()
     cont = {"pr": pr["number"], "branch": pr["branch"]}
     earlier = dj.find_earlier_job(dj.list_jobs(), card["repo"], cont) or {}
-    agent = earlier.get("agent") or host_config.default_agent()
-    account = dj.job_account(earlier) if earlier else accounts.DEFAULT
+    profile_id = earlier.get("run_profile_id") or (earlier.get("route_id") if earlier.get("sync") else None)
+    if profile_id:
+        target = named_profiles.resolve_pin(profile_id)
+        agent, account = target.agent, target.binding
+    else:
+        agent = earlier.get("agent") or host_config.default_agent()
+        account = dj.job_account(earlier) if earlier else accounts.DEFAULT
     accounts.require_logged_in(agent, account)
     task = earlier.get("task") or f"PR #{pr['number']}: {pr['title']}"
     # Its lease (lib/devjobs/dev_job_leases.py): the PR's changed files, glob characters escaped (none known:
@@ -645,7 +651,8 @@ def queue_sync(card, pr, chat_id, trace_id=None):
     from devjobs.dev_job_leases import literal
     files = changed_files(dj.WORKSPACE / card["repo"], f"origin/{card['base']}", f"refs/remotes/origin/{pr['branch']}")
     job = dj.new_job(card["repo"], task, f"Sync #{pr['number']} with {card['base']}", agent, account, chat_id,
-                     continues=cont, sync=True, scope=sorted(literal(f) for f in files) or None)
+                     continues=cont, sync=True, scope=sorted(literal(f) for f in files) or None,
+                     route_id=profile_id, route_mode="none" if profile_id else None)
     dj.queue_job(job, trace_id=trace_id)
     log(f"sync job {job['id']} queued for {card['repo']} #{pr['number']}")
     return job

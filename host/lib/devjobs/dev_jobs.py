@@ -385,7 +385,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.check_cancel()
         job = self.job
         ensure_job_trace(job)
-        started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None}
+        started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None,
+                                           "requested_model": self.review_model if readonly else self.model}
         try:
             sid, reply = self._agent_turn(session, text, workdir, rules, readonly, state)
             state["outcome"] = "ok"  # _agent_turn already noted the session id
@@ -395,12 +396,16 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             raise
         finally:
             role = "review" if readonly else "sync" if self.phase and self.phase[0] == "sync" else "dev"
-            tracing.write_turn(job["trace_id"], "dev_job", self.agent, state["outcome"],
-                               tracing.metrics_from_reply(state["out"]), session_id=state["session"],
+            metrics = tracing.metrics_from_reply(state["out"])
+            tracing.write_turn(job["trace_id"], "dev_job", self.agent, state["outcome"], metrics, session_id=state["session"],
                                account=self.account, role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000),
-                               requested_model=state.get("requested_model"), sandbox=state.get("sandbox"))
+                               requested_model=state["requested_model"], sandbox=state.get("sandbox"))
+            if state["outcome"] == "ok" and (model := metrics.get("model") or state["requested_model"]):
+                field = "run_review_model" if readonly else "run_dev_model"
+                if job.get(field) != model:
+                    self.update(**{field: model})
 
     def wait_killable(self, p, text=None, limit=None):
         """communicate() in short slices: keeps draining the pipes (a full pipe would hang the process)
@@ -438,11 +443,10 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         extra.update(RA_ORDERED_ROUTE="1" if self.ordered_start else None,
                      RA_UNATTENDED_ROUTE="1" if self.ordered_start else None,
                      RA_CODEX_SANDBOX=sandbox,
-                     RA_MODEL=None if readonly else self.model)
+                     RA_MODEL=self.model, RA_REVIEW_MODEL=self.review_model if readonly else None)
         self.last_texts = []
         try:
             p = accounts.start_chat(agent, self.account, session, extra, RA_ROOT)
-            state["requested_model"] = extra["RA_MODEL"]
         except (ValueError, OSError) as e:
             if self.ordered_start:
                 state["reason"] = "start_failed"
@@ -456,7 +460,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         state["out"] = out_s
         if self.ordered_start:
             _, message, limit = parse_reply(agent, p.returncode, out_s, err_s)
-            if retry := (limit or {}).get("safe_retry"):
+            retry = (limit or {}).get("safe_retry")
+            if retry and not (readonly and retry == "model_refused"):
                 state.update(reason=retry, outcome="limited" if retry == "quota" else "error")
                 raise SafeStartFailure(message, retry)
         lines = [ln for ln in out_s.strip().splitlines() if ln.startswith("{")]
