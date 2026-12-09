@@ -65,7 +65,8 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
 - **Terraform style:** typed variables with descriptions, `prevent_destroy` on stateful resources,
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
 - **Before committing:** `make validate` (fmt, validate, shellcheck) must pass. On the agent host, run `make dev` once
-  in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on every push.
+  in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on pushes to
+  `main` with changes outside the documentation filters, and on manual runs.
 - **Dependency updates:** Dependabot PRs (`.github/dependabot.yml`) are merged by the owner on GitHub like any other
   PR; Telegram `/deploy` only deploys GitHub-merged commits. A new lock file (pip-compile pair, `requirements*.txt`,
   `.terraform.lock.hcl`) gets a line there (tests/test_dependabot.py checks). Actions stay pinned by commit SHA.

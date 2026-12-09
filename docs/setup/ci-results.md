@@ -3,6 +3,15 @@
 The weekly scheduled-task email includes runs, failed runs, flaky runs, the top three failing tests and the
 five tests with the highest recorded duration. Run counts show GitHub and host checks separately.
 
+GitHub Actions runs `make validate` on pushes to `main`. It skips pushes that change only files under
+`docs/` or files ending in `.md`, `.markdown` or `.rst`. To run the full check on a branch, open
+**Actions → validate → Run workflow** and select a branch with the manual trigger. Manual runs skip
+the path filter.
+
+PRs get no automatic Actions validation. Expect no validate runs in `ra-github checks` or `ra-github logs`
+for a PR unless its head has a manual or historical run. Host pre-merge results for eligible agent PRs
+appear in the dev chat. See [pre-merge checks](dev-jobs.md).
+
 ## Connect GitHub
 
 In the repository, open **Settings → Webhooks → Edit** on the existing `/github` hook. Under **Which
@@ -33,7 +42,9 @@ With the repository hook, the subscription stays in the repository's **Webhooks*
   merge base. Checks that stop before the test suite finishes can have a missing summary. A run's outcome
   is recorded independently of summary availability. The events carry metadata such as test IDs and durations.
 - When GitHub omits PR numbers, the host looks up PRs associated with the historical commit and matches
-  the head repository and branch. The PR field stays empty when GitHub has no matching association.
+  the head repository and branch on non-default branches and historical PR runs. Main pushes are recorded
+  by commit and attempt with an empty PR field when the webhook has no PR association. Manual runs are
+  recorded too, with an empty event field in the current collector.
 
 ## Query results
 

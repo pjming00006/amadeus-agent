@@ -19,10 +19,12 @@ soon as GitHub publishes them.
   `.github/workflows/chrome-pin.yml` checks it weekly against stable Chrome for Testing and opens one issue when
   it's behind (`scripts/chromium-pin.sh` within Playwright's major, docs/MCP.md "Upgrade Playwright and Chromium").
 
-Merge Dependabot PRs on GitHub like any other PR, after `validate` passes: Telegram `/deploy` only deploys
-GitHub-merged commits. A PR that changes only `requirements-dev.*`, `.github/` or the Terraform lock of
-`bootstrap`, `envs/account` or `envs/deployer` needs no deploy (`envs/account`/`envs/deployer` locks apply with
-`make apply` from the laptop, next time you run it); `host/` or `envs/prod` changes ship with `/deploy <sha>`.
+Dependabot PRs have no automatic Actions validation. The dependency changes get checked on `main` after
+you merge. For a check before merging, select the Dependabot branch in **Actions → validate → Run workflow**.
+Telegram `/deploy` only deploys GitHub-merged commits. A PR that changes only `requirements-dev.*`, `.github/`
+or the Terraform lock of `bootstrap`, `envs/account` or `envs/deployer` needs no deploy. The `envs/account`
+and `envs/deployer` locks apply the next time you run `make apply` from the laptop. Ship `host/` or
+`envs/prod` changes with `/deploy <sha>`.
 
 One-time GitHub settings (repo **Settings → Advanced Security**, or **Code security** on older layouts):
 turn on **Dependency graph**, **Dependabot alerts** and **Dependabot security updates**. Version updates need

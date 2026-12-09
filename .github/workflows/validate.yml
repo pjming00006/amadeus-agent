@@ -1,5 +1,5 @@
-# Runs `make validate` (terraform fmt + validate, shellcheck, Python syntax) on every push and PR,
-# so a commit shows ✅/❌ on GitHub before it's merged or deployed.
+# Runs `make validate` on pushes to main with changes outside the documentation filters,
+# and on manual runs.
 #
 # Rule: this workflow never gets AWS credentials (no secrets, no OIDC role). Deploys are started
 # outside GitHub, from the laptop or Telegram /deploy. See README "Deploying from Telegram".
@@ -7,7 +7,14 @@ name: validate
 
 on:
   push:
-  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*.markdown'
+      - '**/*.rst'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,7 +31,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Get Python version
+        id: python
+        run: python3 -c 'import platform; print("version=" + platform.python_version())' >> "$GITHUB_OUTPUT"
+      - name: Cache dev tools (.venv)
+        id: dev-tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        with:
+          path: .venv
+          key: >-
+            dev-tools-ubuntu-24.04-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{
+            hashFiles('Makefile', 'scripts/dev-setup.sh', 'requirements-dev.txt', '.terraform-version') }}
       - name: Dev tools (.venv)
+        if: steps.dev-tools.outputs.cache-hit != 'true'
         run: make dev
       - name: Validate
         run: make validate

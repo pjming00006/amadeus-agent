@@ -103,9 +103,10 @@ merges and web edits pass, pushed commits don't. Which commits:
 - **First deploy** (no `last-sha` parameter): the target itself. `deploy.sh` treats only SSM's
   `ParameterNotFound` as a first deploy; any other error reading `last-sha` stops the build.
 
-Dependabot PRs (`.github/dependabot.yml`, README "Dependabot") take the same path: Dependabot pushes only its
-own `dependabot/*` branches, you merge on GitHub (a web-flow commit), then `/deploy`. Its CI runs get no secrets
-either. The weekly `.github/workflows/chrome-pin.yml` job may only read the repo and open issues.
+Dependabot PRs (`.github/dependabot.yml`) take the same path. Dependabot pushes only its own `dependabot/*`
+branches. You merge on GitHub (a web-flow commit), the push to `main` runs `validate`, and you use `/deploy`
+if the change needs it. See [Dependabot](../setup/dependabot.md). The weekly `.github/workflows/chrome-pin.yml`
+job may only read the repo and open issues.
 
 It fails closed when `main` was rewritten. The write deploy key can force-push `main` to a history without
 `last-sha`; the next PR you merge is then a web-flow commit whose first parent nobody checked. So with
