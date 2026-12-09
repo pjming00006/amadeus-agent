@@ -1,12 +1,10 @@
 """Profile selection for the first agent turn of a dev job."""
 
 import job_routes
-import named_profiles
+import route_dispatch
 import usage_limits
 from devjobs.dev_job_cards import job_account
-from ra_common import Failed, destinations
 from ra_common.signed import JOB_ROUTE_FIELDS
-from tracing import tracing
 
 
 class SafeStartFailure(Exception):
@@ -56,45 +54,42 @@ class RouteSteps:
             return rules
 
     def first_turn(self, text, workdir, rules, readonly):
-        """Try the signed launch order, advancing only on a verified pre-work refusal."""
-        reasons = []
-        start = self.route_id
+        """Walk the signed launch order through route_dispatch, advancing only on a verified pre-work refusal."""
         mode = self.job.get("route_mode", "down")
+        trace_id, meta = self.job["trace_id"], {"job_id": self.job["id"]}
         self.ordered_start = True
         try:
             try:
-                registry = named_profiles.registry(named_profiles.load())
-            except Failed as e:
-                self.record_route("refused", "rules_unreadable", start, mode)
+                candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, fresh=False)
+            except job_routes.RouteError as e:
+                job_routes.record(None, "refused", "rules_unreadable", trace_id, "dev_job", kind="dev",
+                                  candidate=self.route_id, mode=mode, **meta)
                 self.fail(str(e))
-            for id_ in (start, *self.job.get("route_remaining", ())):
+
+            def check(sel):
                 self.check_cancel()
-                ref = destinations.Ref(id_)
-                dest = destinations.resolve(ref, registry)
-                sel = job_routes.make_selection("dev", dest, "chain", "chain", ordered=True, ref=ref,
-                                                blocked=None if dest else "profile isn't available", root=self.route_root)
                 why, reason = route_problem(sel, self.route_root)
-                if why:
-                    self.record_route("skipped", reason, id_, mode)
-                    reasons.append(f"Skipped {sel.label()} · {why}")
-                    continue
-                self.agent, self.account, self.route_id = sel.agent, sel.account, id_
+                return route_dispatch.Skip(why, reason) if why else None
+
+            def attempt(sel, _, step):
+                self.agent, self.account, self.route_id = sel.agent, sel.account, sel.candidate.id
                 self.model = sel.settings.effective_alias
                 self.dev_rules = self.with_dev_memory(self.base_dev_rules)
-                self.update(run_profile_id=id_)
-                self.record_route("started", None, id_, mode)
+                self.update(run_profile_id=sel.candidate.id)
+                step.started()
                 self.note(f"Starting on {sel.label()}.")
                 try:
-                    return self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly)
+                    return route_dispatch.Attempt(
+                        self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly),
+                        "ok", "completed")
                 except SafeStartFailure as e:
-                    reasons.append(str(e))
-                    self.record_route("retry", e.reason, id_, mode)
+                    return route_dispatch.Attempt(retry=e.reason, note=str(e))
+
+            result = route_dispatch.dispatch(candidates, attempt, trace_id=trace_id, check=check, tool="dev_job",
+                                             meta=meta)
         finally:
             self.ordered_start = False
-        self.record_route("refused", "no_eligible_candidate", self.route_id, mode)
-        end = "Fallback is disabled." if mode == "none" else "Global chain exhausted."
-        self.fail("\n".join([end, *reasons]))
-
-    def record_route(self, outcome, reason, id_, mode):
-        tracing.write_action("dev_job", "route.resolve", outcome, reason, self.job["trace_id"],
-                             kind="dev", job_id=self.job["id"], candidate=id_, mode=mode)
+        if result.selection is None:
+            end = "Fallback is disabled." if mode == "none" else "Global chain exhausted."
+            self.fail("\n".join([end, *result.reasons]))
+        return result.value

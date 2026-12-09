@@ -668,8 +668,9 @@ class DevJobAccountTest(TempHome):
         self.assertEqual((job["profile_id"], job["route_id"]), ("codex-alt", "codex-alt"))
         self.assertEqual(job["route_remaining"], ["claude-main"])
         events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("job_id") == job["id"]]
-        self.assertEqual([(e["meta"]["candidate"], e["reason"]) for e in events],
-                         [("codex-alt", "not_ready"), ("claude-main", None)])
+        self.assertEqual([(e["meta"]["candidate"], e["outcome"], e["reason"]) for e in events],
+                         [("codex-alt", "skipped", "not_ready"), ("claude-main", "started", None),
+                          ("claude-main", "ok", "completed")])
 
     def test_dev_pin_recovers_while_waiting_for_dependency(self):
         self.logins.add(("codex", "main"))
@@ -740,7 +741,7 @@ class DevJobAccountTest(TempHome):
                                   tg.texts()[-1].splitlines())
                     self.assertEqual(selected, "local" if expected == "local" else "codex-main")
                     if expected == "codex":
-                        skipped, queued = support.agent_actions("route.resolve")[-2:]
+                        skipped, queued, _ = support.agent_actions("route.resolve")[-3:]
                         self.assertEqual((skipped["meta"]["candidate"], skipped["reason"]), ("local", "not_ready"))
                         self.assertEqual(queued["meta"]["candidate"], "codex-main")
 

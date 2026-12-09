@@ -118,7 +118,7 @@ class FirstRouteTest(JobHarness):
         runner.base_dev_rules = "rules"
         proc = mock.Mock(returncode=0)
         proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
-        with mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
+        with mock.patch.object(dev_job_routing.route_dispatch.named_profiles, "load", return_value={profile.id: profile}), \
                 mock.patch.object(dev_jobs.accounts, "logged_in", return_value=True), \
                 mock.patch.object(dev_job_routing.usage_limits, "live_limit", return_value=None), \
                 mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \

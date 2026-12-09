@@ -21,7 +21,9 @@ The turn (run): job["origin"] (agent-dev: RA_CONV_ID, RA_AGENT, RA_ACCOUNT of th
 names a conversation. When it still exists in the chat state (current or parked) with a session on the same
 agent and account, that session is resumed, so the agent has the original context, and the reply is indexed
 there. Otherwise (no origin, conversation gone, other agent/account, a resume error or usage limit) a fresh
-conversation gets the same self-contained prompt through lib/chat/unattended_turn.py (parked as its own conversation). Either way the reply is its own labeled message
+conversation gets the same self-contained prompt through lib/chat/unattended_turn.py (parked as its own conversation),
+walking the failed job's saved chain (route_id + route_remaining; lib/route_dispatch.py saved()), or a fresh plan on
+the global chain for a job without one. Either way the reply is its own labeled message
 ("🛠 Job <id> failed · <title>") with a Retry button, the owner replies to it to go on there, and which
 conversation is current never changes. With a dev chat set (/devchat, lib/chat/dev_chat.py) the turn and its notices go
 there instead (route_of): the origin conversation is resumed only when it is in that chat. A dev chat the owner isn't
@@ -50,6 +52,7 @@ import job_routes
 from chat import chat_selection
 from devjobs import dev_job_cards
 import named_profiles
+import route_dispatch
 from chat import chat_delivery
 from chat import conversations
 from chat import dev_chat
@@ -382,16 +385,14 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     origin = resumable(state, lock, chat_id, job, agents)
     if origin and resume(tb, tg, msg, job, origin, label, trace, state, lock, r):
         return
-    o = job.get("origin") if isinstance(job.get("origin"), dict) else {}
-    agent = o.get("agent") if o.get("agent") in agents else tb.default_agent()
-    if agent not in agents:
-        return r.not_run(tg, chat_id, label, f"agent {agent} isn't available here", trace=trace)
-    account = accounts.pick(agent, o.get("account") or job.get("account"))
-    log(f"investigating failed job {job_id} with {accounts.label(agent, account)} in a fresh conversation")
-    dest = job_routes.destination(agent, account)
-    candidate = job_routes.make_selection(KIND, dest, "default", "default")
+    try:
+        candidates = route_dispatch.saved(job, KIND, tb.default_agent())
+    except job_routes.RouteError as e:
+        job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
+        return r.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
+    log(f"investigating failed job {job_id} on {candidates[0].label()} in a fresh conversation")
     unattended_turn.run(tb, tg, agents, msg, r, label, prompt(job), trace, t, KIND, state, lock,
-                        buttons=retry_buttons(job_id), candidates=(candidate,))
+                        buttons=retry_buttons(job_id), candidates=candidates)
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from dataclasses import replace
 
 import job_routes
 import named_profiles
+import route_dispatch
 from chat import chat_idle, chat_selection, conversations
 from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
@@ -217,30 +218,63 @@ def plan_route(state, profile_id, target, registry, account):
     return replace(selected, mode=mode), {"mode": mode, "remaining": ids, "start": profile_id}
 
 
-def next_route(tb, plan, limit, needs, agents, trace_id):
-    """Advance this message's original chain, consuming each checked ID once."""
-    plan.pop("target", None)
-    if not limit.get("safe_retry"):
-        return "The provider did not confirm a safe retry."
+def dispatch(tb, plan, selected, problem, run, needs, agents, registry, trace_id):
+    """Run the chat's chosen profile once through route_dispatch (offer mode). After a preflight skip or a
+    replay-safe refusal, the next eligible ID of this message's plan becomes its offer (plan target, label, offer);
+    each checked ID is consumed once. problem: a route_dispatch.Skip for the chosen profile, or None.
+    run(sel, step) -> route_dispatch.Attempt. plan None: the rules are unreadable; registry None: saved profiles
+    are. -> (route_dispatch.Result, note for the stalled notice or None)."""
+    walk = plan is not None and plan["mode"] != "none" and registry is not None
+    chain = tuple(job_routes.chat_candidates(plan["remaining"], registry, plan["mode"])) if walk else ()
+    if plan is not None:
+        plan.pop("target", None)
+
+    def check(sel):
+        if sel is selected:
+            return problem
+        why = job_routes.problem(sel, agents)
+        if why:
+            return route_dispatch.Skip(why, job_routes.skip_code(sel, agents))
+        if needs and not needs.issubset(tb.agent_features(sel.agent, sel.settings.effective_alias)):
+            return route_dispatch.Skip("required attachment support is unavailable", "unsupported_attachment")
+        return None
+
+    result = route_dispatch.dispatch((selected, *chain), lambda sel, _, step: run(sel, step), trace_id=trace_id,
+                                     check=check, positions=False, offer=True, report_exhausted=walk,
+                                     meta={"mode": plan["mode"]} if plan is not None else {})
+    if plan is None:
+        return result, "The routing rules are unreadable."
+    if not result.advanced:
+        return result, "The provider did not confirm a safe retry."
     if plan["mode"] == "none":
-        return "Fallback is off for this chat."
-    try:
-        registry = named_profiles.registry(named_profiles.load())
-    except Failed:
+        return result, "Fallback is off for this chat."
+    if registry is None:
         job_routes.record(None, "error", "profiles_unreadable", trace_id, kind="chat", mode=plan["mode"])
-        return "Saved profiles are unreadable."
-    for sel in job_routes.chat_candidates(plan["remaining"], registry, plan["mode"]):
-        id_ = plan["remaining"].pop(0)
-        if job_routes.problem(sel, agents):
-            job_routes.record(sel, "skipped", job_routes.skip_code(sel, agents), trace_id)
-        elif needs and not needs.issubset(tb.agent_features(sel.agent, sel.settings.effective_alias)):
-            job_routes.record(sel, "skipped", "unsupported_attachment", trace_id)
-        else:
-            plan.update(target=id_, label=sel.label(), offer=conversations.new_id())
-            return None
-    tracing.write_action("bridge", "route.exhausted", "refused", "no_eligible_candidate", trace_id,
-                         kind="chat", mode=plan["mode"])
-    return "Global chain exhausted."
+        return result, "Saved profiles are unreadable."
+    if result.next is None:
+        plan["remaining"].clear()
+        return result, "Global chain exhausted."
+    id_ = plan["remaining"][result.next_index - 1]
+    del plan["remaining"][:result.next_index]
+    plan.update(target=id_, label=result.next.label(), offer=conversations.new_id())
+    return result, None
+
+
+def ran(result):
+    """provider_chat's (session, reply, limit) from the chosen profile, or None when it was skipped."""
+    return result.attempt.value if result.attempt is not None else None
+
+
+def attempt_of(turn, reply, trace):
+    """A chat attempt's route_dispatch.Attempt. A replay-safe refusal advances unless the turn was thrown away
+    meanwhile; either way it is recorded as a retry."""
+    limit = reply[2]
+    retry = (limit or {}).get("safe_retry")
+    if retry and (turn.aborted or retry not in route_dispatch.SAFE_RETRY_REASONS):
+        return route_dispatch.Attempt(reply, "retry", retry, stop=True)
+    if retry:
+        return route_dispatch.Attempt(reply, retry=retry)
+    return route_dispatch.Attempt(reply, trace.get("outcome") or ("error" if limit else "ok"), trace.get("reason"))
 
 
 def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=None, *,
@@ -271,7 +305,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         old_account = tb.chat_account(old)
 
     needs = set(stalled.get("needs") or ())
-    selected = None
+    selected = registry = None
     skip_reason = "preflight"
     try:
         profiles, registry = chat_selection.catalog()
@@ -287,10 +321,16 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         problem = str(e)
     if problem:
         record("refused", "profile_unavailable")
-        job_routes.record(selected, "skipped", skip_reason, trace_id, mode=route["mode"])
         limit = {"unavailable": problem, "safe_retry": "provider_preflight", "resets": stalled.get("resets")}
         why = f"{route['label']} is unavailable ({problem})"
-        note = next_route(tb, route, limit, needs, agents, trace_id)
+        if selected is None:  # the catalog is unreadable: nothing to walk
+            job_routes.record(None, "skipped", skip_reason, trace_id, mode=route["mode"])
+            route.pop("target", None)
+            job_routes.record(None, "error", "profiles_unreadable", trace_id, kind="chat", mode=route["mode"])
+            note = "Saved profiles are unreadable."
+        else:
+            _, note = dispatch(tb, route, selected, route_dispatch.Skip(problem, skip_reason), None, needs, agents,
+                               registry, trace_id)
         with turn.lock:
             if turn.aborted or (state.get(key) or {}).get("stalled") is not stalled:
                 return
@@ -330,20 +370,24 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": 1 if needs or images else 0}
     prompt = with_summary(handoff_prompt(chat_selection.name(old_profile, registry), history, last, registry=registry), summary)
-    job_routes.record(selected, "started", trace_id=trace_id)
-    session, reply, limit = run_with_typing(tb.run_agent, tg, agent, None, prompt, msg, turn, images, account,
-                                            trace, model=model, ordered=True, **options)
+
+    def attempt(sel, step):
+        step.started()
+        reply = run_with_typing(tb.run_agent, tg, agent, None, prompt, msg, turn, images, account,
+                                trace, model=model, ordered=True, **options)
+        if turn.aborted:  # thrown away: nothing recorded, nothing offered
+            return route_dispatch.Attempt(reply, None, stop=True)
+        return attempt_of(turn, reply, trace)
+
+    result, note = dispatch(tb, route, selected, None, attempt, needs, agents, registry, trace_id)
+    session, reply, limit = ran(result)
     failed = limit is None and trace.get("outcome") == "error"
     if failed:
         reply = profile_error(label, trace.get("reason"), model)
-    note = None
-    if not turn.aborted:
-        retry = (limit or {}).get("safe_retry")
-        job_routes.record(selected, "retry" if retry else trace.get("outcome") or ("error" if limit else "ok"),
-                          retry or trace.get("reason"), trace_id)
-        if limit is not None:
-            route["reason"] = limit_note(label, limit)
-            note = next_route(tb, route, limit, needs, agents, trace_id)
+    if limit is None or turn.aborted:
+        note = None
+    else:
+        route["reason"] = limit_note(label, limit)
     conv = None
 
     def update(chat):
