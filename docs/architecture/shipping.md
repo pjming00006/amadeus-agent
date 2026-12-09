@@ -29,7 +29,7 @@ flowchart LR
 | Service | When it restarts |
 |---|---|
 | `remote-agent-chat` (Telegram bridge) | every deploy while Telegram is enabled; running replies (up to 2) get up to 90 s to finish first (the deploy waits for them), and a chat whose reply is still running then gets "⚠️ Reply interrupted" |
-| `remote-agent-slack` (Slack pilot) | every deploy when enabled in systemd. Shutdown gives the current operation up to 60 s to finish. Queued turns, interrupted model work and saved replies resume from disk |
+| `remote-agent-slack` (Slack pilot) | every deploy when opted in through the [instance switches](instance-switches.md) or enabled in systemd on a legacy install. Shutdown gives the current operation up to 60 s to finish. Queued turns, interrupted model work and saved replies resume from disk |
 | `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker starts no new job and exits by itself once no job runs, if its code changed |
 | `remote-agent-home-line.path` (browser home line outbox) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-homeline`. `ra-homeline --install` restarts `ra-mcp@browser` only when the home line's drop-in or credential changed |
@@ -51,10 +51,11 @@ writes `host/lib/needrestart.conf` to `/etc/needrestart/conf.d/remote-agent.conf
 runs sets `NEEDRESTART_MODE=l` (list only; agentctl `apt_get`, `lib/mcp_host/mcp_runtime.py` `apt_get`). Only the table
 above decides restarts; a service picks up upgraded libraries at its next one.
 
-Every host update checks that `remote-agent`, `remote-agent-jobs` and the enabled Telegram bridge
-stay up. If that check fails, the host reinstalls the previous `host/` bundle and leaves
-the failed bundle in `/opt/remote-agent.bad`. Terraform changes (including the config in SSM)
-are not rolled back. Check the optional Slack service separately.
+Every host update checks that `remote-agent`, `remote-agent-jobs`, the enabled Telegram bridge
+and Slack when explicitly opted in stay up. If that check fails, the host reinstalls the previous
+`host/` bundle and leaves the failed bundle in `/opt/remote-agent.bad` when the previous bundle
+supports the current channel policy. An explicit switch requires a switch-aware rollback target.
+The local switch file and Terraform changes stay in place. Check legacy Slack separately.
 
 `make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a Deploy button,
 runs the same steps in CodeBuild:
@@ -68,7 +69,7 @@ flowchart LR
   lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]
   cb --> co["clone with read-only key,<br/>check out exact SHA on main"]
   co --> chk["every new first-parent commit<br/>made by GitHub (web-flow signed)?<br/>stop if not"]
-  chk --> plan["terraform plan<br/>stop if anything is destroyed"]
+  chk --> plan["terraform plan<br/>check resource destruction and the host's Telegram restriction"]
   plan --> ap["terraform apply"]
   ap --> host["start host if stopped,<br/>SSM: agentctl update [--now]"]
   host --> tg["result to Telegram,<br/>last-sha to SSM"]
@@ -85,6 +86,11 @@ commit being deployed. So does `deploy_notice.py`, which builds the result messa
 titles shipped (from the merge commits), what restarted, what restarts later, infra changes in plain words and
 how long it took; ❌ with where it stopped, one plain reason, the state it leaves (nothing changed, infra
 updated, host rolled back) and the log link. Raw logs stay in the build log (`deploy-logs` on the host).
+
+CodeBuild and laptop prod applies check the saved Terraform plan before applying it. A
+rollback that would restore the host role's Telegram access stops before any changes.
+Use the [instance switch instructions](instance-switches.md#aws-access-and-rollback)
+when deploying an older checkout from the laptop or intentionally restoring access.
 
 **Only commits merged on GitHub deploy.** The boundary: agents write code, push `agent/*` branches, open and
 review PRs; only you click Merge on GitHub and `/deploy`. GitHub enforces the first part only through who may

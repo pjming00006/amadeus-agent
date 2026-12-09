@@ -34,6 +34,16 @@ variable "agent_settings" {
   default     = {}
 }
 
+variable "github_owner" {
+  description = "GitHub account used for host repository allowlist checks."
+  type        = string
+}
+
+variable "host_telegram_access" {
+  description = "Whether the wake-bot policy grants the host instance role Telegram access."
+  type        = bool
+}
+
 variable "instance_type" {
   description = "EC2 instance type. Graviton (t4g) is cheapest; t4g.medium = 2 vCPU / 4 GiB (2 chat sessions + a dev job + Chromium), t4g.small = 2 GiB."
   type        = string

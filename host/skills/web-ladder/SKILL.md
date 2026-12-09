@@ -39,8 +39,8 @@ which level worked, so the next task starts there.
 4. **Stop and tell the owner** when:
    - the laptop browser says `Laptop browser offline` (Mac asleep, Tailscale or the daemon stopped) or `busy`:
      say so once; don't retry or wait in a loop. Queue the work only if the owner asks.
-   - the laptop browser says it is **switched off by the owner**: tell the owner the page needs it and stop
-     (they can switch it on with `/laptop on` in Telegram). Ask once per task.
+   - the laptop browser says it is **switched off by the owner**: ask the owner to switch it on, then stop.
+     Ask once per task.
    - any level shows a CAPTCHA or "press and hold" check: **never solve it or work around it**; tell the owner
      the site and the level.
    - the page needs a login, a booking, a purchase, or sending/submitting anything: the browsers refuse; tell

@@ -8,6 +8,13 @@ Every turn requires a fresh explicit mention, and each Slack thread is one conve
 Start in a personal workspace using the [pilot setup guide](../setup/slack-pilot.md).
 Discord and other customer channels can use the same contract.
 
+## Host channel switches
+
+Set the local Telegram bridge and Slack service in
+[Instance switches](instance-switches.md). The host checks the switches before starting a
+channel. Slack can run on its own with local settings and credentials. The AWS wake-bot Lambda
+and Telegram webhook have their own deployment lifecycle.
+
 ## What runs today
 
 Checked against `main` at `a6ca1a4`. Telegram updates go to the wake-bot Lambda

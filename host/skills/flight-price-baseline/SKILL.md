@@ -112,14 +112,13 @@ Then, in this order:
 Add a diary bullet in `Diary/YYYY/YYYY-MM-DD.md` (PT date, `- [HH:MM] ...`, link the note). Then follow
 the host's rules for the vault: on this host, commit and push right away.
 
-## 5. Reply (Telegram, owner's language)
+## 5. Reply in the owner's language
 
 Use bold label → value lines, never tables (docs/STYLE.md):
 1. Lead with a one-line result: saved to which note (and the commit), plus the search time.
 2. Per route, a small card: the cheapest season with its typical price and the cheapest trip, then normal and
    expensive months, then the rule of thumb (good / typical / expensive).
 3. One line of caveats: a snapshot, only some dates priced, gaps (or blocked months) named.
-4. Offer the next step in one line: a monthly refresh task (only create it if the owner says yes, with
-   `agent-tasks create`), or an award comparison with seats.aero.
+4. Offer a monthly refresh if scheduling is available, or an award comparison with seats.aero.
 
 Use only facts from the tool results. Never invent fares or dates.

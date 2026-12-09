@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import subprocess
 import sys
 import tempfile
 import threading
@@ -483,31 +482,3 @@ class StartupTest(unittest.TestCase):
         with patch("providers.openai_text.completions.request_json", return_value=(200, None, data)):
             with self.assertRaises(ValueError):
                 model.reply([{"role": "user", "content": "Run sudo"}])
-
-    def test_legacy_telegram_and_independent_slack_service_selection(self):
-        func = support.agentctl_function("install_chat_units")
-        with tempfile.TemporaryDirectory() as tmp:
-            flag = Path(tmp) / "telegram.disabled"
-            script = '''
-CHAT_UNIT=remote-agent-chat.service
-SLACK_UNIT=remote-agent-slack.service
-TELEGRAM_DISABLED=$1
-SLACK_ENABLED=$2
-systemctl() {
-  if [[ $1 == is-enabled ]]; then [[ $SLACK_ENABLED == yes ]]; return; fi
-  printf '%s\n' "$*" >&2
-}
-bridge_turns() { echo 0; }
-deploy_note() { printf '%s\n' "$*"; }
-''' + func + "\ninstall_chat_units\n"
-            def install(slack):
-                result = subprocess.run(["bash", "-e", "-c", script, "_", str(flag), slack], check=True,
-                                        capture_output=True, text=True)
-                return result.stderr.splitlines(), result.stdout.splitlines()
-
-            self.assertEqual(install("no"), (["enable remote-agent-chat.service", "restart remote-agent-chat.service"],
-                                            ["restarted remote-agent-chat.service"]))
-            self.assertEqual(install("yes")[0][-1], "restart remote-agent-slack.service")
-            flag.touch()
-            self.assertEqual(install("yes"), (["disable --now remote-agent-chat.service",
-                                               "restart remote-agent-slack.service"], []))

@@ -1,0 +1,9 @@
+# Compress these related scripts together to leave room in the inline buildspec.
+set -e
+cat >/tmp/check-commits.sh <<'RA_CHECK_COMMITS'
+${chomp(check_commits)}
+RA_CHECK_COMMITS
+cat >/tmp/check_host_telegram.py <<'RA_CHECK_HOST_TELEGRAM'
+${chomp(check_host_telegram)}
+RA_CHECK_HOST_TELEGRAM
+${deploy}

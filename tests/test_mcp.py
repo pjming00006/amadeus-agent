@@ -514,6 +514,15 @@ class SyncBase(TempRoot):
 class SyncTest(SyncBase):
     """Registration into claude + codex, main + alt."""
 
+    def test_clear_dropped_provider_keeps_manual_and_active_registrations(self):
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(mcp_sync.sync(["codex"], home=self.home, root=self.root, clear=True), 0)
+        self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["demo"],
+                         ["claude personal", "claude work"])
+        self.assertEqual(self.codex_cfg()["mcp_servers"]["mine"], {"command": "x"})
+        self.assertEqual(self.sync()[0], 0)
+        self.assertIn("demo", self.codex_cfg()["mcp_servers"])
+
     def test_only_the_loopback_browsers_get_provider_trace_headers(self):
         for provider in ("claude", "codex", "local"):
             module = mcp_sync.load_provider(provider, HOST)

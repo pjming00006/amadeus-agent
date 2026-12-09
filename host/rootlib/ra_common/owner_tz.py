@@ -26,6 +26,9 @@ def valid(tz_name):
 def fetch(env_file=ENV_FILE):
     """The chat config's "timezone" from SSM; raises on any trouble."""
     from ra_common.approval import read_env_file, root_aws_environment
+    from ra_common import instance_switches
+
+    instance_switches.require_telegram()
     env = read_env_file(env_file)
     if not env.get("AWS_REGION"):
         raise LookupError(f"no AWS_REGION in {env_file}")

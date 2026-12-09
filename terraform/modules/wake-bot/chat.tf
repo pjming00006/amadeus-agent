@@ -28,6 +28,7 @@ resource "aws_ssm_parameter" "chat_config" {
 data "aws_iam_policy_document" "host_chat" {
   statement {
     sid       = "ConsumeChatQueue"
+    effect    = var.host_telegram_access ? "Allow" : "Deny"
     actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
     resources = [aws_sqs_queue.chat.arn]
   }
@@ -37,15 +38,44 @@ data "aws_iam_policy_document" "host_chat" {
   # follow-ups (5 waiting, 10/day, <= 7 days), enabled at once with an FYI + Cancel.
   statement {
     sid       = "RequestTasks"
+    effect    = var.host_telegram_access ? "Allow" : "Deny"
     actions   = ["lambda:InvokeFunction"]
     resources = [local.function_arn]
   }
 
   # Only the bot token; the webhook and Shortcut secrets stay Lambda-only.
-  statement {
-    sid       = "ReadBotToken"
-    actions   = ["ssm:GetParameter"]
-    resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${local.bot_token_parameter}"]
+  dynamic "statement" {
+    for_each = var.host_telegram_access ? [1] : []
+    content {
+      sid       = "ReadBotToken"
+      actions   = ["ssm:GetParameter"]
+      resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${local.bot_token_parameter}"]
+    }
+  }
+
+  # An explicit deny also overrides AmazonSSMManagedInstanceCore and the host's own parameter grants.
+  dynamic "statement" {
+    for_each = var.host_telegram_access ? [] : [1]
+    content {
+      sid     = "DenyHostTelegramParameters"
+      effect  = "Deny"
+      actions = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
+      resources = [
+        "arn:aws:ssm:${local.region}:${local.account}:parameter${local.bot_token_parameter}",
+        "arn:aws:ssm:${local.region}:${local.account}:parameter${aws_ssm_parameter.chat_config.name}",
+      ]
+    }
+  }
+
+  # Recursive reads must be denied at the parent path as well as at the parameter.
+  dynamic "statement" {
+    for_each = var.host_telegram_access ? [] : [1]
+    content {
+      sid       = "DenyRecursiveHostParameterRead"
+      effect    = "Deny"
+      actions   = ["ssm:GetParametersByPath"]
+      resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${var.host_parameter_prefix}"]
+    }
   }
 
   # AmazonSSMManagedInstanceCore (on the host role for SSM) allows ssm:GetParameter(s) on every

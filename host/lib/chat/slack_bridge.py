@@ -15,11 +15,12 @@ import time
 
 if __name__ == "__main__":
     host = Path(__file__).resolve().parents[2]
-    sys.path[:0] = [str(host / "lib"), str(host)]
+    sys.path[:0] = [str(host / "lib"), str(host / "rootlib"), str(host)]
 
 from chat.slack_api import RateLimited, SlackAPI, SlackError, SlackInstall  # noqa: E402
 from chat.slack_state import TurnStore  # noqa: E402
 from chat.text_turn import AuthenticatedActor, Destination, InboundText, MessageRef  # noqa: E402
+from ra_common import instance_switches  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 CONFIG = Path("/etc/remote-agent/slack.json")
@@ -320,6 +321,11 @@ def main(config_path=CONFIG, *, websocket=None):
     try:
         state = Path(os.environ["STATE_DIRECTORY"])
         os.environ["RA_TRACES"] = str(state / "traces")
+        slack = instance_switches.channels(instance_switches.load())["slack"]
+        if slack is False:
+            log("Slack is disabled on this install")
+            action("start", "refused", trace_id, "channel_disabled")
+            return 3
         install, config = load_install(config_path)
         secrets = read_object(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "slack.tokens")
         app_token, bot_token = secrets.get("app_token"), secrets.get("bot_token")
@@ -327,6 +333,10 @@ def main(config_path=CONFIG, *, websocket=None):
                 or not string(bot_token) or not bot_token.startswith("xoxb-")):
             raise ValueError("Check Slack tokens")
         model = restricted_model(config, secrets)
+        if slack is True and model is None:
+            log("Configure the Slack text model and its service credential.")
+            action("start", "error", trace_id, "model_config_missing")
+            return 1
         if websocket is None:
             from websockets.legacy.client import connect
             from websockets.exceptions import WebSocketException
@@ -355,6 +365,10 @@ def main(config_path=CONFIG, *, websocket=None):
     except ImportError:
         log("Install python3-websockets before starting the Slack service.")
         action("start", "error", trace_id, "websocket_dependency_missing")
+        return 1
+    except instance_switches.SwitchError as exc:
+        log(str(exc))
+        action("start", "error", trace_id, "invalid_switches")
         return 1
     except (KeyError, OSError, ValueError):
         log("Check Slack settings, service credentials and the state directory.")

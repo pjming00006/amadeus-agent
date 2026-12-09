@@ -211,6 +211,12 @@ def aws(env_file):
 
 def chat_config(env_file):
     """The bot's /<name>/chat parameter (function_name, github_owner, activity_bucket...)."""
+    from ra_common import instance_switches
+
+    try:
+        instance_switches.require_telegram()
+    except instance_switches.SwitchError as exc:
+        raise Failed(str(exc)) from None
     boto3, region, name = aws(env_file)
     try:
         v = boto3.client("ssm", region_name=region).get_parameter(Name=f"/{name}/chat")["Parameter"]["Value"]

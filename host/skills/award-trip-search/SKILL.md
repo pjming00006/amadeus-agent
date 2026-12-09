@@ -69,13 +69,11 @@ per leg (`--fresh-k` miles per day of `age_min`, default 1500, capped at `--fres
 newer cache data (more likely still bookable) wins over slightly cheaper stale data; ties go to
 taxes → no red-eye → more seats. The owner asked for freshness to count, so keep it on (only
 `--fresh-k 0` if they ask for pure price). It
-keeps one trip per (outbound date, return date) pair so the list isn't ten copies of one date, and prints the result plus a `REFS` line. Output format: `--format telegram` (default) prints one card per
-trip as a Markdown blockquote (`> ` lines, shown by Telegram as a shaded block): a bold header (medal/#N,
+keeps one trip per (outbound date, return date) pair so the list isn't ten copies of one date, and prints the result plus a `REFS` line. The default output prints one card per
+trip as a Markdown blockquote (`> ` lines): a bold header (medal/#N,
 total miles + taxes, days of stay, airline), two lines per leg (`去 MM/DD ORG→DST · miles`, then
 `dep–arr · flight`; split on purpose so nothing wraps on a phone) and a 💡 why line; a blank line between
-cards. The
-Telegram bridge renders Markdown, but a pipe table becomes a monospace block that wraps on a phone
-(~38 chars) and breaks its columns, so don't use tables in Telegram. `--format markdown` (compact table +
+cards. Use cards on phones, where wide tables wrap. `--format markdown` (compact table +
 why bullets) is only for wide Markdown UIs (Claude app/desktop/IDE) or when the owner asks for a table. `NO_RESULTS: ...` means nothing fits: say so and offer
 the nearest alternative (widen gap, other cabin, other airports, 1 stop).
 

@@ -708,8 +708,9 @@ class CommandTest(LambdaBase):
         # the host passes it on: deploy.sh sets RA_DEPLOY_SHA, agentctl turns it into --request-id
         self.assertIn('cmd="RA_DEPLOY_SHA=$full agentctl update"', (ROOT / "terraform/modules/deployer/deploy.sh")
                       .read_text())
-        self.assertEqual(len(re.findall(r'activity_record --request-id "\$rid" deploy ',
-                                        (ROOT / "host/bin/agentctl").read_text())), 3)
+        self.assertCountEqual(re.findall(r'activity_record --request-id "\$rid" deploy (update|rollback) ',
+                                        (ROOT / "host/bin/agentctl").read_text()),
+                              ["update", "update", "rollback", "rollback"])
 
 
 class BridgeCommandTest(LambdaBase):

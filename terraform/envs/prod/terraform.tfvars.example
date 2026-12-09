@@ -85,6 +85,9 @@ github_repo     = "owner/remote-agent"
 # README: "New GitHub repos"). Default: the owner part of github_repo.
 # github_owner = "owner"
 
+# Revoke the AWS host role's Telegram access before setting channels.telegram to false in instance.json.
+# host_telegram_access = false
+
 # Repos whose GitHub webhook may ask the host to re-check open agent PRs for conflicts (README: "PRs that
 # start to conflict"; then `make github-webhook REPO=owner/name` per repo). Default: github_repo only.
 # github_webhook_repos = ["owner/remote-agent", "owner/other-repo"]

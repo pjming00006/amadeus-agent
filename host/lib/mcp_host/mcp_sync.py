@@ -139,10 +139,10 @@ def desired(servers, provider, account):
             for s in servers if reg.wanted(s, provider, account)]
 
 
-def sync(providers, home=None, root=RA_ROOT):
+def sync(providers, home=None, root=RA_ROOT, *, clear=False):
     """Register in every account of the given providers. Returns the number of failures."""
     home = pathlib.Path.home() if home is None else pathlib.Path(home)
-    servers = reg.load(root)  # RegistryError: leave every config alone
+    servers = [] if clear else reg.load(root)  # RegistryError: leave every config alone
     sp = state_path(home)
     try:
         all_state = json.loads(sp.read_text())
@@ -198,17 +198,17 @@ def registrations(providers, home=None, root=RA_ROOT):
 
 
 def main(argv):
-    if len(argv) >= 2 and argv[0] in ("sync", "status"):
+    if len(argv) >= 2 and argv[0] in ("sync", "clear", "status"):
         try:
-            if argv[0] == "sync":
-                return 1 if sync(argv[1:]) else 0
+            if argv[0] != "status":
+                return 1 if sync(argv[1:], clear=argv[0] == "clear") else 0
             for name, where in registrations(argv[1:]).items():
                 print(f"{name}: registered in {', '.join(where) if where else 'no account'}")
             return 0
         except reg.RegistryError as e:
             log(f"error: registry invalid, no config changed: {e}")
             return 1
-    print("usage: mcp_sync.py sync|status PROVIDER...", file=sys.stderr)
+    print("usage: mcp_sync.py sync|clear|status PROVIDER...", file=sys.stderr)
     return 2
 
 

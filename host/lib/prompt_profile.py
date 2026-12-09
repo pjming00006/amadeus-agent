@@ -61,6 +61,9 @@ def profile(agent, settings=None, root=RA_ROOT):
 
 def instructions(agent, timezone, now, files_dir, settings=None):
     """The chat instructions template of the agent's profile, filled in (without the memory section)."""
-    text = TASKS[profile(agent, settings)].read_text()
+    if host_config.instance_policy().telegram_clients_enabled():
+        text = TASKS[profile(agent, settings)].read_text()
+    else:
+        text = (PROMPTS / "channel-independent.md").read_text()
     return (text.replace("{TIMEZONE}", timezone).replace("{NOW}", now).replace("{FILES_DIR}", str(files_dir))
             .replace("{CORE_RULES}", str(TASKS["full"])).replace("{TOOLS_DIR}", str(TOOLS_DIR)))

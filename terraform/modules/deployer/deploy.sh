@@ -160,6 +160,10 @@ cd /tmp/src/terraform/envs/prod
 (umask 077; param "$PARAM_PREFIX/prod-tfvars" >terraform.tfvars)
 $tf init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" -backend-config="region=$AWS_REGION" >/dev/null
 $tf plan -input=false -no-color -out=tfplan
+if ! detail=$($tf show -json tfplan | python3 -I /tmp/check_host_telegram.py 2>&1); then
+  echo "$detail" >&2
+  exit 1
+fi
 summary=$($tf show -json tfplan | python3 -c '
 import json, sys
 # The host bundle is content-addressed (its S3 key holds the hash), so every
