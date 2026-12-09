@@ -11,7 +11,6 @@ import os
 import pathlib
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -211,47 +210,6 @@ class ClaudeLimitTest(unittest.TestCase):
                 self.assertTrue(parsed["limited"])
                 self.assertEqual(parsed.get("safe_retry"), expected)
 
-    def test_bridge_timeout_keeps_only_redacted_events_from_killed_process_group(self):
-        trace_id, attempt_id = "t_0123456789abcdef", "t_9876543210fedcba"
-        assistant = claude_assistant("private assistant text")
-        stream = jsonl(CLAUDE_INIT, CLAUDE_RATE_STATUS, assistant)
-        # Consume the prompt first, then hang after writing events. The bridge kills the group while
-        # the stream is still open, so the adapter cannot emit its usual end-of-stream diagnostics.
-        cli = "import signal, sys\nsys.stdin.read()\nprint(sys.argv[1], end='', flush=True)\nwhile True: signal.pause()"
-        script = tb.accounts.provider_script("claude", 'claude_chat_json "$@"', ROOT / "host", strict=True,
-                                             cd_home=False)
-
-        def start(*args, **kwargs):
-            options = args[3]
-            env = dict(os.environ, **{key: value for key, value in options.items() if value is not None})
-            proc = subprocess.Popen(["bash", "-c", script, "_", sys.executable, "-c", cli, stream],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, env=env, start_new_session=True, pass_fds=kwargs["pass_fds"])
-            self.addCleanup(proc.wait, timeout=5)
-            return proc
-
-        execution = {"attempt_id": attempt_id, "effective": {"bridge_timeout_seconds": 2}}
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, RA_TRACES=tmp), \
-                mock.patch.object(tb.accounts, "start_chat", side_effect=start) as launch, \
-                mock.patch.object(tb, "instructions", return_value=""), \
-                mock.patch.object(tb, "with_now", side_effect=lambda text, _: text), \
-                mock.patch.object(chat_turn, "kill_group", wraps=chat_turn.kill_group) as kill:
-            result, outcome, reason, out = tb._run_agent("claude", None, "private prompt", None, None, None, (),
-                                                          "alt", trace_id, "task", ordered=True, execution=execution)
-            rows = [json.loads(line) for path in (pathlib.Path(tmp) / "turns").glob("*.jsonl")
-                    for line in path.read_text().splitlines()]
-        launch.assert_called_once()
-        kill.assert_called_once()
-        self.assertEqual(kill.call_args.args[0].returncode, -signal.SIGTERM)
-        self.assertEqual((outcome, reason, out, result[2]), ("error", "timeout", "", None))
-        row, = rows
-        self.assertEqual((row["action"], row["trace_id"], row["meta"]["attempt_id"]),
-                         ("route.provider_timeout", trace_id, attempt_id))
-        self.assertEqual([event["type"] for event in row["meta"]["events"]],
-                         ["system", "rate_limit_event", "assistant"])
-        self.assertEqual(row["meta"]["events"][-1]["assistant_text_blocks"], 1)
-        self.assertNotIn("private", json.dumps(row))
-
     def test_unverified_ordered_failures_write_redacted_event_summaries(self):
         tool = {"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "Bash", "input": {"command": "private-command"}},
@@ -282,8 +240,27 @@ class ClaudeLimitTest(unittest.TestCase):
             self.assertEqual(assistant, {"type": "assistant", "tool_use_blocks": 1, "assistant_text_blocks": 1})
             self.assertTrue(result["is_error"])
             self.assertEqual(result["subtype"], "success")
-        labels = [row["meta"]["events"][-1].get("result") for row in rows]
-        self.assertEqual(labels, ["You've hit your team's pooled group budget", None, "Authentication rejected"])
+        labels = [row["meta"]["events"][-1].get("rejection") for row in rows]
+        self.assertEqual(labels, ["quota", None, "auth"])
+
+    def test_redacted_summary_replaces_unknown_event_labels(self):
+        stream = jsonl(
+            {"type": "private_event", "subtype": "private_subtype"},
+            {"type": "rate_limit_event", "rate_limit_info": {
+                "status": "private_status", "resetsAt": "private_reset", "extra": "private_value",
+            }},
+            CLAUDE_LIMIT | {"api_error": "private_error", "terminal_reason": "private_reason"},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = provider_call("claude", "claude_chat_json", stream, ROUTE_ENV | {"RA_TRACES": tmp})
+            row, = [json.loads(line) for path in (pathlib.Path(tmp) / "turns").glob("*.jsonl")
+                    for line in path.read_text().splitlines()]
+        self.assertNotIn("safe_retry", parsed)
+        self.assertNotIn("private", json.dumps(row))
+        event, rate, result = row["meta"]["events"]
+        self.assertEqual((event["type"], event["subtype"]), ("unknown", "unknown"))
+        self.assertEqual(rate["rate_limit_info"], {"status": "unknown"})
+        self.assertEqual((result["api_error"], result["terminal_reason"]), ("unknown", "unknown"))
 
     def test_abnormal_cli_exit_traces_an_otherwise_retryable_limit(self):
         trace_id, attempt_id = "t_0123456789abcdef", "t_9876543210fedcba"
@@ -1158,8 +1135,7 @@ class UnattendedReplayTest(unittest.TestCase):
             if isinstance(response, OSError):
                 raise response
             return types.SimpleNamespace(returncode=response[0] if response else None, response=response,
-                                         env={key: value for key, value in env.items()
-                                              if value is not None and key != "RA_ROUTE_TRACE_FD"})
+                                         env={key: value for key, value in env.items() if value is not None})
 
         def collect(proc, prompt, turn, *_):
             if not prompt:

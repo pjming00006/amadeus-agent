@@ -127,14 +127,12 @@ When the chain is unset, the bridge uses its legacy `agent_settings.chat_fallbac
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
 sources, a fixed reason and outcome. Attempts share the turn's trace ID.
-`route.claude_rejection` records the event shapes for unverified Claude failures in the same daily trace
-file, including after an abnormal CLI exit. It includes the attempt ID, exit code, event types and
-subtypes, rate-limit status and reset timestamp, terminal reason and API error codes, the result's
-error flag, recognized rejection phrases, server tool activity, and counts of tool-use and assistant text blocks.
-The adapter flushes redacted summaries to a temporary file as events arrive. If the bridge stops the
-process group on timeout, it records the flushed rows as `route.provider_timeout` under the same trace
-and attempt IDs.
-Message contents, tool payloads, and the rest of the result text are omitted.
+`route.claude_rejection` records a best-effort summary for unverified Claude failures after the CLI and
+parser exit, including abnormal CLI exit codes the adapter receives. It records the attempt ID when
+available, exit code, known event labels and error codes, rate-limit reset timestamp, rejection category,
+error flag, server tool activity, and counts of tool-use and assistant text blocks. Unknown labels become
+`unknown`. Message contents, tool payloads and result text are omitted. A timeout or crash that kills the
+adapter can leave the summary missing. The route still stops when replay cannot be verified.
 `route.exhausted` records exhausted plans. Prompts, replies and credentials stay
 out of routing traces. Telegram uses the same ID order for ranked choices and appends off-chain choices in
 their existing provider order. Usage snapshots are queried once per credential binding. DeepSeek traces with
