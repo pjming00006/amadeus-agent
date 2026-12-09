@@ -59,8 +59,8 @@ if [ "$(jq -r '.memory.backup' <<<"$policy")" = false ]; then
   backup_action memory_backup.prepare refused --reason backup_disabled
   finish 0 skipped "memory backup is disabled on this install"
 fi
-target=$(jq -r '.memory.repo // empty' <<<"$policy")
-[ -z "$target" ] || REPO=$HOME/workspace/${target#*/}
+checkout=$(jq -r '.memory_backup_subdir // empty' <<<"$policy")
+[ -z "$checkout" ] || REPO=$HOME/$checkout
 TZ_NAME=$(jq -r '.memory.timezone // empty' <<<"$policy")
 [ -d "$MEM" ] || finish 1 error "memory folder $MEM missing"
 RA_TRACE_ID=$backup_trace_id python3 -I "$RA_ROOT/lib/agent_memory.py" "$MEM" "$REPO" ||

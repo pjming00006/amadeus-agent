@@ -174,11 +174,15 @@ session to reload provider settings.
   policy when you switch backup off.
 - With `enabled` off, the host omits memory prompts and removes the links and Claude
   settings that point at the shared folder. The folder and its contents stay on disk.
-- With `backup` on, provision the configured private repo and its write deploy key using
-  the [repo setup](../setup/repos.md#giving-the-agent-repos). The checkout lives at
-  `~/workspace/<repo-name>` under the agent account. The installer checks that it exists
-  and that its fetch and push URLs both match `memory.repo`. The backup checks again at
-  each run. Missing or mismatched targets fail with an error.
+- With `backup` on, set the policy, run `make repo-add REPO=owner/name`, then run
+  `sudo agentctl install`. The dedicated checkout lives at
+  `~/.local/state/remote-agent/memory-backups/<owner>/<repo>` under the agent account.
+  Provisioning reuses the repo's write deploy key if it is already registered.
+  Use an empty repo or one with `main` as its default branch. See the [repo setup](../setup/repos.md#giving-the-agent-repos).
+- Give the host's [GitHub App or PR token](../setup/dev-jobs.md#dev-jobs-background-dev--review-loop)
+  access to the backup repo's metadata. Install and each backup run require GitHub to
+  confirm that `memory.repo` is private. They also check that the checkout fetches from
+  and pushes only to that repo. A failed check stops the backup before it copies memory.
 - Backup runs at 23:30 in `memory.timezone`, an optional IANA time zone such as
   `America/New_York`. With an explicit memory policy and no time zone, it uses the
   host's local time. A run missed while the host was off runs at the next boot.

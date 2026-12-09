@@ -110,6 +110,10 @@ def load(root=HOST_ROOT):
     backup_repo = memory(data).get("repo")
     if backup_repo and backup_repo.lower() == config.get("repo", "").lower():
         raise SwitchError("memory.repo must be separate from the personal knowledge vault")
+    if backup_repo and "clone_path" in config:
+        backup_path = MEMORY_PATH.parent / memory_backup_subdir(backup_repo)
+        if paths_overlap(backup_path, config["clone_path"]):
+            raise SwitchError("vault.clone_path overlaps the configured memory backup checkout")
     return data
 
 
@@ -144,6 +148,11 @@ def memory(policy):
     if not effective["backup"]:
         effective.pop("repo", None)
     return effective
+
+
+def memory_backup_subdir(repo):
+    """Dedicated checkout under the agent home, keyed by GitHub's case-insensitive owner/name."""
+    return f".local/state/remote-agent/memory-backups/{repo.lower()}"
 
 
 def _validate_vault(config, *, check_backup=True):
