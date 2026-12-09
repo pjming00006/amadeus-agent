@@ -2,7 +2,7 @@
 
 from chat.telegram_format import notice
 
-TITLE = "🤖 Agent capabilities"
+TITLE = "🤖 Profile capabilities"
 
 TOOL_LABEL = {"shell": "shell", "read_files": "file reads", "image_input": "images",
               "document_input": "documents"}
@@ -38,12 +38,7 @@ def setup_value(report):
     return SETUP_LABEL.get(report.gateway_setup.value, "Unknown") if report.gateway_setup else None
 
 
-def gateway_binding(report):
-    return {"gateway": "Gateway binding", "saved_gateway": "Saved gateway Alt directory",
-            "unsupported": "Unsupported stored login", "unknown": "Unknown"}[report.binding]
-
-
-def render(report):
+def render(report, profile=None):
     d, s = report.destination, report.settings
     effort = setting_value(s.reasoning_effort)
     if s.reasoning_effort.domain.choices:
@@ -57,8 +52,7 @@ def render(report):
         ) if setting.domain.status != "unsupported"
     ]
     tools = report.available_tools
-    return notice(TITLE, ("Agent", d.provider), ("Destination", d.id),
-                  ("Account", d.account if report.binding == "login" else gateway_binding(report)),
+    return notice(TITLE, ("Profile", profile or d.id),
                   ("Model", model_value(report)),
                   ("Gateway setup", setup_value(report)),
                   ("Reasoning effort", effort),

@@ -121,21 +121,19 @@ def chain_ids(value):
 def chain_argument(words):
     if list(words) == ["empty"]:
         return ""
-    return ",".join(chain_ids(list(words)))
+    words = list(words)
+    if (not 0 < len(words) <= MAX_CHAIN or len({word.lower() for word in words}) != len(words)
+            or any(not ID.fullmatch(word.lower()) for word in words)):
+        raise ValueError("use profile names or IDs")
+    return ",".join(words)
 
 
 def route_argument(kind, words):
-    """Parse a destination with optional legacy login/model shorthand and fallback mode."""
+    """Parse a profile and optional fallback mode."""
     words = list(words)
     mode = words.pop().lower() if (len(words) > 1 or kind == CHAT) and words and words[-1].lower() in FALLBACK_MODES else ""
     if kind == CHAT and mode and not words:
         return "", "", mode
-    if kind != CHAT and len(words) == 2 and ID.fullmatch(words[0].lower()):
-        agent, login = (word.lower() for word in words)
-        if agent == "deepseek" and login in ("flash", "pro"):
-            return f"deepseek-{login}", "", mode
-        if login in ("main", "alt"):
-            return agent, login, mode
     if kind != CHAT and len(words) == 1 and valid_profile_name(words[0]):
         return words[0], "", mode
     raise ValueError("use a profile and optional fallback mode, or a fallback mode for chat")
@@ -143,3 +141,9 @@ def route_argument(kind, words):
 
 def valid_profile_name(value):
     return isinstance(value, str) and 0 < len(value) <= 60 and value.strip() == value and value.isprintable()
+
+
+def profile_command_input(token):
+    """Sign the owner request to prepare a profile preview, independently of approval taps."""
+    return "\n".join(["ra-profile-command/v1", token["act"], token["op"], token["source"], token["name"],
+                      token["n"], str(token["iat"]), str(token["exp"]), token["u"]]).encode()

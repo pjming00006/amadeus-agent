@@ -682,6 +682,11 @@ def cmd_laptop(text, chat_id, user_id):
     return homeline.cmd_laptop(text, chat_id, user_id)
 
 
+def cmd_profiles(text, chat_id, user_id):
+    import routes
+    return routes.cmd_profiles(text, chat_id, user_id)
+
+
 def cmd_routes(text, chat_id, user_id):
     import routes
     return routes.cmd_routes(text, chat_id, user_id)
@@ -713,6 +718,7 @@ COMMANDS = {
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
     "routes": (LAMBDA, cmd_routes),
+    "profiles": (LAMBDA, cmd_profiles),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
                     (BRIDGE, None)),
@@ -811,7 +817,6 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None, **extra):
 # along. /where, /jobs, /job, /chats (the list), a bare /devchat or /overview, /host and /usage only report, like
 # /status, and aren't recorded.
 STOPJOB_ID = re.compile(r"[a-z0-9]{6}")
-ACCOUNT_WORDS = ("main", "alt")  # accounts.ACCOUNTS on the host
 
 
 def bridge_command_event(text, msg):
@@ -819,9 +824,7 @@ def bridge_command_event(text, msg):
     name, words = command_name(text), text.split()[1:]
     reply = bool(msg.get("reply_to_message") or msg.get("external_reply") or msg.get("quote"))
     if name == "new":
-        account = next((w.lower() for w in words[:2] if w.lower() in ACCOUNT_WORDS), None)
-        return ("new", "started", None, "new conversation",
-                {"account": account, "args": bool(words), "reply": reply})
+        return "new", "started", None, "new conversation", {"args": bool(words), "reply": reply}
     if name == "stopjob":
         jid = words[0].lower() if words and STOPJOB_ID.fullmatch(words[0].lower()) else None
         return "stopjob", "started", jid, "stop a dev job", {"args": bool(words)}
@@ -1016,11 +1019,13 @@ def handle_chat_callback(cq):
               "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
 
     trace_id = activity.new_trace_id() if m[1] or verb else None
+    profile = next((line.removeprefix("Next profile: ") for line in (msg.get("text") or "").splitlines()
+                    if line.startswith("Next profile: ")), m[2]) if routed else m[2]
 
     def record(outcome, **why):
         activity.record("chat", action, outcome, token if verb == "retry" else None, who(user_id),
-                        f"continue with {m[2]}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
-                        {"agent": m[2], "conversation": token if verb in ("stay", "go") else None,
+                        f"continue with {profile}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
+                        {"profile_id" if routed else "agent": m[2], "conversation": token if verb in ("stay", "go") else None,
                          "trace_id": trace_id, **why})
 
     if (m[1] or verb) and not CHAT_QUEUE_URL:
@@ -1043,7 +1048,7 @@ def handle_chat_callback(cq):
         record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…",
                   "idlesummary": "⏳ Summarizing the conversation…",
-                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {m[2]}…"}.get(
+                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {profile}…"}.get(
                       verb, "🆕 Starting a new conversation…")
     else:
         record("done")
@@ -1084,9 +1089,9 @@ CONVERSATION_NOTICE_VERBS = ("idlenew", "idlesummary")
 CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conversation")
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
-    "capabilities": re.compile(r"🤖 Agents"),
-    "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
-    "wait": re.compile(r"⏳ Usage limit reached"),
+    "capabilities": re.compile(r"🤖 (?:Agents|Chat profile)"),
+    "fallback": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),       # telegram_bridge.offer_fallback
+    "wait": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
     **dict.fromkeys(CONVERSATION_NOTICE_VERBS, CONVERSATION_NOTICE_TITLE),  # chat_idle.card (silent fallback)
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
@@ -1130,7 +1135,12 @@ def chat_button_ok(msg, data, verb, arg):
     elif verb == "go":
         want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
     elif verb == "fallback":
-        want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
+        if re.search(r":[0-9a-f]{8}$", data) and f"Profile ID: {arg}" in text.splitlines():
+            offered = next((line.removeprefix("Next profile: ") for line in text.splitlines()
+                            if line.startswith("Next profile: ")), "")
+            want = f"Continue with {offered}".__eq__ if offered else lambda _: False
+        else:
+            want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
     else:
         want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
                 "idlesummary": BUTTON["new_summary"],

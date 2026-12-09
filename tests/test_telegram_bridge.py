@@ -86,8 +86,18 @@ class BridgeTest(unittest.TestCase):
         self.sqs = FakeSQS()
         self.tg = FakeTelegram()
         self.marker_path = pathlib.Path(self.tmp.name) / "last-turn.json"
+        from ra_common import destinations
+
+        real_registry = tb.named_profiles.registry
+
+        def registry(profiles):
+            return real_registry(profiles) | {
+                dest.ref: dest for dest in (destinations.builtin("other-main", "other", "main", name="other-main"),)
+            }
+
+        self.enterContext(patch.object(tb.named_profiles, "registry", side_effect=registry))
         self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
-                                activity=lambda: 0)
+                                activity=lambda: 0, owner=USER)
         self.bridge.start()
 
     def tearDown(self):
@@ -313,18 +323,18 @@ class BridgeTest(unittest.TestCase):
         self.pump(lambda: any(t.startswith("🆕 New conversation") for t in self.tg.texts()))
         self.assertLess(time.monotonic() - start, 1.0, "/new waited for the running turn")
         self.assertEqual(self.tg.texts()[0],
-                         "🆕 New conversation\nAgent: fake (main)\nStopped the unfinished reply.\nDropped 1 waiting message.")
+                         "🆕 New conversation\nProfile: legacy:fake:main\nStopped the unfinished reply.\nDropped 1 waiting message.")
         self.pump(lambda: self.aborted == ["first"])
         self.agent_delay = 0.05
         self.pump(lambda: len(self.tg.texts()) == 3)
         time.sleep(0.2)
         self.assertNotIn("second", self.agent_log)
         self.assertNotIn("reply to first", self.tg.texts(), "a killed turn sends nothing")
-        self.assertIn("**⏰ t1 · Daily**\n\nreply to do the task", self.tg.texts())
+        self.assertIn("**⏰ t1 · Daily**\nRan on fake \\(personal\\)\\.\n\nreply to do the task", self.tg.texts())
         self.assertIn("reply to third", self.tg.texts())
         chat = self.chat_state()
-        self.assertEqual({k: chat.get(k) for k in ("agent", "account", "session", "new_at", "history", "title")},
-                         {"agent": "fake", "account": "main", "session": None, "new_at": 9, "history": None,
+        self.assertEqual({k: chat.get(k) for k in ("profile_id", "session", "new_at", "history", "title")},
+                         {"profile_id": "legacy:fake:main", "session": None, "new_at": 9, "history": None,
                           "title": None}, "nothing saved from the killed turn")
         self.pump(lambda: not self.sqs.messages)
 
@@ -332,10 +342,10 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("do the task", task={"id": "t1", "summary": "Daily"})
         self.pump(lambda: self.agent_log == ["do the task"])
         self.sqs.send("/new")
-        self.pump(lambda: "🆕 New conversation\nAgent: fake (main)" in self.tg.texts())
+        self.pump(lambda: "🆕 New conversation\nProfile: legacy:fake:main" in self.tg.texts())
         self.pump(lambda: len(self.tg.texts()) == 2)
         self.assertEqual(self.aborted, [])
-        self.assertEqual(self.tg.texts()[1], "**⏰ t1 · Daily**\n\nreply to do the task")
+        self.assertEqual(self.tg.texts()[1], "**⏰ t1 · Daily**\nRan on fake \\(personal\\)\\.\n\nreply to do the task")
 
     def marker(self):
         return json.loads(self.marker_path.read_text())
@@ -374,8 +384,18 @@ class BridgeTest(unittest.TestCase):
         self.marker_path.write_text(json.dumps(stale))
         before = int(time.time())
         # A new bridge process (deploy restart) on the same marker; the old one is still idle.
+        from ra_common import destinations
+
+        real_registry = tb.named_profiles.registry
+
+        def registry(profiles):
+            return real_registry(profiles) | {
+                dest.ref: dest for dest in (destinations.builtin("other-main", "other", "main", name="other-main"),)
+            }
+
+        self.enterContext(patch.object(tb.named_profiles, "registry", side_effect=registry))
         self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
-                                activity=lambda: 0)
+                                activity=lambda: 0, owner=USER)
         self.assertEqual(self.marker()["kind"], "chat")
         self.bridge.start()
         self.sqs.send("ping", task={"id": "t2"})
@@ -396,10 +416,10 @@ class BridgeTest(unittest.TestCase):
     def test_new_with_message_runs_it_as_the_next_turn(self):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
-        self.sqs.send("/new fake what now")
+        self.sqs.send("/new -- what now")
         self.pump(lambda: "reply to what now" in self.tg.texts())
         self.assertEqual(self.agent_log, ["first", "what now"])
-        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nAgent: fake (main)\nStopped the unfinished reply.",
+        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main\nStopped the unfinished reply.",
                                            "reply to what now"])
         self.assertEqual(self.chat_state()["session"], "sess")
         self.pump(lambda: not self.sqs.messages)
@@ -412,12 +432,12 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
         self.sqs.send("/agent")
-        self.pump(lambda: any(t.startswith("🤖 Agents\nAgent: fake") for t in self.tg.texts()))
-        self.sqs.send("/new other")
+        self.pump(lambda: any(t.startswith("🤖 Chat profile\nProfile: legacy:fake:main") for t in self.tg.texts()))
+        self.sqs.send("/new other-main")
         self.sqs.send("/agent")
-        self.pump(lambda: any(t.startswith("🤖 Agents\nAgent: other") for t in self.tg.texts()))
+        self.pump(lambda: any(t.startswith("🤖 Chat profile\nProfile: other-main") for t in self.tg.texts()))
         self.assertNotIn("reply to first", self.tg.texts())
-        self.assertIn("🆕 New conversation\nAgent: other (main)\nStopped the unfinished reply.", self.tg.texts())
+        self.assertIn("🆕 New conversation\nProfile: other-main\nStopped the unfinished reply.", self.tg.texts())
 
     # --- /new vs SQS reordering (standard queue: no ordering guarantee) ---
 
@@ -428,7 +448,7 @@ class BridgeTest(unittest.TestCase):
         self.agent_delay = 0.05
         self.sqs.send("/new", sent=900)
         self.pump(lambda: "reply to hello" in self.tg.texts())
-        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nAgent: fake (main)", "reply to hello"],
+        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main", "reply to hello"],
                          "not 'Stopped the unfinished reply': the newer message isn't lost")
         self.assertEqual((self.aborted, self.agent_log), (["hello"], ["hello", "hello"]))
         chat = self.chat_state()
@@ -436,32 +456,32 @@ class BridgeTest(unittest.TestCase):
 
     def test_message_sent_before_new_but_received_after_is_dropped(self):
         self.sqs.send("/new", sent=1000)
-        self.pump(lambda: "🆕 New conversation\nAgent: fake (main)" in self.tg.texts())
+        self.pump(lambda: "🆕 New conversation\nProfile: legacy:fake:main" in self.tg.texts())
         self.sqs.send("old", sent=900)
         self.sqs.send("", sent=950, command="fallback", agent="fake")  # an old Continue tap
         self.sqs.send("fresh", sent=1100)
         self.pump(lambda: "reply to fresh" in self.tg.texts())
         self.pump(lambda: not self.sqs.messages)
         self.assertEqual(self.agent_log, ["fresh"])
-        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nAgent: fake (main)", "reply to fresh"])
+        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main", "reply to fresh"])
 
     def test_older_new_after_a_newer_new_is_ignored(self):
         tb.chat_agents = lambda: ["fake", "other"]
         self.agent_delay = 0.05
-        self.sqs.send("/new other", sent=1000)
+        self.sqs.send("/new other-main", sent=1000)
         self.sqs.send("hi", sent=1100)
-        self.pump(lambda: "[other] reply to hi" in self.tg.texts())
+        self.pump(lambda: "[other-main] reply to hi" in self.tg.texts())
         self.sqs.send("/new", sent=900)  # e.g. its delete failed and SQS redelivered it
         self.pump(lambda: not self.sqs.messages)
         chat = self.chat_state()
-        self.assertEqual((chat["agent"], chat["session"]), ("other", "sess"), "conversation kept")
-        self.assertEqual(self.tg.texts().count("🆕 New conversation\nAgent: other (main)"), 1)
+        self.assertEqual((chat["profile_id"], chat["session"]), ("other-main", "sess"), "conversation kept")
+        self.assertEqual(self.tg.texts().count("🆕 New conversation\nProfile: other-main"), 1)
         self.assertEqual(len(self.tg.texts()), 2)
 
     def test_repeated_new_with_message_after_restart_queues_it_without_reset(self):
         self.agent_delay = 0.05
         self.bridge.state["1"] = {"agent": "fake", "session": None, "new_at": 1000}
-        self.sqs.send("/new fake hello", sent=1000)  # applied before a restart; hello never ran
+        self.sqs.send("/new -- hello", sent=1000)  # applied before a restart; hello never ran
         self.pump(lambda: "reply to hello" in self.tg.texts())
         self.assertEqual(self.tg.texts(), ["reply to hello"])
         self.assertEqual(self.agent_log, ["hello"])
@@ -470,21 +490,21 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
         self.sqs.send("second")
-        self.sqs.send("/new fake work")  # fake has only the main account
+        self.sqs.send("/new fake work")  # That profile is unknown or retired.
         self.pump(lambda: any(t.startswith("❌ Nothing changed\nReason: ") for t in self.tg.texts()))
         self.pump(lambda: "reply to second" in self.tg.texts())
         self.assertEqual((self.aborted, self.agent_log), ([], ["first", "second"]))
-        self.assertIn("fake has only the main account", self.tg.texts()[0])
+        self.assertIn("That profile is unknown or retired.", self.tg.texts()[0])
 
     def test_replayed_new_is_not_revalidated(self):
         # Applied before a restart (the account was usable then); its message never ran.
         self.agent_delay = 0.05
         self.bridge.state["1"] = {"agent": "fake", "account": "alt", "session": None, "new_at": 1000}
-        self.sqs.send("/new work hello", sent=1000)
+        self.sqs.send("/new claude-alt -- hello", sent=1000)
         self.sqs.send("/new work", sent=900)  # older, redelivered
-        self.pump(lambda: "reply to hello" in self.tg.texts())
+        self.pump(lambda: "[legacy:fake:work] reply to hello" in self.tg.texts())
         self.pump(lambda: not self.sqs.messages)
-        self.assertEqual(self.tg.texts(), ["reply to hello"], "no 'Nothing changed' for a replay")
+        self.assertEqual(self.tg.texts(), ["[legacy:fake:work] reply to hello"], "no 'Nothing changed' for a replay")
 
     def test_unknown_command_is_answered_immediately(self):
         self.sqs.send("first")

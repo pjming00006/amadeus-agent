@@ -11,8 +11,9 @@ import json
 
 # Bot menu, in display order: (command, short description).
 MENU = [
-    ("new", "Fresh conversation (/new [agent] [main|alt])"),
-    ("agent", "This chat's agent + account, logins, features"),
+    ("new", "Fresh conversation (/new [profile])"),
+    ("agent", "Current profile, fallback and readiness"),
+    ("profiles", "List, create or rename profiles"),
     ("where", "Which conversation this chat is in"),
     ("chats", "Recent 5 conversations; tap one to switch"),
     ("here", "Reply with /here <text>: answer here, don't switch"),
@@ -46,13 +47,11 @@ HELP = (
     "saved in ~/files on the host; ask it to send files back or to delete old ones. "
     "Replying to an older message continues that message's conversation (you're told when it switches; "
     "tap Stay in Previous to stay).\n\n"
-    "/new [agent] [message]  start a fresh conversation (drops an unfinished reply). "
-    "Claude and Codex also accept an account, e.g. /new codex work. "
-    "Sent as a reply, the quote goes to the new conversation as context (with your next message if /new has none)\n"
-    "/new deepseek flash or /new deepseek pro  pick a model for this conversation. "
-    "/new deepseek uses the default. Both models share one gateway credential. Flash reads photos.\n"
-    "/agent  this chat's agent and model, destination readiness, and View Capabilities\n"
-    "/where  the current conversation: title, agent, started, last active\n"
+    "/new [PROFILE]  start fresh. Without a name, keep this profile. Use -- before an optional message.\n"
+    "/agent  current profile, fallback, readiness and View Capabilities\n"
+    "/profiles  list profile names and IDs\n"
+    "/profiles create PROFILE NAME | rename PROFILE NAME  request approval\n"
+    "/where  the current conversation and its profile\n"
     "/chats  the 5 most recent conversations with their first message; tap a number (or /chats 2) to switch\n"
     "/here [text]  (sent as a reply) answer in the current conversation, with the quote as context; "
     "without text, the quote goes with your next message\n"
@@ -78,9 +77,9 @@ HELP = (
     "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)\n"
     "/laptop on | off | status  let agents use the agent Chrome on your Mac for sites that block the host "
     "(off by default)\n"
-    "/routes  show background routing and destination order\n"
-    "/routes set KIND DESTINATION | reset KIND  choose where that work starts\n"
-    "/routes set chain ID …|empty | reset chain  set or clear the global order"
+    "/routes  show background routing and profile order\n"
+    "/routes set KIND PROFILE | reset KIND  choose where that work starts\n"
+    "/routes set chain PROFILE …|empty | reset chain  set or clear the global order"
 )
 
 

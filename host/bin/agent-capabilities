@@ -10,30 +10,32 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import host_config  # noqa: E402
-import model_capabilities as caps  # noqa: E402
+import named_profiles  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("destination", nargs="?", help="Built-in destination ID. Omit to list all.")
+    parser.add_argument("destination", nargs="?", help="Profile name or ID. Omit to list all.")
     args = parser.parse_args()
     try:
-        destinations = caps.all_destinations()
+        catalog = named_profiles.load()
+        profiles = list(named_profiles.registry(catalog).values())
         if args.destination:
-            destinations = [d for d in destinations if d.id == args.destination]
-            if not destinations:
+            try:
+                profiles = [named_profiles.resolve_pin(args.destination, catalog)]
+            except ValueError:
                 tracing.write_action("agent-capabilities", "capabilities.read", "refused", "unknown_destination")
-                parser.error("unknown destination")
+                parser.error("unknown or ambiguous profile")
         cfg = host_config.load()
-        reports = [asdict(caps.describe(d, cfg)) for d in destinations]
+        reports = [dict(asdict(named_profiles.report(d, cfg)), profile_name=d.label) for d in profiles]
         print(json.dumps(reports[0] if args.destination else reports, indent=1))
     except Exception:  # noqa: BLE001 - report failures may contain private configuration
         tracing.write_action("agent-capabilities", "capabilities.read", "error", "report_failed")
         print("agent-capabilities: could not generate the report", file=sys.stderr)
         return 1
     tracing.write_action("agent-capabilities", "capabilities.read", "ok",
-                         destinations=[d.id for d in destinations])
+                         destinations=[d.ref.id for d in profiles])
     return 0
 
 

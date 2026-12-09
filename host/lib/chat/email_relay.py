@@ -190,7 +190,7 @@ def run_routes_status(tg, body, agents=None):
             lines.append("⚠️ Saved profiles are unreadable.")
         text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND PROFILE [down|top|none]",
                       "Set chat fallback: /routes set chat down|top|none",
-                      "Set order: /routes set chain ID …", "Reset order: /routes reset chain")
+                      "Set order: /routes set chain PROFILE …", "Reset order: /routes reset chain")
         chain = state.get("chain")
         tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=len(state["rules"]),
                              chain_configured=chain is not None, candidates=len(chain or ()),
@@ -200,6 +200,24 @@ def run_routes_status(tg, body, agents=None):
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)
     if body.get("chat_id"):
         tg.send(body["chat_id"], text)
+
+
+def run_profiles_status(tg, body):
+    from chat import chat_selection
+    from ra_common import Failed
+
+    trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+    try:
+        _, registry = chat_selection.catalog()
+        text = notice("🤖 Profiles", *chat_selection.choices(registry), "Switch with /new PROFILE.",
+                      "/profiles create PROFILE NAME", "/profiles rename PROFILE NAME")
+        outcome, reason = "ok", None
+    except Failed:
+        text = notice("⚠️ Profile catalog unavailable")
+        outcome, reason = "error", "catalog_unreadable"
+    sent = tg.send(body["chat_id"], text)
+    tracing.write_action("bridge", "route.profiles_status", outcome if sent else "error",
+                         reason if sent else "send_failed", trace_id)
 
 
 def run_repo_created(tg, body, runner=subprocess.run):
@@ -213,6 +231,7 @@ def wanted(body):
                                        or "app_approval" in body or "calendar_approval" in body
                                        or "repo_created" in body or "homeline_approval" in body
                                        or "routes_approval" in body or bool(body.get("routes_status"))
+                                       or bool(body.get("profiles_status"))
                                        or "peer_approval" in body or bool(body.get("peer_status"))
                                        or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
 
@@ -245,6 +264,8 @@ def relay(tg, body):
         run_homeline_status(tg, body)
     elif "routes_approval" in body:
         run_routes_approval(tg, body)
+    elif body.get("profiles_status"):
+        run_profiles_status(tg, body)
     elif body.get("routes_status"):
         run_routes_status(tg, body)
     else:

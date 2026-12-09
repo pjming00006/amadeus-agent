@@ -40,14 +40,11 @@ share_into`): Claude `CLAUDE.md`, `settings.json`, `skills`, `agents`, `commands
 Credentials are never linked or copied; `tg-send` refuses every login file and both whole work dirs
 (`accounts.secret_paths`); no backup or upload copies home contents.
 
-Selection is per Telegram chat, not host-wide: `/new [agent] [main|alt]` (lib/chat/chat_selection.py) stores
-the chat's agent and account in its state, so two chats can use claude/personal and claude/work (or any other
-mix) at the same time. Background work uses the login of its selected profile.
-[Routing design](routing.md#design)
+Each chat selects a profile with `/new PROFILE`. The bridge resolves the profile's login binding
+for the conversation. See [Profiles](../setup/agent-profiles.md).
 
 Remote Control uses `agent_settings.remote_control_account` (default main). Changing it restarts
-the service. Idle stop and `/host` count activity across both logins. A chat handoff uses another provider
-on the same account when available, or main. A provider can declare an additional login with
+the service. Idle stop and `/host` count activity across both logins. A chat handoff uses the next profile's binding. A provider can declare an additional login with
 `ACCOUNT_*` settings in `provider.sh`.
 
 Risk: using a second login on this host is the owner's informed choice. Work sessions see the same

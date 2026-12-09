@@ -13,7 +13,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 | Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |
 | Telegram allowlist, time zone, idle limits | `terraform.tfvars` (gitignored; keep a copy) | you |
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
-| Alt-account logins (`~/.claude-alt`, `~/.codex-alt`, 0700); each chat's account is in the chat state | `/srv/agent` EBS volume | `sudo agentctl login <p> --account alt`; Telegram `/new <agent> <account>` |
+| Alt-account logins (`~/.claude-alt`, `~/.codex-alt`, 0700); chat state stores a profile ID | `/srv/agent` EBS volume | `sudo agentctl login <p> --account alt`; Telegram `/new PROFILE` |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |

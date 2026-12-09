@@ -64,9 +64,8 @@ import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 
-import accounts  # same directory
 import named_profiles
-from chat import chat_delivery, chat_elsewhere
+from chat import chat_delivery, chat_elsewhere, chat_selection
 from chat import chat_reactions
 from chat import conversations
 import host_config  # same directory
@@ -607,16 +606,14 @@ def run(tb, tg, agents, msg, state, lock):
     with lock:
         chat = state.get(key) or {}
         conv = conversations.get(chat, cid) if cid else None
-        if not conv or not conv.get("session") or conv.get("agent") not in agents:
+        dest = chat_selection.current(conv) if conv else None
+        if not dest or not conv.get("session") or conv.get("gateway_work") or dest.agent not in agents:
             return log(f"decisions: conversation {cid} can't be resumed; its lines wait for its next turn")
-        agent, account, session = conv["agent"], conv.get("account") or accounts.DEFAULT, conv["session"]
-        model = conv.get("model")  # the conversation's own (/new deepseek pro); run_agent checks it
+        agent, account, model, session = dest.agent, dest.account, dest.alias, conv["session"]
         try:
             options = named_profiles.launch_options(conv.get("profile_id"), agent)
         except ValueError:
             return log(f"decisions: conversation {cid}'s profile is unavailable; its lines wait")
-        if options:
-            account = options["destination"].account
         lines = chat_reactions.take(chat, cid, tb.TIMEZONE)
         if not lines:
             return log(f"decisions: conversation {cid} already got its lines")
@@ -635,7 +632,7 @@ def run(tb, tg, agents, msg, state, lock):
     if tb.no_update(reply):
         return log(f"decisions: conversation {cid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, tg, chat_id, "🔔 After your decision", None, agent, reply, account,
-                                owner=msg.get("user_id"), what=(KIND, cid), trace_id=trace["trace_id"],
+                                owner=msg.get("user_id"), what=(KIND, cid), profile=dest.label, trace_id=trace["trace_id"],
                                 fallback=msg.get("delivery_fallback"))
     unattended_turn.park_resumed(tb, state, lock, key, cid, sent, {"id": task_id(cid), "summary": "After your decision",
                                                                    "icon": "🔔", "run_profile_id": conv.get("profile_id")},

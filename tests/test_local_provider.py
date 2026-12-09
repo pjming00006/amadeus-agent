@@ -562,6 +562,8 @@ class BridgeUnavailableTest(unittest.TestCase):
             setattr(tb, k, v)
         self.tg = FakeTelegram()
         self.state = {}
+        self.enterContext(mock.patch.object(tb.host_config, "chat_fallback", side_effect=lambda: tb.fallback_agents()))
+        self.enterContext(mock.patch.object(tb.accounts, "logged_in", side_effect=lambda *a, **kw: self.logged))
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
                    task_kind=None, **_):
@@ -573,7 +575,7 @@ class BridgeUnavailableTest(unittest.TestCase):
 
     def say(self, text):
         if text.startswith("/new"):
-            tb.new_conversation(self.state, "1", text, tb.chat_agents())
+            tb.new_conversation(self.state, "1", text.removeprefix("/new "))
             return
         tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 7})
 
@@ -586,19 +588,18 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.assertTrue(self.calls[1][3].get("fallback"))
         self.assertEqual(self.calls[0][3]["trace_id"], self.calls[1][3]["trace_id"])
         line, answer = self.tg.texts()[-2:]
-        self.assertEqual(line, "local isn't available (the model gateway is off), so claude answers this. "
-                               "/new local switches back.")
-        self.assertNotIn("\n", line)
-        self.assertTrue(answer.startswith("claude says: "), answer)  # the default agent: no label
+        self.assertIn("Profile: claude-main", line)
+        self.assertIn("/new local switches back.", line)
+        self.assertTrue(answer.startswith("[claude-main] claude says: "), answer)  # the default agent: no label
         self.assertIsNone(self.tg.last()[1], "no buttons")
         chat = self.state["1"]
-        self.assertEqual((chat["agent"], chat["session"]), ("claude", "claude-s"))
+        self.assertEqual((chat["profile_id"], chat["session"]), ("claude-main", "claude-s"))
         self.assertNotIn("stalled", chat)
         self.say("thanks")
         self.assertEqual(self.calls[-1][:3], ("claude", "claude-s", "thanks"))
 
     def test_automatic_fallback_writes_two_turn_events(self):
-        def provider(agent, session, text, *args):
+        def provider(agent, session, text, *args, **kwargs):
             result = self.fake_agent(agent, session, text)
             unavailable = agent == "local"
             return result, "error" if unavailable else "ok", "unavailable" if unavailable else None, ""
@@ -622,7 +623,7 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.say("hello")
         text, buttons = self.tg.last()
         self.assertIsNone(buttons)
-        self.assertTrue(text.startswith("⚠️ Agent unavailable\nAgent: local\nReason: the model gateway is off\n"), text)
+        self.assertTrue(text.startswith("⚠️ Profile unavailable\nProfile: local\nReason: the model gateway is off\n"), text)
         self.assertEqual(self.state["1"]["stalled"]["text"], "hello")
 
     def background_routes(self):
@@ -678,8 +679,9 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         self.assertTrue(self.calls[1][2].rstrip().endswith("what is 2+2"), "the message is never lost")
         warming, line, answer = self.tg.texts()[-3:]
         self.assertTrue(warming.startswith("🧠 Local model warming up"), warming)
-        self.assertEqual(line, f"local isn't available ({self.REASON}), so claude answers this. /new local switches back.")
-        self.assertTrue(answer.startswith("claude says: "), answer)
+        self.assertIn(self.REASON, line)
+        self.assertIn("/new local switches back.", line)
+        self.assertTrue(answer.startswith("[claude-main] claude says: "), answer)
         self.assertNotIn("didn't start:", "".join(self.tg.texts()[:-2]).replace(warming, ""))
 
     def test_no_fallback_keeps_the_message_and_says_why(self):
@@ -687,7 +689,7 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         self.say("/new local")
         self.say("hello")
         text, buttons = self.tg.last()
-        self.assertTrue(text.startswith(f"⚠️ Agent unavailable\nAgent: local\nReason: {self.REASON}\n"), text)
+        self.assertTrue(text.startswith(f"⚠️ Profile unavailable\nProfile: local\nReason: {self.REASON}\n"), text)
         self.assertEqual(self.state["1"]["stalled"]["text"], "hello")
 
     def test_scheduled_task_runs_on_the_fallback(self):

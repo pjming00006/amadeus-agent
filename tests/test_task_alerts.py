@@ -110,7 +110,7 @@ class AlertTest(unittest.TestCase):
         support.write_routes({})
         self.task()
         self.assertIn("❌ Not run", self.tg.texts()[-1])
-        f = self.assert_one_email("claude (main) hit its usage limit (resets 9pm)")
+        f = self.assert_one_email("claude-main hit its usage limit (resets 9pm)")
         self.assertEqual(f["Fallback"], "not tried (Global chain exhausted.)")
         self.assertRegex(f["Trace ID"], r"^t_[0-9a-f]{16}$")
         self.assertEqual(f["Profile"], "default")
@@ -118,9 +118,9 @@ class AlertTest(unittest.TestCase):
     def test_fallback_limited_too(self):
         self.limited = {"claude", "codex"}
         self.task()
-        self.assertIn("codex (main) hit its usage limit (resets 9pm)", self.tg.texts()[-1])
-        f = self.assert_one_email("codex (main) hit its usage limit")
-        self.assertEqual(f["Fallback"], "tried codex (main): limited")
+        self.assertIn("codex-main hit its usage limit (resets 9pm)", self.tg.texts()[-1])
+        f = self.assert_one_email("codex-main hit its usage limit")
+        self.assertEqual(f["Fallback"], "tried codex-main: limited")
 
     def test_start_failure_timeout_and_provider_error(self):
         for reason, err in (("start_failed", "claude couldn't start: [Errno 2] no such file"),
@@ -140,7 +140,7 @@ class AlertTest(unittest.TestCase):
         self.limited, self.errors = {"claude"}, {"codex": ("provider_error", "codex error: not logged in")}
         self.task()
         f = self.assert_one_email("provider_error: codex error: not logged in")
-        self.assertEqual(f["Fallback"], "tried codex (main): error")
+        self.assertEqual(f["Fallback"], "tried codex-main: error")
 
     def test_gateway_fallback_error_omits_the_compatibility_account(self):
         tb.chat_agents = lambda: ["claude", "deepseek"]
@@ -150,7 +150,7 @@ class AlertTest(unittest.TestCase):
         self.task(agent="claude", account="alt", account_source="inherited")
         f = self.assert_one_email("provider_error: deepseek error: gateway unavailable")
         self.assertEqual(f["Profile"], "default")
-        self.assertEqual(f["Fallback"], "tried DeepSeek Flash: error")
+        self.assertEqual(f["Fallback"], "tried deepseek-flash: error")
 
     # --- the task's chat is gone (lib/chat/chat_delivery.py) ---
 
@@ -164,7 +164,7 @@ class AlertTest(unittest.TestCase):
         text = self.tg.sent[-1]["text"]
         self.assertTrue(text.startswith('**⏰ t1 · Daily digest**\n↪️ Sent here: task t1 chat "Trips" is not usable '
                                         r"\(bot removed\); Ask the agent to move the task to the group\."
-                                        "\n\nall good"), text)
+                                        "\nRan on claude\\-personal\\.\n\nall good"), text)
         self.assertEqual(self.reports, [(("task", "t1"), "-1009", self.KICKED)], "the Lambda records it")
         self.assertIn(str(self.tg.sent[-1]["ids"][0]), state[USER]["msgs"], "the owner replies to it to go on")
         self.assertNotIn("-1009", state)
