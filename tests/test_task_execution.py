@@ -213,7 +213,8 @@ class TaskAttemptTest(unittest.TestCase):
         for provider, model in (("claude", "sonnet"), ("codex", "gpt-test-mini")):
             base = destinations.BUILTINS[destinations.Ref(f"{provider}-alt")]
             profile = agent_profiles.new_profile("model-test", base, {}, {})
-            profile = agent_profiles.prepare_edit(profile, alias=model)
+            sandbox = "danger-full-access" if provider == "codex" else None
+            profile = agent_profiles.prepare_edit(profile, alias=model, sandbox=sandbox)
             catalog = {profile.id: profile}
             dest = named_profiles.resolve_pin(profile.name, catalog)
             options = named_profiles.launch_args(catalog, dest)
@@ -227,14 +228,17 @@ class TaskAttemptTest(unittest.TestCase):
                                      ("s", "OK", None))
                     self.assertEqual(start.call_args.args[:2], (provider, "alt"))
                     self.assertEqual(start.call_args.args[3]["RA_MODEL"], model)
+                    self.assertEqual(start.call_args.args[3]["RA_CODEX_SANDBOX"], sandbox)
                     event = next(c.args[1] for c in write.call_args_list if c.args[1]["type"] == "turn")
                     self.assertEqual(event["requested_model"], model)
+                    self.assertEqual(event.get("sandbox"), sandbox)
                     self.assertEqual(event["execution"]["model_alias"], model)
 
     def run_ordered_fallback(self, preferences):
         events, calls = [], []
         route = {"rules": {"task": {"ref": "claude-alt"}}, "chain": ["claude-alt", "deepseek-pro"]}
-        cfg = {"settings": {"deepseek_model_alias": "deepseek-flash", "deepseek_turn_timeout_minutes": 2}}
+        cfg = {"settings": {"deepseek_model_alias": "deepseek-flash", "deepseek_turn_timeout_minutes": 2,
+                            "deepseek_chat_sandbox": "read-only"}}
         client = {"base_url": "http://localhost", "api_key": "fake",
                   "aliases": {"deepseek-flash": None, "deepseek-pro": None},
                   "context_windows": {"deepseek-flash": 8192, "deepseek-pro": 16384}}
@@ -275,10 +279,12 @@ class TaskAttemptTest(unittest.TestCase):
         self.assertEqual([(p, a) for p, a, _ in calls], [("claude", "alt"), ("deepseek", "main")])
         self.assertEqual([env["RA_REASONING_EFFORT"] for _, _, env in calls], ["low", None])
         self.assertEqual(calls[-1][2]["RA_MODEL"], "deepseek-pro")
+        self.assertEqual([env["RA_CODEX_SANDBOX"] for _, _, env in calls], [None, "read-only"])
         turns = [e for e in events if e["type"] == "turn"]
         self.assertEqual([e["trace_id"] for e in turns], ["t_0123456789abcdef"] * 2)
         self.assertEqual([e["task_id"] for e in turns], ["t1234"] * 2)
         self.assertEqual([e["account"] for e in turns], ["alt", None])
+        self.assertEqual([e.get("sandbox") for e in turns], [None, "read-only"])
         execution = [e["execution"] for e in turns]
         self.assertEqual([e["destination_id"] for e in execution], ["claude-alt", "deepseek-pro"])
         self.assertEqual(execution[-1]["model_alias"], "deepseek-pro")
@@ -293,6 +299,8 @@ class TaskAttemptTest(unittest.TestCase):
         self.assertEqual([e["attempt_id"] for e in turns], [e["attempt_id"] for e in events if e["type"] == "tool"])
         self.assertEqual([e["outcome"] for e in events if e.get("action") == "route.resolve"],
                          ["started", "retry", "started", "ok"])
+        self.assertEqual([e["meta"].get("sandbox") for e in events if e.get("action") == "route.resolve"],
+                         [None, None, "read-only", "read-only"])
         self.assertFalse(any(e.get("action") in ("route.exhausted", "bridge.scheduled") for e in events))
         self.assertEqual(notices, [])
 

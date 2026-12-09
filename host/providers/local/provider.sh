@@ -10,7 +10,7 @@
 #
 # Settings (agent_settings in Terraform):
 #   local_model_alias           gateway alias (default local-qwen; luna = OpenAI, for the comparison)
-#   local_chat_sandbox          like codex_chat_sandbox (default workspace-write)
+#   local_chat_sandbox          deprecated default for profiles with no sandbox setting
 #   local_turn_timeout_minutes  a longer turn is stopped and falls back (default 15)
 #   local_wake_timeout_minutes  how long to wait for the GPU box (`sudo ra-gpu start --wait`, only when
 #                               /usr/local/bin/ra-gpu exists and RA_GPU_READY isn't 1, i.e. outside the
@@ -357,7 +357,7 @@ provider_chat() {
   tmp=$(mktemp)
   RA_GATEWAY_API_KEY=$(local_client api_key)
   export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=$LOCAL_AGENT
-  codex_chat "$(setting "${LOCAL_AGENT}_chat_sandbox" workspace-write)" "$alias" "$session" \
+  codex_chat "$alias" "$session" \
     -c "model_provider=\"$LOCAL_PROVIDER_ID\"" \
     -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' "${window_args[@]}" "${trace_args[@]}" <<<"$msg" >"$tmp"
   local out state

@@ -21,6 +21,9 @@ and defaults. Auto starts at the top and walks the chain.
 Fallback requires a refusal before any tools ran or output was produced. The owner can set routes directly
 or approve an agent's `sudo ra-routes propose KIND PROFILE [down|top|none]` proposal.
 
+`/routes` shows the sandbox level for Codex-family route defaults and saved profiles. To change a
+profile's level, ask for a sandbox proposal and tap **Approve**. [Sandbox commands](agent-profiles.md#sandbox)
+
 ### Chat fallback
 
 Switch with `/new PROFILE`. Set chat fallback with `/routes set chat down|top|none`. The chat

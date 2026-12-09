@@ -110,7 +110,8 @@ class JobHarness(unittest.TestCase):
 
 class FirstRouteTest(JobHarness):
     def test_profile_model_follows_dev_turns_and_is_excluded_from_review(self):
-        profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini", {})
+        profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini", {},
+                                         sandbox="danger-full-access")
         job = {"id": "abcdef", "agent": "codex", "account": "alt", "route_id": profile.id, "task": "Change",
                "trace_id": "t_0123456789abcdef"}
         runner = dev_jobs.Runner(job, None, None)
@@ -126,9 +127,12 @@ class FirstRouteTest(JobHarness):
             for readonly in (False, True, False):
                 self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules", readonly), ("s", "done"))
                 model = None if readonly else profile.alias
+                sandbox = "read-only" if readonly else profile.sandbox
                 self.assertEqual(start.call_args.args[:2], ("codex", "alt"))
                 self.assertEqual(start.call_args.args[3]["RA_MODEL"], model)
                 self.assertEqual(trace.call_args.kwargs["requested_model"], model)
+                self.assertEqual(start.call_args.args[3]["RA_CODEX_SANDBOX"], sandbox)
+                self.assertEqual(trace.call_args.kwargs["sandbox"], sandbox)
         self.assertEqual(job["run_profile_id"], profile.id)
 
     def test_only_a_verified_first_turn_refusal_advances(self):

@@ -154,7 +154,7 @@ def metrics_from_reply(stdout):
 def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None, session_id=None, account=None, fallback=False,
                message_chars=None, attachments=0, wall_ms=None, reason=None, role=None, round=None, task_id=None,
                job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None, origin_trace_id=None,
-               execution=None, requested_model=None):
+               execution=None, requested_model=None, sandbox=None):
     """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null. queue_ms,
     slot_wait_ms, concurrency: the chat bridge's scheduling (Bridge.next_message); null for dev jobs."""
     m = metrics if isinstance(metrics, dict) else {}
@@ -177,6 +177,8 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None
                      execution_config_id=execution["execution_config_id"], destination_id=execution["destination_id"])
     if isinstance(requested_model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", requested_model):
         event["requested_model"] = requested_model
+    if sandbox in ("read-only", "workspace-write", "danger-full-access"):
+        event["sandbox"] = sandbox
     if origin := valid_trace_id(origin_trace_id):
         event["origin_trace_id"] = origin
     return event
@@ -228,7 +230,7 @@ def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
                       queue_ms=trace.get("queue_ms"), slot_wait_ms=trace.get("slot_wait_ms"),
                       concurrency=trace.get("concurrency"), wall_ms=int((time.monotonic() - started) * 1000),
                       origin_trace_id=trace.get("origin_trace_id"), execution=trace.get("execution"),
-                      requested_model=trace.get("requested_model"))
+                      requested_model=trace.get("requested_model"), sandbox=trace.get("sandbox"))
 
 
 def write_turn(*args, **kwargs):

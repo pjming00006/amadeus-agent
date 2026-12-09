@@ -43,6 +43,7 @@ class Destination:
     account: str | None
     alias: str | None = None
     name: str | None = None
+    sandbox: str | None = None
 
     @property
     def label(self):

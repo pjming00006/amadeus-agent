@@ -242,6 +242,41 @@ class AgentProfilesTest(routing.RaRoutesBase):
             probe.assert_not_called()
         self.assertEqual(self.shown, [])
 
+    def test_sandbox_change_waits_for_owner_approval_and_can_be_cleared(self):
+        id_ = self.set_profile("create", "codex-alt", "work-dev")
+        args = ("profiles", "propose", "sandbox", "work-dev", "danger-full-access")
+        with mock.patch.object(self.rt, "profile_host_settings", return_value={"codex_chat_sandbox": "read-only"}):
+            self.assertEqual(self.run_it(*args)[0], 0)
+            self.assertIn("Sandbox: read-only (default)", self.shown[-1]["text"])
+            self.assertIn("Sandbox: danger-full-access", self.shown[-1]["text"])
+            self.assertIsNone(self.rt.load_profiles()[id_].sandbox)
+            [tap] = self.tap()
+            self.assertEqual(self.apply(tap["routes_approval"])[0], 0)
+            profiles = self.rt.load_profiles()
+            self.assertEqual(named_profiles.resolve_pin(id_, profiles).sandbox, "danger-full-access")
+            self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access", self.run_it("profiles")[1])
+            self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access",
+                          named_profiles.route_status(profiles, self.rt.load_rules()))
+            self.set_profile("sandbox", id_, "--clear")
+            self.assertIsNone(self.rt.load_profiles()[id_].sandbox)
+            self.assertIn(f"work-dev · {id_} · Sandbox: read-only", self.run_it("profiles")[1])
+
+    def test_custom_and_builtin_sandbox_validation(self):
+        for source, level in (("claude-alt", "danger-full-access"), ("codex-alt", "read-only"),
+                              ("deepseek-pro", "--help")):
+            self.assertEqual(self.run_it("profiles", "propose", "sandbox", source, level)[0], 3)
+        self.assertEqual(self.shown, [])
+        self.set_profile("sandbox", "deepseek-pro", "workspace-write")
+        profiles = self.rt.load_profiles()
+        self.assertEqual(named_profiles.resolve_pin("deepseek-pro", profiles).sandbox, "workspace-write")
+        profile = agent_profiles.new_profile("dev", destinations.BUILTINS[Ref("codex-alt")], {}, {})
+        legacy = agent_profiles.encode(profile)
+        self.assertNotIn("sandbox", legacy)
+        self.assertEqual(agent_profiles.decode(legacy, dict), profile)
+        for agent, sandbox in (("claude", "workspace-write"), ("codex", "read-only"), ("codex", None), ("codex", [])):
+            with self.subTest(agent=agent, sandbox=sandbox), self.assertRaises(ValueError):
+                agent_profiles.decode(dict(legacy, agent=agent, sandbox=sandbox), dict)
+
     def test_invalid_names_bindings_and_files(self):
         for ref, name, settings in (("deepseek-alt", "Pro", "{}"), ("deepseek-pro", "New\nName", "{}"),
                                     ("deepseek-pro", "Pro", '{"requires": ["reasoning_effort_control"]}')):

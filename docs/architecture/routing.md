@@ -95,6 +95,11 @@ execution environment for the probe and requires a completed turn without tool c
 A refused or inconclusive probe stops the proposal. Later model refusals use the normal
 launch-failure and replay checks. The error names the model and suggests changing or retiring the profile.
 
+Codex, DeepSeek and local destinations carry the optional sandbox override from the same approved
+profile catalog. Use `sudo ra-routes profiles propose sandbox PROFILE LEVEL` and approve the preview
+to change it. Unset profiles inherit the deprecated provider setting or `workspace-write`.
+See [Sandbox](../setup/agent-profiles.md#sandbox) for the accepted levels and reset command.
+
 #### One dispatcher
 
 Every agent turn that can fall back walks an ordered candidate tuple through `lib/route_dispatch.py`
@@ -134,8 +139,8 @@ stops replay.
 Dev jobs sign the profile pin and full candidate order at queue time. The worker walks that saved order
 through the dispatcher and checks each candidate's current registration, readiness and quota when starting
 the first turn. A job can advance after a verified
-refusal of that turn. The chosen runtime profile and model are used for subsequent dev rounds.
-Review turns use the existing reviewer settings.
+refusal of that turn. The chosen profile's model and sandbox override are used for subsequent dev rounds.
+Codex review turns always use `--sandbox read-only --ignore-rules`.
 
 Chats store the profile ID with the session. The bridge maps legacy current and parked conversations to
 built-in IDs when it reads state. A rename changes the catalog label and preserves every reference.
@@ -149,7 +154,8 @@ another binding receives the owner's new message and attachments. The return com
 When the chain is unset, the bridge maps the install fallback setting to profile IDs.
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
-sources, a fixed reason and outcome. Attempts share the turn's trace ID.
+sources, a fixed reason and outcome. For Codex-family profiles, the route and turn events record
+the effective `sandbox` level. Attempts share the turn's trace ID.
 `requested_model` on the turn event records the explicit launch model, including on a profile probe.
 `route.claude_rejection` records a best-effort summary for unverified Claude failures after the CLI and
 parser exit, including abnormal CLI exit codes the adapter receives. It records the attempt ID when

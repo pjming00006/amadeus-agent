@@ -46,7 +46,7 @@ RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _ROOTLIB = str(RA_ROOT / "rootlib")
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
-from ra_common import destinations  # noqa: E402
+from ra_common import agent_profiles, destinations  # noqa: E402
 
 ACCOUNTS = ("main", "alt")
 DEFAULT = "main"
@@ -213,6 +213,15 @@ def provider_script(provider, call, root=RA_ROOT, strict=False, cd_home=True, op
     return (("set -euo pipefail; " if strict else "")
             + f". '{root}/lib/common.sh'; . '{root}/providers/{provider}/provider.sh'; "
             + ("cd ~; " if cd_home else "") + call)
+
+
+def sandbox_settings():
+    return host_config.settings(host_config.load(os.environ.get("RA_CONFIG")))
+
+
+def codex_sandbox(provider, sandbox=None, *, readonly=False):
+    settings = sandbox_settings() if provider in agent_profiles.CODEX_AGENTS and not (sandbox or readonly) else {}
+    return agent_profiles.effective_sandbox(provider, sandbox, settings, readonly=readonly)
 
 
 def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_gateway_resume=False, **popen_kw):

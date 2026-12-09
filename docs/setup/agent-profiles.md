@@ -40,3 +40,24 @@ Claude checks the model only for an identifiable Pro or Max login without manage
 Managed settings can run startup hooks even in safe mode. Team and Enterprise logins
 skip the check and still get the pin. The approval card says the check was skipped.
 If the model is refused, the error appears when the profile first runs.
+
+## Sandbox
+
+Codex, DeepSeek and local profiles can use `workspace-write` or `danger-full-access`. The level
+applies to chats, tasks, follow-ups, email and supported dev jobs on that profile. Dev-job reviewers
+and other read-only turns always use the read-only sandbox with exec-policy rules disabled.
+
+```sh
+sudo ra-routes profiles
+sudo ra-routes profiles propose sandbox PROFILE danger-full-access
+sudo ra-routes profiles propose sandbox PROFILE workspace-write
+sudo ra-routes profiles propose sandbox PROFILE --clear
+```
+
+Tap **Approve** in Telegram to save the change. `danger-full-access` lets commands run as the
+host's agent user without bubblewrap. `--clear` restores the provider default. Profiles with no
+sandbox override use any existing `codex_chat_sandbox`, `deepseek_chat_sandbox` or
+`local_chat_sandbox` setting for their provider, or `workspace-write` if none is set. These older
+settings are deprecated. To remove a legacy full-access default without changing behavior,
+set `danger-full-access` on the profiles that use it first. Keep a legacy `read-only` default if
+any profiles still depend on it.
