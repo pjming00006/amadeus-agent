@@ -3,7 +3,7 @@
 from collections import deque
 from contextvars import ContextVar
 from copy import deepcopy
-from threading import Thread, Timer
+from threading import Lock, Thread, Timer
 from time import monotonic
 
 import host_config
@@ -47,6 +47,80 @@ class SettingsBarrier:
         return change
 
 
+class ChatStateWriter:
+    """Keep a settings write from blocking live state or losing concurrent chat updates."""
+
+    def __init__(self):
+        self._writer = Lock()
+        self._publishing = False  # guarded by the bridge state lock
+
+    def save(self, path, state):
+        """Ordinary saves hold the state lock. A settings writer will flush any intervening updates."""
+        if not self._publishing:
+            host_config.write_json(path, state, indent=1)
+
+    def update(self, path, state, previous, chat, lock, change, *, eligible, applied=None):
+        """Save a proposed chat and apply it in memory only if it is still eligible."""
+        key = change.key
+        while True:
+            with lock:
+                with change.barrier.condition:
+                    if (state.get(key) or {}) != previous or not eligible():
+                        return False
+                baseline = deepcopy(state)
+            document = {**baseline, key: chat}
+            written = None
+            try:
+                with host_config.stage_json(path, document, indent=1) as publish:
+                    self._writer.acquire()
+                    with lock, change.barrier.condition:
+                        if state != baseline or not eligible():
+                            self._writer.release()
+                            continue
+                        self._publishing = True
+                    written = baseline
+                    publish()
+                    written = document
+                with lock, change.barrier.condition:
+                    if (state.get(key) or {}) != previous or not eligible():
+                        return False
+                    state[key] = chat
+                    change.mark_applied()
+                    if applied:
+                        applied()
+                    return True
+            finally:
+                if written is not None:
+                    with lock:
+                        if written == state:
+                            self._release()
+                        else:
+                            # Replace may have returned after the deadline or after other chats
+                            # saved. Repair from live state before allowing another disk writer.
+                            Thread(target=self._flush, args=(path, state, lock),
+                                   name="chat-state-flush", daemon=True).start()
+
+    def _release(self):
+        self._publishing = False
+        self._writer.release()
+
+    def _flush(self, path, state, lock):
+        while True:
+            with lock:
+                latest = deepcopy(state)
+            try:
+                host_config.write_json(path, latest, indent=1, unique_temp=True)
+            except OSError as error:
+                with lock:
+                    self._release()
+                host_config.log(f"couldn't flush chat state: {type(error).__name__}")
+                return
+            with lock:
+                if latest == state:
+                    self._release()
+                    return
+
+
 class Change:
     def __init__(self, barrier, key, sent, body, action, start, skip):
         self.barrier, self.key, self.sent = barrier, key, sent
@@ -83,33 +157,6 @@ class Change:
 
     def threaded(self, operation):
         Thread(target=self.run, args=(operation,), name="chat-settings", daemon=True).start()
-
-    def save_chat(self, path, state, previous, chat, lock, *, eligible, applied=None):
-        """Stage slow I/O without queue or state locks, then publish a still-current chat update."""
-        key = self.key
-        with lock:
-            baseline = deepcopy(state)
-        while True:
-            if (baseline.get(key) or {}) != previous:
-                return False
-            with self.barrier.condition:
-                if not eligible():
-                    return False
-            with host_config.stage_json(path, {**baseline, key: chat}, indent=1) as publish:
-                with lock:
-                    if state != baseline:
-                        # A different chat may have saved while the file was being staged.
-                        baseline = deepcopy(state)
-                        continue
-                    with self.barrier.condition:
-                        if not eligible():
-                            return False
-                        publish()
-                        state[key] = chat
-                        self.mark_applied()
-                        if applied:
-                            applied()
-                        return True
 
     def mark_applied(self):
         """Called with the queue condition held, as the new state becomes visible."""

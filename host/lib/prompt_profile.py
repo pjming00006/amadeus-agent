@@ -21,6 +21,7 @@ A provider opts in with `PROMPT_PROFILE=lean` in its provider.sh; agent_settings
 import pathlib
 import re
 
+import accounts
 import host_config
 from mcp_host import mcp_registry
 
@@ -41,10 +42,7 @@ def sections(tools_dir=TOOLS_DIR):
 
 def declared(agent, root=RA_ROOT):
     """PROMPT_PROFILE=... in providers/<agent>/provider.sh, or "full"."""
-    try:
-        text = (pathlib.Path(root) / "providers" / agent / "provider.sh").read_text()
-    except OSError:
-        return "full"
+    text = accounts.provider_text(agent, pathlib.Path(root))
     m = re.search(r"^PROMPT_PROFILE=([a-z]+)\s*(#.*)?$", text, re.M)
     return m.group(1) if m and m.group(1) in PROFILES else "full"
 

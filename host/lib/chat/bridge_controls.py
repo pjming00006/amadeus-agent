@@ -326,8 +326,7 @@ class Controls:
                     def eligible():
                         return not change.expired and not self.waiting(key, before=change.sent)
 
-                    if not change.save_chat(tb.STATE_FILE, self.state, previous, chat, self.lock,
-                                            eligible=eligible):
+                    if not tb.save_setting_chat(change, self.state, previous, chat, self.lock, eligible=eligible):
                         why = "the conversation changed"
                 else:
                     with self.lock:
@@ -383,20 +382,17 @@ class Controls:
         selector, rest = chat_selection.parse_new(text)
         carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
 
-        def replay():
-            current = (self.state.get(key) or {}).get("new_at") or 0
-            if not sent or sent > current:
-                return None
+        def replay(current):
             if sent == current and rest:
                 self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
             else:
                 self.delete(receipt)
             return "noop", "already_applied" if sent == current else "superseded"
 
-        with self.lock:
-            if result := replay():
-                return result
-            chat = dict(self.state.get(key) or {})
+        chat = self.chat_copy(chat_id)
+        current = chat.get("new_at") or 0
+        if sent and sent <= current:
+            return replay(current)
         registry = {}
         try:
             if selector and str(body.get("user_id")) != str(self.owner):
@@ -409,7 +405,8 @@ class Controls:
                                               *chat_selection.choices(registry)), "refused", "selection_unavailable")
             return "refused", "selection_unavailable"
         change = current_change.get()
-        allow_late = bool(change and change.expired)
+        idle_new = body.get("command") == "idle_new"
+        allow_late = bool(change and change.expired and not idle_new)
         if allow_late:
             # If selection completed late, let the released turn finish before changing its destination.
             with self.cond:
@@ -436,6 +433,8 @@ class Controls:
             if rest:  # the message after /new is the conversation's first turn; a quote stays context only
                 self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
         def eligible():
+            if idle_new:
+                return not change.expired and self.idle_new_current(key, body.get("token"), change)
             if not change.expired:
                 return True
             # A save that was already underway at the deadline must not publish afterward.
@@ -443,18 +442,25 @@ class Controls:
 
         while True:
             with self.lock:
-                if result := replay():
-                    return result
-                previous = deepcopy(self.state.get(key) or {})
-                chat = tb.fresh_conversation(previous, dest.ref.id, sent, carry=carry)
-                if not change:
-                    tb.save_chat(self.state, key, chat)
+                if idle_new:
                     with self.cond:
-                        applied()
-                    break
+                        if not self.idle_new_current(key, body.get("token"), change):
+                            return "refused", "out_of_date"
+                previous = self.state.get(key) or {}
+                current = previous.get("new_at") or 0
+                if not sent or sent > current:
+                    previous = deepcopy(previous)
+                    chat = tb.fresh_conversation(previous, dest.ref.id, sent, carry=carry)
+                    if not change:
+                        tb.save_chat(self.state, key, chat)
+                        with self.cond:
+                            applied()
+                        break
+            if sent and sent <= current:
+                return replay(current)
             try:
-                saved = change.save_chat(tb.STATE_FILE, self.state, previous, chat, self.lock,
-                                         eligible=eligible, applied=applied)
+                saved = tb.save_setting_chat(change, self.state, previous, chat, self.lock,
+                                             eligible=eligible, applied=applied)
             except OSError:
                 self.delete(receipt)
                 raise
@@ -623,8 +629,8 @@ class Controls:
                 def eligible():
                     return not change.expired and not self.waiting(key, after, before=before)
 
-                if not change.save_chat(self.tb.STATE_FILE, self.state, previous, chat, self.lock,
-                                        eligible=eligible, applied=applied):
+                if not self.tb.save_setting_chat(change, self.state, previous, chat, self.lock,
+                                                 eligible=eligible, applied=applied):
                     back = later = None
             else:
                 with self.lock:
@@ -642,18 +648,24 @@ class Controls:
         self.setting_reply(chat_id, OUT_OF_DATE, "refused", "out_of_date")
         return "refused", "out_of_date"
 
+    def idle_new_current(self, key, token, change):
+        """Check the notice under the state lock and queue condition."""
+        # The buttons can display before the publishing worker frees its lane.
+        before = change.sent if change and not change.expired else None
+        busy = self.waiting(key, before=before, notice_token=token)
+        return chat_idle.tap_current(self.state.get(key) or {}, token, busy)
+
     def tap_idle_new(self, body, mid, sent):
         """Start fresh if the conversation notice is still current."""
         key = str(body["chat_id"])
         token = body.get("token")
-        with self.lock:
-            chat = self.state.get(key) or {}
-            with self.cond:
-                # Telegram can display the buttons before the publishing worker frees its lane.
-                change = current_change.get()
-                busy = self.waiting(key, before=change.sent if change and not change.expired else None, notice_token=token)
-                ok = chat_idle.tap_current(chat, token, busy)
-            ok = ok and chat_selection.chat_agent(chat, self.tb.default_agent()) in self.tb.chat_agents()
+        change = current_change.get()
+        with self.lock, self.cond:
+            chat = dict(self.state.get(key) or {})
+            ok = self.idle_new_current(key, token, change)
+        ok = ok and chat_selection.chat_agent(chat, self.tb.default_agent()) in self.tb.chat_agents()
+        if change and change.expired:
+            return "error", "timeout"
         if not ok:
             self.setting_reply(body["chat_id"], OUT_OF_DATE, "refused", "out_of_date")
             return "refused", "out_of_date"
@@ -718,8 +730,8 @@ class Controls:
             previous = deepcopy(self.state[key])
         parked = dict(previous, session=resumed) if summary and resumed else previous
         fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
-        if not change.save_chat(tb.STATE_FILE, self.state, previous, fresh, self.lock,
-                                eligible=lambda: not turn.aborted and not change.expired):
+        if not tb.save_setting_chat(change, self.state, previous, fresh, self.lock,
+                                    eligible=lambda: not turn.aborted and not change.expired):
             reason = "timeout" if change.expired else "superseded"
             record("refused", reason)
             return "refused", reason
