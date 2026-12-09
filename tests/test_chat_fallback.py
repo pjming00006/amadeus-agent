@@ -103,6 +103,18 @@ class ClaudeLimitTest(unittest.TestCase):
         self.assertEqual((r["error"], r["text"]), (None, "You hit your limit, said the user"))
         self.assertNotIn("limited", r)
 
+    def test_model_refusal_keeps_guidance_when_replay_is_unverified(self):
+        refusal = CLAUDE_LIMIT | {"result": "There's an issue with the selected model (sonnet)."}
+        env = ROUTE_ENV | {"RA_MODEL": "sonnet"}
+        for before, retry in (([CLAUDE_INIT], "model_refused"),
+                              ([CLAUDE_INIT, claude_assistant("Already produced output")], None)):
+            r = provider_call("claude", "claude_chat_json", jsonl(*before, refusal), env)
+            self.assertTrue(r["model_refused"])
+            self.assertEqual(r.get("safe_retry"), retry)
+            self.assertEqual(r["error"], "This account can't use model sonnet. Change or retire the profile.")
+            self.assertEqual(tracing.reply_outcome(json.dumps(r), bool(retry)), ("error", "model_refused"))
+        self.assertIn("can't use model sonnet", tb.profile_error("calt-sonnet", "model_refused", "sonnet"))
+
     def test_ordered_quota_replay_requires_no_tool_or_task_events(self):
         oauth = claude_assistant(CLAUDE_OAUTH, "authentication_failed")
         terminal = CLAUDE_LIMIT | {"result": CLAUDE_OAUTH}

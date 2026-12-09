@@ -11,7 +11,7 @@ _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent / "rootlib")
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
 from ra_common import Failed  # noqa: E402
-from ra_common import destinations, routes  # noqa: E402
+from ra_common import agent_profiles, destinations, routes  # noqa: E402
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 KINDS = routes.KINDS
@@ -120,7 +120,7 @@ def from_rule(rule, root=None, registry=None):
 def make_selection(kind, dest, asrc, csrc, rule=None, ordered=False, ref=None, blocked=None, root=None):
     from chat import chat_selection
     alias = dest.alias if dest else None
-    effective = chat_selection.model_env(dest.agent, alias, root or RA_ROOT) if alias else None
+    effective = chat_selection.destination_model(dest, root or RA_ROOT) if alias else None
     if alias and not effective:
         blocked = blocked or "model alias isn't available"
     return Selection(kind, dest.agent if dest else "", dest.binding if dest else accounts.DEFAULT, asrc, csrc, rule,
@@ -212,7 +212,7 @@ def problem(sel, agents=None, check_login=True, root=None):
         return f"{sel.agent} isn't available on this host"
     model = sel.settings.effective_alias
     if sel.ordered and sel.kind == "dev":
-        if model:
+        if model and sel.agent not in agent_profiles.NATIVE_MODEL_AGENTS:
             return "model aliases aren't supported for dev jobs"
         if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, require_ready=True):
             return "login or gateway isn't ready"
@@ -235,7 +235,8 @@ def skip_code(sel, agents=None, root=None):
         return "unsupported"
     if agents is not None and sel.agent not in agents:
         return "provider_unavailable"
-    if sel.ordered and sel.kind == "dev" and sel.settings.effective_alias:
+    if (sel.ordered and sel.kind == "dev" and sel.settings.effective_alias
+            and sel.agent not in agent_profiles.NATIVE_MODEL_AGENTS):
         return "unsupported_alias"
     return "not_ready"
 

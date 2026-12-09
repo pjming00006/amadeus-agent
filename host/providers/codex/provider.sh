@@ -183,10 +183,42 @@ provider_last_activity() {
 # inherited by codex's shell commands (its default env policy only drops *KEY*/*SECRET*/*TOKEN*),
 # including the exec-policy `sudo ra-*` ones that run outside the sandbox.
 
+CODEX_MODEL_REFUSAL="model_not_found|^The .+ model is not supported when using Codex|^The model .+ (does not exist|is not supported|is not available)|^Your (account|organization) does not have access to (the )?model"
+
+provider_probe_model() {
+  local model=$1 out err rc=0
+  err=$(mktemp .model-probe.XXXXXX) || return 1
+  # Keep CODEX_HOME for OAuth. Disable the execution environment before inference, including for
+  # tools that the model catalog can still advertise (e.g. apply_patch).
+  out=$(CODEX_EXEC_SERVER_URL=none codex exec --json --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules \
+    --sandbox read-only -c 'approval_policy="never"' -c 'web_search="disabled"' -c project_doc_max_bytes=0 \
+    -c tools.experimental_request_user_input.enabled=false -c tools.update_plan.enabled=false \
+    -c features.shell_tool=false -c features.view_image=false -c features.image_generation=false \
+    -c features.code_mode=false -c features.code_mode_only=false -c features.apps=false -c features.plugins=false \
+    -c features.multi_agent=false -c features.multi_agent_v2=false -c features.memories=false \
+    -c features.sleep_tool=false -c features.standalone_web_search=false \
+    -m "$model" "Reply with OK." 2>"$err") || rc=$?
+  local reply
+  reply=$(RA_MODEL="$model" codex_parse "" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out")
+  rm -f "$err"
+  if [ "$rc" = 0 ] && jq -e '.error == null' >/dev/null <<<"$reply" &&
+      jq -es '.[-1].type == "turn.completed" and
+        any(.[]; .type == "item.completed" and .item.type == "agent_message") and
+        all(.[]; .type == "thread.started" or .type == "turn.started" or .type == "turn.completed" or
+          ((.type == "item.started" or .type == "item.updated" or .type == "item.completed") and
+           (.item.type == "agent_message" or .item.type == "reasoning")))' >/dev/null <<<"$out"; then
+    return 0
+  fi
+  if jq -e '.model_refused == true' >/dev/null <<<"$reply"; then
+    return 3
+  fi
+  return 1
+}
+
 provider_chat() {
   local effort=() model
   model=$(setting codex_model "")
-  if [ "${RA_TASK_KIND:-}" = task ] && [ -n "${RA_MODEL:-}" ]; then
+  if [ "${RA_READONLY:-}" != 1 ] && [ -n "${RA_MODEL:-}" ]; then
     model=$RA_MODEL
   fi
   if [ "${RA_READONLY:-}" != 1 ]; then
@@ -318,7 +350,8 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # structured error code, so match the specific messages emitted by its protocol error formatter.
 # Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
-  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '
+  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
+     --arg model_refusal "$CODEX_MODEL_REFUSAL" '
     def resets: ([capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first);
     def provider_status($status):
       startswith("unexpected status \($status):") or
@@ -355,12 +388,20 @@ codex_parse() {
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}
       else . end
+    | if ($ENV.RA_MODEL // "") != "" and $ENV.RA_READONLY != "1" and
+        $ENV.CODEX_TRACE_PROVIDER == null and ($error // "" | test($model_refusal; "i")) then
+        del(.limited, .resets)
+        | . + {model_refused: true, error: "This account can\u0027t use model \($model). Change or retire the profile.",
+               session_id: null}
+      else . end
     | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
          all($stream[:-1][]; if type != "object" then false else
              (.type == "thread.started" or .type == "turn.started" or
               (.type == "error" and .message == $failure)) end)
       then
-        if ($failure | provider_status("429 Too Many Requests") or
+        if .model_refused and ($failure | test($model_refusal; "i")) then
+            . + {safe_retry: "model_refused", unavailable: .error}
+          elif ($failure | provider_status("429 Too Many Requests") or
               test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
               . == "Quota exceeded. Check your plan and billing details.") then
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}

@@ -24,6 +24,7 @@ support.stub_boto3()
 import cli_guard  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from devjobs import dev_job_sync, dev_job_routing  # noqa: E402
+from ra_common import agent_profiles  # noqa: E402
 
 ROOT = support.ROOT
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
@@ -108,6 +109,28 @@ class JobHarness(unittest.TestCase):
 
 
 class FirstRouteTest(JobHarness):
+    def test_profile_model_follows_dev_turns_and_is_excluded_from_review(self):
+        profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini", {})
+        job = {"id": "abcdef", "agent": "codex", "account": "alt", "route_id": profile.id, "task": "Change",
+               "trace_id": "t_0123456789abcdef"}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        runner.base_dev_rules = "rules"
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
+        with mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
+                mock.patch.object(dev_jobs.accounts, "logged_in", return_value=True), \
+                mock.patch.object(dev_job_routing.usage_limits, "live_limit", return_value=None), \
+                mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
+                mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
+            for readonly in (False, True, False):
+                self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules", readonly), ("s", "done"))
+                model = None if readonly else profile.alias
+                self.assertEqual(start.call_args.args[:2], ("codex", "alt"))
+                self.assertEqual(start.call_args.args[3]["RA_MODEL"], model)
+                self.assertEqual(trace.call_args.kwargs["requested_model"], model)
+        self.assertEqual(job["run_profile_id"], profile.id)
+
     def test_only_a_verified_first_turn_refusal_advances(self):
         for safe in (True, False):
             with self.subTest(safe=safe):

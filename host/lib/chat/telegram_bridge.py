@@ -227,6 +227,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
+    trace["requested_model"] = model
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
@@ -474,7 +475,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
     fallback_note = None
     failed = limit is None and trace.get("outcome") == "error"
     if failed:
-        reply = profile_error(label, trace.get("reason"))
+        reply = profile_error(label, trace.get("reason"), model)
     if limit is not None and not turn.aborted:
         if route is not None:
             route["reason"] = limit_note(label, limit)
