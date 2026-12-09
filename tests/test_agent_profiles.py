@@ -242,6 +242,37 @@ class AgentProfilesTest(routing.RaRoutesBase):
             probe.assert_not_called()
         self.assertEqual(self.shown, [])
 
+    def test_review_model_probes_the_same_login_at_proposal_only(self):
+        with mock.patch.object(self.rt, "probe_profile_model", return_value="checked") as probe:
+            id_ = self.set_profile("create", "codex-alt", "xalt", "--review-model", "gpt-review", "--model", "gpt-dev")
+            self.assertEqual([(p["agent"], p["account"], model) for p, model in
+                              (call.args for call in probe.call_args_list)],
+                             [("codex", "alt", "gpt-dev"), ("codex", "alt", "gpt-review")])
+            self.assertIn("Review model: gpt-review", self.shown[-1]["text"])
+            self.assertEqual(self.rt.load_profiles()[id_].review_model, "gpt-review")
+
+            probe.side_effect = Refused("This account can't use model gpt-other.")
+            self.assertEqual(self.run_it("profiles", "propose", "review-model", id_, "gpt-other")[0], 3)
+            self.assertEqual(self.rt.pending_requests(), [])
+            self.assertEqual(self.rt.load_profiles()[id_].review_model, "gpt-review")
+
+            probe.side_effect = None
+            self.set_profile("review-model", id_, "gpt-other")
+            self.assertEqual(self.rt.load_profiles()[id_].review_model, "gpt-other")
+            self.set_profile("review-model", id_, "--clear")
+            profile = self.rt.load_profiles()[id_]
+            self.assertIsNone(profile.review_model)
+            self.assertEqual(profile.alias, "gpt-dev")
+            self.assertEqual(probe.call_count, 4)
+
+    def test_invalid_review_model_or_provider_cannot_be_proposed(self):
+        with mock.patch.object(self.rt, "probe_profile_model") as probe:
+            for source, model in (("claude-alt", "--help"), ("deepseek-pro", "gpt-review")):
+                self.assertEqual(
+                    self.run_it("profiles", "propose", "create", source, "test", "--review-model", model)[0], 3)
+            self.assertEqual(self.run_it("profiles", "propose", "review-model", "codex-alt", "gpt-review")[0], 3)
+            probe.assert_not_called()
+
     def test_invalid_names_bindings_and_files(self):
         for ref, name, settings in (("deepseek-alt", "Pro", "{}"), ("deepseek-pro", "New\nName", "{}"),
                                     ("deepseek-pro", "Pro", '{"requires": ["reasoning_effort_control"]}')):

@@ -217,9 +217,9 @@ provider_probe_model() {
 
 provider_chat() {
   local effort=() model
-  model=$(setting codex_model "")
-  if [ "${RA_READONLY:-}" != 1 ] && [ -n "${RA_MODEL:-}" ]; then
-    model=$RA_MODEL
+  model=${RA_MODEL:-$(setting codex_model "")}
+  if [ "${RA_READONLY:-}" = 1 ]; then
+    model=${RA_REVIEW_MODEL:-$(setting codex_review_model "$model")}
   fi
   if [ "${RA_READONLY:-}" != 1 ]; then
     case "${RA_REASONING_EFFORT:-}" in
@@ -348,7 +348,7 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): "texts", every agent_message of the turn, in order.
 # Ordered retry uses the final turn.failed message in a pre-tool stream. The pinned exec schema has no
 # structured error code, so match the specific messages emitted by its protocol error formatter.
-# Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
+# Args: resumed session id (or ""), codex exit code, stderr tail, and model override (or "" = CLI-managed).
 codex_parse() {
   jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
      --arg model_refusal "$CODEX_MODEL_REFUSAL" '
@@ -376,8 +376,14 @@ codex_parse() {
             // "codex exited \($rc) without a reply"
        end) as $error
     | ([$ev[] | select(.type == "turn.completed") | .usage | objects] | last) as $u
+    | (if ($ENV.RA_CLI_GUARD // "") != "" and $ENV.CODEX_TRACE_PROVIDER == null then
+         # exec has no model field, but emits a CLI notice if the server reroutes the model.
+         ([$ev[] | select(.type == "item.completed" and .item.type == "error") | .item.message | strings
+           | capture("\\Amodel rerouted: [A-Za-z0-9][A-Za-z0-9_.-]{0,95} -> (?<model>[A-Za-z0-9][A-Za-z0-9_.-]{0,95}) \\([^\\r\\n]+\\)\\z").model]
+          | last) // (if $model == "" then "CLI-managed" else $model end)
+       elif $model != "" then $model else null end) as $metric_model
     | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error,
-       metrics: {model: (if $model == "" then null else $model end), duration_ms: null, num_turns: null,
+       metrics: {model: $metric_model, duration_ms: null, num_turns: null,
                  total_cost_usd: null,
                  usage: {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
                          cache_read_input_tokens: $u.cached_input_tokens, cache_creation_input_tokens: null}}}
@@ -388,10 +394,12 @@ codex_parse() {
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}
       else . end
-    | if ($ENV.RA_MODEL // "") != "" and $ENV.RA_READONLY != "1" and
+    | if (if $ENV.RA_READONLY == "1" then $model != "" else ($ENV.RA_MODEL // "") != "" end) and
         $ENV.CODEX_TRACE_PROVIDER == null and ($error // "" | test($model_refusal; "i")) then
         del(.limited, .resets)
-        | . + {model_refused: true, error: "This account can\u0027t use model \($model). Change or retire the profile.",
+        | . + {model_refused: true, error: (if $ENV.RA_READONLY == "1" then
+                   "This account can\u0027t use review model \($model)."
+                 else "This account can\u0027t use model \($model). Change or retire the profile." end),
                session_id: null}
       else . end
     | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
@@ -399,7 +407,7 @@ codex_parse() {
              (.type == "thread.started" or .type == "turn.started" or
               (.type == "error" and .message == $failure)) end)
       then
-        if .model_refused and ($failure | test($model_refusal; "i")) then
+        if .model_refused and $ENV.RA_READONLY != "1" and ($failure | test($model_refusal; "i")) then
             . + {safe_retry: "model_refused", unavailable: .error}
           elif ($failure | provider_status("429 Too Many Requests") or
               test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
