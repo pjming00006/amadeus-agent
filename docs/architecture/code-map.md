@@ -283,6 +283,7 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
 host/lib/devjobs/__init__.py         background dev-job package
 host/lib/devjobs/dev_jobs.py        runs the dev and review loop for each job
 host/lib/devjobs/dev_job_gates.py   tracks PR-based scheduling gates and owner releases
+host/lib/devjobs/dev_job_git.py     runs Git operations under repo locks and checks the vault policy before remote access
 host/lib/devjobs/dev_job_leases.py  manages file-scope leases for parallel jobs
 host/lib/devjobs/dev_job_pr.py      formats PR descriptions and parses review verdicts
 host/lib/devjobs/dev_job_recovery.py saves work from interrupted jobs and prepares continuations

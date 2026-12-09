@@ -1,13 +1,23 @@
 """Root-owned per-install module policy shared by host services and root tools."""
 
 import json
+import os
 from pathlib import Path
+import re
 import stat
+import tempfile
 
 
 PATH = Path("/etc/remote-agent/instance.json")
+VAULT_IDENTITY = Path("/srv/agent/vault-identity.json")
+MEMORY_BACKUP_PATH = Path("/srv/agent/home/workspace/remote-agent-memory")
+MEMORY_PATH = Path("/srv/agent/home/agent-memory")
 TELEGRAM_DISABLED = Path("/etc/remote-agent/telegram.disabled")
-SCHEMA = {"channels": {"telegram": bool, "slack": bool}, "mcp": {"enabled": list}}
+SCHEMA = {
+    "channels": {"telegram": bool, "slack": bool},
+    "mcp": {"enabled": list},
+    "vault": {"enabled": bool, "repo": str, "clone_path": str},
+}
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 HOST_ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "mcp/servers").is_dir() else Path("/opt/remote-agent")
 
@@ -41,26 +51,39 @@ def _protected(info):
     return info.st_uid == 0 and not info.st_mode & 0o022
 
 
-def load(root=HOST_ROOT):
-    """Return the validated switch file, or None for a legacy install."""
+def _read(path):
     try:
-        info = PATH.lstat()
+        info = path.lstat()
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise SwitchError(f"Cannot inspect {PATH} ({exc.strerror})") from None
-    try:
-        parent = PATH.parent.lstat()
-    except OSError as exc:
-        raise SwitchError(f"Cannot inspect {PATH.parent} ({exc.strerror})") from None
-    if not stat.S_ISDIR(parent.st_mode) or not _protected(parent):
-        raise SwitchError(f"{PATH.parent} must be a root-owned directory with no group or other write access")
+        raise SwitchError(f"Cannot inspect {path} ({exc.strerror})") from None
+    _check_directory(path.parent)
     if not stat.S_ISREG(info.st_mode) or not _protected(info):
-        raise SwitchError(f"{PATH} must be a root-owned regular file with no group or other write access")
+        raise SwitchError(f"{path} must be a root-owned regular file with no group or other write access")
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    if not isinstance(data, dict):
+        raise SwitchError(f"{path} must contain a JSON object")
+    return data
+
+
+def _check_directory(path):
     try:
-        data = json.loads(PATH.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-        _validate(data, SCHEMA)
-        if "mcp" in data:
+        info = path.lstat()
+    except OSError as exc:
+        raise SwitchError(f"Cannot inspect {path} ({exc.strerror})") from None
+    if not stat.S_ISDIR(info.st_mode) or not _protected(info):
+        raise SwitchError(f"{path} must be a root-owned directory with no group or other write access")
+
+
+def load(root=HOST_ROOT):
+    """Return effective policy, including any previously applied vault identity."""
+    try:
+        data = _read(PATH)
+        _validate(data or {}, SCHEMA)
+        if data is not None and "vault" in data:
+            _validate_vault(data["vault"])
+        if data is not None and "mcp" in data:
             if "enabled" not in data["mcp"]:
                 raise SwitchError("mcp.enabled is required when mcp is present")
             names = data["mcp"]["enabled"]
@@ -71,9 +94,93 @@ def load(root=HOST_ROOT):
             unknown = set(names) - mcp_server_names(root)
             if unknown:
                 raise SwitchError(f"Unknown MCP servers in mcp.enabled: {', '.join(sorted(unknown))}")
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise SwitchError(f"{PATH}: {exc}") from None
+    saved = _vault_identity()
+    config = vault(data)
+    if saved is not None:
+        if "repo" in config and _identity(config) != saved:
+            raise SwitchError(f"vault.repo and vault.clone_path must match the identity retained in {VAULT_IDENTITY}")
+        data = {**(data or {}), "vault": {**saved, "enabled": config["enabled"]}}
     return data
+
+
+def _validate_vault(config, *, check_backup=True):
+    if "enabled" not in config:
+        raise SwitchError("vault.enabled is required when vault is present")
+    if not config["enabled"] and config.keys() == {"enabled"}:
+        return
+    repo = config.get("repo", "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or {".", ".."} & set(repo.split("/")):
+        raise SwitchError("vault.repo must be a GitHub owner/name")
+    path = config.get("clone_path", "")
+    if (not re.fullmatch(r"/[A-Za-z0-9_. /-]+", path) or path != str(Path(path)) or path.startswith("//")
+            or ".." in Path(path).parts):
+        raise SwitchError("vault.clone_path must be an absolute, normalized clone path")
+    if check_backup and config["enabled"] and paths_overlap(path, MEMORY_BACKUP_PATH):
+        raise SwitchError("vault.clone_path overlaps the reserved memory backup checkout")
+    if check_backup and config["enabled"] and paths_overlap(path, MEMORY_PATH):
+        raise SwitchError("vault.clone_path overlaps the shared agent memory folder")
+
+
+def paths_overlap(first, second):
+    first, second = Path(first).resolve(), Path(second).resolve()
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _identity(config):
+    return {"repo": config["repo"].lower(), "clone_path": config["clone_path"]}
+
+
+def _vault_identity():
+    try:
+        saved = _read(VAULT_IDENTITY)
+        if saved is not None:
+            _validate(saved, {"repo": str, "clone_path": str})
+            _validate_vault({**saved, "enabled": True}, check_backup=False)
+            return _identity(saved)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SwitchError(f"{VAULT_IDENTITY}: {exc}") from None
+    return None
+
+
+def remember_vault(config):
+    """Save the checked identity during install or before vault provisioning."""
+    if "repo" not in config or _vault_identity() == _identity(config):
+        return False
+    _check_directory(VAULT_IDENTITY.parent)
+    with tempfile.NamedTemporaryFile(mode="w", dir=VAULT_IDENTITY.parent, encoding="utf-8") as tmp:
+        json.dump(_identity(config), tmp)
+        tmp.flush()
+        os.fchmod(tmp.fileno(), 0o644)
+        os.fsync(tmp.fileno())
+        try:
+            os.link(tmp.name, VAULT_IDENTITY)
+        except FileExistsError:
+            if _vault_identity() != _identity(config):
+                raise SwitchError(f"Vault identity changed in {VAULT_IDENTITY}")
+            return False
+    return True
+
+
+def vault(policy):
+    """An omitted section disconnects the personal knowledge vault."""
+    return (policy or {}).get("vault", {"enabled": False})
+
+
+def disconnected_vault():
+    """Return the retained identity of a disconnected clone, if known."""
+    config = vault(load())
+    return config if not config["enabled"] and "repo" in config else None
+
+
+def matches_github_repo(url, repo):
+    """Match the GitHub SSH and HTTP URL forms used by managed clones."""
+    return re.fullmatch(
+        rf"(?:git@github\.com:|ssh://git@(?:ssh\.)?github\.com(?::\d+)?/|"
+        rf"https?://(?:[^/@]+@)?github\.com(?::\d+)?/){re.escape(repo)}(?:\.git)?/?",
+        url, re.I,
+    ) is not None
 
 
 def mcp_allowlist(policy):

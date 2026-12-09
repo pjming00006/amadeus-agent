@@ -16,6 +16,10 @@ names from [the MCP registry](../../host/mcp/servers). Unknown or repeated names
 validation. Omit `mcp` to keep the registry defaults. Set `"mcp": {"enabled": []}` to
 disconnect every shared server. Provider and account filters still apply within the list.
 
+The optional `vault` object controls the personal knowledge vault. Set `enabled` to
+`true` and supply `repo` as a GitHub `owner/name` and `clone_path` as an absolute path.
+Omitting `vault` or setting `"vault": {"enabled": false}` turns it off.
+
 ## Personal install
 
 ```json
@@ -23,6 +27,11 @@ disconnect every shared server. Provider and account filters still apply within 
   "channels": {
     "telegram": true,
     "slack": true
+  },
+  "vault": {
+    "enabled": true,
+    "repo": "pjming00006/my-vault",
+    "clone_path": "/srv/agent/home/workspace/my-vault"
   }
 }
 ```
@@ -40,6 +49,9 @@ Slack needs the [Slack pilot settings and credentials](../setup/slack-pilot.md).
   },
   "mcp": {
     "enabled": []
+  },
+  "vault": {
+    "enabled": false
   }
 }
 ```
@@ -54,8 +66,8 @@ no AWS account.
   systemd enablement and local config. The old Telegram flag takes precedence even over
   `"telegram": true` for bridge startup. Host tools keep their legacy access with that
   flag. Remove the flag when you want to start the bridge again.
-- Run `agentctl instance-switches` to print effective channel switches and any configured
-  MCP allowlist as JSON. On a
+- Run `agentctl instance-switches` to print effective channel and vault switches and any
+  configured MCP allowlist as JSON. On a
   standalone host use `/opt/remote-agent/bin/agentctl instance-switches`. For a legacy Slack
   install the command reports systemd enablement. The output describes policy and boot
   settings. Use `systemctl status` for current service health.
@@ -95,6 +107,46 @@ no AWS account.
   them in the Claude account. The MCP switch covers the browser server entries. The
   separate home line and laptop browser controls have their own settings.
 
+## Personal knowledge vault
+
+With the vault enabled, the host's memory prompts identify the configured repository and
+clone path. The flight-price baseline skill uses that clone when Google Flights is
+available. The configured clone can push to its main branch under the owner's vault rules.
+The host installer checks the clone and its origin before applying the exemption.
+The vault path must be separate from shared agent memory and its nightly backup checkout
+(`/srv/agent/home/workspace/remote-agent-memory`), including paths that resolve there
+through symlinks.
+For a new clone, use [`make repo-add`](../setup/repos.md#giving-the-agent-repos) after
+setting the policy. Deploys do not create or sync the clone.
+
+With the vault off, the host omits its guidance and backs up the managed flight-price
+baseline skill outside the active skills folders. The installer retains the identity in
+root-owned `/srv/agent/vault-identity.json` on the data volume after checking the enabled
+clone. Provisioning access to the vault itself also retains the identity.
+Both setting `"vault": {"enabled": false}` and removing the section keep that identity.
+The installer uses it to restore the pre-push guard on custom clone paths. Deploy-key
+requests, cloning, dev-job Git operations, PR scans and `ra-github` refuse the disconnected
+repository. To disconnect a legacy vault that never used the switch, set `repo` and
+`clone_path` alongside `"enabled": false` on the first apply. Run `sudo agentctl install`
+to apply the change, then start a new agent session.
+
+To finish disconnecting a vault with existing GitHub access, revoke its deploy key and
+remove its GitHub App access and its entry in `/srv/agent/secrets/github/repos`. Move the
+existing clone out of the agent's reach and disable saved tasks that use it. Before configuring
+a different repository or path, complete those steps and remove `/srv/agent/vault-identity.json`
+as root. Review skill backups and shared memory for old references. The host refreshes the
+generated notes paragraph in the memory README and preserves owner edits and instructions.
+
+### First upgrade on the personal host
+
+The previous updater rejects the new key before fetching the bundle. From the merged
+checkout, run `make apply` on the laptop to publish the new bundle. Then use `make shell`
+to open SSM and run `sudo /usr/local/sbin/remote-agent-fetch`. Before installing that
+bundle, use `sudoedit /etc/remote-agent/instance.json` to add the `vault` section from the
+personal example above. Keep the existing channel and MCP selections and file permissions.
+Check `agentctl instance-switches`, then run `sudo agentctl install` and
+`sudo agentctl health-check`. Later releases can use the normal deploy command.
+
 ## AWS access and rollback
 
 On an existing AWS host, deploy the switch-aware bundle before creating `instance.json`.
@@ -111,7 +163,7 @@ Then set `host_telegram_access = true` and run `make apply ALLOW_HOST_TELEGRAM_A
 from the laptop. Run `sudo agentctl install` again to start the bridge.
 
 Rollback to a bundle from before instance switches is available on legacy installs.
-Once you explicitly set a channel or MCP allowlist, roll back to a bundle that supports
+Once you explicitly set a channel, MCP allowlist, or vault policy, roll back to a bundle that supports
 those switches.
 Telegram and laptop deploys reject plans that drop the applied Telegram restriction
 before running Terraform apply. For a laptop rollback, run `make deploy TF_DIR=<target>/terraform/envs/prod`

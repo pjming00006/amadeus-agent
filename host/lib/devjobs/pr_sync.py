@@ -74,6 +74,7 @@ import time
 import accounts  # same directory
 from chat import chat_delivery, dev_chat
 from devjobs import dev_job_gates, pr_validate
+from devjobs.dev_job_git import vault_git_disabled
 import host_config  # same directory
 from tracing import tracing
 from chat.telegram_format import BUTTON, notice, sync_button
@@ -298,6 +299,9 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     if not (repo_dir / ".git").exists() or not (tg and chat_id):
         return None
     trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
+    if vault_git_disabled(repo_dir):
+        tracing.write_action("pr_sync", "pr_sync.scan", "refused", "vault_disabled", trace_id, trigger=trigger)
+        return None
     if gh is None:
         gh_repo = dj.github_repo(repo_dir)
         auth = dj.GitHubAuth(gh_repo, log)

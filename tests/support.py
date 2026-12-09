@@ -67,6 +67,7 @@ from ra_common import instance_switches  # noqa: E402
 _SWITCH_DIR = tempfile.TemporaryDirectory(prefix="ra-test-switches-")
 instance_switches.PATH = pathlib.Path(_SWITCH_DIR.name) / "instance.json"
 instance_switches.TELEGRAM_DISABLED = pathlib.Path(_SWITCH_DIR.name) / "telegram.disabled"
+instance_switches.VAULT_IDENTITY = pathlib.Path(_SWITCH_DIR.name) / "vault-identity.json"
 
 # agentctl install copies host/lib/sandbox_net.py into the installed ra_common (ra-app's egress proxy); here the
 # repo's host/lib copy stands in for it, so `from ra_common import sandbox_net` gets the same module.
@@ -436,6 +437,7 @@ from ra_common import instance_switches
 switch_dir = pathlib.Path(sys.argv.pop(1))
 instance_switches.PATH = switch_dir / "instance.json"
 instance_switches.TELEGRAM_DISABLED = switch_dir / "telegram.disabled"
+instance_switches.VAULT_IDENTITY = switch_dir / "vault-identity.json"
 runpy.run_path(sys.argv.pop(1), run_name="__main__")
 """
 

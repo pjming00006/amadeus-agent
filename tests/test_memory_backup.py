@@ -9,11 +9,12 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 
-from support import LIB, ROOT
+from support import LIB, ROOT, ROOTLIB
 
 SCRIPT = LIB / "memory-backup.sh"
 SYSTEMD = ROOT / "host/systemd"
@@ -40,6 +41,25 @@ class MemoryBackup(unittest.TestCase):
         self.repo = self.home / "workspace/remote-agent-memory"
         self.origin = self.home / "origin.git"
         self.status = self.home / ".local/state/remote-agent/memory-backup.status"
+        # Run the real backup and loader against private policy files, independently of this host's switches.
+        bundle = self.home / "bundle"
+        lib = bundle / "lib"
+        lib.mkdir(parents=True)
+        for name in (SCRIPT.name, "agent_memory.py", "host_config.py"):
+            shutil.copyfile(LIB / name, lib / name)
+        for name in ("prompts", "tracing"):
+            (lib / name).symlink_to(LIB / name, target_is_directory=True)
+        (lib / "trace_id.py").symlink_to(LIB / "trace_id.py")
+        common = bundle / "rootlib/ra_common"
+        common.mkdir(parents=True)
+        source = (ROOTLIB / "ra_common/instance_switches.py").read_text()
+        self.policy = self.home / "instance.json"
+        (common / "instance_switches.py").write_text(
+            source.replace('Path("/etc/remote-agent/instance.json")', f"Path({str(self.policy)!r})")
+            .replace('Path("/srv/agent/vault-identity.json")', f"Path({str(self.home / 'identity.json')!r})")
+            .replace('Path("/srv/agent/home/workspace/remote-agent-memory")', f"Path({str(self.repo)!r})")
+            .replace("st_uid == 0", f"st_uid == {os.getuid()}"))
+        self.script = lib / SCRIPT.name
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -57,11 +77,12 @@ class MemoryBackup(unittest.TestCase):
         self.repo.parent.mkdir(parents=True, exist_ok=True)
         git("clone", "-q", str(self.origin), str(self.repo))
 
-    def run_backup(self, code=0):
+    def run_backup(self, code=0, **overrides):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("RA_MEMORY", "GIT_"))}
         env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                    RA_TRACES=str(self.home / "traces"), RA_TRACE_ID="t_12345678")
-        p = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        env.update(overrides)
+        p = subprocess.run(["bash", str(self.script)], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, code, p.stderr)
         return p.stderr
 
@@ -80,7 +101,78 @@ class MemoryBackup(unittest.TestCase):
         self.assertIn("remote not set up", err)
         self.assertIn("skipped: remote not set up", self.status.read_text())
         # The README is still created in the live folder.
-        self.assertTrue((self.mem / "README.md").exists())
+        readme = (self.mem / "README.md").read_text()
+        self.assertIn("where the owner specifies", readme)
+        self.assertNotIn("vault", readme)
+
+    def set_vault(self, path, enabled=True):
+        self.policy.write_text(json.dumps({"vault": {
+            "enabled": enabled, "repo": "owner/personal-notes", "clone_path": str(path),
+        }}))
+
+    def test_fresh_enabled_readme_and_generated_guidance_removed_on_disable(self):
+        self.setup_remote()
+        self.set_vault(self.home / "notes")
+        self.run_backup()
+        readme = self.mem / "README.md"
+        self.assertIn(f"`personal-notes` notes vault at `{self.home / 'notes'}`", readme.read_text())
+        self.policy.write_text('{"vault": {"enabled": false}}')
+        self.run_backup()
+        self.assertNotIn("vault", readme.read_text())
+        self.assertEqual(git("--git-dir", str(self.origin), "show", "main:README.md"), readme.read_text().strip())
+
+    def test_legacy_readme_refreshes_generated_paragraph_and_keeps_owner_edits(self):
+        self.setup_remote()
+        readme = self.mem / "README.md"
+        legacy = (
+            b"It is **not** the owner's personal knowledge base. Diaries, learning notes, reflections, experiences and\n"
+            b"reading notes belong in the owner's separate notes vault (the `personal-notes` Obsidian repo). Memory holds\n"
+            b"at most a short pointer to such a note, never the note itself."
+        )
+        original = b"# M\xe9moire\n\n" + legacy + b"\n\nOwner edits: caf\xe9.\n"
+        expected = (b"# M\xe9moire\n\n"
+                    b"Keep diaries, learning notes, reflections, experiences and reading notes where the owner "
+                    b"specifies.\nAgent memory holds at most a short pointer to each note.\n\nOwner edits: caf\xe9.\n")
+        readme.write_bytes(original)
+        subprocess.run(["python3", "-I", str(self.script.with_name("agent_memory.py")), str(self.mem)], check=True)
+        self.assertEqual(readme.read_bytes(), expected)
+
+        readme.write_bytes(original)
+        self.run_backup()
+        self.assertEqual(readme.read_bytes(), expected)
+        self.assertEqual((self.repo / "README.md").read_bytes(), expected)
+        self.assertIn("pushed", self.status.read_text())
+
+    def test_backup_refuses_vault_alias_before_git_or_rsync(self):
+        self.setup_remote()
+        vault = self.home / "notes"
+        self.repo.rename(vault)
+        alias = self.home / "alias"
+        alias.symlink_to(vault, target_is_directory=True)
+        self.set_vault(vault)
+        note = vault / "untracked.md"
+        note.write_text("Private notes\n")
+        blocked = self.home / "blocked"
+        blocked.mkdir()
+        for name in ("git", "rsync"):
+            command = blocked / name
+            command.write_text("#!/bin/sh\ntouch \"$HOME/ran-command\"\nexit 9\n")
+            command.chmod(0o755)
+        err = self.run_backup(1, RA_MEMORY_BACKUP_DIR=str(alias), PATH=f"{blocked}:{os.environ['PATH']}")
+        self.assertIn("backup destination is the configured", err)
+        self.assertFalse((self.home / "ran-command").exists())
+        self.assertEqual(note.read_text(), "Private notes\n")
+        event, = self.actions()
+        self.assertEqual((event["action"], event["outcome"], event["reason"], event["meta"]),
+                         ("memory_backup.prepare", "refused", "vault_destination", {}))
+
+    def test_backup_refuses_another_clone_with_vault_push_remote(self):
+        self.setup_remote()
+        self.set_vault(self.home / "notes", enabled=False)
+        git("remote", "set-url", "--push", "origin", "git@github.com:Owner/Personal-Notes.git", cwd=self.repo)
+        self.assertIn("backup destination is the configured", self.run_backup(1))
+        self.assertEqual(self.origin_log(), ["Initial commit"])
+        self.assertFalse((self.repo / "a.md").exists())
 
     def test_first_sync_commits_and_pushes(self):
         self.setup_remote()
@@ -98,9 +190,10 @@ class MemoryBackup(unittest.TestCase):
         self.assertIn("pushed", self.status.read_text())
         # The live folder is not a git tree.
         self.assertFalse((self.mem / ".git").exists())
-        commit, push = self.actions()
-        self.assertEqual([(e["action"], e["outcome"]) for e in (commit, push)],
-                         [("memory_backup.commit", "ok"), ("memory_backup.push", "ok")])
+        readme, commit, push = self.actions()
+        self.assertEqual([(e["action"], e["outcome"]) for e in (readme, commit, push)],
+                         [("memory_backup.readme", "ok"), ("memory_backup.commit", "ok"), ("memory_backup.push", "ok")])
+        self.assertEqual(readme["trace_id"], commit["trace_id"])
         self.assertEqual(commit["trace_id"], push["trace_id"])
         self.assertNotIn(commit["trace_id"], (None, "t_12345678"))
         self.assertTrue(all(e["meta"] == {} for e in (commit, push)))
@@ -120,7 +213,7 @@ class MemoryBackup(unittest.TestCase):
         self.assertRegex(self.origin_log()[0], r": 3 changed$")
         self.assertNotIn("INSTRUCTIONS.md", self.origin_files())
 
-    def test_readme_never_overwritten(self):
+    def test_custom_readme_preserved(self):
         (self.mem / "README.md").write_text("mine\n")
         self.run_backup()
         self.assertEqual((self.mem / "README.md").read_text(), "mine\n")
@@ -200,7 +293,7 @@ class MemoryBackup(unittest.TestCase):
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
         self.run_backup(1)
-        event, = self.actions()
+        _, event = self.actions()
         self.assertEqual((event["action"], event["outcome"], event["reason"]),
                          ("memory_backup.commit", "error", "commit_failed"))
 
@@ -237,12 +330,13 @@ class ReadmeTemplate(unittest.TestCase):
         rules = (LIB / "prompts/agent-memory.md").read_text()
         self.assertEqual(block.search(readme).group(0), block.search(rules).group(0))
         self.assertNotIn("{MEMORY_DIR}", readme)
-        for word in ("INSTRUCTIONS.md", "MEMORY.md", "my-vault", "nightly"):
+        for word in ("INSTRUCTIONS.md", "MEMORY.md", "nightly"):
             self.assertIn(word, readme)
+        self.assertNotIn("vault", readme)
 
     def test_boundary_in_agent_rules(self):
         rules = (LIB / "prompts/agent-memory.md").read_text()
-        self.assertIn("my-vault", rules)
+        self.assertIn("{PERSONAL_NOTES}", rules)
         self.assertIn("nightly backup", rules)
         self.assertNotIn("or commit it to a repo.", rules)
 

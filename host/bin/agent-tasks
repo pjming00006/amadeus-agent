@@ -12,7 +12,7 @@ gets an FYI with a Cancel button.
   agent-tasks create --at '2026-12-01 20:30' --summary '...' --prompt '...' --chat 'Reminders'
   agent-tasks create --todo --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Call the dentist'
   agent-tasks create --schedule 'cron(0 9 ? * MON-FRI *)' --summary 'Weekdays 09:00' \
-                     --prompt 'Summarize new commits in ~/workspace/my-vault' [--until 2026-12-31] [--profile NAME_OR_ID]
+                     --prompt 'Summarize new commits in the project' [--until 2026-12-31] [--profile NAME_OR_ID]
   agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
   agent-tasks followup --at '2026-12-02 09:00' --reason '...' --prompt '...'
   agent-tasks list
