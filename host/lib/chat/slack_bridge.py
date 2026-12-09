@@ -321,7 +321,7 @@ def main(config_path=CONFIG, *, websocket=None):
     try:
         state = Path(os.environ["STATE_DIRECTORY"])
         os.environ["RA_TRACES"] = str(state / "traces")
-        slack = instance_switches.channels(instance_switches.load())["slack"]
+        slack = instance_switches.load_channels()["slack"]
         if slack is False:
             log("Slack is disabled on this install")
             action("start", "refused", trace_id, "channel_disabled")

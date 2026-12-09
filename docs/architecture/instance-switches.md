@@ -9,6 +9,7 @@ The file is a JSON object. The optional `channels` object accepts `telegram` and
 Each optional switch takes the JSON boolean `true` or `false`. Unknown keys, duplicate keys,
 wrong types and unsafe file permissions make validation fail. Keep credentials in the
 sources described in each setup guide.
+Channel-only readers such as the Slack bridge skip the retained vault identity.
 Agent profiles and routing still use their existing configuration.
 
 The optional `mcp.enabled` array lists the shared MCP servers this host can use. Use server
