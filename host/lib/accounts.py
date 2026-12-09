@@ -219,7 +219,12 @@ def sandbox_settings():
     return host_config.settings(host_config.load(os.environ.get("RA_CONFIG")))
 
 
+def read_only(readonly=False):
+    return readonly or os.environ.get("RA_READONLY") == "1"
+
+
 def codex_sandbox(provider, sandbox=None, *, readonly=False):
+    readonly = read_only(readonly)
     settings = sandbox_settings() if provider in agent_profiles.CODEX_AGENTS and not (sandbox or readonly) else {}
     return agent_profiles.effective_sandbox(provider, sandbox, settings, readonly=readonly)
 

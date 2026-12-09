@@ -141,7 +141,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
         saved = self.rt.load_profiles()
         self.assertEqual(saved[id_].name, "new-name")
         self.assertNotIn(Ref(id_), agent_profiles.registry(saved, destinations))
-        self.assertIn(id_, named_profiles.route_status(saved, state)[-1])
+        self.assertIn(id_, named_profiles.route_status(saved, state, named_profiles.registry(saved))[-1])
         self.assertEqual(state["rules"]["task"]["ref"], id_)
         with self.assertRaises(Refused):
             named_profiles.launch_args(saved, replace(PRO, ref=Ref(id_)))
@@ -260,12 +260,29 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertEqual(dest.review_model, "gpt-review")
             self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access", self.run_it("profiles")[1])
             self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access",
-                          named_profiles.route_status(profiles, self.rt.load_rules()))
+                          named_profiles.route_status(profiles, self.rt.load_rules(), named_profiles.registry(profiles)))
             self.set_profile("sandbox", id_, "--clear")
             cleared = self.rt.load_profiles()[id_]
             self.assertIsNone(cleared.sandbox)
             self.assertEqual(cleared.review_model, "gpt-review")
             self.assertIn(f"work-dev · {id_} · Sandbox: read-only", self.run_it("profiles")[1])
+
+    def test_clear_requires_fresh_preview_when_the_inherited_sandbox_changes(self):
+        profile_id = "codex-alt"
+        self.set_profile("sandbox", profile_id, "workspace-write")
+        settings = {"codex_chat_sandbox": "workspace-write"}
+        with mock.patch.object(self.rt, "profile_host_settings", return_value=settings):
+            self.assertEqual(self.run_it("profiles", "propose", "sandbox", profile_id, "--clear")[0], 0)
+            self.assertIn("New: codex-alt · Sandbox: workspace-write (default)", self.shown[-1]["text"])
+            [tap] = self.tap()
+            settings["codex_chat_sandbox"] = "danger-full-access"
+            code, result = self.apply(tap["routes_approval"])
+            self.assertEqual(code, 3)
+            self.assertIn("Ask for a new preview.", result["text"])
+            self.assertEqual(self.rt.load_profiles()[profile_id].sandbox, "workspace-write")
+            self.set_profile("sandbox", profile_id, "--clear")
+            self.assertIn("New: codex-alt · Sandbox: danger-full-access (default)", self.shown[-1]["text"])
+            self.assertIsNone(self.rt.load_profiles()[profile_id].sandbox)
 
     def test_custom_and_builtin_sandbox_validation(self):
         for source, level in (("claude-alt", "danger-full-access"), ("codex-alt", "read-only"),

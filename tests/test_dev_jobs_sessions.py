@@ -9,6 +9,7 @@
 - the rules prompts (dev, review, chats/tasks) say not to hand work to other agent CLIs
 """
 
+from dataclasses import replace
 import json
 import os
 import pathlib
@@ -155,16 +156,19 @@ class FirstRouteTest(JobHarness):
         runner.base_dev_rules = "rules"
         proc = mock.Mock(returncode=0)
         proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
-        with mock.patch.object(dev_job_routing.route_dispatch.named_profiles, "load", return_value={profile.id: profile}), \
+        catalog = {profile.id: profile}
+        with mock.patch.object(dev_job_routing.named_profiles, "load", return_value=catalog), \
                 mock.patch.object(dev_jobs.accounts, "logged_in", return_value=True), \
                 mock.patch.object(dev_job_routing.usage_limits, "live_limit", return_value=None), \
                 mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
                 mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
-            for role in ("dev", "review", "review", "sync", "sync"):
+            for role in ("dev", "review", "sync", "dev"):
+                if role == "sync":
+                    catalog[profile.id] = replace(profile, sandbox="workspace-write", alias="gpt-new")
                 readonly = role == "review"
                 runner.phase = (role, 1)
                 self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules", readonly), ("s", "done"))
-                sandbox = "read-only" if readonly else profile.sandbox
+                sandbox = "read-only" if readonly else catalog[profile.id].sandbox
                 self.assertEqual(start.call_args.args[:2], ("codex", "alt"))
                 self.assertEqual(start.call_args.args[3]["RA_MODEL"], profile.alias)
                 self.assertEqual(start.call_args.args[3]["RA_REVIEW_MODEL"], profile.review_model if readonly else None)
@@ -176,6 +180,31 @@ class FirstRouteTest(JobHarness):
         card = dev_jobs.dev_job_cards.describe(job, verbose=True)
         self.assertIn("Dev model: gpt-test-mini", card)
         self.assertIn("Review model: gpt-review", card)
+
+    def test_inherited_readonly_applies_to_an_ordinary_dev_turn_and_its_traces(self):
+        profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-full", "codex", "alt", None, {},
+                                         sandbox="danger-full-access")
+        job = {"id": "abcdef", "agent": "codex", "account": "alt", "route_id": profile.id, "task": "Change",
+               "trace_id": "t_0123456789abcdef"}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        runner.base_dev_rules = "rules"
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
+        with mock.patch.dict(os.environ, {"RA_READONLY": "1"}), \
+                mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
+                mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)), \
+                mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
+                mock.patch.object(dev_jobs.tracing, "write_turn") as trace, \
+                mock.patch.object(dev_jobs.tracing, "write_action") as action:
+            self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules"), ("s", "done"))
+
+        env = start.call_args.args[3]
+        self.assertEqual((env["RA_READONLY"], env["RA_CODEX_SANDBOX"]), ("1", "read-only"))
+        self.assertEqual(trace.call_args.kwargs["role"], "dev")
+        self.assertEqual(trace.call_args.kwargs["sandbox"], "read-only")
+        self.assertEqual([(call.args[2], call.kwargs["sandbox"]) for call in action.call_args_list
+                          if call.args[1] == "route.resolve"], [("started", "read-only"), ("ok", "read-only")])
 
     def test_refused_review_model_fails_even_if_review_is_the_first_turn(self):
         job = {"id": "abcdef", "agent": "claude", "account": "alt", "route_id": "claude-alt",

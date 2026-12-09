@@ -379,13 +379,14 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         if cancelled(self.job["id"]):
             raise Cancelled()
 
-    def attempt(self, session, text, workdir, rules, readonly):
+    def attempt(self, session, text, workdir, rules, readonly, sandbox):
         """One provider_chat turn in workdir; returns (session_id, text). Killable by cancel/timeout.
         Every turn of a job shares the job's trace id (RA_TRACE_ID) and writes one turn trace event."""
         self.check_cancel()
         job = self.job
         ensure_job_trace(job)
         started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None,
+                                           "sandbox": sandbox,
                                            "requested_model": self.review_model if readonly else self.model}
         try:
             sid, reply = self._agent_turn(session, text, workdir, rules, readonly, state)
@@ -401,7 +402,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                                account=self.account, role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000),
-                               requested_model=state["requested_model"], sandbox=state.get("sandbox"))
+                               requested_model=state["requested_model"], sandbox=sandbox)
             if state["outcome"] == "ok" and (model := metrics.get("model") or state["requested_model"]):
                 field = "run_review_model" if readonly else "run_dev_model"
                 if job.get(field) != model:
@@ -433,16 +434,14 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent
-        sandbox = accounts.codex_sandbox(agent, self.sandbox, readonly=readonly)
-        state["sandbox"] = sandbox
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
         extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
-                     RA_READONLY="1" if readonly else "", RA_REPLY_TEXTS="1" if readonly else "",
+                     RA_READONLY="1" if accounts.read_only(readonly) else "", RA_REPLY_TEXTS="1" if readonly else "",
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
         extra.update(RA_ORDERED_ROUTE="1" if self.ordered_start else None,
                      RA_UNATTENDED_ROUTE="1" if self.ordered_start else None,
-                     RA_CODEX_SANDBOX=sandbox,
+                     RA_CODEX_SANDBOX=state["sandbox"],
                      RA_MODEL=self.model, RA_REVIEW_MODEL=self.review_model if readonly else None)
         self.last_texts = []
         try:

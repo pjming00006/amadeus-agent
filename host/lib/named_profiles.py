@@ -20,12 +20,19 @@ def load():
     return agent_profiles.load(Path(job_routes.ROUTES_FILE).parent, validate, owner=job_routes.OWNER_UID)
 
 
-def route_status(profiles, state):
-    """Compact /routes status. Retired destinations stay visible where referenced."""
-    if not profiles:
-        return []
-    lines = [f"Saved profiles: {sum(not p.retired for p in profiles.values())}"]
+def route_status(profiles, state, catalog):
+    """Show built-in sandbox levels and saved profiles, including referenced retired profiles."""
     settings = accounts.sandbox_settings()
+    lines = []
+    for dest in catalog.values():
+        if dest.ref.id in profiles or dest.agent not in agent_profiles.CODEX_AGENTS:
+            continue
+        label = f"{dest.label} · {dest.ref.id}" if dest.label != dest.ref.id else dest.ref.id
+        lines.append(label + agent_profiles.sandbox_label(dest.agent, dest.sandbox, settings))
+    if lines:
+        lines.insert(0, "Built-in chat profiles")
+    if profiles:
+        lines.append(f"Saved profiles: {sum(not p.retired for p in profiles.values())}")
     for profile in profiles.values():
         refs = agent_profiles.route_references(state, profile.id)
         if profile.retired and refs:
