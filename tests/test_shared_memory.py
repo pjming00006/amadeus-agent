@@ -4,16 +4,21 @@ temporary HOME) and host/lib/agent_memory.py (the section non-native providers g
 Run: make test   (or: python -m unittest discover -s tests)
 """
 
+import contextlib
+import io
 import json
 import os
 import pathlib
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from support import LIB
 import agent_memory  # noqa: E402
+from ra_common import instance_switches  # noqa: E402
 
 SCRIPT = LIB / "shared-memory.sh"
 
@@ -33,10 +38,10 @@ class SharedMemoryScript(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_script(self):
+    def run_script(self, *args):
         env = {k: v for k, v in os.environ.items() if k != "RA_MEMORY_DIR"}
         env["HOME"] = str(self.home)
-        p = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        p = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stderr
 
@@ -140,6 +145,51 @@ class SharedMemoryScript(unittest.TestCase):
         self.assertEqual((self.mem / "INSTRUCTIONS.md").read_text(), "shared\n")
 
 
+    def test_disable_and_reenable_with_standalone_work_settings(self):
+        native = self.projects / "old/memory"
+        write(native / "note.md", "Keep this")
+        claude = self.home / ".claude"
+        write(claude / "settings.json", '{"theme":"dark"}')
+        write(claude / "CLAUDE.md", "Shared instructions")
+        self.run_script()
+        work = self.home / ".claude-alt"
+        write(work / "settings.json", json.dumps({"autoMemoryDirectory": str(self.mem), "theme": "light"}))
+        (work / "CLAUDE.md").symlink_to(claude / "CLAUDE.md")
+        codex_work = self.home / ".codex-alt/AGENTS.md"
+        write(codex_work, "Separate instructions")
+        self.run_script("disabled")
+        self.run_script("disabled")
+        for provider, theme in ((claude, "dark"), (work, "light")):
+            self.assertEqual(json.loads((provider / "settings.json").read_text()), {"theme": theme})
+            self.assertFalse((provider / "CLAUDE.md").is_symlink())
+        self.assertFalse(native.is_symlink())
+        self.assertFalse((self.home / ".codex/AGENTS.md").is_symlink())
+        self.assertEqual(codex_work.read_text(), "Separate instructions")
+        self.assertEqual((self.mem / "note.md").read_text(), "Keep this")
+        self.assertEqual((self.mem / "INSTRUCTIONS.md").read_text(), "Shared instructions")
+        self.run_script("enabled")
+        for provider, theme in ((claude, "dark"), (work, "light")):
+            self.assertEqual(json.loads((provider / "settings.json").read_text()),
+                             {"theme": theme, "autoMemoryDirectory": str(self.mem)})
+
+    def test_disable_and_reenable_with_linked_work_settings(self):
+        self.run_script("enabled")
+        personal = self.home / ".claude/settings.json"
+        work = self.home / ".claude-alt/settings.json"
+        work.parent.mkdir()
+        work.symlink_to(main)
+        self.run_script("disabled")
+        self.assertEqual(json.loads(work.read_text()), {})
+        self.run_script("enabled")
+        self.assertTrue(work.is_symlink())
+        self.assertEqual(json.loads(work.read_text()), {"autoMemoryDirectory": str(self.mem)})
+
+    def test_fresh_disabled_install_does_not_create_shared_memory(self):
+        self.run_script("disabled")
+        self.assertFalse(self.mem.exists())
+        self.assertFalse((self.home / ".claude").exists())
+
+
 class MemorySection(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -176,6 +226,36 @@ class MemorySection(unittest.TestCase):
 
     def test_unknown_provider_gets_section(self):
         self.assertIn("# Memory", agent_memory.memory_section("nonexistent"))
+
+    def test_export_includes_hidden_files_and_links_and_is_private(self):
+        source = pathlib.Path(self.tmp.name)
+        write(source / "MEMORY.md", "Index")
+        write(source / ".migration/old.md", "Old file")
+        write(source / "unfiltered.tmp", "Temporary file")
+        (source / "link").symlink_to("unfiltered.tmp")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            instance_switches, "load", return_value={"memory": {"enabled": True, "backup": False}}
+        ):
+            dest = pathlib.Path(directory)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(agent_memory.export_memory(dest), 0)
+            archive, = dest.iterdir()
+            self.assertRegex(archive.name, r"^agent-memory-\d{4}-\d{2}-\d{2}_\d{6}\.tar\.gz$")
+            self.assertIn(str(archive), stdout.getvalue())
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+            with tarfile.open(archive) as tar:
+                self.assertEqual(tar.extractfile(f"{source.name}/.migration/old.md").read(), b"Old file")
+                self.assertEqual(tar.extractfile(f"{source.name}/unfiltered.tmp").read(), b"Temporary file")
+                self.assertEqual(tar.getmember(f"{source.name}/link").linkname, "unfiltered.tmp")
+
+    def test_export_refuses_disabled_memory(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            instance_switches, "load", return_value={"memory": {"enabled": False}}
+        ):
+            dest = pathlib.Path(directory)
+            self.assertEqual(agent_memory.export_memory(dest), 3)
+            self.assertEqual(list(dest.iterdir()), [])
 
 
 if __name__ == "__main__":

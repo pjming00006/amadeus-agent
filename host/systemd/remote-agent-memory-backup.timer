@@ -4,7 +4,7 @@ Description=Nightly git backup of the shared agent memory
 [Timer]
 # End of the owner's day. Persistent: a run missed while the host was stopped (idle auto-stop)
 # runs right after the next boot.
-OnCalendar=*-*-* 23:30:00 America/Los_Angeles
+OnCalendar=*-*-* 23:30:00@MEMORY_TIMEZONE@
 Persistent=true
 
 [Install]

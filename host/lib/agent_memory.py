@@ -12,11 +12,13 @@ each turn, appended to RA_INSTRUCTIONS by the Telegram bridge and dev jobs (the 
 lib/prompts/agent-memory-lean.md, no index; lib/prompt_profile.py).
 """
 
+from datetime import datetime
 import os
 import pathlib
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -102,11 +104,15 @@ def memory_section(agent, profile=None):
     lean prompt profile (lib/prompt_profile.py) gets the short rules without the index (it reads MEMORY.md)."""
     if native_memory(agent):
         return ""
-    import prompt_profile  # same directory; imported here: host_config isn't needed for native agents
     from host_config import instance_policy
 
     switches = instance_policy()
-    vault = switches.vault(switches.load())
+    policy = switches.load()
+    if not switches.memory(policy)["enabled"]:
+        return ""
+    import prompt_profile
+
+    vault = switches.vault(policy)
     lean = (profile or prompt_profile.profile(agent)) == "lean"
     try:
         template = (prompt_profile.MEMORY["lean"] if lean else TEMPLATE).read_text()
@@ -142,7 +148,13 @@ def prepare_memory(folder, backup=None):
     switches = instance_policy()
     tool = "memory-backup" if backup is not None else "agentctl"
     try:
-        vault = switches.vault(switches.load())
+        policy = switches.load()
+        memory = switches.memory(policy)
+        if not memory["enabled"] or (backup is not None and not memory["backup"]):
+            tracing.write_action(tool, "memory_backup.prepare", "refused", "memory_disabled")
+            print(f"{tool}: refused: shared memory or its backup is disabled on this install", file=sys.stderr)
+            return 3
+        vault = switches.vault(policy)
         if "clone_path" in vault and switches.paths_overlap(folder, vault["clone_path"]):
             tracing.write_action(tool, "memory_backup.prepare", "refused", "vault_source")
             print(f"{tool}: refused: the memory folder overlaps the configured personal knowledge vault",
@@ -153,6 +165,12 @@ def prepare_memory(folder, backup=None):
             print(f"{tool}: refused: the backup destination is the configured personal knowledge vault",
                   file=sys.stderr)
             return 3
+        if backup is not None:
+            if switches.paths_overlap(folder, backup):
+                raise ValueError("The backup checkout overlaps the shared memory folder")
+            if "repo" in memory:
+                check_backup_clone(backup, memory["repo"])
+                check_backup_privacy(memory["repo"])
         if reconcile_readme(folder, vault):
             tracing.write_action(tool, "memory_backup.readme", "ok")
     except (OSError, ValueError, RuntimeError) as exc:
@@ -162,8 +180,78 @@ def prepare_memory(folder, backup=None):
     return 0
 
 
-if __name__ == "__main__":
-    import sys
+def check_backup_clone(backup, repo):
+    if backup.resolve() != backup:
+        raise ValueError("The memory backup checkout path must not traverse symlinks")
+    git_dir = backup / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        raise ValueError(f"Clone memory.repo with a write deploy key at {backup}")
+    for flags in ([], ["--push"]):
+        result = subprocess.run(["git", "remote", "get-url", "--all", *flags, "origin"], cwd=backup,
+                                capture_output=True, text=True, check=False)
+        if result.returncode or result.stdout.lower().splitlines() != [f"git@github.com:{repo.lower()}.git"]:
+            raise ValueError("The backup checkout must fetch from and push only to memory.repo")
 
+
+def check_backup_privacy(repo):
+    from host_config import env_file_defaults
+
+    # The service and sudo install check may lack the host name and AWS region.
+    env_file_defaults()
+    from devjobs.github_auth import GitHubAuth, github_request
+
+    try:
+        token = GitHubAuth(repo, note=lambda _: None).token()
+        metadata = github_request("GET", f"/repos/{repo}", token) if token else None
+    except Exception:  # noqa: BLE001  (SSM, GitHub API, network, or credential error)
+        metadata = None
+    if not isinstance(metadata, dict) or str(metadata.get("full_name", "")).lower() != repo.lower():
+        raise ValueError("Could not verify memory.repo visibility. Give the host GitHub credential read access "
+                         "to the repository metadata and check the connection")
+    if metadata.get("visibility") != "private" or metadata.get("private") is not True:
+        raise ValueError("memory.repo must be a private GitHub repository")
+
+
+def export_memory(destination):
+    """Write a private archive and publish its name only after tar succeeds."""
+    from host_config import instance_policy
+    from zoneinfo import ZoneInfo
+
+    switches = instance_policy()
+    try:
+        memory = switches.memory(switches.load())
+        if not memory["enabled"]:
+            print("agentctl: refused: shared memory is disabled on this install", file=sys.stderr)
+            return 3
+        source = memory_dir().resolve(strict=True)
+        if not source.is_dir() or source == source.parent:
+            raise ValueError("The shared memory path must be a directory")
+        destination = destination.resolve(strict=True)
+        if destination.is_relative_to(source):
+            raise ValueError("Choose an export directory outside shared memory")
+        timezone = ZoneInfo(memory["timezone"]) if "timezone" in memory else None
+        stamp = datetime.now(timezone).strftime("%Y-%m-%d_%H%M%S")
+        archive = destination / f"agent-memory-{stamp}.tar.gz"
+        with tempfile.NamedTemporaryFile(dir=destination) as output:
+            env = os.environ.copy()
+            env.pop("TAR_OPTIONS", None)
+            result = subprocess.run(
+                ["tar", "-czf", "-", "-C", str(source.parent), "--", source.name],
+                stdout=output, stderr=subprocess.PIPE, text=True, env=env, check=False,
+            )
+            # Tar can report skipped entries, such as sockets, with a successful exit code.
+            if result.returncode or result.stderr:
+                raise ValueError(result.stderr.strip() or "Could not archive shared memory")
+            os.link(output.name, archive)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"agentctl: error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Exported shared memory to {archive}")
+    return 0
+
+
+if __name__ == "__main__":
     sys.path.insert(0, str(TEMPLATE.parent.parent))
+    if sys.argv[1:2] == ["export"]:
+        sys.exit(export_memory(pathlib.Path(sys.argv[2])))
     sys.exit(prepare_memory(*(pathlib.Path(arg) for arg in sys.argv[1:])))

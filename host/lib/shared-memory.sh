@@ -2,7 +2,7 @@
 # shared-memory.sh: one memory folder and one instructions file for every agent on the host.
 # Run by `agentctl install` as the agent user; idempotent. Steps:
 #   1. create ~/agent-memory (with an empty MEMORY.md index) and set Claude Code's
-#      autoMemoryDirectory to it in ~/.claude/settings.json (other keys kept);
+#      autoMemoryDirectory to it in Claude's settings (other keys kept);
 #   2. migrate every ~/.claude/projects/*/memory/ into it: files move over, identical
 #      duplicates are dropped, name clashes with different content are kept under a new
 #      name (logged), MEMORY.md lines are merged without duplicates; each emptied old dir
@@ -19,27 +19,64 @@ INSTR=$MEM/INSTRUCTIONS.md
 
 log() { printf '[shared-memory] %s\n' "$*" >&2; }
 
+# Remove the wiring created by this script while preserving the shared files and
+# unrelated provider settings. Alt accounts may have their own settings files.
+if [ "${1:-}" = disabled ]; then
+  shared=$(realpath -m -- "$MEM")
+  shopt -s nullglob
+  for settings in "$HOME"/.claude{,-work}/settings.json; do
+    [ -s "$settings" ] || continue
+    settings=$(realpath -- "$settings")
+    current=$(jq -r 'if type == "object" then .autoMemoryDirectory // empty else error("Expected a JSON object") end' "$settings")
+    if [[ "$current" = \~/* ]]; then current=$HOME/${current:2}; fi
+    if [[ "$current" = /* ]]; then
+      current=$(realpath -m -- "$current")
+      if [[ "$current" = "$shared" || "$current" = "$shared/"* ]]; then
+        tmp=$(mktemp "$settings.XXXXXX")
+        jq 'del(.autoMemoryDirectory)' "$settings" >"$tmp"
+        chmod --reference="$settings" "$tmp"
+        mv -- "$tmp" "$settings"
+      fi
+    fi
+  done
+  for link in "$HOME"/.claude{-work,}/CLAUDE.md "$HOME"/.codex{-work,}/AGENTS.md \
+              "$HOME"/.claude{,-work}/projects/*/memory; do
+    if [ -L "$link" ]; then
+      current=$(realpath -m -- "$link")
+      if [[ "$current" = "$shared" || "$current" = "$shared/"* ]]; then rm -- "$link"; fi
+    fi
+  done
+  exit 0
+fi
+
 # --- 1. folder + Claude setting ------------------------------------------------
 mkdir -p "$MEM"
 chmod 700 "$MEM"
 [ -e "$INDEX" ] || : >"$INDEX"
 
 mkdir -p "$HOME/.claude"
-settings=$HOME/.claude/settings.json
-if [ ! -s "$settings" ]; then
-  echo '{}' >"$settings"
+personal_settings=$HOME/.claude/settings.json
+settings_files=("$personal_settings")
+work_settings=$HOME/.claude-alt/settings.json
+if [ "${1:-}" = enabled ] && [ -f "$work_settings" ] && ! [ "$work_settings" -ef "$personal_settings" ]; then
+  settings_files+=("$work_settings")
 fi
-if jq -e 'type == "object"' "$settings" >/dev/null 2>&1; then
-  if [ "$(jq -r '.autoMemoryDirectory // empty' "$settings")" != "$MEM" ]; then
+for settings in "${settings_files[@]}"; do
+  if [ "${1:-}" = enabled ]; then settings=$(realpath -m -- "$settings"); fi
+  if [ ! -s "$settings" ]; then
+    echo '{}' >"$settings"
+  fi
+  if ! jq -e 'type == "object"' "$settings" >/dev/null 2>&1; then
+    log "warning: $settings is not a JSON object; left alone (set autoMemoryDirectory=$MEM by hand)"
+    if [ "${1:-}" = enabled ]; then exit 1; fi
+  elif [ "$(jq -r '.autoMemoryDirectory // empty' "$settings")" != "$MEM" ]; then
     tmp=$(mktemp "$settings.XXXXXX")
     jq --arg d "$MEM" '.autoMemoryDirectory = $d' "$settings" >"$tmp"
     chmod --reference="$settings" "$tmp" 2>/dev/null || true
     mv "$tmp" "$settings"
     log "Claude autoMemoryDirectory set to $MEM"
   fi
-else
-  log "warning: $settings is not a JSON object; left alone (set autoMemoryDirectory=$MEM by hand)"
-fi
+done
 
 # --- 2. migrate per-project Claude memory --------------------------------------
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PATH = Path("/etc/remote-agent/instance.json")
@@ -17,7 +18,9 @@ SCHEMA = {
     "channels": {"telegram": bool, "slack": bool},
     "mcp": {"enabled": list},
     "vault": {"enabled": bool, "repo": str, "clone_path": str},
+    "memory": {"enabled": bool, "backup": bool, "repo": str, "timezone": str},
 }
+LEGACY_MEMORY_TIMEZONE = "America/Los_Angeles"
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 HOST_ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "mcp/servers").is_dir() else Path("/opt/remote-agent")
 
@@ -83,6 +86,8 @@ def load(root=HOST_ROOT):
         _validate(data or {}, SCHEMA)
         if data is not None and "vault" in data:
             _validate_vault(data["vault"])
+        if data is not None and "memory" in data:
+            _validate_memory(data["memory"])
         if data is not None and "mcp" in data:
             if "enabled" not in data["mcp"]:
                 raise SwitchError("mcp.enabled is required when mcp is present")
@@ -102,7 +107,52 @@ def load(root=HOST_ROOT):
         if "repo" in config and _identity(config) != saved:
             raise SwitchError(f"vault.repo and vault.clone_path must match the identity retained in {VAULT_IDENTITY}")
         data = {**(data or {}), "vault": {**saved, "enabled": config["enabled"]}}
+    backup_repo = memory(data).get("repo")
+    if backup_repo and backup_repo.lower() == config.get("repo", "").lower():
+        raise SwitchError("memory.repo must be separate from the personal knowledge vault")
+    if backup_repo and "clone_path" in config:
+        backup_path = MEMORY_PATH.parent / memory_backup_subdir(backup_repo)
+        if paths_overlap(backup_path, config["clone_path"]):
+            raise SwitchError("vault.clone_path overlaps the configured memory backup checkout")
     return data
+
+
+def _github_repo(repo):
+    return re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and not {".", ".."} & set(repo.split("/"))
+
+
+def _validate_memory(config):
+    if "enabled" not in config:
+        raise SwitchError("memory.enabled is required when memory is present")
+    if config.get("backup"):
+        if not config["enabled"]:
+            raise SwitchError("memory.backup requires memory.enabled")
+        if not _github_repo(config.get("repo", "")):
+            raise SwitchError("memory.repo must be a GitHub owner/name when memory.backup is true")
+    if "timezone" in config:
+        name = config["timezone"]
+        try:
+            if not re.fullmatch(r"[A-Za-z0-9_+/-]+", name):
+                raise ValueError
+            ZoneInfo(name)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise SwitchError("memory.timezone must be an IANA time zone") from None
+
+
+def memory(policy):
+    """Omitted memory keeps the legacy backup and schedule. Explicit memory opts into backup."""
+    configured = (policy or {}).get("memory")
+    if configured is None:
+        return {"enabled": True, "backup": True, "timezone": LEGACY_MEMORY_TIMEZONE}
+    effective = {"backup": False, **configured}
+    if not effective["backup"]:
+        effective.pop("repo", None)
+    return effective
+
+
+def memory_backup_subdir(repo):
+    """Dedicated checkout under the agent home, keyed by GitHub's case-insensitive owner/name."""
+    return f".local/state/remote-agent/memory-backups/{repo.lower()}"
 
 
 def _validate_vault(config, *, check_backup=True):
@@ -111,7 +161,7 @@ def _validate_vault(config, *, check_backup=True):
     if not config["enabled"] and config.keys() == {"enabled"}:
         return
     repo = config.get("repo", "")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or {".", ".."} & set(repo.split("/")):
+    if not _github_repo(repo):
         raise SwitchError("vault.repo must be a GitHub owner/name")
     path = config.get("clone_path", "")
     if (not re.fullmatch(r"/[A-Za-z0-9_. /-]+", path) or path != str(Path(path)) or path.startswith("//")

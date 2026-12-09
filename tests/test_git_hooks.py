@@ -280,7 +280,11 @@ class InstallTest(unittest.TestCase):
 class AgentctlTest(unittest.TestCase):
     def test_clone_installs_the_guard_before_allowing_the_repo(self):
         body = (ROOT / "host/bin/agentctl").read_text().split("cmd_clone() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertTrue(body.rstrip().endswith('install_pre_push "$1" "$dest" || return 1\n  github_repo_allow "$1"'))
+        self.assertTrue(body.rstrip().endswith(
+            'install_pre_push "$1" "$dest" || return 1\n'
+            '  [ "$memory_clone" = false ] || return 0\n'
+            '  github_repo_allow "$1"'
+        ))
         install = (ROOT / "host/bin/agentctl").read_text().split("cmd_install() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("\n  ensure_git_hooks || return 1\n", install)
 
