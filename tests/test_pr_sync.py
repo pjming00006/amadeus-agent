@@ -440,6 +440,20 @@ class TapTest(GitCase):
         self.assertEqual([(e["outcome"], e["reason"]) for e in trace_events("pr_sync.sync")],
                          [("ok", None), ("refused", "out_of_date")])
 
+    def test_sync_tap_keeps_the_profile_that_ran_the_pr_job(self):
+        card = self.card()
+        earlier = dev_jobs.load_job("old076")
+        profile_id = "p-" + "1" * 24
+        earlier.update(route_id="codex-alt", run_profile_id=profile_id)
+        dev_jobs.save_job(earlier)
+        target = types.SimpleNamespace(agent="claude", binding="main")
+        with mock.patch.object(pr_sync.named_profiles, "resolve_pin", return_value=target) as resolve:
+            self.assertTrue(self.tap(f"{card}:76").startswith("🛠 Sync job queued"))
+        resolve.assert_called_once_with(profile_id)
+        (job,) = self.queued()
+        self.assertEqual((job["agent"], job["account"]), ("claude", "main"))
+        self.assertEqual((job["route_id"], job["route_mode"]), (profile_id, "none"))
+
     def test_sync_all_and_old_cards_are_out_of_date(self):
         card = self.card()
         self.assertIn("Reason: Sync All is gone", self.tap(f"{card}:all"))

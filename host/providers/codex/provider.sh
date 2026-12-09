@@ -217,9 +217,9 @@ provider_probe_model() {
 
 provider_chat() {
   local effort=() model
-  model=$(setting codex_model "")
-  if [ "${RA_READONLY:-}" != 1 ] && [ -n "${RA_MODEL:-}" ]; then
-    model=$RA_MODEL
+  model=${RA_MODEL:-$(setting codex_model "")}
+  if [ "${RA_READONLY:-}" = 1 ]; then
+    model=${RA_REVIEW_MODEL:-$(setting codex_review_model "$model")}
   fi
   if [ "${RA_READONLY:-}" != 1 ]; then
     case "${RA_REASONING_EFFORT:-}" in
@@ -388,10 +388,12 @@ codex_parse() {
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}
       else . end
-    | if ($ENV.RA_MODEL // "") != "" and $ENV.RA_READONLY != "1" and
+    | if (if $ENV.RA_READONLY == "1" then $model != "" else ($ENV.RA_MODEL // "") != "" end) and
         $ENV.CODEX_TRACE_PROVIDER == null and ($error // "" | test($model_refusal; "i")) then
         del(.limited, .resets)
-        | . + {model_refused: true, error: "This account can\u0027t use model \($model). Change or retire the profile.",
+        | . + {model_refused: true, error: (if $ENV.RA_READONLY == "1" then
+                   "This account can\u0027t use review model \($model)."
+                 else "This account can\u0027t use model \($model). Change or retire the profile." end),
                session_id: null}
       else . end
     | if $ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
@@ -399,7 +401,7 @@ codex_parse() {
              (.type == "thread.started" or .type == "turn.started" or
               (.type == "error" and .message == $failure)) end)
       then
-        if .model_refused and ($failure | test($model_refusal; "i")) then
+        if .model_refused and $ENV.RA_READONLY != "1" and ($failure | test($model_refusal; "i")) then
             . + {safe_retry: "model_refused", unavailable: .error}
           elif ($failure | provider_status("429 Too Many Requests") or
               test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or

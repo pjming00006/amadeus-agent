@@ -134,8 +134,9 @@ stops replay.
 Dev jobs sign the profile pin and full candidate order at queue time. The worker walks that saved order
 through the dispatcher and checks each candidate's current registration, readiness and quota when starting
 the first turn. A job can advance after a verified
-refusal of that turn. The chosen runtime profile and model are used for subsequent dev rounds.
-Review turns use the existing reviewer settings.
+refusal of that turn. The chosen profile supplies the agent and account for every role.
+It can carry separate dev and [review model pins](../setup/dev-jobs.md#dev-jobs-background-dev--review-loop).
+A review model refusal fails the job.
 
 Chats store the profile ID with the session. The bridge maps legacy current and parked conversations to
 built-in IDs when it reads state. A rename changes the catalog label and preserves every reference.

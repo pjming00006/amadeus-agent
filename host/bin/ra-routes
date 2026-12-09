@@ -39,7 +39,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -130,8 +130,8 @@ KIND_WORDS = {"mail": "an email", "peer_mail": "a correspondent's email", "task"
 USAGE = ("usage: ra-routes list | propose KIND PROFILE [down|top|none] | propose chat down|top|none | propose KIND --reset | "
          "propose chain PROFILE …|empty|--reset | --approval < TOKEN | "
          f"profiles [propose …] (KIND: {', '.join(routes.KINDS)})")
-PROFILE_USAGE = ("usage: ra-routes profiles [propose create PROFILE NAME [SETTINGS_JSON] [--model MODEL] | "
-                 "propose model PROFILE MODEL|--clear | "
+PROFILE_USAGE = ("usage: ra-routes profiles [propose create PROFILE NAME [SETTINGS_JSON] [--model MODEL] "
+                 "[--review-model MODEL] | propose model PROFILE MODEL|--clear | propose review-model PROFILE MODEL|--clear | "
                  "references ID | propose rename PROFILE NAME | propose settings PROFILE SETTINGS_JSON | propose retire PROFILE]")
 # The audit-log events that become activity (activity.from_audit): None for action = the line's own "action"
 # (set / reset).
@@ -437,15 +437,7 @@ def profile_list():
     return "\n".join(lines)
 
 
-def profile_model(target, value):
-    if target.agent not in agent_profiles.NATIVE_MODEL_AGENTS or target.account not in routes.ACCOUNTS:
-        raise Refused("Model pins are supported for Claude and Codex profiles.")
-    if value is not None and not agent_profiles.MODEL.fullmatch(value):
-        raise Refused("Use a model name of up to 96 letters, digits, dots, underscores or hyphens, starting with a letter or digit.")
-    return value
-
-
-def probe_profile_model(profile):
+def probe_profile_model(profile, model):
     """Run the deployed account helper with the agent UID and a clean environment."""
     trace("routes.profile.probe", agent=profile["agent"], account=profile["account"])
     user = pwd.getpwnam("agent")
@@ -458,25 +450,25 @@ def probe_profile_model(profile):
         env["RA_TRACE_ID"] = trace_id
     try:
         result = subprocess.run(
-            ["/usr/bin/python3", "-I", helper, "probe", profile["agent"], profile["account"], profile["alias"]],
+            ["/usr/bin/python3", "-I", helper, "probe", profile["agent"], profile["account"], model],
             user=user.pw_uid, group=user.pw_gid, extra_groups=[], cwd="/", env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25,
         )
     except (OSError, subprocess.TimeoutExpired):
         raise Failed("The model check could not finish. Try again.") from None
     if result.returncode == 3:
-        raise Refused(f"The {profile['agent']} {profile['account']} account can't use model {profile['alias']}.")
+        raise Refused(f"The {profile['agent']} {profile['account']} account can't use model {model}.")
     if result.returncode == 4:
         # Managed (Team/Enterprise) logins: no CLI flag keeps managed hooks off, so the check doesn't run.
         # The card says so and the launch-failure path reports a refused model later.
         return "skipped"
     if result.returncode:
-        raise Failed(f"Could not verify model {profile['alias']} for the {profile['agent']} {profile['account']} account. "
+        raise Failed(f"Could not verify model {model} for the {profile['agent']} {profile['account']} account. "
                      "Check the login and try again.")
     return "checked"
 
 
-def profile_change(op, args, model=None):
+def profile_change(op, args, model=None, review_model=None):
     """Build a before/after proposal under the root routing lock."""
     destinations, preferences = profile_modules()
     profiles = load_profiles()
@@ -491,8 +483,11 @@ def profile_change(op, args, model=None):
             name, *value = args[1:]
             defaults = parse_profile_defaults(value[0] if value else "{}", preferences)
             if model is not None:
-                target = replace(target, alias=profile_model(target, model))
-            after = agent_profiles.new_profile(agent_profiles.validate_name(name, profiles), target, defaults, profiles)
+                target = replace(target, alias=agent_profiles.validate_model(target.agent, target.account, model))
+            if review_model is not None:
+                agent_profiles.validate_model(target.agent, target.account, review_model)
+            after = agent_profiles.new_profile(agent_profiles.validate_name(name, profiles), target, defaults, profiles,
+                                               review_model=review_model)
             before, baseline = None, None
         else:
             if op == "rename":
@@ -500,8 +495,10 @@ def profile_change(op, args, model=None):
             else:
                 if not agent_profiles.PROFILE_ID.fullmatch(id_):
                     raise Refused("Built-in profiles support renaming. Create a profile to set execution defaults.")
-                if op == "model":
-                    changes = {"alias": profile_model(target, None if args[1] == "--clear" else args[1])}
+                if op in ("model", "review-model"):
+                    field = "alias" if op == "model" else "review_model"
+                    value = None if args[1] == "--clear" else args[1]
+                    changes = {field: agent_profiles.validate_model(target.agent, target.account, value)}
                 elif op == "settings":
                     changes = {"defaults": parse_profile_defaults(args[1], preferences)}
                 else:
@@ -511,8 +508,8 @@ def profile_change(op, args, model=None):
         raise Refused(str(e)) from None
     refs = retirement_references(after.id) if after.retired else []
     source = {"profile_source": f"{target.label} · {id_}" if target.label != id_ else id_} if op == "create" else {}
-    return {**source, "profile_id": after.id, "profile_before": asdict(before) if before else None,
-            "profile_after": asdict(after), "profile_was": profile_card(baseline) if baseline else "No profile",
+    return {**source, "profile_id": after.id, "profile_before": before.record() if before else None,
+            "profile_after": after.record(), "profile_was": profile_card(baseline) if baseline else "No profile",
             "profile_new": "Retired" if after.retired else profile_card(after),
             "profile_refs": refs[:12], "profile_ref_count": len(refs),
             "profile_ref_hash": approval.request_hash(refs)}
@@ -681,7 +678,7 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
-def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_request=None, model=None):
+def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_request=None, model=None, review_model=None):
     """Freeze a proposal and show it to the owner in Telegram. -> the request id."""
     trace("routes.propose", kind=kind if kind in (*routes.RULE_KINDS, "all", destinations.CHAIN, "profile") else None,
           op=op)
@@ -698,7 +695,7 @@ def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_reque
         if len(pending_requests()) >= MAX_PENDING:
             raise Refused(f"{MAX_PENDING} routing proposals are already waiting for the owner")
         if kind == "profile":
-            change = profile_change(op, profile_args, model)
+            change = profile_change(op, profile_args, model, review_model)
         else:
             state = load_rules()
             current = state["rules"].get(kind)
@@ -734,10 +731,16 @@ def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_reque
     trace("routes.propose", kind=kind, op=op, request_id=rid, **change)
     offered = False
     try:
-        if kind == "profile" and op in ("create", "model"):
+        if kind == "profile" and op in ("create", "model", "review-model"):
             after = meta["profile_after"]
-            if after["agent"] in agent_profiles.NATIVE_MODEL_AGENTS and after["alias"] and \
-                    probe_profile_model(after) == "skipped":
+            pins = []
+            if after["agent"] in agent_profiles.NATIVE_MODEL_AGENTS:
+                if op in ("create", "model"):
+                    pins.append(after["alias"])
+                if op in ("create", "review-model"):
+                    pins.append(after.get("review_model"))
+            checks = [probe_profile_model(after, pin) for pin in dict.fromkeys(pins) if pin]
+            if "skipped" in checks:
                 with lock():
                     meta["profile_model_check"] = "skipped"
                     h = approval.request_hash(meta)
@@ -930,13 +933,17 @@ def run(argv, stdin=None):
             refs = retirement_references(id_)
             print("\n".join([f"Profile: {id_}", f"References: {len(refs)}", *refs]))
             return 0
-        counts = {"create": (2, 3), "rename": (2,), "model": (2,), "settings": (2,), "retire": (1,)}
-        words, model = args[2:], None
-        if args[:2] == ["propose", "create"] and len(words) >= 4 and words[-2] == "--model":
-            model, words = words[-1], words[:-2]
+        counts = {"create": (2, 3), "rename": (2,), "model": (2,), "review-model": (2,), "settings": (2,), "retire": (1,)}
+        words, pins = args[2:], {}
+        if args[:2] == ["propose", "create"]:
+            while len(words) >= 4 and words[-2] in ("--model", "--review-model"):
+                field = words[-2][2:].replace("-", "_")
+                if field in pins:
+                    raise Refused(PROFILE_USAGE)
+                pins[field], words = words[-1], words[:-2]
         if len(args) < 2 or args[0] != "propose" or len(words) not in counts.get(args[1], ()):
             raise Refused(PROFILE_USAGE)
-        rid, meta = propose(args[1], "profile", "", "", int(time.time()), profile_args=words, model=model)
+        rid, meta = propose(args[1], "profile", "", "", int(time.time()), profile_args=words, **pins)
         print(f"Waiting for Approve in Telegram. Request {rid} · Profile {meta['profile_id']}")
         return 0
     if cmd == "propose" and len(args) >= 2:
