@@ -6,7 +6,7 @@
 # ~/agent-memory stays the live folder every agent reads and writes; it never becomes a git tree.
 # The backup is a separate clone, ~/workspace/remote-agent-memory (made by `sudo ra-repo` after the
 # owner's Create, with a write deploy key in core.sshCommand). Each run:
-#   1. creates README.md in the memory folder if absent (lib/prompts/agent-memory-readme.md; never overwritten);
+#   1. checks the backup destination and updates the generated notes guidance in the memory README;
 #   2. exits 0 with "remote not set up" when the clone doesn't exist yet;
 #   3. fast-forwards the clone to origin/main (fails, never forces, when they diverged);
 #   4. mirrors the memory folder into the clone (rsync --delete; .git, .gitignore and .migration/ kept
@@ -25,7 +25,6 @@ REPO=${RA_MEMORY_BACKUP_DIR:-$HOME/workspace/remote-agent-memory}
 STATE_DIR=$HOME/.local/state/remote-agent
 STATUS=$STATE_DIR/memory-backup.status
 RA_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-README_TEMPLATE=$RA_ROOT/lib/prompts/agent-memory-readme.md
 BRANCH=main
 TZ_NAME=America/Los_Angeles
 
@@ -44,24 +43,18 @@ finish() {
 
 g() { git -C "$REPO" "$@"; }
 
-backup_trace_id=
+backup_trace_id=$(python3 -I "$RA_ROOT/lib/tracing/tracing.py" new-id) || backup_trace_id=
 backup_action() {
-  if [ -z "$backup_trace_id" ]; then
-    backup_trace_id=$(python3 -I "$RA_ROOT/lib/tracing/tracing.py" new-id) || return 0
-  fi
   RA_TRACE_ID=$backup_trace_id python3 -I "$RA_ROOT/lib/tracing/tracing.py" action memory-backup "$@" || true
 }
 
 # Secret-looking content: private key blocks and well-known token formats. Deliberately simple.
 SECRET_RE='-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{33}'
 
-# --- 1. README in the live folder (created once, never overwritten) -------------
+# --- 1. check the destination and reconcile the README in the live folder ------
 [ -d "$MEM" ] || finish 1 error "memory folder $MEM missing"
-if [ ! -e "$MEM/README.md" ] && [ -f "$README_TEMPLATE" ]; then
-  cp -- "$README_TEMPLATE" "$MEM/README.md"
-  chmod 644 "$MEM/README.md"
-  log "created $MEM/README.md"
-fi
+RA_TRACE_ID=$backup_trace_id python3 -I "$RA_ROOT/lib/agent_memory.py" "$MEM" "$REPO" ||
+  finish 1 error "could not prepare the memory backup (see the service log)"
 
 # --- 2. the clone ---------------------------------------------------------------
 if [ ! -d "$REPO/.git" ] || ! g remote get-url origin >/dev/null 2>&1; then

@@ -71,36 +71,52 @@ def instance_policy():
 def switch_command(argv):
     """Print policy for agentctl, or check a unit's switch before systemd loads its credentials."""
     policy = instance_policy()
-    guard = argv[0] in ("channel-start", "mcp-start")
+    command = argv[0]
+    guard = command in ("channel-start", "mcp-start")
     name = argv[1] if guard else None
-    mcp = argv[0] == "mcp-start"
+    mcp = command == "mcp-start"
+    apply_vault = command in ("apply-vault-policy", "repo-policy")
     code, reason = 0, None
+    remembered = False
     try:
         configured = policy.load()
         channels = policy.channels(configured)
         allowed = policy.mcp_allowlist(configured)
+        vault = policy.vault(configured)
+        if apply_vault:
+            if os.geteuid() != 0:
+                raise policy.SwitchError("Applying vault policy requires root")
+            if command == "repo-policy" and not vault["enabled"] and vault.get("repo", "").lower() == argv[1].lower():
+                code, reason = 3, "vault_disabled"
+                print("agentctl: refused: the personal knowledge vault is disabled on this install", file=sys.stderr)
+            else:
+                remembered = policy.remember_vault(vault)
         if guard:
             disabled = (allowed is not None and name not in allowed) if mcp else channels[name] is False
             if disabled:
                 code, reason = 3, "mcp_disabled" if mcp else "channel_disabled"
                 print(f"{name} is disabled on this install", file=sys.stderr)
-        elif not guard:
-            if argv[0] == "channel-policy":
+        elif code == 0:
+            internal = command != "instance-switches"
+            if internal:
                 channels["telegram_configured"] = (configured or {}).get("channels", {}).get("telegram")
             elif channels["slack"] is None:
                 channels["slack"] = subprocess.run(
                     ["systemctl", "is-enabled", "--quiet", "remote-agent-slack.service"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 ).returncode == 0
-            vault = (configured or {}).get("vault") if argv[0] == "channel-policy" else policy.vault(configured)
-            print(json.dumps({"channels": channels, "vault": vault,
+            print(json.dumps({"channels": channels,
+                              "vault": (configured or {}).get("vault") if internal else vault,
+                              **({"vault_identity_supported": True} if internal else {}),
                               **({"mcp": configured["mcp"]} if configured and "mcp" in configured else {})},
                              indent=2))
     except (OSError, policy.SwitchError) as exc:
         code, reason = 1, "invalid_switches"
         print(f"agentctl: error: {exc}", file=sys.stderr)
-    if argv[0] != "channel-policy":
-        action = "mcp.start" if mcp else f"{name}.start" if guard else "instance-switches"
+    if (apply_vault and (remembered or code)) or guard or command == "instance-switches":
+        action = "mcp.start" if mcp else f"{name}.start" if guard else command
+        if apply_vault:
+            action = "vault.repo.refuse" if code == 3 else "vault.identity.retain"
         if os.geteuid() == 0:
             from ra_common import trace
 
@@ -275,8 +291,9 @@ def main(argv=None):
     """`host_config.py fallback-providers CONFIG ROOT MAIN`: agentctl's fallback_providers, one
     name per line; unknown providers are reported on stderr."""
     argv = sys.argv[1:] if argv is None else argv
-    if argv in (["instance-switches"], ["channel-policy"]) or (
-        len(argv) == 2 and (argv[0] == "mcp-start" or (argv[0] == "channel-start" and argv[1] in ("telegram", "slack")))
+    if argv in (["instance-switches"], ["channel-policy"], ["apply-vault-policy"]) or (
+        len(argv) == 2 and (argv[0] in ("mcp-start", "repo-policy")
+                            or (argv[0] == "channel-start" and argv[1] in ("telegram", "slack")))
     ):
         return switch_command(argv)
     if argv == ["route-providers"] or (

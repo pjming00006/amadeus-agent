@@ -399,7 +399,8 @@ prune_traces() {
 # per-project Claude memory and links ~/.claude/CLAUDE.md + ~/.codex/AGENTS.md.
 ensure_shared_memory() {
   sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" ||
-    log "warning: shared memory setup failed; agents keep their old memory until the next install"
+    { log "warning: shared memory setup failed; agents keep their old memory until the next install"; return 0; }
+  sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" "$AGENT_HOME/agent-memory"
 }
 
 # Shared MCP servers (docs/MCP.md): one registry (host/mcp/servers/<name>/server.json) for every
@@ -553,7 +554,8 @@ install_unit() {
 
 load_channel_switches() {
   local policy
-  policy=$(python3 -I "$RA_ROOT/lib/host_config.py" channel-policy) || return 1
+  if [ "$#" -eq 0 ]; then set -- channel-policy; fi
+  policy=$(python3 -I "$RA_ROOT/lib/host_config.py" "$@") || return "$?"
   TELEGRAM_SWITCH=$(jq -r '.channels.telegram' <<<"$policy")
   TELEGRAM_CONFIGURED=$(jq -r '.channels.telegram_configured' <<<"$policy")
   SLACK_SWITCH=$(jq -r '.channels.slack' <<<"$policy")
@@ -958,7 +960,7 @@ cmd_install() {
     "") ;;
     *) die "usage: agentctl install [--now]" ;;
   esac
-  load_channel_switches || return 1
+  load_channel_switches apply-vault-policy || return 1
   remove_disabled_channels || return 1
   install_tool_links
   local before; before=$(fingerprint)
@@ -982,7 +984,7 @@ cmd_install() {
   ensure_user
   ensure_apps
   prune_traces
-  ensure_shared_memory
+  ensure_shared_memory || return 1
   ensure_git_hooks || return 1
   local skills_failed=0
   ensure_skills || skills_failed=1
@@ -1125,7 +1127,7 @@ switch_aware_bundle() {
 
 compatible_bundle() {
   if [ "${VAULT_CONFIGURED:-false}" = true ] &&
-     ! python3 -I "$1/lib/host_config.py" channel-policy >/dev/null; then
+     ! python3 -I "$1/lib/host_config.py" channel-policy | jq -e '.vault_identity_supported == true' >/dev/null; then
     log "this host bundle cannot apply the current vault policy"
     return 1
   fi
@@ -1453,6 +1455,7 @@ as_agent_repo() {
 # Prints the repo's deploy public key, creating it if needed.
 cmd_repo_key() {
   repo_check "${1:-}"
+  load_channel_switches repo-policy "$1" || return "$?"
   # shellcheck disable=SC2016 # expanded by the agent-user shell, not here
   as_agent_repo "$1" '
     [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "remote-agent@$(hostname) $REPO" -f "$KEY"
@@ -1479,15 +1482,14 @@ github_repo_allow() {
 # Clones (or fast-forwards) the repo using its deploy key.
 cmd_clone() {
   repo_check "${1:-}"
-  load_channel_switches || return 1
+  load_channel_switches repo-policy "$1" || return "$?"
   local repo=$1 dest="$AGENT_HOME/workspace/${1#*/}"
   if [ "${repo,,}" = "${VAULT_REPO,,}" ]; then
-    [ "$VAULT_ENABLED" = true ] || die "The personal knowledge vault is disabled on this install"
     dest=$VAULT_PATH
     if [ -d "$dest/.git" ] || [ -f "$dest/.git" ]; then
       install_pre_push "$repo" "$dest" || return 1
     fi
-  elif [ "$dest" = "$VAULT_PATH" ]; then
+  elif [ -n "$VAULT_PATH" ] && [ "$(realpath -m -- "$dest")" = "$(realpath -m -- "$VAULT_PATH")" ]; then
     die "The clone path is reserved for the configured personal knowledge vault"
   fi
   # shellcheck disable=SC2016 # expanded by the agent-user shell, not here

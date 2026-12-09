@@ -43,8 +43,8 @@ flowchart LR
   [personal vault](instance-switches.md#personal-knowledge-vault) is enabled, the memory prompt names it.
 - **Nightly backup** (`lib/memory-backup.sh`, `systemd/remote-agent-memory-backup.{service,timer}`, as the
   agent user, no LLM): at 23:30 America/Los_Angeles (`Persistent=true`: a run missed while the host was
-  stopped runs at the next boot) it creates `README.md` in the folder if absent (`lib/prompts/agent-memory-readme.md`:
-  format, boundary, how any agent CLI consumes it; never overwritten), fast-forwards the clone
+  stopped runs at the next boot) it checks that the destination is separate from the configured vault,
+  creates `README.md` if absent and refreshes its generated notes guidance, then fast-forwards the clone
   `~/workspace/remote-agent-memory` (made by `ra-repo`, write deploy key in `core.sshCommand`), rsyncs the folder
   into it (`--delete`; `.git`, `.gitignore`, `.migration/` excluded), writes `.gitignore` (`.migration/`,
   editor/tmp files), stages, unstages files matching simple secret patterns (logged by name), commits
