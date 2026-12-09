@@ -120,7 +120,9 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
     head = f"{job_emoji(job)} {times} ·" if times else job_emoji(job)
     line = f"{head} {job.get('id', '?')} · {job_state(job, now, position)}"
     agent, account = job.get("agent") or host_config.default_agent(), job_account(job)
-    if agent != host_config.default_agent() or account != accounts.DEFAULT:  # the default isn't repeated
+    if profile := job.get("run_profile_id") or job.get("route_id"):
+        line += f" · {profile}"
+    elif agent != host_config.default_agent() or account != accounts.DEFAULT:
         line += f" · {accounts.label(agent, account)}"
     if job.get("continues"):
         line += f" · continues {continues_label(job['continues'])}"
@@ -153,7 +155,11 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     created = parse_time(job.get("created"))
     if created:
         created = created.astimezone(host_config.zone(tz_name or host_config.DEFAULT_TZ))
-    for label, value in (("Agent", accounts.label(job.get("agent") or "?", job_account(job))),
+    pin = job.get("profile_id") or "default"
+    selection = job.get("run_profile_id") or job.get("route_id")
+    route = (("Profile", pin), ("Selected profile", selection)) if selection else (
+        ("Agent", accounts.label(job.get("agent") or "?", job_account(job))),)
+    for label, value in (*route,
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
                          ("Error", job.get("error"))):

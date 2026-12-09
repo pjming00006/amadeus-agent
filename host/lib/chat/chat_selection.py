@@ -47,6 +47,16 @@ class UnsupportedAccount(ValueError):
         self.command = command
 
 
+def pick_fallback(current, agents, ordered, logged_in, account):
+    """Pick a ready provider from the chat's configured fallback list."""
+    for agent in ordered:
+        if agent != current and agent in agents:
+            binding = accounts.pick(agent, account)
+            if logged_in(agent, binding):
+                return agent, binding
+    return None, None
+
+
 def models_of(agent, root=None):
     """{word: alias} the agent offers per conversation (its CHAT_MODELS line, in order; {} without one)."""
     return chat_models(accounts.provider_text(agent, root or accounts.RA_ROOT))

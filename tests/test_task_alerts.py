@@ -20,7 +20,7 @@ import task_alerts  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
-LABELS = ["Task", "Summary", "Kind", "Schedule", "Scheduled for", "Started", "Agent", "Account", "Fallback",
+LABELS = ["Task", "Summary", "Kind", "Schedule", "Scheduled for", "Started", "Profile", "Fallback",
           "Reason", "Next run", "Trace ID", "Host"]
 LISTED = [{"id": "t1", "kind": "task", "state": "active", "schedule": "cron(0 9 * * ? *)",
            "timezone": "America/Los_Angeles", "until": None, "summary": "Daily digest", "agent": "auto",
@@ -37,7 +37,7 @@ class AlertTest(unittest.TestCase):
         patches = [
             (tb, "STATE_FILE", d / "chats.json"), (tb, "chat_agents", lambda: ["claude", "codex"]),
             (tb, "default_agent", lambda: "claude"), (tb, "fallback_agents", lambda: ["codex"]),
-            (tb, "logged_in", lambda agent, account="main": True), (tb, "run_agent", self.fake_agent),
+            (tb.accounts, "logged_in", lambda *a, **k: True), (tb, "run_agent", self.fake_agent),
             (tb, "TIMEZONE", "America/Los_Angeles"),
             (task_alerts, "RUN_ASYNC", False), (task_alerts, "STATE_DIR", d),
             (task_alerts, "ALERTS", d / "task-alerts.json"), (task_alerts, "REGISTRY", d / "tasks-seen.json"),
@@ -48,6 +48,8 @@ class AlertTest(unittest.TestCase):
             (chat_titles, "cached_title", lambda chat: None),
             (chat_delivery, "report", lambda what, chat, reason, sent_to=None, **kw: self.reports.append((what, chat, reason))),
         ]
+        support.write_routes({}, chain=["claude-main", "codex-main"])
+        self.addCleanup(support.write_routes, {})
         self.reports = []
         for mod, k, v in patches:
             self.addCleanup(setattr, mod, k, getattr(mod, k))
@@ -55,12 +57,12 @@ class AlertTest(unittest.TestCase):
         self.tg = FakeTelegram(ids=True)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None):
+                   task_kind=None, **route):
         """Like run_agent: fills in the caller's trace (trace_id, outcome, reason, error)."""
         trace.setdefault("trace_id", "t_00000000000000aa")
         if agent in self.limited:
             trace.update(outcome="limited", reason=None, error=None)
-            return "s", f"{agent} error: limit", {"resets": "9pm"}
+            return "s", f"{agent} error: limit", {"resets": "9pm", "safe_retry": "quota"}
         if agent in self.errors:
             reason, err = self.errors[agent]
             trace.update(outcome="error", reason=reason, error=err)
@@ -91,11 +93,12 @@ class AlertTest(unittest.TestCase):
     # --- each failure kind: one email, all fields ---
 
     def test_agent_not_available(self):
-        self.task(agent="gemini")
-        self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n❌ Not run\nReason: agent gemini"))
-        f = self.assert_one_email("agent gemini isn't available here")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
+        self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n❌ Not run\nReason: Fallback is disabled."))
+        f = self.assert_one_email("gemini · profile isn't available")
         self.assertRegex(f["Trace ID"], r"^t_[0-9a-f]{16}$")
-        self.assertEqual(f["Agent"], "gemini")
+        self.assertEqual(f["Profile"], "gemini")
         self.assertEqual(f["Kind"], "task")
         self.assertEqual(f["Schedule"], "cron(0 9 * * ? *) (every day at 09:00, America/Los_Angeles)")
         self.assertRegex(f["Scheduled for"], r"^\w{3} \d{4}-\d{2}-\d{2} 09:00 P[SD]T$")
@@ -104,19 +107,19 @@ class AlertTest(unittest.TestCase):
 
     def test_usage_limit_without_fallback(self):
         self.limited = {"claude"}
-        tb.fallback_agents = lambda: []
+        support.write_routes({})
         self.task()
         self.assertIn("❌ Not run", self.tg.texts()[-1])
-        f = self.assert_one_email("claude hit its usage limit (resets 9pm)")
-        self.assertEqual(f["Fallback"], "not tried (No fallback agent is set up (agent_settings.chat_fallback).)")
+        f = self.assert_one_email("claude (main) hit its usage limit (resets 9pm)")
+        self.assertEqual(f["Fallback"], "not tried (Global chain exhausted.)")
         self.assertRegex(f["Trace ID"], r"^t_[0-9a-f]{16}$")
-        self.assertEqual(f["Agent"], "claude (auto: the default agent)")
+        self.assertEqual(f["Profile"], "default")
 
     def test_fallback_limited_too(self):
         self.limited = {"claude", "codex"}
         self.task()
-        self.assertIn("and codex hit its usage limit (resets 9pm) too", self.tg.texts()[-1])
-        f = self.assert_one_email("too")
+        self.assertIn("codex (main) hit its usage limit (resets 9pm)", self.tg.texts()[-1])
+        f = self.assert_one_email("codex (main) hit its usage limit")
         self.assertEqual(f["Fallback"], "tried codex (main): limited")
 
     def test_start_failure_timeout_and_provider_error(self):
@@ -131,7 +134,7 @@ class AlertTest(unittest.TestCase):
                 self.assertTrue(self.tg.texts()[-1].endswith(err), "the error reply still goes to Telegram")
                 f = self.assert_one_email(f"{reason}: {err.splitlines()[0]}")
                 self.assertNotIn("more", f["Reason"], "only the first line")
-                self.assertEqual(f["Fallback"], "not tried (only after a usage limit)")
+                self.assertEqual(f["Fallback"], "not tried (no replay-safe refusal)")
 
     def test_fallback_error_is_emailed(self):
         self.limited, self.errors = {"claude"}, {"codex": ("provider_error", "codex error: not logged in")}
@@ -141,13 +144,13 @@ class AlertTest(unittest.TestCase):
 
     def test_gateway_fallback_error_omits_the_compatibility_account(self):
         tb.chat_agents = lambda: ["claude", "deepseek"]
-        tb.fallback_agents = lambda: ["deepseek"]
+        support.write_routes({}, chain=["claude-alt", "deepseek-flash"])
         self.limited = {"claude"}
         self.errors = {"deepseek": ("provider_error", "deepseek error: gateway unavailable")}
         self.task(agent="claude", account="alt", account_source="inherited")
         f = self.assert_one_email("provider_error: deepseek error: gateway unavailable")
-        self.assertEqual(f["Account"], "alt")
-        self.assertEqual(f["Fallback"], "tried deepseek: error")
+        self.assertEqual(f["Profile"], "default")
+        self.assertEqual(f["Fallback"], "tried DeepSeek Flash: error")
 
     # --- the task's chat is gone (lib/chat/chat_delivery.py) ---
 
@@ -173,7 +176,7 @@ class AlertTest(unittest.TestCase):
         self.assertEqual(f["Delivered to"], "your private chat instead")
         self.assertEqual(f["What to do"], "/cancel t1 in Telegram, then create it again from another chat. "
                                           "Until then its results come to your private chat.")
-        self.assertEqual(list(f), LABELS[:10] + ["Chat", "Delivered to", "What to do"] + LABELS[10:])
+        self.assertEqual(list(f), LABELS[:9] + ["Chat", "Delivered to", "What to do"] + LABELS[9:])
 
     def test_a_gone_chat_with_no_update_sends_nothing(self):
         self.tg.refuse["-1009"] = FakeTelegram.GONE
@@ -194,15 +197,16 @@ class AlertTest(unittest.TestCase):
 
     def test_not_run_in_a_gone_chat_reaches_the_owner_in_one_email(self):
         self.tg.refuse["-1009"] = FakeTelegram.GONE
-        self.task(chat_id=-1009, agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(chat_id=-1009, profile_id="gemini")
         self.assertEqual(self.tg.sent[-1]["chat_id"], USER)
         self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n↪️ Sent here: task t1 chat is not usable "
                          "(bot removed); Ask the agent to move the task to the group.\n"
-                         "❌ Not run\nReason: agent gemini"), self.tg.texts()[-1])
+                         "❌ Not run\nReason: Fallback is disabled."), self.tg.texts()[-1])
         self.assertEqual(len(self.emails), 1)
         subject, f = self.body()
         self.assertEqual(subject, "[remote-agent] ❌ Task t1 failed: Daily digest")
-        self.assertIn("agent gemini isn't available here", f["Reason"])
+        self.assertIn("gemini · profile isn't available", f["Reason"])
         self.assertIn("What to do", f)
 
     def test_a_chat_the_owner_cannot_be_reached_in_either(self):
@@ -245,7 +249,8 @@ class AlertTest(unittest.TestCase):
         def boom(subject, body, **kw):
             raise RuntimeError("ra-email exit 1")
         task_alerts.send_email = boom
-        self.task(agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
         self.assertIn("❌ Not run", self.tg.texts()[-1])
         self.assertEqual(task_alerts.load(task_alerts.ALERTS)["failures"][0]["emailed"], True)
 
@@ -254,7 +259,8 @@ class AlertTest(unittest.TestCase):
         def broken():
             raise RuntimeError("lambda down")
         task_alerts.list_tasks = broken
-        self.task(agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
         _, f = self.body()
         self.assertTrue(f["Schedule"].startswith("cron(0 9 * * ? *)"))
         self.assertNotIn("prompt", task_alerts.REGISTRY.read_text(), "the registry keeps no prompts")
@@ -268,7 +274,8 @@ class AlertTest(unittest.TestCase):
             release.wait(5)
             self.emails.append((subject, body))
         task_alerts.send_email = slow
-        self.task(agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
         self.assertIn("❌ Not run", self.tg.texts()[-1], "the notice didn't wait for the email")
         self.assertTrue(started.wait(5))
         self.assertEqual(self.emails, [])
@@ -284,13 +291,16 @@ class AlertTest(unittest.TestCase):
         clock = [datetime.datetime(2026, 11, 30, 17, 0, tzinfo=datetime.timezone.utc)]
         self.addCleanup(setattr, task_alerts, "now_utc", task_alerts.now_utc)
         task_alerts.now_utc = lambda: clock[0]
-        self.task(agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
         clock[0] += datetime.timedelta(minutes=59)
-        self.task(agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
         self.assertEqual(len(self.emails), 1)
         self.assertEqual([f["emailed"] for f in task_alerts.load(task_alerts.ALERTS)["failures"]], [True, "suppressed"])
         clock[0] += datetime.timedelta(minutes=2)
-        self.task(agent="gemini")
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
+        self.task(profile_id="gemini")
         self.assertEqual(len(self.emails), 2)
         self.assertEqual(len(self.tg.texts()), 3, "every failure still gets its Telegram notice")
 
@@ -298,9 +308,10 @@ class AlertTest(unittest.TestCase):
         clock = [datetime.datetime(2026, 11, 30, 0, 0, tzinfo=datetime.timezone.utc)]
         self.addCleanup(setattr, task_alerts, "now_utc", task_alerts.now_utc)
         task_alerts.now_utc = lambda: clock[0]
+        support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
         for i in range(7):
             clock[0] += datetime.timedelta(minutes=10)
-            self.task(id=f"t{i}", agent="gemini")
+            self.task(id=f"t{i}", profile_id="gemini")
         self.assertEqual(len(self.emails), task_alerts.MAX_PER_DAY)
         emailed = [f["emailed"] for f in task_alerts.load(task_alerts.ALERTS)["failures"]]
         self.assertEqual(emailed, [True] * 5 + ["suppressed"] * 2)

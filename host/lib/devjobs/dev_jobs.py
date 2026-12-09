@@ -46,9 +46,8 @@ Failure (lib/devjobs/job_failures.py): a job that ends "failed" (an error, a sal
 worker restart mid-job) is spooled for one read-only investigation turn in the chat bridge; never cancelled
 or done jobs. job["origin"] (agent-dev) is the chat conversation that queued it, which the bridge resumes.
 
-Account (lib/accounts.py): job["account"] (main | alt) is fixed when the job is queued
-(agent-dev --account, else the account of the chat that queued it); the dev and reviewer
-sessions both run on it. Jobs from before accounts existed have none: main.
+Routing: a new job records its profile pin and ordered route. Once its first dev turn
+starts work, the dev and reviewer sessions use that resolved login.
 
 Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
 """
@@ -67,6 +66,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/
 import accounts  # same directory
 import cli_guard
 from chat import dev_chat
+from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
 import host_config  # same directory
@@ -94,6 +94,7 @@ from devjobs import job_failures
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
 from devjobs.dev_job_steps import JobSteps
+from devjobs.dev_job_routing import RouteSteps, SafeStartFailure, route_fields
 from devjobs import dev_job_worker
 from ra_common.signed import job_branch
 
@@ -342,7 +343,7 @@ def load_rules(path, **values):
     return text
 
 
-class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
+class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
@@ -351,7 +352,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         # the PR client, the last PR description and review result.
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
-        self.dev_rules = self.review_session = None
+        self.review_session = None
+        self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
         self.followup_findings = []
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
@@ -403,7 +405,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         if cancelled(self.job["id"]):
             raise Cancelled()
 
-    def agent_turn(self, session, text, workdir, rules, readonly=False):
+    def attempt(self, session, text, workdir, rules, readonly):
         """One provider_chat turn in workdir; returns (session_id, text). Killable by cancel/timeout.
         Every turn of a job shares the job's trace id (RA_TRACE_ID) and writes one turn trace event."""
         self.check_cancel()
@@ -419,9 +421,9 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             raise
         finally:
             role = "review" if readonly else "sync" if self.phase and self.phase[0] == "sync" else "dev"
-            tracing.write_turn(job["trace_id"], "dev_job", job.get("agent"), state["outcome"],
+            tracing.write_turn(job["trace_id"], "dev_job", self.agent, state["outcome"],
                                tracing.metrics_from_reply(state["out"]), session_id=state["session"],
-                               account=job_account(job), role=role, resumed=bool(session),
+                               account=self.account, role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000))
 
@@ -450,16 +452,21 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 raise JobError(f"job took longer than {JOB_TIMEOUT // 60} min", reason="timeout")
 
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
-        agent = self.job["agent"]
+        agent = self.agent
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
         extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
                      RA_READONLY="1" if readonly else "", RA_REPLY_TEXTS="1" if readonly else "",
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
+        extra.update(RA_ORDERED_ROUTE="1" if self.ordered_start else None,
+                     RA_UNATTENDED_ROUTE="1" if self.ordered_start else None)
         self.last_texts = []
         try:
-            p = accounts.start_chat(agent, job_account(self.job), session, extra, RA_ROOT)
-        except ValueError as e:
+            p = accounts.start_chat(agent, self.account, session, extra, RA_ROOT)
+        except (ValueError, OSError) as e:
+            if self.ordered_start:
+                state["reason"] = "start_failed"
+                raise SafeStartFailure(str(e), "start_failed") from None
             raise JobError(str(e)) from None
         try:
             out_s, err_s = self.wait_killable(p, text)
@@ -467,6 +474,11 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             state["reason"] = "timeout"
             raise
         state["out"] = out_s
+        if self.ordered_start:
+            _, message, limit = parse_reply(agent, p.returncode, out_s, err_s)
+            if retry := (limit or {}).get("safe_retry"):
+                state.update(reason=retry, outcome="limited" if retry == "quota" else "error")
+                raise SafeStartFailure(message, retry)
         lines = [ln for ln in out_s.strip().splitlines() if ln.startswith("{")]
         if not lines:
             state["reason"] = "provider_error"
@@ -516,17 +528,12 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
                   ("Continues", continues_label(cont) if cont else None))
 
-        dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
-        try:
-            import agent_memory  # same directory; lazy, a memory bug mustn't stop the job
-            dev_rules = agent_memory.with_memory(job["agent"], dev_rules)
-        except Exception as e:  # noqa: BLE001
-            self.note(f"shared memory section skipped: {e}")
-        self.dev_rules = dev_rules
+        self.base_dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
+        self.dev_rules = self.base_dev_rules if self.route_pending else self.with_dev_memory(self.base_dev_rules)
         if cont:
             return self.begin_continuation(pr)
         self.phase = ("dev", 0)
-        dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, dev_rules)
+        dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, self.dev_rules)
         self.update(dev_session=dev_session, dev_sessions=[dev_session])
         self.note(f"dev:\n{summary}")
         self.summary = summary
@@ -652,7 +659,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             target["pr"] = job["pr_number"]
         child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
-                        selection=job.get("selection"), after=[holder["id"]], continuation_of=jid,
+                        selection=job.get("selection"), **route_fields(job), after=[holder["id"]], continuation_of=jid,
                         sync=job.get("sync"), merge_review=sync)
 
         def publish():

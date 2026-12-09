@@ -39,14 +39,16 @@ own binding and offers the original profile ID as the return command.
 Parked conversations keep their selection across a rename. A retired profile
 stays visible by ID and refuses new attempts.
 
-- **Scheduled task:** pass `--profile PROFILE_ID` to `agent-tasks create`. The Confirm card shows the
-  stable ID. An explicit `--account` still requires that login. A gateway profile has its own single
-  binding and has no selectable account.
-- **Routing default:** `/routes set task PROFILE_ID [down|top|none]`. This also works for `email`
-  and `followup`.
-- **Global chain:** add the ID at the desired rank. Two profiles using the same alias keep their
-  separate positions. Use `top` to restart at the head after the profile fails, even when it has a rank.
-- **Dev jobs:** use a supported built-in destination. Profile settings apply to provider chat attempts.
+- **Task or follow-up:** use `agent-tasks create|followup --profile NAME_OR_ID` to pin a profile.
+  The card and `agent-tasks list` show its ID or `default`.
+- **Edit a task:** use `agent-tasks edit ID --profile NAME_OR_ID`. Use `--clear-profile` to clear a pin.
+- **Dev job:** use `agent-dev start --profile NAME_OR_ID`. Dev jobs require a profile supported for dev work.
+- **Kind default:** use `/routes set KIND PROFILE [down|top|none]` for `task`, `followup`, `email` or `dev`.
+- **Global chain:** put profile IDs in order with `/routes set chain ID …`. Profiles with the same model
+  keep separate positions.
+
+Background work without a pin uses its kind default or starts at the top of the chain.
+[Fallback modes](routing.md)
 
 Retirement checks route and chain references under the routing lock. It also reads the saved task
 and conversation IDs again when the owner approves. A changed reference list needs a new preview.
@@ -55,10 +57,8 @@ when selected or run.
 
 ## Execution and traces
 
-Route approval, dispatch and `/routes` use the same destination catalog. Existing DeepSeek
-`personal` records still resolve to the gateway binding. Ordered dispatch checks that a
-profile is active before each launch. If a profile retires after planning, dispatch records
-the skip and checks the remaining destinations in order.
+Route approval, dispatch and `/routes` use the same profile catalog.
+An unavailable profile is skipped according to the kind mode.
 
 The versioned configuration fingerprint measures the stable destination ID, provider, account
 label, exact model alias and allowlisted effective launch settings. Unknown values stay distinct

@@ -705,8 +705,8 @@ class AgentDevScopeTest(JobsDirTest):
     def start(self, *extra):
         (self.tmp / "workspace/ra/.git").mkdir(parents=True, exist_ok=True)
         agent_dev = support.load_tool("agent-dev")
-        argv = ["agent-dev", "start", "--repo", "ra", "--agent", "claude", "--task", "A change.", *extra]
-        with mock.patch.object(agent_dev.accounts, "logged_in", lambda agent, account, root=None: True), \
+        argv = ["agent-dev", "start", "--repo", "ra", "--profile", "claude-main", "--task", "A change.", *extra]
+        with mock.patch.object(agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True), \
                 mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out:
             agent_dev.main()
         return out.call_args[0][0], dev_jobs.list_jobs()[-1]

@@ -106,7 +106,7 @@ def list_tasks(runner=subprocess.run):
     return [t for t in out.get("tasks") or [] if isinstance(t, dict) and t.get("id")]
 
 
-REGISTRY_KEYS = ("id", "kind", "summary", "schedule", "timezone", "until", "agent", "account", "active_since")
+REGISTRY_KEYS = ("id", "kind", "summary", "schedule", "timezone", "until", "profile", "active_since")
 
 
 def remember(tasks, now=None, path=None):
@@ -119,8 +119,6 @@ def remember(tasks, now=None, path=None):
         for t in tasks:
             e = reg.setdefault(str(t["id"]), {"first_seen": stamp(now)})
             e.update({k: t[k] for k in REGISTRY_KEYS if t.get(k) not in (None, "")})
-            if "account" in t and t["account"] is None:
-                e["account"] = None
             e["last_seen"] = stamp(now)
         cutoff = now - datetime.timedelta(days=REGISTRY_DAYS)
         reg = {k: v for k, v in reg.items() if (parse_ts(v.get("last_seen")) or now) >= cutoff}
@@ -199,11 +197,11 @@ class Run:
                        if queued_ms else None)
         self.fallback = None  # (agent, account, trace) once the fallback ran
         self.fallback_note = None  # why it wasn't tried
+        self.fallback_profile = None
         self.sender, self.lister = sender or send_email, lister or list_tasks
         try:
             remember([{"id": self.task_id, "kind": kind, "summary": self.task.get("summary"),
-                       "agent": self.task.get("agent") or "auto",
-                       **({"account": self.task["account"]} if "account" in self.task else {})}])
+                       "profile": self.task.get("profile_id") or "default"}])
         except Exception as e:  # noqa: BLE001
             log(f"task registry: {e!r}")
 
@@ -224,7 +222,8 @@ class Run:
         sent = chat_delivery.send(tg, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
                                   (self.kind, self.task_id), group_title=self.task.get("chat_title"),
                                   trace_id=(trace or {}).get("trace_id"))
-        self.failed(reason, trace, gone=sent if sent.reason and not sent.moved_to else None)
+        detail = " ".join((reason, *(line for line in extra if isinstance(line, str))))
+        self.failed(detail, trace, gone=sent if sent.reason and not sent.moved_to else None)
 
     def chat_gone(self, sent, trace=None):
         """The task's chat couldn't be used (sent: chat_delivery.Delivery). A migrated group needs nothing (the
@@ -298,14 +297,13 @@ class Run:
             scheduled_for = f"{shown(self.queued, self.tz)} (queued by the wake bot)"
         else:
             scheduled_for = "unknown"
-        pinned = self.task.get("agent")
-        agent = self.agent if pinned not in (None, "", "auto") else f"{self.agent} (auto: the default agent)"
+        profile = self.task.get("profile_id") or "default"
         if self.fallback:
-            fb, fb_account, fb_trace = self.fallback
-            target = f"{fb} ({fb_account})" if fb_account else (fb_trace.get("execution") or {}).get("model_alias") or fb
+            fb, _, fb_trace = self.fallback
+            target = self.fallback_profile or (fb_trace.get("execution") or {}).get("destination_id") or fb
             fallback = f"tried {target}: {fb_trace.get('outcome') or 'unknown'}"
         else:
-            fallback = f"not tried ({self.fallback_note or 'only after a usage limit'})"
+            fallback = f"not tried ({self.fallback_note or 'no replay-safe refusal'})"
         chat = fields.get("chat")
         gone = [("Chat", f"{chat['id']} isn't reachable: {chat['reason']}"),
                 ("Delivered to", "your private chat instead" if chat["delivered"] else "nowhere"),
@@ -313,7 +311,7 @@ class Run:
                                "Until then its results come to your private chat.")] if chat else []
         lines = [("Task", self.task_id), ("Summary", one_line(summary, 200) or "-"), ("Kind", self.kind),
                  ("Schedule", schedule), ("Scheduled for", scheduled_for), ("Started", shown(self.started, self.tz)),
-                 ("Agent", agent), *([("Account", self.account)] if self.account else []), ("Fallback", fallback),
+                 ("Profile", profile), ("Fallback", fallback),
                  ("Reason", fields["reason"]), *gone, ("Next run", next_run),
                  ("Trace ID", fields.get("trace_id") or "none (the agent didn't start)"),
                  ("Host", f"{host_config.ra_name()} ({socket.gethostname()})")]

@@ -1311,13 +1311,12 @@ def handle_scheduled(event_task):
         tasks.migrate_one_time()
         return
     try:
-        preferences = tasks.task_settings.effective(s, task) if kind == "task" else {}
-        account = None if kind == "task" and tasks.gateway_accountless(task) else task.get("account")
+        state, _ = tasks.task_settings.read(s, task) if kind == "task" else ({}, None)
+        preferences = tasks.task_settings.effective(s, task, state) if kind == "task" else {}
         send_to_bridge({
             "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
-            "task": {"id": task["id"], "agent": task.get("agent"), "account": account,
+            "task": {"id": task["id"], **tasks.task_settings.routing(task, state),
                      **({"chat_title": task["chat_title"]} if task.get("chat_title") else {}),
-                     **({"account_source": task["account_source"]} if task.get("account_source") else {}),
                      **({"preferences": preferences} if preferences else {}),
                      "summary": task.get("summary"), "kind": task.get("kind") or "task",
                      **({"origin_trace_id": origin_trace_id} if origin_trace_id else {})},

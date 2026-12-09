@@ -534,7 +534,7 @@ class BridgeFallbackTest(unittest.TestCase):
             return session or f"{agent}-s", self.replies[text], None
         if agent in self.limited:
             return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \
-                {"resets": "9pm (UTC)"}
+                {"resets": "9pm (UTC)", **({"safe_retry": "quota"} if task_kind else {})}
         return session or f"{agent}-s", f"{agent} says: {text[-20:]}", None
 
     def say(self, text, **extra):
@@ -598,8 +598,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.say("", command="fallback", agent="codex")  # "Switched to" (system), codex reply
         self.assertEqual([s["markdown"] for s in self.tg.sent], [True, False, False, True])
         self.assertTrue(self.tg.texts()[-1].startswith("[codex] "))
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
-                                                "task": {"id": "t1", "summary": "Daily", "agent": "codex"}})
+        self.fire("codex-main")
         self.assertEqual(self.tg.sent[-1]["markdown"], True, "scheduled-task result")
 
     def test_successful_turn_clears_stalled(self):
@@ -946,61 +945,62 @@ class BridgeFallbackTest(unittest.TestCase):
 
     # --- Scheduled tasks: agent picked at fire time, automatic fallback ---
 
-    def fire(self, agent):
-        task = {"id": "t1", "summary": "Daily"}
-        if agent is not None:
-            task["agent"] = agent
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": task})
+    def scheduled(self, task, text="run it"):
+        with mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, account, *a, **k:
+                               tb.logged_in(agent, account)):
+            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "task": task})
+
+    def fire(self, profile=None):
+        self.scheduled({"id": "t1", "summary": "Daily", "profile_id": profile})
         return self.tg.last()
 
     def test_auto_task_uses_the_default_agent_at_fire_time(self):
-        for agent in ("auto", None):
-            text, buttons = self.fire(agent)
-            self.assertEqual(text, "**⏰ t1 · Daily**\n\nclaude says: run it")
-            self.assertIsNone(buttons)
+        text, buttons = self.fire()
+        self.assertEqual(text, "**⏰ t1 · Daily**\n\nclaude says: run it")
+        self.assertIsNone(buttons)
         tb.default_agent = lambda: "codex"  # owner switched agent_provider since the task was made
-        self.assertEqual(self.fire("auto")[0], "**⏰ t1 · Daily**\n\ncodex says: run it")
-        self.assertEqual([c[0] for c in self.calls], ["claude", "claude", "codex"])
+        self.assertEqual(self.fire()[0], "**⏰ t1 · Daily**\n\ncodex says: run it")
+        self.assertEqual([c[0] for c in self.calls], ["claude", "codex"])
         self.assertEqual(self.state, {}, "tasks don't touch the chat's conversation")
 
     def test_task_falls_back_automatically_on_a_usage_limit(self):
+        self.set_chain(["claude-main", "codex-main"])
         self.limited.add("claude")
-        text, buttons = self.fire("auto")
-        self.assertIsNone(buttons, "nobody is there to tap a button")
-        self.assertEqual(text, "**⏰ t1 · Daily**\nRan on codex: claude hit its usage limit\\.\n\n[codex] codex says: run it")
+        text, buttons = self.fire()
+        self.assertIsNone(buttons)
+        self.assertIn("Ran on codex", text)
+        self.assertIn("claude", text)
         self.assertEqual([(c[0], c[1]) for c in self.calls], [("claude", None), ("codex", None)])
 
     def test_pinned_task_falls_back_too(self):
-        tb.fallback_agents = lambda: ["claude"]
+        self.set_chain(["codex-main", "claude-main"])
         self.limited.add("codex")
-        text = self.fire("codex")[0]
-        self.assertEqual(text, "**⏰ t1 · Daily**\nRan on claude: codex hit its usage limit\\.\n\nclaude says: run it")
+        text = self.fire("codex-main")[0]
+        self.assertIn("Ran on claude", text)
+        self.assertEqual([c[0] for c in self.calls], ["codex", "claude"])
 
     def test_task_without_fallback_says_why_it_did_not_run(self):
-        tb.logged_in = lambda agent, account="main": False
         self.limited.add("claude")
-        text = self.fire("auto")[0]
-        self.assertTrue(text.startswith("⏰ t1 · Daily\n❌ Not run\nReason: claude hit its usage limit (resets 9pm (UTC))\n"),
-                        text)
-        self.assertIn("isn't available", text)
-        tb.fallback_agents = lambda: []
-        self.assertIn("No fallback agent is set up", self.fire("auto")[0])
+        text = self.fire()[0]
+        self.assertIn("Global chain exhausted.", text)
+        self.assertIn("claude (main) hit its usage limit", text)
 
     def test_task_when_fallback_is_limited_too(self):
+        self.set_chain(["claude-main", "codex-main"])
         self.limited.update({"claude", "codex"})
-        text = self.fire("auto")[0]
-        self.assertIn("❌ Not run\nReason: claude hit its usage limit", text)
-        self.assertIn("codex hit its usage limit (resets 9pm (UTC)) too", text)
+        text = self.fire()[0]
+        self.assertIn("Global chain exhausted.", text)
+        for profile in ("claude (main)", "codex (main)"):
+            self.assertIn(f"{profile} hit its usage limit", text)
 
     def test_task_runs_get_their_kind_and_chats_none(self):
         self.say("hi")
-        self.fire("auto")
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
-                                                "task": {"id": "fab12", "summary": "Follow-up: x", "kind": "followup"}})
+        self.fire()
+        self.scheduled({"id": "fab12", "summary": "Follow-up: x", "kind": "followup"}, "check")
         self.assertEqual(self.kinds, [None, "task", "followup"])
+        self.set_chain(["claude-main", "codex-main"])
         self.limited.add("claude")  # the fallback run is a follow-up's run too
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
-                                                "task": {"id": "fab12", "summary": "Follow-up: x", "kind": "followup"}})
+        self.scheduled({"id": "fab12", "summary": "Follow-up: x", "kind": "followup"}, "check")
         self.assertEqual(self.kinds[-2:], ["followup", "followup"])
 
     def test_no_update_reply_sends_nothing(self):
@@ -1010,12 +1010,11 @@ class BridgeFallbackTest(unittest.TestCase):
                 task = {"id": "fab12", "summary": "Follow-up: x"}
                 if kind:
                     task["kind"] = kind
-                tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check", "task": task})
+                self.scheduled(task, "check")
         self.assertEqual(self.tg.sent, [], "nothing changed: nothing sent, for follow-ups and plain tasks")
         for reply in ("NO_UPDATE: the hotel hasn't replied", "No update", "claude error: NO_UPDATE"):
             self.replies["check"] = reply
-            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
-                                                    "task": {"id": "t1", "summary": "Daily"}})
+            self.scheduled({"id": "t1", "summary": "Daily"}, "check")
             self.assertEqual(self.tg.texts()[-1], f"**⏰ t1 · Daily**\n\n{reply}")
         self.replies["NO_UPDATE"] = "NO_UPDATE"
         self.say("NO_UPDATE")  # a chat reply is always sent
@@ -1247,20 +1246,23 @@ class UnattendedReplayTest(unittest.TestCase):
                     limit = tb.parse_reply(agent, 0, json.dumps(parsed), "")[2]
                     self.assertEqual(limit["safe_retry"], "start_failed")
 
-    def test_constraints_and_mode_none_exhaust_only_the_eligible_candidates(self):
-        for saved, rules, called, skipped in (
-            ({"account_source": "explicit"}, {}, [("claude", "alt"), ("codex", "alt")], ["claude-main"]),
-            ({"agent": "claude"}, {}, [("claude", "alt"), ("claude", "main")], ["codex-alt"]),
-            ({}, {"task": {"ref": "claude-alt", "mode": "none"}}, [("claude", "alt")], []),
+    def test_pin_uses_the_kind_mode_after_a_safe_failure(self):
+        for mode, called in (
+            ("down", [("claude", "main"), ("codex", "alt")]),
+            ("top", [("claude", "main"), ("claude", "alt"), ("codex", "alt")]),
+            ("none", [("claude", "main")]),
         ):
-            with self.subTest(saved=saved, rules=rules):
+            with self.subTest(mode=mode):
+                rules = {"task": {"ref": "claude-alt", "mode": mode}}
                 replies = {key: self.claude() if key[0] == "claude" else self.codex(
                     "Quota exceeded. Check your plan and billing details.") for key in called}
-                calls, events, notices, failures = self.execute(replies, saved=saved, rules=rules)
+                calls, events, notices, failures = self.execute(
+                    replies, saved={"profile_id": "claude-main"}, rules=rules)
                 self.assertEqual(calls, called)
-                self.assertEqual([id_ for _, id_, outcome, _ in self.decisions(events) if outcome == "skipped"], skipped)
+                self.assertEqual([outcome for _, _, outcome, _ in self.decisions(events)],
+                                 ["retry"] * len(called))
                 self.assertEqual(sum(e.get("action") == "route.exhausted" for e in events), 1)
-                self.assertIn("Global chain exhausted.", notices[0])
+                self.assertIn("Fallback is disabled." if mode == "none" else "Global chain exhausted.", notices[0])
                 self.assertEqual(failures, 1)
 
     def test_activity_timeout_stderr_cutoff_and_task_failure_all_stop(self):

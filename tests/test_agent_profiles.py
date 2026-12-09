@@ -62,6 +62,19 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.assertTrue(any(e.get("action") == "rename" and e.get("outcome") == "done"
                             for e in routing.routes_activity()))
 
+    def test_commands_and_proposals_match_a_profile_named_like_a_provider(self):
+        id_ = self.set_profile("create", "claude-alt", "Codex")
+        catalog = self.rt.load_profiles()
+        self.assertEqual(named_profiles.resolve_pin("Codex", catalog).ref.id, id_)
+        [body], _ = self.command("/routes set task Codex top")
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["task"]["ref"], id_)
+        code, _, err = self.run_it("propose", "followup", "Codex", "top")
+        self.assertEqual(code, 0, err)
+        [body] = self.tap()
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["followup"]["ref"], id_)
+
     def test_exact_preview_owner_discard_and_replay(self):
         code, _, err = self.run_it("profiles", "propose", "create", "claude-alt", "Research")
         self.assertEqual(code, 0, err)
@@ -128,19 +141,19 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertFalse(self.rt.load_profiles()[id_].retired)
             self.assertEqual(self.set_profile("retire", id_), id_)
 
-    def test_route_proposal_acknowledges_the_profile_and_its_binding(self):
+    def test_route_proposal_acknowledges_the_profile(self):
         if find_spec("ra_common.destinations"):
             from ra_common import destinations
         else:
             destinations = DESTINATIONS
-        for builtin, expected in (("deepseek-pro", "Research · "), ("claude-alt", "Research (claude · alt) · ")):
+        for builtin in ("deepseek-pro", "claude-alt"):
             id_ = self.set_profile("create", builtin, "Research")
             with mock.patch.object(self.rt, "routing_registry",
                                    side_effect=lambda: agent_profiles.registry(self.rt.load_profiles(), destinations)):
                 code, out, err = self.run_it("propose", "task", id_)
                 self.assertEqual(code, 0, err)
-                self.assertIn(expected + id_, out)
-                self.assertIn(expected + id_, self.shown[-1]["text"])
+                self.assertIn(f"Research · {id_}", out)
+                self.assertIn(f"Research · {id_}", self.shown[-1]["text"])
                 self.assertNotIn("main", out)
                 [tap] = self.tap("d")
                 self.assertEqual(self.apply(tap["routes_approval"])[0], 0)
