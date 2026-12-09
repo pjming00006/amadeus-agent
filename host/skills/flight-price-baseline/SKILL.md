@@ -119,6 +119,6 @@ Use bold label → value lines, never tables (docs/STYLE.md):
 2. Per route, a small card: the cheapest season with its typical price and the cheapest trip, then normal and
    expensive months, then the rule of thumb (good / typical / expensive).
 3. One line of caveats: a snapshot, only some dates priced, gaps (or blocked months) named.
-4. Offer a monthly refresh if scheduling is available, or an award comparison with seats.aero.
+4. Offer a monthly refresh if scheduling is available, or an award comparison if an award search tool is available.
 
 Use only facts from the tool results. Never invent fares or dates.

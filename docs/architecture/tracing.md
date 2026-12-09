@@ -108,6 +108,8 @@ runner, PR sync/validate, the pre-push guard):
   `drive.ls`, `drive.find`, `drive.info`, `drive.get`, `drive.put`, `drive.mkdir`, `drive.mv`, `drive.copy`,
   `drive.trash`, `drive.share_request`, `drive.link_request`, `drive.share` / `drive.link` (an approved request
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
+  `mcp.start`, `mcp.stop`, `mcp.registration.prune`, `mcp.registration.sync` and `mcp.skill.disable`
+  record switch checks, service stops and cleanup of provider accounts and skills;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `chats.migrated` (tool
   `chat_titles`: the host recorded a group's supergroup migration, meta `old` and `new` chat ids, once per pair); `devchat.set`,

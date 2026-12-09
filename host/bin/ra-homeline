@@ -29,8 +29,9 @@
 exactly that path as root (sudoers). Files:
   /srv/agent/secrets/home-line/ (root 0700): config.json (the Mac's Tailscale address and port, the proxy token,
       derived from the Diffie-Hellman key; this host's Tailscale address; the laptop browser's own token, derived
-      the same way), browser.json (what the browser gets, via LoadCredential), laptop-browser.json (what the
-      laptop browser gets: the Mac's address, the agent Chrome daemon's port and token), tailscale-auth-key (until the host joined), transfer.json (this host's DH key),
+      the same way), browser-pairing.json and laptop-browser-pairing.json (separate sources for
+      single-browser provisioning), browser.json and laptop-browser.json (systemd credentials),
+      tailscale-auth-key (until the host joined), transfer.json (this host's DH key),
       pending/ (approval requests), proposed.json (rate slot), switch-nonces.json, laptop-switch-nonces.json,
       laptop-today.json (today's laptop page opens, from its outbox), homeline.log (audit, JSON lines; its events
       also go to the owner's activity log)
@@ -133,7 +134,7 @@ load_rootlib()
 
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, sealed  # noqa: E402
+from ra_common import activity, approval, files, instance_switches, sealed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
@@ -955,6 +956,8 @@ def cmd_setup(peer, mac, port, blob):
         if not re.fullmatch(r"tskey-[A-Za-z0-9_-]{10,200}", auth):
             raise Refused("that doesn't look like a Tailscale auth key (tskey-...)")
         write_private(path("tailscale-auth-key"), auth)
+    write_private(path("browser-pairing.json"), json.dumps({k: cfg[k] for k in ("address", "port", "token")}))
+    write_private(path("laptop-browser-pairing.json"), json.dumps(laptop_config(cfg)))
     write_private(path("config.json"), json.dumps(cfg))
     log_event("setup", address=address, port=int(port), auth_key=blob != "-")
     trace("homeline.setup")
@@ -1017,24 +1020,37 @@ def laptop_config(cfg):
     return {"address": cfg["address"], "port": port, "token": cfg["laptop_token"]}
 
 
-def install_laptop(cfg):
-    """Give ra-mcp@laptop-browser its credential and drop-in (or take them away); restart it when that changed
-    (try-restart: only if it runs, i.e. its server.json is enabled). Returns whether anything changed."""
-    lc = laptop_config(cfg)
-    changed = False
-    if lc is None:
-        for p in (LAPTOP_DROPIN, path("laptop-browser.json")):
+def load_mcp_pairing(server):
+    """A single enabled server can only use its own pairing file."""
+    pairing = path(f"{server}-pairing.json")
+    if not os.path.lexists(pairing):
+        if server == "browser" and not os.path.lexists(path("config.json")):
+            return None  # The host browser can run without a home line.
+        raise Failed(f"{server} needs a separate pairing. Rerun make home-line-setup on the laptop.")
+    cfg = read_json(pairing)
+    if not (isinstance(cfg, dict) and set(cfg) == {"address", "port", "token"}
+            and tailnet_address(cfg["address"]) and type(cfg["port"]) is int and 1024 <= cfg["port"] <= 65535
+            and isinstance(cfg["token"], str) and len(cfg["token"]) >= 32):
+        raise Failed(f"{pairing} is damaged. Rerun make home-line-setup on the laptop.")
+    return cfg
+
+
+def install_browser_credential(cfg, unit, dropin, credential, source, *, enabled=True):
+    """Update one unit's credential and restart a running unit if its configuration changed."""
+    if cfg is None:
+        changed = False
+        for p in (dropin, path(source)):
             if os.path.lexists(p):
                 os.unlink(p)
                 changed = True
     else:
-        creds = json.dumps(dict(lc, tz=TZ_NAME))
-        changed = write_if_changed(path("laptop-browser.json"), creds, 0o600, private=True)
-        changed = write_if_changed(LAPTOP_DROPIN, dropin_text(lc, "laptop-browser", "laptop-browser.json"),
-                                   0o644) or changed
+        creds = {k: cfg[k] for k in ("address", "port", "token")}
+        changed = write_if_changed(path(source), json.dumps(dict(creds, tz=TZ_NAME)), 0o600, private=True)
+        changed = write_if_changed(dropin, dropin_text(cfg, credential, source), 0o644) or changed
     if changed:
         systemctl("daemon-reload")
-        systemctl("try-restart", LAPTOP_UNIT)
+        if enabled:
+            systemctl("try-restart", unit)
     return changed
 
 
@@ -1059,40 +1075,55 @@ def systemctl(*args):
 
 def cmd_install():
     need_owner("--install")
+    try:
+        allowed = instance_switches.mcp_allowlist(instance_switches.load())
+    except instance_switches.SwitchError as exc:
+        raise Failed(str(exc)) from None
+    browser = allowed is None or "browser" in allowed
+    laptop = allowed is None or "laptop-browser" in allowed
     files.ensure_dir(PUBLIC_DIR, mode=0o755)
-    cfg = load_config()
-    if cfg is None:
-        changed = False
-        for p in (DROPIN, path("browser.json")):
-            if os.path.lexists(p):
-                os.unlink(p)
-                changed = True
-        if changed:
-            systemctl("daemon-reload")
-            systemctl("try-restart", BROWSER_UNIT)
-        install_laptop(None)
+    if not browser:
+        install_browser_credential(None, BROWSER_UNIT, DROPIN, "home-line", "browser.json", enabled=False)
+    if not laptop:
+        install_browser_credential(None, LAPTOP_UNIT, LAPTOP_DROPIN, "laptop-browser", "laptop-browser.json",
+                                   enabled=False)
+    if not (browser or laptop):
+        trace("homeline.install", set_up=False)
+        return "browser MCP servers are disabled on this install", {}
+    if browser and laptop:
+        cfg = load_config()
+        lc = laptop_config(cfg)
+        if allowed is not None and lc is None:
+            raise Failed("Laptop browser needs pairing. Run make home-line-setup on the laptop.")
+    else:
+        cfg = load_mcp_pairing("browser") if browser else None
+        lc = load_mcp_pairing("laptop-browser") if laptop else None
+    if cfg is None and lc is None:
+        install_browser_credential(None, BROWSER_UNIT, DROPIN, "home-line", "browser.json")
+        if laptop:
+            install_browser_credential(None, LAPTOP_UNIT, LAPTOP_DROPIN, "laptop-browser", "laptop-browser.json")
         trace("homeline.install", set_up=False)
         return "home line: not set up (make home-line-setup on the laptop; README: Home line)", {}
     ip, note = join_tailnet()
-    if ip and cfg.get("host_address") != ip:
+    # The pairing file contains both credentials. Only rewrite it when both servers are enabled.
+    if browser and laptop and cfg and ip and cfg.get("host_address") != ip:
         cfg["host_address"] = ip
         write_private(path("config.json"), json.dumps(cfg))
-    creds = json.dumps({"address": cfg["address"], "port": cfg["port"], "token": cfg["token"], "tz": TZ_NAME})
-    changed = write_if_changed(path("browser.json"), creds, 0o600, private=True)
-    changed = write_if_changed(DROPIN, dropin_text(cfg), 0o644) or changed
-    if changed:
-        systemctl("daemon-reload")
-        systemctl("try-restart", BROWSER_UNIT)
-    laptop_changed = install_laptop(cfg)
-    trace("homeline.install", set_up=True, changed=changed, laptop=laptop_config(cfg) is not None)
-    lines = [f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}",
-             f"host address: {ip or 'unknown'}",
-             f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)"]
-    if changed:
-        lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
-    lc = laptop_config(cfg)
-    lines.append(f"laptop browser: Mac {lc['address']}:{lc['port']}" if lc else
-                 "laptop browser: not paired (rerun make home-line-setup on the laptop)")
+    changed = browser and install_browser_credential(cfg, BROWSER_UNIT, DROPIN, "home-line", "browser.json")
+    laptop_changed = laptop and install_browser_credential(lc, LAPTOP_UNIT, LAPTOP_DROPIN, "laptop-browser",
+                                                           "laptop-browser.json")
+    trace("homeline.install", set_up=True, changed=changed, laptop=lc is not None)
+    lines = [f"host address: {ip or 'unknown'}"]
+    if cfg:
+        lines.insert(0, f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}")
+        lines.append(f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)")
+        if changed:
+            lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
+    else:
+        lines.append(f"Tailscale: {note}")
+    if laptop:
+        lines.append(f"laptop browser: Mac {lc['address']}:{lc['port']}" if lc else
+                     "laptop browser: not paired (rerun make home-line-setup on the laptop)")
     if laptop_changed:
         lines.append(f"laptop browser config updated; {LAPTOP_UNIT} restarted if it was running")
     return "\n".join(lines), {}

@@ -17,6 +17,7 @@ from unittest import mock
 
 import support
 from support import LIB, ROOT
+from ra_common import instance_switches
 
 import skills
 
@@ -193,18 +194,40 @@ class StatusAndCliTest(TempRoot):
         (self.dst() / "SKILL.md").write_text("edited")
         self.assertIn("differs", skills.status(["alpha"], home=self.home, root=self.root)[0])
 
+    def test_mcp_policy_filters_a_partial_skill_and_removes_stale_skills(self):
+        policy = self.root / "instance.json"
+        host = ROOT / "host"
+        with (mock.patch.object(instance_switches, "PATH", policy),
+              mock.patch.object(instance_switches, "_protected", return_value=True),
+              mock.patch.object(skills.tracing, "write_action") as trace_action):
+            self.assertEqual(skills.install(["claude", "codex"], home=self.home, root=host), 0)
+            policy.write_text('{"mcp": {"enabled": ["browser"]}}')
+            self.assertEqual(skills.install(["claude"], home=self.home, root=host), 0)
+            for account in (".claude", ".codex"):
+                installed = self.home / account / "skills"
+                self.assertFalse((installed / "award-trip-search").exists())
+                self.assertFalse((installed / "flight-price-baseline").exists())
+                rendered = (installed / "web-ladder/SKILL.md").read_text()
+                self.assertIn("browser_open", rendered)
+                self.assertNotIn("laptop", rendered)
+                self.assertTrue((installed / "job-routing").is_dir())
+            trace_action.assert_any_call("agentctl", "mcp.skill.disable", "ok")
+            policy.write_text('{"mcp": {"enabled": []}}')
+            self.assertEqual(skills.install(["claude"], home=self.home, root=host), 0)
+            self.assertFalse((self.home / ".claude/skills/web-ladder").exists())
+
     def test_cli_installs_the_repo_skills_for_claude_and_codex(self):
         """End to end with the real host/ tree: what agentctl install runs."""
         env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         for _ in range(2):
-            p = subprocess.run([sys.executable, "-I", str(LIB / "skills.py"), "install", "claude", "codex"],
+            p = subprocess.run(support.tool_argv(LIB / "skills.py", "install", "claude", "codex"),
                                capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stderr, "", "second run is quiet")
         for d in (".claude", ".codex"):
             script = self.home / d / "skills/award-trip-search/scripts/rank_trips.py"
             self.assertTrue(os.access(script, os.X_OK), script)
-        p = subprocess.run([sys.executable, "-I", str(LIB / "skills.py"), "status", "claude", "codex"],
+        p = subprocess.run(support.tool_argv(LIB / "skills.py", "status", "claude", "codex"),
                            capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.count(" ok\n"), 2 * len(skills.repo_skills()), p.stdout)

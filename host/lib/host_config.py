@@ -69,17 +69,21 @@ def instance_policy():
 
 
 def switch_command(argv):
-    """Print policy for agentctl, or guard a systemd channel start before credentials load."""
+    """Print policy for agentctl, or check a unit's switch before systemd loads its credentials."""
     policy = instance_policy()
-    guard = argv[0] == "channel-start"
-    channel = argv[1] if guard else None
+    guard = argv[0] in ("channel-start", "mcp-start")
+    name = argv[1] if guard else None
+    mcp = argv[0] == "mcp-start"
     code, reason = 0, None
     try:
         configured = policy.load()
         channels = policy.channels(configured)
-        if guard and channels[channel] is False:
-            code, reason = 3, "channel_disabled"
-            print(f"{channel} is disabled on this install", file=sys.stderr)
+        allowed = policy.mcp_allowlist(configured)
+        if guard:
+            disabled = (allowed is not None and name not in allowed) if mcp else channels[name] is False
+            if disabled:
+                code, reason = 3, "mcp_disabled" if mcp else "channel_disabled"
+                print(f"{name} is disabled on this install", file=sys.stderr)
         elif not guard:
             if argv[0] == "channel-policy":
                 channels["telegram_configured"] = (configured or {}).get("channels", {}).get("telegram")
@@ -88,12 +92,13 @@ def switch_command(argv):
                     ["systemctl", "is-enabled", "--quiet", "remote-agent-slack.service"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 ).returncode == 0
-            print(json.dumps({"channels": channels}, indent=2))
+            print(json.dumps({"channels": channels, **({"mcp": configured["mcp"]}
+                             if configured and "mcp" in configured else {})}, indent=2))
     except (OSError, policy.SwitchError) as exc:
         code, reason = 1, "invalid_switches"
         print(f"agentctl: error: {exc}", file=sys.stderr)
     if argv[0] != "channel-policy":
-        action = f"{channel}.start" if guard else "instance-switches"
+        action = "mcp.start" if mcp else f"{name}.start" if guard else "instance-switches"
         if os.geteuid() == 0:
             from ra_common import trace
 
@@ -269,7 +274,7 @@ def main(argv=None):
     name per line; unknown providers are reported on stderr."""
     argv = sys.argv[1:] if argv is None else argv
     if argv in (["instance-switches"], ["channel-policy"]) or (
-        len(argv) == 2 and argv[0] == "channel-start" and argv[1] in ("telegram", "slack")
+        len(argv) == 2 and (argv[0] == "mcp-start" or (argv[0] == "channel-start" and argv[1] in ("telegram", "slack")))
     ):
         return switch_command(argv)
     if argv == ["route-providers"] or (

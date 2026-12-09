@@ -60,6 +60,7 @@ MCP_HOME = pathlib.Path(os.environ.get("RA_MCP_HOME", "/opt/ra-mcp"))
 SECRETS = pathlib.Path("/srv/agent/secrets/mcp")
 USER = "ra-mcp"  # the build user: package managers run as it; no server runs as it
 UNIT_TEMPLATE = "ra-mcp@.service"
+CHECK_TEMPLATE = "remote-agent-mcp-check@.service"
 SYSTEMD = pathlib.Path("/etc/systemd/system")
 NODE_URL = "https://nodejs.org/dist/{v}/node-{v}-linux-{arch}.tar.xz"
 PROTOCOL = "2025-06-18"
@@ -195,13 +196,15 @@ def command(server, environ=None, root=RA_ROOT, home=MCP_HOME):
 
 
 def find(name, root=RA_ROOT):
-    for s in reg.load(root):
+    for s in reg.load(root, allowlist={name}):
         if s["name"] == name:
             return s
     raise SystemExit(f"no MCP server {name!r} in {reg.servers_dir(root)}")
 
 
 def cmd_exec(name):
+    # The separate systemd prerequisite checks instance policy before credentials load.
+    # This process runs in the service sandbox and can only read the registry.
     server = find(name)
     if not server["enabled"]:
         raise SystemExit(f"{name} is disabled in its server.json")
@@ -464,8 +467,8 @@ def ensure_chromium_profile(server, home=MCP_HOME):
     return mcp_apparmor.ensure(server["name"], binaries, write_if_changed, log)
 
 
-def unit_text(root=RA_ROOT):
-    return (root / "systemd" / UNIT_TEMPLATE).read_text().replace("@RA_ROOT@", str(root))
+def unit_text(root=RA_ROOT, template=UNIT_TEMPLATE):
+    return (root / "systemd" / template).read_text().replace("@RA_ROOT@", str(root))
 
 
 def dropin_text(server, root=RA_ROOT):
@@ -552,21 +555,49 @@ def gc(servers, failed=(), root=RA_ROOT, home=MCP_HOME):
             shutil.rmtree(d, ignore_errors=True)
 
 
+def stop_stale(wanted):
+    from ra_common import trace
+
+    failed = []
+    for name in sorted(managed_units() - wanted):
+        result = systemctl("disable", "--now", unit(name))
+        trace.trace_write("agentctl", int(bool(result.returncode)), action="mcp.stop",
+                          reason="systemctl_failed" if result.returncode else None)
+        if result.returncode:
+            failed.append(name)
+            log(f"error: could not stop and disable {unit(name)}: {result.stderr.strip()}")
+            continue
+        shutil.rmtree(SYSTEMD / f"{unit(name)}.d", ignore_errors=True)
+        mcp_apparmor.remove(name, log)
+        log(f"stopped and disabled {unit(name)}")
+        deploy_note("stopped", unit(name))
+    return failed
+
+
 def cmd_install(root=RA_ROOT, home=MCP_HOME):
     if os.geteuid() != 0:
         raise SystemExit("run as root (sudo agentctl install)")
     try:
-        servers = reg.local(reg.enabled(reg.load(root)))
-    except reg.RegistryError as e:
-        log(f"error: registry invalid, nothing changed: {e}")
+        allowed = reg.instance_allowlist(root)
+    except reg.RegistryError as exc:
+        log(f"error: {exc}")
         return 1
+    try:
+        servers = reg.local(reg.enabled(reg.load(root, allowlist=allowed)))
+    except reg.RegistryError as exc:
+        if allowed is not None:
+            stop_stale(allowed)
+        log(f"error: {exc}")
+        return 1
+    failed = stop_stale({s["name"] for s in servers})
     rt = reg.runtimes(root)
     home.mkdir(parents=True, exist_ok=True)
     os.chmod(home, 0o755)
-    ensure_user()
+    if servers or allowed is None:
+        ensure_user()
     if servers:
         ensure_packages()
-    failed = []
+    write_if_changed(SYSTEMD / CHECK_TEMPLATE, unit_text(root, CHECK_TEMPLATE))
     changed_unit = write_if_changed(SYSTEMD / UNIT_TEMPLATE, unit_text(root))
     ready = []
     for s in servers:
@@ -591,18 +622,14 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
             failed.append(s["name"])
     if any(s["secrets"] for s in servers):
         SECRETS.mkdir(mode=0o700, exist_ok=True)  # under agentctl's root-only /srv/agent/secrets
-    wanted = {s["name"] for s in servers}
-    stale = sorted(managed_units() - wanted - set(failed))
-    for name in stale:
-        systemctl("disable", "--now", unit(name))
-        shutil.rmtree(SYSTEMD / f"{unit(name)}.d", ignore_errors=True)
-        mcp_apparmor.remove(name, log)
-        log(f"stopped and disabled {unit(name)} (no longer in the registry or disabled)")
-        deploy_note("stopped", unit(name))
     systemctl("daemon-reload", check=True)
     for s, changed in ready:
         u = unit(s["name"])
-        systemctl("enable", u)
+        enabled = systemctl("enable", u)
+        if enabled.returncode and allowed is not None:
+            failed.append(s["name"])
+            log(f"error: could not enable {u}: {enabled.stderr.strip()}")
+            continue
         active = systemctl("is-active", "--quiet", u).returncode == 0
         if changed or changed_unit or not active:
             r = systemctl("restart", u)
@@ -714,12 +741,16 @@ def server_status(s, timeout=10):
 
 def cmd_status(root=RA_ROOT):
     try:
-        servers = reg.load(root)
+        allowed = reg.instance_allowlist(root)
+        servers = reg.load(root, allowlist=allowed)
     except reg.RegistryError as e:
         print(f"registry invalid: {e}")
         return 1
-    if not servers:
+    disabled = reg.excluded(root, allowed)
+    if not servers and not disabled:
         print("no MCP servers in the registry (host/mcp/servers/)")
+    for name in sorted(disabled):
+        print(f"{name}: disabled on this install")
     for s in servers:
         print("\n".join(server_status(s)))
     return 0
@@ -729,7 +760,7 @@ def brief(root=RA_ROOT):
     """One line for `agentctl status` and Telegram /host: unit state of every enabled server
     (no HTTP probe: /host must stay fast)."""
     try:
-        servers = reg.enabled(reg.load(root))
+        servers = reg.enabled(reg.load(root, allowlist=reg.instance_allowlist(root)))
     except reg.RegistryError:
         return "MCP: registry invalid (agentctl mcp status)"
     parts = []
