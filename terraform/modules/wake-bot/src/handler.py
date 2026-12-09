@@ -640,7 +640,8 @@ def cmd_sleep(text, chat_id, user_id):
 
 def cmd_task(text, chat_id, user_id):
     import tasks
-    return telegram_reply_parts(chat_id, tasks.handle_command(command_name(text), text, chat_id, user_id))
+    reply = tasks.handle_command(command_name(text), text, chat_id, user_id)
+    return telegram_reply_parts(chat_id, reply) if reply is not None else http(200, "ok")
 
 
 def telegram_reply_parts(chat_id, text):

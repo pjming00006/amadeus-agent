@@ -88,6 +88,7 @@ import secrets as pysecrets
 from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 import activity
 from activity_event import valid_trace_id
@@ -96,7 +97,7 @@ import email_approval
 import task_preferences
 import task_settings
 from destinations import (legacy_task_account_unverified, legacy_task_pin, task_profile_id, task_profile_label,
-                          task_profile_name)
+                          task_list_text, task_profile_name)
 from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
 from tgfmt import BUTTON, notice, shorten, title_entities
 
@@ -847,7 +848,8 @@ def as_dict(s, t, now=None, inspect_settings=False):
         routing = task_settings.routing(t, state)
     legacy = "profile_id" not in routing and any(key in routing for key in ("agent", "account", "account_source"))
     profile = legacy_task_pin(routing) if legacy else routing.get("profile_id")
-    name = task_profile_name(profile, task_settings.profile_name(t, state))
+    # Pending Confirm text must still match what was sent. Current lists resolve the ID on the host.
+    name = task_profile_name(profile, t.get("profile_name")) if not inspect_settings else None
     return {
         **({"preferences": prefs} if prefs else {}),
         **({"legacy_routing": True} if legacy and not is_todo(t) else {}),
@@ -910,9 +912,7 @@ def next_run_short(expr, now=None, end=None):
 
 
 def card(s, t, now=None):
-    """One /tasks card (docs/STYLE.md "Lists"): "<emoji> <since MM/DD HH:MM> · <id> · <state>", the full
-    summary, the next run, the chat it delivers to (chat_label), then until / agent when they aren't the
-    defaults. Not used for Confirm messages (describe(): those are re-rendered and byte-compared on the tap)."""
+    """One /tasks card and its pin for live display. Confirm cards use describe() instead."""
     now = now or now_local()
     d = as_dict(s, t, now, inspect_settings=True)
     since = d["active_since"] and datetime.fromisoformat(d["active_since"])
@@ -931,13 +931,39 @@ def card(s, t, now=None):
         lines.append(f"  Next run: {nxt}")
     lines.append(f"  Chat: {d['chat']}")
     extra = [d["until"] and f"until {d['until']}"]
-    if not todo:
-        lines.append(f"  Profile: {task_profile_label(d['profile'], d.get('profile_name'))}")
     if d.get("preferences"):
         lines.append(f"  Execution settings: {task_preferences.summary(d['preferences'])}")
     if any(extra):
         lines.append("  " + " · ".join(x for x in extra if x))
-    return "\n".join(lines)
+    return "\n".join(lines), None if todo else d["profile"]
+
+
+def list_cards():
+    items = with_titles(live(prune(list_all())))
+    if not items:
+        return notice("⏰ Tasks", "No scheduled tasks. Ask the agent in plain words, or use /at and /every."), []
+    now = now_local()
+    # Active first (soonest next run first), then pending.
+    items.sort(key=lambda st: (st[0].get("State") != "ENABLED",
+                               (next_run(st[0]["ScheduleExpression"], now) or now.max.replace(tzinfo=tz())),
+                               st[1].get("id") or ""))
+    return notice("⏰ Tasks", ("Time zone", TZ_NAME)), [card(s, t, now) for s, t in items]
+
+
+def list_for_chat(chat_id, user_id):
+    heading, cards = list_cards()
+    if h.CHAT_QUEUE_URL and any(id_ and id_ != "default" for _, id_ in cards):
+        trace_id = activity.new_trace_id()
+        try:
+            if h.instance()["State"]["Name"] == "running":
+                h.send_to_bridge({"task_list": {"heading": heading, "cards": cards}, "chat_id": chat_id,
+                                  "user_id": user_id, "trace_id": trace_id})
+                activity.record("chat", "tasks_list", "started", actor=h.who(user_id), details={"trace_id": trace_id})
+                return None  # the bridge resolves current names from the host's catalog
+        except (BotoCoreError, ClientError):
+            activity.record("chat", "tasks_list", "failed", actor=h.who(user_id),
+                            details={"trace_id": trace_id, "reason": "dispatch_failed"})
+    return task_list_text(heading, cards)
 
 
 # --- Host requests (agent-tasks) --------------------------------------------
@@ -1640,18 +1666,10 @@ def parse_every(spec):
 
 
 def handle_command(cmd, text, chat_id, user_id):
-    """Returns the reply text for /tasks, /cancel, /at, /every (each but /tasks recorded in the activity log)."""
+    """Return reply text, or None if the bridge will answer /tasks."""
     try:
         if cmd == "tasks":
-            items = with_titles(live(prune(list_all())))
-            if not items:
-                return notice("⏰ Tasks", "No scheduled tasks. Ask the agent in plain words, or use /at and /every.")
-            now = now_local()
-            # Active first (soonest next run first), then pending, each card in full (no cut-off prompts).
-            items.sort(key=lambda st: (st[0].get("State") != "ENABLED",
-                                       (next_run(st[0]["ScheduleExpression"], now) or now.max.replace(tzinfo=tz())),
-                                       st[1].get("id") or ""))
-            return notice("⏰ Tasks", ("Time zone", TZ_NAME)) + "\n\n" + "\n\n".join(card(s, t, now) for s, t in items)
+            return list_for_chat(chat_id, user_id)
         if cmd == "cancel":
             parts = text.split()
             if len(parts) < 2:

@@ -15,6 +15,7 @@ with spaces are still accepted. If a name is ambiguous, use the ID and rename th
 
 Use `--profile NAME_OR_ID` with `agent-tasks create|followup|edit` or `agent-dev start` to pin work.
 `agent-tasks edit ID --clear-profile` restores default routing. See [Routing](routing.md) for kind defaults.
+Task lists show the current profile name. When the host is off, `/tasks` shows pinned IDs.
 
 From an interactive chat, an agent can propose edits with `sudo ra-routes profiles propose`:
 

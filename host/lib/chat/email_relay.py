@@ -21,6 +21,7 @@ with "laptop": true (/laptop status) to `--laptop-status`.
 Job routing ({"routes_approval": {...}}: the owner's /routes set|reset, signed by the Lambda, or an Approve / Discard
 tap under an agent's proposal) goes to `sudo -n ra-routes --approval`; {"routes_status": true} (/routes, host
 running) is answered here from root's rules file (lib/job_routes.py), display only.
+Scheduled task lists with pins ({"task_list": {...}}) use the host's current profile catalog.
 """
 
 import json
@@ -220,6 +221,18 @@ def run_profiles_status(tg, body):
                          reason if sent else "send_failed", trace_id)
 
 
+def run_task_list(tg, body):
+    from named_profiles import task_list_catalog
+    from ra_common.destinations import task_list_text
+
+    trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+    task_list = body["task_list"]
+    catalog = task_list_catalog()
+    sent = tg.send(body["chat_id"], task_list_text(task_list["heading"], task_list["cards"], catalog))
+    tracing.write_action("bridge", "bridge.tasks_list", "ok" if sent else "error",
+                         None if sent else "send_failed", trace_id, catalog_available=catalog is not None)
+
+
 def run_repo_created(tg, body, runner=subprocess.run):
     """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
     run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
@@ -231,7 +244,7 @@ def wanted(body):
                                        or "app_approval" in body or "calendar_approval" in body
                                        or "repo_created" in body or "homeline_approval" in body
                                        or "routes_approval" in body or bool(body.get("routes_status"))
-                                       or bool(body.get("profiles_status"))
+                                       or bool(body.get("profiles_status")) or bool(body.get("task_list"))
                                        or "peer_approval" in body or bool(body.get("peer_status"))
                                        or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
 
@@ -268,5 +281,7 @@ def relay(tg, body):
         run_profiles_status(tg, body)
     elif body.get("routes_status"):
         run_routes_status(tg, body)
+    elif body.get("task_list"):
+        run_task_list(tg, body)
     else:
         run_sendas_status(tg, body)

@@ -358,7 +358,7 @@ class RaTurnSignTest(unittest.TestCase):
 class AgentSideTest(unittest.TestCase):
     """agent-tasks and the dev-job queue use root's signature; skipping their own checks doesn't help."""
 
-    def run_tasks(self, argv, kind=None, skip_own_check=False):
+    def run_tasks(self, argv, kind=None, skip_own_check=False, list_tasks=None):
         agent_tasks = support.load_tool("agent-tasks")
         calls = []
 
@@ -368,6 +368,8 @@ class AgentSideTest(unittest.TestCase):
                 result = {"ok": True}
                 if pin := calls[-1].get("profile_id"):
                     result["profile"] = pin
+                if calls[-1]["action"] == "list" and list_tasks is not None:
+                    result["tasks"] = list_tasks
                 return {"Payload": io.BytesIO(json.dumps(result).encode())}
 
         cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
@@ -411,6 +413,19 @@ class AgentSideTest(unittest.TestCase):
                     self.assertEqual(sent[0]["profile_id"], builtin.id)
                     result = json.loads(out)
                     self.assertEqual((result["profile"], result["profile_name"]), (builtin.id, "pro"))
+
+    def test_agent_tasks_list_resolves_current_ids_and_discards_stale_names(self):
+        pin, other, retired, missing = ("p-" + letter * 24 for letter in "abcd")
+        catalog = {p.id: p for p in (agent_profiles.Profile(pin, "long", "codex", "alt", None, {}),
+                                    agent_profiles.Profile(other, "pro", "codex", "alt", None, {}),
+                                    agent_profiles.Profile(retired, "old", "codex", "alt", None, {}, retired=True))}
+        old_response = [{"profile": id_, "profile_name": "pro"} for id_ in (pin, retired, missing)]
+        with mock.patch("named_profiles.load", return_value=catalog):
+            code, _, out = self.run_tasks(["list"], list_tasks=old_response)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["tasks"], [{"profile": pin, "profile_name": "long"},
+                                                   {"profile": retired, "profile_status": "retired"},
+                                                   {"profile": missing, "profile_status": "unavailable"}])
 
     def test_agent_tasks_reads_prompt_file_into_the_signed_request(self):
         prompt = "Check tomorrow's reply.\n第二行 📅\n"

@@ -20,6 +20,8 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
+from chat import email_relay  # noqa: E402
+from ra_common.agent_profiles import Profile  # noqa: E402
 
 LA = ZoneInfo("America/Los_Angeles")
 NOW = datetime(2026, 11, 24, 18, 28, tzinfo=LA)  # a Tuesday evening
@@ -209,11 +211,42 @@ class TasksTest(unittest.TestCase):
                                                   f"task:on:{out['id']}", out["id"]))
         self.confirm(out["id"], card)
         self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
-        self.assertIn(f"Profile: pro · {pin}", tasks.handle_command("tasks", "/tasks", 7, "42"))
 
         followup = self.followup(profile_id=pin, profile_name="new")
         self.assertEqual((followup["profile"], followup["profile_name"]), (pin, "new"))
         self.assertIn(f"Profile: new · {pin}", self.sent[-1][1]["text"])
+
+    def test_tasks_list_uses_current_pin_name_after_rename_and_reuse(self):
+        pin, other = ("p-" + letter * 24 for letter in "ab")
+        out = self.create(at="2026-11-25 09:00", profile_id=pin, profile_name="pro")
+        confirmation = self.confirmation(out)
+        catalog = {p.id: p for p in (Profile(pin, "long", "codex", "alt", None, {}),
+                                    Profile(other, "pro", "codex", "alt", None, {}))}
+        with mock.patch.object(h, "CHAT_QUEUE_URL", "q"), \
+                mock.patch.object(h, "instance", return_value={"State": {"Name": "running"}}) as instance, \
+                mock.patch.object(h, "send_to_bridge") as queue, \
+                mock.patch("named_profiles.load", return_value=catalog):
+            self.assertEqual(h.cmd_task("/tasks", 7, "42")["body"], "ok")
+            (body,), _ = queue.call_args
+            self.assertTrue(email_relay.wanted(body))
+            self.assertEqual(tasks.activity.RECORDED[-1]["details"]["trace_id"], body["trace_id"])
+            tg = mock.Mock()
+            with mock.patch.object(email_relay.tracing, "write_action") as trace:
+                email_relay.relay(tg, body)
+            chat_id, reply = tg.send.call_args.args
+            self.assertEqual(chat_id, 7)
+            self.assertIn(f"Profile: long · {pin}", reply)
+            self.assertNotIn("Profile: pro", reply)
+            self.assertEqual(trace.call_args.args, ("bridge", "bridge.tasks_list", "ok", None, body["trace_id"]))
+
+            instance.return_value = {"State": {"Name": "stopped"}}
+            offline = json.loads(h.cmd_task("/tasks", 7, "42")["body"])["text"]
+            self.assertIn(f"Profile: {pin} (catalog unavailable)", offline)
+            self.assertNotIn("Profile: pro", offline)
+            queue.assert_called_once()
+
+        self.confirm(out["id"], confirmation)  # the old approval text still verifies
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
 
     def test_create_rejects_utc(self):
         for req in ({"at": "2026-11-25T04:30:00Z"}, {"schedule": "at(2026-11-25T04:30:00Z)"}):
@@ -898,7 +931,7 @@ class TasksTest(unittest.TestCase):
                          {k: v for k, v in persisted.items() if k not in ("chat_id", "chat_title")})
         listed = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((listed["preferences"], listed["profile"]), (approved, "codex-main"))
-        self.assertEqual(listed["profile_name"], "quick")
+        self.assertNotIn("profile_name", listed)
 
         clear_pin = self.sign({"action": "edit", "id": tid, "profile_id": None, "chat_id": "7", "user_id": "42"})
         self.assertTrue(tasks.handle_request(clear_pin)["ok"])
