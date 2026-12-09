@@ -11,6 +11,10 @@ POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
 RULE_BULLET = re.compile(r"^- \*\*(R-[A-Z]+-\d+) · ", re.M)
 STRUCTURED_FIELDS = {"effect", "trigger", "rule"}
 TRIGGERS = ("normal", "rare", "owner_only_rare")
+BRIEF_ACCEPTANCE = re.compile(
+    r"(?:[-*] )?(?:Owner decision(?: \d{4}-\d{2}-\d{2})?: )?"
+    r"(?:Grade|Accept) [^.!?;:\s][^.!?;:]* as (?:a )?follow-?up\.?", re.I
+)
 
 
 class ReviewPolicy:
@@ -68,12 +72,16 @@ class ReviewPolicy:
             raise ValueError("Invalid structured finding facts")
         quote = finding.get("accepted_by_brief")
         if (self.honor_brief_acceptance and case != "merge_conflict" and isinstance(quote, str)
-                and quote.strip() and quote.splitlines() == [quote] and quote in task):
+                and BRIEF_ACCEPTANCE.fullmatch(quote) and quote in task.splitlines()):
             return "followup"
         override = self.cases.get(case, {})
-        trigger = override.get("trigger", "normal" if self.strict_rare(task) else trigger)
         effect = override.get("effects", {}).get(effect, effect)
         grades = self.matrix[effect]
+        if self.strict_rare(task):
+            trigger = "normal"
+        # Forced normal grading for wrong-chat delivery yields to the security matrix's owner-only grade.
+        if not (case == "wrong_chat" and trigger == "owner_only_rare" and trigger in grades):
+            trigger = override.get("trigger", trigger)
         if trigger == "owner_only_rare" and trigger not in grades:
             trigger = "rare"
         severity = grades[trigger]

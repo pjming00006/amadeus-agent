@@ -70,6 +70,25 @@ class ReviewPolicyTest(unittest.TestCase):
             with self.subTest(quote=quote):
                 self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": quote}, task + "\n"), "blocker")
 
+    def test_owner_acceptance_requires_a_complete_affirmative_decision(self):
+        case = next(case for case in CASES if case["id"] == "accepted-preflight-race")
+        facts = case["facts"]
+        decision = "Grade the Claude preflight race as followup."
+        rejected = "Owner decision: Do not grade the Claude preflight race as followup."
+        ordinary = "Test the Claude preflight race."
+        for task, quote in (
+            (ordinary, ordinary),
+            (rejected, rejected),
+            (rejected, "grade the Claude preflight race as followup."),
+            (f"{decision} The owner rejected that proposal.", decision),
+            (f"{decision[:-1]} only with a separate owner approval.", decision[:-1]),
+        ):
+            with self.subTest(task=task, quote=quote):
+                self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": quote}, task), "blocker")
+        accepted = "- Accept the Claude preflight race as a follow-up."
+        self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": accepted}, f"{ordinary}\n{accepted}"),
+                         "followup")
+
     def test_owner_only_trigger_preserves_strict_overrides_and_other_effects(self):
         facts = next(case["facts"] for case in CASES if case["id"] == "owner-only-preflight-race")
         self.assertEqual(POLICY.grade(facts, "Review: strict rare cases"), "blocker")
@@ -78,6 +97,14 @@ class ReviewPolicyTest(unittest.TestCase):
         self.assertEqual(POLICY.grade({**facts, "effect": "functional"}, ""), "followup")
         with self.assertRaises(ValueError):
             POLICY.grade({**facts, "trigger_reason": ""}, "")
+
+    def test_wrong_chat_honors_owner_only_security_grade_unless_brief_is_strict(self):
+        facts = {"effect": "security", "trigger": "owner_only_rare", "rule": "R-CHAT-1", "policy_case": "wrong_chat",
+                 "trigger_reason": "The owner races two of their own commands."}
+        self.assertEqual(POLICY.grade(facts, ""), "followup")
+        self.assertEqual(POLICY.grade(facts, "Review: strict rare cases"), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "trigger": "rare"}, ""), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "effect": "functional"}, ""), "major")
 
     def test_older_base_policy_keeps_both_exceptions_disabled(self):
         source = (support.ROOT / POLICY_PATH).read_text()

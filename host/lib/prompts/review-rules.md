@@ -57,17 +57,19 @@ refused. Nobody is watching live.
     host. Use `normal` or `rare` if a third party, web content, email, repo content or another agent can
     trigger it, or if you cannot establish that only the owner can. For either rare trigger, give a
     one-line `trigger_reason` naming the condition. Report the actual trigger even under a strict brief.
-  - `accepted_by_brief` (optional): when the supplied policy allows it, give a verbatim one-line quote
-    from the original job brief that explicitly accepts this specific risk or assigns it `followup`.
-    The quote must include the risk and the decision. Keep accepted risks in the findings so the runner
-    can list them as PR follow-ups. Omit this field for any risk the brief does not explicitly accept.
+  - `accepted_by_brief` (optional): when the supplied policy allows it, quote the entire line from
+    the original job brief that affirmatively assigns this specific risk to `followup`. Follow the
+    acceptance wording in the policy. Keep accepted risks in the findings so the runner can list them
+    as PR follow-ups. Omit this field for any risk the brief does not explicitly accept.
   - `rule`: a relevant rule ID from the supplied policy, or `none`. The rule is a citation.
   - `policy_case` (optional): `money_or_owner_data`, `owner_data_loss`, `broken_deploy`, `merge_conflict`,
     `wrong_chat` (delivery to the wrong chat),
     `required_record` (the brief requires this metric or record), `required_behavior` (the brief requires
     handling this specific condition),
     `required_tests` (a failing check or missing coverage the brief requires), or `none`. Use the
-    strongest applicable case. Use `functional` for test failures and missing requested behavior.
+    strongest applicable case. For an owner-only wrong-chat race the brief explicitly requires
+    handling, use `required_behavior` and report the privacy effect. Use `functional` for test
+    failures and missing requested behavior with no stronger effect.
     For merge conflicts, use file `merge` and case `merge_conflict`.
 - End your reply with exactly one fenced ```json block:
   {"verdict": "approve" | "changes", "summary": "one paragraph",
