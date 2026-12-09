@@ -392,6 +392,10 @@ class FindReviewTest(unittest.TestCase):
                 reply = "```json\n" + json.dumps({"verdict": "changes", **fields}) + "\n```"
                 self.assertIsNone(dev_job_pr.verdict_block(reply))
 
+    def test_empty_findings_are_valid_only_for_approval(self):
+        self.assertEqual(dev_job_pr.verdict_block(REVIEW_APPROVE)["verdict"], "approve")
+        self.assertIsNone(dev_job_pr.verdict_block(REVIEW_APPROVE.replace('"approve"', '"changes"')))
+
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
 class ReplyTextsTest(unittest.TestCase):

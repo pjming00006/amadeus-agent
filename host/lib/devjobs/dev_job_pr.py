@@ -93,6 +93,8 @@ def verdict_block(text):
         findings = r.get("findings")
         if not isinstance(findings, list) or any(not isinstance(f, dict) for f in findings):
             continue
+        if verdict == "changes" and not findings:
+            continue
         result = {"verdict": verdict, "summary": str(r.get("summary") or ""), "findings": findings}
         if findings:
             result["verdict"] = "changes" if blocking_findings(result) else "approve"

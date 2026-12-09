@@ -69,4 +69,5 @@ refused. Nobody is watching live.
       "severity": "blocker" | "major" | "minor" | "followup"}]}
   Omit `trigger_reason` for normal triggers. With a supplied policy, `severity` is an optional proposal
   and the runner computes the final grade and verdict. Without a supplied policy, include `severity`
-  and omit the policy fields. Say "approve" when no blocker or major findings remain.
+  and omit the policy fields. Say "approve" when no blocker or major findings remain. A "changes"
+  verdict must include at least one finding.
