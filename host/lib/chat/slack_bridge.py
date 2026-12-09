@@ -11,12 +11,14 @@ from pathlib import Path
 import re
 import signal
 import sys
+from threading import Condition
 import time
 
 if __name__ == "__main__":
     host = Path(__file__).resolve().parents[2]
     sys.path[:0] = [str(host / "lib"), str(host / "rootlib"), str(host)]
 
+from chat.settings_barrier import SettingsBarrier  # noqa: E402
 from chat.slack_api import RateLimited, SlackAPI, SlackError, SlackInstall  # noqa: E402
 from chat.slack_state import TurnStore  # noqa: E402
 from chat.text_turn import AuthenticatedActor, Destination, InboundText, MessageRef  # noqa: E402
@@ -85,6 +87,19 @@ class SlackBridge:
         self.wake = asyncio.Event()
         self.verified = asyncio.Event()
         self.stopping = asyncio.Event()
+        self.loop = None
+        self.settings_barrier = SettingsBarrier(Condition(), self.setting_report, wake=self.wake_worker)
+
+    def wake_worker(self):
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(self.wake.set)
+
+    def setting_report(self, body, control, outcome, reason):
+        action("chat.settings", outcome, body["trace_id"], reason, control=control)
+
+    def dispatchable(self, row):
+        return row["phase"] != "queued" or not self.settings_barrier.blocked(
+            self.store.scope(self.store.destination(row)), row["accepted_at"])
 
     async def receive(self, socket, bot_user):
         async for frame in socket:
@@ -145,6 +160,7 @@ class SlackBridge:
                            wall_ms=None if started is None else int((time.monotonic() - started) * 1000))
 
     async def dispatch(self, row, destination):
+        model, instruction = self.model, self.instruction
         try:
             await self.api.require_internal(destination)
         except SlackError as exc:
@@ -153,7 +169,7 @@ class SlackBridge:
             return
         if self.stopping.is_set():
             return
-        if self.model is None:
+        if model is None:
             action("dispatch", "refused", row["trace"], "model_not_configured")
             self.store.ready(row, SETUP_REPLY, notice=True)
             return
@@ -162,7 +178,7 @@ class SlackBridge:
         started = time.monotonic()
         try:
             reply = await asyncio.to_thread(
-                self.model.reply, [{"role": "system", "content": self.instruction}, *messages],
+                model.reply, [{"role": "system", "content": instruction}, *messages],
             )
         except ValueError:
             self.store.ready(row, MODEL_ERROR, notice=True)
@@ -201,10 +217,11 @@ class SlackBridge:
             action("post", "ok", row["trace"], message_chars=len(escaped_chars))
 
     async def work(self):
+        self.loop = asyncio.get_running_loop()
         self.recover()
         while not self.stopping.is_set():
             self.wake.clear()
-            row = self.store.pending()
+            row = self.store.pending(self.dispatchable)
             if row is None:
                 await self.wake.wait()
                 continue

@@ -60,8 +60,22 @@ class Workers:
     def enqueue(self, mid, item):
         """Hand a pending item ({"handle", "sent", "body", ...}) to the workers. Call with self.cond held."""
         item.setdefault("at", time.monotonic())  # arrival: the turn event's queue_ms
+        if "settings_waited" not in item:
+            item["settings_waited"] = self.settings_barrier.blocked(
+                lane(item["body"]), item["sent"], item.get("change"), queued_at=item["at"])
         self.pending[mid] = item
         self.cond.notify_all()  # every worker: one may be waiting inside chat_album.gather
+
+    def queue_setting_turn(self, body, mid, receipt, sent):
+        """Register the tap now and run it in its normal place in the turn queue."""
+        body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+
+        def enqueue(change):
+            with self.cond:
+                self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body, "change": change})
+
+        self.settings_barrier.submit(lane(body), sent, body, body["command"], enqueue,
+                                     skip=lambda: self.delete(receipt))
 
     def bridge_note(self):
         """One line for /host about the chat queue."""
@@ -81,18 +95,28 @@ class Workers:
             return None
         tasks = sum(1 for t in self.running.values() if t.kind == "task")
         seen = set()
-        for mid in sorted(self.pending, key=lambda k: self.pending[k]["sent"]):  # stable: arrival order on ties
-            body = self.pending[mid]["body"]
+        for mid in sorted(self.pending, key=lambda k: (self.pending[k]["sent"], self.pending[k]["at"])):
+            item = self.pending[mid]
+            body = item["body"]
             key = lane(body)
             if key in self.running or key in seen:
                 continue  # one turn per chat at a time; and never pass an older message of the same chat
             seen.add(key)
+            if self.settings_barrier.blocked(key, item["sent"], item.get("change"), queued_at=item["at"]):
+                continue
             if exclusive(body) and self.running:
                 continue
             if self.tb.turn_kind(body) == "task" and tasks >= TASK_TURNS:
                 continue
             return mid
         return None
+
+    def settings_predecessors(self, key, sent):
+        """Earlier turns already held for a change should run before a second change."""
+        active = self.running.get(key)
+        return (active and active.settings_waited and active.sent < sent) or any(
+            item.get("settings_waited") and lane(item["body"]) == key and item["sent"] < sent
+            for item in self.pending.values())
 
     def next_message(self):
         """Blocks until pick() allows a pending message; takes it as a running Turn in its lane."""
@@ -107,6 +131,8 @@ class Workers:
             body, now = item["body"], time.monotonic()
             turn = Turn(lane(body), self.tb.turn_kind(body), self.lock, item["sent"], body)
             turn.started_at, turn.exclusive = now, exclusive(body)
+            turn.settings_waited = item.get("settings_waited", False)
+            turn.change = item.get("change")
             self.running[turn.key] = turn
             at = item.get("at", now)
             # Slot wait: the part of the queue wait after its chat's previous turn ended (cap, task
@@ -148,7 +174,34 @@ class Workers:
                 set_current_turn(None)
                 self.finished(turn, item["body"])
 
+    def run_setting_turn(self, body, turn, change):
+        """Release the worker at the settings deadline even if a check is still returning."""
+        complete = False
+
+        def run():
+            nonlocal complete
+            set_current_turn(turn)
+            try:
+                change.run(lambda: self.dispatch_turn(body, turn))
+            finally:
+                set_current_turn(None)
+                with self.cond:
+                    complete = True
+                    self.cond.notify_all()
+
+        with self.cond:
+            if not change.done:
+                threading.Thread(target=run, name="chat-settings-turn", daemon=True).start()
+                self.cond.wait_for(lambda: complete or change.failed)
+            if change.timed_out:
+                turn.abort("timeout")
+
     def handle_message(self, body, turn):
+        if turn.change:
+            return self.run_setting_turn(body, turn, turn.change)
+        return self.dispatch_turn(body, turn)
+
+    def dispatch_turn(self, body, turn):
         """Dispatch a turn and record the terminal outcome of a queued /here."""
         try:
             if body.get("command") == "idle_summary":
@@ -158,7 +211,7 @@ class Workers:
             log(f"error handling message: {e!r}")
             result = "error", "command_failed"
         if body.get("queued_here") is not True:
-            return
+            return result
         if result is None:  # provider and fallback outcomes are in the turn events
             if turn.aborted:
                 result = "refused", "stopping" if turn.abort_reason == "stopping" else "superseded"
@@ -174,6 +227,7 @@ class Workers:
         deadline = start + seconds
         with self.cond:
             self.stopping = True
+            self.cond.notify_all()
             running = len(self.running)
             if self.running:
                 log(f"stopping: waiting up to {seconds} s for {len(self.running)} running turn(s)")

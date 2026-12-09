@@ -92,11 +92,9 @@ def backup_uses_vault(backup, vault, switches):
 
 def native_memory(agent):
     """True when providers/<agent>/provider.sh declares provider_native_memory."""
-    try:
-        text = (RA_ROOT / "providers" / agent / "provider.sh").read_text()
-    except OSError:
-        return False
-    return re.search(r"^provider_native_memory\(\)", text, re.M) is not None
+    from accounts import provider_text
+
+    return re.search(r"^provider_native_memory\(\)", provider_text(agent, RA_ROOT), re.M) is not None
 
 
 def memory_section(agent, profile=None):
