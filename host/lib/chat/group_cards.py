@@ -71,8 +71,8 @@ class GroupCards:
     def save(self):
         host_config.write_json(self.path, self.cards)
 
-    def submit(self, kind, body, receipt=None):
-        self.events.put((kind, body, receipt))
+    def submit(self, kind, body, receipt=None, *, change=None):
+        self.events.put((kind, body, receipt, change))
 
     def tick(self):
         with self.worker_lock:
@@ -103,16 +103,18 @@ class GroupCards:
         # Handle queued membership/command changes before refreshing any cards.
         for _ in range(100):
             try:
-                kind, body, receipt = self.events.get_nowait()
+                kind, body, receipt, change = self.events.get_nowait()
             except Empty:
                 break
             trace = body.get("trace_id") or tracing.new_trace_id()
             try:
-                outcome, reason = self.event(kind, body, trace)
+                outcome, reason = self.event(kind, body, trace, change=change)
                 if receipt:
                     self.bridge.delete(receipt)
             except Exception as e:  # noqa: BLE001
                 outcome, reason = "error", type(e).__name__
+            if change:
+                change.finish(outcome, reason)
             if kind != "observe" or reason != "unchanged":
                 tracing.write_action("bridge", f"group_card.{kind}", outcome, reason, trace)
         if not self.events.empty():
@@ -143,7 +145,7 @@ class GroupCards:
         return (self.bridge.owner is not None and st.get("owner") == str(self.bridge.owner)
                 and st["owner"] in self.bridge.allowed)
 
-    def event(self, kind, body, trace):
+    def event(self, kind, body, trace, *, change=None):
         if kind == "todo_fire":
             return self.todo_fire(body, trace)
         if kind == "todo_clear":
@@ -183,7 +185,7 @@ class GroupCards:
                 return self.command(key, st, body, trace, migrated=True)
             return "refused", "before_removal"
         if kind == "tap":
-            return self.tap(key, st, body, trace)
+            return self.tap(key, st, body, trace, change=change)
         was_authorized = self.authorized(st)
         if not was_authorized:
             st.update(owner=str(self.bridge.owner), settled=False, owner_at=order(body))
@@ -549,7 +551,7 @@ class GroupCards:
         self.bridge.tg.send(int(key), notice("📌 Conversation card", ("Status", status), hint))
         return outcome, reason if outcome != "ok" else status.replace(" ", "_")
 
-    def tap(self, key, st, body, trace):
+    def tap(self, key, st, body, trace, *, change=None):
         if (not self.authorized(st) or not st.get("on", True) or not st.get("pinned") or not st.get("revision")
                 or body.get("message_id") != st.get("mid") or body.get("revision") != st.get("revision")):
             return "refused", "stale_card"
@@ -569,8 +571,11 @@ class GroupCards:
         if self.permission(key) is not True:
             self.refresh_safely(key, st, trace)
             return "refused", "pin_not_allowed"
-        if action == "go" and not self.bridge.switch_to(int(key), target, menu=context[:2]):
-            return "refused", "switch_refused"
+        if action == "go":
+            if not self.bridge.switch_to(int(key), target, menu=context[:2], change=change):
+                return "refused", "switch_refused"
+            if change:
+                change.finish("ok")
         if action in ("clear", "resend"):
             item = self.todos.get(target)
             if not item or item.get("chat") != key or item.get("state") != "open":

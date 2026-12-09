@@ -28,6 +28,7 @@ agent_settings.remote_control_account (default main).
 Stdlib only; never reads or prints credentials (logged_in() asks provider_status).
 """
 
+import json
 import os
 import pathlib
 import re
@@ -57,10 +58,15 @@ def provider_text(provider, root=RA_ROOT):
     """Read provider.sh for metadata without sourcing it."""
     if not re.fullmatch(r"[a-z0-9_-]+", provider or ""):
         return ""
-    try:
-        return (root / "providers" / provider / "provider.sh").read_text()
-    except OSError:
-        return ""
+    path = root / "providers" / provider / "provider.sh"
+
+    def read():
+        try:
+            return path.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    return host_config.turn_value(("provider_metadata", path), read)
 
 
 def load_provider_module(provider, name, root=RA_ROOT):
@@ -229,6 +235,12 @@ def codex_sandbox(provider, sandbox=None, *, readonly=False):
     return agent_profiles.effective_sandbox(provider, sandbox, settings, readonly=readonly)
 
 
+def with_launch_settings(environ):
+    """Pass the host settings already used by this turn to provider shell functions."""
+    environ["RA_LAUNCH_SETTINGS"] = json.dumps(host_config.settings(host_config.load(environ.get("RA_CONFIG"))))
+    return environ
+
+
 def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_gateway_resume=False, **popen_kw):
     """provider_chat [session] for (provider, account) in its own process group (so the caller can
     kill all of it), stdin/stdout/stderr piped as text -> the Popen. extra_env goes on top of
@@ -252,7 +264,7 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_ga
     e["RA_SHARED_MEMORY_ENABLED"] = "1" if switches.memory(switches.load())["enabled"] else "0"
     p = subprocess.Popen(["bash", "-c", provider_script(provider, 'provider_chat "$1"', root, strict=True),
                           "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True, env=e, start_new_session=True, **popen_kw)
+                         stderr=subprocess.PIPE, text=True, env=with_launch_settings(e), start_new_session=True, **popen_kw)
     from tracing import turn_record  # lazily (it imports ra_common from host/rootlib)
     problem = turn_record.started(p, e.get("RA_TASK_KIND"), env=e)
     if problem:
@@ -274,7 +286,7 @@ def logged_in(provider, account, root=RA_ROOT, timeout=30, *, model=None, requir
         if require_ready:
             environ["RA_REQUIRE_READY"] = "1"
         return subprocess.run(["bash", "-c", provider_script(provider, "provider_status", root)], capture_output=True, timeout=timeout,
-                              env=environ).returncode == 0
+                              env=with_launch_settings(environ)).returncode == 0
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
 
@@ -288,6 +300,7 @@ def require_logged_in(provider, account, root=RA_ROOT):
         raise ValueError(f"{label(provider, account)} isn't logged in. {login_hint(provider, account)}")
 
 
+@host_config.turn_settings()
 def probe_model(provider, account, model, root=RA_ROOT):
     """Check a proposed model with its login. -> 0, 3 (model refused), 4 (skipped: managed login) or 1."""
     from ra_common.agent_profiles import MODEL, NATIVE_MODEL_AGENTS
@@ -304,7 +317,7 @@ def probe_model(provider, account, model, root=RA_ROOT):
                 return 1
         with tempfile.TemporaryDirectory(prefix="ra-model-") as cwd:
             cmd = provider_script(provider, 'provider_probe_model "$1"', root, cd_home=False)
-            with subprocess.Popen(["bash", "-c", cmd, "_", model], env=env(provider, account, root=root),
+            with subprocess.Popen(["bash", "-c", cmd, "_", model], env=with_launch_settings(env(provider, account, root=root)),
                                   cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
                 try:
