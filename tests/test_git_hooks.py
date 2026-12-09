@@ -167,8 +167,8 @@ class HookTest(unittest.TestCase):
             subprocess.run(["bash", str(INSTALL), str(clone), "repo"], check=True, capture_output=True, env=GIT_ENV)
             # the old probe would now report "write access: NO"
             self.assertNotEqual(git(clone, "push", "--dry-run", "origin", "HEAD", check=False).returncode, 0)
-            r = subprocess.run(["bash", "-c", probe], env={**GIT_ENV, "DEST": str(clone)}, capture_output=True,
-                               text=True)
+            r = subprocess.run(["bash", "-c", probe], env={**GIT_ENV, "DEST": str(clone), "url": str(remote)},
+                               capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(git(remote, "for-each-ref").stdout, "")
 
@@ -370,6 +370,72 @@ github_repo_allow() { echo "would add to allowlist"; }
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 3, result.stderr)
             self.assertEqual(result.stdout, "")
+
+    def clone_with_fake_github(self, d, prepare):
+        """cmd_clone owner/notes against a fake ssh that serves local bare repos and logs every target."""
+        root = pathlib.Path(d)
+        remotes, home = root / "remotes", root / "home"
+        for name in ("notes", "vault"):
+            seed = root / f"seed-{name}"
+            git(root, "init", "-q", "-b", "main", str(seed))
+            git(seed, "commit", "-q", "--allow-empty", "-m", name)
+            git(root, "clone", "-q", "--bare", str(seed), str(remotes / f"owner/{name}.git"))
+        dest = home / "workspace/notes"
+        git(root, "clone", "-q", str(remotes / "owner/notes.git"), str(dest))
+        git(root / "seed-notes", "commit", "-q", "--allow-empty", "-m", "newer")
+        git(root / "seed-notes", "push", "-q", str(remotes / "owner/notes.git"), "main")
+        prepare(dest)
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh/deploy_owner__notes").write_text("key")
+        ssh_log = root / "ssh.log"
+        fake_ssh = root / "fake-ssh"
+        fake_ssh.write_text(f'#!/bin/bash\necho "$*" >> "{ssh_log}"\ncd "{remotes}" && exec sh -c "${{@: -1}}"\n')
+        fake_ssh.chmod(0o755)
+        script = r"""
+AGENT_HOME=$1 AGENT_USER=agent VAULT_REPO=owner/vault VAULT_PATH="$1/vault"
+repo_check() { :; }
+load_channel_switches() { :; }
+install_pre_push() { :; }
+github_repo_allow() { echo allowed; }
+die() { echo "$*" >&2; exit 1; }
+sudo() { shift 3; "$@"; }
+""" + agentctl_function("as_agent_repo") + agentctl_function("cmd_clone") + "\ncmd_clone owner/notes"
+        env = {**GIT_ENV, "HOME": str(home), "GIT_SSH_COMMAND": str(fake_ssh)}
+        r = subprocess.run(["bash", "-eu", "-c", script, "_", str(home)], capture_output=True, text=True, env=env)
+        return r, dest, (ssh_log.read_text() if ssh_log.exists() else ""), remotes
+
+    @NEEDS
+    def test_existing_clone_reaches_only_the_approved_repo(self):
+        """An agent-writable .git/config cannot point the pull or the write probe at the disconnected vault."""
+        vault = "git@github.com:owner/vault.git"
+
+        def redirect(dest):
+            git(dest, "remote", "add", "vault", vault)
+            git(dest, "config", "branch.main.remote", "vault")
+            git(dest, "config", "remote.origin.pushurl", vault)
+
+        with tempfile.TemporaryDirectory() as d:
+            r, dest, ssh_log, remotes = self.clone_with_fake_github(d, redirect)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("allowed", r.stdout)
+            self.assertIn("git-upload-pack 'owner/notes.git'", ssh_log)
+            self.assertIn("git-receive-pack 'owner/notes.git'", ssh_log)
+            self.assertNotIn("vault", ssh_log)
+            self.assertEqual(git(dest, "rev-parse", "HEAD").stdout,
+                             git(remotes / "owner/notes.git", "rev-parse", "main").stdout)
+            self.assertEqual(git(dest, "config", "--get-all", "remote.origin.pushurl", check=False).stdout, "")
+
+    @NEEDS
+    def test_url_rewrites_to_another_repo_are_refused(self):
+        approved, vault = "git@github.com:owner/notes.git", "git@github.com:owner/vault.git"
+        for key in ("insteadOf", "pushInsteadOf"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as d:
+                r, _, ssh_log, _ = self.clone_with_fake_github(
+                    d, lambda dest, key=key: git(dest, "config", f"url.{vault}.{key}", approved))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("refusing", r.stderr)
+                self.assertNotIn("vault", ssh_log)
+                self.assertNotIn("allowed", r.stdout)
 
 
 class DevJobPushTest(unittest.TestCase):
