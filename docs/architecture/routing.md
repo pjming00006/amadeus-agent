@@ -20,9 +20,9 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 A chat holds later turns while a settings change is pending in that chat. The hold ends
 when the change succeeds, fails, or reaches 10 seconds. Waiting turns start in order
-using the settings in effect when they start. A summary or profile readiness check
-that times out leaves the conversation unchanged. Both bridges use the same dispatch
-rule. The Slack mention pilot uses its startup model and has no in-chat settings controls.
+using the settings in effect when they start. A late change can affect later turns.
+Both bridges use the same dispatch rule. The Slack mention pilot uses its startup model
+and has no in-chat settings controls.
 
 Each turn uses one snapshot of its host settings, profile catalog, routing rules and
 provider metadata.

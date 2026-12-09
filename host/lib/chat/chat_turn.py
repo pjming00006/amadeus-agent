@@ -379,8 +379,8 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
                                 **({"previous_summary": summary} if summary else {}))
         if not change:
             tb.save_state(state)
-    if change and not change.save_chat(tb.STATE_FILE, state, previous, fresh, turn.lock,
-                                       eligible=lambda: not turn.aborted and not change.expired):
+    if change and not tb.save_setting_chat(change, state, previous, fresh, turn.lock,
+                                           eligible=lambda: not turn.aborted and not change.expired):
         reason = "timeout" if change.expired else "superseded"
         record("refused", reason)
         return "refused", reason

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import subprocess
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support
@@ -37,6 +38,7 @@ from test_local_provider import HAVE_SHELL  # noqa: E402
 USER = "42"
 AGENTS = ["claude", "codex", "deepseek"]
 FLASH, PRO = "deepseek-flash", "deepseek-pro"
+REAL_RUN_AGENT = tb.run_agent
 
 
 class ConfigMixin:
@@ -92,6 +94,7 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
         self.addCleanup(os.environ.__setitem__, "RA_TRACES", os.environ["RA_TRACES"])
         os.environ["RA_TRACES"] = str(self.tmp / "traces")
         self.use_config()
+        self.enterContext(mock.patch.object(tb, "STATE_WRITER", settings_barrier.ChatStateWriter()))
         self.calls = []  # {"agent", "session", "model", "text", "chat", "images"}
         patches = {"STATE_FILE": self.tmp / "chats.json", "chat_agents": lambda: list(AGENTS),
                    "default_agent": lambda: "claude", "fallback_agents": lambda: [],
@@ -208,21 +211,46 @@ class SettingsBarrierTest(BridgeBase):
         self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
 
     def test_slow_state_write_releases_chat_without_delaying_other_chat(self):
+        self.check_slow_state_write(stall_publish=False)
+
+    def test_slow_final_replace_releases_both_chats_and_repairs_disk(self):
+        self.check_slow_state_write(stall_publish=True)
+
+    def check_slow_state_write(self, *, stall_publish):
         entered = threading.Event()
+        repaired = threading.Event()
         stage = host_config.stage_json
+        flush = tb.STATE_WRITER._flush
         self.state["1"] = {"profile_id": FLASH}
+
+        def stall():
+            entered.set()
+            if not self.release.wait(2):
+                raise AssertionError("test did not release persistence")
+
+        def repair(*args):
+            try:
+                flush(*args)
+            finally:
+                repaired.set()
 
         @contextmanager
         def slow_stage(path, state, *args, **kwargs):
             with stage(path, state, *args, **kwargs) as publish:
-                if state.get("1", {}).get("profile_id") == PRO:
-                    entered.set()
-                    if not self.release.wait(2):
-                        raise AssertionError("test did not release persistence")
-                yield publish
+                is_candidate = state.get("1", {}).get("profile_id") == PRO
+                if is_candidate and not stall_publish:
+                    stall()
+
+                def replace():
+                    if is_candidate and stall_publish:
+                        stall()
+                    publish()
+
+                yield replace
 
         with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.3),
-              mock.patch.object(host_config, "stage_json", slow_stage)):
+              mock.patch.object(host_config, "stage_json", slow_stage),
+              mock.patch.object(tb.STATE_WRITER, "_flush", side_effect=repair)):
             self.ingest("/new deepseek-pro")
             self.assertTrue(entered.wait(1))
             self.ingest("waiting")
@@ -235,15 +263,48 @@ class SettingsBarrierTest(BridgeBase):
             self.bridge.finished(turn, item["body"])
             with self.bridge.cond:
                 self.assertTrue(self.bridge.cond.wait_for(lambda: self.bridge.pick() == "m2", timeout=1))
-            item, turn = self.bridge.next_message()
+            self.run_pending()
+            self.assertFalse(self.release.is_set())
             self.join_threads()
-            self.bridge.handle_message(item["body"], turn)
-            self.bridge.finished(turn, item["body"])
+            if stall_publish:
+                self.assertTrue(repaired.wait(1))
             timer.join(1)
         self.assertEqual([(call["text"], call["model"]) for call in self.calls],
                          [("other chat", None), ("waiting", FLASH)])
         self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
-        self.assertEqual(tb.load_state()["1"]["profile_id"], FLASH)
+        self.assertEqual(self.notices(), [])
+        self.assertEqual(json.loads(tb.STATE_FILE.read_text()), self.state)
+        self.assertEqual(self.state["1"]["profile_id"], FLASH)
+
+    def test_slow_new_conversation_button_validation_releases_both_chats(self):
+        entered = threading.Event()
+        agents = tb.chat_agents
+        self.state["1"] = {"profile_id": FLASH, "session": "kept", "conv_id": "current",
+                           "idle": {"token": "notice", "conv": "current", "at": 1000}}
+
+        def validate():
+            if settings_barrier.current_change.get():
+                entered.set()
+                if not self.release.wait(2):
+                    raise AssertionError("test did not release button validation")
+            return agents()
+
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.3),
+              mock.patch.object(tb, "chat_agents", side_effect=validate)):
+            self.ingest("", command="idle_new", token="notice")
+            self.assertTrue(entered.wait(1))
+            self.ingest("waiting")
+            self.ingest("other chat", chat=2)
+            with self.bridge.cond:
+                self.assertEqual(self.bridge.pick(), "m3")
+                timer = self.bridge.settings_barrier.lanes["1"][0].timer
+            self.run_pending()
+            self.join_threads()
+            timer.join(1)
+        self.assertEqual([(call["text"], call["session"]) for call in self.calls],
+                         [("other chat", None), ("waiting", "kept")])
+        self.assertEqual(self.state["1"]["conv_id"], "current")
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
 
     def test_continue_releases_chat_while_attachment_preflight_is_stalled(self):
         checking = threading.Event()
@@ -342,24 +403,31 @@ class SettingsBarrierTest(BridgeBase):
                 generations.append(path)
                 if len(generations) > 1:
                     return ""
+                return read(path, *args, **kwargs) + "\nPROMPT_PROFILE=lean\n"
             return read(path, *args, **kwargs)
 
-        def launch(agent, *args, **kwargs):
-            launch_metadata.append((accounts.single_binding(agent, tb.RA_ROOT), cs.models_of(agent)))
-            return self.fake_agent(agent, *args, **kwargs)
+        def launch(agent, account, session, extra, root, **kwargs):
+            launch_metadata.append((accounts.single_binding(agent, root), cs.models_of(agent), extra["RA_MODEL"]))
+            self.assertIn("The full rules:", extra["RA_INSTRUCTIONS"])
+            return SimpleNamespace(returncode=0)
 
+        reply = json.dumps({"session_id": "deepseek-1", "text": "Pro reply", "error": None})
         with (mock.patch.object(agent_profiles, "load", wraps=agent_profiles.load) as profiles,
               mock.patch.object(tb.job_routes.routes, "load", wraps=tb.job_routes.routes.load) as routes,
               mock.patch.object(tb, "chat_agents", side_effect=lambda: tb.job_routes.chat_capable(tb.RA_ROOT)) as agents,
               mock.patch.object(pathlib.Path, "read_text", read_text),
-              mock.patch.object(tb, "run_agent", side_effect=launch)):
+              mock.patch.object(tb, "run_agent", REAL_RUN_AGENT),
+              mock.patch.object(accounts, "start_chat", side_effect=launch),
+              mock.patch.object(tb.gpu_wake, "before_turn", return_value=None),
+              mock.patch.object(tb.turn_record, "kill_strays"),
+              mock.patch.object(tb, "collect", return_value=(reply, "", False))):
             self.dispatch("launch")
         agents.assert_called_once()
         self.assertEqual(generations, [provider_file])
-        self.assertEqual(launch_metadata, [(True, {"flash": FLASH, "pro": PRO})])
+        self.assertEqual(launch_metadata, [(True, {"flash": FLASH, "pro": PRO}, PRO)])
         profiles.assert_called_once()
         routes.assert_called_once()
-        self.assertEqual(self.calls[-1]["model"], PRO)
+        self.assertIn("Pro reply", self.tg.texts()[-1])
 
     def test_signed_route_approval_uses_same_barrier(self):
         entered = threading.Event()

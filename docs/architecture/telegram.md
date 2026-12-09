@@ -132,9 +132,10 @@ flowchart LR
   turns](#read-only-turns)) runs alone: it starts only when nothing else runs and nothing starts beside it,
   because root treats every process in the bridge's service as part of it. Dev jobs stay in their own
   service, one at a time.
-- **Per-chat state:** the running turns are a map chat → Turn. `/new`, the stay button, `/chats`, the idle
-  notice and albums look only at that chat's turn; commands are still answered at once by the main loop.
-  Chat state (`telegram-chats.json`) is written under one lock by every thread.
+- **Per-chat state:** the running turns are a map chat → Turn. Settings changes hold later turns in their
+  own chat for up to 10 seconds. The bridge can dispatch turns while a settings write is in flight.
+  If a late replacement wrote a stale copy of `telegram-chats.json`, the writer flushes live chat state
+  back to disk. A restart during that write can recover whichever copy reached disk.
 - **Tracing:** each turn event carries `queue_ms`, `slot_wait_ms` and `concurrency` ([Tracing](tracing.md#tracing));
   the journal has a "turn started in chat … : n/2 running, waited …" line per turn. `/host` shows the running
   turns and the waiting messages.
