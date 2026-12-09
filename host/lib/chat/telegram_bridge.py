@@ -785,14 +785,27 @@ class Bridge(Controls, Workers):
 
 def main():
     global TIMEZONE
+    policy = host_config.instance_policy().load()
+    required = (policy or {}).get("channels", {}).get("telegram") is True
     cfg = load_chat_config()
     if not cfg:
+        if required:
+            log(f"Telegram is enabled. Set up the /{RA_NAME}/chat parameter and its bot token.")
+            return 1
         log(f"no /{RA_NAME}/chat parameter (wake bot not deployed); idling")
         time.sleep(600)
         return 0
+    if required and (not cfg.get("queue_url") or not cfg.get("bot_token_parameter")
+                     or not host_config.chat_users(cfg)):
+        log(f"Telegram is enabled. Check the queue, bot token and allowed users in /{RA_NAME}/chat.")
+        return 1
+    token = host_config.bot_token(cfg, ssm)
+    if required and not token.strip():
+        log("Telegram is enabled. Set its bot token in SSM.")
+        return 1
     TIMEZONE = cfg.get("timezone") or "UTC"
     import host_status  # same directory
-    bridge = Bridge(Telegram(host_config.bot_token(cfg, ssm)), sqs, cfg["queue_url"],
+    bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
                     set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None))

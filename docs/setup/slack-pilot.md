@@ -26,9 +26,9 @@ with a fresh `@agent` mention from the enrolled owner. The reply stays in that S
 1. On Ubuntu, install the `python3-websockets` package. On the existing host, use the normal
    host deploy after merge. On a Slack-only Linux host with systemd, place the merged
    checkout's `host/` contents under `/opt/remote-agent`, owned by root and readable by the
-   service. Copy `/opt/remote-agent/systemd/remote-agent-slack.service` to
-   `/etc/systemd/system/`. The standalone service needs neither `agentctl install` nor any
-   AWS or Telegram setup.
+   service. Copy `remote-agent-slack.service` and `remote-agent-channel-check@.service` from
+   `/opt/remote-agent/systemd/` to `/etc/systemd/system/`. The standalone service uses local
+   settings and credentials and can start without AWS or `agentctl install`.
 2. Create `/etc/remote-agent` if needed with `sudo install -d -m 0755 /etc/remote-agent`.
    Create `slack.json` there, owned by root and readable by the service (mode `0644`).
    Use a stable, unique `install_id`. Use a new ID when enrolling a different app, workspace
@@ -56,12 +56,13 @@ with a fresh `@agent` mention from the enrolled owner. The reply stays in that S
    `xapp-`), `bot_token` (the bot token starting with `xoxb-`), and `model_key` (the restricted
    project key). Systemd passes a private credential copy to the service. Keep these
    values out of chat, shell arguments, Git and `slack.json`.
-5. Run `sudo systemctl daemon-reload`, then `sudo systemctl enable --now remote-agent-slack.service`.
-   On a full remote-agent host, Telegram stays enabled by default. For a Slack-only host
-   that also uses `agentctl install`, create `/etc/remote-agent/telegram.disabled` before install.
-   If the Telegram service already runs and you want to turn it off, also run
-   `sudo systemctl disable --now remote-agent-chat.service`.
-   To pause Slack independently, run `sudo systemctl disable --now remote-agent-slack.service`.
+5. For a Slack-only install, use the work example in [Instance switches](../architecture/instance-switches.md).
+   On a full remote-agent host, set `channels.slack` to `true` and run `sudo agentctl install`
+   to manage Slack with the other channels. On a standalone host, run `sudo systemctl daemon-reload`,
+   then `sudo systemctl enable --now remote-agent-slack.service`.
+   To turn off Slack, set `channels.slack` to `false` and apply the change as described in
+   [Instance switches](../architecture/instance-switches.md). Existing installs without a switch
+   file can still enable and disable Slack directly with systemd.
 
 ## Smoke test
 
@@ -77,7 +78,8 @@ with a fresh `@agent` mention from the enrolled owner. The reply stays in that S
   message with a newly added mention. Expect silence.
 - If the bot stays silent, check `sudo journalctl -u remote-agent-slack.service`.
   Check the allowlist, workspace, app, enrolled user and channel sharing settings.
-  A missing model configuration gives a setup reply in the thread once Slack is connected.
+  With `channels.slack` set to `true`, missing model settings or credentials fail startup.
+  The legacy pilot can still connect and reply with setup instructions when its model is missing.
 
 Thread text and metadata-only traces live under the private systemd state directory
 `/var/lib/remote-agent-slack`. Completed events and context age out after seven days

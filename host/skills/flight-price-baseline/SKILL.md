@@ -112,7 +112,7 @@ Then, in this order:
 Add a diary bullet in `Diary/YYYY/YYYY-MM-DD.md` (PT date, `- [HH:MM] ...`, link the note). Then follow
 the host's rules for the vault: on this host, commit and push right away.
 
-## 5. Reply (Telegram, owner's language)
+## 5. Reply in the owner's language
 
 Use bold label → value lines, never tables (docs/STYLE.md):
 1. Lead with a one-line result: saved to which note (and the commit), plus the search time.

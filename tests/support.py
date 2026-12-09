@@ -61,6 +61,13 @@ if str(ROOTLIB) not in sys.path:
     sys.path.insert(0, str(ROOTLIB))
 import ra_common.trace  # noqa: E402
 
+# Use legacy channel defaults unless a test supplies a switch file or flag.
+from ra_common import instance_switches  # noqa: E402
+
+_SWITCH_DIR = tempfile.TemporaryDirectory(prefix="ra-test-switches-")
+instance_switches.PATH = pathlib.Path(_SWITCH_DIR.name) / "instance.json"
+instance_switches.TELEGRAM_DISABLED = pathlib.Path(_SWITCH_DIR.name) / "telegram.disabled"
+
 # agentctl install copies host/lib/sandbox_net.py into the installed ra_common (ra-app's egress proxy); here the
 # repo's host/lib copy stands in for it, so `from ra_common import sandbox_net` gets the same module.
 import sandbox_net as _sandbox_net  # noqa: E402
