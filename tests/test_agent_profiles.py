@@ -202,6 +202,46 @@ class AgentProfilesTest(routing.RaRoutesBase):
         with mock.patch.object(chat_selection.accounts, "provider_text", return_value=provider):
             self.assertEqual(chat_selection.models_of("local"), {"pro": "deepseek-pro-v2"})
 
+    def test_native_model_probe_gates_create_and_edit(self):
+        user = SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name="agent", pw_dir="/home/agent")
+        with mock.patch.object(self.rt.pwd, "getpwnam", return_value=user), \
+                mock.patch.object(self.rt.subprocess, "run", return_value=SimpleNamespace(returncode=3)) as probe, \
+                mock.patch.dict(os.environ, RA_TRACE_ID="t_1234567890123456"):
+            code, _, err = self.run_it("profiles", "propose", "create", "claude-alt", "calt-sonnet", "--model", "sonnet")
+            self.assertEqual(code, 3)
+            self.assertIn("claude alt account can't use model sonnet", err)
+            self.assertEqual(self.shown, [])
+            self.assertEqual(self.rt.pending_requests(), [])
+            self.assertEqual(self.rt.load_profiles(), {})
+            args, kwargs = probe.call_args
+            self.assertEqual(args[0][-4:], ["probe", "claude", "alt", "sonnet"])
+            self.assertEqual(kwargs["user"], user.pw_uid)
+            self.assertEqual(kwargs["env"]["RA_TRACE_ID"], "t_1234567890123456")
+            probe.return_value.returncode = 4
+            managed = self.set_profile("create", "claude-alt", "calt-managed", "--model", "opus")
+            self.assertIn("Model check: skipped", self.shown[-1]["text"])
+            self.assertEqual(self.rt.load_profiles()[managed].alias, "opus")
+            probe.return_value.returncode = 0
+            id_ = self.set_profile("create", "claude-alt", "calt-sonnet", "--model", "sonnet")
+            self.assertIn("Model: sonnet", self.shown[-1]["text"])
+            self.assertNotIn("Model check", self.shown[-1]["text"])
+            self.assertEqual(self.rt.load_profiles()[id_].alias, "sonnet")
+            self.set_profile("model", id_, "haiku")
+            self.assertEqual(self.rt.load_profiles()[id_].alias, "haiku")
+            self.set_profile("rename", id_, "calt-haiku")
+            self.assertEqual(self.rt.load_profiles()[id_].alias, "haiku")
+            self.set_profile("model", id_, "--clear")
+            self.assertIsNone(self.rt.load_profiles()[id_].alias)
+            self.assertEqual(probe.call_count, 4)
+
+    def test_invalid_native_pins_never_run_a_probe(self):
+        with mock.patch.object(self.rt, "probe_profile_model") as probe:
+            for source, model in (("claude-alt", "--help"), ("codex-alt", "two words"),
+                                  ("deepseek-pro", "sonnet")):
+                self.assertEqual(self.run_it("profiles", "propose", "create", source, "test", "--model", model)[0], 3)
+            probe.assert_not_called()
+        self.assertEqual(self.shown, [])
+
     def test_invalid_names_bindings_and_files(self):
         for ref, name, settings in (("deepseek-alt", "Pro", "{}"), ("deepseek-pro", "New\nName", "{}"),
                                     ("deepseek-pro", "Pro", '{"requires": ["reasoning_effort_control"]}')):

@@ -36,6 +36,12 @@ def model_env(agent, model, root=None):
     return model if model and model in models_of(agent, root).values() else None
 
 
+def destination_model(dest, root=None):
+    if named_profiles.is_profile(dest.ref.id) and dest.agent in agent_profiles.NATIVE_MODEL_AGENTS:
+        return dest.alias
+    return model_env(dest.agent, dest.alias, root)
+
+
 def legacy_id(agent, account=None, model=None):
     """Map an older provider/login/model tuple to its built-in profile."""
     registry = named_profiles.registry({})
@@ -151,7 +157,7 @@ def chat_account(chat, default=None):
 
 def chat_model(chat, agent=None, root=None):
     dest = current(chat, agent)
-    return model_env(dest.agent, dest.alias, root) if dest else None
+    return destination_model(dest, root) if dest else None
 
 
 def resume_account(chat, default=None, registry=None):
@@ -209,6 +215,8 @@ def agent_report(chat, agents, default, checker=None):
     lines = ["🤖 Chat profile", f"Profile: {name(id_, registry)}", f"ID: {id_}"]
     if dest:
         lines += [f"Provider: {dest.agent}", f"Login: {resume_account(chat or {}, default, registry) or 'Gateway'}"]
+        if dest.alias:
+            lines.append(f"Model: {dest.alias}")
     try:
         ids, mode = fallback_ids(job_routes.load(), id_, registry, dest.account if dest else None)
         lines.append(f"Chat fallback ({mode}): " + (" → ".join(name(i, registry) for i in ids) or "None"))

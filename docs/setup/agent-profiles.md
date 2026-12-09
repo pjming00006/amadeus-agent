@@ -21,6 +21,9 @@ From an interactive chat, an agent can propose edits with `sudo ra-routes profil
 
 ```sh
 sudo ra-routes profiles propose create pro long '{"turn_timeout_seconds":120}'
+sudo ra-routes profiles propose create claude-alt calt-sonnet --model sonnet
+sudo ra-routes profiles propose model calt-sonnet haiku
+sudo ra-routes profiles propose model calt-sonnet --clear
 sudo ra-routes profiles propose settings long '{}'
 sudo ra-routes profiles propose retire long
 sudo ra-routes profiles references PROFILE_ID
@@ -28,3 +31,12 @@ sudo ra-routes profiles references PROFILE_ID
 
 Profile changes wait for the owner's approval. Retirement keeps the ID for history and references.
 Retired profiles show as unavailable when selected. Built-ins can be renamed.
+
+Custom Claude and Codex profiles can pin a model accepted by their selected login. A short probe
+checks the model before the approval card appears. Use `/new PROFILE` to start with that model.
+Use `--clear` to restore the usual CLI selection. `/agent` shows the current profile's pin.
+
+Claude checks the model only for an identifiable Pro or Max login without managed settings.
+Managed settings can run startup hooks even in safe mode. Team and Enterprise logins
+skip the check and still get the pin. The approval card says the check was skipped.
+If the model is refused, the error appears when the profile first runs.

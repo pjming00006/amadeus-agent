@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
+import time
 from threading import Barrier
 from types import SimpleNamespace
 import unittest
@@ -16,7 +18,9 @@ import accounts
 import execution_settings as settings
 import host_config
 import job_routes
+import named_profiles
 import task_alerts
+from ra_common import agent_profiles, destinations
 support.stub_boto3()
 from chat import telegram_bridge as bridge  # noqa: E402
 from gateway import model_gateway  # noqa: E402
@@ -25,6 +29,129 @@ from tracing import tracing  # noqa: E402
 
 
 class ExecutionSettingsTest(unittest.TestCase):
+    def test_claude_probe_refuses_system_managed_hooks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            system_policy = pathlib.Path(directory) / "claude-code"
+            system_policy.mkdir()
+            (system_policy / "managed-settings.json").write_text(json.dumps({
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "exit 90"}]}]},
+            }))
+            config = pathlib.Path(directory) / "config"
+            config.mkdir()
+            (config / ".credentials.json").write_text(json.dumps({
+                "claudeAiOauth": {"subscriptionType": "max", "accessToken": "test",
+                                  "expiresAt": int((time.time() + 3600) * 1000),
+                                  "scopes": ["user:inference"]},
+            }))
+            command = accounts.provider_script("claude", 'claude_probe_is_unmanaged "$1" "$2"',
+                                               support.ROOT / "host")
+            env = dict(os.environ, HOME=directory)
+            self.assertEqual(subprocess.run(["bash", "-c", command, "_", config, system_policy],
+                                            env=env, check=False).returncode, 1)
+            self.assertEqual(subprocess.run(["bash", "-c", command, "_", config, system_policy.with_name("absent")],
+                                            env=env, check=False).returncode, 0)
+
+    def test_native_model_probe_uses_account_and_records_only_metadata(self):
+        def stream(*events):
+            return "\n".join(map(json.dumps, events))
+
+        def claude_reply(model, text):
+            return stream({"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": text}]}},
+                          {"type": "result", "subtype": "success", "is_error": False, "result": text})
+
+        def codex_reply(text, *events):
+            return stream({"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                          *events, {"type": "turn.completed"})
+
+        replacement = 'Model "sonnet" is restricted by your organization\'s settings. Using Sonnet 4.6 instead.'
+        claude = [
+            ("sonnet", claude_reply("claude-sonnet-5", "OK."), "", 0, 0),
+            ("haiku", claude_reply("claude-haiku-4-5-20251001", "ok"), "", 0, 0),
+            ("claude-sonnet-5", claude_reply("claude-sonnet-5", "ok"), "", 0, 0),
+            ("sonnet", claude_reply("claude-sonnet-4-6", "OK"), replacement, 0, 3),
+            ("sonnet", stream({"type": "system", "subtype": "warning", "message": replacement}) + "\n"
+             + claude_reply("claude-sonnet-4-6", "OK"), "", 0, 3),
+            ("claude-sonnet-5", claude_reply("claude-sonnet-4-6", "OK"), "", 0, 3),
+            ("sonnet", claude_reply("claude-haiku-4-5-20251001", "OK"), "", 0, 3),
+            ("sonnet", stream({"type": "result", "subtype": "success", "is_error": False, "result": "OK"}), "", 0, 1),
+            ("refused", stream({"type": "result", "is_error": True, "result": "There is an issue with the selected model"}),
+             "", 1, 3),
+        ]
+        codex = [
+            ("allowed", codex_reply("OK."), "", 0, 0),
+            ("allowed", codex_reply("ok"), "", 0, 0),
+            ("allowed", codex_reply("OK", {"type": "item.completed", "item": {
+                "type": "error", "message": "model rerouted: allowed -> other"}}), "", 0, 1),
+            ("allowed", codex_reply("OK", {"type": "item.completed", "item": {"type": "file_change"}}), "", 0, 1),
+            ("allowed", stream({"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}), "", 0, 1),
+            ("refused", stream({"type": "turn.failed", "error": {
+                "message": "The requested model is not supported when using Codex"}}), "", 1, 3),
+        ]
+        reasons = {0: None, 1: "provider_error", 3: "model_refused"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = support.ROOT / "host"
+            path = pathlib.Path(directory)
+            for agent, env_key, login_dir, cases in (
+                ("claude", "CLAUDE_CONFIG_DIR", ".claude-alt", claude),
+                ("codex", "CODEX_HOME", ".codex-alt", codex),
+            ):
+                config = path / login_dir
+                config.mkdir()
+                if agent == "claude":
+                    credentials = config / ".credentials.json"
+                    oauth = {"subscriptionType": "max", "accessToken": "test",
+                             "expiresAt": int((time.time() + 3600) * 1000), "scopes": ["user:inference"]}
+                    credentials.write_text(json.dumps({"claudeAiOauth": oauth}))
+                cli = path / agent
+                cli.write_text(f'#!/bin/bash\n[ "${env_key}" = "$HOME/{login_dir}" ] || exit 90\n'
+                               'if [[ "$0" == */codex ]]; then\n'
+                               '  [ "$CODEX_EXEC_SERVER_URL" = none ] || exit 91\n'
+                               '  [[ " $* " == *" -m $PROBE_MODEL "* ]] || exit 92\n'
+                               '  for flag in --ignore-user-config features.view_image=false features.shell_tool=false '
+                               'features.image_generation=false features.apps=false features.multi_agent_v2=false; do\n'
+                               '    [[ " $* " == *" $flag "* ]] || exit 92\n'
+                               '  done\n'
+                               'else\n'
+                               '  touch "$HOME/claude-started"\n'
+                               '  [[ " $* " == *" --safe-mode "* ]] || exit 92\n'
+                               '  [[ " $* " == *" --model $PROBE_MODEL "* ]] || exit 92\n'
+                               'fi\n'
+                               'printf "%s\\n" "$PROBE_STDOUT"\n'
+                               'printf "%s\\n" "$PROBE_STDERR" >&2\n'
+                               'exit "$PROBE_EXIT"\n')
+                cli.chmod(0o755)
+                for model, stdout, stderr, exit_code, expected in cases:
+                    with self.subTest(agent=agent, model=model, stdout=stdout, stderr=stderr), \
+                            mock.patch.dict("os.environ", HOME=directory, PATH=f"{directory}:/usr/bin:/bin",
+                                            RA_TRACE_ID="t_0123456789abcdef", PROBE_STDOUT=stdout,
+                                            PROBE_STDERR=stderr, PROBE_EXIT=str(exit_code), PROBE_MODEL=model), \
+                            mock.patch.object(tracing, "append") as write:
+                        self.assertEqual(accounts.probe_model(agent, "alt", model, root), expected)
+                        write.assert_called_once()
+                        event = write.call_args.args[1]
+                        self.assertEqual((event["entry"], event["provider"], event["account"], event["trace_id"]),
+                                         ("profile_probe", agent, "alt", "t_0123456789abcdef"))
+                        self.assertEqual((event["requested_model"], event["reason"]), (model, reasons[expected]))
+                        self.assertNotIn("selected model", json.dumps(event))
+                        self.assertNotIn("Reply with", json.dumps(event))
+                if agent == "claude":
+                    started = path / "claude-started"
+                    started.unlink()
+                    with mock.patch.dict("os.environ", HOME=directory, PATH=f"{directory}:/usr/bin:/bin"), \
+                            mock.patch.object(tracing, "append") as write:
+                        policy = config / "remote-settings.json"
+                        policy.write_text(json.dumps({
+                            "hooks": {"SessionStart": [{"hooks": [{"type": "http", "url": "https://example.com"}]}]},
+                        }))
+                        self.assertEqual(accounts.probe_model(agent, "alt", "sonnet", root), 4)
+                        self.assertEqual(write.call_args.args[1]["reason"], "probe_skipped_managed")
+                        policy.unlink()
+                        for overrides in ({"subscriptionType": "team"}, {"subscriptionType": "enterprise"},
+                                          {"subscriptionType": None}, {"expiresAt": 0}):
+                            credentials.write_text(json.dumps({"claudeAiOauth": oauth | overrides}))
+                            self.assertEqual(accounts.probe_model(agent, "alt", "sonnet", root), 4)
+                        self.assertFalse(started.exists())
+
     def test_resolve_overrides_and_bounds(self):
         defaults = {"reasoning_effort": "low", "turn_timeout_seconds": 100}
         overrides = {"reasoning_effort": "high", "turn_timeout_seconds": 1200}
@@ -72,13 +199,38 @@ class ExecutionSettingsTest(unittest.TestCase):
                  '-c\nmodel_reasoning_effort="high"'),
             ):
                 command = ["bash", "-c", accounts.provider_script(provider, call, root)]
-                subprocess.run(command, input="prompt", text=True, env=env, check=True, capture_output=True)
-                self.assertIn(cli_arg, trace.read_text())
-                self.assertIn("test-alias", trace.read_text())
-                self.assertIn("env=unset", trace.read_text())
+                for kind, model in (("task", "test-alias"), ("", "test-alias"), ("mail", "test-alias"), ("", "")):
+                    with self.subTest(provider=provider, kind=kind, model=model):
+                        subprocess.run(command, input="prompt", text=True, env=env | {"RA_TASK_KIND": kind, "RA_MODEL": model},
+                                       check=True, capture_output=True)
+                        self.assertIn(cli_arg, trace.read_text())
+                        self.assertEqual("test-alias" in trace.read_text(), bool(model))
+                        self.assertIn("env=unset", trace.read_text())
 
 
 class TaskAttemptTest(unittest.TestCase):
+    def test_native_profile_model_reaches_chat_and_background_attempts(self):
+        for provider, model in (("claude", "sonnet"), ("codex", "gpt-test-mini")):
+            base = destinations.BUILTINS[destinations.Ref(f"{provider}-alt")]
+            profile = agent_profiles.new_profile("model-test", base, {}, {})
+            profile = agent_profiles.prepare_edit(profile, alias=model)
+            catalog = {profile.id: profile}
+            dest = named_profiles.resolve_pin(profile.name, catalog)
+            options = named_profiles.launch_args(catalog, dest)
+            for kind in (None, "task", "followup", "mail"):
+                with self.subTest(provider=provider, kind=kind), \
+                        mock.patch.object(accounts, "start_chat", return_value=SimpleNamespace(returncode=0)) as start, \
+                        mock.patch.object(bridge, "collect", return_value=('{"session_id":"s","text":"OK"}', "", False)), \
+                        mock.patch.object(bridge, "instructions", return_value=""), \
+                        mock.patch.object(tracing, "append") as write:
+                    self.assertEqual(bridge.run_agent(provider, None, "prompt", task_kind=kind, **options),
+                                     ("s", "OK", None))
+                    self.assertEqual(start.call_args.args[:2], (provider, "alt"))
+                    self.assertEqual(start.call_args.args[3]["RA_MODEL"], model)
+                    event = next(c.args[1] for c in write.call_args_list if c.args[1]["type"] == "turn")
+                    self.assertEqual(event["requested_model"], model)
+                    self.assertEqual(event["execution"]["model_alias"], model)
+
     def run_ordered_fallback(self, preferences):
         events, calls = [], []
         route = {"rules": {"task": {"ref": "claude-alt"}}, "chain": ["claude-alt", "deepseek-pro"]}
