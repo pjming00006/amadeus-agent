@@ -6,8 +6,11 @@ tomorrow", "re-check this award seat in 3 days", "see if the CI run finished". U
 Confirm: it is active at once and the owner gets an FYI ("⏰ Follow-up set" with the time and <reason>) with a Cancel
 button. Use `create` instead for anything the owner asked to schedule, anything recurring, reminders for the
 owner, or anything that would send, share or change something when it runs.
-- `--reason`: one line the owner reads in the FYI (max 200 characters). `--prompt`: self-contained, like a
-  task's (max 2,000 characters): what to check, where, and what to report.
+- `--reason` is one line the owner reads in the FYI (max 200 characters). The prompt says what to check,
+  where, and what to report (max 2,000 characters, with emoji counting as two).
+- For long or multiline prompts, write a UTF-8 file in the shared workspace or `/tmp` first. Run
+  `agent-tasks followup` as one plain command with `--prompt-file PATH` in place of `--prompt TEXT`.
+  Use an absolute path and avoid quote concatenation like `'don'\''t'`.
 - Limits: one time only, 15 minutes to 7 days ahead; at most 5 waiting and 10 set per day; only from the
   owner's private chat with the bot. Over a limit it's refused: tell the owner, or use `agent-tasks create`
   (they confirm it) if it matters. If the FYI can't be sent, the follow-up isn't set (you get an error).

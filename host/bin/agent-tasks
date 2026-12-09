@@ -70,6 +70,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import sys
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
@@ -81,6 +82,7 @@ import host_config  # noqa: E402
 import task_preferences  # noqa: E402
 from tracing import tracing  # noqa: E402
 from tracing import turn_record  # noqa: E402
+from ra_common.signed import MAX_REQUEST  # noqa: E402
 
 
 def task_account(agent, wanted=None, environ=None):
@@ -110,6 +112,8 @@ NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks.
 SIGNED = ("create", "followup", "move", "edit")  # ra_common.signed.SIGNED_ACTIONS
 NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
            "so it only works in a Telegram turn.")
+TASK_SANDBOXED = ("`agent-tasks` ran inside the agent sandbox because it did not match the one-plain-command rule. "
+                  "Rerun it as one plain command without quote concatenation. Use --prompt-file for long text.")
 
 
 def known_chats(state_file=None):
@@ -241,6 +245,33 @@ def preference_arguments(parser):
                         help="require a destination with a reasoning effort control")
 
 
+def prompt_arguments(parser, help_text):
+    prompt = parser.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt", help=help_text)
+    prompt.add_argument("--prompt-file", metavar="PATH", help="read the prompt from a UTF-8 file")
+
+
+def read_prompt_file(path):
+    """Read as the CLI user before signing. The Lambda validates the prompt as usual."""
+    try:
+        # Avoid waiting on a FIFO before checking that the opened file is regular.
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError("--prompt-file needs a regular file.")
+            data = f.read(MAX_REQUEST + 1)
+    except OSError as e:
+        raise ValueError(f"Can't read --prompt-file: {e.strerror}.") from e
+    if len(data) > MAX_REQUEST:
+        raise ValueError("--prompt-file is too large to sign.")
+    try:
+        prompt = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError("--prompt-file must be UTF-8.") from e
+    if not prompt.strip():
+        raise ValueError("--prompt-file is empty.")
+    return prompt
+
+
 def preferences_of(args):
     value = {}
     if args.effort:
@@ -267,8 +298,7 @@ def main():
     when.add_argument("--at", help="one time, 'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
     when.add_argument("--schedule",
                       help="cron(min hour dom month dow year) | rate(N minutes|hours|days) | at(YYYY-MM-DDThh:mm:ss)")
-    c.add_argument("--prompt", required=True,
-                   help="self-contained instructions for the run (with --todo: the to-do text the owner sees)")
+    prompt_arguments(c, "self-contained instructions for the run (with --todo: the to-do text the owner sees)")
     c.add_argument("--todo", action="store_true",
                    help="a to-do for the owner: a card with Clear when due, no agent run (--at or cron() only)")
     c.add_argument("--summary", required=True, help="the schedule in plain words, e.g. 'Weekdays 09:00 until Dec 31'")
@@ -286,7 +316,7 @@ def main():
     fwhen.add_argument("--in", dest="in_", metavar="DURATION", help="from now: 90m, 36h, 2d, 1d12h")
     fwhen.add_argument("--at", help="'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
     f.add_argument("--reason", required=True, help="what you're checking back on, shown to the owner (max 200)")
-    f.add_argument("--prompt", required=True, help="self-contained instructions for the check")
+    prompt_arguments(f, "self-contained instructions for the check")
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
@@ -301,12 +331,19 @@ def main():
     if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
             and a.action not in ("list", "chats", "results"):
         if kind == "unknown" and turn_record.sandboxed():
-            return refuse(a.action, turn_record.SANDBOXED.format(cmd="agent-tasks"), "sandboxed")
+            return refuse(a.action, TASK_SANDBOXED, "sandboxed")
         return refuse(a.action, NO_JOBFAIL, "read_only")
     if a.action == "edit" and (kind in ("followup", "peer_mail") or os.environ.get("RA_TASK_KIND") == "followup"):
         return refuse(a.action, "This turn cannot propose a task settings edit.", "turn_kind")
     if a.action == "move" and (kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup"):
         return refuse(a.action, NO_MOVE_IN_FOLLOWUP, "followup")
+    if a.action == "followup" and (kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup"):
+        return refuse(a.action, NO_CHAIN, "followup")
+    if a.action in ("create", "followup") and a.prompt_file is not None:
+        try:
+            a.prompt = read_prompt_file(a.prompt_file)
+        except ValueError as e:
+            return refuse(a.action, str(e), "invalid_prompt_file")
 
     if a.action == "results":
         if not re.fullmatch(r"t[0-9a-f]{4}", a.id):
@@ -366,8 +403,6 @@ def main():
             # Delivers there and its card goes there; this chat only hears about the owner's tap.
             req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
     elif a.action == "followup":
-        if kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup":
-            return refuse(a.action, NO_CHAIN, "followup")
         if not chat_id:
             sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
@@ -390,7 +425,10 @@ def main():
         # Root signs it, with this turn's recorded kind as origin_kind; the Lambda refuses it unsigned.
         req, problem, refused = turn_record.sign("task", req)
         if problem:
-            return refuse(a.action, f"Not signed by root: {problem}", "unsigned" if refused else "sign_failed")
+            error = f"Not signed by root: {problem}"
+            if not refused and turn_record.sandboxed():
+                return refuse(a.action, f"{TASK_SANDBOXED}\n{error}", "sandboxed")
+            return refuse(a.action, error, "unsigned" if refused else "sign_failed")
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
