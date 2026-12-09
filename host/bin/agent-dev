@@ -49,6 +49,7 @@ from devjobs import dev_job_leases as leases  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
+import route_dispatch  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
 
@@ -74,7 +75,7 @@ def cmd_start(a):
     try:
         profiles = named_profiles.load()
         pin = named_profiles.resolve_pin(a.profile, profiles).ref.id if a.profile is not None else None
-        candidates = named_profiles.plan("dev", host_config.default_agent(), pin=pin, root=dj.RA_ROOT, profiles=profiles)
+        candidates = route_dispatch.plan("dev", host_config.default_agent(), pin=pin, root=dj.RA_ROOT, profiles=profiles)
     except ValueError as e:
         refuse_start("invalid_profile", str(e))
     except (job_routes.RouteError, named_profiles.Failed) as e:

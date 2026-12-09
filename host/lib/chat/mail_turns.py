@@ -38,6 +38,7 @@ import idle_stop  # same directory
 import job_routes  # same directory
 from chat import chat_selection
 import named_profiles
+import route_dispatch
 from tracing import tracing
 from chat import chat_delivery, conversations, dev_chat, unattended_turn
 from chat.chat_reply import model_refusal
@@ -566,7 +567,7 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     kind = "peer_mail" if batch.get("peer") else "mail"  # RA_TASK_KIND: root records both (ra_common/turn.py)
     trace = {"trace_id": tracing.new_trace_id(), "entry": kind, "task_id": t["id"], "attachments": 0}
     try:
-        candidates = named_profiles.plan("email", tb.default_agent())
+        candidates = route_dispatch.plan("email", tb.default_agent())
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})", trace=trace)

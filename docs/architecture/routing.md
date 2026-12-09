@@ -40,8 +40,10 @@ flowchart LR
 - `dev`: new dev jobs (`agent-dev start`, also with `--continue`).
 - `chat`: fallback for Telegram chats. The conversation supplies the starting destination.
 
-Resumed mail, PR syncs, failed-job investigations, decision turns and parked chats use their own
-recorded context. A dev-job Retry loads the signed route from the original job.
+Resumed mail, PR syncs, decision turns and parked chats use their own recorded context. A failed-job
+investigation resumes the queuing conversation when it can. Otherwise it walks the failed job's saved chain
+(`route_id` + `route_remaining`), or the global chain when the job has none (`jobfail` has no rule of its own).
+A dev-job Retry and a blocked job's continuation load the signed route from the original job.
 
 #### Storage
 
@@ -93,14 +95,45 @@ execution environment for the probe and requires a completed turn without tool c
 A refused or inconclusive probe stops the proposal. Later model refusals use the normal
 launch-failure and replay checks. The error names the model and suggests changing or retiring the profile.
 
-`job_routes.plan()` orders the candidates. Scheduled tasks, fresh email and follow-ups share a dispatcher
-that checks profile availability, login and support for the kind. Each attempt resolves the profile alias and
-execution defaults before launch. The dispatcher trusts the adapter's structured replay-safety signal.
-Stderr alone, incomplete streams and timeouts stop the route. Scheduled work also checks for durable
-cancellation intent before replay. An unavailable cancellation check stops replay.
+#### One dispatcher
 
-Dev jobs sign the profile pin and full candidate order at queue time. The worker checks each candidate's
-current registration, readiness and quota when starting the first turn. A job can advance after a verified
+Every agent turn that can fall back walks an ordered candidate tuple through `lib/route_dispatch.py`
+`dispatch()`. Entries don't keep their own retry loops.
+
+- One way to get a chain per entry. Fresh work uses `route_dispatch.plan()` (`job_routes.plan()` over the
+  profile catalog). Work derived from a saved job uses `route_dispatch.saved()`: its `route_id` +
+  `route_remaining` in order, under its saved mode. Never a single hand-built candidate.
+- `dispatch()` checks each candidate (profile availability, login, support for the kind, the entry's own
+  checks) and records `route.resolve` skipped, started, retry and the final outcome, then `route.exhausted`.
+- It advances only when the attempt reports a reason in `SAFE_RETRY_REASONS` (one definition, in
+  `lib/chat/chat_reply.py`): start, auth, quota and capacity refusals before any tool ran. A turn that already
+  ran tools still fails.
+
+Entries, their chain and where they walk it:
+
+- Scheduled task, follow-up: `plan(task|followup, pin)`, `unattended_turn.dispatch`.
+- Fresh email: `plan(email)`, `unattended_turn.dispatch`.
+- Failed-job investigation: `saved(job, jobfail)`, else the global chain, `unattended_turn.dispatch`.
+- Dev job, first turn: `plan(dev, pin)` signed at queue time, then `saved(job, dev)` in
+  `dev_job_routing.first_turn`.
+- Chat turn and handoff: the chat's profile + `chat_selection.fallback_ids`, `chat_turn.dispatch` (offer mode).
+
+Chats run only their current profile. Offer mode returns the next eligible ID instead of running it: the
+owner taps Continue, or the bridge switches at once when the profile is unavailable.
+
+Invariant (`tests/test_route_dispatch.py`): for every unattended entry (task, follow-up, email, jobfail, dev
+first turn), when candidate 1 refuses with `safe_retry=quota`, candidate 2 runs and its reply is delivered.
+The test fails when a routing kind or a caller of `dispatch()`, `plan()`, `saved()` or `unattended_turn.run()`
+is added without being listed there.
+
+Each attempt resolves the profile alias and execution defaults before launch. The dispatcher trusts the
+adapter's structured replay-safety signal. Stderr alone, incomplete streams and timeouts stop the route.
+Scheduled work also checks for durable cancellation intent before replay. An unavailable cancellation check
+stops replay.
+
+Dev jobs sign the profile pin and full candidate order at queue time. The worker walks that saved order
+through the dispatcher and checks each candidate's current registration, readiness and quota when starting
+the first turn. A job can advance after a verified
 refusal of that turn. The chosen runtime profile and model are used for subsequent dev rounds.
 Review turns use the existing reviewer settings.
 
@@ -124,7 +157,7 @@ available, exit code, known event labels and error codes, rate-limit reset times
 error flag, server tool activity, and counts of tool-use and assistant text blocks. Unknown labels become
 `unknown`. Message contents, tool payloads and result text are omitted. A timeout or crash that kills the
 adapter can leave the summary missing. The route still stops when replay cannot be verified.
-`route.exhausted` records exhausted plans. Prompts, replies and credentials stay
+`route.exhausted` records exhausted plans (tool `bridge`, or `dev_job` for a dev job's first turn). Prompts, replies and credentials stay
 out of routing traces. Telegram uses the same ID order for ranked choices and appends off-chain choices in
 their existing provider order. Usage snapshots are queried once per credential binding. DeepSeek traces with
 alias data are shown per alias and shared estimates or coverage caveats appear once.

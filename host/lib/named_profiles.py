@@ -101,15 +101,6 @@ def launch_options(id_, agent):
         raise ValueError(str(e)) from None
 
 
-def plan(kind, default_agent, *, pin=None, root=None, profiles=None):
-    """Plan fresh work using the active profile catalog."""
-    try:
-        catalog = load() if profiles is None else profiles
-        return job_routes.plan(kind, default_agent, pin=pin, root=root, registry=registry(catalog))
-    except Failed as e:
-        raise job_routes.RouteError(str(e)) from None
-
-
 def resolve_pin(value, profiles=None):
     try:
         return agent_profiles.resolve_name(registry(load() if profiles is None else profiles), value)
