@@ -316,13 +316,6 @@ def zone(tz_name):
 
 def write_json(path, obj, indent=None, *, mode=None, unique_temp=False):
     """Write JSON atomically and create its parent. Use unique_temp for concurrent writers."""
-    with stage_json(path, obj, indent, mode=mode, unique_temp=unique_temp) as publish:
-        publish()
-
-
-@contextmanager
-def stage_json(path, obj, indent=None, *, mode=None, unique_temp=True):
-    """Serialize and write a temporary file before the caller is ready to replace the target."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(obj, indent=indent)
@@ -335,7 +328,7 @@ def stage_json(path, obj, indent=None, *, mode=None, unique_temp=True):
         tmp.write_text(data)
         if mode is not None:
             tmp.chmod(mode)
-        yield lambda: os.replace(tmp, path)
+        os.replace(tmp, path)
     finally:
         if unique_temp:
             tmp.unlink(missing_ok=True)

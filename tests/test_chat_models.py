@@ -7,7 +7,6 @@ Fake Telegram and agent turns; provider_features runs the real deepseek provider
 file. No network, no AWS, no DeepSeek.
 """
 
-from contextlib import contextmanager
 from copy import deepcopy
 import json
 import os
@@ -94,7 +93,6 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
         self.addCleanup(os.environ.__setitem__, "RA_TRACES", os.environ["RA_TRACES"])
         os.environ["RA_TRACES"] = str(self.tmp / "traces")
         self.use_config()
-        self.enterContext(mock.patch.object(tb, "STATE_WRITER", settings_barrier.ChatStateWriter()))
         self.calls = []  # {"agent", "session", "model", "text", "chat", "images"}
         patches = {"STATE_FILE": self.tmp / "chats.json", "chat_agents": lambda: list(AGENTS),
                    "default_agent": lambda: "claude", "fallback_agents": lambda: [],
@@ -203,78 +201,15 @@ class SettingsBarrierTest(BridgeBase):
 
     def test_failed_state_write_leaves_old_profile_in_effect(self):
         self.state["1"] = {"profile_id": FLASH}
-        with mock.patch.object(host_config, "stage_json", side_effect=OSError("disk write failed")):
+        tb.save_state(self.state)
+        with mock.patch.object(host_config, "write_json", side_effect=OSError("disk write failed")):
             self.ingest("/new deepseek-pro")
             self.join_threads()
+        self.assertEqual(self.state, {"1": {"profile_id": FLASH}})
+        self.assertEqual(json.loads(tb.STATE_FILE.read_text()), self.state)
         self.dispatch("use the active profile")
         self.assertEqual(self.calls[-1]["model"], FLASH)
         self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
-
-    def test_slow_state_write_releases_chat_without_delaying_other_chat(self):
-        self.check_slow_state_write(stall_publish=False)
-
-    def test_slow_final_replace_releases_both_chats_and_repairs_disk(self):
-        self.check_slow_state_write(stall_publish=True)
-
-    def check_slow_state_write(self, *, stall_publish):
-        entered = threading.Event()
-        repaired = threading.Event()
-        stage = host_config.stage_json
-        flush = tb.STATE_WRITER._flush
-        self.state["1"] = {"profile_id": FLASH}
-
-        def stall():
-            entered.set()
-            if not self.release.wait(2):
-                raise AssertionError("test did not release persistence")
-
-        def repair(*args):
-            try:
-                flush(*args)
-            finally:
-                repaired.set()
-
-        @contextmanager
-        def slow_stage(path, state, *args, **kwargs):
-            with stage(path, state, *args, **kwargs) as publish:
-                is_candidate = state.get("1", {}).get("profile_id") == PRO
-                if is_candidate and not stall_publish:
-                    stall()
-
-                def replace():
-                    if is_candidate and stall_publish:
-                        stall()
-                    publish()
-
-                yield replace
-
-        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.3),
-              mock.patch.object(host_config, "stage_json", slow_stage),
-              mock.patch.object(tb.STATE_WRITER, "_flush", side_effect=repair)):
-            self.ingest("/new deepseek-pro")
-            self.assertTrue(entered.wait(1))
-            self.ingest("waiting")
-            self.ingest("other chat", chat=2)
-            with self.bridge.cond:
-                self.assertEqual(self.bridge.pick(), "m3")
-                timer = self.bridge.settings_barrier.lanes["1"][0].timer
-            item, turn = self.bridge.next_message()
-            self.bridge.handle_message(item["body"], turn)
-            self.bridge.finished(turn, item["body"])
-            with self.bridge.cond:
-                self.assertTrue(self.bridge.cond.wait_for(lambda: self.bridge.pick() == "m2", timeout=1))
-            self.run_pending()
-            self.assertFalse(self.release.is_set())
-            self.join_threads()
-            if stall_publish:
-                self.assertTrue(repaired.wait(1))
-            timer.join(1)
-        self.assertEqual([(call["text"], call["model"]) for call in self.calls],
-                         [("other chat", None), ("waiting", FLASH)])
-        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
-        self.assertEqual(self.notices(), [])
-        self.assertEqual(json.loads(tb.STATE_FILE.read_text()), self.state)
-        self.assertEqual(self.state["1"]["profile_id"], FLASH)
 
     def test_slow_new_conversation_button_validation_releases_both_chats(self):
         entered = threading.Event()

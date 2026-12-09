@@ -322,15 +322,12 @@ class Controls:
             agents = tb.chat_agents()
             target, why = conversations.go_to(chat, cid, agents, chat_selection.check_resume)
             if not why and cid != prev.get("conv_id"):
-                if change:
-                    def eligible():
-                        return not change.expired and not self.waiting(key, before=change.sent)
-
-                    if not tb.save_setting_chat(change, self.state, previous, chat, self.lock, eligible=eligible):
+                with self.lock, self.cond:
+                    if change and (change.expired or self.waiting(key, before=change.sent)
+                                   or (self.state.get(key) or {}) != previous):
                         why = "the conversation changed"
-                else:
-                    with self.lock:
-                        tb.save_chat(self.state, key, chat)
+                    else:
+                        tb.save_chat(self.state, key, chat, change=change)
         if why:
             if not (menu is not None and change):
                 self.setting_reply(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
@@ -412,7 +409,7 @@ class Controls:
             with self.cond:
                 self.cond.wait_for(lambda: self.stopping or key not in self.running)
 
-        def applied():
+        def update_queue():
             nonlocal stopped
             cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
             if cur and cur.kind == "chat" and not cur.committed:
@@ -432,43 +429,28 @@ class Controls:
                     dropped.append(item)
             if rest:  # the message after /new is the conversation's first turn; a quote stays context only
                 self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
-        def eligible():
-            if idle_new:
-                return not change.expired and self.idle_new_current(key, body.get("token"), change)
-            if not change.expired:
-                return True
-            # A save that was already underway at the deadline must not publish afterward.
-            return allow_late and not self.stopping and key not in self.running
 
-        while True:
-            with self.lock:
-                if idle_new:
-                    with self.cond:
-                        if not self.idle_new_current(key, body.get("token"), change):
-                            return "refused", "out_of_date"
+        try:
+            with self.lock, self.cond:
+                if idle_new and not self.idle_new_current(key, body.get("token"), change):
+                    return "refused", "out_of_date"
                 previous = self.state.get(key) or {}
                 current = previous.get("new_at") or 0
-                if not sent or sent > current:
-                    previous = deepcopy(previous)
+                superseded = bool(sent and sent <= current)
+                expired = change and change.expired and not (
+                    allow_late and not self.stopping and key not in self.running)
+                if not superseded and not expired:
                     chat = tb.fresh_conversation(previous, dest.ref.id, sent, carry=carry)
-                    if not change:
-                        tb.save_chat(self.state, key, chat)
-                        with self.cond:
-                            applied()
-                        break
-            if sent and sent <= current:
-                return replay(current)
-            try:
-                saved = tb.save_setting_chat(change, self.state, previous, chat, self.lock,
-                                             eligible=eligible, applied=applied)
-            except OSError:
-                self.delete(receipt)
-                raise
-            if saved:
-                break
-            if change.expired:
-                self.delete(receipt)
-                return "refused", "superseded"
+                    tb.save_chat(self.state, key, chat, change=change)
+                    update_queue()
+        except OSError:
+            self.delete(receipt)
+            raise
+        if superseded:
+            return replay(current)
+        if expired:
+            self.delete(receipt)
+            return "refused", "superseded"
         kept = conversations.nonempty(previous)
         confirm = self.setting_result("ok")
         for item in dropped:
@@ -597,46 +579,31 @@ class Controls:
         chat_id, key, back, later, rerun = body["chat_id"], str(body["chat_id"]), None, None, None
         change = current_change.get()
         with self.lock, self.cond:
-            previous = deepcopy(self.state.get(key) or {})
-            after = (previous.get("switch") or {}).get("sent") or 0
+            chat = deepcopy(self.state.get(key) or {})
+            after = (chat.get("switch") or {}).get("sent") or 0
             before = sent if change else None
             busy = self.waiting(key, after, before=before)
-        chat = deepcopy(previous)
-        sw = conversations.stay_check(chat, body.get("token"), busy)
-        if sw and sw.get("prompt") is None and not sw.get("no_turn"):
-            # The running turn goes back once its attachment prompt is ready.
-            later = conversations.request_stay(chat, sw)
-            sw["stay_trace_id"] = body["trace_id"]
-        elif sw:
-            rerun = None if sw.get("no_turn") else {
-                k: sw.get(k) for k in (
-                    "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
-            back = conversations.go_back(chat, sw["id"])
+            sw = None if change and change.expired else conversations.stay_check(chat, body.get("token"), busy)
+            if sw and sw.get("prompt") is None and not sw.get("no_turn"):
+                # The running turn goes back once its attachment prompt is ready.
+                later = conversations.request_stay(chat, sw)
+                sw["stay_trace_id"] = body["trace_id"]
+            elif sw:
+                rerun = None if sw.get("no_turn") else {
+                    k: sw.get(k) for k in (
+                        "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
+                back = conversations.go_back(chat, sw["id"])
 
-        def applied():
-            if not back:
-                return
-            cur = self.running.get(key)
-            if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
-                cur.abort()
-            if rerun:
-                self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "settings_waited": False, "body": {
-                    "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
-                    "message_id": sw.get("message_id"), "rerun": rerun, "trace_id": body["trace_id"]}})
-
-        if back or later is not None:
-            if change:
-                def eligible():
-                    return not change.expired and not self.waiting(key, after, before=before)
-
-                if not self.tb.save_setting_chat(change, self.state, previous, chat, self.lock,
-                                                 eligible=eligible, applied=applied):
-                    back = later = None
-            else:
-                with self.lock:
-                    self.tb.save_chat(self.state, key, chat)
-                    with self.cond:
-                        applied()
+            if back or later is not None:
+                self.tb.save_chat(self.state, key, chat, change=change)
+            if back:
+                cur = self.running.get(key)
+                if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
+                    cur.abort()
+                if rerun:
+                    self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "settings_waited": False, "body": {
+                        "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
+                        "message_id": sw.get("message_id"), "rerun": rerun, "trace_id": body["trace_id"]}})
         if back:
             log(f"chat {key}: stay tapped, back to {back[1]!r}")
             self.setting_reply(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun and not rerun.get("images"))))
@@ -722,20 +689,16 @@ class Controls:
         end = min(SUMMARY_MAX_CHARS, words[SUMMARY_MAX_WORDS].start() if len(words) > SUMMARY_MAX_WORDS else len(summary))
         if end < len(summary):
             summary = summary[:end].rstrip() + "…"
-        with self.lock:
+        with self.lock, self.cond:
             if turn.aborted or change.expired or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
                 reason = "timeout" if change.expired else "superseded"
                 record("refused", reason)
                 return "refused", reason
-            previous = deepcopy(self.state[key])
-        parked = dict(previous, session=resumed) if summary and resumed else previous
-        fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
-        if not tb.save_setting_chat(change, self.state, previous, fresh, self.lock,
-                                    eligible=lambda: not turn.aborted and not change.expired):
-            reason = "timeout" if change.expired else "superseded"
-            record("refused", reason)
-            return "refused", reason
-        turn.committed = True
+            previous = self.state[key]
+            parked = dict(previous, session=resumed) if summary and resumed else previous
+            fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
+            tb.save_chat(self.state, key, fresh, change=change)
+            turn.committed = True
         record("ok" if summary else "error", None if summary else reason)
         self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
                                     ("Your next message gets the previous conversation's summary." if summary else

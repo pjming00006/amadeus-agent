@@ -88,7 +88,7 @@ import accounts  # same directory
 import agent_memory  # same directory
 import prompt_profile
 import route_dispatch
-from chat.settings_barrier import ChatStateWriter, SettingsBarrier
+from chat.settings_barrier import SettingsBarrier
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
@@ -119,7 +119,6 @@ from chat.text_turn import InboundText
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
-STATE_WRITER = ChatStateWriter()
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 
@@ -172,12 +171,7 @@ def load_state():
 
 
 def save_state(state):
-    STATE_WRITER.save(STATE_FILE, state)
-
-
-def save_setting_chat(change, state, previous, chat, lock, *, eligible, applied=None):
-    return STATE_WRITER.update(STATE_FILE, state, previous, chat, lock, change,
-                               eligible=eligible, applied=applied)
+    host_config.write_json(STATE_FILE, state, indent=1)
 
 
 # --- Agent -------------------------------------------------------------------
@@ -591,10 +585,12 @@ def fresh_conversation(previous, profile_id, sent, *, previous_summary="", carry
     return chat
 
 
-def save_chat(state, key, chat):
-    """Publish a single chat update after the on-disk state was saved."""
+def save_chat(state, key, chat, *, change=None):
+    """Save before publishing. Hold the state lock and, for a change, the queue condition."""
     save_state({**state, key: chat})
     state[key] = chat
+    if change:
+        change.mark_applied()
 
 
 def agent_report(chat, agents, checker=None):

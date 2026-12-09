@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 
@@ -361,7 +362,10 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
 
     target = selected.destination
     agent, account, model, label = target.agent, target.account, target.alias, target.label
-    with turn.lock:
+    with turn.lock, (change.barrier.condition if change else nullcontext()):
+        if change and change.expired:
+            record("refused", "timeout")
+            return "refused", "timeout"
         if turn.aborted or tb.older_than_new(state, key, turn) or (state.get(key) or {}).get("stalled") is not stalled:
             record("refused", "superseded")
             return "refused", "superseded"
@@ -371,19 +375,12 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         summary = old.get("previous_summary") if same else None
         last = stalled.get("text") if same else stalled.get("message")
         brief = stalled.get("brief") if same else last
-        previous = deepcopy(state[key]) if change else None
-        fresh = deepcopy(previous) if change else state[key]
+        fresh = deepcopy(state[key])
         fresh.pop("stalled", None)
-        turn.committed = False
         conversations.start_new(fresh, id_, title=old.get("title"), history=history,
                                 **({"previous_summary": summary} if summary else {}))
-        if not change:
-            tb.save_state(state)
-    if change and not tb.save_setting_chat(change, state, previous, fresh, turn.lock,
-                                           eligible=lambda: not turn.aborted and not change.expired):
-        reason = "timeout" if change.expired else "superseded"
-        record("refused", reason)
-        return "refused", reason
+        tb.save_chat(state, key, fresh, change=change)
+        turn.committed = False
     turn.conv_id = fresh["conv_id"]
     if turn.aborted:
         record("refused", "superseded")
