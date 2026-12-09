@@ -16,7 +16,9 @@ HOOK="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/pre-push"
 #   my-vault        the owner's vault: this host's ~/.claude/CLAUDE.md has agents commit and
 #                        `git push origin main` there after every change.
 #   remote-agent-memory  host/lib/memory-backup.sh pushes the nightly memory backup to its main.
-EXEMPT=(my-vault remote-agent-memory)
+#   reading-companion    the owner's reading log (no code): its AGENTS.md has the agent commit and push
+#                        main after every reading check-in.
+EXEMPT=(my-vault remote-agent-memory reading-companion)
 
 dir=${1:?usage: install-pre-push.sh DIR NAME}
 name=${2:?usage: install-pre-push.sh DIR NAME}
