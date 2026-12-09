@@ -1500,21 +1500,35 @@ cmd_clone() {
   as_agent_repo "$1" '
     [ -f "$KEY" ] || { echo "no deploy key for $REPO; run: agentctl repo-key $REPO" >&2; exit 1; }
     ssh_cmd="ssh -i $KEY -o IdentitiesOnly=yes"
+    # Every network operation names the approved URL itself: the clone'"'"'s config (upstreams, pushurl,
+    # insteadOf rewrites) is agent-writable and must not send fetches or pushes to another repo.
+    url="git@github.com:$REPO.git"
     if [ -d "$DEST/.git" ] || [ -f "$DEST/.git" ]; then
       # An existing clone may use HTTPS (e.g. a temporary token): move it to the deploy key.
-      url="git@github.com:$REPO.git"
       if [ "$(git -C "$DEST" remote get-url origin)" != "$url" ]; then
         echo "switching origin from $(git -C "$DEST" remote get-url origin | sed -E "s#//[^@/]*@#//#") to $url"
         git -C "$DEST" remote set-url origin "$url"
       fi
-      git -C "$DEST" config core.sshCommand "$ssh_cmd"
-      git -C "$DEST" pull --ff-only
-    else
-      GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:$REPO.git" "$DEST"
+      git -C "$DEST" config --unset-all remote.origin.pushurl || true
       git -C "$DEST" config core.sshCommand "$ssh_cmd"
     fi
+    git_dir=$DEST; [ -d "$DEST" ] || git_dir=.
+    if [ "$(git -C "$git_dir" ls-remote --get-url "$url")" != "$url" ]; then
+      echo "refusing: git config rewrites $url to another URL" >&2; exit 1
+    fi
+    if [ -d "$DEST/.git" ] || [ -f "$DEST/.git" ]; then
+      branch=$(git -C "$DEST" symbolic-ref --short HEAD)
+      git -C "$DEST" fetch "$url" "refs/heads/$branch"
+      git -C "$DEST" merge --ff-only FETCH_HEAD
+    else
+      GIT_SSH_COMMAND="$ssh_cmd" git clone "$url" "$DEST"
+      git -C "$DEST" config core.sshCommand "$ssh_cmd"
+    fi
+    if [ "$(git -C "$DEST" remote get-url --push --all origin)" != "$url" ]; then
+      echo "refusing: git config rewrites pushes to $url to another URL" >&2; exit 1
+    fi
     # Read-only probe: a dry run to a branch name nobody uses, past the pre-push guard (it refuses main).
-    git -C "$DEST" push --dry-run --no-verify origin HEAD:refs/heads/agent/write-check >/dev/null 2>&1 &&
+    git -C "$DEST" push --dry-run --no-verify "$url" HEAD:refs/heads/agent/write-check >/dev/null 2>&1 &&
       echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
     echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"' "$dest" ||
     return 1
