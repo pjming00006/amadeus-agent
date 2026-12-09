@@ -81,12 +81,13 @@ If the brief explicitly requires durability or handling a rare condition, grade 
 requirement as normal use. Failure to retain records the brief explicitly requires the feature
 to keep is a functional bug. Apply the same bar to tests for those requirements.
 
-Write an acceptance on its own line in the original brief, for example
-`Owner decision 2026-12-09: Grade the Claude preflight race as followup.` Use `Grade` or `Accept`,
-name the risk, and end with `as followup`. The `Owner decision` prefix and date are optional.
-Report the matching finding with the whole line quoted verbatim in `accepted_by_brief`. The runner
-checks the wording and the exact line, then caps the grade at `followup` even in a strict review.
-Keep each open accepted risk in the PR's follow-ups.
+Write an acceptance on its own line in the original brief. Name the risk in a directive such as
+`Grade the Claude preflight race as followup.` or `Accept the Claude preflight race as followup.`
+An `Owner decision` can also state the grade directly, as in
+`Owner decision 2026-12-09: The Claude preflight race is a followup.` The date is optional.
+For the matching finding, quote the entire instruction verbatim in `accepted_by_brief`. The runner
+checks the wording and the exact line outside fenced blocks and block quotes, then caps the grade
+at `followup` even in a strict review. Keep each open accepted risk in the PR's follow-ups.
 
 Use `owner_only_rare` when the rare trigger requires the owner's own action on their host. If a
 third party, web content, email, repo content or another agent can trigger it, report `normal` or
