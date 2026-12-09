@@ -218,14 +218,13 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertEqual(kwargs["user"], user.pw_uid)
             self.assertEqual(kwargs["env"]["RA_TRACE_ID"], "t_1234567890123456")
             probe.return_value.returncode = 4
-            code, _, err = self.run_it("profiles", "propose", "create", "claude-alt", "calt-sonnet", "--model", "sonnet")
-            self.assertEqual(code, 3)
-            self.assertIn("requires an unmanaged Claude Pro or Max login", err)
-            self.assertEqual(self.shown, [])
-            self.assertEqual(self.rt.pending_requests(), [])
+            managed = self.set_profile("create", "claude-alt", "calt-managed", "--model", "opus")
+            self.assertIn("Model check: skipped", self.shown[-1]["text"])
+            self.assertEqual(self.rt.load_profiles()[managed].alias, "opus")
             probe.return_value.returncode = 0
             id_ = self.set_profile("create", "claude-alt", "calt-sonnet", "--model", "sonnet")
             self.assertIn("Model: sonnet", self.shown[-1]["text"])
+            self.assertNotIn("Model check", self.shown[-1]["text"])
             self.assertEqual(self.rt.load_profiles()[id_].alias, "sonnet")
             self.set_profile("model", id_, "haiku")
             self.assertEqual(self.rt.load_profiles()[id_].alias, "haiku")

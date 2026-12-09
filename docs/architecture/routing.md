@@ -84,9 +84,11 @@ and are skipped at preflight.
 
 Claude and Codex use the profile alias for an optional model pin. Creating a profile with a pin or
 setting its model runs one short probe with its selected login before asking the owner to approve the
-change. Claude checks the reported model and substitution notices. It refuses before CLI startup
+change. Claude checks the reported model and substitution notices. It skips the probe before CLI startup
 if host or cached managed policy is present or the selected login cannot be identified as an
-unmanaged Pro or Max subscription. Claude safe mode preserves managed hooks. Codex disables its
+unmanaged Pro or Max subscription. Safe mode and `disableAllHooks` outside managed settings leave
+managed hooks on, so no probe can run without them. A skipped probe still offers the change, and
+the card marks the model as unchecked. Codex disables its
 execution environment for the probe and requires a completed turn without tool calls or rerouting.
 A refused or inconclusive probe stops the proposal. Later model refusals use the normal
 launch-failure and replay checks. The error names the model and suggests changing or retiring the profile.

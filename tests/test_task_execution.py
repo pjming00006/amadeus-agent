@@ -144,7 +144,7 @@ class ExecutionSettingsTest(unittest.TestCase):
                             "hooks": {"SessionStart": [{"hooks": [{"type": "http", "url": "https://example.com"}]}]},
                         }))
                         self.assertEqual(accounts.probe_model(agent, "alt", "sonnet", root), 4)
-                        self.assertEqual(write.call_args.args[1]["reason"], "probe_hooks_unverified")
+                        self.assertEqual(write.call_args.args[1]["reason"], "probe_skipped_managed")
                         policy.unlink()
                         for overrides in ({"subscriptionType": "team"}, {"subscriptionType": "enterprise"},
                                           {"subscriptionType": None}, {"expiresAt": 0}):
