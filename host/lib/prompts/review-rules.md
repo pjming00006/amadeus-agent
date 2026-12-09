@@ -52,8 +52,15 @@ refused. Nobody is watching live.
 - When the runner supplies a review policy, report the facts for each finding:
   - `effect`: `security` (including privacy or approval bypass), `duplicate_or_skipped_execution` (an
     unauthorized repeat or skipped authorized side effect), `data`, `functional`, `observability` or `docs`.
-  - `trigger`: `normal` for ordinary use or expected errors, `rare` otherwise. For `rare`, give a
+  - `trigger`: `normal` for ordinary use or expected errors, `rare` otherwise. Use `owner_only_rare`
+    when the supplied policy defines it and the rare trigger requires the owner's own action on their
+    host. Use `normal` or `rare` if a third party, web content, email, repo content or another agent can
+    trigger it, or if you cannot establish that only the owner can. For either rare trigger, give a
     one-line `trigger_reason` naming the condition. Report the actual trigger even under a strict brief.
+  - `accepted_by_brief` (optional): when the supplied policy allows it, give a verbatim one-line quote
+    from the original job brief that explicitly accepts this specific risk or assigns it `followup`.
+    The quote must include the risk and the decision. Keep accepted risks in the findings so the runner
+    can list them as PR follow-ups. Omit this field for any risk the brief does not explicitly accept.
   - `rule`: a relevant rule ID from the supplied policy, or `none`. The rule is a citation.
   - `policy_case` (optional): `money_or_owner_data`, `owner_data_loss`, `broken_deploy`, `merge_conflict`,
     `wrong_chat` (delivery to the wrong chat),
@@ -66,6 +73,7 @@ refused. Nobody is watching live.
   {"verdict": "approve" | "changes", "summary": "one paragraph",
     "findings": [{"file": "path", "line": 0, "issue": "...", "fix": "...",
       "effect": "...", "trigger": "...", "trigger_reason": "...", "rule": "...", "policy_case": "...",
+      "accepted_by_brief": "...",
       "severity": "blocker" | "major" | "minor" | "followup"}]}
   Omit `trigger_reason` for normal triggers. With a supplied policy, `severity` is an optional proposal
   and the runner computes the final grade and verdict. Without a supplied policy, include `severity`
