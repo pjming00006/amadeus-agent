@@ -10,6 +10,8 @@ import sys
 import types
 import unittest
 import urllib.error
+import urllib.request
+from unittest import mock
 
 import support
 from support import FakeSSM
@@ -85,8 +87,18 @@ class DeployTest(unittest.TestCase):
         SSM.params = {"/agent-deploy/last-sha": LAST, "/agent/secrets/github-pr-token": "tok"}
         CODEBUILD.builds, CODEBUILD.error = [], None
         deploy._token.clear()
-        handler._secret_read_at.pop("telegram-webhook-secret", None)
-        handler._secrets["telegram-webhook-secret"] = "s"
+        # The Lambda's secret cache re-reads SSM after SECRET_TTL (300 s) of the real monotonic clock, and
+        # earlier test files already filled it. On a slow suite run that TTL ran out before this file, so the
+        # webhook secret was re-read from this file's SSM (where it isn't) and /deploy lost its buttons.
+        # A frozen clock and this test's own cache keep the secret fixed whatever the wall time.
+        for target, name, value in ((handler, "_clock", lambda: 1000.0),
+                                    (handler, "_secrets", {"telegram-webhook-secret": "s"}),
+                                    (handler, "_secret_read_at", {"telegram-webhook-secret": 1000.0}),
+                                    (handler, "_secret_rechecked", {}),
+                                    (urllib.request, "urlopen", self.no_network)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.gh = FakeGitHub()
         self.tg = []
         self._orig = (deploy.github_get, handler.telegram_api)
@@ -95,6 +107,10 @@ class DeployTest(unittest.TestCase):
 
     def tearDown(self):
         deploy.github_get, handler.telegram_api = self._orig
+
+    @staticmethod
+    def no_network(*a, **k):
+        raise AssertionError("test_wake_bot_deploy must not open a network connection")
 
     def reply(self, text="/deploy"):
         return json.loads(deploy.do_deploy(text, 7)["body"])
