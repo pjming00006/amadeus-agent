@@ -236,13 +236,12 @@ claude_guard_rules() {
 # messages (parent_tool_use_id set) are left out.
 claude_chat_json() {
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    local parsed status=0 helper trace_fd=${RA_ROUTE_TRACE_FD:-}
+    local parsed status=0 helper
     helper="$(dirname "${BASH_SOURCE[0]}")/route_trace.py"
     if [ "$#" = 0 ]; then set -- cat; fi
-    # Publish only redacted summaries while the CLI is still running.
+    # Keep the pipeline exit status, including when only the CLI was killed.
     parsed=$(set -o pipefail
-      (if [[ "$trace_fd" =~ ^[0-9]+$ ]]; then exec {trace_fd}>&-; fi; unset RA_ROUTE_TRACE_FD; "$@") |
-        claude_parse -R --unbuffered | python3 -I "$helper" capture
+      "$@" | claude_parse -R
     ) || status=$?
     python3 -I "$helper" "$status" <<< "$parsed"
     return "$status"
@@ -253,8 +252,7 @@ claude_chat_json() {
 
 claude_parse() {
   jq -nc "$@" '
-    # Keep only the matched quota phrase for tracing. Reset copy, links and
-    # API response bodies can include account details or echoed request text.
+    # Match known quota wording for classification.
     def quota_label:
       if type == "string" then
         (["(?:(?:org|organization|channel)[\u0027\u2019]s )?monthly (?:spend|usage)",
@@ -372,28 +370,33 @@ claude_parse() {
                then "quota" else null end)
             else null end
         else null end;
-    def event_label:
-      if type == "string" then
-        if status_token then . else "unknown" end
-      else null end;
-    def redacted_result:
-      terminal_text | . as $text | rejection as $reason
-      | if $reason == "quota" then ($text | quota_label) // "API Error: 429"
-        elif $reason == "auth" then "Authentication rejected"
-        elif $reason == "capacity" then "API Error: 529"
-        else null end;
+    def event_label($allowed):
+      . as $label
+      | if type != "string" then null
+        elif ($allowed | index($label)) != null then $label
+        else "unknown" end;
     def summary:
       if type != "object" then {type: "invalid"} else
-        {type: (.type | event_label), subtype: (.subtype | event_label), is_error: (.is_error | if type == "boolean" then . else null end),
-         api_error: (.api_error | event_label), terminal_reason: (.terminal_reason | event_label),
+        {type: (.type | event_label(["system", "assistant", "user", "result", "rate_limit_event",
+           "auth_status", "stream_event", "tool_progress", "tool_use_summary"])),
+         subtype: (.subtype | event_label(["init", "api_retry", "session_state_changed", "status",
+           "task_started", "task_progress", "task_notification", "hook_started", "hook_progress", "hook_response",
+           "success", "error_during_execution", "error_max_turns", "error_max_budget_usd",
+           "error_max_structured_output_retries"])),
+         is_error: (.is_error | if type == "boolean" then . else null end),
+         api_error: (.api_error | event_label(["usage_limit_reached"])),
+         terminal_reason: (.terminal_reason | event_label(["completed", "api_error", "aborted_tools",
+           "hook_stopped", "stop_hook_prevented", "aborted_streaming"])),
          tool_use_blocks: ([.. | objects | select(.type == "tool_use")] | length),
          assistant_text_blocks: (if .type == "assistant" then
            ([.message? | objects | .content? | arrays | .[] | objects | select(.type == "text")] | length)
            else 0 end)}
         + (if .type == "rate_limit_event" then
              {rate_limit_info: ((.rate_limit_info | objects // {}) |
-               {status: (.status | event_label), resetsAt: (.resetsAt | numbers // null)})}
-           elif .type == "result" then {result: redacted_result,
+               {status: (.status | event_label(["allowed", "allowed_warning", "rejected"])),
+                resetsAt: (.resetsAt | numbers // null)}
+               | with_entries(select(.value != null)))}
+           elif .type == "result" then {rejection: (terminal_text | rejection),
              server_tool_activity: (try (no_server_tools | not) catch null)}
            else {} end)
         | with_entries(select(.value != null))
@@ -429,8 +432,7 @@ claude_parse() {
       else . end
     end;
     if $ENV.RA_ORDERED_ROUTE == "1" then
-      foreach ((inputs | select(test("\\S")) | {event: (try fromjson catch null)}), {}) as $item
-        ([]; if $item | has("event") then . + [$item.event] else . end;
-         if $item | has("event") then {event: ($item.event | summary)} else {reply: reply(.; true)} end)
+      [inputs | select(test("\\S")) | (try fromjson catch null)] as $stream
+      | {reply: reply($stream; true), events: [$stream[] | summary]}
     else reply([inputs]; false) | objects end'
 }

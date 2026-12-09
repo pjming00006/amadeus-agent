@@ -104,10 +104,9 @@ from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import start_failure, unavailable_before_dispatch
-from chat.chat_turn import KILL_WAIT, RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
+from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_turn import (continue_route, guard_replay, keep_for_stay, load_route_state, next_route, plan_route,
-                            provider_result, record_route_timeout, route_diagnostics, run_with_typing,
-                            switch_agent as switch_chat_agent)
+                            provider_result, run_with_typing, switch_agent as switch_chat_agent)
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
@@ -129,6 +128,7 @@ from chat.text_turn import InboundText
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
+KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 
 ssm = boto3.client("ssm")
@@ -267,21 +267,21 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         if execution:
             execution.clear()
         return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
-    with route_diagnostics(extra, ordered) as (spool, options):
-        try:
-            legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
-            p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
-                                    legacy_gateway_resume=legacy_resume, errors="replace", **options)
-        except (ValueError, OSError) as e:
-            return start_failure(agent, e, unattended, ordered and not task_kind)
-        if turn:
-            turn.started(p)
-        prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id)
-        if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
-            return blocked
-        out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
-        record_route_timeout(spool, agent, extra, timed_out)
-    return provider_result(agent, p, out, err, timed_out, timeout, turn)
+    try:
+        legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
+                                legacy_gateway_resume=legacy_resume, errors="replace")
+    except (ValueError, OSError) as e:
+        return start_failure(agent, e, unattended, ordered and not task_kind)
+    if turn:
+        turn.started(p)
+    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id)
+    if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
+        return blocked
+    out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
+    if turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, out
+    return provider_result(agent, p, out, err, timed_out, timeout)
 
 
 def labeled(agent, reply, account=None):

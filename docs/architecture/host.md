@@ -56,8 +56,8 @@ line: `{"session_id", "text", "error"}`. When the provider's usage limit is hit 
 limit · resets …"; codex: "You've hit your usage limit … try again at …"). The bridge uses that to offer
 the fallback agent (section 3).
 For ordered routes, Claude emits a JSON event stream. The adapter checks the full stream and CLI exit
-status for safe replay. It sends redacted event summaries to a bridge-owned file as events arrive, so the
-bridge can record them after a process group timeout. See [Job routing](routing.md).
+status for safe replay. It writes a redacted diagnostic summary after the CLI and parser exit.
+See [Job routing](routing.md).
 
 Codex's `provider_chat` is `codex exec --json --skip-git-repo-check -C DIR --sandbox MODE [-c
 developer_instructions=…] [resume ID] -`. It reads the JSONL events: `thread.started` (session id), the
