@@ -2,12 +2,17 @@
 
 import json
 from pathlib import Path
+import re
 import stat
 
 
 PATH = Path("/etc/remote-agent/instance.json")
 TELEGRAM_DISABLED = Path("/etc/remote-agent/telegram.disabled")
-SCHEMA = {"channels": {"telegram": bool, "slack": bool}, "mcp": {"enabled": list}}
+SCHEMA = {
+    "channels": {"telegram": bool, "slack": bool},
+    "mcp": {"enabled": list},
+    "vault": {"enabled": bool, "repo": str, "clone_path": str},
+}
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 HOST_ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "mcp/servers").is_dir() else Path("/opt/remote-agent")
 
@@ -60,6 +65,8 @@ def load(root=HOST_ROOT):
     try:
         data = json.loads(PATH.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
         _validate(data, SCHEMA)
+        if "vault" in data:
+            _validate_vault(data["vault"])
         if "mcp" in data:
             if "enabled" not in data["mcp"]:
                 raise SwitchError("mcp.enabled is required when mcp is present")
@@ -74,6 +81,31 @@ def load(root=HOST_ROOT):
     except (OSError, ValueError, RecursionError) as exc:
         raise SwitchError(f"{PATH}: {exc}") from None
     return data
+
+
+def _validate_vault(config):
+    if "enabled" not in config:
+        raise SwitchError("vault.enabled is required when vault is present")
+    if not config["enabled"] and config.keys() == {"enabled"}:
+        return
+    repo = config.get("repo", "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or {".", ".."} & set(repo.split("/")):
+        raise SwitchError("vault.repo must be a GitHub owner/name")
+    path = config.get("clone_path", "")
+    if (not re.fullmatch(r"/[A-Za-z0-9_. /-]+", path) or path != str(Path(path)) or path.startswith("//")
+            or ".." in Path(path).parts):
+        raise SwitchError("vault.clone_path must be an absolute, normalized clone path")
+
+
+def vault(policy):
+    """An omitted section disconnects the personal knowledge vault."""
+    return (policy or {}).get("vault", {"enabled": False})
+
+
+def disconnected_vault():
+    """Return the retained identity of an explicitly disconnected clone, if configured."""
+    config = vault(load())
+    return config if not config["enabled"] and "repo" in config else None
 
 
 def mcp_allowlist(policy):

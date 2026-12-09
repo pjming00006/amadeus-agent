@@ -39,8 +39,8 @@ flowchart LR
   writable: codex adds `--add-dir ~/agent-memory` in `workspace-write`; read-only reviewers can only read it.
 - **Boundary:** memory is the owner's preferences and working context (how they like agents to work,
   corrections, standing decisions, ongoing projects with agents, pointers). Diaries, learning and reading
-  notes, reflections belong in the `my-vault` vault; memory holds only pointers to them. The rule is in
-  `lib/prompts/agent-memory.md` and the folder's `README.md`.
+  notes and reflections belong where the owner specifies. Memory holds only pointers to them. If the
+  [personal vault](instance-switches.md#personal-knowledge-vault) is enabled, the memory prompt names it.
 - **Nightly backup** (`lib/memory-backup.sh`, `systemd/remote-agent-memory-backup.{service,timer}`, as the
   agent user, no LLM): at 23:30 America/Los_Angeles (`Persistent=true`: a run missed while the host was
   stopped runs at the next boot) it creates `README.md` in the folder if absent (`lib/prompts/agent-memory-readme.md`:

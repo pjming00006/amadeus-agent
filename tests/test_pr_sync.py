@@ -34,6 +34,7 @@ from unittest import mock
 
 import support
 from support import FakeGitHub, FakeTelegram
+from ra_common import instance_switches
 
 support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
@@ -152,6 +153,21 @@ class GitCase(unittest.TestCase):
 
 
 class ScanTest(GitCase):
+    def test_disconnected_vault_is_not_fetched_or_pushed(self):
+        vault = {"enabled": False, "repo": "owner/r", "clone_path": str(self.clone)}
+        with (mock.patch.object(instance_switches, "load", return_value={"vault": vault}),
+              mock.patch.object(self.gh, "open_prs") as open_prs,
+              mock.patch.object(dev_jobs.subprocess, "run") as command):
+            self.assertIsNone(self.scan(trace_id="t_0123456789abcdef"))
+            for verb in ("fetch", "push"):
+                with self.assertRaisesRegex(dev_jobs.JobError, "vault is disabled"):
+                    dev_jobs.git(self.clone, verb, "origin")
+            command.assert_not_called()
+            open_prs.assert_not_called()
+        [event] = trace_events("pr_sync.scan")
+        self.assertEqual((event["outcome"], event["reason"], event["trace_id"]),
+                         ("refused", "vault_disabled", "t_0123456789abcdef"))
+
     def test_a_card_to_a_migrated_dev_chat_goes_to_the_supergroup(self):
         from chat import chat_delivery, dev_chat
         old, new = "-1009184937176", -1007397461802

@@ -45,7 +45,7 @@ sequenceDiagram
   participant B as Bridge (host)
   participant A as Agent (claude -p)
 
-  U->>T: "what changed in my-vault today?"
+  U->>T: "what changed in the project today?"
   T->>L: webhook (secret header)
   L->>Q: queue message
   L->>E: describe instance

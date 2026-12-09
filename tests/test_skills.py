@@ -6,6 +6,7 @@ flight-price-baseline's summarize_fares.py summary.
 """
 
 import os
+import json
 import pathlib
 import re
 import subprocess
@@ -230,7 +231,30 @@ class StatusAndCliTest(TempRoot):
         p = subprocess.run(support.tool_argv(LIB / "skills.py", "status", "claude", "codex"),
                            capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout.count(" ok\n"), 2 * len(skills.repo_skills()), p.stdout)
+        self.assertEqual(p.stdout.count(" ok\n"), 2 * (len(skills.repo_skills()) - 1), p.stdout)
+        self.assertEqual(p.stdout.count(" disabled\n"), 2, p.stdout)
+
+    def test_vault_skill_is_rendered_and_removed_from_old_accounts(self):
+        policy = self.root / "instance.json"
+        vault = {"enabled": True, "repo": "owner/travel-notes", "clone_path": "/srv/travel notes"}
+        host = ROOT / "host"
+        with (mock.patch.object(instance_switches, "PATH", policy),
+              mock.patch.object(instance_switches, "_protected", return_value=True),
+              mock.patch.object(skills.tracing, "write_action") as trace_action):
+            policy.write_text(json.dumps({"vault": vault}))
+            self.assertEqual(skills.install(["claude", "codex"], home=self.home, root=host), 0)
+            for account in (".claude", ".codex"):
+                rendered = (self.home / account / "skills/flight-price-baseline/SKILL.md").read_text()
+                self.assertIn(vault["clone_path"], rendered)
+                self.assertIn("travel-notes", rendered)
+                self.assertNotIn("{VAULT_", rendered)
+            policy.write_text('{"vault": {"enabled": false}}')
+            self.assertEqual(skills.install(["claude"], home=self.home, root=host), 0)
+            for account in (".claude", ".codex"):
+                self.assertFalse((self.home / account / "skills/flight-price-baseline").exists())
+                [backup] = (self.home / account / "skills-backup").glob("flight-price-baseline-*")
+                self.assertIn(vault["clone_path"], (backup / "SKILL.md").read_text())
+            self.assertEqual(trace_action.call_args_list, [mock.call("agentctl", "vault.skill.disable", "ok")] * 2)
 
 
 class WiringTest(unittest.TestCase):

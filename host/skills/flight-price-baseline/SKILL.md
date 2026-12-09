@@ -1,6 +1,6 @@
 ---
 name: flight-price-baseline
-description: Build or refresh a cash-fare price baseline ("what does this route usually cost") with the google-flights MCP over the widest date range Google Flights sells (about 11 months ahead), summarize it by month with a good / typical / expensive rule of thumb, and save it as a dated snapshot in the owner's my-vault vault. Use when the owner asks for typical or baseline flight prices for a route or for a few trip ideas (e.g. "查一下 SFO/SJC 去 Honolulu 和 Denver 一般多少钱，存个 baseline", "看看这条线什么时候便宜"), asks to refresh or compare against an existing baseline, or asks whether a fare they found is a good deal. Not for picking or booking a specific flight (use search_flights directly) or for award/points prices (award-trip-search).
+description: Build or refresh a cash-fare price baseline ("what does this route usually cost") with the google-flights MCP over the widest date range Google Flights sells (about 11 months ahead), summarize it by month with a good / typical / expensive rule of thumb, and save it as a dated snapshot in the owner's {VAULT_REPO} vault. Use when the owner asks for typical or baseline flight prices for a route or for a few trip ideas (e.g. "查一下 SFO/SJC 去 Honolulu 和 Denver 一般多少钱，存个 baseline", "看看这条线什么时候便宜"), asks to refresh or compare against an existing baseline, or asks whether a fare they found is a good deal. Not for picking or booking a specific flight (use search_flights directly) or for award/points prices (award-trip-search).
 ---
 
 # Flight price baseline: widest range, saved as a dated snapshot
@@ -70,7 +70,7 @@ meant to cover, so months with no data are listed as gaps. The output is Markdow
 
 ## 4. Save to the vault
 
-The vault is `~/workspace/my-vault` (Obsidian; read its `CLAUDE.md` first: notes in English, keep
+The vault is `{VAULT_PATH}` (Obsidian; read its `CLAUDE.md` first: notes in English, keep
 the frontmatter). One note per trip idea at the vault root, named
 `Flight Price Baseline <origin label> to <destinations>.md`, e.g.
 `Flight Price Baseline Bay Area to Honolulu and Denver.md`. `git pull` first and check whether the note exists.

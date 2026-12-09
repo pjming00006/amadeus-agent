@@ -92,8 +92,10 @@ def switch_command(argv):
                     ["systemctl", "is-enabled", "--quiet", "remote-agent-slack.service"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 ).returncode == 0
-            print(json.dumps({"channels": channels, **({"mcp": configured["mcp"]}
-                             if configured and "mcp" in configured else {})}, indent=2))
+            vault = (configured or {}).get("vault") if argv[0] == "channel-policy" else policy.vault(configured)
+            print(json.dumps({"channels": channels, "vault": vault,
+                              **({"mcp": configured["mcp"]} if configured and "mcp" in configured else {})},
+                             indent=2))
     except (OSError, policy.SwitchError) as exc:
         code, reason = 1, "invalid_switches"
         print(f"agentctl: error: {exc}", file=sys.stderr)
