@@ -34,10 +34,11 @@ resource "aws_instance" "host" {
     data_volume_id = aws_ebs_volume.data.id
   })
 
-  # Burstable instances default to "unlimited" credits on t4g, which can bill
-  # extra under sustained load. "standard" caps cost; the box just slows down.
+  # "unlimited": when CPU credits run out the box keeps full speed and bills
+  # the surplus (~$0.04/vCPU-hour). "standard" throttled it to the 20%
+  # baseline after long dev-job validate runs, slowing every chat turn.
   credit_specification {
-    cpu_credits = "standard"
+    cpu_credits = "unlimited"
   }
 
   metadata_options {
