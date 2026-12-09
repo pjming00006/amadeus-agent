@@ -128,19 +128,19 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertFalse(self.rt.load_profiles()[id_].retired)
             self.assertEqual(self.set_profile("retire", id_), id_)
 
-    def test_route_proposal_acknowledges_the_profile_and_its_binding(self):
+    def test_route_proposal_acknowledges_the_profile(self):
         if find_spec("ra_common.destinations"):
             from ra_common import destinations
         else:
             destinations = DESTINATIONS
-        for builtin, expected in (("deepseek-pro", "Research · "), ("claude-alt", "Research (claude · alt) · ")):
+        for builtin in ("deepseek-pro", "claude-alt"):
             id_ = self.set_profile("create", builtin, "Research")
             with mock.patch.object(self.rt, "routing_registry",
                                    side_effect=lambda: agent_profiles.registry(self.rt.load_profiles(), destinations)):
                 code, out, err = self.run_it("propose", "task", id_)
                 self.assertEqual(code, 0, err)
-                self.assertIn(expected + id_, out)
-                self.assertIn(expected + id_, self.shown[-1]["text"])
+                self.assertIn(f"Research · {id_}", out)
+                self.assertIn(f"Research · {id_}", self.shown[-1]["text"])
                 self.assertNotIn("main", out)
                 [tap] = self.tap("d")
                 self.assertEqual(self.apply(tap["routes_approval"])[0], 0)

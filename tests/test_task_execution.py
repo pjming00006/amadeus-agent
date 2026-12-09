@@ -154,33 +154,30 @@ class TaskAttemptTest(unittest.TestCase):
         self.assertEqual(retries, [("claude-alt", "quota"), ("deepseek-pro", "missing_reasoning_control")])
         self.assert_ordered_refusal(events, notices)
 
-    def test_ordered_preflight_exhaustion_keeps_explicit_login(self):
-        for agent, account, rule, chain, candidates in (
-            ("auto", "alt", {}, ["claude-alt", "deepseek-pro"], ["claude-alt", "deepseek-pro"]),
-            ("deepseek", "alt", {}, [], ["legacy:deepseek:work:deepseek-flash"]),
-            ("auto", "main", {"task": {"ref": "deepseek-pro"}}, [], ["deepseek-pro"]),
-        ):
-            with self.subTest(agent=agent, account=account):
-                route = {"rules": rule, "chain": chain}
-                events = []
-                tg = support.FakeTelegram(ids=True)
-                task = {"id": "t1234", "agent": agent, "account": account, "account_source": "explicit",
-                        "origin_trace_id": "t_abcdef0123456789"}
-                msg = {"chat_id": 42, "user_id": "42", "text": "prompt", "trace_id": "t_0123456789abcdef"}
-                with mock.patch.object(job_routes, "load", return_value=route), \
-                        mock.patch.object(host_config, "load", return_value={}), \
-                        mock.patch.object(bridge, "default_agent", return_value="claude"), \
-                        mock.patch.object(accounts, "logged_in", return_value=account == "main"), \
-                        mock.patch.object(bridge, "run_agent") as launch, \
-                        mock.patch.object(task_alerts.Run, "failed"), \
-                        mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-                    bridge.run_task(tg, ["claude", "deepseek"], msg, task)
-                launch.assert_not_called()
-                self.assertEqual([(e["meta"]["candidate"], e["outcome"], e["reason"]) for e in events
-                                  if e.get("action") == "route.resolve"],
-                                 [(id_, "skipped", "not_ready" if id_ == "claude-alt" else "selection_constraint")
-                                  for id_ in candidates])
-                self.assert_ordered_refusal(events, tg.texts())
+    def test_legacy_task_pin_can_fall_back_to_another_login(self):
+        task = {"id": "t1234", "agent": "claude", "account": "alt", "account_source": "explicit"}
+        msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
+        route = {"rules": {}, "chain": ["claude-alt", "deepseek-pro"]}
+        with mock.patch.object(job_routes, "load", return_value=route), \
+                mock.patch.object(accounts, "logged_in", side_effect=lambda agent, *a, **k: agent == "deepseek"), \
+                mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch, \
+                mock.patch("chat.unattended_turn.log") as log:
+            bridge.run_task(support.FakeTelegram(), ["claude", "deepseek"], msg, task)
+        self.assertEqual(launch.call_args.args[0], "deepseek")
+        self.assertIsNone(launch.call_args.kwargs["account"])
+        self.assertIn("t1234 uses legacy routing (profile claude-alt)", log.call_args.args[0])
+
+    def test_legacy_agent_only_and_inherited_login_start_at_kind_default(self):
+        msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
+        route = {"rules": {"task": {"ref": "codex-main"}}, "chain": ["claude-alt"]}
+        with mock.patch.object(job_routes, "load", return_value=route), \
+                mock.patch.object(accounts, "logged_in", return_value=True), \
+                mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch:
+            for fields in ({}, {"account": "alt", "account_source": "inherited"}):
+                task = {"id": "t1234", "agent": "claude", **fields}
+                bridge.run_task(support.FakeTelegram(), ["claude", "codex"], msg, task)
+                self.assertEqual(launch.call_args.args[0], "codex")
+                self.assertEqual(launch.call_args.kwargs["account"], "main")
 
     def assert_ordered_refusal(self, events, notices):
         self.assertEqual([e.get("action") for e in events[-2:]], ["route.exhausted", "bridge.scheduled"])
@@ -192,7 +189,7 @@ class TaskAttemptTest(unittest.TestCase):
         self.assertIn("Global chain exhausted.", notice)
 
     def test_ordered_legacy_deepseek_personal_can_use_exact_gateway_destination(self):
-        route = {"rules": {}, "chain": ["deepseek-pro"]}
+        route = {"rules": {}, "chain": ["deepseek-flash"]}
         msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
         task = {"id": "t1234", "agent": "deepseek", "account": "main"}
         with mock.patch.object(job_routes, "load", return_value=route), \
@@ -200,9 +197,9 @@ class TaskAttemptTest(unittest.TestCase):
                 mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch:
             bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, task)
         self.assertEqual(ready.call_args.args[:2], ("deepseek", "main"))
-        self.assertEqual(ready.call_args.kwargs["model"], "deepseek-pro")
-        self.assertEqual(launch.call_args.kwargs["destination"].ref.id, "deepseek-pro")
-        self.assertEqual(launch.call_args.kwargs["model"], "deepseek-pro")
+        self.assertEqual(ready.call_args.kwargs["model"], "deepseek-flash")
+        self.assertEqual(launch.call_args.kwargs["destination"].ref.id, "deepseek-flash")
+        self.assertEqual(launch.call_args.kwargs["model"], "deepseek-flash")
         self.assertIsNone(launch.call_args.kwargs["account"])
         self.assertEqual(task["account"], "main")
 
@@ -260,81 +257,37 @@ class TaskAttemptTest(unittest.TestCase):
         self.assertEqual(trace["outcome"], "refused")
         self.assertEqual(limit["safe_retry"], "missing_reasoning_control")
 
-    def test_gateway_does_not_satisfy_explicit_work_fallback(self):
-        with mock.patch.object(bridge, "fallback_agents", return_value=["deepseek"]), \
-                mock.patch.object(bridge, "logged_in", return_value=True):
-            self.assertEqual(bridge.pick_fallback("claude", ["deepseek"], "alt", same_account=True,
-                                                  task_account_source="explicit"), (None, None))
-
-    def test_gateway_dispatch_distinguishes_legacy_alias_from_explicit_work(self):
-        task = {"id": "t1234", "agent": "deepseek"}
-        msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
-        with mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch, \
-                mock.patch.object(task_alerts, "Run") as alerts, \
-                mock.patch.object(tracing, "append") as append:
-            for stored in ({}, {"account": "main", "account_source": "explicit"}):
-                bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, task | stored)
-                self.assertIsNone(launch.call_args.kwargs["account"])
-                recorded = append.call_args.args[1]
-                self.assertEqual(recorded["action"], "route.resolve")
-                self.assertIsNone(recorded["meta"]["account"])
-                self.assertIsNone(alerts.call_args.args[3])
-            launch.reset_mock()
-            bridge.run_task(support.FakeTelegram(), ["deepseek"], msg,
-                            task | {"account": "alt", "account_source": "explicit"})
-            launch.assert_not_called()
-            recorded = append.call_args.args[1]
-            self.assertEqual((recorded["action"], recorded["reason"]), ("bridge.scheduled", "account_required"))
-            self.assertEqual(recorded["meta"]["task_id"], task["id"])
-
-    def test_legacy_gateway_personal_alias_can_fall_back_to_another_gateway(self):
-        msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
-        with mock.patch.object(bridge, "fallback_agents", return_value=["local"]), \
-                mock.patch.object(bridge, "logged_in", return_value=True) as logged_in, \
-                mock.patch.object(bridge, "run_agent", side_effect=[
-                    (None, "", {"unavailable": "gateway unavailable"}), (None, "NO_UPDATE", None),
-                ] * 2) as launch, mock.patch.object(task_alerts, "Run") as alerts, \
-                mock.patch.object(tracing, "append"):
-            alerts.return_value.use_fallback.side_effect = lambda _agent, _account, trace: dict(trace, fallback=True)
-            for account in ("main", None):
-                task = {"id": "t1234", "agent": "deepseek", "account": account, "account_source": "explicit"}
-                bridge.run_task(support.FakeTelegram(), ["deepseek", "local"], msg, task)
-                self.assertEqual(task["account"], account)
-                self.assertEqual(task["account_source"], "explicit")
-            self.assertEqual([(call.args[0], call.kwargs["account"]) for call in launch.call_args_list],
-                             [("deepseek", None), ("local", None)] * 2)
-            self.assertEqual(logged_in.call_args_list, [mock.call("local", "main")] * 2)
-
     def test_required_control_skip_only_marks_the_run_refused_if_it_cannot_fallback(self):
-        task = {"id": "t1234", "agent": "deepseek", "account_source": "inherited",
+        task = {"id": "t1234", "profile_id": "deepseek-flash",
                 "preferences": {"requires": ["reasoning_effort_control"]}}
         msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
         events = []
-        with mock.patch.object(bridge, "fallback_agents") as ordered, \
-                mock.patch.object(bridge, "logged_in", return_value=True), \
+        with mock.patch.object(job_routes, "load") as ordered, \
+                mock.patch.object(accounts, "logged_in", return_value=True), \
                 mock.patch.object(bridge.accounts, "start_chat", return_value=SimpleNamespace(returncode=0)) as start, \
                 mock.patch.object(bridge, "collect", return_value=('{"session_id":"s","text":"NO_UPDATE"}', "", False)), \
                 mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(bridge.turn_record, "kill_strays"), mock.patch.object(task_alerts, "Run") as run, \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            ordered.return_value = []
+            ordered.return_value = {"rules": {}, "chain": ["deepseek-flash"]}
             bridge.run_task(support.FakeTelegram(), ["deepseek", "claude"], msg, task)
             start.assert_not_called()
             self.assertEqual([(e["action"], e["outcome"]) for e in events[-2:]],
-                             [("bridge.task_settings", "refused"), ("bridge.scheduled", "refused")])
+                             [("route.exhausted", "refused"), ("bridge.scheduled", "refused")])
             self.assertEqual(events[-1]["meta"]["task_id"], task["id"])
             events.clear()
-            ordered.return_value = ["claude"]
+            ordered.return_value["chain"].append("claude-main")
             # Keep actual fallback bookkeeping while avoiding any disk writes or sends.
             run.return_value.use_fallback.side_effect = lambda _agent, _account, trace: dict(trace, fallback=True)
             bridge.run_task(support.FakeTelegram(), ["deepseek", "claude"], msg, task)
             self.assertEqual(start.call_args.args[:2], ("claude", "main"))
             self.assertEqual([e["action"] for e in events if e["type"] == "action"],
-                             ["route.resolve", "bridge.task_settings"])
+                             ["route.resolve", "bridge.task_settings", "route.resolve",
+                              "route.resolve", "route.resolve"])
             turn, = [e for e in events if e["type"] == "turn"]
             self.assertEqual((turn["trace_id"], turn["task_id"], turn["outcome"], turn["fallback"]),
-                             (events[-2]["trace_id"], task["id"], "ok", True))
+                             (events[-1]["trace_id"], task["id"], "ok", True))
 
 
 @unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed")

@@ -389,16 +389,6 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(tb.pick_fallback("claude", ["claude", "codex"], "alt"), ("codex", "alt"))
         self.assertEqual(seen, [("codex", "alt")])
 
-    def test_task_uses_its_account(self):
-        tb.run_task(self.tg, ["claude", "codex"], {"chat_id": 1, "user_id": "42", "text": "go"},
-                    {"id": "t1", "summary": "s", "agent": "auto", "account": "alt"})
-        tb.run_task(self.tg, ["claude", "codex"], {"chat_id": 1, "user_id": "42", "text": "go"},
-                    {"id": "t2", "summary": "s", "agent": "auto"})
-        self.assertEqual(self.calls, [("claude", None, "alt"), ("claude", None, "main")])
-        self.assertIn("[claude (alt)] hi from work", self.tg.texts()[0])
-
-    # ---- job routing (lib/job_routes.py): task / followup rules, explicit choices win field by field ----
-
     def routed(self, rules, logged_in=True):
         support.write_routes(rules)
         self.addCleanup(support.write_routes, {})
@@ -436,27 +426,11 @@ class BridgeAccountTest(TempHome):
         self.assertIsNone(events[-1]["meta"]["account"])
         self.assertEqual(events[-1]["meta"]["requested_alias"], "deepseek-pro")
 
-    def test_ordered_task_legacy_work_skips_gateway_and_exhausts_suffix(self):
-        support.write_routes({"task": {"ref": "deepseek-pro"}},
-                             chain=["claude-alt", "deepseek-pro", "codex-main"])
-        self.addCleanup(support.write_routes, {})
-        with mock.patch.object(accounts, "logged_in", return_value=True):
-            self.run_tasks({"id": "t239", "agent": "auto", "account": "alt"}, agents=("claude", "codex", "deepseek"))
-        self.assertFalse(self.calls)
-        text = self.tg.texts()[-1]
-        self.assertIn("Global chain exhausted", text)
-        self.assertIn("Skipped DeepSeek Pro · requires the alt account", text)
-        self.assertNotIn("claude (alt)", text)
-        self.assertEqual(support.agent_actions("route.exhausted")[-1]["meta"]["task_id"], "t239")
-
-    def test_empty_chain_keeps_the_legacy_work_account_on_the_primary(self):
-        support.write_routes({"task": {"ref": "claude-main"}}, chain=[])
-        self.addCleanup(support.write_routes, {})
-        with mock.patch.object(accounts, "logged_in", return_value=True), mock.patch.object(tb, "run_agent") as run:
-            run.return_value = ("session", "Done.", None)
-            self.run_tasks({"id": "t241", "agent": "auto", "account": "alt"})
-        run.assert_called_once()
-        self.assertEqual((run.call_args.args[0], run.call_args.kwargs["account"]), ("claude", "alt"))
+    def test_empty_chain_uses_the_default_profile(self):
+        self.routed({})
+        support.write_routes({}, chain=[])
+        self.run_tasks({"id": "t241", "agent": "auto", "account": "alt"})
+        self.assertEqual(self.calls, [("claude", None, "main")])
 
     def test_ordered_task_stops_on_uncertain_failure_or_refusal(self):
         support.write_routes({}, chain=["claude-main", "codex-main"])
@@ -469,40 +443,23 @@ class BridgeAccountTest(TempHome):
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(run.call_args.args[0], "claude")
 
-    def test_task_rule_precedence_and_old_records(self):
-        self.routed({"task": ("codex", "alt")})
-        self.run_tasks(
-            {"id": "t1", "summary": "s", "agent": "auto", "account_source": "inherited"},           # all from the rule
-            {"id": "t2", "summary": "s", "agent": "claude", "account_source": "inherited"},         # explicit agent
-            {"id": "t3", "summary": "s", "agent": "auto", "account_source": "explicit"},            # explicit personal
-            {"id": "t4", "summary": "s", "agent": "auto"},                     # older record: personal kept
-            {"id": "t5", "summary": "s", "agent": "auto", "account": "alt"},  # older record: work kept
-            {"id": "t6", "summary": "s", "agent": "auto", "kind": "followup", "account_source": "inherited"})  # no rule
-        self.assertEqual([c[::2] for c in self.calls], [("codex", "alt"), ("claude", "main"),
-                                                        ("codex", "main"), ("codex", "main"),
-                                                        ("codex", "alt"), ("claude", "main")])
-        events = support.agent_actions("route.resolve")[-6:]
-        self.assertEqual([(e["meta"]["agent_source"], e["meta"]["account_source"], e["meta"]["strict"]) for e in events],
-                         [("route", "route", True), ("explicit", "default", False), ("route", "explicit", True),
-                          ("route", "explicit", True), ("route", "explicit", True), ("default", "default", False)])
-
     def test_routed_task_fails_visibly_without_fallback(self):
-        self.routed({"followup": ("codex", "alt")})
-        tb.run_agent = lambda agent, *a, **k: self.calls.append(agent) or (None, "", {"resets": "5pm"})
+        self.routed({"followup": {"ref": "codex-alt", "mode": "none"}})
+        tb.run_agent = lambda agent, *a, **k: self.calls.append(agent) or (None, "", {"resets": "5pm", "safe_retry": "quota"})
         self.run_tasks({"id": "f1", "summary": "s", "agent": "auto", "kind": "followup",
                         "account_source": "inherited"})
         self.assertEqual(self.calls, ["codex"], "never claude, though it's the fallback's way out")
         text = self.tg.texts()[-1]
         self.assertIn("❌ Not run", text)
-        self.assertIn("No fallback: a routing rule picked this agent and account.", text)
-        self.assertIn("Routing rule: Follow-ups -> codex (alt)", text)
+        self.assertIn("Fallback is disabled.", text)
+        self.assertIn("codex (alt) hit its usage limit", text)
 
     def test_routed_task_on_an_unavailable_agent_runs_nothing(self):
-        self.routed({"task": ("codex", "alt")})
+        self.routed({"task": {"ref": "codex-alt", "mode": "none"}})
         self.run_tasks({"id": "t1", "summary": "s", "agent": "auto", "account_source": "inherited"}, agents=("claude",))
         self.assertEqual(self.calls, [])
-        self.assertIn("Reason: codex (alt) can't run it: codex isn't available on this host", self.tg.texts()[-1])
-        self.routed({"task": ("codex", "alt")}, logged_in=False)
+        self.assertIn("Skipped codex (alt) · codex isn't available on this host", self.tg.texts()[-1])
+        self.routed({"task": {"ref": "codex-alt", "mode": "none"}}, logged_in=False)
         self.run_tasks({"id": "t2", "summary": "s", "agent": "auto", "account_source": "inherited"})
         self.assertEqual(self.calls, [])
         self.assertIn("isn't logged in or ready", self.tg.texts()[-1])
@@ -517,18 +474,6 @@ class BridgeAccountTest(TempHome):
         if agent == "claude":
             return None, "", {"resets": "5pm"}
         return f"{agent}-s", f"hi from {account}", None
-
-    def test_task_fallback_never_leaves_the_tasks_account(self):
-        tb.run_agent = self.limited_claude
-        task = {"id": "t1", "summary": "s", "agent": "claude", "account": "alt"}
-        msg = {"chat_id": 1, "user_id": "42", "text": "go"}
-        with self.codex_personal_only():
-            tb.run_task(self.tg, ["claude", "codex"], msg, task)
-        self.assertEqual(self.calls, [("claude", None, "alt")], "a work task doesn't run on codex personal")
-        self.assertIn("No fallback is logged in on the alt account", self.tg.texts()[-1])
-        tb.run_task(self.tg, ["claude", "codex"], msg, task)  # codex has work too
-        self.assertEqual(self.calls[-1], ("codex", None, "alt"))
-        self.assertIn("Ran on codex", self.tg.texts()[-1])
 
     def test_fallback_button_names_another_account(self):
         tb.run_agent = self.limited_claude
@@ -552,23 +497,41 @@ class BridgeAccountTest(TempHome):
         self.assertIn("/new claude work switches back", note)
         self.assertNotIn("work secret", self.calls[-1])
 
-    def test_agent_tasks_account_default(self):
-        agent_tasks = support.load_tool("agent-tasks")
-        work = {"RA_ACCOUNT": "alt"}
-        self.assertEqual(agent_tasks.task_account("auto", None, {}), "main")
-        self.assertEqual(agent_tasks.task_account("auto", None, work), "alt")
-        self.assertEqual(agent_tasks.task_account("auto", None, {"RA_ACCOUNT": "bogus"}), "main")
-        self.assertEqual(agent_tasks.task_account("codex", None, work), "alt")
-        self.assertEqual(agent_tasks.task_account("claude", "main", work), "main")
-        self.assertIsNone(agent_tasks.task_account("deepseek", None, work))
-        for login in ("main", "alt"):
-            with self.assertRaisesRegex(ValueError, "no selectable login"):
-                agent_tasks.task_account("deepseek", login, work)
-        with self.codex_personal_only():
-            self.assertEqual(agent_tasks.task_account("codex", None, work), "main",
-                             "inherited: what the task will really use")
-            with self.assertRaises(SystemExit):
-                agent_tasks.task_account("codex", "alt", {})
+    def test_agent_tasks_profile_flags_and_no_chat_inheritance(self):
+        tool = support.load_tool("agent-tasks")
+        calls = []
+
+        class Lam:
+            def invoke(self, FunctionName, Payload):
+                calls.append(json.loads(Payload)["task_request"])
+                return {"Payload": io.BytesIO(b'{"ok": true}')}
+
+        cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
+        from ra_common import agent_profiles, destinations
+        target = destinations.resolve(destinations.Ref("codex-alt"))
+        saved = agent_profiles.new_profile("Work research", target, {}, {})
+        env = {"RA_CHAT_ID": "-1007", "RA_USER_ID": "42", "RA_AGENT": "claude", "RA_ACCOUNT": "alt"}
+        commands = (
+            ["create", "--at", "2026-12-12 09:00", "--summary", "Weekly", "--prompt", "Check"],
+            ["followup", "--in", "2d", "--reason", "hotel", "--prompt", "Check"],
+            ["edit", "t1234"],
+        )
+        with mock.patch.object(tool.host_config, "chat_config", return_value=cfg), \
+                mock.patch.object(tool.host_config, "aws_client", return_value=Lam()), \
+                mock.patch.object(tool.named_profiles, "load", return_value={saved.id: saved}), \
+                mock.patch.dict(os.environ, env), mock.patch("sys.stdout", io.StringIO()):
+            with mock.patch.object(sys, "argv", ["agent-tasks", *commands[0]]):
+                self.assertEqual(tool.main(), 0)
+            self.assertTrue({"agent", "account", "account_source", "profile_id"}.isdisjoint(calls[-1]))
+            for command in commands:
+                with mock.patch.object(sys, "argv", ["agent-tasks", *command, "--profile", saved.name]):
+                    self.assertEqual(tool.main(), 0)
+                self.assertEqual(calls[-1]["profile_id"], saved.id)
+                for flag in ("--agent", "--account"):
+                    with mock.patch.object(sys, "argv", ["agent-tasks", *command, flag, "alt"]), \
+                            mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+                        tool.main()
+                    self.assertIn("Use --profile NAME_OR_ID", err.getvalue())
 
     def test_agent_report_shows_the_chats_account(self):
         self.new("/new claude work")
@@ -698,29 +661,16 @@ class DevJobAccountTest(TempHome):
     def logged_in(self, agent, account, root=None, **kwargs):
         return (agent, account) in self.logins
 
-    def start(self, *extra):
-        argv = ["agent-dev", "start", "--repo", "repo", "--task", "do it", "--agent", "claude", *extra]
-        before = {j["id"] for j in dev_jobs.list_jobs()}
-        with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"):
-            self.agent_dev.main()
-        (job,) = [j for j in dev_jobs.list_jobs() if j["id"] not in before]
-        return job
-
-    def test_account_stored_default_and_override(self):
-        self.assertEqual(self.start()["account"], "main")
-        self.logins.add(("claude", "alt"))
-        job = self.start("--account", "alt")
-        self.assertEqual(job["account"], "alt")
-        self.assertIn("· claude (alt)", dev_jobs.describe(job))
-        self.assertIn("claude (alt)", dev_jobs.jobs_summary())
-        with mock.patch.dict(os.environ, {"RA_ACCOUNT": "alt"}):
-            self.assertEqual(self.start()["account"], "alt", "default: the queuing chat's account")
-
-    def test_refused_when_not_logged_in(self):
-        with self.assertRaises(SystemExit) as cm:
-            self.start("--account", "alt")
-        self.assertIn("agentctl login claude --account alt", str(cm.exception.code))
-        self.assertEqual(dev_jobs.list_jobs(), [])
+    def test_dev_pin_and_no_chat_inheritance(self):
+        pinned, _ = self.start_plain("--profile", "claude (main)")
+        self.assertEqual((pinned["profile_id"], pinned["route_id"]), ("claude-main", "claude-main"))
+        auto, _ = self.start_plain(env={"RA_ACCOUNT": "alt", "RA_AGENT": "codex"})
+        self.assertEqual((auto["agent"], auto["account"]), ("claude", "main"))
+        self.assertNotIn("profile_id", auto)
+        for flag in ("--agent", "--account"):
+            with mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+                self.start_plain(flag, "alt")
+            self.assertIn("Use --profile NAME_OR_ID", err.getvalue())
 
     def start_plain(self, *extra, env=None):
         argv = ["agent-dev", "start", "--repo", "repo", "--task", "do it", *extra]
@@ -731,46 +681,35 @@ class DevJobAccountTest(TempHome):
         (job,) = [j for j in dev_jobs.list_jobs() if j["id"] not in before]
         return job, out.call_args[0][0]
 
-    def test_dev_rule_picks_the_job_and_explicit_flags_win(self):
-        support.write_routes({"dev": ("codex", "alt")})
+    def test_dev_rule_and_pin_follow_the_kind_mode(self):
+        chain = ["claude-alt", "codex-alt", "claude-main"]
+        support.write_routes({"dev": {"ref": "codex-alt", "mode": "top"}}, chain=chain)
         self.addCleanup(support.write_routes, {})
-        self.logins |= {("codex", "alt"), ("codex", "main")}
+        self.logins |= {("codex", "alt"), ("claude", "alt")}
         job, said = self.start_plain()
-        self.assertEqual((job["agent"], job["account"], job["selection"]), ("codex", "alt",
-                                                                             {"agent": "route", "account": "route"}))
-        self.assertIn("on codex (alt) (routing rule)", said)
-        job, _ = self.start_plain("--agent", "claude")  # another agent: the rule's account doesn't apply either
-        self.assertEqual((job["agent"], job["account"], job["selection"]), ("claude", "main",
-                                                                             {"agent": "explicit", "account": "default"}))
-        job, _ = self.start_plain("--account", "main")
-        self.assertEqual((job["agent"], job["account"], job["selection"]), ("codex", "main",
-                                                                             {"agent": "route", "account": "explicit"}))
-        support.write_routes({"dev": ("claude", "main")})  # a later change never touches a queued job
-        self.assertEqual(dev_jobs.load_job(job["id"])["agent"], "codex")
-        from ra_common import signed  # a Retry is rebuilt from root's copy of these: the recorded pair
-        self.assertLessEqual({"agent", "account"}, set(signed.RETRY_FIELDS))
+        self.assertEqual(job["route_id"], "codex-alt")
+        self.assertEqual(job["route_remaining"], ["claude-alt", "claude-main"])
+        self.assertIn("on codex (alt)", said)
+        job, _ = self.start_plain("--profile", "claude-main")
+        self.assertEqual(job["profile_id"], "claude-main")
+        self.assertEqual(job["route_remaining"], chain[:-1])
 
-    def test_routed_dev_job_is_refused_rather_than_switched(self):
-        support.write_routes({"dev": ("codex", "alt")})
+    def test_dev_none_reports_start_failure(self):
+        support.write_routes({"dev": {"ref": "codex-alt", "mode": "none"}}, chain=["claude-main"])
         self.addCleanup(support.write_routes, {})
-        with self.assertRaises(SystemExit) as cm:
+        with self.assertRaisesRegex(SystemExit, "Fallback is disabled"):
             self.start_plain()
-        self.assertIn("agentctl login codex --account alt", str(cm.exception.code))
-        self.assertIn("no other account is tried", str(cm.exception.code))
         self.assertEqual(dev_jobs.list_jobs(), [])
 
-    def test_dev_order_only_switches_before_queue(self):
+    def test_dev_order_skips_unavailable_profiles_before_queue(self):
         support.write_routes({}, chain=["deepseek-pro", "codex-alt", "claude-main"])
         self.addCleanup(support.write_routes, {})
         with mock.patch.object(ul, "live_limit", return_value=False):
-            job, _ = self.start_plain()
-        self.assertEqual((job["agent"], job["account"]), ("claude", "main"))
-        events = [e for e in support.agent_actions("route.resolve") if e.get("tool") == "agent-dev"][-3:]
+            job, _ = self.start_plain("--profile", "codex-alt")
+        self.assertEqual((job["profile_id"], job["route_id"]), ("codex-alt", "claude-main"))
+        events = [e for e in support.agent_actions("route.resolve") if e.get("tool") == "agent-dev"][-2:]
         self.assertEqual([(e["meta"]["candidate"], e["reason"]) for e in events],
-                         [("deepseek-pro", "unsupported"), ("codex-alt", "not_ready"), ("claude-main", None)])
-        with self.assertRaisesRegex(SystemExit, "Global chain exhausted"):
-            self.start_plain("--account", "alt")
-        self.assertEqual(len(dev_jobs.list_jobs()), 1)
+                         [("codex-alt", "not_ready"), ("claude-main", None)])
 
     def test_dev_live_quota_skips_before_signing(self):
         self.logins.add(("codex", "main"))
@@ -823,11 +762,12 @@ class DevJobAccountTest(TempHome):
                         self.assertEqual(queued["meta"]["candidate"], "codex-main")
 
     def test_deepseek_never_runs_dev_jobs(self):
-        with self.assertRaises(SystemExit) as cm:
-            self.start_plain("--agent", "deepseek")
-        self.assertIn("doesn't run dev jobs", str(cm.exception.code))
-        support.write_routes({"dev": ("deepseek", "main")})  # only a hand-made file could say this
+        support.write_routes({"dev": {"ref": "deepseek-pro", "mode": "none"}})
         self.addCleanup(support.write_routes, {})
+        with self.assertRaises(SystemExit) as cm:
+            self.start_plain("--profile", "deepseek-pro")
+        self.assertIn("doesn't run dev jobs", str(cm.exception.code))
+        support.write_routes({"dev": {"agent": "deepseek", "account": "main", "mode": "none"}})
         with self.assertRaises(SystemExit) as cm:
             self.start_plain()
         self.assertIn("deepseek doesn't run dev jobs", str(cm.exception.code))
@@ -849,10 +789,9 @@ class DevJobAccountTest(TempHome):
             def communicate(self, input=None, timeout=None):
                 return '{"session_id": "s", "text": "ok", "error": null}\n', ""
 
-        runner = object.__new__(dev_jobs.Runner)
-        runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "codex", "account": "alt"},
-                                                            float("inf"), lambda: None)
-        runner.phase = None
+        runner = dev_jobs.Runner({"id": "abcdef", "agent": "codex", "account": "alt"}, None, None)
+        self.addCleanup(runner.logf.close)
+        runner.check_cancel = lambda: None
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), \
                 mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.home / "guard"), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": "/leak"}):

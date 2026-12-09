@@ -56,7 +56,7 @@ class ConversationTestBase(unittest.TestCase):
         self.seq = 0
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None, images=()):
+                   task_kind=None, images=(), **route):
         self.calls.append((agent, session, text))
         if turn is not None:
             turn.metrics = self.metrics
@@ -113,8 +113,9 @@ class RegistryTest(ConversationTestBase):
     def test_task_result_registers_a_parked_conversation(self):
         self.say("hello")
         cur = self.chat()["conv_id"]
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check the news",
-                                                "task": {"id": "t1", "summary": "Daily news"}})
+        with mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check the news",
+                                                    "task": {"id": "t1", "summary": "Daily news"}})
         chat = self.chat()
         self.assertEqual(chat["conv_id"], cur, "a task run never becomes current by itself")
         task_conv = cv.conv_of(chat, self.last_reply_id())
@@ -125,8 +126,9 @@ class RegistryTest(ConversationTestBase):
 
     def test_no_update_task_registers_nothing(self):
         tb.run_agent = lambda *a, **k: ("s", "NO_UPDATE", None)
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
-                                                "task": {"id": "t2", "summary": "x", "kind": "followup"}})
+        with mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
+                                                    "task": {"id": "t2", "summary": "x", "kind": "followup"}})
         self.assertEqual((self.state, self.tg.sent), ({}, []))
 
     def test_pruning(self):

@@ -561,21 +561,8 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     trace = {"trace_id": tracing.new_trace_id(), "entry": kind, "task_id": t["id"], "attachments": 0}
     try:
         candidates = named_profiles.plan("email", tb.default_agent())
-        sel = candidates[0]
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})", trace=trace)
-    agent, account = sel.agent, sel.account
-    if sel.ordered:
-        return unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t,
-                                   kind, state, lock, candidates=candidates)
-    why = job_routes.problem(sel, agents)
-    if why:
-        job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=t["id"])
-        return r.not_run(tg, msg["chat_id"], label(batch), f"{sel.label()} can't run it: {why}", sel.note(), trace=trace)
-    if agent not in agents:
-        return r.not_run(tg, msg["chat_id"], label(batch), f"agent {agent} isn't available here", trace=trace)
-    job_routes.record(sel, "ok", None, trace["trace_id"], task_id=t["id"])
-    log(f"running forwarded-email turn {t['id']} with {sel.label()}" + (" (routing rule)" if sel.strict else ""))
-    unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t, kind, state, lock,
-                        route=sel)
+    return unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), trace, t,
+                               kind, state, lock, candidates=candidates)

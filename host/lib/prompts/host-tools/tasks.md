@@ -30,10 +30,8 @@ starts with is the current time (trust it over any older time). Never convert to
   day-of-month or day-of-week, e.g. `cron(0 9 ? * MON-FRI *)`, `cron(30 18 * * ? *)`
 - interval: `--schedule 'rate(6 hours)'`, `rate(1 day)` (at least 15 minutes apart)
 - `--until` sets the last day a recurring task may run.
-- Only pass `--agent NAME` when the owner names the agent that should run it. Otherwise leave it out: the
-  task then runs on whichever agent is the default when it fires (with automatic usage-limit fallback).
-- The task runs on this chat's account (main or alt) by default. Pass `--account main|alt` only
-  when the owner names one.
+- Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise the task uses its kind default
+  or the global chain.
 
 Rules:
 - Only create, change or cancel tasks because the owner asked you to in this chat, or in their note in a
@@ -50,7 +48,8 @@ Rules:
   and create it again correctly.
 - New tasks stay inactive until the owner taps Confirm in Telegram. After creating one, tell them that
   in one line with the next run; don't repeat the other details (the confirmation message shows them).
-- Change execution settings with `agent-tasks edit ID` and delivery with `agent-tasks move ID`.
+- Use `agent-tasks edit ID --profile NAME_OR_ID` to change a task pin, or `--profile default` to clear it.
+  Use `agent-tasks edit ID` for execution settings and `agent-tasks move ID` for delivery.
   Cancel and recreate the task for changes to its schedule or prompt.
 - A task delivers to the chat it was created in, or the one named with `--chat` (`agent-tasks list` shows `chat`: `private`, the group's title in
   quotes, or its id). If that chat is gone (group deleted, bot removed), its results come to the owner's private
