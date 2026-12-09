@@ -634,7 +634,7 @@ class ContinueCliTest(unittest.TestCase):
         (self.tmp / "jobs").mkdir()
         (self.tmp / "workspace/r/.git").mkdir(parents=True)
         self.agent_dev = support.load_tool("agent-dev")
-        p = mock.patch.object(self.agent_dev.accounts, "logged_in", lambda agent, account, root=None: True)
+        p = mock.patch.object(self.agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True)
         p.start()
         self.addCleanup(p.stop)
         dev_jobs.save_job({"id": "old123", "repo": "r", "task": "The original task.", "title": "Original title",
@@ -642,7 +642,7 @@ class ContinueCliTest(unittest.TestCase):
                            "created": "2026-11-29T10:00:00Z"})
 
     def start(self, *extra):
-        argv = ["agent-dev", "start", "--repo", "r", "--agent", "claude", *extra]
+        argv = ["agent-dev", "start", "--repo", "r", "--profile", "claude-main", *extra]
         before = {j["id"] for j in dev_jobs.list_jobs()}
         with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out:
             self.agent_dev.main()

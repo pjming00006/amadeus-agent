@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import secrets
+import shlex
 import time
 
 import activity
@@ -14,7 +15,7 @@ from tgfmt import notice
 COMMAND_DOMAIN = "ra-routes-command/v1"
 KINDS = ("email", "task", "followup", "dev")
 RULE_KINDS = (*KINDS, destinations.CHAT)
-USAGE = ("/routes, /routes set KIND DESTINATION [down|top|none], /routes set chat down|top|none, "
+USAGE = ("/routes, /routes set KIND PROFILE [down|top|none], /routes set chat down|top|none, "
          "/routes reset KIND|chat|all, /routes set chain ID …|empty, /routes reset chain")
 CHAIN_LINE = "IDs: claude-alt, codex-alt, claude-main, deepseek-flash, deepseek-pro, codex-main, local."
 KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs)."
@@ -32,7 +33,11 @@ def sign(key, token):
 
 def parse(text):
     """Return (operation, kind, destination, account, mode) for a valid command."""
-    words = text.lower().split()[1:]
+    try:
+        words = shlex.split(text)[1:]
+    except ValueError:
+        return None
+    words[:2] = [word.lower() for word in words[:2]]
     if not words or words == ["status"]:
         return "status", "", "", "", ""
     if words[0] == "reset" and len(words) == 2 and words[1] in (*RULE_KINDS, "all", destinations.CHAIN):
@@ -42,7 +47,7 @@ def parse(text):
     kind, args = words[1], words[2:]
     try:
         if kind == destinations.CHAIN:
-            return "set", kind, destinations.chain_argument(args), "", ""
+            return "set", kind, destinations.chain_argument([arg.lower() for arg in args]), "", ""
         if kind in RULE_KINDS:
             return "set", kind, *destinations.route_argument(kind, args)
     except ValueError:

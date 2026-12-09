@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 
 import activity
 from activity_event import valid_trace_id
+from destinations import legacy_task_pin, task_profile_id
 import email_approval
 import handler as h
 import task_preferences
@@ -57,28 +58,46 @@ def effective(schedule, task, state=None):
     return task_preferences.validate(state.get("preferences", task.get("preferences", {})))
 
 
+def routing(task, state):
+    """Read an approved pin or the schedule's original routing fields."""
+    if "profile_id" in state:
+        return {"profile_id": state["profile_id"]}
+    return {key: task[key] for key in ("profile_id", "agent", "account", "account_source") if key in task}
+
+
 def preview(task, proposal):
-    return notice("⏰ Change task settings?", ("Task", task["id"]), ("Summary", task.get("summary")),
+    profiles = ()
+    if "profile_id" in proposal:
+        profiles = (("Current profile", proposal["previous_profile"] or "default"),
+                    ("Proposed profile", proposal["profile_id"] or "default"))
+    return notice("⏰ Change task settings?", ("Task", task["id"]), ("Summary", task.get("summary")), *profiles,
                   ("Current settings", task_preferences.summary(proposal["previous"])),
                   ("Proposed settings", task_preferences.summary(proposal["preferences"])),
                   "Tap Confirm to apply these settings to future runs.")
 
 
 def propose(schedule, task, req):
-    prefs = task_preferences.validate(req.get("preferences"))
     try:
         state, etag = read(schedule, task)
     except ClientError:
         raise ValueError("Task settings storage is unavailable.") from None
     previous = effective(schedule, task, state)
-    if prefs == previous:
+    prefs = task_preferences.validate(req["preferences"]) if "preferences" in req else previous
+    pin_change = {}
+    if "profile_id" in req:
+        saved = routing(task, state)
+        old_pin = saved["profile_id"] if "profile_id" in saved else legacy_task_pin(saved)
+        new_pin = task_profile_id(req["profile_id"])
+        if new_pin != old_pin or "profile_id" not in saved:
+            pin_change = {"previous_profile": old_pin, "profile_id": new_pin}
+    if prefs == previous and not pin_change:
         raise ValueError("The task already has those settings.")
     owner = email_approval.owner_chat()
     if not owner:
         raise ValueError("The owner's private chat is unavailable.")
     proposal = {"id": secrets.token_hex(16), "preferences": prefs, "previous": previous,
                 "expires": int(time.time()) + TTL,
-                "chat": str(owner), "trace_id": valid_trace_id(req.get("trace_id"))}
+                "chat": str(owner), "trace_id": valid_trace_id(req.get("trace_id")), **pin_change}
     try:
         staged_etag = write(task["id"], dict(state, proposal=proposal), etag)
     except ClientError:
@@ -100,7 +119,7 @@ def propose(schedule, task, req):
                 raise ValueError("Task settings storage is unavailable.") from None
         raise ValueError("Telegram could not post the confirmation card.")
     return {"ok": True, "id": task_id, "state": "waiting for the owner to confirm in Telegram",
-            "preferences": prefs, "card_id": f"{owner}:{sent.get('result', {}).get('message_id')}"}
+            "preferences": prefs, **({"profile": new_pin or "default"} if pin_change else {}), "card_id": f"{owner}:{sent.get('result', {}).get('message_id')}"}
 
 
 def decide(cq, verb, task_id, nonce, get_task):
@@ -135,6 +154,8 @@ def decide(cq, verb, task_id, nonce, get_task):
         state.pop("proposal")
         if verb == "ec":
             state["preferences"] = proposal["preferences"]
+            if "profile_id" in proposal:
+                state["profile_id"] = proposal["profile_id"]
         if not write(task_id, state, etag):
             return finish("refused", "Task settings changed. Ask again for a new confirmation.", "stale_card")
     except ValueError:

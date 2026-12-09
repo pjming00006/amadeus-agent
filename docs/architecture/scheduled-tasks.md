@@ -3,12 +3,11 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 ## 4. Scheduled tasks
 
 Tasks are EventBridge Scheduler schedules in the `remote-agent-wake-tasks` group. The schedule's target is
-the Lambda, and its input carries the task (chat, agent, prompt, summary). Terraform owns the group, role
+the Lambda, and its input carries the task (chat, optional profile ID, prompt, summary). Terraform owns the group, role
 and permissions; the schedules themselves are runtime data created by the bot.
 
-- **Agent:** `auto` unless the owner names one (`agent-tasks --agent`). The bridge resolves `auto` to the
-  default agent when the task fires, so changing `agent_provider` later also moves existing `auto` tasks.
-  Tasks created before `auto` existed keep the agent they were created with.
+- **Profile:** `--profile NAME_OR_ID` pins a task or follow-up. With no pin, the bridge follows the
+  kind default or the global chain. [Routing design](routing.md#design)
 - **Times are local** (`timezone`, the schedule's `ScheduleExpressionTimezone`), never UTC. The agent
   passes `--at "YYYY-MM-DD HH:MM"` for one-time tasks (or `--schedule` with `cron(…)`/`rate(…)`; raw
   `at(…)` still works). Values with a trailing `Z` or a UTC offset are rejected with "Times are local
@@ -34,7 +33,7 @@ sequenceDiagram
   U->>B: "every weekday at 9 summarize new commits, until Christmas" (via Lambda and SQS)
   Note over B: agent has lib/prompts/agent-tasks.md (time zone, now, rules), reads host-tools/tasks.md
   B->>L: agent-tasks create --schedule cron(0 9 ? * MON-FRI *) --until 2026-12-25 ...
-  L->>S: CreateSchedule, State DISABLED, agent "auto"
+  L->>S: CreateSchedule, State DISABLED, no profile pin
   L->>U: "⏰ New task: confirm?", "Next run: Wed Nov 25 09:00 PST (in 14h 32m)", Confirm / Cancel
   L-->>B: {"ok", "id", "next_run", "warning"?}
   Note over B: agent checks next_run against what the owner meant
@@ -59,7 +58,7 @@ it, so it's bounded instead, all in `tasks.py` (`create_followup`):
 - **Owner's private chat only:** `chat_id` and `user_id` must both be allowlisted (a private chat's ID is
   the user's), so the FYI, the Cancel button and the run's reply can't go to a chat the host names.
 - **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
-  "⏰ Follow-up set" (Task, Next run: <local time> (in …), Reason) plus the **whole** prompt, with a Cancel button
+  "⏰ Follow-up set" (Task, Next run, Profile, Reason) plus the **whole** prompt, with a Cancel button
   (`task:del:f…`; `task:on:f…` is refused). If that message fails (Telegram error, timeout, `ok: false`),
   the schedule is deleted again and the agent gets an error: a follow-up never runs unannounced.
   `agent-tasks list` shows `kind: followup`.

@@ -1,6 +1,5 @@
 """Host reader and launch adapter for root-approved profiles."""
 
-from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -134,34 +133,20 @@ def launch_options(id_, agent):
     return launch_args({profile.id: profile}, dest)
 
 
-def plan(kind, default_agent, agent=None, account=None, inherited=None, *, keep_account=False, account_source=None):
-    """Resolve a saved task selection and return the shared planner's ordered candidates."""
-    if not available():
-        if is_profile(agent):
-            raise job_routes.RouteError("Saved profiles are unavailable.")
-        if planner := getattr(job_routes, "plan", None):
-            return planner(kind, default_agent, agent, account, inherited, keep_account=keep_account)
-        return (job_routes.resolve(kind, default_agent, agent, account, inherited),)
+def plan(kind, default_agent, *, pin=None, root=None, profiles=None):
+    """Plan fresh work using the active profile catalog."""
     try:
-        catalog = load()
-        state = job_routes.load()
-        if is_profile(agent):
-            profile = agent_profiles.active(catalog, agent)
-            if account and profile.account != account:
-                raise Refused("This profile cannot use the required login.")
-            state = dict(state, rules={**state["rules"], kind: {"ref": agent}})
-            agent = None
-        candidates = job_routes.plan(kind, default_agent, agent, account, inherited, state=state,
-                                     registry=registry(catalog), keep_account=keep_account)
-        if account and account_source == "explicit":
-            candidates = tuple(
-                replace(sel, blocked="This destination cannot use the required login.")
-                if not sel.blocked and sel.destination is not None and sel.destination.account is None
-                and agent != sel.destination.agent else sel for sel in candidates
-            )
-        return candidates
-    except (Failed, Refused) as e:
+        catalog = load() if profiles is None else profiles
+        return job_routes.plan(kind, default_agent, pin=pin, root=root, registry=registry(catalog))
+    except Failed as e:
         raise job_routes.RouteError(str(e)) from None
+
+
+def resolve_pin(value, profiles=None):
+    try:
+        return agent_profiles.resolve_name(registry(load() if profiles is None else profiles), value)
+    except (Failed, Refused) as e:
+        raise ValueError(str(e)) from None
 
 
 def chat_fallback(agent, account, model=None):

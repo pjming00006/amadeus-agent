@@ -1,15 +1,8 @@
 """Scheduled tasks for the wake bot, stored as EventBridge Scheduler schedules.
 
 Each task is one schedule in TASK_GROUP. Its target is this Lambda, and the
-target input carries the task: {"scheduled_task": {id, chat_id, user_id, agent,
-[account,] [account_source,] prompt, summary}}. account (absent = personal) is the login the host runs it on:
-the account of the chat that created it; account_source says whether the owner named it ("explicit") or it came
-from the chat ("inherited"; tasks created before it have none), for the host's job routing. When it fires, handler.handle_scheduled() queues the prompt
-for the host and wakes the host if needed.
-
-agent is "auto" unless the owner named one: the host's bridge picks the default
-agent when the task fires (and falls back if that agent hit its usage limit).
-Tasks created before "auto" existed keep the agent they were created with.
+target input carries the task's ID, delivery chat, prompt, summary and optional profile ID.
+When it fires, handler.handle_scheduled() queues the prompt for the host and wakes it if needed.
 
 Times are always local (TZ_NAME, the schedule's ScheduleExpressionTimezone). An
 at() or --at value with a trailing Z or a UTC offset is rejected rather than
@@ -66,7 +59,7 @@ this Lambda rendered it, moves the schedule's target (retarget, the same rewrite
 the tapped card is in. Cancel changes nothing. Request and tap are activity events.
 
 Firing (fired, handler.handle_scheduled): the host's role may invoke this function too, so the event's
-task is never trusted. Only its id counts; the prompt, chat, user, agent, account and kind come from the stored
+task is never trusted. Only its id counts; the prompt, chat, user, profile and kind come from the stored
 schedule, which must be in GROUP, ENABLED and due now (not_due); anything else is refused with an activity
 event (fire/refused, id and reason code only). One-time schedules are therefore kept until they fire
 (ActionAfterCompletion NONE; older DELETE ones are switched by migrate_one_time) and deleted right after
@@ -102,13 +95,13 @@ import handler as h
 import email_approval
 import task_preferences
 import task_settings
+from destinations import legacy_task_account_unverified, legacy_task_pin, task_profile_id
 from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
 from tgfmt import BUTTON, notice, shorten, title_entities
 
 GROUP = os.environ.get("TASK_GROUP", "")
 SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
 TZ_NAME = os.environ.get("TIMEZONE", "UTC")
-AUTO_AGENT = "auto"  # the bridge picks the default agent when the task fires
 MAX_TASKS = int(os.environ.get("MAX_TASKS", "20") or 20)
 MIN_INTERVAL_MINUTES = 15
 MAX_PROMPT = 4000  # schedule target input is capped at 8 KB
@@ -336,7 +329,6 @@ def list_all():
     return out
 
 
-ACCOUNT_SOURCES = ("explicit", "inherited")
 
 
 def get(task_id):
@@ -344,15 +336,12 @@ def get(task_id):
     return s, json.loads(s["Target"]["Input"])["scheduled_task"]
 
 
-def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False, account=None,
-           kind=None, nonce=None, origin_trace_id=None, account_source=None, preferences=None):
-    """account: the login the host runs it on (the creating chat's; None = personal). The
-    host checks it against the agent, so here it only has to look like a name.
-    account_source: "explicit" (the owner named it) or "inherited" (the chat's default), kept with the task so the
-    host's job routing (lib/job_routes.py) knows whether a routing rule may replace it; None: not recorded
-    (the host then keeps the stored account as it is, like a task created before this field).
-    kind=FOLLOWUP: an f<hex> schedule that is kept after it ran (see the module docstring).
-    kind=TODO: the prompt is the owner's to-do text, shown as is when it fires (no agent run)."""
+def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
+           kind=None, nonce=None, origin_trace_id=None, preferences=None):
+    """Store one schedule and its optional profile pin."""
+    profile_id = task_profile_id(profile_id)
+    if profile_id and kind == TODO:
+        raise ValueError("To-dos do not run a profile.")
     prompt, summary = (prompt or "").strip(), (summary or "").strip() or expression
     if not prompt:
         raise ValueError("The to-do needs a text." if kind == TODO else "The task needs a prompt.")
@@ -360,12 +349,6 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         raise ValueError(f"To-do text is too long (max {TODO_MAX_TEXT} characters).")
     if len(prompt) > MAX_PROMPT:
         raise ValueError(f"Prompt is too long (max {MAX_PROMPT} characters).")
-    if not re.fullmatch(r"[a-z0-9_-]{1,32}", agent or ""):
-        raise ValueError(f"Bad agent name '{agent}'.")
-    if PROFILE_ID.fullmatch(agent) and (kind == TODO or account is not None and account not in ("main", "alt")):
-        raise ValueError("Choose a saved profile for an agent task.")
-    if account is not None and not re.fullmatch(r"[a-z0-9_-]{1,32}", account):
-        raise ValueError(f"Bad account name '{account}'.")
     if preferences is not None:
         preferences = task_preferences.validate(preferences)
         if preferences and kind in (TODO, FOLLOWUP):
@@ -378,7 +361,7 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
 
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
-    task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "agent": agent,
+    task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "profile_id": profile_id,
             "prompt": prompt, "summary": shorten(summary)}
     title = chat_title(chat_id)
     if title:
@@ -393,10 +376,6 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
         task["origin_trace_id"] = origin_trace_id
-    if account and account != "main":
-        task["account"] = account
-    if account_source in ACCOUNT_SOURCES:
-        task["account_source"] = account_source
     params = {
         "Name": task_id,
         "GroupName": GROUP,
@@ -820,14 +799,13 @@ def create_followup(req):
     if sum(created_today(s, now) for s, _ in followups) >= FOLLOWUP_MAX_PER_DAY:
         raise ValueError(f"Already {FOLLOWUP_MAX_PER_DAY} follow-ups set today (the most per day). "
                          "Use `agent-tasks create` instead (the owner confirms it).")
-    task_id = create(chat_id, user_id, req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
-                     f"Follow-up: {reason}", expr, enabled=True, account=req.get("account") or None,
+    task_id = create(chat_id, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
                      kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
-                     account_source=req.get("account_source"), preferences=req.get("preferences"))
+                     profile_id=request_pin(req), preferences=req.get("preferences"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
-    text = notice("⏰ Follow-up set", ("Task", task_id), ("Next run", shown), ("Reason", reason),
+    text = notice("⏰ Follow-up set", ("Task", task_id), ("Next run", shown), ("Profile", d["profile"]), ("Reason", reason),
                   f"\nIt will check:\n{prompt}")
     try:
         r = h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True, text=text,
@@ -846,34 +824,35 @@ def create_followup(req):
                          "Try again later, or tell the owner directly.") from e
     return {"ok": True, "id": task_id, "kind": FOLLOWUP, "state": "active (the owner was told and can cancel it)",
             "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
-            "agent": d["agent"], "account": d["account"]}
+            "profile": d["profile"]}
 
 
 def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def gateway_accountless(task):
-    """Recognize the legacy spelling for the built-in gateway tasks, without changing the stored record."""
-    return task.get("agent") in ("deepseek", "local") and task.get("account") in (None, "main")
-
-
 def as_dict(s, t, now=None, inspect_settings=False):
     followup = is_followup(s, t)
     prompt = t.get("prompt") or ""
-    preferences = (task_settings.effective(s, t) if inspect_settings and is_agent_task(s, t)
-                   and s["State"] == "ENABLED" else t.get("preferences", {}))
-    account = None if is_agent_task(s, t) and gateway_accountless(t) else t.get("account") or "main"
+    prefs = t.get("preferences", {})
+    routing = t
+    if inspect_settings and is_agent_task(s, t) and s["State"] == "ENABLED":
+        state, _ = task_settings.read(s, t)
+        prefs = task_settings.effective(s, t, state)
+        routing = task_settings.routing(t, state)
+    legacy = "profile_id" not in routing and any(key in routing for key in ("agent", "account", "account_source"))
+    profile = legacy_task_pin(routing) if legacy else routing.get("profile_id")
     return {
-        **({"preferences": preferences} if preferences else {}),
+        **({"preferences": prefs} if prefs else {}),
+        **({"legacy_routing": True} if legacy and not is_todo(t) else {}),
+        **({"legacy_account_unverified": True} if legacy and not is_todo(t) and not profile
+           and legacy_task_account_unverified(routing) else {}),
         "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
         "state": "active" if s["State"] == "ENABLED" else "cancelled" if followup else "pending",
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
-        "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT,
+        "summary": t.get("summary"), "profile": profile or "default",
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
-        "account": (None if PROFILE_ID.fullmatch(t.get("agent") or "") and t.get("account_source") != "explicit"
-                    else account),
         "chat": chat_label(t),
         "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
         "active_since": active_since(s),
@@ -888,20 +867,29 @@ def active_since(s):
     return when.astimezone(tz()).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
 
 
-def agent_label(agent, account="main"):
-    name = "default agent when it runs" if agent == AUTO_AGENT else agent
-    return name if account in (None, "main") else f"{name} · {account} account"
+def legacy_confirm_label(task):
+    """Keep pending Confirm cards issued before profile pins verifiable."""
+    agent = task.get("agent") or "auto"
+    account = task.get("account")
+    if agent == "auto":
+        agent = "default agent when it runs"
+    if not account or account == "main" or (
+        PROFILE_ID.fullmatch(agent) and task.get("account_source") != "explicit"
+    ):
+        return agent
+    return f"{agent} · {account} account"
 
 
-def describe(d, next_line=True):
+def describe(d, next_line=True, legacy_label=None):
     until = f" until {d['until']}" if d["until"] else ""
     nxt = f"\n   Next run: {d['next_run']}" if next_line and d.get("next_run") else ""
     if d.get("kind") == TODO:  # no agent runs it: the owner's own action item
         return (f"{d['id']} · to-do · {d['state']} · {d['summary']}{nxt}\n"
                 f"   {d['schedule']} {d['timezone']}{until}")
+    profile = legacy_label or f"Profile: {d['profile']}"
     preferences = f"\n   Execution settings: {task_preferences.summary(d['preferences'])}" if d.get("preferences") else ""
     return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
-            f"   {d['schedule']} {d['timezone']}{until} · {agent_label(d['agent'], d.get('account'))}\n"
+            f"   {d['schedule']} {d['timezone']}{until} · {profile}\n"
             f"   {d['prompt'][:100]}{preferences}")
 
 
@@ -936,8 +924,8 @@ def card(s, t, now=None):
         lines.append(f"  Next run: {nxt}")
     lines.append(f"  Chat: {d['chat']}")
     extra = [d["until"] and f"until {d['until']}"]
-    if not todo and (d["agent"] != AUTO_AGENT or d["account"] not in (None, "main")):
-        extra.append(agent_label(d["agent"], d["account"]))
+    if not todo:
+        lines.append(f"  Profile: {d['profile']}")
     if d.get("preferences"):
         lines.append(f"  Execution settings: {task_preferences.summary(d['preferences'])}")
     if any(extra):
@@ -1085,7 +1073,13 @@ def run_request(req):
             id_ = req.get("profile_id")
             if not isinstance(id_, str) or not PROFILE_ID.fullmatch(id_):
                 raise ValueError("Invalid profile ID.")
-            return {"ok": True, "tasks": sorted(t["id"] for _, t in list_all() if t.get("agent") == id_)}
+            references = []
+            for schedule, task in list_all():
+                state, _ = task_settings.read(schedule, task) if is_agent_task(schedule, task) else ({}, None)
+                routing = task_settings.routing(task, state)
+                if id_ in (routing.get("profile_id"), legacy_task_pin(routing), (state.get("proposal") or {}).get("profile_id")):
+                    references.append(task["id"])
+            return {"ok": True, "tasks": sorted(references)}
         if action == "chats":
             return chats_request(req)
         if action == "move":
@@ -1396,7 +1390,7 @@ def chat_migrated(msg):
                            here)
 
 
-def confirm_text(d, warning):
+def confirm_text(d, warning, legacy_label=None):
     """The Confirm/Cancel message for a pending task (as_dict) and its mismatch_warning. A to-do says so in its
     title and shows its text instead of a prompt (no agent runs it)."""
     if d.get("kind") == TODO:
@@ -1405,8 +1399,13 @@ def confirm_text(d, warning):
                  "When it's due, a card comes here with a Clear button; it stays on this chat's card until cleared."]
         return "\n\n".join(x for x in parts if x)
     head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
-    parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
+    parts = [head, describe(d, next_line=False, legacy_label=legacy_label), f"Full prompt:\n{d['prompt']}"]
     return "\n\n".join(x for x in parts if x)
+
+
+def request_pin(req):
+    """Keep a signed pin from an in-flight request during a bundle update."""
+    return req["profile_id"] if "profile_id" in req else legacy_task_pin(req)
 
 
 def create_request(req):
@@ -1424,11 +1423,10 @@ def create_request(req):
     kind = req.get("kind")
     if kind not in (None, "task", TODO):
         raise ValueError(f"Unknown task kind {kind!r}: use a task or a to-do.")
-    task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
-                     req.get("summary"), expr, req.get("until"), enabled=False,
-                     account=req.get("account") or None, nonce=req.get("nonce"),
+    task_id = create(chat_id, req.get("user_id", ""), req.get("prompt"), req.get("summary"), expr,
+                     req.get("until"), profile_id=request_pin(req), nonce=req.get("nonce"),
                      origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None,
-                     account_source=req.get("account_source"), preferences=req.get("preferences"))
+                     preferences=req.get("preferences"))
     s, t = get(task_id)
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
@@ -1451,7 +1449,7 @@ def create_request(req):
                          "Nothing was created.")
     out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
            "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
-           "agent": d["agent"], "account": d["account"]}
+           "profile": d["profile"]}
     if d.get("preferences"):
         out["preferences"] = d["preferences"]
     if d["kind"] == TODO:
@@ -1504,7 +1502,8 @@ def is_confirm_message(msg, data, task_id):
     for delta in (1, 0, -30):
         now = datetime.fromtimestamp(date + delta, tz())
         d = as_dict(s, t, now)
-        if normalize(text) == normalize(confirm_text(d, mismatch_warning(d["summary"], d["schedule"], now))):
+        legacy = legacy_confirm_label(t) if d.get("legacy_routing") else None
+        if normalize(text) == normalize(confirm_text(d, mismatch_warning(d["summary"], d["schedule"], now), legacy)):
             return True
     return False
 
@@ -1668,8 +1667,7 @@ def handle_command(cmd, text, chat_id, user_id):
         else:
             expr, summary, until = parse_every(spec)
         try:
-            task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True,
-                             account_source="inherited")
+            task_id = create(chat_id, user_id, prompt, summary, expr, until, enabled=True)
         except (ValueError, sched.exceptions.ValidationException) as e:
             activity.record("task", cmd, "refused", None, h.who(user_id), summary, {"reason": str(e)})
             raise

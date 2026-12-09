@@ -107,7 +107,7 @@ class RulesFileTest(unittest.TestCase):
 
 
 class ResolveTest(unittest.TestCase):
-    """Each field on its own: explicit > the rule (the account only with the rule's agent) > the default."""
+    """A pin takes precedence over the kind default and chain."""
 
     def setUp(self):
         tmp = tempfile.mkdtemp()
@@ -123,42 +123,17 @@ class ResolveTest(unittest.TestCase):
     def state(self, **rules):
         return {"changed": 1, "rules": {k: {"agent": a, "account": c, "changed": 1} for k, (a, c) in rules.items()}}
 
-    def test_no_rule_keeps_the_default(self):
-        sel = job_routes.resolve("email", "claude", state=self.state())
-        self.assertEqual((sel.agent, sel.account, sel.strict), ("claude", "main", False))
-        sel = job_routes.resolve("task", "claude", account="alt", state=self.state())
-        self.assertEqual((sel.agent, sel.account, sel.account_source), ("claude", "alt", "explicit"))
-        sel = job_routes.resolve("task", "claude", agent="solo", account="alt", state=self.state())
-        self.assertEqual(sel.account, "main", "unrouted: as before, a provider without the account uses main")
-
-    def test_rule_and_explicit_overrides(self):
-        st = self.state(task=("codex", "alt"))
-        sel = job_routes.resolve("task", "claude", inherited_account="main", state=st)
-        self.assertEqual((sel.agent, sel.account, sel.agent_source, sel.account_source, sel.strict),
-                         ("codex", "alt", "route", "route", True))
-        sel = job_routes.resolve("task", "claude", agent="claude", inherited_account="alt", state=st)
-        self.assertEqual((sel.agent, sel.account, sel.strict), ("claude", "alt", False))
-        sel = job_routes.resolve("task", "claude", account="main", state=st)
-        self.assertEqual((sel.agent, sel.account, sel.agent_source, sel.account_source), ("codex", "main", "route",
-                                                                                          "explicit"))
-        sel = job_routes.resolve("task", "claude", agent="codex", state=st)
-        self.assertEqual((sel.account, sel.account_source, sel.strict), ("alt", "route", True))
-        sel = job_routes.resolve("followup", "claude", state=st)
-        self.assertFalse(sel.strict, "a rule is for its own kind only")
-
-    def test_routed_mismatch_is_kept_so_it_fails_visibly(self):
-        sel = job_routes.resolve("email", "claude", account="alt", state=self.state(email=("solo", "main")))
-        self.assertEqual((sel.agent, sel.account), ("solo", "alt"))
-        self.assertEqual(job_routes.problem(sel, ["claude", "solo"], check_login=False),
-                         "solo has only the main account")
-        ok = job_routes.resolve("email", "claude", state=self.state(email=("deepseek", "main")))
-        self.assertIsNone(job_routes.problem(ok, ["claude", "deepseek"], check_login=False))
-        self.assertEqual(job_routes.problem(ok, ["claude"], check_login=False), "deepseek isn't available on this host")
-        with mock.patch.object(job_routes.accounts, "logged_in", lambda *a, **k: False):
-            self.assertEqual(job_routes.problem(ok, ["deepseek"]), "DeepSeek Flash isn't logged in or ready")
-        self.assertIsNone(job_routes.problem(job_routes.resolve("email", "claude", state=self.state()), []),
-                          "unrouted: the caller's own checks and fallback")
-
+    def test_pin_then_kind_default_then_auto(self):
+        for kind in job_routes.KINDS:
+            with self.subTest(kind=kind):
+                state = {"chain": ["claude-alt", "codex-alt", "claude-main"],
+                         "rules": {kind: {"ref": "codex-alt"}}}
+                ids = lambda pin=None: [sel.candidate.id for sel in job_routes.plan(
+                    kind, "claude", pin=pin, state=state)]
+                self.assertEqual(ids("claude-main"), ["claude-main"])
+                self.assertEqual(ids(), ["codex-alt", "claude-main"])
+                state["rules"].clear()
+                self.assertEqual(ids(), state["chain"])
 
     def test_ordered_suffix_off_list_empty_and_unset(self):
         chain = ["claude-alt", "deepseek-pro", "codex-main"]
@@ -173,12 +148,12 @@ class ResolveTest(unittest.TestCase):
         state["rules"]["email"] = {"ref": "deepseek-flash"}
         self.assertEqual(ids(), ["deepseek-flash", *chain])
         state["chain"] = []
-        self.assertEqual(ids(), ["deepseek-flash"])
+        self.assertEqual(ids(), ["deepseek-flash", "claude-main"])
         state["rules"].clear()
         self.assertTrue(job_routes.plan("email", "claude", state=state)[0].ordered)
         self.assertEqual(ids(), ["claude-main"])
         del state["chain"]
-        self.assertFalse(job_routes.plan("email", "claude", state=state)[0].strict)
+        self.assertEqual(ids(), ["claude-main"])
 
     def test_profiles_rank_by_id_across_rename_and_shared_tuple(self):
         builtin = destinations.resolve(destinations.Ref("codex-main"))
@@ -201,7 +176,7 @@ class ResolveTest(unittest.TestCase):
             ("deepseek-pro", "top", ["deepseek-pro", chain[0], chain[2]]),
             ("deepseek-pro", "none", ["deepseek-pro"]),
             ("codex-main", "down", ["codex-main"]),
-            ("deepseek-flash", "down", ["deepseek-flash"]),
+            ("deepseek-flash", "down", ["deepseek-flash", *chain]),
             ("deepseek-flash", "top", ["deepseek-flash", *chain]),
             ("deepseek-flash", "none", ["deepseek-flash"]),
         ):
@@ -210,26 +185,10 @@ class ResolveTest(unittest.TestCase):
                 plan = job_routes.plan("email", "claude", state=state)
                 self.assertEqual([s.candidate.id for s in plan], expected)
                 self.assertEqual({s.mode for s in plan}, {mode})
-        state = {"chain": chain, "rules": {"task": {"ref": "claude-alt", "mode": "top"}}}
-        plan = job_routes.plan("task", "claude", account="alt", state=state)
-        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["claude-alt"])
-
-    def test_binding_constraints_are_independent_of_inherited_work(self):
-        chain = ["claude-alt", "deepseek-pro", "codex-alt", "codex-main"]
-        state = {"chain": chain, "rules": {}}
-        plan = job_routes.plan("task", "claude", inherited_account="alt", state=state)
-        self.assertEqual([s.destination.account for s in plan], ["alt", None, "alt", "main"])
-        self.assertEqual((plan[1].settings.effective_alias, plan[1].account), ("deepseek-pro", "main"))
-        plan = job_routes.plan("task", "claude", account="alt", state=state)
-        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["claude-alt", "codex-alt"])
-        plan = job_routes.plan("task", "claude", agent="deepseek", account="alt", state=state)
-        self.assertTrue(all(s.blocked for s in plan))
-        self.assertIn("no selectable account", job_routes.problem(plan[0]))
-        plan = job_routes.plan("task", "claude", agent="deepseek", account="main", state=state)
-        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["deepseek-pro"])
-        state["rules"]["task"] = {"ref": "codex-main"}
-        plan = job_routes.plan("task", "claude", agent="codex", account="alt", state=state)
-        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["codex-alt"])
+                state["rules"]["email"]["ref"] = "claude-alt"
+                pinned = job_routes.plan("email", "claude", pin=start, state=state)
+                self.assertEqual([sel.candidate.id for sel in pinned], expected)
+                self.assertFalse(any(sel.blocked for sel in pinned))
 
     def test_unqualified_default_uses_configured_alias_for_rank(self):
         state = self.state(email=("deepseek", "main"))
@@ -238,14 +197,6 @@ class ResolveTest(unittest.TestCase):
             plan = job_routes.plan("email", "claude", state=state)
         self.assertEqual([s.candidate.id for s in plan], ["deepseek-pro", "codex-main"])
 
-    def test_explicit_off_list_deepseek_uses_the_exact_host_alias(self):
-        state = {"chain": ["claude-main", "codex-main"], "rules": {}}
-        with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-pro"}):
-            plan = job_routes.plan("task", "claude", agent="deepseek", inherited_account="alt", state=state)
-        self.assertEqual([s.candidate.id for s in plan], ["deepseek-pro", *state["chain"]])
-        self.assertEqual(plan[0].settings.effective_alias, "deepseek-pro")
-        self.assertIsNone(plan[0].destination.account)
-        self.assertTrue(all(s.blocked for s in plan[1:]))
 
 
 class RaRoutesBase(unittest.TestCase):
@@ -377,6 +328,13 @@ class OwnerCommandTest(RaRoutesBase):
         self.assertEqual(code, 3)
         self.assertIn("no selectable account", res["text"])
 
+    def test_signed_kind_default_accepts_a_profile_name(self):
+        queued, _ = self.command('/routes set dev "claude (alt)" top')
+        self.assertEqual(queued[0]["routes_approval"]["agent"], "claude (alt)")
+        self.apply(queued[0]["routes_approval"])
+        self.assertEqual(self.rules()["dev"]["ref"], "claude-alt")
+        self.assertEqual(self.rules()["dev"]["mode"], "top")
+
     def test_signed_fallback_mode_and_chat_reset(self):
         (body,), _ = self.command("/routes set email deepseek pro top")
         token = body["routes_approval"]
@@ -454,7 +412,7 @@ class OwnerCommandTest(RaRoutesBase):
         self.assertEqual(queued, [])
         self.assertIn("⛔ Not allowed", replies[0])
         self.assertEqual(self.h.who("77"), "system")
-        for bad in ("/routes set chat deepseek", "/routes set email Deep!", "/routes set email deepseek team",
+        for bad in ("/routes set chat deepseek", "/routes set email deepseek team",
                     "/routes reset", "/routes frobnicate"):
             queued, replies = self.command(bad)
             self.assertEqual(queued, [], bad)
@@ -613,8 +571,8 @@ class ProposalTest(RaRoutesBase):
     def test_list(self):
         code, out, _ = self.run_it("list")
         self.assertEqual(code, 0)
-        self.assertIn("Global chain: unset (legacy routing)", out)
-        self.assertIn("Fresh email turns: default · Fallback: legacy", out)
+        self.assertIn("Global chain: unset (default profile)", out)
+        self.assertIn("Fresh email turns: default · Fallback: down", out)
         self.assertIn("Telegram chats: selected conversation · Fallback: legacy", out)
 
     def test_saved_modes_show_effective_fallback_when_chain_is_unset(self):
@@ -623,12 +581,12 @@ class ProposalTest(RaRoutesBase):
         self.rt.save_rules(state)
         code, out, err = self.run_it("list")
         self.assertEqual(code, 0, err)
-        email = "Fallback: none (top when chain has destinations)"
+        email = "Fallback: top"
         chat = "Fallback: legacy (none when chain has destinations)"
         self.assertIn(f"Fresh email turns: claude (main) · {email}", out)
         self.assertIn(f"Telegram chats: selected conversation · {chat}", out)
         lines = job_routes.status_lines(state=state, check_login=False)
-        self.assertIn(f"Fresh email turns: claude (main) · strict · {email} · ready", lines)
+        self.assertIn(f"Fresh email turns: claude (main) · {email} · ready", lines)
         self.assertIn(f"Telegram chats: selected conversation · {chat}", lines)
 
     def test_empty_chain_disables_chat_fallback_in_both_displays(self):
@@ -667,12 +625,12 @@ class RelayTest(unittest.TestCase):
         support.write_routes({"email": ("deepseek", "main"), "dev": ("codex", "alt")})
         self.addCleanup(support.write_routes, {})
         tg = support.FakeTelegram()
-        with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, root=None: agent == "deepseek"):
+        with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, *args, **kwargs: agent == "deepseek"):
             email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         lines = tg.texts()[-1].splitlines()
-        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: DeepSeek Flash · strict · Fallback: none · ready",
-                                     "Scheduled tasks: default · Fallback: legacy", "Follow-ups: default · Fallback: legacy",
-                                     "New dev jobs: codex (alt) · strict · Fallback: none · ⚠️ codex isn't available on this host"])
+        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: DeepSeek Flash · Fallback: down · ready",
+                                     "Scheduled tasks: claude (main) · Fallback: down · ⚠️ claude (main) isn't logged in or ready", "Follow-ups: claude (main) · Fallback: down · ⚠️ claude (main) isn't logged in or ready",
+                                     "New dev jobs: codex (alt) · Fallback: down · ⚠️ codex isn't available on this host"])
         pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")
         email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=[])
         self.assertTrue(tg.texts()[-1].startswith("❌ Routing rules unreadable"))
@@ -695,9 +653,9 @@ class RelayTest(unittest.TestCase):
         lines = tg.texts()[-1].splitlines()
         self.assertIn("Fresh email turns: Research · rank 1 · Fallback: down · ready", lines)
         self.assertIn("Scheduled tasks: local · luna · rank 2 · Fallback: down · ready", lines)
-        self.assertIn(f"Follow-ups: {retired.id} · rank 3 · Fallback: down · ⚠️ destination isn't registered", lines)
+        self.assertIn(f"Follow-ups: {retired.id} · rank 3 · Fallback: down · ⚠️ profile isn't available", lines)
         self.assertIn(f"Global chain: 1. Research → 2. local · luna → 3. {retired.id} → 4. claude (main)", lines)
-        self.assertIn("⚠️ Research: unavailable for dev jobs", lines)
+        self.assertNotIn("⚠️ Research: unavailable for dev jobs", lines)
         self.assertIn("⚠️ local · luna: unavailable for dev jobs", lines)
         self.assertIn(f"⚠️ Retired profile {retired.id}: Follow-ups, Global chain rank 3", lines)
 

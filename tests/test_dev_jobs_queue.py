@@ -134,8 +134,8 @@ class QueueTest(unittest.TestCase):
                   job("sync01", "queued", "2026-12-02T03:20:00Z", sync=True),
                   job("norm01", "queued", "2026-12-02T03:00:00Z"))
         agent_dev = support.load_tool("agent-dev")
-        argv = ["agent-dev", "start", "--repo", "r", "--agent", "claude", "--task", "A change."]
-        with mock.patch.object(agent_dev.accounts, "logged_in", lambda agent, account, root=None: True), \
+        argv = ["agent-dev", "start", "--repo", "r", "--profile", "claude-main", "--task", "A change."]
+        with mock.patch.object(agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True), \
                 mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out, \
                 mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_adc0000000000006"}):
             agent_dev.main()

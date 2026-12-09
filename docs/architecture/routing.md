@@ -1,14 +1,26 @@
 Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
 
-### Job routing (which provider and account runs background work)
+### Job routing
 
-A global destination order for background work and Telegram chat fallback. Background kinds also have
-starting defaults. The owner sets routing in Telegram.
-Agents can propose changes for the owner to approve. Setup and usage: [docs/setup/routing.md](../setup/routing.md).
+#### Design
+
+- A profile has a stable ID and an editable, unique name. Provider and account are used for per-login
+  usage and billing, Remote Control on `agent_provider`, provider launch, and trace analytics.
+- The background kinds are `task`, `followup`, `email` and `dev`. Start on the item's pin
+  (`--profile NAME_OR_ID`), the kind default (`/routes set KIND PROFILE [mode]`), or auto at the top
+  of the global chain, in that order. With no populated chain, the host default is the only chain entry.
+- Each kind mode applies to pins and kind defaults. `down` (default) continues below the start, or from
+  the top if the start is off-chain. `top` starts at the top and skips the start. `none` stops and reports
+  the refusal. Auto always walks the chain.
+- Fallback advances only after a replay-safe start, auth, quota or capacity refusal before tools or output.
+- Background work takes no profile or login from its creating chat. Each chat keeps its own current profile,
+  which the owner switches with `/new`. Chats use their own fallback setting.
+
+[Routing commands](../setup/routing.md)
 
 ```mermaid
 flowchart LR
-  own["owner: /routes set email deepseek"] --> lam["wake-bot Lambda<br/>routes.py signs it"]
+  own["owner: /routes set email deepseek-pro"] --> lam["wake-bot Lambda<br/>routes.py signs it"]
   ag["agent: sudo ra-routes propose"] -->|"Approve / Discard card"| lam
   lam -->|"routes_approval (SQS)"| br["chat bridge<br/>email_relay"]
   br -->|"sudo -n ra-routes --approval"| root["ra-routes (root)<br/>checks, writes"]
@@ -28,10 +40,8 @@ flowchart LR
 - `dev`: new dev jobs (`agent-dev start`, also with `--continue`).
 - `chat`: fallback for Telegram chats. The conversation supplies the starting destination.
 
-Outside the chain: a correspondent's reply resumed with
-Resume Conversation (its conversation's own agent and account), a queued dev job, a Retry (root's signed copy),
-PR sync jobs, failed-job investigations and decision turns. Routing changes only which provider and account run
-the job: mail archiving, senders, recipients and where replies are delivered stay as they are.
+Resumed mail, PR syncs, failed-job investigations, decision turns and parked chats use their own
+recorded context. A dev-job Retry loads the signed route from the original job.
 
 #### Storage
 
@@ -49,11 +59,11 @@ as "no rules": every routable job fails visibly ("the routing rules can't be rea
            "chat": {"mode": "down", "changed": 1765100000}}}
 ```
 
-The chain key is optional. An absent key preserves legacy routing. An empty list disables global fallback.
-Legacy `{"agent", "account"}` rules still load. Claude and Codex resolve to their built-in reference where the
-binding matches. Unqualified DeepSeek follows its host alias setting and resolves to the corresponding
-reference. Legacy DeepSeek `personal` maps to its single credential binding. Defaults can store exact IDs and
-an optional `mode`. The chat rule stores only the mode and change metadata.
+Defaults store a profile ID and optional mode. Older rules with a provider and login still load. Legacy
+task records with a provider and explicit login map to a built-in pin at read time. Provider-only and inherited
+login records use the default. Records with an older login of unknown origin also use the default.
+`agent-tasks list` marks them with `legacy_account_unverified` for the owner to check before recreating them.
+The bridge logs legacy task IDs as they run.
 
 #### Changing the rules
 
@@ -72,48 +82,15 @@ existing activity log.
 binding and alias. The ranking and fallback order use their IDs. Unknown IDs keep their persisted position
 and are skipped at preflight.
 
-`job_routes.plan()` turns one snapshot of the rules into candidates. The default goes first.
-`down` uses ranks below it, `top` restarts at the head and skips the starting ID, and `none` supplies zero
-fallback candidates. An explicit `down` on an off-list default has no lower ranks. A stored rule with no
-mode uses `down` when ranked and `top` when off-list. A nonempty chain supplies the start when there is no
-default. An empty chain supplies only the primary route with its saved account requirement. An unset chain
-preserves strict per-kind defaults and the existing same-account fallback for unrouted work.
+`job_routes.plan()` orders the candidates. Scheduled tasks, fresh email and follow-ups share a dispatcher
+that checks profile availability, login and support for the kind. Each attempt resolves the profile alias and
+execution defaults before launch. The dispatcher trusts the adapter's structured replay-safety signal.
+Stderr alone, incomplete streams and timeouts stop the route. Scheduled work also checks for durable
+cancellation intent before replay. An unavailable cancellation check stops replay.
 
-A saved explicit agent or account constrains attempts. An inherited chat account can be replaced by the
-destination's own binding. A legacy task with a saved alt account retains that restriction. Gateway
-destinations declare a single credential binding in their provider capability, independent of their CLI config
-directory. The `personal` sentinel is used by existing adapter calls. It is omitted from display and route
-trace metadata for gateway destinations.
-
-Each selection includes frozen `AttemptSettings`. The handoff resolves and validates the alias and
-passes it to `provider_chat` as `RA_MODEL` for that process. Named profiles supply execution defaults.
-Ordered primary routes that use the host's DeepSeek default resolve it before dispatch. Parked
-conversations keep their model and profile selection. Dev jobs sign the selected provider and account
-before queuing. DeepSeek declares `DEV_JOBS=no`.
-
-The resolver checks availability, login, account constraints and workload support before dispatch.
-Fresh scheduled tasks, follow-ups and email turns share an ordered dispatcher. It advances on a verified
-startup failure or terminal authentication, quota or capacity rejection before any tool or task output.
-Claude accepts personal and Team quota messages, structured `usage_limit_reached` errors, and terminal
-errors corroborated by a rejected rate-limit status. It requires one terminal result and allows an
-idle session status on either side of it. Tool calls, hook or task activity, interrupted terminal
-reasons, assistant output beyond provider rejection messages, and positive output-token counts block
-replay. Server tool counts in total or per-model usage also block replay, even without separate tool events.
-Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
-`turn.failed` event. A 503 needs explicit capacity or pre-call rejection evidence for unattended replay.
-Stderr alone, an incomplete stream, timeouts and task failures stop the route.
-For scheduled work, the dispatcher checks for a durable cancellation intent after a retryable failure
-and again after the next route's preflight, before sending its prompt. An unavailable read stops replay.
-The cancellation handler stores the intent before stopping the schedule. A failed write leaves the schedule in
-place. If Scheduler fails, the intent still blocks replay for the affected run and the owner can retry
-cancellation. An attempt already running can still finish.
-[Claude CLI event types](https://code.claude.com/docs/en/agent-sdk/typescript),
-[Codex 0.173.0 error formats](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs)
-
-Dev jobs only switch during preflight, before signing and queuing. For ordered local dev routes, `/routes`
-and the queue share a check that reads the gateway client configuration for the selected alias without waking
-the GPU. Dev jobs also use an explicit live quota refusal when the provider reports one. Cached snapshots and
-usage-request failures leave quota eligibility unknown. Resumed mail and Retry taps use their recorded routes.
+Dev jobs sign the profile pin and full candidate order at queue time. The worker checks each candidate's
+current registration, readiness and quota when starting the first turn. A job can advance after a verified
+refusal of that turn. The chosen runtime profile is used for subsequent rounds.
 
 Telegram starts each message on the selected conversation's route, including for a resumed session. With a
 configured chain, it uses the same fallback order and safe retry signals, with `down` as the default mode.

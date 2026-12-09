@@ -154,10 +154,12 @@ def ref_label(id_, registry=None):
     return dest.label if dest else id_
 
 
-def chain_text(ids, registry=None):
-    if ids is None:
-        return "unset (legacy routing)"
-    return " → ".join(f"{rank}. {ref_label(id_, registry)}" for rank, id_ in enumerate(ids, 1)) or "empty"
+def chain_text(ids, registry=None, *, legacy_preview=False):
+    if not ids:
+        if legacy_preview:
+            return "unset (legacy routing)" if ids is None else "empty"
+        return "unset (default profile)" if ids is None else "empty (default profile)"
+    return " → ".join(f"{rank}. {ref_label(id_, registry)}" for rank, id_ in enumerate(ids, 1))
 
 
 def rule_text(rule, registry=None):

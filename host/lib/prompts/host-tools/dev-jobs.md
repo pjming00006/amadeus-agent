@@ -14,7 +14,7 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch. `--task` defaults to the earlier job's task. Unresolved PRs hold their files until merged,
   closed, or released by the owner. A continuation uses the held scope by default.
-- the job uses this chat's account (main or alt) unless the owner names one: `--account main|alt`
+- Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise use the dev route.
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
 PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 120 min). Progress and

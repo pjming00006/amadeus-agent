@@ -64,6 +64,7 @@ host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[
 host/lib/chat/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,
                             failed-job turns; owner checked with getChatMember; fallback via chat_delivery.py)
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
+host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
 host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
 host/lib/chat/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn

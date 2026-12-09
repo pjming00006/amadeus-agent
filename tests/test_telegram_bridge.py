@@ -69,6 +69,7 @@ class FakeSQS:
 class BridgeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.enterContext(patch.object(tb.job_routes, "problem", return_value=None))
         self.patches = {
             "STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json",
             "chat_agents": lambda: ["fake"],
@@ -100,7 +101,7 @@ class BridgeTest(unittest.TestCase):
             setattr(tb, k, v)
         self.tmp.cleanup()
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None, task_kind=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None, task_kind=None, **route):
         """Sleeps agent_delay like a slow turn; stops early when /new aborts the turn (as
         killing provider_chat's process group would)."""
         self.agent_log.append(text)
@@ -758,6 +759,7 @@ class ConcurrencyTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.enterContext(patch.object(tb.job_routes, "problem", return_value=None))
         self.addCleanup(self.tmp.cleanup)
         patches = {"STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json", "chat_agents": lambda: ["fake"],
                    "default_agent": lambda: "fake", "run_agent": self.fake_agent}
@@ -773,7 +775,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.addCleanup(self.release.set)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None):
+                   task_kind=None, **route):
         turn = turn or tb.current_turn()
         with self.lock:
             self.running.add(text)

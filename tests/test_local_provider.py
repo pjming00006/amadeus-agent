@@ -568,7 +568,7 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.calls.append((agent, session, text, dict(trace or {})))
         if agent in self.down:
             return None, f"{agent} error: local isn't available: the model gateway is off", \
-                {"resets": None, "unavailable": "the model gateway is off"}
+                {"resets": None, "unavailable": "the model gateway is off", "safe_retry": "capacity"}
         return session or f"{agent}-s", f"{agent} says: {text[-20:]}", None
 
     def say(self, text):
@@ -625,12 +625,16 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.assertTrue(text.startswith("⚠️ Agent unavailable\nAgent: local\nReason: the model gateway is off\n"), text)
         self.assertEqual(self.state["1"]["stalled"]["text"], "hello")
 
+    def background_routes(self):
+        return mock.patch.object(tb.job_routes, "load",
+                                 return_value={"rules": {}, "chain": ["local", "claude-main"]})
+
     def test_scheduled_task_runs_on_the_fallback(self):
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
-                                                "task": {"id": "t1", "summary": "Daily", "agent": "local"}})
+        with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
+                                                    "task": {"id": "t1", "summary": "Daily", "profile_id": None}})
         self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
-        self.assertEqual(self.tg.last()[0], "**⏰ t1 · Daily**\nRan on claude: local isn't available \\(the model "
-                                            "gateway is off\\)\\.\n\nclaude says: run it")
+        self.assertIn("Ran on claude", self.tg.last()[0])
 
 
 class BridgeGpuFallbackTest(BridgeUnavailableTest):
@@ -687,19 +691,24 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         self.assertEqual(self.state["1"]["stalled"]["text"], "hello")
 
     def test_scheduled_task_runs_on_the_fallback(self):
-        for kind in ("task", "followup"):
-            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": {
-                "id": "t1", "summary": "Daily", "agent": "local", "kind": kind}})
-            self.assertEqual([c[0] for c in self.calls[-2:]], ["local", "claude"], kind)
-            self.assertIn("Ran on claude: local isn't available \\(the GPU box didn't start", self.tg.last()[0])
+        with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            for kind in ("task", "followup"):
+                tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": {
+                    "id": "t1", "summary": "Daily", "profile_id": None, "kind": kind}})
+                self.assertEqual([c[0] for c in self.calls[-2:]], ["local", "claude"], kind)
+                self.assertIn("Ran on claude", self.tg.last()[0])
 
     def test_mail_turn_runs_on_the_fallback(self):
         from chat import mail_turns, unattended_turn
+        from tracing import tracing
         batch = {"forwards": [{"id": "m1"}]}
-        unattended_turn.run(tb, self.tg, tb.chat_agents(), {"chat_id": 1, "user_id": USER}, mail_turns.Run(batch),
-                            "📧 Email", "the note", "local", "main", {"entry": "mail"}, {"id": "mail-m1"})
+        with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            candidates = tb.named_profiles.plan("email", "claude")
+            unattended_turn.run(tb, self.tg, tb.chat_agents(), {"chat_id": 1, "user_id": USER}, mail_turns.Run(batch),
+                                "📧 Email", "the note", {"entry": "mail", "trace_id": tracing.new_trace_id()},
+                                {"id": "mail-m1"}, "mail", candidates=candidates)
         self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
-        self.assertIn("Ran on claude: local isn't available", self.tg.last()[0])
+        self.assertIn("Ran on claude", self.tg.last()[0])
 
 
 BridgeGpuFallbackTest._real_run_agent = staticmethod(tb.run_agent)

@@ -10,9 +10,8 @@ through `account_dir` (`lib/common.sh`). A test greps `host/` for hard-coded `~/
 ```mermaid
 flowchart LR
   state["chat state (telegram-chats.json)<br/>agent + account per chat (/new)"] --> resolver
-  env["RA_ACCOUNT of the chat turn<br/>(agent-dev / agent-tasks default)"] --> resolver
   cfg["config.json<br/>remote_control_account"] --> resolver
-  override["agent-dev --account"] --> resolver
+  route["Background routing profile"] --> resolver
   resolver["lib/accounts.py env()"] -->|"RA_ACCOUNT, RA_ACCOUNT_DIR,<br/>CLAUDE_CONFIG_DIR / CODEX_HOME"| callers
   callers["provider_chat (bridge, tasks, jobs)<br/>provider_status / last_activity<br/>usage.py (config dir)<br/>agentctl serve / login / status"]
 ```
@@ -43,15 +42,13 @@ Credentials are never linked or copied; `tg-send` refuses every login file and b
 
 Selection is per Telegram chat, not host-wide: `/new [agent] [main|alt]` (lib/chat/chat_selection.py) stores
 the chat's agent and account in its state, so two chats can use claude/personal and claude/work (or any other
-mix) at the same time; `/new` in one chat never touches another. A turn exports `RA_ACCOUNT`, so `agent-dev`
-and `agent-tasks` run from that chat default to its account (`accounts.from_env`; personal when the provider
-lacks it); the task carries `account` through the Lambda to the bridge. Remote Control uses
-`agent_settings.remote_control_account` (default main); changing that setting restarts it, like any config
-change. Idle stop and `/host` count activity from every account that has a dir. The usage-limit fallback moves to
-another provider on the same account when it has one (`accounts.pick`), else main, which the "Continue
-with" button names; unattended task runs only fall back on the same account. Falling back to the other
-account of the same provider is not implemented. Adding a provider needs no bridge change: any
-provider.sh with `provider_chat` is an agent, and `ACCOUNT_*` lines give it a alt account.
+mix) at the same time. Background work uses the login of its selected profile.
+[Routing design](routing.md#design)
+
+Remote Control uses `agent_settings.remote_control_account` (default main). Changing it restarts
+the service. Idle stop and `/host` count activity across both logins. A chat handoff uses another provider
+on the same account when available, or main. A provider can declare an additional login with
+`ACCOUNT_*` settings in `provider.sh`.
 
 Risk: using a second login on this host is the owner's informed choice. Work sessions see the same
 shared memory, instructions and `~/files` as personal ones, so keep personal data out of what work sessions

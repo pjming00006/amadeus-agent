@@ -21,8 +21,7 @@ The turn (run): job["origin"] (agent-dev: RA_CONV_ID, RA_AGENT, RA_ACCOUNT of th
 names a conversation. When it still exists in the chat state (current or parked) with a session on the same
 agent and account, that session is resumed, so the agent has the original context, and the reply is indexed
 there. Otherwise (no origin, conversation gone, other agent/account, a resume error or usage limit) a fresh
-conversation gets the same self-contained prompt through lib/chat/unattended_turn.py (usage-limit fallback on the
-same account; parked as its own conversation). Either way the reply is its own labeled message
+conversation gets the same self-contained prompt through lib/chat/unattended_turn.py (parked as its own conversation). Either way the reply is its own labeled message
 ("🛠 Job <id> failed · <title>") with a Retry button, the owner replies to it to go on there, and which
 conversation is current never changes. With a dev chat set (/devchat, lib/chat/dev_chat.py) the turn and its notices go
 there instead (route_of): the origin conversation is resumed only when it is in that chat. A dev chat the owner isn't
@@ -47,6 +46,7 @@ import time
 from datetime import datetime, timezone
 
 import accounts  # same directory
+import job_routes
 import named_profiles
 from chat import chat_delivery
 from chat import conversations
@@ -386,8 +386,10 @@ def run(tb, tg, agents, msg, state=None, lock=None):
         return r.not_run(tg, chat_id, label, f"agent {agent} isn't available here", trace=trace)
     account = accounts.pick(agent, o.get("account") or job.get("account"))
     log(f"investigating failed job {job_id} with {accounts.label(agent, account)} in a fresh conversation")
-    unattended_turn.run(tb, tg, agents, msg, r, label, prompt(job), agent, account, trace, t, KIND, state, lock,
-                        buttons=retry_buttons(job_id))
+    dest = job_routes.destination(agent, account)
+    candidate = job_routes.make_selection(KIND, dest, "default", "default")
+    unattended_turn.run(tb, tg, agents, msg, r, label, prompt(job), trace, t, KIND, state, lock,
+                        buttons=retry_buttons(job_id), candidates=(candidate,))
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------
@@ -418,10 +420,11 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
             log(f"job {job_id} not retried: {problem}")
             return refused("unverified" if root_said_no else "root_unavailable", problem, job_id=job_id)
         account = dj.job_account(kept)
-        try:
-            accounts.require_logged_in(kept.get("agent") or "", account)
-        except ValueError as e:
-            return refused("not_logged_in", str(e), job_id=job_id)
+        if not kept.get("route_id"):
+            try:
+                accounts.require_logged_in(kept.get("agent") or "", account)
+            except ValueError as e:
+                return refused("not_logged_in", str(e), job_id=job_id)
         kept_cont = kept.get("continues") if isinstance(kept.get("continues"), dict) else None
         branch, cont = job.get("branch"), None
         if not (isinstance(branch, str) and (branch.endswith(f"-{job_id}") or branch == (kept_cont or {}).get("branch"))):
@@ -436,7 +439,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
             cont, branch = {"pr": kept_cont["pr"]}, f"#{kept_cont['pr']}"
         new = dj.new_job(kept["repo"], kept["task"], kept.get("title"), kept.get("agent"), account,
                          kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id,
-                         after=kept.get("after"))
+                         after=kept.get("after"), **dj.route_fields(kept))
         try:
             dj.queue_job(new, trace_id=trace_id)
         except ValueError as e:
