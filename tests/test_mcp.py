@@ -603,6 +603,38 @@ class SyncTest(SyncBase):
             self.assertEqual(self.sync()[0], 0)
             token.assert_not_called()
 
+    def test_codex_sync_prunes_disabled_and_updates_enabled_managed_entries(self):
+        self.add(remote_server())
+        path = self.codex / "config.toml"
+        policy = self.root / "instance.json"
+        formats = (
+            'mcp_servers.demo.url = "https://old.example/mcp"\n'
+            'mcp_servers.seats-aero.url = "https://seats.aero/mcp"\n',
+            '[mcp_servers]\ndemo = { url = "https://old.example/mcp" }\n'
+            'seats-aero = { url = "https://seats.aero/mcp" }\n',
+            'mcp_servers = { demo = { url = "https://old.example/mcp" }, '
+            'mine = { command = "x" }, seats-aero = { url = "https://seats.aero/mcp" } }\n',
+        )
+        with (mock.patch.object(instance_switches, "PATH", policy),
+              mock.patch.object(instance_switches, "_protected", return_value=True)):
+            for config in formats:
+                with self.subTest(config=config):
+                    policy.unlink(missing_ok=True)
+                    path.write_text('model = "gpt-5"\n')
+                    self.assertEqual(self.sync(("codex",))[0], 0)  # seed the ownership ledger
+                    path.write_text('model = "gpt-5"\n' + config)
+                    policy.write_text('{"mcp": {"enabled": ["demo"]}}')
+                    failures, log = self.sync(("codex",))
+                    self.assertEqual(failures, 0, log)
+                    saved = self.codex_cfg()
+                    self.assertEqual(saved["model"], "gpt-5")
+                    servers = saved["mcp_servers"]
+                    self.assertNotIn("seats-aero", servers)
+                    self.assertEqual(servers["demo"]["url"], "http://127.0.0.1:39150/mcp")
+                    if "mine" in config:
+                        self.assertEqual(servers["mine"], {"command": "x"})
+                    self.assertEqual(self.sync(("codex",)), (0, ""))
+
     def test_only_the_loopback_browsers_get_provider_trace_headers(self):
         for provider in ("claude", "codex", "local"):
             module = mcp_sync.load_provider(provider, HOST)

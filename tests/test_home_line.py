@@ -1044,6 +1044,12 @@ class SetupInstallTest(RootBase):
         cfg = rh.load_config()
         self.assertEqual((cfg["address"], cfg["port"], cfg["token"]),
                          ("100.64.0.2", 8787, sealed.derive(key, rh.TOKEN_PURPOSE)))
+        for server, port, purpose in (("browser", 8787, rh.TOKEN_PURPOSE),
+                                      ("laptop-browser", rh.LAPTOP_PORT, rh.LAPTOP_TOKEN_PURPOSE)):
+            pairing = rh.path(f"{server}-pairing.json")
+            self.assertEqual(os.stat(pairing).st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(rh.read_private(pairing)),
+                             {"address": "100.64.0.2", "port": port, "token": sealed.derive(key, purpose)})
         self.assertEqual(rh.read_private(rh.path("tailscale-auth-key")), "tskey-auth-abcdefghijkl")
         self.assertEqual(oct(os.stat(rh.path("config.json")).st_mode & 0o777), "0o600")
         bad = sealed.seal(key, b"other-domain", rh.AUTH_LABEL, b"tskey-auth-abcdefghijkl")
@@ -1053,33 +1059,53 @@ class SetupInstallTest(RootBase):
     def test_disabled_browser_servers_do_not_read_home_line_config(self):
         self.as_root()
         with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": []}}),
-              mock.patch.object(rh, "load_config") as load,
+              mock.patch.object(rh, "read_private") as read,
               mock.patch.object(rh, "join_tailnet") as join):
             code, out, err = self.main("--install")
         self.assertEqual(code, 0, err)
         self.assertIn("disabled", out)
-        load.assert_not_called()
+        read.assert_not_called()
         join.assert_not_called()
 
-    def test_laptop_only_install_uses_its_pairing_without_the_proxy_token(self):
+    def test_single_browser_install_reads_only_its_pairing(self):
         self.as_root()
-        config = rh.path("config.json")
-        pairing = {"address": "100.64.0.2", "token": "invalid", "laptop_token": TOKEN, "laptop_port": 8790}
-        rh.write_private(config, json.dumps(pairing))
-        stale = rh.path("browser.json")
-        rh.write_private(stale, "stale browser credential")
-        with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": ["laptop-browser"]}}),
-              mock.patch.object(rh, "join_tailnet", return_value=("100.64.0.7", "joined")),
-              mock.patch.object(rh, "systemctl") as systemctl):
-            code, out, err = self.main("--install")
-        self.assertEqual(code, 0, err)
-        self.assertIn("laptop browser: Mac 100.64.0.2:8790", out)
-        self.assertEqual(json.loads(rh.read_private(rh.path("laptop-browser.json"))),
-                         {"address": "100.64.0.2", "port": 8790, "token": TOKEN, "tz": rh.TZ_NAME})
-        self.assertEqual(json.loads(rh.read_private(config)), pairing)
-        self.assertFalse(os.path.exists(stale))
-        systemctl.assert_any_call("try-restart", rh.LAPTOP_UNIT)
-        self.assertNotIn(mock.call("try-restart", rh.BROWSER_UNIT), systemctl.call_args_list)
+        rh.write_private(rh.path("config.json"), "legacy pairing that must not be opened")
+        for server, other, unit, other_unit in (
+            ("browser", "laptop-browser", rh.BROWSER_UNIT, rh.LAPTOP_UNIT),
+            ("laptop-browser", "browser", rh.LAPTOP_UNIT, rh.BROWSER_UNIT),
+        ):
+            with self.subTest(server=server):
+                pairing = rh.path(f"{server}-pairing.json")
+                cfg = {"address": "100.64.0.2", "port": 8790, "token": TOKEN}
+                rh.write_private(pairing, json.dumps(cfg))
+                stale = rh.path(f"{other}.json")
+                rh.write_private(stale, "stale credential")
+                with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": [server]}}),
+                      mock.patch.object(rh, "read_private", wraps=rh.read_private) as read,
+                      mock.patch.object(rh, "join_tailnet", return_value=("100.64.0.7", "joined")),
+                      mock.patch.object(rh, "systemctl") as systemctl):
+                    code, out, err = self.main("--install")
+                self.assertEqual(code, 0, err)
+                self.assertIn("Mac 100.64.0.2:8790", out)
+                read.assert_called_once_with(pairing)
+                self.assertEqual(json.loads(rh.read_private(rh.path(f"{server}.json"))), dict(cfg, tz=rh.TZ_NAME))
+                self.assertFalse(os.path.exists(stale))
+                systemctl.assert_any_call("try-restart", unit)
+                self.assertNotIn(mock.call("try-restart", other_unit), systemctl.call_args_list)
+
+    def test_single_browser_with_legacy_pairing_requires_explicit_repair(self):
+        self.as_root()
+        rh.write_private(rh.path("config.json"), "legacy pairing that must not be opened")
+        for server in ("browser", "laptop-browser"):
+            with self.subTest(server=server):
+                with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": [server]}}),
+                      mock.patch.object(rh, "read_private") as read,
+                      mock.patch.object(rh, "join_tailnet") as join):
+                    code, _, err = self.main("--install")
+                self.assertEqual(code, 1)
+                self.assertIn("Rerun make home-line-setup on the laptop", err)
+                read.assert_not_called()
+                join.assert_not_called()
 
     def test_install_joins_and_gives_the_browser_its_config(self):
         self.as_root()
