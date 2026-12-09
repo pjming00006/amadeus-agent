@@ -15,7 +15,7 @@ import re
 
 # The provider_chat replay contract. Capability refusals also use it at bridge preflight.
 SAFE_RETRY_REASONS = ("quota", "auth", "capacity", "provider_preflight", "start_failed",
-                      "missing_reasoning_control")
+                      "missing_reasoning_control", "model_refused")
 
 NOW_LINE = re.compile(
     r"\A(?:\s*(?:\[(?:Now|Chat): [^\n]*\]|\[Context: ~\d+K tokens per call\])[ \t]*(?:\n|\Z))+"
@@ -86,18 +86,25 @@ def start_failure(agent, error, unattended, interactive_fallback):
 
 
 def limit_note(agent, limit):
+    if (limit or {}).get("safe_retry") == "model_refused":
+        return f"{agent} · {limit['unavailable']}"
     if (limit or {}).get("unavailable"):
         return f"{agent} isn't available ({limit['unavailable']})"
     resets = (limit or {}).get("resets")
     return f"{agent} hit its usage limit{f' (resets {resets})' if resets else ''}"
 
 
-def profile_error(profile, reason):
+def model_refusal(model):
+    return f"This account can't use model {model}. Change or retire the profile."
+
+
+def profile_error(profile, reason, model=None):
     """Turn a launch or runtime error into a notice without exposing raw adapter output."""
     why = {
         "timeout": "The reply took too long and was stopped.",
         "start_failed": "The profile could not start.",
         "cancellation_unverified": "The previous attempt's cancellation could not be verified.",
+        "model_refused": model_refusal(model),
     }.get(reason, "The profile could not complete the reply.")
     from chat.telegram_format import notice
 

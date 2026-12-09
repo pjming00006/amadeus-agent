@@ -82,6 +82,11 @@ existing activity log.
 binding and alias. The ranking and fallback order use their IDs. Unknown IDs keep their persisted position
 and are skipped at preflight.
 
+Claude and Codex use the profile alias for an optional model pin. Creating a profile with a pin or
+setting its model runs one short probe with its selected login before asking the owner to approve the
+change. A refused or inconclusive probe stops the proposal. Later model refusals use the normal
+launch-failure and replay checks. The error names the model and suggests changing or retiring the profile.
+
 `job_routes.plan()` orders the candidates. Scheduled tasks, fresh email and follow-ups share a dispatcher
 that checks profile availability, login and support for the kind. Each attempt resolves the profile alias and
 execution defaults before launch. The dispatcher trusts the adapter's structured replay-safety signal.
@@ -90,7 +95,8 @@ cancellation intent before replay. An unavailable cancellation check stops repla
 
 Dev jobs sign the profile pin and full candidate order at queue time. The worker checks each candidate's
 current registration, readiness and quota when starting the first turn. A job can advance after a verified
-refusal of that turn. The chosen runtime profile is used for subsequent rounds.
+refusal of that turn. The chosen runtime profile and model are used for subsequent dev rounds.
+Review turns use the existing reviewer settings.
 
 Chats store the profile ID with the session. The bridge maps legacy current and parked conversations to
 built-in IDs when it reads state. A rename changes the catalog label and preserves every reference.
@@ -105,6 +111,7 @@ When the chain is unset, the bridge maps the install fallback setting to profile
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
 sources, a fixed reason and outcome. Attempts share the turn's trace ID.
+`requested_model` on the turn event records the explicit launch model, including on a profile probe.
 `route.claude_rejection` records a best-effort summary for unverified Claude failures after the CLI and
 parser exit, including abnormal CLI exit codes the adapter receives. It records the attempt ID when
 available, exit code, known event labels and error codes, rate-limit reset timestamp, rejection category,

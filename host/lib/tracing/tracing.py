@@ -154,7 +154,7 @@ def metrics_from_reply(stdout):
 def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None, session_id=None, account=None, fallback=False,
                message_chars=None, attachments=0, wall_ms=None, reason=None, role=None, round=None, task_id=None,
                job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None, origin_trace_id=None,
-               execution=None):
+               execution=None, requested_model=None):
     """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null. queue_ms,
     slot_wait_ms, concurrency: the chat bridge's scheduling (Bridge.next_message); null for dev jobs."""
     m = metrics if isinstance(metrics, dict) else {}
@@ -175,6 +175,8 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None
     if execution:
         event.update(execution=execution, attempt_id=execution["attempt_id"],
                      execution_config_id=execution["execution_config_id"], destination_id=execution["destination_id"])
+    if isinstance(requested_model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", requested_model):
+        event["requested_model"] = requested_model
     if origin := valid_trace_id(origin_trace_id):
         event["origin_trace_id"] = origin
     return event
@@ -190,21 +192,25 @@ def reply_failed(stdout):
     return not isinstance(out, dict) or bool(out.get("error"))
 
 
-def reply_unavailable(stdout):
-    """True when provider_chat's JSON line says its model couldn't be reached ("unavailable")."""
+def reply_failure_reason(stdout):
+    """An explicit launch failure reason from provider_chat's JSON line."""
     lines = [ln for ln in (stdout or "").strip().splitlines() if ln.startswith("{")]
     try:
         out = json.loads(lines[-1]) if lines else None
     except ValueError:
-        return False
-    return isinstance(out, dict) and bool(out.get("unavailable"))
+        return None
+    if isinstance(out, dict):
+        if out.get("model_refused"):
+            return "model_refused"
+        if out.get("unavailable"):
+            return "unavailable"
 
 
 def reply_outcome(stdout, limited):
     """(outcome, reason) of a provider_chat call that ran to the end. Its model unreachable ("unavailable",
     lib/chat/chat_reply.py): error, reason unavailable (the fallback's turn is the next event)."""
-    if reply_unavailable(stdout):
-        return "error", "unavailable"
+    if reason := reply_failure_reason(stdout):
+        return "error", reason
     if limited:
         return "limited", None
     return ("error", "provider_error") if reply_failed(stdout) else ("ok", None)
@@ -221,7 +227,8 @@ def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
                       attachments=trace.get("attachments") or 0, reason=reason, task_id=trace.get("task_id"),
                       queue_ms=trace.get("queue_ms"), slot_wait_ms=trace.get("slot_wait_ms"),
                       concurrency=trace.get("concurrency"), wall_ms=int((time.monotonic() - started) * 1000),
-                      origin_trace_id=trace.get("origin_trace_id"), execution=trace.get("execution"))
+                      origin_trace_id=trace.get("origin_trace_id"), execution=trace.get("execution"),
+                      requested_model=trace.get("requested_model"))
 
 
 def write_turn(*args, **kwargs):

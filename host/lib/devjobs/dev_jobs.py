@@ -399,7 +399,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                                tracing.metrics_from_reply(state["out"]), session_id=state["session"],
                                account=self.account, role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
-                               reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000))
+                               reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000),
+                               requested_model=state.get("requested_model"))
 
     def wait_killable(self, p, text=None, limit=None):
         """communicate() in short slices: keeps draining the pipes (a full pipe would hang the process)
@@ -433,10 +434,12 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
         extra.update(RA_ORDERED_ROUTE="1" if self.ordered_start else None,
-                     RA_UNATTENDED_ROUTE="1" if self.ordered_start else None)
+                     RA_UNATTENDED_ROUTE="1" if self.ordered_start else None,
+                     RA_MODEL=None if readonly else self.model)
         self.last_texts = []
         try:
             p = accounts.start_chat(agent, self.account, session, extra, RA_ROOT)
+            state["requested_model"] = extra["RA_MODEL"]
         except (ValueError, OSError) as e:
             if self.ordered_start:
                 state["reason"] = "start_failed"
@@ -460,7 +463,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         out = json.loads(lines[-1])
         state["session"] = out.get("session_id")
         if out.get("error"):  # provider_chat's "limited" flag: the usage limit (as the bridge's reply_outcome)
-            state.update({"outcome": "limited"} if out.get("limited") else {"reason": "provider_error"})
+            reason = "model_refused" if out.get("model_refused") else "provider_error"
+            state.update({"outcome": "limited"} if out.get("limited") else {"reason": reason})
             raise JobError(f"{agent} error: {out['error']}", reason="limited" if out.get("limited") else None)
         texts = out.get("texts")
         self.last_texts = [t for t in texts if isinstance(t, str)] if isinstance(texts, list) else []

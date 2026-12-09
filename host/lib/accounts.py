@@ -32,8 +32,11 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -271,8 +274,45 @@ def require_logged_in(provider, account, root=RA_ROOT):
         raise ValueError(f"{label(provider, account)} isn't logged in. {login_hint(provider, account)}")
 
 
+def probe_model(provider, account, model, root=RA_ROOT):
+    """Check a proposed model with its login. The adapter returns 0, 3 for model refusal, or 1."""
+    from ra_common.agent_profiles import MODEL, NATIVE_MODEL_AGENTS
+    from tracing import tracing
+
+    if provider not in NATIVE_MODEL_AGENTS or account not in ACCOUNTS or not MODEL.fullmatch(model):
+        return 1
+    started = time.monotonic()
+    code, reason = 1, "start_failed"
+    try:
+        if account != DEFAULT:
+            directory = config_dir(provider, account, root=root)
+            if directory is None or not directory.is_dir():
+                return 1
+        with tempfile.TemporaryDirectory(prefix="ra-model-") as cwd:
+            cmd = provider_script(provider, 'provider_probe_model "$1"', root, cd_home=False)
+            with subprocess.Popen(["bash", "-c", cmd, "_", model], env=env(provider, account, root=root),
+                                  cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
+                try:
+                    code = p.wait(timeout=20)
+                    reason = {0: None, 3: "model_refused"}.get(code, "provider_error")
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    reason = "timeout"
+    except (OSError, ValueError):
+        pass
+    finally:
+        tracing.write_turn(tracing.current_trace_id() or tracing.new_trace_id(), "profile_probe", provider,
+                           "ok" if code == 0 else "error", account=account, requested_model=model, reason=reason,
+                           wall_ms=int((time.monotonic() - started) * 1000))
+    return code if code in (0, 3) else 1
+
+
 def main(argv):
-    """accounts.py env PROVIDER ACCOUNT | service | dir PROVIDER ACCOUNT"""
+    """accounts.py env PROVIDER ACCOUNT | service | dir PROVIDER ACCOUNT | probe PROVIDER ACCOUNT MODEL"""
     try:
         if len(argv) == 3 and argv[0] == "env":
             print(shell_env(argv[1], argv[2]))
@@ -281,6 +321,8 @@ def main(argv):
         elif len(argv) == 3 and argv[0] == "dir":
             provider, account = argv[1], check(argv[2])
             print(config_dir(provider, account) if account in accounts_of(provider) and spec(provider) else "")
+        elif len(argv) == 4 and argv[0] == "probe":
+            return probe_model(*argv[1:])
         else:
             print(main.__doc__, file=sys.stderr)
             return 2

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import pathlib
+import shlex
 import subprocess
 import tempfile
 from threading import Barrier
@@ -16,7 +17,9 @@ import accounts
 import execution_settings as settings
 import host_config
 import job_routes
+import named_profiles
 import task_alerts
+from ra_common import agent_profiles, destinations
 support.stub_boto3()
 from chat import telegram_bridge as bridge  # noqa: E402
 from gateway import model_gateway  # noqa: E402
@@ -25,6 +28,38 @@ from tracing import tracing  # noqa: E402
 
 
 class ExecutionSettingsTest(unittest.TestCase):
+    def test_native_model_probe_uses_account_and_records_only_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = support.ROOT / "host"
+            path = pathlib.Path(directory)
+            for agent, env_key, login_dir, success, refused in (
+                ("claude", "CLAUDE_CONFIG_DIR", ".claude-alt",
+                 '{"type":"result","is_error":false,"result":"OK"}',
+                 '{"type":"result","is_error":true,"result":"There is an issue with the selected model"}'),
+                ("codex", "CODEX_HOME", ".codex-alt",
+                 '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}\n{"type":"turn.completed"}',
+                 '{"type":"turn.failed","error":{"message":"The requested model is not supported when using Codex"}}'),
+            ):
+                (path / login_dir).mkdir()
+                cli = path / agent
+                cli.write_text(f'#!/bin/bash\n[ "${env_key}" = "$HOME/{login_dir}" ] || exit 90\n'
+                    f'if [[ " $* " == *" refused "* ]]; then printf "%s\\n" {shlex.quote(refused)}; exit 1; fi\n'
+                    f'printf "%s\\n" {shlex.quote(success)}\n')
+                cli.chmod(0o755)
+                with mock.patch.dict("os.environ", HOME=directory, PATH=f"{directory}:/usr/bin:/bin",
+                                     RA_TRACE_ID="t_0123456789abcdef"), \
+                        mock.patch.object(tracing, "append") as write:
+                    self.assertEqual(accounts.probe_model(agent, "alt", "allowed", root), 0)
+                    self.assertEqual(accounts.probe_model(agent, "alt", "refused", root), 3, agent)
+                    events = [c.args[1] for c in write.call_args_list]
+                    self.assertEqual([(e["requested_model"], e["reason"]) for e in events],
+                                     [("allowed", None), ("refused", "model_refused")])
+                    for event in events:
+                        self.assertEqual((event["entry"], event["provider"], event["account"], event["trace_id"]),
+                                         ("profile_probe", agent, "alt", "t_0123456789abcdef"))
+                        self.assertNotIn("selected model", json.dumps(event))
+                        self.assertNotIn("Reply only", json.dumps(event))
+
     def test_resolve_overrides_and_bounds(self):
         defaults = {"reasoning_effort": "low", "turn_timeout_seconds": 100}
         overrides = {"reasoning_effort": "high", "turn_timeout_seconds": 1200}
@@ -72,13 +107,38 @@ class ExecutionSettingsTest(unittest.TestCase):
                  '-c\nmodel_reasoning_effort="high"'),
             ):
                 command = ["bash", "-c", accounts.provider_script(provider, call, root)]
-                subprocess.run(command, input="prompt", text=True, env=env, check=True, capture_output=True)
-                self.assertIn(cli_arg, trace.read_text())
-                self.assertIn("test-alias", trace.read_text())
-                self.assertIn("env=unset", trace.read_text())
+                for kind, model in (("task", "test-alias"), ("", "test-alias"), ("mail", "test-alias"), ("", "")):
+                    with self.subTest(provider=provider, kind=kind, model=model):
+                        subprocess.run(command, input="prompt", text=True, env=env | {"RA_TASK_KIND": kind, "RA_MODEL": model},
+                                       check=True, capture_output=True)
+                        self.assertIn(cli_arg, trace.read_text())
+                        self.assertEqual("test-alias" in trace.read_text(), bool(model))
+                        self.assertIn("env=unset", trace.read_text())
 
 
 class TaskAttemptTest(unittest.TestCase):
+    def test_native_profile_model_reaches_chat_and_background_attempts(self):
+        for provider, model in (("claude", "sonnet"), ("codex", "gpt-test-mini")):
+            base = destinations.BUILTINS[destinations.Ref(f"{provider}-alt")]
+            profile = agent_profiles.new_profile("model-test", base, {}, {})
+            profile = agent_profiles.prepare_edit(profile, alias=model)
+            catalog = {profile.id: profile}
+            dest = named_profiles.resolve_pin(profile.name, catalog)
+            options = named_profiles.launch_args(catalog, dest)
+            for kind in (None, "task", "followup", "mail"):
+                with self.subTest(provider=provider, kind=kind), \
+                        mock.patch.object(accounts, "start_chat", return_value=SimpleNamespace(returncode=0)) as start, \
+                        mock.patch.object(bridge, "collect", return_value=('{"session_id":"s","text":"OK"}', "", False)), \
+                        mock.patch.object(bridge, "instructions", return_value=""), \
+                        mock.patch.object(tracing, "append") as write:
+                    self.assertEqual(bridge.run_agent(provider, None, "prompt", task_kind=kind, **options),
+                                     ("s", "OK", None))
+                    self.assertEqual(start.call_args.args[:2], (provider, "alt"))
+                    self.assertEqual(start.call_args.args[3]["RA_MODEL"], model)
+                    event = next(c.args[1] for c in write.call_args_list if c.args[1]["type"] == "turn")
+                    self.assertEqual(event["requested_model"], model)
+                    self.assertEqual(event["execution"]["model_alias"], model)
+
     def run_ordered_fallback(self, preferences):
         events, calls = [], []
         route = {"rules": {"task": {"ref": "claude-alt"}}, "chain": ["claude-alt", "deepseek-pro"]}

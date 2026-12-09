@@ -18,6 +18,11 @@ configured gateway alias in `observed_model_alias`. Native Codex reports its all
 `codex_model` override in the same field and keeps the account's destination ID.
 An unset override leaves model selection with the CLI.
 
+For a Claude or Codex profile with a model pin, the capability card shows the saved model and
+the JSON report lists it under `observed_model_alias` with `alias_source` set to `destination`.
+The profile supplies the model ahead of the usual CLI selection, including the Codex host override.
+The card reads the saved pin without making a model call.
+
 ## Field vocabulary
 
 `model_context_limit_tokens` is the backend's published or provisioned context limit.

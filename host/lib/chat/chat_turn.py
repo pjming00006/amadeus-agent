@@ -335,7 +335,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
                                             trace, model=model, ordered=True, **options)
     failed = limit is None and trace.get("outcome") == "error"
     if failed:
-        reply = profile_error(label, trace.get("reason"))
+        reply = profile_error(label, trace.get("reason"), model)
     note = None
     if not turn.aborted:
         retry = (limit or {}).get("safe_retry")
