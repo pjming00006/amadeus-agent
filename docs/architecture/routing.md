@@ -94,10 +94,11 @@ before queuing. DeepSeek declares `DEV_JOBS=no`.
 The resolver checks availability, login, account constraints and workload support before dispatch.
 Fresh scheduled tasks, follow-ups and email turns share an ordered dispatcher. It advances on a verified
 startup failure or terminal authentication, quota or capacity rejection before any tool or task output.
-Claude accepts personal and Team quota messages and can corroborate a terminal error with a rejected
-rate-limit status. Status events may accompany the rejection when they carry only status metadata.
-Tool calls, hook or task activity, assistant output beyond provider rejection messages, and positive
-output-token counts block replay. Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
+Claude accepts personal and Team quota messages, structured `usage_limit_reached` errors, and terminal
+errors corroborated by a rejected rate-limit status. It requires one terminal result and allows an
+idle session status on either side of it. Tool calls, hook or task activity, interrupted terminal
+reasons, assistant output beyond provider rejection messages, and positive output-token counts block
+replay. Codex, Local and DeepSeek require a recognized provider rejection in Codex's terminal
 `turn.failed` event. A 503 needs explicit capacity or pre-call rejection evidence for unattended replay.
 Stderr alone, an incomplete stream, timeouts and task failures stop the route.
 For scheduled work, the dispatcher checks for a durable cancellation intent after a retryable failure
@@ -126,8 +127,9 @@ When the chain is unset, the bridge uses its legacy `agent_settings.chat_fallbac
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
 sources, a fixed reason and outcome. Attempts share the turn's trace ID.
 `route.claude_rejection` records the event shapes for unverified Claude failures in the same daily trace
-file. It includes the attempt ID, event types and subtypes, rate-limit status and reset timestamp, the
-result's error flag, recognized rejection phrases, and counts of tool-use and assistant text blocks.
+file, including after an abnormal CLI exit. It includes the attempt ID, exit code, event types and
+subtypes, rate-limit status and reset timestamp, terminal reason and API error codes, the result's
+error flag, recognized rejection phrases, and counts of tool-use and assistant text blocks.
 Message contents, tool payloads, and the rest of the result text are omitted.
 `route.exhausted` records exhausted plans. Prompts, replies and credentials stay
 out of routing traces. Telegram uses the same ID order for ranked choices and appends off-chain choices in
