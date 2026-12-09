@@ -6,6 +6,8 @@
 Description=remote-agent MCP server %i (127.0.0.1 only)
 After=network-online.target
 Wants=network-online.target
+Requires=remote-agent-mcp-check@%i.service
+After=remote-agent-mcp-check@%i.service
 StartLimitIntervalSec=600
 StartLimitBurst=5
 

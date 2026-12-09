@@ -1050,6 +1050,17 @@ class SetupInstallTest(RootBase):
         self.assertEqual(self.main("--setup", public, "100.64.0.2", "8787", bad)[0], 3)
         self.assertEqual(self.main("--setup", public, "192.168.1.2", "8787", "-")[0], 3)
 
+    def test_disabled_browser_servers_do_not_read_home_line_config(self):
+        self.as_root()
+        with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": []}}),
+              mock.patch.object(rh, "load_config") as load,
+              mock.patch.object(rh, "join_tailnet") as join):
+            code, out, err = self.main("--install")
+        self.assertEqual(code, 0, err)
+        self.assertIn("disabled", out)
+        load.assert_not_called()
+        join.assert_not_called()
+
     def test_install_joins_and_gives_the_browser_its_config(self):
         self.as_root()
         rh.write_private(rh.path("config.json"), json.dumps({"address": "100.64.0.2", "port": 8787, "token": TOKEN}))

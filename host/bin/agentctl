@@ -406,12 +406,14 @@ ensure_shared_memory() {
 # agent and account. lib/mcp_host/mcp_runtime.py install (root) installs the pinned runtimes and packages
 # and runs each local server as ra-mcp@<name>.service (its own user ra-mcp-<name>, 127.0.0.1 only); then
 # lib/mcp_host/mcp_sync.py (as the agent, like shared-memory.sh) registers them in every account of the
-# main and chat_fallback providers. Never fatal: a broken MCP server must not fail a deploy.
+# main and chat_fallback providers. Explicit instance policy makes setup errors fatal.
 # Not activity for idle-check: idle servers write no transcripts and use no CPU.
 ensure_mcp() {
+  local failed=0
   python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" install ||
-    log "warning: MCP server install had errors (sudo agentctl mcp status)"
-  mcp_sync || log "warning: MCP registration had errors (sudo agentctl mcp sync)"
+    { log "warning: MCP server install had errors (sudo agentctl mcp status)"; failed=1; }
+  mcp_sync || { log "warning: MCP registration had errors (sudo agentctl mcp sync)"; failed=1; }
+  [ "${MCP_CONFIGURED:-false}" = false ] || return "$failed"
 }
 
 # The model gateway (docs/architecture/model-gateway.md): LiteLLM on 127.0.0.1:39200 as ra-gateway.service plus
@@ -504,11 +506,11 @@ cmd_mcp() {
     status)
       mcp_providers
       # shellcheck disable=SC2016 # expanded by the agent-user shell
-      as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_runtime.py" status; python3 -I "$1/lib/mcp_host/mcp_sync.py" status "${@:2}"' \
+      as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_runtime.py" status && python3 -I "$1/lib/mcp_host/mcp_sync.py" status "${@:2}"' \
         "$RA_ROOT" "${MCP_PROVIDERS[@]}"
       ;;
     sync) mcp_sync ;;
-    install) need_root "mcp install"; ensure_mcp ;;
+    install) need_root "mcp install"; load_channel_switches && ensure_mcp ;;
     *) die "usage: agentctl mcp [status|sync|install]" ;;
   esac
 }
@@ -555,6 +557,7 @@ load_channel_switches() {
   TELEGRAM_SWITCH=$(jq -r '.channels.telegram' <<<"$policy")
   TELEGRAM_CONFIGURED=$(jq -r '.channels.telegram_configured' <<<"$policy")
   SLACK_SWITCH=$(jq -r '.channels.slack' <<<"$policy")
+  MCP_CONFIGURED=$(jq -r 'has("mcp")' <<<"$policy")
 }
 
 check_telegram_iam() {
@@ -797,12 +800,14 @@ ensure_sandbox() {
 # Repo skills (host/skills/<name>/, docs/ARCHITECTURE.md "Skills"): lib/skills.py (as the agent,
 # like mcp_sync) copies each into the skills dir of the main and chat_fallback providers (those whose
 # provider.sh sets SKILLS_DIR). Runs before refresh_work_accounts, which links a alt account's
-# skills dir to the personal one. Never fatal: a broken skill must not fail a deploy.
+# skills dir to the personal one. Explicit instance policy makes setup errors fatal.
 ensure_skills() {
   mcp_providers
   # shellcheck disable=SC2016 # expanded by the agent-user shell
-  as_agent_cmd 'cd ~ && python3 -I "$1/lib/skills.py" install "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}" ||
+  if ! as_agent_cmd 'cd ~ && python3 -I "$1/lib/skills.py" install "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"; then
     log "warning: installing skills had errors (agentctl skills status)"
+    [ "${MCP_CONFIGURED:-false}" = false ] || return 1
+  fi
 }
 
 # agentctl skills status|install
@@ -813,7 +818,7 @@ cmd_skills() {
       # shellcheck disable=SC2016 # expanded by the agent-user shell
       as_agent_cmd 'cd ~ && python3 -I "$1/lib/skills.py" status "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
       ;;
-    install) ensure_skills ;;
+    install) load_channel_switches && ensure_skills ;;
     *) die "usage: agentctl skills [status|install]" ;;
   esac
 }
@@ -970,7 +975,8 @@ cmd_install() {
   ensure_apps
   prune_traces
   ensure_shared_memory
-  ensure_skills
+  local skills_failed=0
+  ensure_skills || skills_failed=1
   ensure_git_hooks
   refresh_work_accounts
   log "installing provider $(provider_name)"
@@ -998,8 +1004,14 @@ cmd_install() {
       as_provider "$fb" provider_install
     done
   fi
+  if [ "${MCP_CONFIGURED:-false}" = true ]; then
+    ensure_mcp || return 1
+  fi
+  [ "$skills_failed" -eq 0 ] || return 1
   install_unit
-  ensure_mcp
+  if [ "${MCP_CONFIGURED:-false}" = false ]; then
+    ensure_mcp
+  fi
   ensure_gateway
   remove_browser_experiment
   ensure_home_line
@@ -1104,6 +1116,10 @@ switch_aware_bundle() {
 }
 
 compatible_bundle() {
+  if [ "${MCP_CONFIGURED:-false}" = true ] && [ ! -f "$1/systemd/remote-agent-mcp-check@.service" ]; then
+    log "this host bundle predates MCP switches and cannot apply the current policy"
+    return 1
+  fi
   if ! switch_aware_bundle "$1" &&
      { [ "$TELEGRAM_CONFIGURED" != null ] || [ "$SLACK_SWITCH" != null ]; }; then
     log "this host bundle predates channel switches and cannot apply the current policy"
@@ -1155,7 +1171,7 @@ cmd_update() {
   if ! compatible_bundle "$HOST_BUNDLE"; then
     # Fetch only swapped files. Restore them without running either installer.
     restore_previous_bundle || log "could not restore the previous host bundle"
-    activity_record --request-id "$rid" deploy update failed system "host bundle does not support the current channel switches"
+    activity_record --request-id "$rid" deploy update failed system "host bundle does not support the current instance switches"
     return 1
   fi
   if "$HOST_BUNDLE/bin/agentctl" install "$@" && updated_bundle_healthy; then

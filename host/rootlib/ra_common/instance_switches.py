@@ -7,7 +7,9 @@ import stat
 
 PATH = Path("/etc/remote-agent/instance.json")
 TELEGRAM_DISABLED = Path("/etc/remote-agent/telegram.disabled")
-SCHEMA = {"channels": {"telegram": bool, "slack": bool}}
+SCHEMA = {"channels": {"telegram": bool, "slack": bool}, "mcp": {"enabled": list}}
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+HOST_ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "mcp/servers").is_dir() else Path("/opt/remote-agent")
 
 
 class SwitchError(ValueError):
@@ -39,7 +41,7 @@ def _protected(info):
     return info.st_uid == 0 and not info.st_mode & 0o022
 
 
-def load():
+def load(root=HOST_ROOT):
     """Return the validated switch file, or None for a legacy install."""
     try:
         info = PATH.lstat()
@@ -58,9 +60,31 @@ def load():
     try:
         data = json.loads(PATH.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
         _validate(data, SCHEMA)
+        if "mcp" in data:
+            if "enabled" not in data["mcp"]:
+                raise SwitchError("mcp.enabled is required when mcp is present")
+            names = data["mcp"]["enabled"]
+            if any(not isinstance(name, str) for name in names):
+                raise SwitchError("mcp.enabled must contain server names")
+            if len(set(names)) != len(names):
+                raise SwitchError("mcp.enabled contains duplicate server names")
+            unknown = set(names) - mcp_server_names(root)
+            if unknown:
+                raise SwitchError(f"Unknown MCP servers in mcp.enabled: {', '.join(sorted(unknown))}")
     except (OSError, ValueError, RecursionError) as exc:
         raise SwitchError(f"{PATH}: {exc}") from None
     return data
+
+
+def mcp_allowlist(policy):
+    """None keeps legacy MCP behavior. An empty set disconnects every shared server."""
+    if policy is None or "mcp" not in policy:
+        return None
+    return set(policy["mcp"]["enabled"])
+
+
+def mcp_server_names(root):
+    return {p.parent.name for p in (Path(root) / "mcp/servers").glob("*/server.json") if p.is_file()}
 
 
 def channels(policy):

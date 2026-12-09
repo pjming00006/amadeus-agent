@@ -96,11 +96,22 @@ def marked(text):
 
 
 def sync(ctx, servers, state):
+    return _sync(ctx, servers, state)
+
+
+def prune(ctx, blocked, state):
+    return _sync(ctx, [], state, blocked=blocked)
+
+
+def _sync(ctx, servers, state, *, blocked=None):
     path = config_file(ctx)
     text = ctx.read_text(path) or ""
     before = tomllib.loads(text)  # unparseable: mcp_sync leaves the account alone
     existing = before.get("mcp_servers", {}) if isinstance(before.get("mcp_servers"), dict) else {}
-    ours = (set(state.get("servers", [])) | marked(text)) & set(existing)
+    managed = set(state.get("servers", [])) | marked(text)
+    ours = (managed if blocked is None else blocked) & set(existing)
+    if blocked is not None and not ours:
+        return {"servers": sorted(managed - blocked)}
     theirs = set(existing) - ours
     keep = []
     for s in servers:
@@ -110,8 +121,8 @@ def sync(ctx, servers, state):
             keep.append(s)
     # Drop our old tables (any sub-tables too) and the marker lines; keep every other line in place,
     # including other comments above a table of ours.
-    rest = "".join("".join(unmarked(lead) + unmarked(lines)) if name not in ours
-                   else "".join(ln for ln in unmarked(lead) if ln.strip())
+    rest = "".join("".join(ln for ln in unmarked(lead) if ln.strip()) if name in ours
+                   else "".join(unmarked(lead + lines) if blocked is None else lead + lines)
                    for name, lead, lines in sections(text))
     rest = re.sub(r"\n{3,}", "\n\n", rest).strip("\n")
     tables = "\n\n".join(table(s) for s in keep)
@@ -126,7 +137,11 @@ def sync(ctx, servers, state):
         raise ValueError(f"merging into {path} would change more than its remote-agent MCP servers")
     if new != text:
         ctx.write_text(path, new)
-        ctx.log(f"codex {ctx.account}: MCP servers in {path}: {', '.join(s['name'] for s in keep) or 'none'}")
+        names = sorted(ours) if blocked is not None else [s["name"] for s in keep]
+        action = "removed disabled MCP servers" if blocked is not None else f"MCP servers in {path}"
+        ctx.log(f"codex {ctx.account}: {action}: {', '.join(names) or 'none'}")
+    if blocked is not None:
+        return {"servers": sorted(managed - blocked)}
     return {"servers": sorted(s["name"] for s in keep)}
 
 

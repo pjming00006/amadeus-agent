@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the instance switch for MCP server %i
+
+[Service]
+Type=oneshot
+# Run before the server unit reads its environment file or systemd credentials.
+ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/host_config.py mcp-start %i
