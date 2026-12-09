@@ -244,7 +244,7 @@ def skip_code(sel, agents=None, root=None):
     return "not_ready"
 
 
-def record(sel, outcome, reason=None, trace_id=None, tool="bridge", *, readonly=False, **meta):
+def record(sel, outcome, reason=None, trace_id=None, tool="bridge", *, readonly=False, sandbox=None, **meta):
     """The route.resolve action event (metadata only). sel None: the rules couldn't be read (reason says why)."""
     if sel is not None:
         meta.update(kind=sel.kind, agent=sel.agent or None, account=sel.destination.account if sel.destination else None,
@@ -252,8 +252,10 @@ def record(sel, outcome, reason=None, trace_id=None, tool="bridge", *, readonly=
                     candidate=sel.candidate.id if sel.candidate else None, alias=sel.settings.effective_alias,
                     mode=sel.mode,
                     requested_alias=sel.settings.requested_alias if sel.settings.effective_alias else None)
-        if sel.destination and (sandbox := accounts.codex_sandbox(sel.agent, sel.destination.sandbox, readonly=readonly)):
-            meta["sandbox"] = sandbox
+        if sel.destination and sandbox is None:
+            sandbox = accounts.codex_sandbox(sel.agent, sel.destination.sandbox, readonly=readonly)
+    if sandbox:
+        meta["sandbox"] = sandbox
     return tracing.write_action(tool, "route.resolve", outcome, reason, trace_id, **meta)
 
 

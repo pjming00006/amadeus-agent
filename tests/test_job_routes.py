@@ -651,6 +651,16 @@ class RelayTest(unittest.TestCase):
         self.assertIn("⚠️ local-luna: unavailable for dev jobs", lines)
         self.assertIn(f"⚠️ Retired profile {retired.id}: Follow-ups, Global chain rank 3", lines)
 
+    def test_status_shows_inherited_sandbox_for_unsaved_builtin_chat_profile(self):
+        tg = support.FakeTelegram()
+        with mock.patch.object(job_routes, "load", return_value={"rules": {}}), \
+                mock.patch.object(named_profiles, "load", return_value={}), \
+                mock.patch.object(job_routes.accounts, "sandbox_settings",
+                                  return_value={"deepseek_chat_sandbox": "danger-full-access"}), \
+                mock.patch.object(job_routes.accounts, "logged_in", return_value=True):
+            email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
+        self.assertIn("deepseek-pro · Sandbox: danger-full-access", tg.texts()[-1].splitlines())
+
 
 class TurnKindTest(unittest.TestCase):
     """"mail" and "task" turns are recorded (no routing proposals from them) but never outrank the older kinds."""

@@ -55,7 +55,9 @@ sudo ra-routes profiles propose sandbox PROFILE --clear
 ```
 
 Tap **Approve** in Telegram to save the change. `danger-full-access` lets commands run as the
-host's agent user without bubblewrap. `--clear` restores the provider default. Profiles with no
+host's agent user without bubblewrap. New turns use the approved level when they start. `--clear`
+restores the provider default. If that default changes while the card is pending, ask for a new preview.
+Profiles with no
 sandbox override use any existing `codex_chat_sandbox`, `deepseek_chat_sandbox` or
 `local_chat_sandbox` setting for their provider, or `workspace-write` if none is set. These older
 settings are deprecated. To remove a legacy full-access default without changing behavior,

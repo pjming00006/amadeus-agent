@@ -141,7 +141,7 @@ through the dispatcher and checks each candidate's current registration, readine
 the first turn. A job can advance after a verified
 refusal of that turn. The chosen profile supplies the agent and account for every role.
 It can carry separate dev and [review model pins](../setup/dev-jobs.md#dev-jobs-background-dev--review-loop).
-A review model refusal fails the job. The profile's sandbox override applies to dev turns.
+A review model refusal fails the job. Each dev turn reads the selected profile's current sandbox level.
 Codex review turns always use `--sandbox read-only --ignore-rules`.
 
 Chats store the profile ID with the session. The bridge maps legacy current and parked conversations to

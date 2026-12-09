@@ -73,7 +73,6 @@ provider_chat contract (in host/providers/<name>/provider.sh):
 
 import collections
 import json
-import os
 import pathlib
 import signal
 import sys
@@ -211,8 +210,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
-    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None),
-                                     readonly=os.environ.get("RA_READONLY") == "1")
+    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None))
     trace["sandbox"] = sandbox
     started = time.monotonic()
     trace.pop("execution", None)
