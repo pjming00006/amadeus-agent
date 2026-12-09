@@ -122,6 +122,7 @@ a helper (or a near-copy with a tweak) into a new file.
 ## Dev jobs on this repo
 Background dev jobs (`agent-dev`) follow the generic `host/lib/prompts/dev-job-rules.md` / `review-rules.md`; these are
 this repo's details for them (and for anyone writing a PR here).
+- Dev agents and reviewers use the [review policy](docs/REVIEW-POLICY.md) to grade findings.
 - File leases at pushes and syncs already prevent textual conflicts between running jobs. Keep waits for
   running holders in memory. A job blocked by an unresolved PR saves its branch and ends. A signed
   continuation starts after the holder's PR merges.
