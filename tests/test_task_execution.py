@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import pathlib
-import shlex
 import subprocess
 import tempfile
 from threading import Barrier
@@ -29,36 +28,80 @@ from tracing import tracing  # noqa: E402
 
 class ExecutionSettingsTest(unittest.TestCase):
     def test_native_model_probe_uses_account_and_records_only_metadata(self):
+        def stream(*events):
+            return "\n".join(map(json.dumps, events))
+
+        def claude_reply(model, text):
+            return stream({"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": text}]}},
+                          {"type": "result", "subtype": "success", "is_error": False, "result": text})
+
+        def codex_reply(text, *events):
+            return stream({"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                          *events, {"type": "turn.completed"})
+
+        replacement = 'Model "sonnet" is restricted by your organization\'s settings. Using Sonnet 4.6 instead.'
+        claude = [
+            ("sonnet", claude_reply("claude-sonnet-5", "OK."), "", 0, 0),
+            ("haiku", claude_reply("claude-haiku-4-5-20251001", "ok"), "", 0, 0),
+            ("claude-sonnet-5", claude_reply("claude-sonnet-5", "ok"), "", 0, 0),
+            ("sonnet", claude_reply("claude-sonnet-4-6", "OK"), replacement, 0, 3),
+            ("sonnet", stream({"type": "system", "subtype": "warning", "message": replacement}) + "\n"
+             + claude_reply("claude-sonnet-4-6", "OK"), "", 0, 3),
+            ("claude-sonnet-5", claude_reply("claude-sonnet-4-6", "OK"), "", 0, 3),
+            ("sonnet", claude_reply("claude-haiku-4-5-20251001", "OK"), "", 0, 3),
+            ("sonnet", stream({"type": "result", "subtype": "success", "is_error": False, "result": "OK"}), "", 0, 1),
+            ("refused", stream({"type": "result", "is_error": True, "result": "There is an issue with the selected model"}),
+             "", 1, 3),
+        ]
+        codex = [
+            ("allowed", codex_reply("OK."), "", 0, 0),
+            ("allowed", codex_reply("ok"), "", 0, 0),
+            ("allowed", codex_reply("OK", {"type": "item.completed", "item": {
+                "type": "error", "message": "model rerouted: allowed -> other"}}), "", 0, 1),
+            ("allowed", codex_reply("OK", {"type": "item.completed", "item": {"type": "file_change"}}), "", 0, 1),
+            ("allowed", stream({"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}), "", 0, 1),
+            ("refused", stream({"type": "turn.failed", "error": {
+                "message": "The requested model is not supported when using Codex"}}), "", 1, 3),
+        ]
+        reasons = {0: None, 1: "provider_error", 3: "model_refused"}
         with tempfile.TemporaryDirectory() as directory:
             root = support.ROOT / "host"
             path = pathlib.Path(directory)
-            for agent, env_key, login_dir, success, refused in (
-                ("claude", "CLAUDE_CONFIG_DIR", ".claude-alt",
-                 '{"type":"result","is_error":false,"result":"OK"}',
-                 '{"type":"result","is_error":true,"result":"There is an issue with the selected model"}'),
-                ("codex", "CODEX_HOME", ".codex-alt",
-                 '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}\n{"type":"turn.completed"}',
-                 '{"type":"turn.failed","error":{"message":"The requested model is not supported when using Codex"}}'),
+            for agent, env_key, login_dir, cases in (
+                ("claude", "CLAUDE_CONFIG_DIR", ".claude-alt", claude),
+                ("codex", "CODEX_HOME", ".codex-alt", codex),
             ):
                 (path / login_dir).mkdir()
                 cli = path / agent
                 cli.write_text(f'#!/bin/bash\n[ "${env_key}" = "$HOME/{login_dir}" ] || exit 90\n'
-                    f'if [[ " $* " == *" refused "* ]]; then printf "%s\\n" {shlex.quote(refused)}; exit 1; fi\n'
-                    f'printf "%s\\n" {shlex.quote(success)}\n')
+                               'if [[ "$0" == */codex ]]; then\n'
+                               '  [ "$CODEX_EXEC_SERVER_URL" = none ] || exit 91\n'
+                               '  [[ " $* " == *" -m $PROBE_MODEL "* ]] || exit 92\n'
+                               '  for flag in --ignore-user-config features.view_image=false features.shell_tool=false '
+                               'features.image_generation=false features.apps=false features.multi_agent_v2=false; do\n'
+                               '    [[ " $* " == *" $flag "* ]] || exit 92\n'
+                               '  done\n'
+                               'else\n'
+                               '  [[ " $* " == *" --model $PROBE_MODEL "* ]] || exit 92\n'
+                               'fi\n'
+                               'printf "%s\\n" "$PROBE_STDOUT"\n'
+                               'printf "%s\\n" "$PROBE_STDERR" >&2\n'
+                               'exit "$PROBE_EXIT"\n')
                 cli.chmod(0o755)
-                with mock.patch.dict("os.environ", HOME=directory, PATH=f"{directory}:/usr/bin:/bin",
-                                     RA_TRACE_ID="t_0123456789abcdef"), \
-                        mock.patch.object(tracing, "append") as write:
-                    self.assertEqual(accounts.probe_model(agent, "alt", "allowed", root), 0)
-                    self.assertEqual(accounts.probe_model(agent, "alt", "refused", root), 3, agent)
-                    events = [c.args[1] for c in write.call_args_list]
-                    self.assertEqual([(e["requested_model"], e["reason"]) for e in events],
-                                     [("allowed", None), ("refused", "model_refused")])
-                    for event in events:
+                for model, stdout, stderr, exit_code, expected in cases:
+                    with self.subTest(agent=agent, model=model, stdout=stdout, stderr=stderr), \
+                            mock.patch.dict("os.environ", HOME=directory, PATH=f"{directory}:/usr/bin:/bin",
+                                            RA_TRACE_ID="t_0123456789abcdef", PROBE_STDOUT=stdout,
+                                            PROBE_STDERR=stderr, PROBE_EXIT=str(exit_code), PROBE_MODEL=model), \
+                            mock.patch.object(tracing, "append") as write:
+                        self.assertEqual(accounts.probe_model(agent, "alt", model, root), expected)
+                        write.assert_called_once()
+                        event = write.call_args.args[1]
                         self.assertEqual((event["entry"], event["provider"], event["account"], event["trace_id"]),
                                          ("profile_probe", agent, "alt", "t_0123456789abcdef"))
+                        self.assertEqual((event["requested_model"], event["reason"]), (model, reasons[expected]))
                         self.assertNotIn("selected model", json.dumps(event))
-                        self.assertNotIn("Reply only", json.dumps(event))
+                        self.assertNotIn("Reply with", json.dumps(event))
 
     def test_resolve_overrides_and_bounds(self):
         defaults = {"reasoning_effort": "low", "turn_timeout_seconds": 100}

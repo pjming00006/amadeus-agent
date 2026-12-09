@@ -84,7 +84,9 @@ and are skipped at preflight.
 
 Claude and Codex use the profile alias for an optional model pin. Creating a profile with a pin or
 setting its model runs one short probe with its selected login before asking the owner to approve the
-change. A refused or inconclusive probe stops the proposal. Later model refusals use the normal
+change. Claude checks the reported model and substitution notices. Codex disables its execution
+environment for the probe and requires a completed turn without tool calls or rerouting.
+A refused or inconclusive probe stops the proposal. Later model refusals use the normal
 launch-failure and replay checks. The error names the model and suggests changing or retiring the profile.
 
 `job_routes.plan()` orders the candidates. Scheduled tasks, fresh email and follow-ups share a dispatcher
