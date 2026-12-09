@@ -107,6 +107,38 @@ class JobHarness(unittest.TestCase):
         return job, verdict
 
 
+class StructuredReviewTest(JobHarness):
+    def fake_git(self, cwd, *args, check=True):
+        if args == ("rev-parse", "origin/main"):
+            return "base-sha"
+        if args[:1] == ("ls-tree",):
+            self.assertEqual(args[1:], ("base-sha", "--", "docs/REVIEW-POLICY.md"))
+            return "base policy"
+        if args[:1] == ("show",):
+            self.assertEqual(args[1:], ("base-sha:docs/REVIEW-POLICY.md",))
+            return (ROOT / "docs/REVIEW-POLICY.md").read_text()
+        if cwd.name == "review" and args[:2] == ("diff", "--name-only"):
+            self.assertEqual(args[2:], ("--no-renames", "-z", "base-sha...HEAD"))
+            return "host/lib/chat/bridge.py\0README.md\0"
+        return super().fake_git(cwd, *args, check=check)
+
+    def test_policy_grades_reasked_verdict_before_the_gate(self):
+        finding = {"file": "host/lib/chat/bridge.py", "line": 20, "issue": "Trace field missing.",
+                   "effect": "observability", "trigger": "normal", "rule": "R-CHAT-1", "severity": "major"}
+        verdict = "```json\n" + json.dumps({"verdict": "changes", "findings": [finding]}) + "\n```"
+        self.replies[1:] = [("rev-1", "Trace field missing."), ("rev-1", verdict)]
+        job, computed = self.run_job()
+        self.assertEqual(computed, "approve")
+        self.assertEqual(job["verdict"], "approve")
+        self.assertEqual(len(self.calls), 3)
+        for _, _, env in self.calls[1:]:
+            rules = env["RA_INSTRUCTIONS"].split("# Review policy for this diff")[1]
+            self.assertIn("R-CHAT-1", rules)
+            self.assertIn("R-STRICT-1", rules)
+            self.assertNotIn("R-OBS-1", rules)
+        self.assertIn("model major, policy minor", (self.tmp / "jobs/abcdef.log").read_text())
+
+
 class FixRoundSessionTest(JobHarness):
     def test_fix_round_starts_a_fresh_self_contained_session(self):
         job, verdict = self.run_job()

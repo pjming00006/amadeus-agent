@@ -12,6 +12,7 @@ an approved job failed with "couldn't read the reviewer's verdict".
 
 import time
 
+from devjobs import review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
 from devjobs.job_queue import job_action
@@ -25,13 +26,34 @@ class ReviewSteps:
     """Needs from the Runner: job, gh, pr_number, review_dir, review_rules, review_session, phase, result,
     last_texts, agent_turn(), note(), update(), load(), _git(), fail() (raises the Runner's JobError)."""
 
-    def review_turn(self, rnd, ask, *, base_ref=None):
+    def load_review_policy(self, base, changed_paths):
+        """Read the base policy so a proposed edit cannot change its own review rules."""
+        path = review_policy.POLICY_PATH
+        if not self._git(self.review_dir, "ls-tree", base, "--", path):
+            return None, ()
+        source = self._git(self.review_dir, "show", f"{base}:{path}")
+        if not review_policy.POLICY_BLOCK.search(source):
+            return None, ()  # the base may still have only the prose policy
+        try:
+            policy = review_policy.ReviewPolicy(source)
+        except (ValueError, KeyError, TypeError):
+            self.fail("The review policy on the base branch is invalid.")
+        paths = self._git(self.review_dir, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
+        return policy, policy.select(paths.split("\0")[:-1] + list(changed_paths))
+
+    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=()):
         """One reviewer turn (resuming its session) and its verdict, posted on the PR. rnd: the review round, or
         "merge" (lib/devjobs/dev_job_sync.py). The verdict comes from the final message, else an earlier message of the
         same turn, else one re-ask in the same session (module docstring); the job log and the
         dev_job.verdict trace event say which. fail() (JobError) when even the re-ask has none."""
         where = "the merge review" if rnd == "merge" else f"round {rnd}"
-        rules = self.review_rules(base_ref or self.base_ref)
+        base_ref = base_ref or self.base_ref
+        rules = self.review_rules(base_ref)
+        base = self._git(self.review_dir, "rev-parse", base_ref)
+        policy, selected = self.load_review_policy(base, changed_paths)
+        task = self.job.get("task") or ""
+        if policy:
+            rules += policy.prompt(selected, task)
         commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
         self.review_session, review = self.agent_turn(self.review_session, ask, self.review_dir, rules,
@@ -47,6 +69,8 @@ class ReviewSteps:
             self.note(f"verdict re-ask:\n{again}")
             result, found = find_review(again, self.last_texts)
             found = found and REASK
+        if found and policy:
+            policy.apply(result, selected, task, self.note)
         tracing.write_action("dev_job", "dev_job.verdict", "ok" if found else "error", None if found else "no_verdict",
                              self.job.get("trace_id"), job_id=self.job.get("id"), round=str(rnd),
                              source=VERDICT_SOURCES.get(found),

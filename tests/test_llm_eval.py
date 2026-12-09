@@ -49,6 +49,31 @@ def score(case_id, res):
     return scoring.passed(checks), checks
 
 
+class TestReviewEvaluation(unittest.TestCase):
+    def test_model_gets_review_instructions_without_the_labels(self):
+        policy = run.ReviewPolicy((ROOT / run.POLICY_PATH).read_text())
+        case = next(c for c in json.loads((EVAL / "review_cases.json").read_text()) if c["id"] == "tap-origin")
+        reply = "```json\n" + json.dumps({"verdict": "changes", "findings": [
+            {**case["facts"], "severity": "major"},
+        ]}) + "\n```"
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": reply}}]}
+        ).encode()
+        opener = mock.Mock(return_value=response)
+        with mock.patch.object(run.tracing, "write_turn") as trace:
+            result = run.review_case({"api_key": "fake", "base_url": "http://example.invalid"}, "alias", policy,
+                                     "Reviewer instructions.", case, opener)
+        self.assertEqual(result, ("followup", "major"))
+        body = json.loads(opener.call_args.args[0].data)
+        self.assertIn("Reviewer instructions.", body["messages"][0]["content"])
+        self.assertIn("R-CHAT-1", body["messages"][0]["content"])
+        self.assertIn(case["issue"], body["messages"][1]["content"])
+        self.assertNotIn(case["expected"], body["messages"][1]["content"])
+        self.assertNotIn("tools", body)
+        self.assertEqual(trace.call_args.args[1:4], ("eval", "gateway", "ok"))
+
+
 class TestCases(unittest.TestCase):
     def test_valid_and_in_range(self):
         self.assertEqual(scoring.validate_cases(DATA), [])
