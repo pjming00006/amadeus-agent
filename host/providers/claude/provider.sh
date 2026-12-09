@@ -154,12 +154,49 @@ provider_last_activity() {
 
 CLAUDE_MODEL_REFUSAL="^(There.s|There is) an issue with the selected model|^Model .+ (is not (available|supported)|is not allowed)|^API Error: (400|403|404) .*([Mm]odel not found|do not have access to (the |this )?model|model_not_found|not_found_error.*model:)"
 
+claude_probe_is_unmanaged() {
+  # Non-interactive safe mode and disableAllHooks both leave managed hooks active.
+  # On Linux, refuse the system policy directory and any saved remote policy.
+  # Only a recognized individual subscription can rule out newly fetched policy.
+  # https://code.claude.com/docs/en/server-managed-settings#platform-availability
+  python3 -I - "$1" "$2" <<'PY'
+import json
+import sys
+import time
+from pathlib import Path
+
+config, system_policy = map(Path, sys.argv[1:])
+for path in (system_policy, config / "remote-settings.json", Path.home() / ".config/anthropic"):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        continue
+    except OSError:
+        sys.exit(1)
+    sys.exit(1)
+
+try:
+    oauth = json.loads((config / ".credentials.json").read_text())["claudeAiOauth"]
+    scopes = oauth["scopes"]
+    # Avoid changing credentials during the check by entering the CLI's refresh window.
+    eligible = (oauth["subscriptionType"] in ("pro", "max")
+                and isinstance(oauth["accessToken"], str) and bool(oauth["accessToken"])
+                and oauth["expiresAt"] > (time.time() + 300) * 1000
+                and isinstance(scopes, list) and "user:inference" in scopes)
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(0 if eligible else 1)
+PY
+}
+
 provider_probe_model() {
-  local model=$1 out err rc=0 observed
+  local model=$1 dir out err rc=0 observed
   local substitution="restricted by your organization.s settings|not in your organization.s allowed models"
+  dir=$(account_dir) || return 4
+  claude_probe_is_unmanaged "$dir" /etc/claude-code || return 4
   err=$(mktemp .model-probe.XXXXXX) || return 1
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
-  out=$(claude -p "Reply with OK." --model "$model" --output-format stream-json --verbose --max-turns 1 \
+  out=$(claude --safe-mode -p "Reply with OK." --model "$model" --output-format stream-json --verbose --max-turns 1 \
     --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence \
     --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]}' 2>"$err") || rc=$?
   if grep -Eiq "$CLAUDE_MODEL_REFUSAL|$substitution" "$err" ||

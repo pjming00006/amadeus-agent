@@ -35,3 +35,7 @@ Retired profiles show as unavailable when selected. Built-ins can be renamed.
 Custom Claude and Codex profiles can pin a model accepted by their selected login. A short probe
 checks the model before the approval card appears. Use `/new PROFILE` to start with that model.
 Use `--clear` to restore the usual CLI selection. `/agent` shows the current profile's pin.
+
+Claude model checks require an identifiable Pro or Max subscription without managed settings.
+Use an unpinned profile when managed settings apply. The proposal stops before Claude starts
+because managed startup hooks can run even in safe mode.

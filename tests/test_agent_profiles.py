@@ -217,6 +217,12 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertEqual(args[0][-4:], ["probe", "claude", "alt", "sonnet"])
             self.assertEqual(kwargs["user"], user.pw_uid)
             self.assertEqual(kwargs["env"]["RA_TRACE_ID"], "t_1234567890123456")
+            probe.return_value.returncode = 4
+            code, _, err = self.run_it("profiles", "propose", "create", "claude-alt", "calt-sonnet", "--model", "sonnet")
+            self.assertEqual(code, 3)
+            self.assertIn("requires an unmanaged Claude Pro or Max login", err)
+            self.assertEqual(self.shown, [])
+            self.assertEqual(self.rt.pending_requests(), [])
             probe.return_value.returncode = 0
             id_ = self.set_profile("create", "claude-alt", "calt-sonnet", "--model", "sonnet")
             self.assertIn("Model: sonnet", self.shown[-1]["text"])
@@ -227,7 +233,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertEqual(self.rt.load_profiles()[id_].alias, "haiku")
             self.set_profile("model", id_, "--clear")
             self.assertIsNone(self.rt.load_profiles()[id_].alias)
-            self.assertEqual(probe.call_count, 3)
+            self.assertEqual(probe.call_count, 4)
 
     def test_invalid_native_pins_never_run_a_probe(self):
         with mock.patch.object(self.rt, "probe_profile_model") as probe:
