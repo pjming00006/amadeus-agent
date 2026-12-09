@@ -37,7 +37,8 @@ transcripts and is done in seconds.
 
 For the legacy policy, provision `remote-agent-memory` using the
 [repo setup](repos.md#giving-the-agent-repos). Until then each run logs "remote not set up" and exits 0.
-With an explicit backup policy, provision the private repo in `memory.repo` before applying the switch.
+For an explicit backup policy, follow the
+[checkout and credential setup](../architecture/instance-switches.md#shared-memory-and-backup).
 
 - `sudo agentctl status` shows `memory backup: <time> <ok|skipped|warning|error>: …` and the next run.
 - `sudo agentctl memory-backup` runs it now. Logs: `journalctl -u remote-agent-memory-backup`.

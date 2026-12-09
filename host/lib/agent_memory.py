@@ -169,7 +169,8 @@ def prepare_memory(folder, backup=None):
             if switches.paths_overlap(folder, backup):
                 raise ValueError("The backup checkout overlaps the shared memory folder")
             if "repo" in memory:
-                check_backup_clone(backup, memory["repo"], switches)
+                check_backup_clone(backup, memory["repo"])
+                check_backup_privacy(memory["repo"])
         if reconcile_readme(folder, vault):
             tracing.write_action(tool, "memory_backup.readme", "ok")
     except (OSError, ValueError, RuntimeError) as exc:
@@ -179,14 +180,32 @@ def prepare_memory(folder, backup=None):
     return 0
 
 
-def check_backup_clone(backup, repo, switches):
-    if not (backup / ".git").is_dir():
+def check_backup_clone(backup, repo):
+    if backup.resolve() != backup:
+        raise ValueError("The memory backup checkout path must not traverse symlinks")
+    git_dir = backup / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
         raise ValueError(f"Clone memory.repo with a write deploy key at {backup}")
     for flags in ([], ["--push"]):
-        remotes = subprocess.run(["git", "remote", "get-url", "--all", *flags, "origin"], cwd=backup,
-                                 capture_output=True, text=True, check=False).stdout.splitlines()
-        if len(remotes) != 1 or not switches.matches_github_repo(remotes[0], repo):
+        result = subprocess.run(["git", "remote", "get-url", "--all", *flags, "origin"], cwd=backup,
+                                capture_output=True, text=True, check=False)
+        if result.returncode or result.stdout.lower().splitlines() != [f"git@github.com:{repo.lower()}.git"]:
             raise ValueError("The backup checkout must fetch from and push only to memory.repo")
+
+
+def check_backup_privacy(repo):
+    from devjobs.github_auth import GitHubAuth, github_request
+
+    try:
+        token = GitHubAuth(repo, note=lambda _: None).token()
+        metadata = github_request("GET", f"/repos/{repo}", token) if token else None
+    except Exception:  # noqa: BLE001  (SSM, GitHub API, network, or credential error)
+        metadata = None
+    if not isinstance(metadata, dict) or str(metadata.get("full_name", "")).lower() != repo.lower():
+        raise ValueError("Could not verify memory.repo visibility. Give the host GitHub credential read access "
+                         "to the repository metadata and check the connection")
+    if metadata.get("visibility") != "private" or metadata.get("private") is not True:
+        raise ValueError("memory.repo must be a private GitHub repository")
 
 
 def export_memory(destination):

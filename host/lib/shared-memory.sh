@@ -2,7 +2,7 @@
 # shared-memory.sh: one memory folder and one instructions file for every agent on the host.
 # Run by `agentctl install` as the agent user; idempotent. Steps:
 #   1. create ~/agent-memory (with an empty MEMORY.md index) and set Claude Code's
-#      autoMemoryDirectory to it in ~/.claude/settings.json (other keys kept);
+#      autoMemoryDirectory to it in Claude's settings (other keys kept);
 #   2. migrate every ~/.claude/projects/*/memory/ into it: files move over, identical
 #      duplicates are dropped, name clashes with different content are kept under a new
 #      name (logged), MEMORY.md lines are merged without duplicates; each emptied old dir
@@ -55,22 +55,28 @@ chmod 700 "$MEM"
 [ -e "$INDEX" ] || : >"$INDEX"
 
 mkdir -p "$HOME/.claude"
-settings=$HOME/.claude/settings.json
-if [ ! -s "$settings" ]; then
-  echo '{}' >"$settings"
+personal_settings=$HOME/.claude/settings.json
+settings_files=("$personal_settings")
+work_settings=$HOME/.claude-alt/settings.json
+if [ "${1:-}" = enabled ] && [ -f "$work_settings" ] && ! [ "$work_settings" -ef "$personal_settings" ]; then
+  settings_files+=("$work_settings")
 fi
-if jq -e 'type == "object"' "$settings" >/dev/null 2>&1; then
-  if [ "$(jq -r '.autoMemoryDirectory // empty' "$settings")" != "$MEM" ]; then
+for settings in "${settings_files[@]}"; do
+  if [ "${1:-}" = enabled ]; then settings=$(realpath -m -- "$settings"); fi
+  if [ ! -s "$settings" ]; then
+    echo '{}' >"$settings"
+  fi
+  if ! jq -e 'type == "object"' "$settings" >/dev/null 2>&1; then
+    log "warning: $settings is not a JSON object; left alone (set autoMemoryDirectory=$MEM by hand)"
+    if [ "${1:-}" = enabled ]; then exit 1; fi
+  elif [ "$(jq -r '.autoMemoryDirectory // empty' "$settings")" != "$MEM" ]; then
     tmp=$(mktemp "$settings.XXXXXX")
     jq --arg d "$MEM" '.autoMemoryDirectory = $d' "$settings" >"$tmp"
     chmod --reference="$settings" "$tmp" 2>/dev/null || true
     mv "$tmp" "$settings"
     log "Claude autoMemoryDirectory set to $MEM"
   fi
-else
-  log "warning: $settings is not a JSON object; left alone (set autoMemoryDirectory=$MEM by hand)"
-  if [ "${1:-}" = enabled ]; then exit 1; fi
-fi
+done
 
 # --- 2. migrate per-project Claude memory --------------------------------------
 

@@ -50,6 +50,22 @@ class MemoryBackup(unittest.TestCase):
         for name in ("prompts", "tracing"):
             (lib / name).symlink_to(LIB / name, target_is_directory=True)
         (lib / "trace_id.py").symlink_to(LIB / "trace_id.py")
+        (lib / "devjobs").mkdir()
+        (lib / "devjobs/github_auth.py").write_text(
+            'import os\n'
+            'class GitHubAuth:\n'
+            '    def __init__(self, repo, note):\n'
+            '        self.repo = repo\n'
+            '    def token(self):\n'
+            '        return "test-token" if os.environ["TEST_VISIBILITY"] != "no-token" else None\n'
+            'def github_request(method, path, token):\n'
+            '    assert method == "GET" and token == "test-token"\n'
+            '    visibility = os.environ["TEST_VISIBILITY"]\n'
+            '    if visibility == "unavailable":\n'
+            '        raise OSError("network down")\n'
+            '    full_name = "moved/repo" if visibility == "redirected" else path.removeprefix("/repos/")\n'
+            '    return {"full_name": full_name, "visibility": visibility, "private": visibility != "public"}\n'
+        )
         common = bundle / "rootlib/ra_common"
         common.mkdir(parents=True)
         source = (ROOTLIB / "ra_common/instance_switches.py").read_text()
@@ -80,7 +96,7 @@ class MemoryBackup(unittest.TestCase):
     def run_backup(self, code=0, **overrides):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("RA_MEMORY", "GIT_"))}
         env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
-                   RA_TRACES=str(self.home / "traces"), RA_TRACE_ID="t_12345678")
+                   RA_TRACES=str(self.home / "traces"), RA_TRACE_ID="t_12345678", TEST_VISIBILITY="private")
         env.update(overrides)
         p = subprocess.run(["bash", str(self.script)], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, code, p.stderr)
@@ -105,12 +121,13 @@ class MemoryBackup(unittest.TestCase):
         self.assertIn("where the owner specifies", readme)
         self.assertNotIn("vault", readme)
 
-    def test_explicit_backup_uses_configured_checkout_and_pushes(self):
+    def setup_explicit_remote(self, repo="team/team-memory"):
         self.setup_remote()
-        destination = self.repo.with_name("team-memory")
+        destination = self.home / ".local/state/remote-agent/memory-backups" / repo.lower()
+        destination.parent.mkdir(parents=True)
         self.repo.rename(destination)
-        self.policy.write_text('{"memory":{"enabled":true,"backup":true,"repo":"team/team-memory","timezone":"UTC"}}')
-        git("remote", "set-url", "origin", "git@github.com:team/team-memory.git", cwd=destination)
+        self.policy.write_text(json.dumps({"memory": {"enabled": True, "backup": True, "repo": repo}}))
+        git("remote", "set-url", "origin", f"git@github.com:{repo}.git", cwd=destination)
         ssh = self.home / "local-ssh"
         ssh.write_text(
             '#!/bin/bash\ncase "${*: -1}" in\n'
@@ -120,19 +137,82 @@ class MemoryBackup(unittest.TestCase):
         )
         ssh.chmod(0o755)
         git("config", "core.sshCommand", str(ssh), cwd=destination)
+        return destination
+
+    def test_explicit_backup_uses_configured_checkout_and_pushes(self):
+        self.setup_explicit_remote("Team/team-memory")
         self.run_backup(RA_MEMORY_BACKUP_DIR=str(self.home / "unused"))
         self.assertIn("a.md", self.origin_files())
         self.assertIn("pushed", self.status.read_text())
         self.assertFalse(self.repo.exists())
 
     def test_explicit_backup_rejects_wrong_remote_before_mirroring(self):
-        self.setup_remote()
-        self.policy.write_text('{"memory":{"enabled":true,"backup":true,"repo":"team/remote-agent-memory"}}')
-        git("remote", "set-url", "origin", "git@github.com:team/remote-agent-memory.git", cwd=self.repo)
-        git("remote", "set-url", "--push", "origin", str(self.origin), cwd=self.repo)
+        destination = self.setup_explicit_remote()
+        git("remote", "set-url", "--push", "origin", str(self.origin), cwd=destination)
         self.assertIn("fetch from and push only to memory.repo", self.run_backup(1))
         self.assertEqual(self.origin_log(), ["Initial commit"])
-        self.assertFalse((self.repo / "a.md").exists())
+        self.assertFalse((destination / "a.md").exists())
+
+    def test_provisioning_keeps_same_named_checkout_for_another_owner(self):
+        self.setup_remote()
+        git("remote", "set-url", "origin", "git@github.com:personal/remote-agent-memory.git", cwd=self.repo)
+        git("config", "core.sshCommand", "ssh -i personal-key", cwd=self.repo)
+        (self.repo / "keep.md").write_text("Personal checkout")
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh/deploy_team__remote-agent-memory").touch()
+        tools = self.home / "bin"
+        tools.mkdir()
+        ssh = tools / "ssh"
+        ssh.write_text(
+            '#!/bin/bash\ncase "${*: -1}" in\n'
+            '"git-upload-pack \'team/remote-agent-memory.git\'") exec git-upload-pack "$HOME/origin.git";;\n'
+            '"git-receive-pack \'team/remote-agent-memory.git\'") exec git-receive-pack "$HOME/origin.git";;\n'
+            'esac\nexit 1\n'
+        )
+        ssh.chmod(0o755)
+        script = r"""
+AGENT_HOME=$HOME AGENT_USER=agent VAULT_REPO= VAULT_PATH=
+MEMORY_REPO=team/remote-agent-memory
+MEMORY_BACKUP_SUBDIR=.local/state/remote-agent/memory-backups/team/remote-agent-memory
+load_channel_switches() { :; }
+install_pre_push() { :; }
+github_repo_allow() { return 99; }
+sudo() { shift 3; "$@"; }
+""" + "\n".join(agentctl_function(name) for name in ("repo_check", "as_agent_repo", "cmd_clone"))
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(HOME=str(self.home), PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+                   GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        command = ["bash", "-eu", "-c", script + '\ncmd_clone "$MEMORY_REPO"']
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destination = self.home / ".local/state/remote-agent/memory-backups/team/remote-agent-memory"
+        self.assertEqual(git("remote", "get-url", "origin", cwd=destination),
+                         "git@github.com:team/remote-agent-memory.git")
+        self.assertEqual(git("remote", "get-url", "origin", cwd=self.repo),
+                         "git@github.com:personal/remote-agent-memory.git")
+        self.assertEqual(git("config", "core.sshCommand", cwd=self.repo), "ssh -i personal-key")
+        self.assertEqual((self.repo / "keep.md").read_text(), "Personal checkout")
+        git("remote", "set-url", "origin", "git@github.com:other/remote-agent-memory.git", cwd=destination)
+        git("config", "core.sshCommand", "ssh -i other-key", cwd=destination)
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(git("remote", "get-url", "origin", cwd=destination),
+                         "git@github.com:other/remote-agent-memory.git")
+        self.assertEqual(git("config", "core.sshCommand", cwd=destination), "ssh -i other-key")
+
+    def test_explicit_backup_rejects_public_or_unverified_repo_before_mirroring(self):
+        destination = self.setup_explicit_remote()
+        (destination / "keep.md").write_text("Do not delete")
+        for visibility in ("public", "internal", "no-token", "unavailable", "redirected"):
+            with self.subTest(visibility=visibility):
+                err = self.run_backup(1, TEST_VISIBILITY=visibility)
+                expected = "must be a private GitHub repository" if visibility in {"public", "internal"} else (
+                    "Could not verify memory.repo visibility"
+                )
+                self.assertIn(expected, err)
+                self.assertEqual((destination / "keep.md").read_text(), "Do not delete")
+                self.assertFalse((destination / "a.md").exists())
+                self.assertEqual(self.origin_log(), ["Initial commit"])
 
     def test_off_switches_never_sync_even_if_backup_script_is_run(self):
         for enabled in (True, False):

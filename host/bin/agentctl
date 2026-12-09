@@ -418,7 +418,7 @@ ensure_shared_memory() {
   fi
   if [ -n "$MEMORY_REPO" ]; then
     sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" "$AGENT_HOME/agent-memory" \
-      "$AGENT_HOME/workspace/${MEMORY_REPO#*/}"
+      "$AGENT_HOME/$MEMORY_BACKUP_SUBDIR"
     return
   fi
   sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" "$AGENT_HOME/agent-memory"
@@ -594,6 +594,7 @@ load_channel_switches() {
   MEMORY_ENABLED=$(jq -r '.memory.enabled' <<<"$policy")
   MEMORY_BACKUP=$(jq -r '.memory.backup' <<<"$policy")
   MEMORY_REPO=$(jq -r '.memory.repo // empty' <<<"$policy")
+  MEMORY_BACKUP_SUBDIR=$(jq -r '.memory_backup_subdir // empty' <<<"$policy")
   MEMORY_TIMEZONE=$(jq -r '.memory.timezone // empty' <<<"$policy")
 }
 
@@ -1519,7 +1520,8 @@ as_agent_repo() {
   local repo=$1 snippet=$2
   local key="$AGENT_HOME/.ssh/deploy_${repo//\//__}"
   local dest=${3:-"$AGENT_HOME/workspace/${repo#*/}"}
-  sudo -u "$AGENT_USER" -H env REPO="$repo" KEY="$key" DEST="$dest" bash -c "set -euo pipefail; cd ~; $snippet"
+  sudo -u "$AGENT_USER" -H env REPO="$repo" KEY="$key" DEST="$dest" MEMORY_CLONE="${4:-false}" \
+    bash -c "set -euo pipefail; cd ~; $snippet"
 }
 
 # Prints the repo's deploy public key, creating it if needed.
@@ -1556,13 +1558,16 @@ github_repo_allow() {
 cmd_clone() {
   repo_check "${1:-}"
   load_channel_switches repo-policy "$1" || return "$?"
-  local repo=$1 dest="$AGENT_HOME/workspace/${1#*/}"
+  local repo=$1 dest="$AGENT_HOME/workspace/${1#*/}" memory_clone=false memory_repo=${MEMORY_REPO:-}
   if [ "${repo,,}" = "${VAULT_REPO,,}" ]; then
     dest=$VAULT_PATH
     if [ -d "$dest/.git" ] || [ -f "$dest/.git" ]; then
       install_pre_push "$repo" "$dest" || return 1
     fi
     load_channel_switches apply-vault-policy || return 1
+  elif [ "${repo,,}" = "${memory_repo,,}" ]; then
+    dest="$AGENT_HOME/$MEMORY_BACKUP_SUBDIR"
+    memory_clone=true
   elif [ -n "$VAULT_PATH" ] && [ "$(realpath -m -- "$dest")" = "$(realpath -m -- "$VAULT_PATH")" ]; then
     die "The clone path is reserved for the configured personal knowledge vault"
   fi
@@ -1573,6 +1578,18 @@ cmd_clone() {
     # Every network operation names the approved URL itself: the clone'"'"'s config (upstreams, pushurl,
     # insteadOf rewrites) is agent-writable and must not send fetches or pushes to another repo.
     url="git@github.com:$REPO.git"
+    if [ "$MEMORY_CLONE" = true ]; then
+      if [ "$(realpath -m -- "$DEST")" != "$DEST" ]; then
+        echo "agentctl: refused: the memory backup checkout path traverses a symlink" >&2; exit 3
+      fi
+      if [ -e "$DEST" ]; then
+        origin=$(git -C "$DEST" config --local --get-all remote.origin.url || true)
+        if [ ! -d "$DEST/.git" ] || [ -L "$DEST/.git" ] || [ "${origin,,}" != "${url,,}" ]; then
+          echo "agentctl: refused: the memory backup checkout belongs to a different repository" >&2; exit 3
+        fi
+      fi
+      mkdir -p -- "$(dirname "$DEST")"
+    fi
     if [ -d "$DEST/.git" ] || [ -f "$DEST/.git" ]; then
       # An existing clone may use HTTPS (e.g. a temporary token): move it to the deploy key.
       if [ "$(git -C "$DEST" remote get-url origin)" != "$url" ]; then
@@ -1588,8 +1605,15 @@ cmd_clone() {
     fi
     if [ -d "$DEST/.git" ] || [ -f "$DEST/.git" ]; then
       branch=$(git -C "$DEST" symbolic-ref --short HEAD)
-      git -C "$DEST" fetch "$url" "refs/heads/$branch"
-      git -C "$DEST" merge --ff-only FETCH_HEAD
+      if [ "$MEMORY_CLONE" = true ]; then
+        git -C "$DEST" fetch "$url" "refs/heads/*:refs/remotes/origin/*"
+        if git -C "$DEST" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+          git -C "$DEST" merge --ff-only "refs/remotes/origin/$branch"
+        fi
+      else
+        git -C "$DEST" fetch "$url" "refs/heads/$branch"
+        git -C "$DEST" merge --ff-only FETCH_HEAD
+      fi
     else
       GIT_SSH_COMMAND="$ssh_cmd" git clone "$url" "$DEST"
       git -C "$DEST" config core.sshCommand "$ssh_cmd"
@@ -1597,12 +1621,18 @@ cmd_clone() {
     if [ "$(git -C "$DEST" remote get-url --push --all origin)" != "$url" ]; then
       echo "refusing: git config rewrites pushes to $url to another URL" >&2; exit 1
     fi
+    if [ "$MEMORY_CLONE" = true ] && ! git -C "$DEST" rev-parse -q --verify HEAD >/dev/null; then
+      echo "Cloned empty memory backup repository to $DEST"
+      exit 0
+    fi
     # Read-only probe: a dry run to a branch name nobody uses, past the pre-push guard (it refuses main).
     git -C "$DEST" push --dry-run --no-verify "$url" HEAD:refs/heads/agent/write-check >/dev/null 2>&1 &&
       echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
-    echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"' "$dest" ||
-    return 1
+    echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"' \
+    "$dest" "$memory_clone" ||
+    return "$?"
   install_pre_push "$1" "$dest" || return 1
+  [ "$memory_clone" = false ] || return 0
   github_repo_allow "$1"
 }
 
@@ -1617,7 +1647,7 @@ install_pre_push() {
       mode=enabled
     fi
   elif [ "${MEMORY_CONFIGURED:-false}" = true ]; then
-    if [ "${repo,,}" = "${MEMORY_REPO,,}" ] && [ "$dest" = "$AGENT_HOME/workspace/${MEMORY_REPO#*/}" ]; then
+    if [ "${repo,,}" = "${MEMORY_REPO,,}" ] && [ "$dest" = "$AGENT_HOME/${MEMORY_BACKUP_SUBDIR:-}" ]; then
       mode=memory
     elif [ "${name,,}" = remote-agent-memory ]; then
       mode=guarded
@@ -1640,7 +1670,7 @@ ensure_git_hooks() {
     load_channel_switches apply-vault-policy || return 1
   fi
   if [ -n "${MEMORY_REPO:-}" ]; then
-    install_pre_push "$MEMORY_REPO" "$AGENT_HOME/workspace/${MEMORY_REPO#*/}" || return 1
+    install_pre_push "$MEMORY_REPO" "$AGENT_HOME/$MEMORY_BACKUP_SUBDIR" || return 1
   fi
   [ -f "$GITHUB_REPOS_FILE" ] && [ ! -L "$GITHUB_REPOS_FILE" ] || return 0
   while IFS= read -r repo || [ -n "$repo" ]; do
@@ -1648,7 +1678,6 @@ ensure_git_hooks() {
     case "${repo#*/}" in . | ..) continue ;; esac
     dest="$AGENT_HOME/workspace/${repo#*/}"
     [ -d "$dest" ] && [ "$dest" != "${VAULT_PATH:-}" ] || continue
-    [ -z "${MEMORY_REPO:-}" ] || [ "$dest" != "$AGENT_HOME/workspace/${MEMORY_REPO#*/}" ] || continue
     install_pre_push "$repo" "$dest" || return 1
   done <"$GITHUB_REPOS_FILE"
 }
