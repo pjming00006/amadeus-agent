@@ -47,6 +47,11 @@ set -euo pipefail
 
 export PATH="$PATH:/snap/bin"
 RA_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# This command also works on standalone installs with no AWS env file.
+if [ "${1:-}" = instance-switches ]; then
+  [ "$#" -eq 1 ] || { echo "usage: agentctl instance-switches" >&2; exit 2; }
+  exec python3 -I "$RA_ROOT/lib/host_config.py" instance-switches
+fi
 # /etc/remote-agent/env is written by cloud-init on the host.
 set -a
 # shellcheck source=/dev/null
@@ -57,12 +62,15 @@ AGENT_USER=agent
 AGENT_UID=2000 # fixed so file ownership on the persistent volume survives rebuilds
 AGENT_HOME=/srv/agent/home
 CONFIG=/etc/remote-agent/config.json
+HOST_BUNDLE=/opt/remote-agent
+LOCAL_BIN=/usr/local/bin
 UNIT=remote-agent.service
 TMUX_SOCKET=agent
 IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 CHAT_UNIT=remote-agent-chat.service
 SLACK_UNIT=remote-agent-slack.service
-TELEGRAM_DISABLED=/etc/remote-agent/telegram.disabled
+CHANNEL_CHECK_UNIT=remote-agent-channel-check@.service
+SYSTEMD_DIR=/etc/systemd/system
 EVAL_UNIT=remote-agent-llm-eval.service
 EVAL_PATH=remote-agent-llm-eval.path
 # Nightly git backup of ~/agent-memory (lib/memory-backup.sh, as the agent user, no LLM).
@@ -139,7 +147,12 @@ provider_name() {
 fallback_providers() {
   local main
   main=$(provider_name)
-  python3 -I "$RA_ROOT/lib/host_config.py" fallback-providers "$CONFIG" "$RA_ROOT" "$main" || true
+  python3 -I "$RA_ROOT/lib/host_config.py" "${1:-fallback-providers}" "$CONFIG" "$RA_ROOT" "$main" || true
+}
+
+# Provision configured fallback providers only if another route or profile uses them.
+route_providers() {
+  python3 -I "$RA_ROOT/lib/host_config.py" route-providers
 }
 
 # Providers that run on the model gateway (provider.sh: USES_MODEL_GATEWAY=1, e.g. local), only while
@@ -449,13 +462,27 @@ cmd_gateway() {
 mcp_providers() {
   local p
   MCP_PROVIDERS=("$(provider_name)")
-  while IFS= read -r p; do [ -n "$p" ] && MCP_PROVIDERS+=("$p"); done < <(fallback_providers; gateway_providers)
+  while IFS= read -r p; do [ -n "$p" ] && MCP_PROVIDERS+=("$p"); done \
+    < <({ fallback_providers; gateway_providers; route_providers; } | awk '!seen[$0]++')
 }
 
 mcp_sync() {
   mcp_providers
+  local p dropped=() policy
+  policy=$(python3 -I "$RA_ROOT/lib/host_config.py" channel-policy) || return 1
+  if [ "$(jq -r '.channels.telegram_configured' <<<"$policy")" = false ]; then
+    for p in $(fallback_providers configured-fallback-providers); do
+      case " ${MCP_PROVIDERS[*]} " in *" $p "*) continue ;; esac
+      dropped+=("$p")
+    done
+  fi
   # shellcheck disable=SC2016 # expanded by the agent-user shell
-  as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}" ||
+    return 1
+  if [ "${#dropped[@]}" -gt 0 ]; then
+    # shellcheck disable=SC2016 # expanded by the agent-user shell
+    as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_sync.py" clear "${@:2}"' "$RA_ROOT" "${dropped[@]}"
+  fi
 }
 
 # Trace analytics (lib/tracing/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB +
@@ -487,10 +514,12 @@ cmd_mcp() {
 }
 
 install_unit() {
-  local u
-  for u in "$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHAT_UNIT" "$SLACK_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH"; do
+  local u units=("$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHANNEL_CHECK_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH")
+  [ "$TELEGRAM_CONFIGURED" = false ] || units+=("$CHAT_UNIT")
+  [ "$SLACK_SWITCH" = false ] || units+=("$SLACK_UNIT")
+  for u in "${units[@]}"; do
     sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
-      "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
+      "$RA_ROOT/systemd/$u" >"$SYSTEMD_DIR/$u"
   done
   systemctl daemon-reload
   systemctl enable "$UNIT" >/dev/null
@@ -504,7 +533,7 @@ install_unit() {
   # it picks up new bridge code. On stop it lets running turns finish (up to 90 s,
   # telegram_bridge.DRAIN_SECONDS; the unit's TimeoutStopSec covers it), then tells the
   # chats of any still running that their reply was interrupted.
-  install_chat_units
+  install_chat_units || return 1
   # Don't kill a running job: the worker exits by itself after the job when its code changed.
   systemctl enable "$JOBS_UNIT" >/dev/null
   local jobs
@@ -520,18 +549,67 @@ install_unit() {
   install_gpu_stop_unit
 }
 
+load_channel_switches() {
+  local policy
+  policy=$(python3 -I "$RA_ROOT/lib/host_config.py" channel-policy) || return 1
+  TELEGRAM_SWITCH=$(jq -r '.channels.telegram' <<<"$policy")
+  TELEGRAM_CONFIGURED=$(jq -r '.channels.telegram_configured' <<<"$policy")
+  SLACK_SWITCH=$(jq -r '.channels.slack' <<<"$policy")
+}
+
+check_telegram_iam() {
+  [ "$TELEGRAM_CONFIGURED" = false ] || return 0
+  if ! jq -e '.host_telegram_access == false' "$CONFIG" >/dev/null; then
+    log "Telegram is off locally. Set host_telegram_access = false in Terraform and apply before installing."
+    return 1
+  fi
+}
+
+remove_disabled_channels() {
+  local unit
+  for unit in "$CHAT_UNIT" "$SLACK_UNIT"; do
+    if { [ "$unit" = "$CHAT_UNIT" ] && [ "$TELEGRAM_SWITCH" = false ]; } ||
+       { [ "$unit" = "$SLACK_UNIT" ] && [ "$SLACK_SWITCH" = false ]; }; then
+      if systemctl cat "$unit" >/dev/null 2>&1; then
+        if ! systemctl disable --now "$unit" >/dev/null; then
+          trace_channel_stop "$unit" 1
+          return 1
+        fi
+        trace_channel_stop "$unit" 0
+      fi
+      # The legacy flag leaves the Telegram unit available for manual re-enablement.
+      if [ "$unit" != "$CHAT_UNIT" ] || [ "$TELEGRAM_CONFIGURED" = false ]; then
+        rm -f "$SYSTEMD_DIR/$unit" || return 1
+      fi
+    fi
+  done
+}
+
+trace_channel_stop() {
+  python3 -I - "$RA_ROOT/rootlib" "$1" "$2" <<'EOF' || true
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ra_common import trace
+
+trace.trace_write("agentctl", int(sys.argv[3]), action="channel.stop", meta={"unit": sys.argv[2]})
+EOF
+}
+
 install_chat_units() {
-  if [ -e "$TELEGRAM_DISABLED" ]; then
-    systemctl disable --now "$CHAT_UNIT" >/dev/null
-  else
-    systemctl enable "$CHAT_UNIT" >/dev/null
+  if [ "$TELEGRAM_SWITCH" = true ]; then
+    systemctl enable "$CHAT_UNIT" >/dev/null || return 1
     local turns; turns=$(bridge_turns)
     [ "$turns" -eq 0 ] || log "chat bridge: $turns turn(s) running; waiting up to 90 s for them before it restarts"
-    systemctl restart "$CHAT_UNIT"
+    systemctl restart "$CHAT_UNIT" || return 1
     deploy_note restarted "$CHAT_UNIT"
   fi
-  if systemctl is-enabled --quiet "$SLACK_UNIT"; then
-    systemctl restart "$SLACK_UNIT"
+  if [ "$SLACK_SWITCH" = true ]; then
+    systemctl enable "$SLACK_UNIT" >/dev/null || return 1
+  fi
+  if [ "$SLACK_SWITCH" = true ] ||
+     { [ "$SLACK_SWITCH" = null ] && systemctl is-enabled --quiet "$SLACK_UNIT"; }; then
+    systemctl restart "$SLACK_UNIT" || return 1
   fi
 }
 
@@ -781,7 +859,7 @@ ensure_work_account() {
 # Existing alt accounts of the main and chat_fallback providers: refresh their shared setup.
 refresh_work_accounts() {
   local p
-  for p in $(provider_name) $(fallback_providers); do
+  for p in $(provider_name) $(fallback_providers) $(route_providers); do
     [ -n "$(work_dir "$p")" ] || continue
     ensure_work_account "$p" || log "warning: refreshing $p's alt account setup failed"
   done
@@ -844,6 +922,21 @@ pending_restart_check() {
   fi
 }
 
+install_tool_links() {
+  local tool
+  for tool in "$RA_ROOT"/bin/*; do
+    case " agentctl ${ROOT_TOOLS[*]} " in *" ${tool##*/} "*) continue ;; esac
+    case "${tool##*/}" in
+      agent-tasks|tg-send)
+        if [ "$TELEGRAM_CONFIGURED" = false ]; then
+          rm -f "$LOCAL_BIN/${tool##*/}"
+          continue
+        fi ;;
+    esac
+    ln -sf "$tool" "$LOCAL_BIN/${tool##*/}"
+  done
+}
+
 cmd_install() {
   need_root install
   local now=0
@@ -852,9 +945,13 @@ cmd_install() {
     "") ;;
     *) die "usage: agentctl install [--now]" ;;
   esac
+  load_channel_switches || return 1
+  remove_disabled_channels || return 1
+  install_tool_links
   local before; before=$(fingerprint)
   ensure_needrestart_conf
   refresh_config
+  check_telegram_iam || return 1
   set_hostname
   # python3-jwt + python3-cryptography: dev jobs sign GitHub App JWTs (lib/devjobs/dev_jobs.py).
   dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
@@ -862,15 +959,11 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   # rsync: the memory backup (lib/memory-backup.sh).
   dpkg -s make python3-venv rsync >/dev/null 2>&1 || apt_get install -y -q make python3-venv rsync >/dev/null
+  if [ "$SLACK_SWITCH" = true ]; then
+    dpkg -s python3-websockets >/dev/null 2>&1 || apt_get install -y -q python3-websockets >/dev/null
+  fi
   ensure_bwrap
   ensure_sandbox
-  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ROOT_TOOLS
-  # (root-owned copies, see ensure_sudoers).
-  local tool
-  for tool in "$RA_ROOT"/bin/*; do
-    case " agentctl ${ROOT_TOOLS[*]} " in *" ${tool##*/} "*) continue ;; esac
-    ln -sf "$tool" "/usr/local/bin/${tool##*/}"
-  done
   ensure_swap
   ensure_no_sshd
   ensure_user
@@ -895,6 +988,16 @@ cmd_install() {
     log "installing model gateway provider $fb"
     as_provider "$fb" provider_install || log "warning: installing $fb failed; chats on it will fall back"
   done
+  if [ "$TELEGRAM_CONFIGURED" = false ]; then
+    local routed installed
+    routed=$(route_providers) || return 1
+    installed=" $(provider_name) $(gateway_providers | tr '\n' ' ') "
+    for fb in $routed; do
+      case "$installed" in *" $fb "*) continue ;; esac
+      log "installing routed provider $fb"
+      as_provider "$fb" provider_install
+    done
+  fi
   install_unit
   ensure_mcp
   ensure_gateway
@@ -933,10 +1036,11 @@ cmd_install() {
   fi
 }
 
-# After an install, the agent, job worker and enabled Telegram bridge must stay up.
+# After an install, the core services and managed chat channels must stay up.
 health_check() {
   local _ units=("$UNIT")
-  [ -e "$TELEGRAM_DISABLED" ] || units+=("$CHAT_UNIT")
+  [ "$TELEGRAM_SWITCH" = false ] || units+=("$CHAT_UNIT")
+  [ "$SLACK_SWITCH" != true ] || units+=("$SLACK_UNIT")
   units+=("$JOBS_UNIT")
   for _ in $(seq 1 12); do
     if install_services_active "${units[@]}"; then
@@ -995,18 +1099,46 @@ activity_record() {
     record "$@" >/dev/null 2>&1 || true
 }
 
-# Puts back the bundle remote-agent-fetch kept in /opt/remote-agent.old and
-# reinstalls it. Only host/ code is rolled back: Terraform changes (including
-# the config in SSM) stay applied.
+switch_aware_bundle() {
+  [ -f "$1/rootlib/ra_common/instance_switches.py" ]
+}
+
+compatible_bundle() {
+  if ! switch_aware_bundle "$1" &&
+     { [ "$TELEGRAM_CONFIGURED" != null ] || [ "$SLACK_SWITCH" != null ]; }; then
+    log "this host bundle predates channel switches and cannot apply the current policy"
+    return 1
+  fi
+}
+
+restore_previous_bundle() {
+  [ -d "$HOST_BUNDLE.old" ] || { log "rollback impossible: no previous bundle"; return 1; }
+  rm -rf "$HOST_BUNDLE.bad" &&
+    mv "$HOST_BUNDLE" "$HOST_BUNDLE.bad" &&
+    mv "$HOST_BUNDLE.old" "$HOST_BUNDLE" &&
+    ln -sf "$HOST_BUNDLE/bin/agentctl" "$LOCAL_BIN/agentctl"
+}
+
+# Only host code is rolled back. The local channel policy and Terraform changes stay applied.
 rollback() {
-  [ -d /opt/remote-agent.old ] || { log "rollback impossible: no previous bundle"; return 1; }
+  compatible_bundle "$HOST_BUNDLE.old" || return 1
   log "rolling back to the previous host bundle"
-  rm -rf /opt/remote-agent.bad
-  mv /opt/remote-agent /opt/remote-agent.bad
-  mv /opt/remote-agent.old /opt/remote-agent
-  ln -sf /opt/remote-agent/bin/agentctl /usr/local/bin/agentctl
-  /opt/remote-agent/bin/agentctl install --now || { log "rollback install failed"; return 1; }
+  restore_previous_bundle || return 1
+  "$HOST_BUNDLE/bin/agentctl" install --now || { log "rollback install failed"; return 1; }
   log "rolled back; the failed bundle is in /opt/remote-agent.bad"
+}
+
+updated_bundle_healthy() {
+  if switch_aware_bundle "$HOST_BUNDLE"; then
+    "$HOST_BUNDLE/bin/agentctl" health-check
+  else
+    # The running updater still has the previous health check. Older bundles did not expose it as a command.
+    health_check
+  fi
+}
+
+fetch_host_bundle() {
+  /usr/local/sbin/remote-agent-fetch
 }
 
 # This process is the *previous* agentctl (bash has already read it), so the
@@ -1018,8 +1150,15 @@ cmd_update() {
   need_root update
   local rid=""
   [[ "${RA_DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]] && rid=$RA_DEPLOY_SHA
-  /usr/local/sbin/remote-agent-fetch
-  if /opt/remote-agent/bin/agentctl install "$@" && health_check; then
+  load_channel_switches || return 1
+  fetch_host_bundle || return 1
+  if ! compatible_bundle "$HOST_BUNDLE"; then
+    # Fetch only swapped files. Restore them without running either installer.
+    restore_previous_bundle || log "could not restore the previous host bundle"
+    activity_record --request-id "$rid" deploy update failed system "host bundle does not support the current channel switches"
+    return 1
+  fi
+  if "$HOST_BUNDLE/bin/agentctl" install "$@" && updated_bundle_healthy; then
     activity_record --request-id "$rid" deploy update "done" system "host updated to the new bundle"
     return 0
   fi
@@ -1364,6 +1503,7 @@ case "${1:-}" in
   login) cmd_login "${@:2}" ;;
   status) cmd_status ;;
   serve) cmd_serve ;;
+  health-check) load_channel_switches && health_check ;;
   idle-check) cmd_idle_check ;;
   attach) cmd_attach ;;
   pubkey) cmd_pubkey ;;
@@ -1384,7 +1524,7 @@ case "${1:-}" in
     ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -u 'ra-gateway*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|instance-switches|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|restart|logs}" >&2
     exit 2
     ;;
 esac

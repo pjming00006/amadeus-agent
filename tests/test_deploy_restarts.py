@@ -217,14 +217,19 @@ class BuildTest(unittest.TestCase):
     def test_rendered_buildspec_fits_codebuild_limit(self):
         """CodeBuild refuses an inline buildspec over 25600 characters (UpdateProject 400)."""
         import base64, gzip, re
-        files = {"script": "deploy.sh", "check_commits": "check-commits.sh",
-                 "web_flow_keys": "web-flow.gpg", "deploy_notice": "deploy_notice.py",
+        files = {"web_flow_keys": "web-flow.gpg", "deploy_notice": "deploy_notice.py",
                  "activity_event": "../wake-bot/src/activity_event.py"}
+        script = (DEPLOYER / "deploy-scripts.sh.tftpl").read_text()
+        for var, name in {"check_commits": "check-commits.sh", "check_host_telegram": "check_host_telegram.py"}.items():
+            script = script.replace("${chomp(%s)}" % var, (DEPLOYER / name).read_text().rstrip("\r\n"))
+        script = script.replace("${deploy}", (DEPLOYER / "deploy.sh").read_text())
+        content = {var: (DEPLOYER / name).read_bytes() for var, name in files.items()}
+        content["script"] = script.encode()
         tpl = (DEPLOYER / "buildspec.yml.tftpl").read_text()
-        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", tpl)), set(files))
+        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", tpl)), set(content))
         spec = tpl
-        for var, name in files.items():
-            blob = base64.b64encode(gzip.compress((DEPLOYER / name).read_bytes(), 6)).decode()
+        for var, data in content.items():
+            blob = base64.b64encode(gzip.compress(data, 6)).decode()
             spec = spec.replace("${%s}" % var, blob)
         # Leave room for gzip implementations differing by a few bytes.
         self.assertLess(len(spec), 25600 - 1024, f"buildspec is {len(spec)} characters")

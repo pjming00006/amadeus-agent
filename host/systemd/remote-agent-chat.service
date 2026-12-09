@@ -1,5 +1,7 @@
 [Unit]
 Description=Telegram chat bridge for the agent (host/lib/chat/telegram_bridge.py)
+Requires=remote-agent-channel-check@telegram.service
+After=remote-agent-channel-check@telegram.service
 Wants=network-online.target
 After=network-online.target srv-agent.mount
 RequiresMountsFor=/srv/agent

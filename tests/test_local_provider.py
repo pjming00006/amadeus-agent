@@ -473,10 +473,14 @@ class LocalChatTest(GatewayChatHarness):
         out = self.chat(FAKE_CODEX_RC="1")
         self.assertNotIn("unavailable", out, "a 4xx is the turn's own error, not a down model")
 
-    def test_never_reports_a_usage_limit(self):
+    def test_quota_failure_can_be_routed_without_a_local_reset_time(self):
         self.events([{"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again at 9pm."}}])
-        out = self.chat(FAKE_CODEX_RC="1")
+        out = self.chat(FAKE_CODEX_RC="1", RA_ORDERED_ROUTE="0")
         self.assertNotIn("limited", out)
+        self.assertNotIn("resets", out)
+        out = self.chat(FAKE_CODEX_RC="1", RA_ORDERED_ROUTE="1")
+        self.assertIs(out["limited"], True)
+        self.assertEqual(out["safe_retry"], "quota")
         self.assertNotIn("resets", out)
 
     def finish(self, line, rc, minutes="15"):

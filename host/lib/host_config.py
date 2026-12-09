@@ -2,6 +2,7 @@
 
 - /etc/remote-agent/config.json (agentctl refresh_config, from SSM /<name>/config):
   load(), default_agent(), settings(), chat_fallback(), fallback_providers(), chat_idle_notice_minutes()
+- /etc/remote-agent/instance.json: local module switches (instance_policy())
 - /etc/remote-agent/env (AWS_REGION, RA_NAME; cloud-init): env_file_defaults() for tools
   started outside the bridge (e.g. from a Remote Control session), which don't inherit them;
   ra_name() for the /<name>/... SSM paths
@@ -23,6 +24,7 @@ leaves its own directory off sys.path).
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 
@@ -54,6 +56,54 @@ def load(path=None):
         return v if isinstance(v, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def instance_policy():
+    """The shared policy loader. Import lazily for tools shipped outside the host bundle."""
+    rootlib = str(RA_ROOT / "rootlib")
+    if rootlib not in sys.path:
+        sys.path.insert(0, rootlib)
+    from ra_common import instance_switches
+
+    return instance_switches
+
+
+def switch_command(argv):
+    """Print policy for agentctl, or guard a systemd channel start before credentials load."""
+    policy = instance_policy()
+    guard = argv[0] == "channel-start"
+    channel = argv[1] if guard else None
+    code, reason = 0, None
+    try:
+        configured = policy.load()
+        channels = policy.channels(configured)
+        if guard and channels[channel] is False:
+            code, reason = 3, "channel_disabled"
+            print(f"{channel} is disabled on this install", file=sys.stderr)
+        elif not guard:
+            if argv[0] == "channel-policy":
+                channels["telegram_configured"] = (configured or {}).get("channels", {}).get("telegram")
+            elif channels["slack"] is None:
+                channels["slack"] = subprocess.run(
+                    ["systemctl", "is-enabled", "--quiet", "remote-agent-slack.service"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ).returncode == 0
+            print(json.dumps({"channels": channels}, indent=2))
+    except (OSError, policy.SwitchError) as exc:
+        code, reason = 1, "invalid_switches"
+        print(f"agentctl: error: {exc}", file=sys.stderr)
+    if argv[0] != "channel-policy":
+        action = f"{channel}.start" if guard else "instance-switches"
+        if os.geteuid() == 0:
+            from ra_common import trace
+
+            trace.trace_write("agentctl", code, action=action, reason=reason)
+        else:
+            sys.path.insert(0, str(RA_ROOT / "lib"))
+            from tracing import tracing
+
+            tracing.write_action("agentctl", action, {0: "ok", 1: "error", 3: "refused"}[code], reason)
+    return code
 
 
 def default_agent(cfg=None):
@@ -104,6 +154,25 @@ def fallback_providers(cfg=None, root=None, main=None, warn=None):
     return out
 
 
+def routed_fallback_providers(cfg=None):
+    """Keep legacy fallback providers used by a saved profile or non-chat route."""
+    import job_routes
+    import named_profiles
+    from ra_common import destinations
+
+    profiles = named_profiles.load()
+    registry = named_profiles.registry(profiles)
+    state = job_routes.load()
+    needed = {profile.agent for profile in profiles.values() if not profile.retired}
+    for ref in state.get("chain", ()):
+        if dest := destinations.resolve(destinations.Ref(ref), registry):
+            needed.add(dest.agent)
+    for kind in job_routes.KINDS:
+        if (rule := state["rules"].get(kind)) and (dest := job_routes.from_rule(rule, registry=registry)):
+            needed.add(dest.agent)
+    return [provider for provider in fallback_providers(cfg) if provider in needed]
+
+
 def env_file_defaults(path=None, environ=None):
     """Fill missing KEY=VALUE pairs from /etc/remote-agent/env into the environment."""
     environ = os.environ if environ is None else environ
@@ -133,6 +202,7 @@ def aws_client(service):
 def chat_config(ssm=None):
     """The /<name>/chat config (wake-bot Terraform) as a dict. Raises what boto3 raises (e.g.
     ParameterNotFound when the wake bot isn't deployed)."""
+    instance_policy().require_telegram()
     ssm = ssm or aws_client("ssm")
     return json.loads(ssm.get_parameter(Name=f"/{ra_name()}/chat")["Parameter"]["Value"])
 
@@ -145,6 +215,7 @@ def secure_parameter(name, ssm=None):
 
 def bot_token(cfg, ssm=None):
     """The Telegram bot token named by the chat config's bot_token_parameter (never log it)."""
+    instance_policy().require_telegram()
     return secure_parameter(cfg["bot_token_parameter"], ssm)
 
 
@@ -197,15 +268,35 @@ def main(argv=None):
     """`host_config.py fallback-providers CONFIG ROOT MAIN`: agentctl's fallback_providers, one
     name per line; unknown providers are reported on stderr."""
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 4 or argv[0] != "fallback-providers":
-        print("usage: host_config.py fallback-providers CONFIG ROOT MAIN", file=sys.stderr)
-        return 2
-    _, config, root, main_provider = argv
-    for p in fallback_providers(load(config), root, main_provider,
-                                warn=lambda p: print(f"[agentctl] chat_fallback: unknown provider '{p}'",
-                                                     file=sys.stderr)):
-        print(p)
-    return 0
+    if argv in (["instance-switches"], ["channel-policy"]) or (
+        len(argv) == 2 and argv[0] == "channel-start" and argv[1] in ("telegram", "slack")
+    ):
+        return switch_command(argv)
+    if argv == ["route-providers"] or (
+        len(argv) == 4 and argv[0] in ("fallback-providers", "configured-fallback-providers")
+    ):
+        policy = instance_policy()
+        try:
+            enabled = policy.telegram_clients_enabled()
+            if argv == ["route-providers"]:
+                if not enabled:
+                    sys.path.insert(0, str(RA_ROOT / "lib"))
+                    for provider in routed_fallback_providers():
+                        print(provider)
+                return 0
+            if enabled or argv[0] == "configured-fallback-providers":
+                _, config, root, main_provider = argv
+                for provider in fallback_providers(
+                    load(config), root, main_provider,
+                    warn=lambda name: print(f"[agentctl] chat_fallback: unknown provider '{name}'", file=sys.stderr),
+                ):
+                    print(provider)
+            return 0
+        except Exception as exc:  # noqa: BLE001 (routing and policy both report errors to agentctl)
+            print(f"agentctl: error: {exc}", file=sys.stderr)
+            return 1
+    print("usage: host_config.py fallback-providers CONFIG ROOT MAIN | route-providers", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

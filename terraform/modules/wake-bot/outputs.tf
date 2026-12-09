@@ -13,6 +13,12 @@ output "bot_token_parameter" {
   value       = local.bot_token_parameter
 }
 
+output "host_telegram_access" {
+  description = "Telegram access applied to the host instance role."
+  value       = var.host_telegram_access
+  depends_on  = [aws_iam_role_policy.host_chat]
+}
+
 output "activity_bucket" {
   description = "S3 bucket of the owner's activity log (Lambda half; the host reads it with `activity`)."
   value       = aws_s3_bucket.activity.id

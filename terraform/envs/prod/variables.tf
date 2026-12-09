@@ -73,6 +73,12 @@ variable "telegram_deploy" {
   default     = false
 }
 
+variable "host_telegram_access" {
+  description = "Allow the host instance role to use the Telegram bot. Set false before switching Telegram off on an AWS host. The Lambda and webhook keep their own permissions."
+  type        = bool
+  default     = true
+}
+
 variable "github_owner" {
   description = "GitHub account the agent may ask for new private repos in (ra-repo; README \"New GitHub repos\"). \"\" = the owner part of github_repo."
   type        = string

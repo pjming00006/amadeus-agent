@@ -141,7 +141,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import approval, files, google, owner_tz  # noqa: E402
+from ra_common import approval, files, google, instance_switches, owner_tz  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import block_lines, one_line, untrusted_block  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
@@ -149,6 +149,7 @@ from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
 SECRETS_DIR = "/srv/agent/secrets"
 STATE = "github"                       # root-only dir under SECRETS_DIR: the per-minute rate limit, the repo list
 REPOS_FILE = "repos"                   # in STATE: the repos it may read (written by agentctl clone, as root)
+HOST_CONFIG = "/etc/remote-agent/config.json"
 ENV_FILE = "/etc/remote-agent/env"     # AWS_REGION, RA_NAME (written by agentctl install)
 WORKSPACE = "/srv/agent/home/workspace"
 API = "https://api.github.com"
@@ -262,9 +263,22 @@ def chat_config():
 
 
 def github_owner():
-    owner = str(chat_config().get("github_owner") or "").strip()
+    owner = ""
+    try:
+        if os.path.lexists(HOST_CONFIG):
+            config = files.read_private(HOST_CONFIG, parent=os.path.dirname(HOST_CONFIG), exact_owner=0, limit=65536)
+            owner = str(json.loads(config).get("github_owner") or "").strip()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        raise Failed("cannot read github_owner from the host configuration") from None
+    try:
+        if not owner and instance_switches.telegram_clients_enabled():
+            owner = str(chat_config().get("github_owner") or "").strip()
+    except instance_switches.SwitchError as exc:
+        raise Failed(str(exc)) from None
     if not OWNER_RE.fullmatch(owner):
-        raise Refused("no GitHub owner is set up (github_owner in the chat config; README: GitHub PR status)")
+        raise Refused("no GitHub owner is set up (set github_owner in Terraform)")
     return owner
 
 

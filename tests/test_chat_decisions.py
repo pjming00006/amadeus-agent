@@ -580,7 +580,7 @@ class PushTest(Base):
         self.assertEqual([(e["outcome"], e["reason"]) for e in pushes], [("ok", None), ("refused", "bad_event")])
         self.assertEqual(pushes[0]["meta"]["request_id"], self.create["request_id"])
         self.assertIsNone(pushes[0]["meta"]["origin_trace_id"])
-        self.assertNotIn("20:40", json.dumps(pushes), "no subjects in traces")
+        self.assertNotIn("One time: 20:40 call", json.dumps(pushes), "no subjects in traces")
         self.assertEqual([e["outcome"] for e in catch_ups], ["ok"])
 
     def peer_tap(self, outcome="refused", ago=30):

@@ -15,6 +15,8 @@ terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags),
                             modules/deployer/check-commits.sh + web-flow.gpg: deploys only commits GitHub made
                             (web merges), `make deploy-allow` lets others through; fails closed
                             on a rewritten main (`make deploy-mark` after a laptop deploy; ARCHITECTURE §6)
+                            modules/deployer/check_host_telegram.py checks saved prod plans in CodeBuild and
+                            scripts/apply-prod.sh (laptop) to preserve the host's Telegram IAM restriction
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
@@ -73,6 +75,9 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
                             chat_users), time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
+host/rootlib/ra_common/instance_switches.py root-owned per-install module policy for host and root tools
+host/systemd/remote-agent-channel-check@.service checks channel policy before systemd loads channel credentials
+host/lib/prompts/channel-independent.md host tool guidance when Telegram is explicitly off
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in provider.sh, agent_settings.<agent>_prompt_profile):
