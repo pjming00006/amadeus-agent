@@ -95,6 +95,12 @@ variable "permissions_boundary" {
   default     = null
 }
 
+variable "host_telegram_access" {
+  description = "Whether the host instance role can access the Telegram queue, token and function."
+  type        = bool
+  default     = true
+}
+
 variable "github_owner" {
   description = "GitHub account new private repos are created in when the owner taps Create on the agent's ra-repo request (src/repo_create.py). Needs the Lambda-only admin token (make github-repo-admin-token). \"\" = off."
   type        = string

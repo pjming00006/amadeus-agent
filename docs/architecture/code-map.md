@@ -75,6 +75,7 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/rootlib/ra_common/instance_switches.py root-owned per-install module policy for host and root tools
 host/systemd/remote-agent-channel-check@.service checks channel policy before systemd loads channel credentials
+host/lib/prompts/channel-independent.md host tool guidance when Telegram is explicitly off
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in provider.sh, agent_settings.<agent>_prompt_profile):

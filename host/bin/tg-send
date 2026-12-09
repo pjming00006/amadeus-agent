@@ -119,6 +119,11 @@ def size_text(n):
 
 def send(path_arg, caption=None, environ=None, meta=None):
     """-> the line to print. Raises Refused / Failed. meta: filled with the trace event's metadata."""
+    policy = host_config.instance_policy()
+    try:
+        policy.require_telegram()
+    except policy.SwitchError as exc:
+        raise Refused(str(exc)) from None
     meta = {} if meta is None else meta
     ext = os.path.splitext(str(path_arg))[1].lower()
     meta.update(ext=ext if ext.isascii() and len(ext) <= 9 else None, caption_chars=len(caption or ""))

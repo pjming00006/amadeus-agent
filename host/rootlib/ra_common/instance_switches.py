@@ -71,9 +71,10 @@ def channels(policy):
 
 
 def require_telegram():
-    """Block host-side Telegram clients on switched installs. The legacy flag only stops the bridge."""
-    policy = load()
-    if policy is not None and (
-        not policy.get("channels", {}).get("telegram", True) or TELEGRAM_DISABLED.exists()
-    ):
+    """Block host-side clients on explicit opt-out. The legacy flag only stops the bridge."""
+    if not telegram_clients_enabled():
         raise SwitchError("Telegram is disabled on this install")
+
+
+def telegram_clients_enabled():
+    return (load() or {}).get("channels", {}).get("telegram") is not False

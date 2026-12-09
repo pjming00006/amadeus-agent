@@ -3,6 +3,7 @@ data "aws_caller_identity" "current" {}
 locals {
   # Names created by envs/deployer (modules/deployer).
   permissions_boundary = var.telegram_deploy ? "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/${var.name}-boundary" : null
+  github_owner         = var.github_owner != "" ? var.github_owner : split("/", var.github_repo)[0]
 }
 
 module "agent_host" {
@@ -14,6 +15,7 @@ module "agent_host" {
 
   agent_provider = var.agent_provider
   agent_settings = var.agent_settings
+  github_owner   = local.github_owner
   instance_type  = var.instance_type
 
   idle_stop_minutes      = var.idle_stop_minutes
@@ -23,6 +25,7 @@ module "agent_host" {
   deploy_log_group       = var.telegram_deploy ? "/aws/codebuild/${var.name}-deploy" : null
   # Every other SSM parameter outside /<name>/* is denied to the host (shared account).
   extra_readable_parameters = [module.wake_bot.bot_token_parameter]
+  host_telegram_access      = module.wake_bot.host_telegram_access
 }
 
 module "wake_bot" {
@@ -44,7 +47,8 @@ module "wake_bot" {
 
   permissions_boundary = local.permissions_boundary
   # New private repos from Telegram (ra-repo): this account, default the owner of github_repo.
-  github_owner = var.github_owner != "" ? var.github_owner : split("/", var.github_repo)[0]
+  github_owner         = local.github_owner
+  host_telegram_access = var.host_telegram_access
   # GitHub webhooks that ask the host to re-check its open agent PRs for conflicts (make github-webhook).
   github_webhook_repos = var.github_webhook_repos != null ? var.github_webhook_repos : compact([var.github_repo])
   deploy = var.telegram_deploy ? {
