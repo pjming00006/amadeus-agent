@@ -281,6 +281,7 @@ host/lib/devjobs/dev_job_leases.py  manages file-scope leases for parallel jobs
 host/lib/devjobs/dev_job_pr.py      formats PR descriptions and parses review verdicts
 host/lib/devjobs/dev_job_recovery.py saves work from interrupted jobs and prepares continuations
 host/lib/devjobs/dev_job_review.py  runs review turns and collects verdicts
+host/lib/devjobs/review_policy.py   selects review rules by path and grades structured findings
 host/lib/devjobs/dev_job_steps.py   publishes job changes and coordinates review
 host/lib/devjobs/dev_job_sync.py    checks the base branch and reconciles changes from it
 host/lib/devjobs/dev_job_worker.py  claims and runs queued jobs
@@ -413,7 +414,8 @@ host/llm-eval/              LLM evaluation on the host (docs/architecture/llm-ev
                             scoring.py (deterministic checks), fixtures/ (synthetic memory, mail, calendar, files);
                             coding track (--track coding): coding.py (replayed merged PRs: repo copy without history
                             or hidden tests, bwrap jail, scoring with the PR's tests), coding_cases.json,
-                            coding-rules.md (the eval's note after dev-job-rules.md)
+                            coding-rules.md (the eval's note after dev-job-rules.md);
+                            review subcommand: review_cases.json (labelled findings scored against the review policy)
 scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the host): setup.sh (driver, hash-locked
                             vLLM, sha256-checked weights, API key, systemd), vllm-serve.sh, gpu_idle.py (self-shutdown:
                             idle minutes + daily cap from vLLM's metrics; loading isn't idle), kv_plan.py (fp8 KV or

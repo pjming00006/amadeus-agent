@@ -149,18 +149,22 @@ def globs_overlap(a, b):
     return ov(0, 0)
 
 
+def matches_path(segs, pattern):
+    """Match split repo paths and glob patterns, with ** spanning zero or more segments."""
+    def match(i, j):
+        if i == len(pattern):
+            return j == len(segs)
+        if pattern[i] == WHOLE_REPO:
+            return any(match(i + 1, k) for k in range(j, len(segs) + 1))
+        return j < len(segs) and fnmatch.fnmatchcase(segs[j], pattern[i]) and match(i + 1, j + 1)
+
+    return match(0, 0)
+
+
 def covers(globs, path):
     """True when one of `globs` matches file `path` (a repo-relative path from git)."""
     segs = tuple(s for s in path.split("/") if s)
-
-    def match(pat, i, j):
-        if i == len(pat):
-            return j == len(segs)
-        if pat[i] == WHOLE_REPO:
-            return any(match(pat, i + 1, k) for k in range(j, len(segs) + 1))
-        return j < len(segs) and fnmatch.fnmatchcase(segs[j], pat[i]) and match(pat, i + 1, j + 1)
-
-    return any(match(_segments(g), 0, 0) for g in globs)
+    return any(matches_path(segs, _segments(g)) for g in globs)
 
 
 def leases_overlap(a, b):
