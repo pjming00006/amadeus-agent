@@ -18,11 +18,11 @@ class JobError(Exception):
 
 def git(cwd, *args, check=True):
     """git in cwd; writes to a clone's shared .git (dev_job_leases.LOCKED_GIT) under the repo's lock."""
-    if args and args[0] in ("fetch", "push") and vault_git_disabled(cwd):
-        raise JobError("The personal knowledge vault is disabled on this install")
     if leases.needs_git_lock(args):
         try:
             with leases.git_lock(leases.repo_name(str(cwd))):
+                if args[0] in ("fetch", "push") and vault_git_disabled(cwd, push=args[0] == "push"):
+                    raise JobError("The personal knowledge vault is disabled on this install")
                 p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
         except TimeoutError as e:
             raise JobError(f"git {args[0]}: {e}") from None
@@ -40,14 +40,16 @@ def github_repo_from_url(url):
     return m.group(1)
 
 
-def vault_git_disabled(repo_dir):
-    config = host_config.instance_policy().disconnected_vault()
+def vault_git_disabled(repo_dir, *, push=False):
+    switches = host_config.instance_policy()
+    config = switches.disconnected_vault()
     if config is None:
         return False
     if pathlib.Path(repo_dir).resolve() == pathlib.Path(config["clone_path"]).resolve():
         return True
-    try:
-        url = git(repo_dir, "remote", "get-url", "origin")
-        return github_repo_from_url(url).lower() == config["repo"].lower()
-    except JobError:
-        return False
+    flags = [(), ("--push", "--all")] if push else [()]
+    for options in flags:
+        urls = git(repo_dir, "remote", "get-url", *options, "origin", check=push)
+        if any(switches.matches_github_repo(url, config["repo"]) for url in urls.splitlines()):
+            return True
+    return False

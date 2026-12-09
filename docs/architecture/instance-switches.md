@@ -120,8 +120,9 @@ For a new clone, use [`make repo-add`](../setup/repos.md#giving-the-agent-repos)
 setting the policy. Deploys do not create or sync the clone.
 
 With the vault off, the host omits its guidance and backs up the managed flight-price
-baseline skill outside the active skills folders. On first apply, the installer or repo
-tools retain the identity in root-owned `/srv/agent/vault-identity.json` on the data volume.
+baseline skill outside the active skills folders. The installer retains the identity in
+root-owned `/srv/agent/vault-identity.json` on the data volume after checking the enabled
+clone. Provisioning access to the vault itself also retains the identity.
 Both setting `"vault": {"enabled": false}` and removing the section keep that identity.
 The installer uses it to restore the pre-push guard on custom clone paths. Deploy-key
 requests, cloning, dev-job Git operations, PR scans and `ra-github` refuse the disconnected

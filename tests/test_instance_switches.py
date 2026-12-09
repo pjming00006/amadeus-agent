@@ -114,6 +114,9 @@ class SwitchPolicyTest(unittest.TestCase):
     def test_applied_vault_stays_disconnected_when_section_or_file_is_removed(self):
         config = {"enabled": True, "repo": "owner/notes", "clone_path": str(self.root / "custom notes")}
         self.file.write_text(json.dumps({"vault": config}))
+        self.assertEqual(self.command("channel-policy")[0], 0)
+        self.assertEqual(self.command("repo-policy", "owner/project")[0], 0)
+        self.assertFalse(self.identity.exists())
         self.assertEqual(self.command("apply-vault-policy")[0], 0)
         self.assertEqual(self.identity.stat().st_mode & 0o777, 0o644)
         self.trace.assert_called_with("agentctl", 0, action="vault.identity.retain", reason=None)

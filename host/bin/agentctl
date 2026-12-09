@@ -960,7 +960,7 @@ cmd_install() {
     "") ;;
     *) die "usage: agentctl install [--now]" ;;
   esac
-  load_channel_switches apply-vault-policy || return 1
+  load_channel_switches || return 1
   remove_disabled_channels || return 1
   install_tool_links
   local before; before=$(fingerprint)
@@ -1456,6 +1456,9 @@ as_agent_repo() {
 cmd_repo_key() {
   repo_check "${1:-}"
   load_channel_switches repo-policy "$1" || return "$?"
+  if [ "${1,,}" = "${VAULT_REPO,,}" ]; then
+    load_channel_switches apply-vault-policy || return 1
+  fi
   # shellcheck disable=SC2016 # expanded by the agent-user shell, not here
   as_agent_repo "$1" '
     [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "remote-agent@$(hostname) $REPO" -f "$KEY"
@@ -1489,6 +1492,7 @@ cmd_clone() {
     if [ -d "$dest/.git" ] || [ -f "$dest/.git" ]; then
       install_pre_push "$repo" "$dest" || return 1
     fi
+    load_channel_switches apply-vault-policy || return 1
   elif [ -n "$VAULT_PATH" ] && [ "$(realpath -m -- "$dest")" = "$(realpath -m -- "$VAULT_PATH")" ]; then
     die "The clone path is reserved for the configured personal knowledge vault"
   fi
@@ -1541,6 +1545,9 @@ ensure_git_hooks() {
   local repo dest
   if [ "${VAULT_ENABLED:-false}" = true ] || { [ -n "${VAULT_REPO:-}" ] && [ -d "$VAULT_PATH" ]; }; then
     install_pre_push "$VAULT_REPO" "$VAULT_PATH" || return 1
+  fi
+  if [ -n "${VAULT_REPO:-}" ]; then
+    load_channel_switches apply-vault-policy || return 1
   fi
   [ -f "$GITHUB_REPOS_FILE" ] && [ ! -L "$GITHUB_REPOS_FILE" ] || return 0
   while IFS= read -r repo || [ -n "$repo" ]; do

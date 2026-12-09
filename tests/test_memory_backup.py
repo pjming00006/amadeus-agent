@@ -122,17 +122,26 @@ class MemoryBackup(unittest.TestCase):
         self.assertEqual(git("--git-dir", str(self.origin), "show", "main:README.md"), readme.read_text().strip())
 
     def test_legacy_readme_refreshes_generated_paragraph_and_keeps_owner_edits(self):
+        self.setup_remote()
         readme = self.mem / "README.md"
         legacy = (
-            "It is **not** the owner's personal knowledge base. Diaries, learning notes, reflections, experiences and\n"
-            "reading notes belong in the owner's separate notes vault (the `personal-notes` Obsidian repo). Memory holds\n"
-            "at most a short pointer to such a note, never the note itself."
+            b"It is **not** the owner's personal knowledge base. Diaries, learning notes, reflections, experiences and\n"
+            b"reading notes belong in the owner's separate notes vault (the `personal-notes` Obsidian repo). Memory holds\n"
+            b"at most a short pointer to such a note, never the note itself."
         )
-        readme.write_text("# Agent memory\n\n" + legacy + "\n\nOwner edits.\n")
+        original = b"# M\xe9moire\n\n" + legacy + b"\n\nOwner edits: caf\xe9.\n"
+        expected = (b"# M\xe9moire\n\n"
+                    b"Keep diaries, learning notes, reflections, experiences and reading notes where the owner "
+                    b"specifies.\nAgent memory holds at most a short pointer to each note.\n\nOwner edits: caf\xe9.\n")
+        readme.write_bytes(original)
+        subprocess.run(["python3", "-I", str(self.script.with_name("agent_memory.py")), str(self.mem)], check=True)
+        self.assertEqual(readme.read_bytes(), expected)
+
+        readme.write_bytes(original)
         self.run_backup()
-        self.assertEqual(readme.read_text(), "# Agent memory\n\n"
-                         "Keep diaries, learning notes, reflections, experiences and reading notes where the owner "
-                         "specifies.\nAgent memory holds at most a short pointer to each note.\n\nOwner edits.\n")
+        self.assertEqual(readme.read_bytes(), expected)
+        self.assertEqual((self.repo / "README.md").read_bytes(), expected)
+        self.assertIn("pushed", self.status.read_text())
 
     def test_backup_refuses_vault_alias_before_git_or_rsync(self):
         self.setup_remote()

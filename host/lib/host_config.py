@@ -89,7 +89,7 @@ def switch_command(argv):
             if command == "repo-policy" and not vault["enabled"] and vault.get("repo", "").lower() == argv[1].lower():
                 code, reason = 3, "vault_disabled"
                 print("agentctl: refused: the personal knowledge vault is disabled on this install", file=sys.stderr)
-            else:
+            elif command == "apply-vault-policy":
                 remembered = policy.remember_vault(vault)
         if guard:
             disabled = (allowed is not None and name not in allowed) if mcp else channels[name] is False
