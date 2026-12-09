@@ -27,7 +27,7 @@ variable "agent_settings" {
     chat_fallback (extra chat-only providers), chat_idle_notice_minutes (Telegram idle notice, default 30, 0 = off),
     chat_context_nudge_tokens (Telegram context-size nudge, default 120000, 0 = off),
     dev_jobs_parallel (dev jobs at once, default 2), dev_jobs_min_free_mb (memory for a second job, default 1200). claude: spawn, capacity, name, permission_mode,
-    chat_permission_mode, review_model. codex: codex_model.
+    chat_permission_mode, review_model. codex: codex_model, codex_review_model.
     The codex_chat_sandbox, deepseek_chat_sandbox and local_chat_sandbox keys are deprecated defaults
     for profiles without a sandbox override.
     Each key is described in envs/prod/terraform.tfvars.example.

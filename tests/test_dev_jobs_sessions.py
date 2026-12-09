@@ -109,9 +109,45 @@ class JobHarness(unittest.TestCase):
 
 
 class FirstRouteTest(JobHarness):
-    def test_profile_model_follows_dev_turns_and_is_excluded_from_review(self):
+    @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+    def test_unpinned_codex_turns_trace_model_selection(self):
+        job = {"id": "abcdef", "agent": "codex", "account": "alt", "task": "Change"}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/codex/provider.sh'; "
+                  "codex_parse '' 0 ''")
+        base_events = [
+            '{"type":"thread.started","thread_id":"test-thread"}',
+            '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}',
+        ]
+
+        def start(_, __, session, extra, root):
+            stream = "\n".join([*base_events, '{"type":"turn.completed"}'])
+            parsed = subprocess.run(["bash", "-c", script], input=stream, capture_output=True, text=True,
+                                    env={**os.environ, "RA_CLI_GUARD": extra["RA_CLI_GUARD"]},
+                                    check=True, timeout=30)
+            proc = mock.Mock(returncode=0)
+            proc.communicate.return_value = parsed.stdout, parsed.stderr
+            return proc
+
+        trace_dir = self.tmp / "traces"
+        with mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=start), \
+                mock.patch.dict(os.environ, {"RA_TRACES": str(trace_dir)}):
+            runner.agent_turn(None, "Change", self.tmp, "rules")
+            runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+            base_events.insert(1, '{"type":"item.completed","item":{"type":"error",'
+                                  '"message":"model rerouted: gpt-default -> gpt-resolved (HighRiskCyberActivity)"}}')
+            runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+
+        turns = [json.loads(line) for path in (trace_dir / "turns").glob("*.jsonl")
+                 for line in path.read_text().splitlines()]
+        self.assertEqual([(e["role"], e["model"], e["account"]) for e in turns],
+                         [("dev", "CLI-managed", "alt"), ("review", "CLI-managed", "alt"),
+                          ("review", "gpt-resolved", "alt")])
+
+    def test_profile_models_follow_roles_on_one_binding(self):
         profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini", {},
-                                         sandbox="danger-full-access")
+                                         sandbox="danger-full-access", review_model="gpt-review")
         job = {"id": "abcdef", "agent": "codex", "account": "alt", "route_id": profile.id, "task": "Change",
                "trace_id": "t_0123456789abcdef"}
         runner = dev_jobs.Runner(job, None, None)
@@ -124,16 +160,38 @@ class FirstRouteTest(JobHarness):
                 mock.patch.object(dev_job_routing.usage_limits, "live_limit", return_value=None), \
                 mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
                 mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
-            for readonly in (False, True, False):
+            for role in ("dev", "review", "review", "sync", "sync"):
+                readonly = role == "review"
+                runner.phase = (role, 1)
                 self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules", readonly), ("s", "done"))
-                model = None if readonly else profile.alias
                 sandbox = "read-only" if readonly else profile.sandbox
                 self.assertEqual(start.call_args.args[:2], ("codex", "alt"))
-                self.assertEqual(start.call_args.args[3]["RA_MODEL"], model)
-                self.assertEqual(trace.call_args.kwargs["requested_model"], model)
+                self.assertEqual(start.call_args.args[3]["RA_MODEL"], profile.alias)
+                self.assertEqual(start.call_args.args[3]["RA_REVIEW_MODEL"], profile.review_model if readonly else None)
+                self.assertEqual(trace.call_args.kwargs["requested_model"], profile.review_model if readonly else profile.alias)
+                self.assertEqual(trace.call_args.kwargs["role"], role)
                 self.assertEqual(start.call_args.args[3]["RA_CODEX_SANDBOX"], sandbox)
                 self.assertEqual(trace.call_args.kwargs["sandbox"], sandbox)
         self.assertEqual(job["run_profile_id"], profile.id)
+        card = dev_jobs.dev_job_cards.describe(job, verbose=True)
+        self.assertIn("Dev model: gpt-test-mini", card)
+        self.assertIn("Review model: gpt-review", card)
+
+    def test_refused_review_model_fails_even_if_review_is_the_first_turn(self):
+        job = {"id": "abcdef", "agent": "claude", "account": "alt", "route_id": "claude-alt",
+               "route_remaining": ["codex-main"], "trace_id": "t_0123456789abcdef", "task": "Change"}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        proc = mock.Mock(returncode=1)
+        proc.communicate.return_value = json.dumps({"error": "Can't use review model test.", "model_refused": True,
+                                                    "safe_retry": "model_refused"}), ""
+        with mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
+                mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)), \
+                mock.patch.object(dev_jobs.tracing, "write_turn") as trace, \
+                self.assertRaisesRegex(dev_jobs.JobError, "Can't use review model test"):
+            runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+        start.assert_called_once()
+        self.assertEqual(trace.call_args.kwargs["reason"], "model_refused")
 
     def test_only_a_verified_first_turn_refusal_advances(self):
         for safe in (True, False):
@@ -162,6 +220,15 @@ class FirstRouteTest(JobHarness):
                         self.assertEqual(job["run_profile_id"], "codex-alt")
                         self.assertEqual([call.args[:2] for call in start.call_args_list],
                                          [("claude", "main"), ("codex", "alt")])
+                        proc = mock.Mock(returncode=1)
+                        proc.communicate.return_value = json.dumps(failure), ""
+                        with mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as review:
+                            with self.assertRaises(dev_jobs.JobError) as limited:
+                                runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+                            self.assertEqual(limited.exception.reason, "limited")
+                            review.assert_called_once()
+                            self.assertEqual(review.call_args.args[:2], ("codex", "alt"))
+                            self.assertIsNone(review.call_args.args[3]["RA_ORDERED_ROUTE"])
                     else:
                         with self.assertRaises(dev_jobs.JobError):
                             runner.agent_turn(None, "Change", self.tmp, "rules")
@@ -301,7 +368,7 @@ class ProviderGuardTest(unittest.TestCase):
         (self.tmp / "alt").mkdir()
         (self.tmp / "config.json").write_text(json.dumps({"provider": "claude", "settings": {}}))
 
-    def chat(self, provider, session="", guard=True, ro=""):
+    def chat(self, provider, session="", guard=True, ro="", *, models=None, expected_rc=0, error=None):
         script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; "
                   f"provider_chat '{session}'")
         env = {k: v for k, v in os.environ.items() if k != "RA_CLI_GUARD"}
@@ -309,10 +376,15 @@ class ProviderGuardTest(unittest.TestCase):
                    RA_ACCOUNT_DIR=str(self.tmp / f".{provider}"), RA_READONLY=ro, RA_INSTRUCTIONS="rules")
         if guard:
             env["RA_CLI_GUARD"] = str(self.guard)
+        env.update(models or {})
         p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hi", capture_output=True,
                            text=True, env=env, timeout=30)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIsNone(json.loads(p.stdout.strip().splitlines()[-1])["error"])
+        self.assertEqual(p.returncode, expected_rc, p.stderr)
+        reply = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(reply["error"], error)
+        if error:
+            self.assertTrue(reply["model_refused"])
+            self.assertNotIn("safe_retry", reply)
         args = (self.tmp / "args").read_text().splitlines()  # written by the fake, not the stub
         return args, (self.tmp / "path").read_text().split(":")
 
@@ -365,6 +437,52 @@ class ProviderGuardTest(unittest.TestCase):
         args, path = self.chat("codex", guard=False)
         self.assertNotIn("--disable", args)
         self.assertNotIn(str(self.guard), path)
+
+    def test_reviewer_model_precedence(self):
+        for settings, model_env, claude, codex in (
+            ({}, {}, "claude-sonnet-5-5", None),
+            ({"codex_model": "codex-dev"}, {}, "claude-sonnet-5-5", "codex-dev"),
+            ({"review_model": "default", "codex_model": "codex-dev"}, {"RA_MODEL": "dev-pin"}, None, "dev-pin"),
+            ({"review_model": "sonnet", "codex_review_model": "codex-review"}, {"RA_MODEL": "dev-pin"},
+             "sonnet", "codex-review"),
+            ({"review_model": "sonnet", "codex_review_model": "codex-review"},
+             {"RA_MODEL": "dev-pin", "RA_REVIEW_MODEL": "review-pin"}, "review-pin", "review-pin"),
+        ):
+            with self.subTest(settings=settings, model_env=model_env):
+                (self.tmp / "config.json").write_text(json.dumps({"settings": settings}))
+                for provider, flag, expected in (("claude", "--model", claude), ("codex", "-m", codex)):
+                    args, _ = self.chat(provider, session="review-thread", ro="1", models=model_env)
+                    self.assertEqual(args[args.index(flag) + 1] if flag in args else None, expected)
+
+    def test_reviewer_refusals_name_the_selected_model(self):
+        for provider, refusal, rc in (("claude", "There is an issue with the selected model", 1),
+                                      ("codex", "The model test does not exist", 0)):
+            with self.subTest(provider=provider):
+                cli = self.tmp / ".local/bin" / provider
+                cli.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" >"$HOME/args"\nprintf "%s" "$PATH" >"$HOME/path"\n'
+                               f'printf "%s\\n" "{refusal}" >&2\nexit 1\n')
+                self.chat(provider, ro="1", models={"RA_REVIEW_MODEL": "test"}, expected_rc=rc,
+                          error="This account can't use review model test.")
+
+    def test_claude_reviewer_refusal_after_stream_init(self):
+        cli = self.tmp / ".local/bin/claude"
+        cli.write_text('''#!/bin/bash
+printf '%s\\n' "$@" >"$HOME/args"
+printf '%s' "$PATH" >"$HOME/path"
+printf '%s\\n' '{"type":"system","subtype":"init","session_id":"review-thread"}'
+[ -z "${TEST_CLAUDE_TERMINAL:-}" ] || printf '%s\\n' "$TEST_CLAUDE_TERMINAL"
+printf '%s\\n' 'There is an issue with the selected model' >&2
+exit 1
+''')
+        for ordered in ("", "1"):
+            with self.subTest(ordered=ordered):
+                self.chat("claude", ro="1", models={"RA_REVIEW_MODEL": "test", "RA_REPLY_TEXTS": "1",
+                                                   "RA_ORDERED_ROUTE": ordered}, expected_rc=1,
+                          error="This account can't use review model test.")
+                self.chat("claude", ro="1", models={"RA_REVIEW_MODEL": "test", "RA_REPLY_TEXTS": "1",
+                                                   "RA_ORDERED_ROUTE": ordered, "TEST_CLAUDE_TERMINAL": json.dumps({
+                                                       "type": "result", "result": "ok", "is_error": False,
+                                                   })}, expected_rc=1)
 
 
 class RulesTextTest(unittest.TestCase):

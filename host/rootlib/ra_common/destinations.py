@@ -44,6 +44,7 @@ class Destination:
     alias: str | None = None
     name: str | None = None
     sandbox: str | None = None
+    review_model: str | None = None
 
     @property
     def label(self):
