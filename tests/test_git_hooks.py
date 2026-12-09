@@ -328,25 +328,30 @@ class AgentctlTest(unittest.TestCase):
             functions = agentctl_function("install_pre_push") + agentctl_function("ensure_git_hooks")
             script = r"""
 AGENT_HOME=$1 RA_ROOT=$2 GITHUB_REPOS_FILE="$1/repos" AGENT_USER=agent
-VAULT_REPO=Owner/Notes VAULT_PATH="$1/custom notes" VAULT_ENABLED=$3
+VAULT_REPO=$4 VAULT_PATH="$1/custom notes" VAULT_ENABLED=$3
 log() { echo "$*" >&2; }
 sudo() { shift 3; "$@"; }
+load_channel_switches() {
+  [ "$*" = apply-vault-policy ] || return 9
+  echo "$VAULT_REPO" > "$AGENT_HOME/retained"
+}
 """ + functions + "\nensure_git_hooks"
-            for enabled in ("true", "false"):
-                r = subprocess.run(["bash", "-eu", "-c", script, "_", d, str(ROOT / "host"), enabled],
-                                   capture_output=True, text=True, env=env)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(vault_hook.exists(), enabled == "false")
-                self.assertEqual((workspace / "notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
-            git(root / "custom notes", "remote", "set-url", "origin", "git@github.com:other/notes.git")
-            r = subprocess.run(["bash", "-eu", "-c", script, "_", d, str(ROOT / "host"), "true"],
-                               capture_output=True, text=True, env=env)
+            shell = ["bash", "-eu", "-c", script, "_", d, str(ROOT / "host")]
+            r = subprocess.run([*shell, "true", "Other/Notes"], capture_output=True, text=True, env=env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("clone of vault.repo", r.stderr)
             self.assertTrue(vault_hook.exists())
+            self.assertFalse((root / "retained").exists())
+            for enabled in ("true", "false"):
+                r = subprocess.run([*shell, enabled, "Owner/Notes"],
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((root / "retained").read_text(), "Owner/Notes\n")
+                self.assertEqual(vault_hook.exists(), enabled == "false")
+                self.assertEqual((workspace / "notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
             [log] = (root / "traces/turns").glob("*.jsonl")
             events = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual([e["outcome"] for e in events], ["ok", "ok", "error"])
+            self.assertEqual([e["outcome"] for e in events], ["error", "ok", "ok"])
             for event in events:
                 self.assertEqual((event["action"], event["trace_id"], event["meta"]),
                                  ("vault.hook.reconcile", "t_0123456789abcdef", {}))

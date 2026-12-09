@@ -145,7 +145,7 @@ def _vault_identity():
 
 
 def remember_vault(config):
-    """Save the applied identity before the installer or repo tools grant access."""
+    """Save the checked identity during install or before vault provisioning."""
     if "repo" not in config or _vault_identity() == _identity(config):
         return False
     _check_directory(VAULT_IDENTITY.parent)
@@ -172,6 +172,15 @@ def disconnected_vault():
     """Return the retained identity of a disconnected clone, if known."""
     config = vault(load())
     return config if not config["enabled"] and "repo" in config else None
+
+
+def matches_github_repo(url, repo):
+    """Match the GitHub SSH and HTTP URL forms used by managed clones."""
+    return re.fullmatch(
+        rf"(?:git@github\.com:|ssh://git@(?:ssh\.)?github\.com(?::\d+)?/|"
+        rf"https?://(?:[^/@]+@)?github\.com(?::\d+)?/){re.escape(repo)}(?:\.git)?/?",
+        url, re.I,
+    ) is not None
 
 
 def mcp_allowlist(policy):

@@ -51,7 +51,8 @@ def reconcile_readme(folder, vault):
     generated = re.compile(re.escape(notes).replace(re.escape("{VAULT_REPO}"), r"[\w.-]+")
                            .replace(re.escape("{VAULT_PATH}"), r"[^\n`]+"))
     desired = render_vault(notes, vault) if vault["enabled"] else fallback
-    current = path.read_bytes().decode("utf-8") if path.exists() else None
+    # Round-trip arbitrary bytes in the surrounding owner content.
+    current = path.read_bytes().decode("utf-8", errors="surrogateescape") if path.exists() else None
     paragraphs = (current if current is not None else template).split("\n\n")
     for i, paragraph in enumerate(paragraphs):
         if paragraph == fallback or generated.fullmatch(paragraph) or LEGACY_README_NOTES.fullmatch(paragraph):
@@ -60,10 +61,10 @@ def reconcile_readme(folder, vault):
     updated = "\n\n".join(paragraphs)
     if current == updated:
         return False
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as output:
+    with tempfile.NamedTemporaryFile(mode="wb", dir=folder, delete=False) as output:
         tmp = pathlib.Path(output.name)
         try:
-            output.write(updated)
+            output.write(updated.encode("utf-8", errors="surrogateescape"))
             output.flush()
             tmp.chmod(0o644 if current is None else stat.S_IMODE(path.stat().st_mode))
             tmp.replace(path)
@@ -79,13 +80,10 @@ def backup_uses_vault(backup, vault, switches):
         return True
     if not (backup / ".git").is_dir():
         return False
-    repo = re.escape(vault["repo"])
-    url = re.compile(rf"(?:git@github\.com:|ssh://git@github\.com/|https?://(?:[^/@]+@)?github\.com/)"
-                     rf"{repo}(?:\.git)?/?", re.I)
     for flags in ([], ["--push"]):
         result = subprocess.run(["git", "remote", "get-url", "--all", *flags, "origin"], cwd=backup,
                                 capture_output=True, text=True, check=False)
-        if any(url.fullmatch(remote) for remote in result.stdout.splitlines()):
+        if any(switches.matches_github_repo(remote, vault["repo"]) for remote in result.stdout.splitlines()):
             return True
     return False
 
