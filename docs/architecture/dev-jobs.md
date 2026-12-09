@@ -198,6 +198,19 @@ AGENTS.md / CLAUDE.md / README and follow (or, for the reviewer, check against) 
 such as remote-agent's deploy/restart notes for the PR description, live there ("Dev jobs on this repo" in
 remote-agent's AGENTS.md).
 
+**Token use.** Every step re-sends the session's earlier context, so anything read early is paid again on
+each later call. In 154 Codex dev/review sessions (measured 2026-12-08), tool output was ~46% file reads,
+~35% `git diff/show/log` and ~7% validate/tests; review round 1 found 168 major/blocker findings and rounds
+2-3 another 75, each fix round a new session that re-reads the context. So the dev rules ask for two
+things (no runner change; the reviewer still reviews the whole PR):
+- **Targeted reading:** locate first (`rg -n`, `git grep`, `git diff --stat`/`--name-only`), then read line
+  ranges and per-file diffs; whole files only when small or really needed; bounded output.
+- **Self-review before handoff:** before the final reply of the first dev turn and of each fix turn, the dev
+  agent reviews its full diff against the default branch with the reviewer's rules and the repo's review
+  policy, fixes blocker/major issues, reruns the tests and the full check, and says so in one Validation
+  line. Fix turns also check nearby code and the same class of bug elsewhere in the diff. Sync and check fix
+  turns skip it.
+
 **Deadline and salvage.** `JOB_TIMEOUT` (120 min) covers the whole job: the first dev turn and every
 review and fix round. A big change can need most of it (PR #49: dev 28 min, review/fix round 1 24 min,
 review 2 until minute 57). When a dev or fix turn hits the deadline, or the usage limit, `run_job` calls

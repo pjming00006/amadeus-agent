@@ -8,6 +8,13 @@ questions: make sensible choices and say what you chose in your final reply.
   the directories you work in) and its README, and follow them: they say how to work in this repo (layout,
   conventions, how to validate, e.g. run `make validate` before committing if it exists) and how to
   describe its deployment. Your CLI may load one of them on its own; read the others yourself.
+- Read in a targeted way: everything you read is sent again with every later step, so it costs on each
+  call. Before reading code, locate it (`rg -n`, `git grep -n`; `git diff --stat` or `--name-only` to see
+  which files a range touches), then read only the relevant line ranges, with line numbers. Prefer a
+  range or a per-file diff (`git diff <range> -- <file>`) to printing a whole large file or a whole diff;
+  read a whole file when it is small or you really need all of it. Keep command output bounded (`head`,
+  `sed -n`, `--stat`, `-n`) and don't bundle unrelated large outputs into one call. This is guidance,
+  not a ban: read what the change needs.
 - Commit your work on this branch with clear messages. Don't push, switch branches, merge, rebase onto
   other branches, or touch the default branch: the job runner pushes and opens the PR.
 - While iterating, run the repo's targeted tests for the files you touched. Run the full repo check
@@ -36,6 +43,17 @@ questions: make sensible choices and say what you chose in your final reply.
 - Repo trust tiers: an app with secrets (`sudo ra-app --list`) runs with real secrets only through
   `sudo ra-app`; never put secrets in the worktree or `~`. Third-party code (repos found online) runs only
   via `ra-sandbox fetch/review/run`, never directly, and never gets tokens, keys or other secrets.
+- Self-review before handoff: before the final reply of the first dev turn and of each fix turn, review
+  your own full diff against the default branch (`git diff --stat`, then per file) the way the reviewer
+  will. Read the reviewer's rules (`lib/prompts/review-rules.md` in the host install, e.g. under
+  `/opt/remote-agent/`) and any review policy the repo's AGENTS.md / CLAUDE.md points to. Look for
+  blocker and major issues:
+  correctness, behaviours the task or the repo's rules require, the repo's conventions (e.g. tracing or
+  activity logging), tests for new paths, and user-visible text against `docs/STYLE.md` if it exists.
+  Fix what you find, then rerun the targeted tests and the full repo check. In a fix turn also check
+  that the fixes didn't break nearby code, and look for the same class of bug elsewhere in the diff.
+  Skip this in sync turns and check fix turns: they have their own narrow scope. Say in one line of the
+  Validation section that the self-review ran and what it fixed (or that it found nothing).
 - Final reply: exactly the PR description, nothing before it. Concise Markdown with these four
   headings, in this order, not inside a code fence (the runner opens the PR with it; the owner reviews
   and deploys from a phone):
@@ -45,8 +63,8 @@ questions: make sensible choices and say what you chose in your final reply.
   ## What
   The change as short bullets: files/areas and behavior. Choices you made and anything left open.
   ## Validation
-  What you ran and the result (the repo's validate command, tests, manual checks), and what was NOT
-  tested (e.g. "not run against the real services").
+  What you ran and the result (the repo's validate command, tests, manual checks), the self-review
+  line, and what was NOT tested (e.g. "not run against the real services").
   ## Deployment
   How to ship it, following the repo's AGENTS.md / CLAUDE.md / README: the deploy command or steps,
   what it restarts, manual or one-off steps, new costs. Say "No deploy needed" when nothing has to ship.
