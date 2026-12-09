@@ -478,7 +478,8 @@ class CodexChatFlagsTest(unittest.TestCase):
         out = provider_call("codex", f"provider_chat '{session}'", "hello\nthere",
                             env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.work),
                                  "RA_ACCOUNT_DIR": str(self.tmp / ".codex"),
-                                 "RA_INSTRUCTIONS": env.get("instr", ""), "RA_READONLY": env.get("ro", "")})
+                                 "RA_INSTRUCTIONS": env.get("instr", ""), "RA_READONLY": env.get("ro", ""),
+                                 "RA_CODEX_SANDBOX": env.get("sandbox", "")})
         return out, (self.tmp / "args").read_text().splitlines(), (self.tmp / "stdin").read_text()
 
     def test_new_chat_default_sandbox_and_instructions(self):
@@ -501,8 +502,9 @@ class CodexChatFlagsTest(unittest.TestCase):
         self.assertIn(RULE, (self.tmp / ".codex/rules/remote-agent.rules").read_text())
 
     def test_resume_readonly_and_settings(self):
-        _, args, _ = self.chat(session="t-old", ro="1")
+        _, args, _ = self.chat(session="t-old", ro="1", sandbox="danger-full-access")
         self.assertEqual(args[-3:], ["resume", "t-old", "-"])
+        self.assertEqual(args.count("--sandbox"), 1)
         self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
         self.assertFalse(any("network_access" in a for a in args))
         self.assertLess(args.index("--ignore-rules"), args.index("resume"))  # reviewers: no sudo rule
@@ -510,6 +512,16 @@ class CodexChatFlagsTest(unittest.TestCase):
         self.assertEqual(args[args.index("--sandbox") + 1], "danger-full-access")
         self.assertEqual(args[args.index("-m") + 1], "gpt-x")
         self.assertFalse(any("network_access" in a for a in args))
+
+    def test_profile_sandbox_overrides_legacy_on_new_and_resumed_turns(self):
+        for session in ("", "t-old"):
+            with self.subTest(session=session):
+                _, args, _ = self.chat(session=session, sandbox="danger-full-access",
+                                       settings={"codex_chat_sandbox": "workspace-write"})
+                self.assertEqual(args[args.index("--sandbox") + 1], "danger-full-access")
+                self.assertNotIn("--add-dir", args)
+                if session:
+                    self.assertLess(args.index("--sandbox"), args.index("resume"))
 
 
 class BridgeFallbackTest(unittest.TestCase):

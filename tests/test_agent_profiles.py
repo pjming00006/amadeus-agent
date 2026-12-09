@@ -141,7 +141,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
         saved = self.rt.load_profiles()
         self.assertEqual(saved[id_].name, "new-name")
         self.assertNotIn(Ref(id_), agent_profiles.registry(saved, destinations))
-        self.assertIn(id_, named_profiles.route_status(saved, state)[-1])
+        self.assertIn(id_, named_profiles.route_status(saved, state, named_profiles.registry(saved))[-1])
         self.assertEqual(state["rules"]["task"]["ref"], id_)
         with self.assertRaises(Refused):
             named_profiles.launch_args(saved, replace(PRO, ref=Ref(id_)))
@@ -241,6 +241,64 @@ class AgentProfilesTest(routing.RaRoutesBase):
                 self.assertEqual(self.run_it("profiles", "propose", "create", source, "test", "--model", model)[0], 3)
             probe.assert_not_called()
         self.assertEqual(self.shown, [])
+
+    def test_sandbox_change_waits_for_owner_approval_and_can_be_cleared(self):
+        with mock.patch.object(self.rt, "probe_profile_model", return_value="checked"):
+            id_ = self.set_profile("create", "codex-alt", "work-dev", "--review-model", "gpt-review")
+        args = ("profiles", "propose", "sandbox", "work-dev", "danger-full-access")
+        with mock.patch.object(self.rt, "profile_host_settings", return_value={"codex_chat_sandbox": "read-only"}):
+            self.assertEqual(self.run_it(*args)[0], 0)
+            self.assertIn("Sandbox: read-only (default)", self.shown[-1]["text"])
+            self.assertIn("Sandbox: danger-full-access", self.shown[-1]["text"])
+            self.assertIn("Review model: gpt-review", self.shown[-1]["text"])
+            self.assertIsNone(self.rt.load_profiles()[id_].sandbox)
+            [tap] = self.tap()
+            self.assertEqual(self.apply(tap["routes_approval"])[0], 0)
+            profiles = self.rt.load_profiles()
+            dest = named_profiles.resolve_pin(id_, profiles)
+            self.assertEqual(dest.sandbox, "danger-full-access")
+            self.assertEqual(dest.review_model, "gpt-review")
+            self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access", self.run_it("profiles")[1])
+            self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access",
+                          named_profiles.route_status(profiles, self.rt.load_rules(), named_profiles.registry(profiles)))
+            self.set_profile("sandbox", id_, "--clear")
+            cleared = self.rt.load_profiles()[id_]
+            self.assertIsNone(cleared.sandbox)
+            self.assertEqual(cleared.review_model, "gpt-review")
+            self.assertIn(f"work-dev · {id_} · Sandbox: read-only", self.run_it("profiles")[1])
+
+    def test_clear_requires_fresh_preview_when_the_inherited_sandbox_changes(self):
+        profile_id = "codex-alt"
+        self.set_profile("sandbox", profile_id, "workspace-write")
+        settings = {"codex_chat_sandbox": "workspace-write"}
+        with mock.patch.object(self.rt, "profile_host_settings", return_value=settings):
+            self.assertEqual(self.run_it("profiles", "propose", "sandbox", profile_id, "--clear")[0], 0)
+            self.assertIn("New: codex-alt · Sandbox: workspace-write (default)", self.shown[-1]["text"])
+            [tap] = self.tap()
+            settings["codex_chat_sandbox"] = "danger-full-access"
+            code, result = self.apply(tap["routes_approval"])
+            self.assertEqual(code, 3)
+            self.assertIn("Ask for a new preview.", result["text"])
+            self.assertEqual(self.rt.load_profiles()[profile_id].sandbox, "workspace-write")
+            self.set_profile("sandbox", profile_id, "--clear")
+            self.assertIn("New: codex-alt · Sandbox: danger-full-access (default)", self.shown[-1]["text"])
+            self.assertIsNone(self.rt.load_profiles()[profile_id].sandbox)
+
+    def test_custom_and_builtin_sandbox_validation(self):
+        for source, level in (("claude-alt", "danger-full-access"), ("codex-alt", "read-only"),
+                              ("deepseek-pro", "--help")):
+            self.assertEqual(self.run_it("profiles", "propose", "sandbox", source, level)[0], 3)
+        self.assertEqual(self.shown, [])
+        self.set_profile("sandbox", "deepseek-pro", "workspace-write")
+        profiles = self.rt.load_profiles()
+        self.assertEqual(named_profiles.resolve_pin("deepseek-pro", profiles).sandbox, "workspace-write")
+        profile = agent_profiles.new_profile("dev", destinations.BUILTINS[Ref("codex-alt")], {}, {})
+        legacy = profile.record()
+        self.assertNotIn("sandbox", legacy)
+        self.assertEqual(agent_profiles.decode(legacy, dict), profile)
+        for agent, sandbox in (("claude", "workspace-write"), ("codex", "read-only"), ("codex", None), ("codex", [])):
+            with self.subTest(agent=agent, sandbox=sandbox), self.assertRaises(ValueError):
+                agent_profiles.decode(dict(legacy, agent=agent, sandbox=sandbox), dict)
 
     def test_review_model_probes_the_same_login_at_proposal_only(self):
         with mock.patch.object(self.rt, "probe_profile_model", return_value="checked") as probe:

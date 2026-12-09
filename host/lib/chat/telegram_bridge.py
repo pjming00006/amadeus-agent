@@ -201,7 +201,7 @@ def with_now(text, chat_id=None):
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
               task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False,
-              replay_check=None):
+              replay_check=None, sandbox=None):
     """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace."""
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
@@ -210,6 +210,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
+    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None))
+    trace["sandbox"] = sandbox
     started = time.monotonic()
     trace.pop("execution", None)
     if task_kind == "task" or destination is not None:
@@ -220,6 +222,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     else:
         model = chat_selection.model_env(agent, model)
     launch = {"execution": trace["execution"]} if "execution" in trace else {}
+    if sandbox:
+        launch["sandbox"] = sandbox
     if ordered:
         launch["ordered"] = True
         if replay_check is not None:
@@ -241,7 +245,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None, execution=None, ordered=False, replay_check=None):
+               model=None, execution=None, ordered=False, replay_check=None, sandbox=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
     if unattended and turn and turn.aborted:
@@ -249,6 +253,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
+                 RA_CODEX_SANDBOX=sandbox,
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)

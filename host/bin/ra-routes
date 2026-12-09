@@ -113,6 +113,7 @@ SECRETS_DIR = "/srv/agent/secrets"
 STATE_DIR = os.path.join(SECRETS_DIR, "routes")
 KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
 ENV_FILE = "/etc/remote-agent/env"
+CONFIG_FILE = "/etc/remote-agent/config.json"
 PROVIDERS_DIR = "/opt/remote-agent/providers"  # the deployed bundle (root-owned)
 ROUTES_DIR = routes.ROUTES_DIR
 ROUTES_FILE = routes.ROUTES_FILE
@@ -132,6 +133,7 @@ USAGE = ("usage: ra-routes list | propose KIND PROFILE [down|top|none] | propose
          f"profiles [propose …] (KIND: {', '.join(routes.KINDS)})")
 PROFILE_USAGE = ("usage: ra-routes profiles [propose create PROFILE NAME [SETTINGS_JSON] [--model MODEL] "
                  "[--review-model MODEL] | propose model PROFILE MODEL|--clear | propose review-model PROFILE MODEL|--clear | "
+                 "propose sandbox PROFILE LEVEL|--clear | "
                  "references ID | propose rename PROFILE NAME | propose settings PROFILE SETTINGS_JSON | propose retire PROFILE]")
 # The audit-log events that become activity (activity.from_audit): None for action = the line's own "action"
 # (set / reset).
@@ -372,8 +374,17 @@ def load_profiles():
     return agent_profiles.load(ROUTES_DIR, lambda value: profile_settings().validate(value), owner=os.geteuid())
 
 
-def profile_card(p):
-    return agent_profiles.describe(p, profile_settings().summary)
+def profile_host_settings():
+    try:
+        config = json.loads(files.read_private(CONFIG_FILE, limit=256 * 1024, exact_owner=0))
+    except (OSError, ValueError, Failed):
+        return {}
+    settings = config.get("settings") if isinstance(config, dict) else None
+    return settings if isinstance(settings, dict) else {}
+
+
+def profile_card(p, settings):
+    return agent_profiles.describe(p, profile_settings().summary, settings)
 
 
 def saved_profile_references(id_):
@@ -426,9 +437,11 @@ def profile_list():
     trace("routes.profiles.list")
     profiles = load_profiles()
     state = load_rules()
+    settings = profile_host_settings()
     lines = ["🤖 Profiles"]
     for dest in routing_registry().values():
-        lines.append(f"{dest.label} · {dest.ref.id}" if dest.label != dest.ref.id else dest.ref.id)
+        label = f"{dest.label} · {dest.ref.id}" if dest.label != dest.ref.id else dest.ref.id
+        lines.append(label + agent_profiles.sandbox_label(dest.agent, dest.sandbox, settings))
     for profile in profiles.values():
         if profile.retired:
             lines.append(f"{profile.name} · {profile.id} · Retired")
@@ -492,6 +505,9 @@ def profile_change(op, args, model=None, review_model=None):
         else:
             if op == "rename":
                 changes = {"name": agent_profiles.validate_name(args[1], profiles, id_)}
+            elif op == "sandbox":
+                value = None if args[1] == "--clear" else args[1]
+                changes = {"sandbox": agent_profiles.validate_sandbox(target.agent, value)}
             else:
                 if not agent_profiles.PROFILE_ID.fullmatch(id_):
                     raise Refused("Built-in profiles support renaming. Create a profile to set execution defaults.")
@@ -508,9 +524,13 @@ def profile_change(op, args, model=None, review_model=None):
         raise Refused(str(e)) from None
     refs = retirement_references(after.id) if after.retired else []
     source = {"profile_source": f"{target.label} · {id_}" if target.label != id_ else id_} if op == "create" else {}
+    settings = profile_host_settings()
+    inherited_sandbox = agent_profiles.effective_sandbox(after.agent, None, settings) if after.sandbox is None else None
     return {**source, "profile_id": after.id, "profile_before": before.record() if before else None,
-            "profile_after": after.record(), "profile_was": profile_card(baseline) if baseline else "No profile",
-            "profile_new": "Retired" if after.retired else profile_card(after),
+            "profile_after": after.record(),
+            "profile_was": profile_card(baseline, settings) if baseline else "No profile",
+            "profile_new": "Retired" if after.retired else profile_card(after, settings),
+            "profile_inherited_sandbox": inherited_sandbox,
             "profile_refs": refs[:12], "profile_ref_count": len(refs),
             "profile_ref_hash": approval.request_hash(refs)}
 
@@ -560,6 +580,11 @@ def apply_profile_tap(meta, token):
     before = meta["profile_before"]
     before = agent_profiles.decode(before, preferences.validate) if before else None
     after = agent_profiles.decode(meta["profile_after"], preferences.validate)
+    settings = profile_host_settings()
+    if not after.retired and after.sandbox is None:
+        inherited_sandbox = agent_profiles.effective_sandbox(after.agent, None, settings)
+        if inherited_sandbox != meta.get("profile_inherited_sandbox"):
+            raise Refused("The default sandbox changed after this proposal. Ask for a new preview.")
     try:
         profiles = agent_profiles.apply_edit(load_profiles(), before, after)
     except ValueError as e:
@@ -577,7 +602,7 @@ def apply_profile_tap(meta, token):
     if after.retired:
         return "\n".join([f"✅ Profile retired\nProfile: {profile_id}",
                           *reference_summary(profile_id, len(refs), refs[:12])])
-    return f"✅ Profile saved\nProfile: {profile_id} · {profile_card(after)}"
+    return f"✅ Profile saved\nProfile: {profile_id} · {profile_card(after, settings)}"
 
 def proposal_refusal():
     """Refused when the caller is part of a turn started by untrusted input (root's turn record) or detached."""
@@ -933,7 +958,8 @@ def run(argv, stdin=None):
             refs = retirement_references(id_)
             print("\n".join([f"Profile: {id_}", f"References: {len(refs)}", *refs]))
             return 0
-        counts = {"create": (2, 3), "rename": (2,), "model": (2,), "review-model": (2,), "settings": (2,), "retire": (1,)}
+        counts = {"create": (2, 3), "rename": (2,), "model": (2,), "review-model": (2,), "sandbox": (2,),
+                  "settings": (2,), "retire": (1,)}
         words, pins = args[2:], {}
         if args[:2] == ["propose", "create"]:
             while len(words) >= 4 and words[-2] in ("--model", "--review-model"):

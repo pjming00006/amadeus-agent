@@ -63,11 +63,13 @@ Codex's `provider_chat` is `codex exec --json --skip-git-repo-check -C DIR --san
 developer_instructions=…] [resume ID] -`. It reads the JSONL events: `thread.started` (session id), the
 last `agent_message` item (reply), `turn.completed` (success) or `turn.failed` / top-level `error`
 (failure). `error` *items* are non-fatal warnings (e.g. "Code Mode is unavailable") and are ignored.
-Chats run in the `workspace-write` sandbox with network access on (setting `codex_chat_sandbox`); dev-job
-reviewers get `read-only`. `RA_INSTRUCTIONS` goes in as `developer_instructions` (codex has no
+Codex, DeepSeek and local turns use their [profile's sandbox level](../setup/agent-profiles.md#sandbox).
+By default, they inherit the provider's deprecated `*_chat_sandbox` setting if present, or use
+`workspace-write` with network access. Dev-job reviewers and all `RA_READONLY=1` turns use
+`--sandbox read-only --ignore-rules`. `RA_INSTRUCTIONS` goes in as `developer_instructions` (codex has no
 `--append-system-prompt`).
 
-**Codex sandbox (bubblewrap + AppArmor).** Codex runs every shell command inside `bwrap` (the
+**Codex sandbox (bubblewrap + AppArmor).** Codex uses `bwrap` to sandbox shell commands (the
 `bubblewrap` package; codex looks for it on `PATH` or as `codex-resources/bwrap` next to its binary).
 Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`, so a plain `bwrap` fails with
 "setting up uid map: Permission denied". `agentctl install` therefore installs `bubblewrap` and, while
@@ -75,6 +77,10 @@ the restriction is on, `/etc/apparmor.d/bwrap`: an unconfined profile for `/usr/
 `userns`, the same shape as Ubuntu's own `chrome`/`linux-sandbox` profiles (the sysctl stays on for
 everything else). `agentctl status` runs `provider_check`, which for codex is
 `codex sandbox -c sandbox_mode="workspace-write" -- true` as the agent user.
+The check still runs with full-access profiles because reviewers and `ra-sandbox` still use bubblewrap.
+
+`danger-full-access` turns off Codex's sandbox. Commands run as the host's agent user, with the
+host's usual sudo permissions and owner approvals.
 
 What `workspace-write` allows (from Codex's sandbox rules; re-check after codex upgrades):
 
@@ -100,12 +106,10 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
   own check and root's `ra-turn sign`). Read-only runs (`--ignore-rules`) get none of this.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
-- **Dev jobs using a Codex profile** (`-C` = the job's git worktree): the worktree's gitdir is protected and
+- **Dev jobs using `workspace-write`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
   the clone's common `.git` (objects, refs) lies outside the writable roots, so `git commit` and `git fetch`
-  fail; reading (`git diff/log/status`) works. The default dev agent is `agent_provider` (claude), so this only bites using a Codex profile. Options, none enabled by default: run codex dev jobs with
-  `danger-full-access` (a separate setting such as `codex_dev_sandbox`, so chats keep `workspace-write`),
-  or add the clone's common `.git` with `-c sandbox_workspace_write.writable_roots=[...]` (unverified: the
-  worktree's own gitdir, with the index and HEAD, may still be bound read-only).
+  fail. Reading (`git diff/log/status`) works. A dev turn on a `danger-full-access` profile can write to
+  the gitdir with the agent user's normal permissions.
 
 **Secondary providers.** `agent_settings.chat_fallback = "codex"` (comma-separated) lists providers that
 `agentctl install` installs too (`provider_install` as the agent user) and `agentctl status` reports on.

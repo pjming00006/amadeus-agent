@@ -737,7 +737,7 @@ class DevJobAccountTest(TempHome):
                         job, _ = self.start_plain()
                         selected = self.launch(job)
                     readiness = "ready" if expected == "local" else "⚠️ login or gateway isn't ready"
-                    self.assertIn(f"New dev jobs: local · rank 1 · Fallback: down · {readiness}",
+                    self.assertIn(f"New dev jobs: local · rank 1 · Sandbox: workspace-write · Fallback: down · {readiness}",
                                   tg.texts()[-1].splitlines())
                     self.assertEqual(selected, "local" if expected == "local" else "codex-main")
                     if expected == "codex":

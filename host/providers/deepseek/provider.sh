@@ -11,7 +11,7 @@
 #   deepseek_model_alias           deepseek-flash (default) or deepseek-pro; anything else -> fallback. The
 #                                  default for /new deepseek and unqualified background routes. An exact
 #                                  conversation or background route passes RA_MODEL per attempt.
-#   deepseek_chat_sandbox          like codex_chat_sandbox (default workspace-write)
+#   deepseek_chat_sandbox          deprecated default for profiles with no sandbox setting
 #   deepseek_turn_timeout_minutes  a longer turn is stopped and falls back (default 15)
 #   deepseek_mcp_servers           which MCP servers to register (providers/deepseek/mcp.py; default all)
 #   deepseek_prompt_profile        full (default) | lean (lib/prompt_profile.py)

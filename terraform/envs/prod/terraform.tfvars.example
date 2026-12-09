@@ -31,18 +31,19 @@ agent_provider = "claude"
 #   tool_trace      = on (default) | off: one trace event per tool call (Claude hooks, Codex's event
 #                     stream) in /srv/agent/traces/tools/ (README: "Reading traces")
 # For codex (as a chat agent):
-#   codex_chat_sandbox = read-only | workspace-write (default, with network) | danger-full-access
+#   codex_chat_sandbox = deprecated profile default (docs/setup/agent-profiles.md#sandbox)
 #   codex_model        = optional model override
 #   codex_review_model = optional dev-job reviewer model (default: the dev model)
 # For local (Codex on the model gateway, needs model_gateway = "on"; docs/architecture/local-provider.md):
 #   local_model_alias  = gateway alias: local-qwen (default) | luna
-#   local_chat_sandbox = like codex_chat_sandbox (default workspace-write)
+#   local_chat_sandbox = deprecated profile default
 #   local_turn_timeout_minutes = a longer turn stops and falls back to chat_fallback (default "15")
 #   local_wake_timeout_minutes = wait this long for the GPU box (default "10")
 # For deepseek (the same harness on DeepSeek's API, needs model_gateway = "on";
 # docs/architecture/deepseek-provider.md):
 #   deepseek_model_alias = deepseek-flash (default) | deepseek-pro
-#   deepseek_chat_sandbox, deepseek_turn_timeout_minutes = as for local
+#   deepseek_chat_sandbox = deprecated profile default
+#   deepseek_turn_timeout_minutes = as for local
 #   gpu_idle_stop_minutes = the GPU box's IDLE_STOP_MINUTES, for the Telegram heads-up max(1, n/5) min before it
 #                     stops itself (default "10", the box's default; "0" = no heads-up)
 agent_settings = {

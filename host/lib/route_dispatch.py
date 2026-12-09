@@ -66,11 +66,14 @@ class Step:
     def __init__(self, record, sel, position, reasons):
         self._record, self._sel, self.position, self.reasons = record, sel, position, reasons
         self.was_started = False
+        self.trace_meta = {}
 
-    def started(self):
+    def started(self, **meta):
+        """Record launch metadata on the started event and the outcome for this attempt."""
         if not self.was_started:
             self.was_started = True
-            self._record(self._sel, "started", None)
+            self.trace_meta = meta
+            self._record(self._sel, "started", None, self.trace_meta)
 
 
 def dispatch(candidates, run, *, trace_id, check, tool="bridge", meta=None, positions=True, offer=False,
@@ -84,9 +87,9 @@ def dispatch(candidates, run, *, trace_id, check, tool="bridge", meta=None, posi
     meta = dict(meta or {})
     reasons = []
 
-    def record(sel, outcome, reason, position):
+    def record(sel, outcome, reason, position, attempt_meta=None):
         extra = {"position": position} if positions else {}
-        job_routes.record(sel, outcome, reason, trace_id, tool, **meta, **extra)
+        job_routes.record(sel, outcome, reason, trace_id, tool, **(meta | extra | (attempt_meta or {})))
 
     advanced, last = False, None
     for index, sel in enumerate(candidates):
@@ -99,19 +102,19 @@ def dispatch(candidates, run, *, trace_id, check, tool="bridge", meta=None, posi
             continue
         if offer and index > 0:
             return Result(reasons=reasons, attempt=last, advanced=True, next=sel, next_index=index)
-        step = Step(lambda s, o, r: record(s, o, r, position), sel, position, reasons)
+        step = Step(lambda s, o, r, fields: record(s, o, r, position, fields), sel, position, reasons)
         attempt = run(sel, prepared, step)
         if attempt.stop:
             if attempt.outcome is not None:
-                record(sel, attempt.outcome, attempt.reason, position)
+                record(sel, attempt.outcome, attempt.reason, position, step.trace_meta)
             return Result(sel, attempt.value, reasons if attempt.reasons is None else attempt.reasons, attempt)
         if attempt.retry in SAFE_RETRY_REASONS:
-            record(sel, "retry", attempt.retry, position)
+            record(sel, "retry", attempt.retry, position, step.trace_meta)
             if attempt.note:
                 reasons.append(attempt.note)
             advanced, last = True, attempt
             continue
-        record(sel, attempt.outcome, attempt.reason, position)
+        record(sel, attempt.outcome, attempt.reason, position, step.trace_meta)
         return Result(sel, attempt.value, reasons, attempt)
     if report_exhausted and candidates:
         tracing.write_action(tool, "route.exhausted", "refused", "no_eligible_candidate", trace_id,
