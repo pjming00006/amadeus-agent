@@ -126,15 +126,15 @@ class CommitTurnTest(unittest.TestCase):
         self.assertEqual((state, self.saved, turn.committed), ({}, [], False))
 
     def test_commit(self):
-        turn, state = tb.Turn("1"), {"1": {"agent": "codex", "account": "main", "session": None}}
+        turn, state = tb.Turn("1"), {"1": {"profile_id": "codex-alt", "session": None}}
         self.assertTrue(tb.commit_turn(state, "1", turn, "codex", "alt", "s2", "turn",
                                        lambda chat: chat.update(seen=True)))
         self.assertTrue(turn.committed)
-        self.assertEqual(state["1"], {"agent": "codex", "account": "alt", "session": "s2", "seen": True})
+        self.assertEqual(state["1"], {"profile_id": "codex-alt", "session": "s2", "seen": True})
         self.assertEqual(len(self.saved), 1)
-        # No conversation ID (the agent failed): session and account stay as they were.
+        # No conversation ID (the agent failed): session and profile stay as they were.
         tb.commit_turn(state, "1", tb.Turn("1"), "codex", "main", None, "turn", lambda chat: None)
-        self.assertEqual((state["1"]["session"], state["1"]["account"]), ("s2", "alt"))
+        self.assertEqual((state["1"]["session"], state["1"]["profile_id"]), ("s2", "codex-alt"))
 
     def test_add_pending_wakes_the_worker(self):
         bridge = tb.Bridge(types.SimpleNamespace(), None, "q", set(), {})

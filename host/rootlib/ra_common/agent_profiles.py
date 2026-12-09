@@ -7,7 +7,7 @@ import re
 import secrets
 
 from ra_common import Failed, Refused, files, routes
-from ra_common.destinations import chat_models
+from ra_common.destinations import BUILTINS, ID, Ref, chat_models
 from ra_common.text import hidden_char
 
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
@@ -32,11 +32,16 @@ class Profile:
     retired: bool = False
 
 
-def validate_name(value):
-    if not isinstance(value, str) or not 0 < len(value) <= 60 or value != value.strip() or any(
-        hidden_char(c) for c in value
-    ):
-        raise ValueError("Use a visible profile name of 1 to 60 characters on one line.")
+def validate_name(value, profiles, id_=None):
+    if not isinstance(value, str) or not ID.fullmatch(value.lower()) or not value.isascii():
+        raise ValueError("Use 1 to 32 letters, digits, hyphens or underscores, starting with a letter.")
+    name = value.casefold()
+    reserved = {ref.id for ref in BUILTINS} | set(LOCAL_DESTINATION_IDS.values())
+    if ((name != id_ and (name in reserved or PROFILE_ID.fullmatch(name)))
+            or name == "empty"):
+        raise ValueError("That profile name is reserved. Choose another name.")
+    if any(not p.retired and p.id != id_ and p.name.casefold() == name for p in profiles.values()):
+        raise ValueError("That profile name is already in use.")
     return value
 
 
@@ -76,6 +81,8 @@ def apply_edit(profiles, before, after):
         raise Refused("The profile changed after this proposal. Ask for a new preview.")
     if current is None and len(profiles) >= MAX_PROFILES:
         raise Refused("The profile registry has reached its limit.")
+    if not after.retired and (before is None or before.name != after.name):
+        validate_name(after.name, profiles, after.id)
     return profiles | {after.id: after}
 
 
@@ -83,14 +90,19 @@ def decode(record, validate_preferences):
     if not isinstance(record, dict) or record.keys() != Profile.__dataclass_fields__.keys():
         raise ValueError("Invalid profile record.")
     p = Profile(**record)
-    if (not isinstance(p.id, str) or not PROFILE_ID.fullmatch(p.id)
+    if (not isinstance(p.id, str) or not (PROFILE_ID.fullmatch(p.id) or Ref(p.id) in BUILTINS
+                                                    or p.id in LOCAL_DESTINATION_IDS.values())
             or not isinstance(p.agent, str) or not routes.AGENT.fullmatch(p.agent)
             or p.account not in (None, *routes.ACCOUNTS)
             or (p.alias is not None and (not isinstance(p.alias, str) or not ALIAS.fullmatch(p.alias)))
             or type(p.revision) is not int or p.revision < 1
             or type(p.retired) is not bool):
         raise ValueError("Invalid profile record.")
-    validate_name(p.name)
+    # Older catalogs allowed display names with spaces and duplicate names.
+    if not isinstance(p.name, str) or not 0 < len(p.name) <= 60 or p.name != p.name.strip() or any(
+        hidden_char(c) for c in p.name
+    ):
+        raise ValueError("Invalid profile name.")
     return replace(p, defaults=validate_defaults(p.defaults, validate_preferences))
 
 
@@ -124,29 +136,29 @@ def save(directory, profiles):
 
 def builtins(destinations, local_provider):
     """Extend the shared catalog with the local adapter's declared exact aliases."""
-    result = dict(destinations.BUILTINS)
+    result = {ref: replace(dest, name=ref.id) for ref, dest in destinations.BUILTINS.items()}
     for model, alias in chat_models(local_provider).items():
         if model in LOCAL_DESTINATION_IDS:
             ref = destinations.Ref(LOCAL_DESTINATION_IDS[model])
-            result.setdefault(ref, destinations.Destination(ref, "local", None, alias, f"local · {alias}"))
+            result.setdefault(ref, destinations.Destination(ref, "local", None, alias, ref.id))
     return result
 
 
 def registry(profiles, destinations, local_provider=None):
     """Extend the routing registry without changing built-in tuple matching."""
     result = builtins(destinations, local_provider)
-    for profile in profiles.values():
-        if not profile.retired:
-            ref = destinations.Ref(profile.id)
-            result[ref] = destinations.Destination(ref, profile.agent, profile.account, profile.alias, profile.name)
+    for p in profiles.values():
+        ref = destinations.Ref(p.id)
+        if ref in result:
+            result[ref] = replace(result[ref], name=p.name)
+        elif not p.retired and PROFILE_ID.fullmatch(p.id):
+            result[ref] = destinations.Destination(ref, p.agent, p.account, p.alias, p.name)
     return result
 
 
 def resolve_name(registry, value, *, missing_ok=False):
     """Resolve a stable ID first, then an unambiguous profile name."""
-    from ra_common.destinations import Ref
-
-    if target := registry.get(Ref(value)):
+    if target := registry.get(Ref(value.lower())):
         return target
     matches = [dest for dest in registry.values() if dest.label.casefold() == value.casefold()]
     if len(matches) == 1:
@@ -166,6 +178,4 @@ def route_references(state, id_):
 
 
 def describe(profile, summarize_defaults):
-    binding = f" ({profile.account})" if profile.account else ""
-    alias = f" · {profile.alias}" if profile.alias else ""
-    return f"{profile.name} · {profile.agent}{binding}{alias} · {summarize_defaults(profile.defaults)}"
+    return f"{profile.name} · {summarize_defaults(profile.defaults)}"

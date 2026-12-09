@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
         self.chat = self.chat_with()
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None, images=(), conv_id=None, model=None):
+                   task_kind=None, images=(), conv_id=None, model=None, **options):
         self.calls.append({"session": session, "text": text, "task_kind": task_kind, "conv_id": conv_id,
                            "trace": dict(trace or {})})
         if getattr(self, "during", None):  # something that happens while this turn runs

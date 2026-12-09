@@ -113,7 +113,8 @@ def from_rule(rule, root=None, registry=None):
     # An unqualified legacy DeepSeek default still follows the host's alias setting.
     from chat import chat_selection
     agent = rule["agent"]
-    return destination(agent, rule["account"], chat_selection.default_model(agent, root or RA_ROOT), root)
+    dest = destination(agent, rule["account"], chat_selection.default_model(agent, root or RA_ROOT), root)
+    return (registry or {}).get(dest.ref, dest)
 
 
 def make_selection(kind, dest, asrc, csrc, rule=None, ordered=False, ref=None, blocked=None, root=None):
@@ -174,7 +175,7 @@ def chain_candidates(ids):
 
 
 def chat_mode(state):
-    return state["rules"].get(destinations.CHAT, {}).get("mode", "down")
+    return state.get("rules", {}).get(destinations.CHAT, {}).get("mode", "down")
 
 
 def chat_candidates(ids, registry, mode):
@@ -303,8 +304,7 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
         mode = (state["rules"].get(kind) or {}).get("mode", "down")
         out.append(f"{LABELS[kind]}: {sel.label()}{rank} · Fallback: {mode} · " +
                    (f"⚠️ {why}" if why else "ready"))
-    chat_fallback = routes.chat_fallback_text(state)
-    out.append(f"{LABELS[destinations.CHAT]}: selected conversation · Fallback: {chat_fallback}")
+    out.append(f"{LABELS[destinations.CHAT]}: current profile · Fallback: {routes.chat_fallback_text(state)}")
     out.append(f"Global chain: {routes.chain_text(chain, registry)}")
     for id_ in chain or ():
         dest = destinations.resolve(destinations.Ref(id_), registry)

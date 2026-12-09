@@ -36,6 +36,7 @@ import accounts  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 import job_routes  # same directory
+from chat import chat_selection
 import named_profiles
 from tracing import tracing
 from chat import chat_delivery, conversations, dev_chat, unattended_turn
@@ -250,7 +251,7 @@ def resume_problem(tg, state, lock, owner, resume, agents):
         return "conversation_gone", None
     if not conv.get("session"):
         return "no_session", None
-    agent, account = conv.get("agent"), conv.get("account") or accounts.DEFAULT
+    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.DEFAULT
     if agent not in agents or (resume.get("agent") and agent != resume["agent"]):
         return "agent_changed", None
     if account != resume.get("account"):
@@ -260,8 +261,8 @@ def resume_problem(tg, state, lock, owner, resume, agents):
 
 REASONS = {"not_owner_chat": "that chat isn't your private chat", "owner_not_in_chat": "you're not in that group",
            "no_state": "the chat state isn't available", "conversation_gone": "that conversation is gone",
-           "no_session": "that conversation has no session to resume", "agent_changed": "its agent changed",
-           "account_changed": "its account changed", "not_run": "the turn couldn't run there"}
+           "no_session": "that conversation has no session to resume", "agent_changed": "its profile is unavailable",
+           "account_changed": "its profile login changed", "not_run": "the turn couldn't run there"}
 
 
 def send_fallback(tg, owner, card, reason, what, trace_id=None, at="dispatch"):
@@ -523,16 +524,17 @@ def resume(tb, tg, agents, msg, state, lock):
     if why:
         log(f"correspondent reply {rid}: conversation {r['conv']} can't take it ({why}); fallback card")
         return send_fallback(tg, owner, peer["fallback"], why, what, trace["trace_id"])
-    agent, account, session, chat_id = conv["agent"], conv.get("account") or accounts.DEFAULT, conv["session"], r["chat"]
+    dest = chat_selection.current(conv)
+    if dest is None or conv.get("gateway_work"):
+        return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])
+    agent, account, session, chat_id = dest.agent, dest.account, conv["session"], r["chat"]
     try:
         options = named_profiles.launch_options(conv.get("profile_id"), agent)
     except ValueError:
         return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])
-    if options:
-        account = options["destination"].account
     text = prompt(msg["mail"])
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, owner, account=account, trace=trace,
-                                             task_kind="peer_mail", conv_id=r["conv"], model=conv.get("model"), **options)
+                                             task_kind="peer_mail", conv_id=r["conv"], model=dest.alias, **options)
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])

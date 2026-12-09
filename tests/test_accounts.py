@@ -270,34 +270,30 @@ class ChatSelectionTest(TempHome):
     AGENTS = ["claude", "codex"]
 
     def test_parse_new(self):
-        P = lambda t: cs.parse_new(t, self.AGENTS)  # noqa: E731
-        self.assertEqual(P("/new"), (None, None, ""))
-        self.assertEqual(P("/new codex work"), ("codex", "alt", ""))
-        self.assertEqual(P("/new Work CODEX hello there"), ("codex", "alt", "hello there"))
-        self.assertEqual(P("/new work"), (None, "alt", ""))
-        self.assertEqual(P("/new claude what's up"), ("claude", None, "what's up"))
-        self.assertEqual(P("/new work work stuff"), (None, "alt", "work stuff"), "each word kind once")
-        self.assertEqual(P("/new personal claude codex"), ("claude", "main", "codex"))
+        self.assertEqual(cs.parse_new("/new"), ("", ""))
+        self.assertEqual(cs.parse_new("/new PRO -- hello there"), ("PRO", "hello there"))
+        self.assertEqual(cs.parse_new("/new -- hello there"), ("", "hello there"))
 
-    def test_choose_keeps_what_is_not_named(self):
-        (self.home / ".claude-alt").mkdir()
-        with mock.patch.object(pathlib.Path, "home", lambda: self.home):
-            chat = {"agent": "claude", "account": "alt"}
-            self.assertEqual(cs.choose(chat, self.AGENTS, None, None, "claude"), ("claude", "alt"))
-            self.assertEqual(cs.choose(chat, self.AGENTS, None, "main", "claude"), ("claude", "main"))
-            self.assertEqual(cs.choose({}, self.AGENTS, None, "alt", "claude"), ("claude", "alt"))
-            with self.assertRaises(ValueError) as cm:  # no ~/.codex-alt
-                cs.choose(chat, self.AGENTS, "codex", None, "claude")
-            self.assertIn("sudo agentctl login codex --account alt", str(cm.exception))
-            self.assertEqual(cs.choose(chat, self.AGENTS, "codex", "main", "claude"), ("codex", "main"))
+    def test_pick_profile_by_name_and_keep_on_bare_new(self):
+        from ra_common import Refused, agent_profiles, destinations
+        builtins = cs.named_profiles.registry({})
+        profile = agent_profiles.new_profile("Quick", builtins[destinations.Ref("claude-main")], {}, {})
+        registry = cs.named_profiles.registry({profile.id: profile})
+        picked = cs.pick_new({}, self.AGENTS, "QUICK", "claude", registry)
+        self.assertEqual(picked.ref.id, profile.id)
+        self.assertEqual(cs.pick_new({"profile_id": picked.ref.id}, self.AGENTS, "", "codex", registry), picked)
+        with self.assertRaises(Refused):
+            cs.pick_new({}, self.AGENTS, "claude work", "claude", registry)
 
     def test_agent_report(self):
+        chat = {"agent": "claude", "account": "alt", "session": "s"}
         logins = {("claude", "main"), ("codex", "main"), ("claude", "alt")}
-        text = cs.agent_report({"agent": "claude", "account": "alt", "session": "s"}, self.AGENTS, ["codex"],
-                               {"claude": set(), "codex": set()}, lambda a, acct: (a, acct) in logins, "claude")
-        self.assertTrue(text.startswith("🤖 Agents\nAgent: claude (alt)\nConversation: ongoing\nFallback: codex"), text)
-        self.assertIn("claude: personal (logged in) · ▶ work (logged in)", text)
-        self.assertIn("codex: main (logged in) · alt (not logged in)", text)
+        with mock.patch.object(cs.job_routes, "load", return_value={"rules": {}, "chain": ["claude-alt", "codex-alt"]}):
+            text = cs.agent_report(chat, self.AGENTS, "claude", lambda a, acct: (a, acct) in logins)
+        self.assertIn("Profile: claude-alt\nID: claude-alt\nProvider: claude\nLogin: alt", text)
+        self.assertIn("Chat fallback (down): codex-alt", text)
+        self.assertIn("▶ claude-alt · Ready", text)
+        self.assertIn("codex-alt · Login unavailable", text)
 
     def test_account_command_is_gone(self):
         self.assertNotIn("account", tb.COMMANDS)
@@ -329,66 +325,44 @@ class BridgeAccountTest(TempHome):
         tb.handle(self.tg, {"42"}, self.state, {"chat_id": chat, "user_id": "42", "text": text})
 
     def new(self, text, chat=1):
-        return tb.new_conversation(self.state, str(chat), text, ["claude", "codex"])
+        _, registry = cs.catalog()
+        selector, rest = cs.parse_new(text)
+        target = cs.pick_new(self.state.get(str(chat)), ["claude", "codex"], selector, "claude", registry)
+        tb.new_conversation(self.state, str(chat), target.ref.id)
+        return target.agent, target.account, rest
 
     def test_two_chats_use_two_accounts_of_the_same_agent(self):
-        self.assertEqual(self.new("/new claude work", chat=2), ("claude", "alt", ""))
+        self.assertEqual(self.new("/new claude-alt", chat=2), ("claude", "alt", ""))
         self.say("one", chat=1)
         self.say("two", chat=2)
         self.say("three", chat=1)
         self.say("four", chat=2)
         self.assertEqual(self.calls, [("claude", None, "main"), ("claude", None, "alt"),
                                       ("claude", "claude-main-s", "main"), ("claude", "claude-alt-s", "alt")])
-        self.assertEqual(self.tg.texts()[-1], "[claude (alt)] hi from work")
+        self.assertEqual(self.tg.texts()[-1], "[claude-alt] hi from work")
         self.assertEqual(self.tg.texts()[-2], "hi from personal")
 
     def test_new_switches_account_and_keeps_it(self):
         self.say("personal secret")
-        self.assertEqual(self.new("/new work"), ("claude", "alt", ""))
+        self.assertEqual(self.new("/new claude-alt"), ("claude", "alt", ""))
         self.assertNotIn("history", self.state["1"])
         self.say("q")
         self.assertEqual(self.calls[-1], ("claude", None, "alt"), "a personal session isn't resumed on work")
-        self.assertEqual(self.new("/new codex"), ("codex", "alt", ""), "the account carries over")
-        self.assertEqual(self.new("/new claude personal"), ("claude", "main", ""))
+        self.assertEqual(self.new("/new codex-main"), ("codex", "main", ""), "each profile has its own binding")
+        self.assertEqual(self.new("/new claude-main"), ("claude", "main", ""))
 
     def test_new_refuses_an_account_that_is_not_set_up_and_changes_nothing(self):
         (self.home / ".codex-alt").rmdir()
         self.say("hi")
         before = json.loads(json.dumps(self.state))
         with self.assertRaises(ValueError):
-            self.new("/new codex work")
+            self.new("/new codex-alt")
         self.assertEqual(self.state, before)
 
     def test_old_chat_state_without_account_is_personal(self):
         self.state["1"] = {"agent": "claude", "session": "old"}
         self.say("hi")
         self.assertEqual(self.calls, [("claude", "old", "main")])
-
-    def test_handoff_keeps_the_account_and_history(self):
-        self.new("/new claude work")
-        self.say("work q")
-        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
-        tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
-        self.assertIn("last 2 messages", self.tg.texts()[-2])
-        self.assertEqual(self.calls[-1][::2], ("codex", "alt"))
-        self.assertEqual(self.state["1"]["account"], "alt")
-
-    def test_handoff_to_a_provider_without_the_account_drops_history(self):
-        self.new("/new claude work")
-        self.say("work secret")
-        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
-        real = accounts.accounts_of
-        with mock.patch.object(accounts, "accounts_of",
-                               lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root)):
-            tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
-        self.assertIn("last 0 messages", self.tg.texts()[-2])
-        self.assertEqual(self.calls[-1][::2], ("codex", "main"))
-
-    def test_fallback_offer_uses_the_chats_account(self):
-        seen = []
-        tb.logged_in = lambda agent, account="main": seen.append((agent, account)) or True
-        self.assertEqual(tb.pick_fallback("claude", ["claude", "codex"], "alt"), ("codex", "alt"))
-        self.assertEqual(seen, [("codex", "alt")])
 
     def routed(self, rules, logged_in=True):
         support.write_routes(rules)
@@ -419,7 +393,7 @@ class BridgeAccountTest(TempHome):
             self.run_tasks(task, agents=("claude", "codex", "deepseek"))
         self.assertEqual(called, [("claude", "alt", None, "followup"),
                                   ("deepseek", None, "deepseek-pro", "followup")])
-        self.assertIn("Ran on DeepSeek Pro", self.tg.texts()[-1])
+        self.assertIn("Ran on deepseek\\-pro", self.tg.texts()[-1])
         events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("task_id") == "f239"]
         self.assertEqual([(e["outcome"], e["meta"]["candidate"]) for e in events],
                          [("started", "claude-alt"), ("retry", "claude-alt"),
@@ -453,13 +427,13 @@ class BridgeAccountTest(TempHome):
         text = self.tg.texts()[-1]
         self.assertIn("❌ Not run", text)
         self.assertIn("Fallback is disabled.", text)
-        self.assertIn("codex (alt) hit its usage limit", text)
+        self.assertIn("codex-alt hit its usage limit", text)
 
     def test_routed_task_on_an_unavailable_agent_runs_nothing(self):
         self.routed({"task": {"ref": "codex-alt", "mode": "none"}})
         self.run_tasks({"id": "t1", "summary": "s", "agent": "auto", "account_source": "inherited"}, agents=("claude",))
         self.assertEqual(self.calls, [])
-        self.assertIn("Skipped codex (alt) · codex isn't available on this host", self.tg.texts()[-1])
+        self.assertIn("Skipped codex-alt · codex isn't available on this host", self.tg.texts()[-1])
         self.routed({"task": {"ref": "codex-alt", "mode": "none"}}, logged_in=False)
         self.run_tasks({"id": "t2", "summary": "s", "agent": "auto", "account_source": "inherited"})
         self.assertEqual(self.calls, [])
@@ -469,34 +443,6 @@ class BridgeAccountTest(TempHome):
         real = accounts.accounts_of
         return mock.patch.object(accounts, "accounts_of",
                                  lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
-
-    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, task_kind=None):
-        self.calls.append((agent, session, account))
-        if agent == "claude":
-            return None, "", {"resets": "5pm"}
-        return f"{agent}-s", f"hi from {account}", None
-
-    def test_fallback_button_names_another_account(self):
-        tb.run_agent = self.limited_claude
-        offers = []
-        self.tg.send = lambda chat_id, text, reply_to=None, buttons=None: offers.append(buttons)
-        self.new("/new claude work")
-        with self.codex_personal_only():
-            self.say("q")
-        self.assertEqual(offers[-1][0], ("Continue with codex (main)", "chat:fallback:codex"))
-        self.say("q2")
-        self.assertEqual(offers[-1][0], ("Continue with codex", "chat:fallback:codex"))
-
-    def test_handoff_to_another_account_says_so_and_how_to_go_back(self):
-        self.new("/new claude work")
-        self.say("work secret")
-        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
-        with self.codex_personal_only():
-            tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
-        note = self.tg.texts()[-2]
-        self.assertIn("codex has no alt account, so this runs on personal", note)
-        self.assertIn("/new claude work switches back", note)
-        self.assertNotIn("work secret", self.calls[-1])
 
     def test_agent_tasks_profile_flags_and_no_chat_inheritance(self):
         tool = support.load_tool("agent-tasks")
@@ -541,12 +487,6 @@ class BridgeAccountTest(TempHome):
                                                  "--profile", "default"]), \
                     mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 tool.main()
-
-    def test_agent_report_shows_the_chats_account(self):
-        self.new("/new claude work")
-        text = tb.agent_report(self.state["1"], ["claude", "codex"], {"claude": set(), "codex": set()},
-                               checker=lambda a, acct: True)
-        self.assertTrue(text.startswith("🤖 Agents\nAgent: claude (alt)\nConversation: new\nFallback: codex"), text)
 
     def test_run_agent_env(self):
         seen = {}
@@ -671,7 +611,7 @@ class DevJobAccountTest(TempHome):
         return (agent, account) in self.logins
 
     def test_dev_pin_and_no_chat_inheritance(self):
-        pinned, _ = self.start_plain("--profile", "claude (main)")
+        pinned, _ = self.start_plain("--profile", "CLAUDE-MAIN")
         self.assertEqual((pinned["profile_id"], pinned["route_id"]), ("claude-main", "claude-main"))
         auto, _ = self.start_plain(env={"RA_ACCOUNT": "alt", "RA_AGENT": "codex"})
         self.assertEqual((auto["agent"], auto["account"]), ("claude", "main"))
@@ -698,7 +638,7 @@ class DevJobAccountTest(TempHome):
         job, said = self.start_plain()
         self.assertEqual(job["route_id"], "codex-alt")
         self.assertEqual(job["route_remaining"], ["claude-alt", "claude-main"])
-        self.assertIn("First profile: codex (alt)", said)
+        self.assertIn("First profile: codex-alt", said)
         job, _ = self.start_plain("--profile", "claude-main")
         self.assertEqual(job["profile_id"], "claude-main")
         self.assertEqual(job["route_remaining"], chain[:-1])
@@ -816,7 +756,7 @@ class DevJobAccountTest(TempHome):
             self.launch(job)
 
     def test_old_jobs_show_personal(self):
-        self.assertIn("Agent: claude (main)", dev_jobs.describe({"id": "abcdef", "status": "done",
+        self.assertIn("Selected profile: claude-main", dev_jobs.describe({"id": "abcdef", "status": "done",
                                                                      "agent": "claude", "task": "x"}, verbose=True))
 
     def test_agent_turn_uses_the_job_account(self):

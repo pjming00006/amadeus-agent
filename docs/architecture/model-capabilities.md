@@ -4,7 +4,7 @@ In Telegram, send `/agent` and tap **View Capabilities**. The card reads the cha
 selection at tap time. It shows the provider, optional login binding, model, and the settings the
 host can verify for a normal bridge turn.
 
-Run `agent-capabilities` on the host for the full JSON report. Pass a built-in ID to inspect one
+Run `agent-capabilities` on the host for the full JSON report. Pass a profile name or ID to inspect one
 destination:
 
 - `agent-capabilities claude-alt` shows Claude's Alt login binding. Claude selects the

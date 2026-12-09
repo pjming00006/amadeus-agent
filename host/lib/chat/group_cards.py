@@ -336,7 +336,9 @@ class GroupCards:
         todo_context = ([view, page, [oid for oid, _ in shown]] if view == "todos" else
                         [view, st.get("todo")] if view == "todo" else [])
         model = chat_selection.chat_model(chat, agent) or chat_selection.default_model(agent)
-        signature = [context[0], context[1] if view == "conversations" else [], agent, account, todo_context, model]
+        profile_id = chat_selection.profile_id(chat, default)
+        profile = chat_selection.name(profile_id)
+        signature = [context[0], context[1] if view == "conversations" else [], profile_id, profile, todo_context, model]
         if signature != st.get("context") or not st.get("revision"):
             st.update(context=signature, revision=secrets.token_hex(6))
 
@@ -363,8 +365,7 @@ class GroupCards:
             return text, buttons + [[button("Back", "back")]]
         tz = host_config.zone(zone)
         snapshot = self.quota.get(agent, account, now, tz)
-        current = job_routes.destination(agent, account, model)
-        who = ("Agent", current.label)
+        who = ("Profile", profile)
         if view == "usage":
             chain = job_routes.ui_chain()
             if chain is None and not model:

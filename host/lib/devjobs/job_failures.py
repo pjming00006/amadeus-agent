@@ -47,6 +47,8 @@ from datetime import datetime, timezone
 
 import accounts  # same directory
 import job_routes
+from chat import chat_selection
+from devjobs import dev_job_cards
 import named_profiles
 from chat import chat_delivery
 from chat import conversations
@@ -288,7 +290,7 @@ def prompt(job, resumed=False, tag=None):
               "JOB": job["id"], "TITLE": untrusted(job.get("title") or "-"), "REPO": job.get("repo") or "-",
               "BRANCH": job.get("branch") or "- (none yet)",
               "LINK": job.get("pr_url") or job.get("compare_url") or "-",
-              "AGENT": accounts.label(job.get("agent") or "?", job.get("account") or accounts.DEFAULT),
+              "PROFILE": dev_job_cards.profile_label(job),
               "CREATED": job.get("created") or "-", "FINISHED": job.get("finished") or "-",
               "ERROR": untrusted(str(job.get("error") or "-")[:ERROR_CHARS]),
               "TASK": untrusted(str(job.get("task") or "")[:TASK_CHARS]), "LOG": untrusted(tail(job)),
@@ -330,12 +332,12 @@ def resumable(state, lock, chat_id, job, agents):
         return None
     with lock:
         conv = conversations.get(state.get(str(chat_id)) or {}, cid)
-    if not conv or not conv.get("session"):
+    if not conv or not conv.get("session") or conv.get("gateway_work"):
         return None
-    agent, account = conv.get("agent"), conv.get("account") or accounts.DEFAULT
+    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.DEFAULT
     if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.DEFAULT):
         return None
-    return cid, agent, account, conv["session"], conv.get("model"), conv.get("profile_id")
+    return cid, agent, account, conv["session"], chat_selection.chat_model(conv), conv.get("profile_id")
 
 
 def resume(tb, tg, msg, job, origin, label, trace, state, lock, run):

@@ -305,7 +305,7 @@ class GroupCardTest(unittest.TestCase):
         self.tap("go:bbbbbb")
         self.assertEqual(self.bridge.state[str(FIRST)]["conv_id"], "bbbbbb")
         self.assertEqual(self.bridge.state[str(SECOND)]["conv_id"], "cccccc")
-        self.assertIn("claude (main)", self.message()["text"])
+        self.assertIn("Profile: claude-main", self.message()["text"])
         self.tap("usage")
         self.assertIn("Plan: test", self.message()["text"])
         self.assertNotIn("codex", self.message()["text"])
@@ -398,7 +398,7 @@ class GroupCardTest(unittest.TestCase):
         self.promote(SECOND)
         self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/usage", "date": 3})
         report = self.tg.sent[-1]["text"]
-        self.assertIn("codex (main)", report)
+        self.assertIn("Profile: codex-main", report)
         self.assertNotIn("claude", report)
         original = self.tg.call
         with mock.patch.object(self.tg, "call", side_effect=lambda m, **p:

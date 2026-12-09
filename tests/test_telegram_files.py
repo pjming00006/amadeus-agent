@@ -14,6 +14,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 import support
@@ -253,8 +254,10 @@ class BridgeFileTest(unittest.TestCase):
         tf.FILES_DIR = self.tmp / "files"
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg", "d": b"%PDF-1.4"})
         self.state = {}
+        self.enterContext(mock.patch.object(tb.host_config, "chat_fallback", return_value=["codex"]))
+        self.enterContext(mock.patch.object(tb.accounts, "logged_in", return_value=True))
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, **options):
         self.calls.append((agent, text, list(images)))
         return "s1", "ok", None
 
@@ -290,38 +293,35 @@ class BridgeFileTest(unittest.TestCase):
         self.assertEqual(len(saved), 1, "the file is saved anyway")
         reply, = self.tg.texts()
         self.assertTrue(reply.startswith(f"📎 File saved, not read\nSaved to: {saved[0]}\n"), reply)
-        self.assertIn("Agent: codex can't read images.", reply)
-        self.assertIn("/new claude", reply)
+        self.assertIn("Profile: codex-main can't read images.", reply)
+        self.assertIn("/new claude-main", reply)
 
     def test_stalled_photo_keeps_its_image_for_the_fallback(self):
         self.features["codex"] = {"images", "documents"}
         limited = [True]
 
-        def agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
+        def agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, **options):
             self.calls.append((agent, text, list(images)))
             if agent == "claude" and limited[0]:
-                return "s1", "", {"resets": "9pm"}
+                return "s1", "", {"resets": "9pm", "safe_retry": "quota"}
             return "s2", "ok", None
 
         tb.run_agent = agent
-        self.addCleanup(setattr, tb, "pick_fallback", tb.pick_fallback)
-        tb.pick_fallback = lambda current, agents, account="main": ("codex", account)
         self.say("what is it?", file={"kind": "photo", "file_id": "p"})
         image = self.calls[0][2]
         self.assertEqual(len(image), 1)
-        self.say("", command="fallback", agent="codex")
+        _, _, target, offer = self.tg.last()[1][0][1].split(":")
+        self.say("", command="fallback", agent=target, route_offer=offer)
         agent_name, text, images = self.calls[-1]
         self.assertEqual((agent_name, images), ("codex", image), "the fallback gets the photo attached")
         self.assertIn(image[0], text)
 
     def test_fallback_without_the_feature_refuses_and_keeps_the_chat(self):
-        self.addCleanup(setattr, tb, "pick_fallback", tb.pick_fallback)
-        tb.pick_fallback = lambda current, agents, account="main": ("codex", account)
-        tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None})
+        tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None, "safe_retry": "quota"})
         self.say("what is it?", file={"kind": "photo", "file_id": "p"})
-        self.say("", command="fallback", agent="codex")  # codex lacks images in this test
-        self.assertIn("codex can't read images", self.tg.texts()[-1])
-        self.assertEqual(self.state["1"]["agent"], "claude")
+        self.assertIsNone(self.tg.last()[1])
+        self.assertIn("Global chain exhausted", self.tg.texts()[-1])
+        self.assertEqual(self.state["1"]["profile_id"], "claude-main")
         self.assertIn("stalled", self.state["1"])
 
     def test_download_failure_is_reported(self):
@@ -473,36 +473,10 @@ class FeatureTest(unittest.TestCase):
             self.assertEqual(have, {"images", "documents", "usage"}, name)
             self.assertEqual("usage" in have, (ROOT / f"host/providers/{name}/usage.py").exists(), name)
 
-    def test_agent_report_format(self):
-        saved = tb.fallback_agents, tb.default_agent
-        self.addCleanup(lambda: (setattr(tb, "fallback_agents", saved[0]), setattr(tb, "default_agent", saved[1])))
-        tb.fallback_agents, tb.default_agent = (lambda: ["codex"]), (lambda: "claude")
-        text = tb.agent_report({"agent": "claude", "session": None}, ["claude", "codex"],
-                               {"claude": {"images", "documents", "usage"}, "codex": {"documents"}},
-                               checker=lambda agent, account: account == "main")
-        self.assertEqual(text, "🤖 Agents\nAgent: claude (main)\nConversation: new\n"
-                               "Fallback: codex (same account when it has one)\n"
-                               "\n"
-                               "Availability (▶ = this chat):\n"
-                               "claude: ▶ main (logged in) · alt (not logged in)\n"
-                               "codex: main (logged in) · alt (not logged in)\n"
-                               "\n"
-                               "claude ← current\n"
-                               "  ✓ images  ✓ documents  ✓ usage\n"
-                               "codex\n"
-                               "  ✗ images  ✓ documents  ✗ usage\n"
-                               "\n"
-                               "Switch: /new <agent> <main|alt> (either, or both).")
-        self.assertNotIn("memory", text)
-        text = tb.agent_report({"agent": "codex", "session": "abc"}, ["claude", "codex"], {},
-                               checker=lambda agent, account: True)
-        self.assertIn("\nConversation: ongoing\n", text)
-        self.assertIn("codex ← current", text)
-
     def test_unsupported_reply_without_alternative(self):
         reply = tf.unsupported_reply("codex", "documents", "/x/a.pdf", {"claude": {"images"}})
         self.assertIn("codex can't read documents", reply)
-        self.assertIn("No other agent", reply)
+        self.assertIn("No other profile", reply)
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")

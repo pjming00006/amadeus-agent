@@ -132,7 +132,7 @@ class CliTest(unittest.TestCase):
     def test_unknown_request_is_refused_without_echo(self):
         code, text, error, trace = self.invoke(SENSITIVE)
         self.assertEqual((code, text), (2, ""))
-        self.assertIn("agent-capabilities: error: unknown destination", error)
+        self.assertIn("agent-capabilities: error: unknown or ambiguous profile", error)
         self.assertEqual(trace.args[-2:], ("refused", "unknown_destination"))
 
     def test_report_failure_is_traced_without_exposing_exception_text(self):
@@ -184,26 +184,26 @@ class TelegramTest(BridgeBase):
 
     def test_no_chain_checks_local_and_both_deepseek_aliases_from_claude(self):
         self.use_config({"deepseek_model_alias": "deepseek-flash", "local_model_alias": "local-qwen"})
-        self.dispatch("/new claude", chat=42)
+        self.dispatch("/new claude-main", chat=42)
         client = {"aliases": dict.fromkeys(("deepseek-flash", "deepseek-pro", "local-qwen")),
                   "api_key": SENSITIVE, "base_url": SENSITIVE}
         with mock.patch.object(model_gateway, "client", return_value=client), \
                 mock.patch.object(tb, "chat_agents", return_value=["claude", "codex", "deepseek", "local"]), \
                 mock.patch.object(tb.job_routes, "ui_chain", return_value=None), \
-                mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, account, model=None:
+                mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, account, root=None, model=None:
                                   agent != "local" and model != "deepseek-flash") as check, \
                 mock.patch.object(tb, "agent_features", return_value=set()), \
                 mock.patch("chat.bridge_controls.threading", SimpleNamespace(
                     Thread=lambda target, args, **_: mock.Mock(start=lambda: target(*args)))):
             self.dispatch("/agent", chat=42)
-        check.assert_any_call("deepseek", "main", model="deepseek-flash")
-        check.assert_any_call("deepseek", "main", model="deepseek-pro")
-        check.assert_any_call("local", "main")
-        check.assert_any_call("local", "main", model="local-qwen")
+        check.assert_any_call("deepseek", "main", tb.job_routes.RA_ROOT, model="deepseek-flash")
+        check.assert_any_call("deepseek", "main", tb.job_routes.RA_ROOT, model="deepseek-pro")
+        check.assert_any_call("local", "main", tb.job_routes.RA_ROOT)
+        check.assert_any_call("local", "main", tb.job_routes.RA_ROOT, model="local-qwen")
         text = self.tg.texts()[-1]
-        self.assertIn("claude: ▶ main (logged in)", text)
-        self.assertIn("deepseek: configured\n  DeepSeek Flash · unavailable\n  DeepSeek Pro · ready", text)
-        self.assertIn("local: configured · unavailable", text)
+        self.assertIn("▶ claude-main · Ready", text)
+        self.assertIn("deepseek-flash · Unavailable\ndeepseek-pro · Ready", text)
+        self.assertIn("local · Unavailable", text)
 
     def test_manual_launch_keeps_saved_gateway_directory_and_new_bindings(self):
         for dirname in (".codex-deepseek-alt", ".claude-alt", ".codex-alt"):
@@ -243,25 +243,24 @@ class TelegramTest(BridgeBase):
             assert_launch("deepseek", "alt", ".codex-deepseek-alt", "legacy-session", "deepseek-pro")
             old_reply = self.tg.sent[-1]["ids"][-1]
             card = self.agent_card()
-            self.assert_read(self.tap(card), None)
-            self.assertIn("Account: Saved gateway Alt directory", self.tg.texts()[-1])
-            self.dispatch("/new claude work hello", chat=42)
+            self.assert_read(self.tap(card), "deepseek-pro")
+            self.assertIn("Profile: deepseek-pro", self.tg.texts()[-1])
+            self.dispatch("/new claude-alt -- hello", chat=42)
             assert_launch("claude", "alt", ".claude-alt", "")
             self.dispatch("/chats 2", chat=42)
             self.dispatch("resume via menu", chat=42)
             assert_launch("deepseek", "alt", ".codex-deepseek-alt", "legacy-session", "deepseek-pro")
-            self.dispatch("/new codex work hello", chat=42)
+            self.dispatch("/new codex-alt -- hello", chat=42)
             assert_launch("codex", "alt", ".codex-alt", "")
             self.dispatch("resume via reply", chat=42,
                           reply_to={"from": "bot", "text": "Reply", "message_id": old_reply})
             assert_launch("deepseek", "alt", ".codex-deepseek-alt", "legacy-session", "deepseek-pro")
-            for cmd, alias in (("/new deepseek", None), ("/new deepseek flash", "deepseek-flash"),
-                               ("/new deepseek pro", "deepseek-pro"),
-                               ("/new deepseek pro personal", "deepseek-pro")):
-                self.dispatch("/new claude work", chat=42)
-                self.dispatch(cmd + " hello", chat=42)
+            for cmd, alias in (("/new deepseek-flash", "deepseek-flash"),
+                               ("/new deepseek-pro", "deepseek-pro")):
+                self.dispatch("/new claude-alt", chat=42)
+                self.dispatch(cmd + " -- hello", chat=42)
                 assert_launch("deepseek", "main", ".codex-deepseek", "", alias)
-            self.state["42"].update(account="alt", session=None)
+            self.state["42"] = {"agent": "deepseek", "account": "alt", "model": "deepseek-pro", "session": None}
             self.dispatch("start from an empty legacy selection", chat=42)
             assert_launch("deepseek", "main", ".codex-deepseek", "", "deepseek-pro")
 
@@ -269,30 +268,30 @@ class TelegramTest(BridgeBase):
         work = self.tmp / "alt"
         work.mkdir()
         with mock.patch.object(tb.accounts, "config_dir", return_value=work):
-            self.dispatch("/new claude work", chat=42)
+            self.dispatch("/new claude-alt", chat=42)
         card = self.agent_card()
-        self.assertIn("claude (alt)", card["text"])
+        self.assertIn("claude-alt", card["text"])
         self.assert_read(self.tap(card), "claude-alt")
-        self.assertIn("Account: alt", self.tg.texts()[-1])
+        self.assertIn("Profile: claude-alt", self.tg.texts()[-1])
         # The legacy Personal spelling selects the same shared credential from a Work chat.
-        self.dispatch("/new deepseek pro personal", chat=42)
-        self.assertEqual(self.state["42"]["model"], "deepseek-pro")
+        self.dispatch("/new deepseek-pro", chat=42)
+        self.assertEqual(self.state["42"]["profile_id"], "deepseek-pro")
         # The old button reads the live selection, including the stored compatibility account.
         trace = self.tap(card)
         self.assert_read(trace, "deepseek-pro")
         text = self.tg.texts()[-1]
-        self.assertIn("Account: Gateway binding", text)
+        self.assertIn("Profile: deepseek-pro", text)
         self.assertIn("Model: deepseek-pro", text)
         self.assertNotIn("main", text)
-        self.assertIn("Agent: deepseek\n", self.agent_card()["text"])
+        self.assertIn("Profile: deepseek-pro\n", self.agent_card()["text"])
 
     def test_personal_gateway_fallback_launch_and_capability_trace(self):
         self.use_config({"deepseek_model_alias": "deepseek-pro"})
-        self.dispatch("/new claude", chat=42)
+        self.dispatch("/new claude-main", chat=42)
 
         def run(agent, *args, **kwargs):
             if agent == "claude":
-                return None, None, {"resets": "later"}
+                return None, None, {"resets": "later", "safe_retry": "quota"}
             return REAL_RUN_AGENT(agent, *args, **kwargs)
 
         def start(agent, account, session, extra, *args, **kwargs):
@@ -303,16 +302,18 @@ class TelegramTest(BridgeBase):
             return SimpleNamespace(returncode=0)
 
         reply = json.dumps({"session_id": "pro-1", "text": "Pro reply", "error": None, "metrics": {"model": "deepseek-pro"}})
-        with mock.patch.object(tb, "fallback_agents", return_value=["deepseek"]), \
+        with mock.patch.object(tb.accounts, "logged_in", return_value=True), \
+                mock.patch.object(tb.host_config, "chat_fallback", return_value=["deepseek"]), \
                 mock.patch.object(tb, "run_agent", side_effect=run), \
                 mock.patch.object(tb.accounts, "start_chat", side_effect=start) as launch, \
                 mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
                 mock.patch.object(tb.turn_record, "kill_strays"), \
                 mock.patch.object(tb, "collect", return_value=(reply, "", False)):
             self.dispatch("hello", chat=42)
-            self.dispatch("", chat=42, command="fallback", agent="deepseek")
+            _, _, profile, offer = self.tg.last()[1][0][1].split(":")
+            self.dispatch("", chat=42, command="fallback", agent=profile, route_offer=offer)
         launch.assert_called_once()
-        self.assertEqual(self.state["42"]["agent"], "deepseek")
+        self.assertEqual(self.state["42"]["profile_id"], "deepseek-pro")
         event, = [json.loads(line) for path in (self.tmp / "traces/turns").glob("*.jsonl")
                   for line in path.read_text().splitlines() if json.loads(line).get("type") == "turn"]
         self.assertEqual((event["provider"], event["model"], event["fallback"]), ("deepseek", "deepseek-pro", True))
@@ -321,7 +322,7 @@ class TelegramTest(BridgeBase):
         self.assertEqual((event["destination_id"], event["account"], event["attempt_id"]),
                          ("deepseek-pro", None, attempt_id))
         self.assert_read(self.tap(self.agent_card()), "deepseek-pro")
-        self.assertIn("Account: Gateway binding", self.tg.texts()[-1])
+        self.assertIn("Profile: deepseek-pro", self.tg.texts()[-1])
 
     def test_saved_gateway_work_falls_back_to_claude_work_with_context(self):
         self.state["42"] = {
@@ -329,11 +330,12 @@ class TelegramTest(BridgeBase):
             "history": [{"role": "user", "text": "Earlier Work message"}],
             "previous_summary": "Work conversation summary",
         }
-        gateway_result = json.dumps({"error": "Gateway offline", "unavailable": "Gateway offline"})
+        gateway_result = json.dumps({"error": "Gateway offline", "unavailable": "Gateway offline", "safe_retry": "capacity"})
         claude_result = json.dumps({"session_id": "claude-alt-session", "text": "Work reply"})
 
-        with mock.patch.object(tb, "fallback_agents", return_value=["claude"]), \
-                mock.patch.object(tb, "logged_in", return_value=True) as ready, \
+        with mock.patch.object(tb.chat_selection, "check_work_dir"), \
+                mock.patch.object(tb.host_config, "chat_fallback", return_value=["claude"]), \
+                mock.patch.object(tb.accounts, "logged_in", return_value=True) as ready, \
                 mock.patch.object(tb, "run_agent", REAL_RUN_AGENT), \
                 mock.patch.object(tb.accounts, "start_chat", side_effect=lambda *a, **kw:
                                   SimpleNamespace(returncode=0)) as launch, \
@@ -343,13 +345,13 @@ class TelegramTest(BridgeBase):
                                                               (claude_result, "", False)]) as collect:
             self.dispatch("Unanswered Work message", chat=42)
 
-        ready.assert_called_once_with("claude", "alt")
+        ready.assert_called_with("claude", "alt", tb.job_routes.RA_ROOT)
         self.assertEqual([call.args[:3] for call in launch.call_args_list],
                          [("deepseek", "alt", "saved-session"), ("claude", "alt", None)])
         prompt = collect.call_args.args[1]
         for text in ("Earlier Work message", "Work conversation summary", "Unanswered Work message"):
             self.assertIn(text, prompt)
-        self.assertEqual(self.state["42"]["account"], "alt")
+        self.assertEqual(self.state["42"]["profile_id"], "claude-alt")
 
     def test_unknown_alias_and_disallowed_or_mislabeled_taps(self):
         self.use_config({"deepseek_model_alias": SENSITIVE})
@@ -357,31 +359,29 @@ class TelegramTest(BridgeBase):
         card = {"text": "🤖 Agents", "buttons": [("View Capabilities", TAP)]}
         self.assertIsNone(self.tap(card, user=9))
         self.assertIsNone(self.tap(dict(card, buttons=[("Continue", TAP)])))
-        self.assert_read(self.tap(card), None)
+        self.assert_read(self.tap(card), "deepseek-flash")
         text = self.tg.texts()[-1]
-        self.assertIn("Model: Unknown (host setting)", text)
-        self.assertIn("Account: Gateway binding", text)
+        self.assertIn("Profile: deepseek-flash", text)
         self.assertNotIn(SENSITIVE, text)
         self.assertIsNone(caps.selected("deepseek", "main", None, host_config.load()).destination.id)
 
-    def test_stored_gateway_work_binding_is_visible_as_unsupported(self):
+    def test_empty_legacy_gateway_selection_uses_the_profile_gateway_login(self):
         self.state["42"] = {"agent": "deepseek", "account": "alt", "model": "deepseek-pro"}
         card = self.agent_card()
-        self.assertIn("Unsupported stored login", card["text"])
-        self.assert_read(self.tap(card), None)
-        self.assertIn("Account: Unsupported stored login", self.tg.texts()[-1])
+        self.assertIn("Login: Gateway", card["text"])
+        self.assert_read(self.tap(card), "deepseek-pro")
         self.assertIn("Model: deepseek-pro", self.tg.texts()[-1])
 
     def test_gateway_availability_uses_the_selected_alias_setup(self):
         self.use_config({"deepseek_model_alias": "deepseek-flash"})
-        self.dispatch("/new deepseek pro", chat=42)
+        self.dispatch("/new deepseek-pro", chat=42)
         for error, label in ((None, "Configured"), (SENSITIVE, "Setup required")):
             with self.subTest(label=label), mock.patch.object(model_gateway, "client", return_value={
                 "aliases": {"deepseek-flash": None, "deepseek-pro": error},
                 "base_url": SENSITIVE, "api_key": SENSITIVE, "context_windows": {"deepseek-pro": 262_144},
             }):
                 card = self.agent_card()
-                self.assertIn(f"deepseek: {label.lower()}", card["text"])
+                self.assertIn("Profile: deepseek-pro", card["text"])
                 self.assert_read(self.tap(card), "deepseek-pro")
                 text = self.tg.texts()[-1]
                 self.assertIn(f"Gateway setup: {label}", text)
@@ -392,12 +392,11 @@ class TelegramTest(BridgeBase):
     def test_codex_model_source_through_button(self):
         (self.tmp / ".codex-alt").mkdir()
         with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
-            self.dispatch("/new codex work", chat=42)
+            self.dispatch("/new codex-alt", chat=42)
         for setting, shown in ((None, "CLI-managed"), ("gpt-6.2-sol", "gpt-6.2-sol (host setting)"),
                                (SENSITIVE, "Unknown (host setting)")):
             self.use_config({"codex_model": setting})
             card = self.agent_card()
-            self.assertIn(f"Model: {shown}", card["text"])
             self.assert_read(self.tap(card), "codex-alt")
             self.assertIn(f"Model: {shown}", self.tg.texts()[-1])
             self.assertNotIn(SENSITIVE, card["text"] + self.tg.texts()[-1])

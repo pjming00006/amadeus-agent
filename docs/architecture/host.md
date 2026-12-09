@@ -27,7 +27,7 @@ flowchart TB
   tasks["host/bin/agent-tasks<br/>+ lib/prompts/agent-tasks.md instructions"]
 
   svc --> serve --> claude
-  chat -->|"provider_chat (per chat: /new AGENT)"| claude
+  chat -->|"provider_chat (per chat: /new PROFILE)"| claude
   chat -->|"usage-limit fallback (chat_fallback)"| codex
   chat -.-> future
   timer --> idlechk
@@ -100,9 +100,9 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
   own check and root's `ra-turn sign`). Read-only runs (`--ignore-rules`) get none of this.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
-- **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
+- **Dev jobs using a Codex profile** (`-C` = the job's git worktree): the worktree's gitdir is protected and
   the clone's common `.git` (objects, refs) lies outside the writable roots, so `git commit` and `git fetch`
-  fail; reading (`git diff/log/status`) works. The default dev agent is `agent_provider` (claude), so this only bites with `--agent codex`. Options, none enabled by default: run codex dev jobs with
+  fail; reading (`git diff/log/status`) works. The default dev agent is `agent_provider` (claude), so this only bites using a Codex profile. Options, none enabled by default: run codex dev jobs with
   `danger-full-access` (a separate setting such as `codex_dev_sandbox`, so chats keep `workspace-write`),
   or add the clone's common `.git` with `-c sandbox_workspace_write.writable_roots=[...]` (unverified: the
   worktree's own gitdir, with the index and HEAD, may still be bound read-only).
@@ -119,4 +119,4 @@ reviews (the reply line gets `"texts"`, every assistant message of the turn: Cla
 items) and `RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
-agent that has `provider_chat` (`/new AGENT`), independently of `agent_provider`.
+agent that has `provider_chat` (`/new PROFILE`), independently of `agent_provider`.

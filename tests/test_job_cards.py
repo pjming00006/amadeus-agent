@@ -98,46 +98,46 @@ class JobCardsTest(unittest.TestCase):
         text = dev_jobs.jobs_summary(LA, NOW)
         blocks = text.split("\n\n")
         self.assertEqual(blocks[0], "🛠 Dev jobs")
-        self.assertEqual(blocks[1], f"▶️ 19:10 → started 19:15 · qaaqba · running 26m\n  {LONG_TITLE}\n"
+        self.assertEqual(blocks[1], f"▶️ 19:10 → started 19:15 · qaaqba · running 26m · claude-main\n  {LONG_TITLE}\n"
                                     "  Lease: whole repo")
-        self.assertEqual(blocks[2].split("\n")[0], "⏳ 19:30 · nwo3zc · queued (#1 in line) · waiting 11m")
-        self.assertEqual(blocks[3].split("\n")[0], "⏳ 19:41 · zz9q00 · queued (#2 in line) · waiting 0s")
-        self.assertEqual(blocks[4], "✅ 18:02 → 18:50 · nl7fag · ran 47m · review approved\n"
+        self.assertEqual(blocks[2].split("\n")[0], "⏳ 19:30 · nwo3zc · queued (#1 in line) · waiting 11m · claude-main")
+        self.assertEqual(blocks[3].split("\n")[0], "⏳ 19:41 · zz9q00 · queued (#2 in line) · waiting 0s · claude-main")
+        self.assertEqual(blocks[4], "✅ 18:02 → 18:50 · nl7fag · ran 47m · review approved · claude-main\n"
                                     "  Dev jobs: keep PRs mergeable (sync turn in jobs, manual Sync button)\n"
                                     "  PR #77 · https://github.com/o/r/pull/77")
-        self.assertEqual(blocks[5].split("\n")[0], "❌ 11/30 22:10 → 11/30 23:22 · abc123 · failed · ran 1h12m")
-        self.assertEqual(blocks[6].split("\n")[0], "🚫 11/30 21:00 → 11/30 21:01 · quuh5x · cancelled (never started)")
+        self.assertEqual(blocks[5].split("\n")[0], "❌ 11/30 22:10 → 11/30 23:22 · abc123 · failed · ran 1h12m · claude-main")
+        self.assertEqual(blocks[6].split("\n")[0], "🚫 11/30 21:00 → 11/30 21:01 · quuh5x · cancelled (never started) · claude-main")
         self.assertNotIn("UTC", text)
 
     def test_other_agent_and_findings(self):
         j = job("abcdef", "done", "2026-12-02T02:02:00Z", agent="codex", account="alt", verdict="changes")
         self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0],
-                         "⚠️ 18:02 · abcdef · done · findings left · codex (alt)")
+                         "⚠️ 18:02 · abcdef · done · findings left · codex-alt")
 
     def test_times_same_day_and_cross_day(self):
         j = job("a", "done", "2026-12-01T22:44:00Z", started="2026-12-02T00:20:00Z", finished="2026-12-02T00:58:00Z")
-        self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0], "✅ 14:44 → 16:58 · a · ran 38m")
+        self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0], "✅ 14:44 → 16:58 · a · ran 38m · claude-main")
         # Queued yesterday, ended today: only the queued side carries a date.
         j = job("b", "failed", "2026-12-01T07:50:00Z", started="2026-12-01T08:00:00Z", finished="2026-12-01T08:20:00Z")
-        self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0], "❌ 11/30 23:50 → 00:20 · b · failed · ran 20m")
+        self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0], "❌ 11/30 23:50 → 00:20 · b · failed · ran 20m · claude-main")
         j = job("c", "running", "2026-12-01T07:50:00Z", started="2026-12-01T08:20:00Z", round=1)
         self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0],
-                         "▶️ 11/30 23:50 → started 00:20 · c · running 19h21m · review 1/3")
+                         "▶️ 11/30 23:50 → started 00:20 · c · running 19h21m · review 1/3 · claude-main")
         # Both days in the past: both dated.
         j = job("d", "done", "2026-11-28T07:50:00Z", started="2026-11-28T08:00:00Z", finished="2026-11-28T08:30:00Z")
-        self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0], "✅ 11/27 23:50 → 11/28 00:30 · d · ran 30m")
+        self.assertEqual(cards.job_card(j, NOW, LA).split("\n")[0], "✅ 11/27 23:50 → 11/28 00:30 · d · ran 30m · claude-main")
 
     def test_missing_start_or_end_shows_queued_time(self):
         line = cards.job_card(job("a", "running", "2026-12-02T03:00:00Z"), NOW, LA).split("\n")[0]
-        self.assertEqual(line, "▶️ 19:00 · a · running")
+        self.assertEqual(line, "▶️ 19:00 · a · running · claude-main")
         line = cards.job_card(job("b", "done", "2026-12-02T03:00:00Z", verdict="approve"), NOW, LA).split("\n")[0]
-        self.assertEqual(line, "✅ 19:00 · b · done · review approved")
+        self.assertEqual(line, "✅ 19:00 · b · done · review approved · claude-main")
         line = cards.job_card(job("c", "failed", "2026-12-02T03:00:00Z", started="bad", finished="also bad"),
                               NOW, LA).split("\n")[0]
-        self.assertEqual(line, "❌ 19:00 · c · failed (never started)")
+        self.assertEqual(line, "❌ 19:00 · c · failed (never started) · claude-main")
         line = cards.job_card(job("d", "done", "", started="2026-12-02T03:00:00Z", finished="2026-12-02T03:30:00Z"),
                               NOW, LA).split("\n")[0]
-        self.assertEqual(line, "✅ 19:30 · d · ran 30m")
+        self.assertEqual(line, "✅ 19:30 · d · ran 30m · claude-main")
 
     def test_finished_sorted_by_finish_time(self):
         # A batch queued together: the one that finished last comes first, whatever its creation time.
@@ -154,12 +154,12 @@ class JobCardsTest(unittest.TestCase):
 
     def test_missing_created_and_title(self):
         j = {"id": "abcdef", "status": "queued", "task": "Do the thing\nwith details"}
-        self.assertEqual(cards.job_card(j, NOW, LA), "⏳ abcdef · queued\n  Do the thing")
+        self.assertEqual(cards.job_card(j, NOW, LA), "⏳ abcdef · queued · claude-main\n  Do the thing")
 
     def test_verbose_shows_local_created(self):
         text = dev_jobs.describe(job("abcdef", "done", "2026-12-02T02:02:00Z", error="boom"), verbose=True, tz_name=LA)
         self.assertIn("Created: Tue Dec 1 18:02 PST", text)
-        self.assertIn("Agent: claude (main)", text)
+        self.assertIn("Selected profile: claude-main", text)
         self.assertIn("Error: boom", text)
 
     def test_new_jobs_keep_long_titles(self):

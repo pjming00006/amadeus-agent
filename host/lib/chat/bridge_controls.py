@@ -5,7 +5,7 @@ buttons and the idle notice.
   /here <text>          (sent as a reply) run <text> in the current conversation with the quote as
                         context: queued like a chat message with "here": true, never switches.
                         A bare /here as a reply keeps the quote for the next message (conversations.carry)
-  /new ... [message]    (sent as a reply) the quote goes to the NEW conversation as context: the message
+  /new [PROFILE] [-- message]    (sent as a reply) the quote goes to the NEW conversation as context: the message
                         is queued with "here": true (never switches back); a bare /new keeps it for the
                         next message, like a bare /here
   /where                the current conversation: title, agent/account, started, last active
@@ -18,7 +18,7 @@ buttons and the idle notice.
                         switched turn (as /new does), goes back to the previous conversation and runs
                         the same text there; out of date once another message or switch followed
   chat:idlenew:<at>     the idle notice's "New conversation" (lib/chat/chat_idle.py): exactly
-                        /new <same agent> <same account>; out of date once anything happened since
+                        /new; out of date once anything happened since
   chat:idlesummary:<token>  queue one summary turn, then park the conversation and start a new one
   chat:retry:<job id>   a failed dev job's Retry (lib/devjobs/job_failures.py): re-queues it once, on a thread
                         (the branch lookup asks GitHub); only ever on this tap
@@ -45,7 +45,6 @@ from pathlib import Path
 import named_profiles
 import accounts  # same directory
 import host_config
-import model_capabilities
 from chat import capability_card
 from chat import chat_decisions
 from chat import chat_idle
@@ -59,6 +58,7 @@ from chat.chat_turn import run_with_typing
 from chat import overview
 from devjobs import ci_results, dev_job_gates, job_failures
 from devjobs import pr_sync
+from ra_common import Failed, Refused
 from tracing import tracing
 from host_config import log  # same directory
 from chat.telegram_format import BUTTON, notice
@@ -107,10 +107,13 @@ class Controls:
         chat_id = body["chat_id"]
         chat = self.chat_copy(chat_id)
         cfg = host_config.load()
-        provider = chat_selection.chat_agent(chat, self.tb.default_agent())
-        report = model_capabilities.selected(provider, chat.get("account"), chat.get("model"), cfg,
-                                             session=chat.get("session"))
-        sent = self.tg.send(chat_id, capability_card.render(report))
+        dest = chat_selection.current(chat, self.tb.default_agent())
+        if dest is None:
+            self.tg.send(chat_id, notice("⚠️ Profile unavailable"))
+            tracing.write_action("bridge", "bridge.capabilities", "refused", "profile_unavailable", body["trace_id"])
+            return
+        report = named_profiles.report(dest, cfg)
+        sent = self.tg.send(chat_id, capability_card.render(report, dest.label))
         tracing.write_action("bridge", "bridge.capabilities", "ok" if sent else "error",
                              None if sent else "send_failed", body["trace_id"],
                              destination=report.destination.id)
@@ -309,22 +312,11 @@ class Controls:
         self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True, queued_here=True))
 
     def cmd_new(self, body, text, mid, receipt, sent):
-        """/new [agent [model]] [account] [message]: a new conversation, made current, so this throws away
-        whatever is unfinished right now: the chat's running turn and its waiting messages
-        (sent before this /new). The old conversation is parked: replying to its messages goes
-        back to it. Scheduled task runs and dev jobs aren't touched. Other chats
-        aren't either: each has its own agent, model and account. An account that can't be used is
-        refused before anything is thrown away. Sent as a reply, the quote is context for the new
-        conversation: its message runs there with "here" (never switching back to the quoted
-        message's conversation); a bare /new keeps the quote for the next message."""
+        """Start a new conversation on an explicit or retained profile."""
         tb = self.tb
         chat_id = body["chat_id"]
         key, agents, dropped, stopped = str(chat_id), tb.chat_agents(), [], False
-        words = text.split(maxsplit=2)
-        profile_id = words[1].lower() if len(words) > 1 and named_profiles.is_profile(words[1].lower()) else None
-        w_agent, w_account, w_model, rest = chat_selection.parse_selection(text, agents)
-        if profile_id:
-            rest = words[2] if len(words) == 3 else ""
+        selector, rest = chat_selection.parse_new(text)
         carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
         with self.lock:
             new_at = (self.state.get(key) or {}).get("new_at") or 0
@@ -332,7 +324,7 @@ class Controls:
                 # Older than the chat's latest /new (SQS reordering), or this very /new again
                 # after a bridge restart: never reset a conversation a newer message started.
                 # A repeated "/new <message>" whose message hasn't run yet still queues it.
-                # Checked before the account: a replay was valid when it was applied.
+                # Checked before profile resolution: a replay was valid when it was applied.
                 rest = rest if sent == new_at else ""
                 if rest:
                     self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
@@ -340,28 +332,16 @@ class Controls:
                     self.delete(receipt)
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
                 return "noop", "already_applied" if sent == new_at else "superseded"
-            try:  # before anything is stopped or dropped: a refused /new changes nothing
-                profile = None
-                current_profile = (self.state.get(key) or {}).get("profile_id")
-                retained_profile = current_profile if not (w_agent or w_account or w_model) else None
-                if profile_id or retained_profile:
-                    if profile_id and str(body.get("user_id")) != str(self.owner):
-                        raise ValueError("Only the owner can select a saved profile.")
-                    profile, dest = named_profiles.selected(profile_id or retained_profile)
-                    if dest.agent not in agents or not accounts.logged_in(
-                        dest.agent, dest.binding, **({"model": dest.alias} if dest.alias else {})
-                    ):
-                        raise ValueError("This profile's provider or login is unavailable.")
-                    picked, model = (dest.agent, dest.account), dest.alias
-                else:
-                    picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent(),
-                                                   want_model=w_model)
-                    model = chat_selection.choose_model(self.state.get(key), picked[0], w_agent, w_model)
-            except ValueError as e:
+            registry = {}
+            try:
+                if selector and str(body.get("user_id")) != str(self.owner):
+                    raise Refused("Only the owner can switch profiles.")
+                _, registry = chat_selection.catalog()
+                dest = chat_selection.pick_new(self.state.get(key), agents, selector, tb.default_agent(), registry)
+            except (Failed, Refused, ValueError) as e:
                 self.delete(receipt)
-                hint = ("Send this command", e.command) if isinstance(e, chat_selection.UnsupportedAccount) else (
-                    chat_selection.NEW_USAGE,)
-                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), *hint))
+                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE,
+                                             *chat_selection.choices(registry)))
                 return "refused", "selection_unavailable"
             with self.cond:
                 cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
@@ -381,14 +361,7 @@ class Controls:
                         self.done.append(other)
                         dropped.append(item)
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
-            if profile:
-                want, account = picked
-                tb.new_conversation(self.state, key, "/new", agents, sent, picked, model=model,
-                                    profile_id=profile.id)
-            else:
-                want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked, model=model)
-            alias = chat_selection.chat_model(self.state[key], want)
-            model = chat_selection.model_label(want, alias)
+            tb.new_conversation(self.state, key, dest.ref.id, sent)
             if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
                 conversations.carry(self.state[key], carry, sent)
                 tb.save_state(self.state)
@@ -404,14 +377,12 @@ class Controls:
                 self.delete(h)
         if not rest:
             self.delete(receipt)
-        reply = notice("🆕 New conversation", ("Agent", chat_selection.destination_label(want, account, alias)),
-                       ("Model", model),
-                       ("Profile", profile.name if profile else None),
+        reply = notice("🆕 New conversation", ("Profile", dest.label),
                        carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
                        stopped and "Stopped the unfinished reply.",
                        dropped and f"Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}.")
-        log(f"chat {key}: /new with {accounts.label(want, account)}{f' {model}' if model else ''}"
+        log(f"chat {key}: /new with profile {dest.ref.id}"
             f"{', stopped a turn' if stopped else ''}"
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
@@ -564,9 +535,7 @@ class Controls:
                 # Telegram can display the buttons before the publishing worker frees its lane.
                 busy = self.waiting(key, notice_token=token)
                 ok = chat_idle.tap_current(chat, token, busy)
-            agent, account = chat.get("agent"), chat_selection.chat_account(chat, self.tb.default_agent())
-            again = chat_selection.new_text(agent, account, chat_selection.chat_model(chat, agent))  # same model
-            ok = ok and agent in self.tb.chat_agents()
+            ok = ok and chat_selection.chat_agent(chat, self.tb.default_agent()) in self.tb.chat_agents()
             if ok and with_summary:
                 self.add_pending(mid, receipt, sent, body)
                 return "ok", "summary_queued"
@@ -575,7 +544,7 @@ class Controls:
                 self.delete(receipt)
             self.tg.send(body["chat_id"], OUT_OF_DATE)
             return "refused", "out_of_date"
-        return self.cmd_new(body, again, mid, None, sent)
+        return self.cmd_new(body, "/new", mid, None, sent)
 
     def run_idle_summary(self, body, turn):
         """Run in the tapped session within the chat's worker lane, then switch atomically."""
@@ -588,11 +557,10 @@ class Controls:
         with self.lock:
             chat = self.state.get(key) or {}
             agents = tb.chat_agents()
-            agent, session = chat.get("agent"), chat.get("session")
-            account = chat_selection.chat_account(chat, tb.default_agent())
+            agent, session = chat_selection.chat_agent(chat, tb.default_agent()), chat.get("session")
             launch_account = tb.chat_account(chat)
             model = chat_selection.chat_model(chat, agent)  # the new conversation keeps it
-            profile_id = chat.get("profile_id")
+            profile_id = chat_selection.profile_id(chat, tb.default_agent())
             current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
                        and chat_idle.tap_current(chat, body.get("token"), False) and session and agent in agents)
             turn.conv_id = chat.get("conv_id")
@@ -604,6 +572,8 @@ class Controls:
 
         try:
             options = named_profiles.launch_options(profile_id, agent)
+            if accounts.saved_gateway_work(agent, launch_account, session):
+                options.pop("destination", None)
         except ValueError as e:
             record("refused", "profile_unavailable")
             self.tg.send(chat_id, notice("❌ Profile unavailable", ("Profile", profile_id), ("Reason", str(e))))
@@ -631,12 +601,9 @@ class Controls:
             turn.committed = True
             if summary and resumed:
                 chat["session"] = resumed
-            tb.new_conversation(self.state, key, "/new", agents, turn.sent, (agent, account),
-                                previous_summary=summary, model=model,
-                                **({"profile_id": profile_id} if profile_id else {}))
+            tb.new_conversation(self.state, key, profile_id, turn.sent, previous_summary=summary)
         record("ok" if summary else "error", None if summary else reason)
-        self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", chat_selection.destination_label(agent, account, model)),
-                                    ("Model", chat_selection.model_label(agent, model)),
+        self.tg.send(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
                                     ("Your next message gets the previous conversation's summary." if summary else
                                      "The summary failed. This conversation starts fresh."),
                                     "Reply to an old message to go back to it."))

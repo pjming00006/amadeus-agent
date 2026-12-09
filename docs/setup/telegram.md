@@ -22,30 +22,19 @@ The same bot is also a chat window. Any text that isn't a command goes to the ag
 answer comes back as a reply. If the host is asleep, the message waits in a
 queue, the host wakes, and the answer arrives a minute or two later.
 
-| Send | Does |
-|---|---|
-| any text | continues the current conversation with the current agent |
-| a reply to an older message | continues **that message's conversation** (see [Conversations](#conversations-reply-to-switch-and-the-idle-notice)) |
-| `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped; the old conversation stays reachable by replying to its messages |
-| `/new <message>` | starts a fresh conversation and sends the message in one go |
-| `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
-| `/new deepseek flash\|pro [message]` | a DeepSeek conversation on that model, for this conversation only (other chats and `agent_settings` don't change; it comes back when you return to the conversation). `/new deepseek` uses the default (`deepseek_model_alias`). Flash reads photos, Pro doesn't |
-| a reply to a message (or a selected quote) | your text, with the quoted message in front of it (`[Replying to the bot's message:]` + `> ` lines, up to 2000 characters); commands are read only from your own text |
-| `/here <text>` (as a reply) | answers in the current conversation with the quote as context, never switches |
-| `/here` (as a reply, no text) | keeps the quote and puts it in front of your next message in the current conversation |
-| `/new [agent] [account] [message]` (as a reply) | starts the new conversation with the quote as context (in front of the message, or of your next message when there's none); never goes back to the quoted message's conversation. A later `/new` without a reply drops an unused quote |
-| `/where` | the current conversation: title, agent/account, started and last active |
-| `/chats [n]` | the 5 most recent conversations (first message, last active), numbered with a button each; tap one or send `/chats 2` to switch (not while a reply is running) |
-| `/devchat here` / `off` | (in a group) send every dev-job message to this group / back to each job's own chat; `/devchat` shows where they go (see [Dev jobs](dev-jobs.md#dev-jobs-background-dev--review-loop)) |
-| `/overview on` / `off` | Toggle this chat's pin. Private chat shows approvals, dev jobs and tasks due in 24 h. A group shows its [current conversation](group-cards.md#group-conversation-card). Bare `/overview` shows the setting. |
-| a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
-| `/agent` | shows the current destination, ranked choices and agent features (✓/✗ images, documents, usage) |
-| `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
-| `/usage` | Quota windows and reset times by destination. Groups keep usage data scoped to the current login. |
+- Send text to continue the current conversation. Reply to an earlier message to continue its conversation.
+- Use `/new PROFILE` to switch by name or ID. Bare `/new` keeps the profile. Use
+  `/new pro -- summarize this` to send the first message in the same command.
+- When replying, `/here` keeps the quoted message as context for this conversation. `/new` uses the quote in
+  the new conversation. If you omit the message, the next one carries the quote.
+- `/where` shows the current conversation. `/chats` lists the five most recent conversations. Tap a number
+  or send `/chats 2` to switch.
+- `/agent` shows the current profile, the chat fallback order and readiness. Tap **View Capabilities** for
+  the current profile's details. `/profiles` lists profiles and lets you request a create or rename.
+- `/host` shows host status. `/usage` shows quota and reset times. Groups only show usage for the current login.
+- `/devchat here|off` sets where dev jobs send updates. `/overview on|off` sets the pinned overview.
 
-`/routes` shows the global order for background work. `/agent`, `/usage` and the group Usage button list ranked
-destinations first when the chain is configured. `/agent` and `/usage` identify the current DeepSeek alias without
-an account suffix. [Routing commands](routing.md)
+[Profiles](agent-profiles.md) · [Routing](routing.md)
 
 Every command (`/new`, `/agent`, `/where`, `/chats`, `/devchat`, `/overview`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
 seconds even while the agent is busy with a long reply. Normal messages (and `/here`) run one at a time and in
@@ -89,7 +78,7 @@ chat). **Reply to any of them to continue that conversation**: the bot first say
 > **↩️ Switched conversation**
 > Conversation: "plan the Kyoto trip"
 > Last active: 11/27 18:02
-> Agent: claude
+> Profile: claude-main
 > Your previous conversation "fix the tests" is kept: reply to any of its messages to go back.  [Stay in Previous]
 
 and then answers there (on that conversation's agent and account, which the notice mentions when they differ).
@@ -148,38 +137,12 @@ every saved path, with the album's caption.
   `tg-send FILE [--caption TEXT]`, which sends to your chat only (images as photos, the rest as documents,
   max 50 MB). It refuses scripts/executables and obvious secrets (`.env`, keys, credentials, `~/.ssh`, the
   CLIs' login files, `/srv/agent/secrets`); ask for a zip if you really want a script.
-- **Which agents:** `/agent` shows ✓/✗ per agent. If the current one can't read that kind of file, the file
-  is still saved and the bot suggests `/new <agent>` with one that can. Claude reads images and PDFs itself;
-  Codex gets photos attached as images and reads documents through its shell (text-like files directly, PDFs
-  only as far as the host's tools allow).
+- **File support:** If the current profile can't read a file, the file stays saved and the bot suggests
+  a profile that can read it when one is available.
 
-#### When Claude hits its usage limit: continue with Codex
+#### Chat fallback
 
-With a global chain configured, [Telegram chat fallback](routing.md#telegram-chat-fallback) uses that
-chain. The setup below controls fallback when the chain is unset.
-
-Set `chat_fallback = "codex"` in `agent_settings` (comma-separated for several) and `make deploy`: the host
-installs the Codex CLI next to Claude. Then log it in once with your ChatGPT account (no API key):
-
-```bash
-make shell
-sudo agentctl login codex          # or: sudo -iu agent codex login --device-auth
-```
-
-It prints a link and a code. Tip: open the link in a **private browser window**, so it signs in with the
-ChatGPT account you mean (and not whatever OpenAI login your browser already has); enter the code there.
-`make status` shows `chat fallback codex: Logged in using ChatGPT`. The login lives on the persistent volume.
-
-When Claude answers with its 5-hour or weekly limit, the bot replies *"⏳ Usage limit reached"* (Agent:
-claude, Resets: 9pm (UTC)) with two buttons:
-
-- **Continue with codex** starts a new Codex conversation, gives it your last ~10 messages as labeled context,
-  re-sends the message Claude couldn't answer, and replies. Further messages go to Codex.
-  `/new claude` switches back (once Claude's limit has reset).
-- **Wait** does nothing; send the message again after the reset.
-
-Codex chats run in `~/workspace` in Codex's `workspace-write` sandbox (bubblewrap, which `agentctl install`
-sets up; `agentctl status` checks it) with network access, so it can edit, commit and `git push` with the
-repos' deploy keys but can't write elsewhere. Change that with
-`codex_chat_sandbox` (`read-only`, `workspace-write`, `danger-full-access`); `codex_model` picks the model.
-You can also chat with Codex any time with `/new codex`.
+Set the order with `/routes set chain PROFILE …` and the chat mode with `/routes set chat down|top|none`.
+After a verified usage-limit rejection, **Continue with** replays the message on the offered profile in
+a new conversation. The switch notice includes a `/new PROFILE` command to go back.
+[Fallback settings](routing.md#chat-fallback)

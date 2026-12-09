@@ -22,7 +22,7 @@ flowchart LR
 
 #### Picking it
 
-- Not the default agent: `/new local` in a chat, or `--agent local` on a scheduled task (`agent-tasks`). `/agent`
+- Not the default agent: `/new local` in a chat, or `--profile local` on a scheduled task (`agent-tasks`). `/agent`
   lists it with its features (images, documents; no usage).
 - It only works while the gateway is on (`agent_settings.model_gateway = "on"`). Then `agentctl install` (every
   deploy) installs it, gives its account the MCP servers and skills, and `agentctl status` shows a line for it.
@@ -89,7 +89,7 @@ local provider uses the **lean profile** (`lib/prompt_profile.py`):
   "turn yourself off" is `sudo ra-gpu stop` (never `ra-sleep`), as the very last action after the reply; project
   notes go where the owner says, not into memory; no hand-edited `modified:` timestamps; small tool output.
 
-`scripts/prompt-size.py [--agent local]` (on the host) prints each part's size for both profiles: Codex's base
+`scripts/prompt-size.py [--profile local]` (on the host) prints each part's size for both profiles: Codex's base
 prompt, skills list and environment from the newest session in `~/.codex-local`, MCP tool schemas from each
 server's `tools/list` on 127.0.0.1, tokens estimated from characters. Measured 2026-12-06: about 45K tokens with
 `full`, 11.9K with `lean`. Any provider can opt in (`PROMPT_PROFILE=lean`, or
@@ -181,7 +181,7 @@ The bridge treats `unavailable` like a usage limit, but without asking:
 
 - **Chat:** at once, the same handoff as "Continue with" after a usage limit (new conversation with the fallback,
   the chat's recent messages as context, then the message), after one line:
-  `local isn't available (the model gateway is off), so claude answers this. /new local switches back.`
+  `/new local switches back.`
   With no fallback logged in: a "⚠️ Agent unavailable" notice with the reason; the message stays kept, as after a
   usage limit.
 - **Scheduled task:** runs on the fallback on the same account, labeled `Ran on claude: local isn't available (…).`

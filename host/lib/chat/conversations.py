@@ -3,13 +3,8 @@ message belongs to, so replying to an old message continues that message's conve
 
 Chat state (one entry per Telegram chat in telegram-chats.json):
 
-  top-level CONV_KEYS   the CURRENT conversation, inline (the shape the bridge has always used,
-                        so "agent"/"account"/"session"/"history"/"stalled" mean "this chat now"):
-                        conv_id, agent, account, session, title, created, last_active, last_reply
-                        (epoch of the agent's last reply), history, stalled, ctx ({"tokens", "cost"}
-                        of the last turn, lib/chat/chat_idle.py), context_nudge (last threshold reached),
-                        previous_summary (quoted on the first turn after a summary handoff), model (the
-                        alias /new <agent> <model> picked, lib/chat/chat_selection.py; absent: the default)
+  top-level CONV_KEYS   the current conversation, including its stable profile_id and session.
+                        gateway_work marks a pre-profile session on a legacy gateway login.
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
                         "Continue with", a reply-switch park the current one here; scheduled task
                         runs register theirs here (never current until the owner replies to them); a
@@ -39,26 +34,20 @@ chat go; a parked conversation no index entry points at any more can't be reache
 Pure functions on the chat dict: the bridge holds its state lock and saves.
 """
 
-import re
 import secrets
 import time
 from datetime import datetime
 
-import accounts  # same directory
 import host_config  # same directory
 from chat import chat_selection
 from chat.telegram_format import BUTTON, notice
 
-CONV_KEYS = ("profile_id", "conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
-             "history", "stalled", "ctx", "context_nudge", "previous_summary", "model")
+CONV_KEYS = ("profile_id", "conv_id", "session", "title", "created", "last_active", "last_reply",
+             "history", "stalled", "ctx", "context_nudge", "previous_summary", "gateway_work")
 TITLE_CHARS = 40
 MSG_DAYS = 30
 MSG_MAX = 400
 UNTITLED = "earlier conversation"
-# A resumed session the provider can't find any more (claude: "No conversation found with session
-# ID", codex: "no rollout found"); only checked on error replies.
-RESUME_ERROR = re.compile(r"no conversation found|no rollout found|session[^\n]{0,40}(?:not found|expired)|"
-                          r"could not (?:find|resume)|thread[^\n]{0,40}not found", re.I)
 STAY_LABEL = BUTTON["stay"]
 
 
@@ -93,7 +82,7 @@ def stamp(t, tz=None, fmt="%m/%d %H:%M"):
 def ensure(chat, default_agent, t=None):
     """Give the chat's current conversation an id (migrating an old single-session chat) and an
     agent. -> chat."""
-    chat.setdefault("agent", default_agent)
+    migrate_profile(chat, default_agent)
     chat.setdefault("session", None)
     if not chat.get("conv_id"):
         t = t or now()
@@ -106,8 +95,22 @@ def ensure(chat, default_agent, t=None):
     return chat
 
 
+def migrate_profile(conv, default_agent=None):
+    """Normalize a legacy current or parked conversation without moving its session."""
+    from accounts import saved_gateway_work
+
+    conv["profile_id"] = chat_selection.profile_id(conv, default_agent)
+    if saved_gateway_work(conv.get("agent"), conv.get("account"), conv.get("session")):
+        conv["gateway_work"] = True
+    for field in ("agent", "account", "model"):
+        conv.pop(field, None)
+
+
 def current(chat):
-    return {k: chat[k] for k in CONV_KEYS if k in chat}
+    conv = {k: chat[k] for k in (*CONV_KEYS, "agent", "account", "model") if k in chat}
+    if conv:
+        migrate_profile(conv)
+    return conv
 
 
 def nonempty(conv):
@@ -123,7 +126,7 @@ def get(chat, conv_id):
 def park(chat, keep_empty=False):
     """Move the current conversation into "convs" (dropped when it's empty). -> True if kept."""
     conv = current(chat)
-    for k in CONV_KEYS:
+    for k in (*CONV_KEYS, "agent", "account", "model"):
         chat.pop(k, None)
     if conv.get("conv_id") and (keep_empty or nonempty(conv)):
         chat.setdefault("convs", {})[conv["conv_id"]] = conv
@@ -131,11 +134,11 @@ def park(chat, keep_empty=False):
     return False
 
 
-def start_new(chat, agent, account, t=None, **fields):
+def start_new(chat, profile_id, t=None, **fields):
     """Park the current conversation and start an empty one. -> True if the old one was kept."""
     kept = park(chat)
     t = t or now()
-    chat.update(conv_id=new_id(), agent=agent, account=account, session=None, created=t, last_active=t, **fields)
+    chat.update(conv_id=new_id(), profile_id=profile_id, session=None, created=t, last_active=t, **fields)
     chat.pop("switch", None)
     chat.pop("carry", None)
     return kept
@@ -146,6 +149,7 @@ def activate(chat, conv_id):
     prev = chat.get("conv_id")
     target = (chat.get("convs") or {}).pop(conv_id)
     park(chat, keep_empty=True)  # an empty one too: the stay button may go back to it
+    migrate_profile(target)
     chat.update(target)
     return prev
 
@@ -204,13 +208,6 @@ def prune(chat, t=None):
         chat["convs"] = {c: v for c, v in chat["convs"].items() if c in keep}
 
 
-def label(conv, default_agent=None):
-    """Compact agent label."""
-    agent = (conv or {}).get("agent") or default_agent or "?"
-    account = (conv or {}).get("account")
-    return agent if not account or account == "main" else f"{agent}/{account}"
-
-
 def _agent_line(target, prev):
     name = destination_label(target)
     before = destination_label(prev) if prev else name
@@ -218,8 +215,7 @@ def _agent_line(target, prev):
 
 
 def destination_label(conv, default_agent=None):
-    agent = conv.get("agent") or default_agent or "?"
-    return chat_selection.destination_label(agent, conv.get("account") or accounts.DEFAULT, conv.get("model"))
+    return chat_selection.name(chat_selection.profile_id(conv, default_agent))
 
 
 def title(conv):
@@ -240,16 +236,15 @@ def route(chat, reply_id, here, agents, check=None, *, defer_preflight=False):
     if defer_preflight:
         return "switch", cid, None
     target = chat["convs"][cid]
-    agent = target.get("agent")
-    if agent not in agents:
-        return "fallback", cid, f"its agent {agent} isn't available here"
+    if chat_selection.chat_agent(target) not in agents:
+        return "fallback", cid, f"{destination_label(target)} is unavailable here"
     if not target.get("session"):
         return "fallback", cid, "it has no session to resume"
     if check:
         try:
             check(target)
         except ValueError as e:
-            return "fallback", cid, f"{label(target)} can't be used now ({e})"
+            return "fallback", cid, f"{destination_label(target)} can't be used now ({e})"
     return "switch", cid, None
 
 
@@ -274,18 +269,11 @@ def take_carry(chat, msg, sent=0):
     return True
 
 
-def resume_failed(agent, reply):
-    """An error reply saying the resumed session is gone (expired or deleted transcript)."""
-    reply = str(reply or "")
-    return reply.startswith((f"{agent} error:", f"{agent} failed")) and bool(RESUME_ERROR.search(reply))
-
-
 def switch_notice(target, prev, tz=None):
     """The notice sent before a switched turn runs (with the STAY_LABEL button)."""
     when = stamp(target.get("last_active") or target.get("created"), tz)
     return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
-                  ("Agent", _agent_line(target, prev)),
-                  ("Model", target.get("model")),
+                  ("Profile", _agent_line(target, prev)),
                   prev and nonempty(prev) and (f"Your previous conversation {quoted(title(prev))} is kept: "
                                                "reply to any of its messages to go back."))
 
@@ -303,12 +291,6 @@ def stay_notice(back, rerun=True, later=False):
     return notice("↩️ Back to previous conversation", ("Conversation", quoted(back)), what)
 
 
-def went_back_notice(left, back, why, rerun=True):
-    """The switched-to conversation couldn't take the turn (usage limit, session gone): back in `back`."""
-    return notice("↪️ Back to previous conversation", ("Conversation", quoted(back)),
-                  ("Reason", f"{quoted(left)}: {why}"), rerun and "Answering your message here.")
-
-
 def quoted(text):
     return f'"{text}"'
 
@@ -316,8 +298,7 @@ def quoted(text):
 def where_report(chat, tz=None, default_agent=None):
     conv = current(chat)
     agent = destination_label(conv, default_agent)
-    lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Agent: {agent}",
-             *([f"Model: {conv['model']}"] if conv.get("model") else []),
+    lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Profile: {agent}",
              f"Started: {stamp(conv.get('created'), tz)}" if conv.get("created") else "Started: -",
              f"Last active: {stamp(conv.get('last_active'), tz)}" if conv.get("last_active") else "Last active: -"]
     others = len(chat.get("convs") or {})
@@ -435,7 +416,7 @@ def save_reply(state, key, lock, save, conv, ids, reply=None, parts=None):
             save(state)
 
 
-def commit_turn(state, key, turn, initial_chat, session, account, what, update, save):
+def commit_turn(state, key, turn, initial_chat, session, what, update, save):
     """Commit the session and its state together, unless /new superseded the turn."""
     with turn.lock:
         if turn.aborted:
@@ -444,7 +425,7 @@ def commit_turn(state, key, turn, initial_chat, session, account, what, update, 
         turn.committed = True
         chat = state.setdefault(key, initial_chat)
         if session:
-            chat["session"], chat["account"] = session, account
+            chat["session"] = session
         update(chat)
         save(state)
     return True
@@ -456,18 +437,16 @@ def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz
     t = t or now()
     conv = {"conv_id": new_id(), "agent": agent, "account": account, "session": session,
             "title": task_title(task, t, tz), "created": t, "last_active": t, "last_reply": t}
-    if model:
-        conv["model"] = model
-    if task.get("run_profile_id"):
-        conv["profile_id"] = task["run_profile_id"]
+    conv.update(model=model, profile_id=task.get("run_profile_id"))
+    migrate_profile(conv)
     remember(conv, "user", prompt)
-    remember(conv, "assistant", reply, agent)
+    remember(conv, "assistant", reply, conv.get("profile_id"))
     chat.setdefault("convs", {})[conv["conv_id"]] = conv
     index(chat, message_ids, conv["conv_id"], t, reply)
     return conv["conv_id"]
 
 
-def add_turn(chat, conv_id, session, prompt, reply, agent, message_ids, t=None):
+def add_turn(chat, conv_id, session, prompt, reply, message_ids, t=None):
     """An unattended turn resumed conversation conv_id (current or parked; lib/devjobs/job_failures.py): its session,
     history and last activity, and its messages indexed there. It stays current or parked as it was.
     -> conv_id, or None when that conversation is gone."""
@@ -481,7 +460,7 @@ def add_turn(chat, conv_id, session, prompt, reply, agent, message_ids, t=None):
     conv["last_active"] = t
     conv["last_reply"] = max(round(time.time(), 3), round((conv.get("last_reply") or 0) + 0.001, 3))  # as record()
     remember(conv, "user", prompt)
-    remember(conv, "assistant", reply, agent)
+    remember(conv, "assistant", reply, conv.get("profile_id"))
     index(chat, message_ids, conv_id, t, reply)
     return conv_id
 
@@ -517,12 +496,10 @@ def chats_report(chat, tz=None, default_agent=None, *, menu=False):
         return notice("💬 Recent conversations", "None yet: just send a message."), None
     cur, lines = chat.get("conv_id"), []
     for i, c in enumerate(convs, 1):
-        who = label(c, default_agent)
+        who = destination_label(c, default_agent)
         fields = [f"{i}. {short_title(c)}", stamp(c.get("last_active") or c.get("created"), tz)]
-        if not menu and who != (default_agent or who):
+        if not menu:
             fields.append(who)
-        if not menu and c.get("model"):
-            fields.append(c["model"])
         lines.append(" · ".join(fields) + (" ← current" if c["conv_id"] == cur else ""))
     buttons = [(str(i), f"chat:go:{c['conv_id']}") for i, c in enumerate(convs, 1)]
     hint = "Tap a number to switch." if menu else "Tap a number (or send /chats 2) to switch."
@@ -545,18 +522,18 @@ def go_to(chat, conv_id, agents, check=None):
     target = (chat.get("convs") or {}).get(conv_id)
     if not target:
         return None, "that conversation is gone (older than 30 days)"
-    agent = target.get("agent")
-    if agent not in agents:
-        return target, f"its agent {agent} isn't available here"
+    if chat_selection.chat_agent(target) not in agents:
+        return target, f"{destination_label(target)} is unavailable here"
     if not target.get("session"):
         return target, "it has no session to resume"
     if check:
         try:
             check(target)
         except ValueError as e:
-            return target, f"{label(target)} can't be used now ({e})"
+            return target, f"{destination_label(target)} can't be used now ({e})"
     chat["convs"].pop(conv_id)
     park(chat)
+    migrate_profile(target)
     chat.update(target)
     chat.pop("switch", None)  # an older reply-switch's stay button is out of date now
     return target, None
@@ -565,6 +542,5 @@ def go_to(chat, conv_id, agents, check=None):
 def went_notice(target, prev, tz=None):
     when = stamp(target.get("last_active") or target.get("created"), tz)
     return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
-                  ("Agent", _agent_line(target, prev)),
-                  ("Model", target.get("model")),
+                  ("Profile", _agent_line(target, prev)),
                   "Your next message continues it. /chats to go back.")
