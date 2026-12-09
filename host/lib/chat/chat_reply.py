@@ -92,6 +92,18 @@ def limit_note(agent, limit):
     return f"{agent} hit its usage limit{f' (resets {resets})' if resets else ''}"
 
 
+def profile_error(profile, reason):
+    """Turn a launch or runtime error into a notice without exposing raw adapter output."""
+    why = {
+        "timeout": "The reply took too long and was stopped.",
+        "start_failed": "The profile could not start.",
+        "cancellation_unverified": "The previous attempt's cancellation could not be verified.",
+    }.get(reason, "The profile could not complete the reply.")
+    from chat.telegram_format import notice
+
+    return notice("❌ Reply failed", ("Profile", profile), ("Reason", why))
+
+
 NO_UPDATE = "NO_UPDATE"
 
 

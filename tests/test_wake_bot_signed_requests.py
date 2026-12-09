@@ -29,7 +29,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 import tasks  # noqa: E402  (the Lambda's)
-from ra_common import Refused, signed, turn  # noqa: E402
+from ra_common import Refused, agent_profiles, signed, turn  # noqa: E402
 import ra_common.activity  # noqa: E402
 import ra_common.trace  # noqa: E402
 from devjobs import dev_jobs as dj  # noqa: E402
@@ -113,6 +113,15 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertIsNone(req["origin_kind"])
         signed.check_task(KEY, req, self.now)
         self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["action"], "turn.sign_task")
+
+    def test_root_signs_the_approved_name_instead_of_a_caller_label(self):
+        pin = "p-" + "a" * 24
+        profile = agent_profiles.Profile(pin, "pro", "claude", "main", None, {})
+        with mock.patch.object(agent_profiles, "load", return_value={pin: profile}):
+            code, out, _ = self.ra_turn(["sign", "task"], self.followup(profile_id=pin, profile_name="fake"))
+        self.assertEqual(code, 0)
+        req = signed.check_task(KEY, json.loads(out), self.now)
+        self.assertEqual((req["profile_id"], req["profile_name"]), (pin, "pro"))
 
     def test_a_jobfail_turn_gets_no_signature(self):
         support_events = ra_common.activity.ACTIVITY_DIR
@@ -356,7 +365,10 @@ class AgentSideTest(unittest.TestCase):
         class Lam:
             def invoke(self, FunctionName, Payload):
                 calls.append(json.loads(Payload)["task_request"])
-                return {"Payload": io.BytesIO(b'{"ok": true}')}
+                result = {"ok": True}
+                if pin := calls[-1].get("profile_id"):
+                    result["profile"] = pin
+                return {"Payload": io.BytesIO(json.dumps(result).encode())}
 
         cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
         with (live_turn(kind) if kind else mock.patch.object(turn, "KINDS", turn.KINDS)), \
@@ -385,6 +397,20 @@ class AgentSideTest(unittest.TestCase):
         code, sent, _ = self.run_tasks(["list"], "jobfail")
         self.assertEqual((code, [c["action"] for c in sent]), (0, ["list"]))
         self.assertNotIn("sig", sent[0])
+
+    def test_agent_tasks_reports_selected_profile_name(self):
+        builtin = agent_profiles.Profile("claude-main", "pro", "claude", "main", None, {})
+        actions = (["create", "--at", "2026-12-31 09:00", "--summary", "Tomorrow", "--prompt", "p"],
+                   ["followup", "--in", "2d", "--reason", "Reply", "--prompt", "p"],
+                   ["edit", "t1234"])
+        with mock.patch("named_profiles.load", return_value={builtin.id: builtin}):
+            for argv in actions:
+                with self.subTest(action=argv[0]):
+                    code, sent, out = self.run_tasks([*argv, "--profile", "PRO"])
+                    self.assertEqual(code, 0)
+                    self.assertEqual(sent[0]["profile_id"], builtin.id)
+                    result = json.loads(out)
+                    self.assertEqual((result["profile"], result["profile_name"]), (builtin.id, "pro"))
 
     def test_agent_tasks_reads_prompt_file_into_the_signed_request(self):
         prompt = "Check tomorrow's reply.\n第二行 📅\n"

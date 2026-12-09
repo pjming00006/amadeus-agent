@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 
 import activity
 from activity_event import valid_trace_id
-from destinations import legacy_task_pin, task_profile_id
+from destinations import legacy_task_pin, task_profile_id, task_profile_label, task_profile_name
 import email_approval
 import handler as h
 import task_preferences
@@ -65,11 +65,16 @@ def routing(task, state):
     return {key: task[key] for key in ("profile_id", "agent", "account", "account_source") if key in task}
 
 
+def profile_name(task, state):
+    """Read display metadata from the same record as the pin."""
+    return (state if "profile_id" in state else task).get("profile_name")
+
+
 def preview(task, proposal):
     profiles = ()
     if "profile_id" in proposal:
-        profiles = (("Current profile", proposal["previous_profile"] or "default"),
-                    ("Proposed profile", proposal["profile_id"] or "default"))
+        profiles = (("Current profile", task_profile_label(proposal["previous_profile"], proposal.get("previous_name"))),
+                    ("Proposed profile", task_profile_label(proposal["profile_id"], proposal.get("profile_name"))))
     return notice("⏰ Change task settings?", ("Task", task["id"]), ("Summary", task.get("summary")), *profiles,
                   ("Current settings", task_preferences.summary(proposal["previous"])),
                   ("Proposed settings", task_preferences.summary(proposal["preferences"])),
@@ -89,7 +94,9 @@ def propose(schedule, task, req):
         old_pin = saved["profile_id"] if "profile_id" in saved else legacy_task_pin(saved)
         new_pin = task_profile_id(req["profile_id"])
         if new_pin != old_pin or "profile_id" not in saved:
-            pin_change = {"previous_profile": old_pin, "profile_id": new_pin}
+            pin_change = {"previous_profile": old_pin, "profile_id": new_pin,
+                          "previous_name": task_profile_name(old_pin, profile_name(task, state)),
+                          "profile_name": task_profile_name(new_pin, req.get("profile_name"))}
     if prefs == previous and not pin_change:
         raise ValueError("The task already has those settings.")
     owner = email_approval.owner_chat()
@@ -118,8 +125,13 @@ def propose(schedule, task, req):
             except ClientError:
                 raise ValueError("Task settings storage is unavailable.") from None
         raise ValueError("Telegram could not post the confirmation card.")
-    return {"ok": True, "id": task_id, "state": "waiting for the owner to confirm in Telegram",
-            "preferences": prefs, **({"profile": new_pin or "default"} if pin_change else {}), "card_id": f"{owner}:{sent.get('result', {}).get('message_id')}"}
+    out = {"ok": True, "id": task_id, "state": "waiting for the owner to confirm in Telegram",
+           "preferences": prefs, "card_id": f"{owner}:{sent.get('result', {}).get('message_id')}"}
+    if pin_change:
+        out["profile"] = new_pin or "default"
+        if pin_change["profile_name"]:
+            out["profile_name"] = pin_change["profile_name"]
+    return out
 
 
 def decide(cq, verb, task_id, nonce, get_task):
@@ -156,6 +168,7 @@ def decide(cq, verb, task_id, nonce, get_task):
             state["preferences"] = proposal["preferences"]
             if "profile_id" in proposal:
                 state["profile_id"] = proposal["profile_id"]
+                state["profile_name"] = proposal.get("profile_name")
         if not write(task_id, state, etag):
             return finish("refused", "Task settings changed. Ask again for a new confirmation.", "stale_card")
     except ValueError:

@@ -88,6 +88,16 @@ def task_profile_id(value):
     return value
 
 
+def task_profile_name(id_, name):
+    """Optional display metadata from a root-signed task request."""
+    return name if id_ and valid_profile_name(name) else None
+
+
+def task_profile_label(id_, name=None):
+    id_ = id_ or "default"
+    return f"{name} · {id_}" if name and name != id_ else id_
+
+
 def legacy_task_pin(task):
     """Keep verified older pins. Explicit main logins omitted the account field."""
     agent = task.get("agent")

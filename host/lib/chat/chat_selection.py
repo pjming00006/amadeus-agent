@@ -128,7 +128,13 @@ def pick_new(chat, agents, selector, default, registry):
         dest = current(chat, default, registry)
     if dest is None or dest.agent not in agents:
         raise Refused("This profile is unavailable.")
-    if dest.account == "alt":
+    if named_profiles.is_profile(dest.ref.id):
+        selection = job_routes.make_selection("chat", dest, "selected", "selected", ordered=True)
+        if selection.blocked:
+            raise Refused(f"{dest.label} cannot use its configured model.")
+        if job_routes.problem(selection, agents):
+            raise Refused(f"The login or model for {dest.label} is unavailable.")
+    elif dest.account == "alt":
         check_work_dir(dest.agent, dest.account, accounts.RA_ROOT)
     return dest
 
