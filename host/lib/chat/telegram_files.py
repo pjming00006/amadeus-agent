@@ -227,9 +227,9 @@ def unsupported_reply(agent, feature, path, others):
     others: {agent: features} for the other chat agents."""
     what = "images" if feature == "images" else "documents"
     can = [a for a, f in others.items() if a != agent and feature in f]
-    hint = (f"Send /new {can[0]} to switch to an agent that can, then ask it about the file."
-            if can else "No other agent here can either.")
-    return f"📎 File saved, not read\nSaved to: {path}\nAgent: {agent} can't read {what}.\n{hint}"
+    hint = (f"Send /new {can[0]} to switch to a profile that can, then ask it about the file."
+            if can else "No other profile here can read it.")
+    return f"📎 File saved, not read\nSaved to: {path}\nProfile: {agent} can't read {what}.\n{hint}"
 
 
 def send_unsupported(tg, msg, agent, feature, paths, agents, features_of):

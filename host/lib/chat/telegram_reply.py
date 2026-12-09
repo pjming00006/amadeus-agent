@@ -46,7 +46,7 @@ def inbound_text(msg, install_id):
 
 def route_reply(tb, state, key, msg, turn, agents, *, preserve_route=False, inbound: InboundText | None = None):
     """Apply carried context and route a reply against the saved chat. Caller holds the turn lock."""
-    chat = conversations.ensure(state.setdefault(key, tb.new_chat()), tb.default_agent())
+    chat = conversations.ensure(state.setdefault(key, {}), tb.default_agent())
     conversations.take_carry(chat, msg, turn.sent)
     # Carried quotes are context only. A carry sets "here" so its reference cannot switch sessions.
     reply = msg.get("reply_to")
@@ -95,7 +95,12 @@ def one_line(value, limit=NAME_MAX):
 def strip_label(quoted, agents):
     """Drop the "[codex] " / "[claude (alt)] " prefix labeled() puts on the bridge's replies,
     only for a known agent so a quoted "[todo] ..." stays."""
-    names = "|".join(re.escape(a) for a in agents or ())
+    try:
+        _, registry = chat_selection.catalog()
+    except chat_selection.Failed:
+        registry = {}
+    labels = {*(agents or ()), *(d.label for d in registry.values()), *(d.ref.id for d in registry.values())}
+    names = "|".join(re.escape(label) for label in sorted(labels))
     if not names:
         return quoted
     return re.sub(rf"\A\[(?:{names})(?: \([a-z0-9_-]{{1,32}}\))?\] ", "", quoted, count=1)

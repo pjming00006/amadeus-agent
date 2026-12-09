@@ -40,6 +40,16 @@ def registry(profiles):
     return agent_profiles.registry(profiles, destinations, accounts.provider_text("local"))
 
 
+def task_list_catalog():
+    """Current task display metadata, keyed by stable profile ID."""
+    try:
+        profiles = load()
+    except Failed:
+        return None
+    return {**{p.id: None for p in profiles.values() if p.retired},
+            **{ref.id: dest.label for ref, dest in registry(profiles).items()}}
+
+
 def report(destination, config):
     """Project the stable resolved ID and binding into the capability report."""
     import model_capabilities
@@ -72,65 +82,23 @@ def available():
     return callable(getattr(unattended_turn, "dispatch", None))
 
 
-def selected(id_):
-    if not available():
-        raise ValueError("Agent profiles need ordered destinations, capabilities and execution settings.")
-    try:
-        catalog = load()
-        profile = agent_profiles.active(catalog, id_)
-        from ra_common.destinations import Ref
-
-        return profile, registry(catalog)[Ref(id_)]
-    except (Failed, Refused) as e:
-        raise ValueError(str(e)) from None
-
-
 def is_profile(id_):
     return isinstance(id_, str) and bool(agent_profiles.PROFILE_ID.fullmatch(id_))
-
-
-def chat_options(chat, agents):
-    """Profile entries use stable IDs as commands, even when names collide."""
-    current = (chat or {}).get("profile_id")
-    if not available():
-        return []
-    try:
-        catalog = load()
-    except Failed:
-        return ["⚠️ Saved profiles are unreadable."]
-    lines = []
-    active = [dest for dest in registry(catalog).values() if dest.ref.id in catalog and dest.agent in agents]
-    chain = job_routes.ui_chain()
-    for dest, rank in job_routes.ordered(active, chain):
-        profile = catalog[dest.ref.id]
-        marker = "▶ " if profile.id == current else ""
-        prefix = job_routes.display_order(rank, chain)
-        binding = f" ({profile.account})" if profile.account else ""
-        lines.append(f"{marker}{prefix}{profile.name} · {profile.agent}{binding} · /new {profile.id}")
-    if current:
-        profile = catalog.get(current)
-        if not profile or profile.retired or profile.agent not in agents:
-            lines.append(f"⚠️ Saved profile unavailable: {current}")
-        else:
-            import host_config
-            import task_preferences
-            from ra_common.destinations import Ref
-
-            details = report(registry(catalog)[Ref(current)], host_config.load())
-            if details.observed_model_alias:
-                lines.append(f"Profile model: {details.observed_model_alias}")
-            lines.append(f"Profile defaults: {task_preferences.summary(profile.defaults)}")
-    return ["", "Saved profiles", *lines] if lines else []
 
 
 def launch_options(id_, agent):
     """Resolve the live catalog for a restored conversation."""
     if not id_:
         return {}
-    profile, dest = selected(id_)
-    if dest.agent != agent:
-        raise ValueError("The saved profile belongs to another provider.")
-    return launch_args({profile.id: profile}, dest)
+    try:
+        catalog = load()
+        dest = agent_profiles.active(catalog, id_) if is_profile(id_) else None
+        if dest is not None and dest.agent != agent:
+            raise Refused("The saved profile belongs to another provider.")
+        target = next((d for d in registry(catalog).values() if d.ref.id == id_), None)
+        return launch_args(catalog, target)
+    except (Failed, Refused) as e:
+        raise ValueError(str(e)) from None
 
 
 def plan(kind, default_agent, *, pin=None, root=None, profiles=None):
@@ -147,22 +115,6 @@ def resolve_pin(value, profiles=None):
         return agent_profiles.resolve_name(registry(load() if profiles is None else profiles), value)
     except (Failed, Refused) as e:
         raise ValueError(str(e)) from None
-
-
-def chat_fallback(agent, account, model=None):
-    """Resolve a configured chat fallback on its own binding and exact alias."""
-    if not available():
-        return None
-    import host_config
-    import model_capabilities
-    from ra_common import destinations
-
-    if agent not in model_capabilities.PROVIDERS:
-        return None
-    report = model_capabilities.selected(agent, account, model, host_config.load())
-    alias = report.observed_model_alias
-    ref = destinations.Ref(report.destination.id) if report.destination.id else None
-    return registry({}).get(ref) or job_routes.destination(agent, report.destination.account, alias)
 
 
 def route_launch(selection):

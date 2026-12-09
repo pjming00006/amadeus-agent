@@ -4,7 +4,7 @@ A conversation's every turn re-reads all of its context, and after a long pause 
 prompt cache has expired, so a new topic sent into an old conversation costs the most. When the
 chat's current conversation has had no new owner message for chat_idle_notice_minutes (agent_settings,
 default 30, 0 = off) after the agent's last reply, the bridge shows ONE notice per idle period with a
-"New Conversation" button (chat:idlenew:<token>, same as /new <same agent> <same account>).
+"New Conversation" button (chat:idlenew:<token>, same as /new).
 Size nudges use the same delivery and state immediately after a reply crosses a new threshold.
 Both notices offer "New + Summary" (chat:idlesummary:<token>).
 

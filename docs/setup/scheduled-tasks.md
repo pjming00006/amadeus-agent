@@ -10,10 +10,10 @@ You can also ask *"what's scheduled?"* or *"cancel the commit summary"*.
 When a task is due, EventBridge Scheduler wakes the host if needed, the task's agent runs the prompt in a
 fresh conversation, and the result arrives as **⏰ ID · summary**.
 
-- **Which agent:** the default agent (`agent_provider`) at the time the task runs, unless you named one when
-  asking ("…with codex"). If it has hit its usage limit, the task runs on your `chat_fallback` agent
-  automatically and the reply says *"(claude hit its limit, ran on codex)"*; with no fallback available, you
-  get a message saying it didn't run and why.
+- **Profile:** a task starts on its pin, its kind default or the global chain. If a profile is named in the
+  request, the agent can pin it with `--profile NAME_OR_ID`. See [routing](routing.md) for fallback.
+  Telegram task cards keep the name recorded when the pin was proposed. Older pins may show their ID.
+  `agent-tasks list` shows the current name.
 - **Times** are always your `timezone`, never UTC. The Confirm message shows the next run in plain local time,
   e.g. *Next run: Tue Nov 24 20:30 PST (in 1h 2m)*, and warns with ⚠️ when a one-time task's summary says
   "today"/"tonight"/"tomorrow" but the time is on another day. Check that line before tapping Confirm.
@@ -26,7 +26,7 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
 | `/every weekday 09:00 until 2026-12-31: PROMPT` | recurring; also `day`, `weekend`, `mon,thu`, `hourly`, `6h` |
 
 `/at` and `/every` are handled by the Lambda alone (no agent, active right away), so they work even when
-the host is broken; they run on the default agent at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
+the host is broken; they use the task routing default at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
 runs. When a task wakes the host and nothing else happens, the host stops again `task_idle_stop_minutes`
 (10) after it instead of `idle_stop_minutes` (see "Waking from your phone"), so a daily task costs about
 $0.30/month (about $1.35 with `task_idle_stop_minutes = 0`).

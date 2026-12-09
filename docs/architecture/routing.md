@@ -14,7 +14,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
   the refusal. Auto always walks the chain.
 - Fallback advances only after a replay-safe start, auth, quota or capacity refusal before tools or output.
 - Background work takes no profile or login from its creating chat. Each chat keeps its own current profile,
-  which the owner switches with `/new`. Chats use their own fallback setting.
+  which the owner switches with `/new NAME_OR_ID`. A bare `/new` keeps it. Chats use their own fallback setting.
 
 [Routing commands](../setup/routing.md)
 
@@ -92,15 +92,16 @@ Dev jobs sign the profile pin and full candidate order at queue time. The worker
 current registration, readiness and quota when starting the first turn. A job can advance after a verified
 refusal of that turn. The chosen runtime profile is used for subsequent rounds.
 
-Telegram starts each message on the selected conversation's route, including for a resumed session. With a
-configured chain, it uses the same fallback order and safe retry signals, with `down` as the default mode.
+Chats store the profile ID with the session. The bridge maps legacy current and parked conversations to
+built-in IDs when it reads state. A rename changes the catalog label and preserves every reference.
+The bridge uses the chat mode to walk the configured chain after a safe retry signal.
 Preflight failures and verified capacity rejections advance automatically. Quota rejections offer a
 Continue button bound to the stalled message and exact destination ID. The remaining IDs are consumed in
 order across attempts. Replying to a parked conversation checks its saved destination before applying the
 chat fallback mode. Each fallback switch parks the previous conversation and starts a new session. History,
 summaries, reply quotes and reaction excerpts only travel between matching account bindings. A switch to
-another binding receives the owner's new message and attachments. The return command names the original selection.
-When the chain is unset, the bridge uses its legacy `agent_settings.chat_fallback` handoff.
+another binding receives the owner's new message and attachments. The return command uses the original profile's current name.
+When the chain is unset, the bridge maps the install fallback setting to profile IDs.
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
 sources, a fixed reason and outcome. Attempts share the turn's trace ID.

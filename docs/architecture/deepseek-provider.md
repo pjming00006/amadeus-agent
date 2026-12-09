@@ -10,7 +10,7 @@ A cheap pay-as-you-go agent for chats and scheduled tasks: Codex, through the mo
 
 ```mermaid
 flowchart LR
-  tg["Telegram chat<br/>/new deepseek"] --> br["chat bridge<br/>provider_chat"]
+  tg["Telegram chat<br/>/new deepseek-flash"] --> br["chat bridge<br/>provider_chat"]
   br --> cx["codex exec<br/>CODEX_HOME=~/.codex-deepseek"]
   cx -->|"POST /v1/responses<br/>model = deepseek-flash | deepseek-pro"| gw["model gateway<br/>127.0.0.1:39200"]
   gw -->|"chat completions<br/>via the egress proxy"| ds["api.deepseek.com"]
@@ -19,8 +19,8 @@ flowchart LR
 
 #### Picking it
 
-- Not the default agent and not a usage-limit fallback: `/new deepseek` in a chat (or `/new deepseek flash`,
-  `/new deepseek pro`: below), or `--agent deepseek` on a scheduled task (`agent-tasks`). No dev jobs on it.
+- Select `deepseek-flash` or `deepseek-pro` in chat, scheduled tasks and email routes. Both profiles are
+  available for chat fallback when included in the chain.
 - Like `local`, only while `agent_settings.model_gateway = "on"`: `agentctl install` finds it by
   `USES_MODEL_GATEWAY=1` (`gateway_providers`), installs it, gives its account the MCP servers and skills, and
   `agentctl status` and `/agent` list it.
@@ -98,31 +98,14 @@ The estimate covers traced model calls at the published rates as of 2026-12-07.
 
 #### Per-conversation model
 
-`/new deepseek flash [message]` and `/new deepseek pro [message]` pick the alias for that conversation only. Both
-aliases are live on the gateway at once, under the one `deepseek` provider (same account dir, turn events say
-`provider: deepseek`, budgets stay per alias), so two chats can use different models side by side and no
-setting changes.
-
-- `providers/deepseek/provider.sh` lists them: `CHAT_MODELS="flash=deepseek-flash pro=deepseek-pro"` (word=alias,
-  the first is the default) and `CHAT_MODEL_SETTING=deepseek_model_alias`. `lib/chat/chat_selection.py` reads
-  both lines (`models_of`, `default_model`); any provider can offer models the same way.
-- Put the model word right after the agent (`/new deepseek pro hi`). New DeepSeek chats
-  use the shared gateway credential, including when switching from Claude Work.
-  The legacy `/new deepseek pro personal` spelling still works.
-- The alias is stored as the conversation's `model` and restored on reply-to-switch, `/chats`,
-  or Stay in Previous. `/new deepseek` uses the configured default. A bare `/new` keeps the
-  current alias. Saved Work sessions keep their original directory when resumed.
-- Each turn in the conversation passes `RA_MODEL=<alias>` to `provider_chat` (and to `provider_features` for
-  the file check: Pro gets the usual "can't read images" reply). `local_alias` takes `RA_MODEL` only when it is
-  one of `LOCAL_ALIASES`. Turns that resume the conversation unattended (owner decisions, peer mail, a failed
-  job's check) use it too. Background routing can pick either exact alias for a fresh attempt
-  ([job routing](routing.md)). DeepSeek has a single gateway credential binding.
-- Shown as `Model: deepseek-pro` (or `deepseek-flash (default)`) in the 🆕 notice and `/agent`.
+Use `/new deepseek-flash` or `/new deepseek-pro` to select a built-in profile. A bare `/new`
+keeps the current profile. Both profiles share the gateway credential. Flash supports images.
+Parked conversations keep their profile IDs. The bridge passes the profile's model alias to the adapter.
 
 #### Settings (`agent_settings`)
 
-- `deepseek_model_alias`: `deepseek-flash` (default) or `deepseek-pro`, for conversations without their own
-  model and for unqualified background routes. An invalid setting is reported as unavailable (it never uses
+- `deepseek_model_alias`: `deepseek-flash` (default) or `deepseek-pro`, used to map old chats without a saved model and for
+  unqualified background routes. An invalid setting is reported as unavailable (it never uses
   `local-qwen` or `luna`).
 - `deepseek_chat_sandbox`, `deepseek_turn_timeout_minutes`: as `local_*` (defaults `workspace-write`, 15).
 - `deepseek_mcp_servers`: `all` (default), `none`, or names (`providers/deepseek/mcp.py`).
@@ -146,11 +129,7 @@ lines other code greps for (`ACCOUNT_DIR=.codex-deepseek`, `USES_MODEL_GATEWAY=1
 **Tracing.** Turn events say `provider: deepseek`, tool events too, and the gateway's `model_call` events carry
 the alias. The analytics count it as a gateway provider (`host/analytics/macros/gateway_providers.sql`).
 
-**Fallback.** As for `local`: gateway off or not answering, no such alias, the key not set, a 5xx or a cut
-stream, or a turn over the timeout → `unavailable` with a plain reason, and the bridge runs the message on
-`chat_fallback` with one line, e.g. `deepseek isn't available (deepseek-flash isn't set up: its key isn't set
-(make gateway-secret NAME=deepseek_api_key)), so claude answers this.` A daily budget refusal (429) is a plain
-error, not a fallback.
+**Fallback.** See [routing](routing.md) for chat fallback after a verified refusal.
 
 #### Unverified until run live
 
@@ -166,7 +145,7 @@ local fake server. Not run against DeepSeek (no key on the host):
 - Tool-call reliability over long sessions, and quality near the 256K window.
 - Images through `--image` with flash.
 
-What to try first: `make gateway-status`, then `/new deepseek`, a plain question, a shell command
-(`ls ~/workspace`), a file edit, an MCP tool, a photo; then `/new deepseek pro` (a photo gets the "can't read
+What to try first: `make gateway-status`, then `/new deepseek-flash`, a plain question, a shell command
+(`ls ~/workspace`), a file edit, an MCP tool, a photo; then `/new deepseek-pro` (a photo gets the "can't read
 images" reply). Read the
 gateway's `model_call` events (`/srv/agent/traces/models/`) for status codes and tokens.

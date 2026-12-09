@@ -20,6 +20,8 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
+from chat import email_relay  # noqa: E402
+from ra_common.agent_profiles import Profile  # noqa: E402
 
 LA = ZoneInfo("America/Los_Angeles")
 NOW = datetime(2026, 11, 24, 18, 28, tzinfo=LA)  # a Tuesday evening
@@ -198,6 +200,53 @@ class TasksTest(unittest.TestCase):
         self.assertTrue({"agent", "account", "account_source"}.isdisjoint(self.stored(out["id"])))
         self.assertIn("Profile: codex-alt", self.sent[-1][1]["text"])
         self.assertFalse(self.create(at="2026-11-30 09:00", summary="Mon 09:00", profile_id="Bad One!")["ok"])
+
+    def test_named_pin_is_shown_and_frozen_in_confirmation(self):
+        pin = "p-" + "a" * 24
+        out = self.create(at="2026-11-25 09:00", profile_id=pin, profile_name="pro")
+        card = self.confirmation(out)
+        self.assertEqual((out["profile"], out["profile_name"]), (pin, "pro"))
+        self.assertIn(f"Profile: pro · {pin}", card["text"])
+        self.assertFalse(tasks.is_confirm_message(dict(card, text=card["text"].replace("Profile: pro", "Profile: new")),
+                                                  f"task:on:{out['id']}", out["id"]))
+        self.confirm(out["id"], card)
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+
+        followup = self.followup(profile_id=pin, profile_name="new")
+        self.assertEqual((followup["profile"], followup["profile_name"]), (pin, "new"))
+        self.assertIn(f"Profile: new · {pin}", self.sent[-1][1]["text"])
+
+    def test_tasks_list_uses_current_pin_name_after_rename_and_reuse(self):
+        pin, other = ("p-" + letter * 24 for letter in "ab")
+        out = self.create(at="2026-11-25 09:00", profile_id=pin, profile_name="pro")
+        confirmation = self.confirmation(out)
+        catalog = {p.id: p for p in (Profile(pin, "long", "codex", "alt", None, {}),
+                                    Profile(other, "pro", "codex", "alt", None, {}))}
+        with mock.patch.object(h, "CHAT_QUEUE_URL", "q"), \
+                mock.patch.object(h, "instance", return_value={"State": {"Name": "running"}}) as instance, \
+                mock.patch.object(h, "send_to_bridge") as queue, \
+                mock.patch("named_profiles.load", return_value=catalog):
+            self.assertEqual(h.cmd_task("/tasks", 7, "42")["body"], "ok")
+            (body,), _ = queue.call_args
+            self.assertTrue(email_relay.wanted(body))
+            self.assertEqual(tasks.activity.RECORDED[-1]["details"]["trace_id"], body["trace_id"])
+            tg = mock.Mock()
+            with mock.patch.object(email_relay.tracing, "write_action") as trace:
+                email_relay.relay(tg, body)
+            chat_id, reply = tg.send.call_args.args
+            self.assertEqual(chat_id, 7)
+            self.assertIn(f"Profile: long · {pin}", reply)
+            self.assertNotIn("Profile: pro", reply)
+            self.assertEqual(trace.call_args.args, ("bridge", "bridge.tasks_list", "ok", None, body["trace_id"]))
+
+            instance.return_value = {"State": {"Name": "stopped"}}
+            offline = json.loads(h.cmd_task("/tasks", 7, "42")["body"])["text"]
+            self.assertIn(f"Profile: {pin} (catalog unavailable)", offline)
+            self.assertNotIn("Profile: pro", offline)
+            queue.assert_called_once()
+
+        self.confirm(out["id"], confirmation)  # the old approval text still verifies
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
 
     def test_create_rejects_utc(self):
         for req in ({"at": "2026-11-25T04:30:00Z"}, {"schedule": "at(2026-11-25T04:30:00Z)"}):
@@ -805,7 +854,7 @@ class TasksTest(unittest.TestCase):
         )
         self.enterContext(mock.patch.object(tasks.activity, "BUCKET", "test"))
         self.enterContext(mock.patch.object(tasks.activity, "s3", return_value=s3))
-        out = self.create(at="2026-11-24 20:30", profile_id="claude-alt",
+        out = self.create(at="2026-11-24 20:30", profile_id="claude-alt", profile_name="work-long",
                           preferences={"reasoning_effort": "low"})
         tid = out["id"]
         create_card = self.confirmation(out)
@@ -818,7 +867,7 @@ class TasksTest(unittest.TestCase):
         def edit_request(value):
             req = {"action": "edit", "id": tid, "preferences": value, "chat_id": "7", "user_id": "42"}
             if "turn_timeout_seconds" in value:
-                req["profile_id"] = "codex-main"
+                req.update(profile_id="codex-main", profile_name="quick")
             return req
 
         def propose(value):
@@ -859,6 +908,8 @@ class TasksTest(unittest.TestCase):
             failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
         self.assertFalse(failed["ok"])
         second, = newer
+        self.assertIn("Current profile: work-long · claude-alt", second["message"]["text"])
+        self.assertIn("Proposed profile: quick · codex-main", second["message"]["text"])
         tasks.handle_callback(first)
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
         tasks.handle_callback(dict(second, **{"from": {"id": 7}}))
@@ -880,6 +931,7 @@ class TasksTest(unittest.TestCase):
                          {k: v for k, v in persisted.items() if k not in ("chat_id", "chat_title")})
         listed = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((listed["preferences"], listed["profile"]), (approved, "codex-main"))
+        self.assertNotIn("profile_name", listed)
 
         clear_pin = self.sign({"action": "edit", "id": tid, "profile_id": None, "chat_id": "7", "user_id": "42"})
         self.assertTrue(tasks.handle_request(clear_pin)["ok"])
@@ -890,6 +942,7 @@ class TasksTest(unittest.TestCase):
         tasks.handle_callback({"id": "cq", "from": {"id": 42}, "data": data, "message": message})
         listed = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((listed["preferences"], listed["profile"]), (approved, "default"))
+        self.assertNotIn("profile_name", listed)
 
         self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
         h.handle_scheduled({"id": tid, "preferences": {"reasoning_effort": "high"}, "account": "main"})

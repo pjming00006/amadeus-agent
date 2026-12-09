@@ -34,7 +34,7 @@ for the project that owns the upstream API key.
 ### Chat with it from Telegram
 
 The `local` agent runs Codex against the gateway ([local-provider.md](../architecture/local-provider.md)): send
-`/new local` in a chat (or create a task with `--agent local`). It asks for `agent_settings.local_model_alias`
+`/new local` in a chat (or create a task with `--profile local`). It asks for `agent_settings.local_model_alias`
 (default `local-qwen`; set `luna` to compare the same harness on OpenAI's model). When the gateway or the model
 isn't available, the message goes to the fallback agent (Claude) with one line saying why.
 
@@ -48,7 +48,7 @@ A cheaper agent for chats and scheduled tasks: the same Codex harness on DeepSee
    are deployed.
 3. From the laptop, run `make gateway-secret NAME=deepseek_api_key`. It restarts egress and the gateway.
 4. Check: `make gateway-status` shows `deepseek-flash` and `deepseek-pro` ready.
-5. In a chat: `/new deepseek`. Tasks: `--agent deepseek`.
+5. In a chat: `/new deepseek-flash`. Tasks: `--profile deepseek-flash`.
 
 Optional `agent_settings`: `deepseek_model_alias = "deepseek-pro"` (stronger, text only; default
 `deepseek-flash`, which reads images), `model_gateway_daily_usd_deepseek-flash = "5"` (the $2 default is an

@@ -118,7 +118,7 @@ class HostConfigTest(unittest.TestCase):
         dev_jobs.JOBS_DIR = self.dir / "jobs"
         try:
             tb.save_state({"1": {"agent": "fake"}})
-            self.assertEqual(tb.load_state(), {"1": {"agent": "fake"}})
+            self.assertEqual(tb.load_state(), {"1": {"profile_id": "legacy:fake:main"}})
             self.assertEqual(tb.STATE_FILE.read_text(), json.dumps({"1": {"agent": "fake"}}, indent=1))
             dev_jobs.save_job({"id": "abc123", "status": "queued", "created": "t"})
             self.assertEqual(dev_jobs.load_job("abc123")["status"], "queued")

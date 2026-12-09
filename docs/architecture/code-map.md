@@ -45,7 +45,7 @@ host/lib/needrestart.conf   -> /etc/needrestart/conf.d (agentctl install): needr
                             host apt-get runs only via agentctl apt_get / mcp_runtime.apt_get (NEEDRESTART_MODE=l)
 host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
                             CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), pick/from_env, logged_in.
-                            No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
+                            No host-wide "active" account: each chat selects a profile (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
 host/lib/job_routes.py      plans background attempts from stable destination IDs and explicit job selections;
@@ -57,8 +57,7 @@ host/providers/<name>/capabilities.py capability facts and observed launch setti
 host/lib/chat/capability_card.py Telegram capability card backed by the same reports
 host/lib/named_profiles.py  root-approved profile catalog for routing, capability reports and launch defaults;
                             ra_common/agent_profiles.py owns the on-disk format and retired IDs
-host/lib/chat/chat_selection.py  each chat's (agent, account, model): /new [agent [model]] [account] parsing + checks,
-                            /agent report; models from provider.sh CHAT_MODELS (deepseek flash|pro), RA_MODEL
+host/lib/chat/chat_selection.py  chat profile resolution, /new selection, legacy state mapping and /agent readiness
 host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
                             (getChat, cached); known() groups for `agent-tasks chats`
 host/lib/chat/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,

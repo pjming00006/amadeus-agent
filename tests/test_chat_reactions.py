@@ -246,7 +246,7 @@ class BridgeReactionTest(unittest.TestCase):
 
     def test_goes_to_the_reacted_message_conversation(self):
         a_reply = self.say("topic A")
-        tb.new_conversation(self.state, "1", "/new", tb.chat_agents())
+        tb.new_conversation(self.state, "1", "claude-main")
         self.say("topic B")
         self.react(a_reply, ["🔥"])
         self.say("more B")

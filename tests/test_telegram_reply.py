@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import types
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 import support
@@ -198,13 +199,16 @@ class BridgeReplyTest(unittest.TestCase):
         state = {}
         msg = {"chat_id": 1, "user_id": USER, "text": "my question", "message_id": 3,
                "reply_to": {"from": "bot", "text": "z" * 2500}}
-        self.addCleanup(setattr, tb, "pick_fallback", tb.pick_fallback)
-        tb.pick_fallback = lambda *a, **k: ("codex", "main")
         tb.chat_agents = lambda: ["claude", "codex"]
-        tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None}) if agent == "claude" else ("s2", "ok", None)
-        tb.handle(self.tg, {USER}, state, msg)
-        self.assertIn("z" * 2000, state["1"]["stalled"]["text"])
-        tb.handle(self.tg, {USER}, state, {"chat_id": 1, "user_id": USER, "command": "fallback", "agent": "codex"})
+        tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None, "safe_retry": "quota"}) \
+            if agent == "claude" else ("s2", "ok", None)
+        with mock.patch.object(tb.host_config, "chat_fallback", return_value=["codex"]), \
+                mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            tb.handle(self.tg, {USER}, state, msg)
+            self.assertIn("z" * 2000, state["1"]["stalled"]["text"])
+            _, _, profile, offer = self.tg.last()[1][0][1].split(":")
+            body = {"chat_id": 1, "user_id": USER, "command": "fallback", "agent": profile, "route_offer": offer}
+            tb.handle(self.tg, {USER}, state, body)
         self.assertTrue(state["1"]["history"][0]["text"].endswith("my question"))
 
     def test_no_reply_unchanged(self):
