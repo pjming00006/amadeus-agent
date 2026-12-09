@@ -415,14 +415,13 @@ def main():
     if req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
         out["note"] = f"Confirm card sent to {target['label']}"
     if a.action == "list" and isinstance(out, dict) and out.get("ok"):
-        try:
-            registry = named_profiles.registry(named_profiles.load())
-        except named_profiles.Failed:
-            registry = {}
-        names = {d.ref.id: d.label for d in registry.values()}
+        from ra_common.destinations import task_profile_fields
+
+        catalog = named_profiles.task_list_catalog()
         for task in out.get("tasks", []):
-            if (id_ := task.get("profile")) in names:
-                task["profile_name"] = names[id_]
+            task.pop("profile_name", None)  # a wake bot deployed earlier may still return a snapshot
+            task.pop("profile_status", None)
+            task.update(task_profile_fields(task.get("profile"), catalog))
     if a.action == "chats" and isinstance(out, dict):
         out["chats"] = learn_migrations(out.get("chats") or [])
         for c in out.get("chats") or []:

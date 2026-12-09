@@ -40,6 +40,16 @@ def registry(profiles):
     return agent_profiles.registry(profiles, destinations, accounts.provider_text("local"))
 
 
+def task_list_catalog():
+    """Current task display metadata, keyed by stable profile ID."""
+    try:
+        profiles = load()
+    except Failed:
+        return None
+    return {**{p.id: None for p in profiles.values() if p.retired},
+            **{ref.id: dest.label for ref, dest in registry(profiles).items()}}
+
+
 def report(destination, config):
     """Project the stable resolved ID and binding into the capability report."""
     import model_capabilities

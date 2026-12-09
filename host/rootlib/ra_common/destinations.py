@@ -98,6 +98,35 @@ def task_profile_label(id_, name=None):
     return f"{name} · {id_}" if name and name != id_ else id_
 
 
+def task_profile_fields(id_, catalog):
+    """Display metadata for a current pin. A null entry marks a retired ID."""
+    if not id_ or id_ == "default":
+        return {}
+    if catalog is None:
+        return {"profile_status": "catalog unavailable"}
+    if id_ not in catalog:
+        return {"profile_status": "unavailable"}
+    if catalog[id_] is None:
+        return {"profile_status": "retired"}
+    if name := task_profile_name(id_, catalog[id_]):
+        return {"profile_name": name}
+    return {"profile_status": "unavailable"}
+
+
+def task_list_text(heading, cards, catalog=None):
+    """Render current pins into the scheduled task cards supplied by the wake bot."""
+    blocks = [heading]
+    for text, id_ in cards:
+        if id_:
+            fields = task_profile_fields(id_, catalog)
+            label = task_profile_label(id_, fields.get("profile_name"))
+            if status := fields.get("profile_status"):
+                label += f" ({status})"
+            text += f"\n  Profile: {label}"
+        blocks.append(text)
+    return "\n\n".join(blocks)
+
+
 def legacy_task_pin(task):
     """Keep verified older pins. Explicit main logins omitted the account field."""
     agent = task.get("agent")
