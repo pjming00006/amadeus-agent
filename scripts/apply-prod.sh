@@ -12,7 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 plan="$tmp/tfplan"
 "$tf" -chdir="$tf_dir" plan -input=false -out="$plan"
 "$tf" -chdir="$tf_dir" show -json "$plan" |
-  "$python" -I terraform/modules/deployer/check_host_telegram.py "${allow[@]}"
+  "$python" -I terraform/modules/deployer/check_host_telegram.py ${allow[@]+"${allow[@]}"}
 read -r -p "Apply this plan? Type yes to continue. " answer
 if [ "$answer" != yes ]; then
   echo "Apply cancelled." >&2
