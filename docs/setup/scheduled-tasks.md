@@ -2,7 +2,7 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 
 ### Scheduled tasks
 
-Ask the bot in plain words, e.g. *"every weekday at 9 summarize new commits in my-vault, until
+Ask the bot in plain words, e.g. *"every weekday at 9 summarize new commits in the project, until
 Christmas"* or *"tomorrow at 6pm check whether CI passed"*. The agent turns that into a schedule, and you get
 a message with the parsed schedule and **Confirm / Cancel** buttons. Nothing runs until you tap Confirm.
 You can also ask *"what's scheduled?"* or *"cancel the commit summary"*.

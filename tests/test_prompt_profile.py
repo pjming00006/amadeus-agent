@@ -74,7 +74,7 @@ class ProfileTest(unittest.TestCase):
             lean = agent_memory.memory_section("local", "lean")
             full = agent_memory.memory_section("local", "full")
         self.assertIn(f"{d}/MEMORY.md", lean)
-        self.assertIn("not into memory", lean)
+        self.assertIn("Keep project and feature notes out of agent memory", lean)
         self.assertIn("`modified:` timestamp", lean)
         self.assertNotIn("Secret pref", lean)
         self.assertIn("Secret pref", full)

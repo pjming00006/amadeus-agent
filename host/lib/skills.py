@@ -39,6 +39,7 @@ from contextlib import contextmanager
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import accounts  # noqa: E402  (same directory)
+import host_config  # noqa: E402
 from mcp_host import mcp_registry  # noqa: E402
 from tracing import tracing  # noqa: E402
 
@@ -52,6 +53,7 @@ MCP_DEPENDENCIES = {
     "flight-price-baseline": {"google-flights"},
     "web-ladder": {"browser", "laptop-browser"},
 }
+VAULT_SKILLS = {"flight-price-baseline"}
 
 
 def log(msg):
@@ -197,50 +199,59 @@ def install_one(src, target_dir, name):
 @contextmanager
 def skill_sources(root):
     """Prepare skill trees for this install. A None source removes the installed skill."""
-    allowed = mcp_registry.instance_allowlist(root)
+    switches = host_config.instance_policy()
+    policy = switches.load(root)
+    allowed = switches.mcp_allowlist(policy)
+    vault = switches.vault(policy)
     skills = repo_skills(root)
-    if allowed is None:
-        yield skills, False
-        return
+    disabled = {}
     # Skills use the install allowlist. Runtime install and registration separately
     # validate enabled entries, so a broken server build cannot block skill cleanup.
     with tempfile.TemporaryDirectory() as staging:
-        for name in skills.keys() & MCP_DEPENDENCIES.keys():
-            if not (MCP_DEPENDENCIES[name] & allowed):
+        for name in skills.keys() & (MCP_DEPENDENCIES.keys() | VAULT_SKILLS):
+            if name in VAULT_SKILLS and not vault["enabled"]:
+                disabled[name] = "vault.skill.disable"
+            elif allowed is not None and name in MCP_DEPENDENCIES and not (MCP_DEPENDENCIES[name] & allowed):
+                disabled[name] = "mcp.skill.disable"
+            if name in disabled:
                 skills[name] = None
                 continue
             src = skills[name]
             raw = (src / "SKILL.md").read_text()
-            rendered = mcp_registry.filter_guidance(raw, allowed)
+            rendered = raw if allowed is None else mcp_registry.filter_guidance(raw, allowed)
+            if name in VAULT_SKILLS:
+                rendered = rendered.replace("{VAULT_PATH}", vault["clone_path"]).replace(
+                    "{VAULT_REPO}", vault["repo"].split("/")[1])
             if rendered != raw:
                 dst = pathlib.Path(staging) / name
                 shutil.copytree(src, dst, symlinks=True)
                 (dst / "SKILL.md").write_text(rendered)
                 skills[name] = dst
-        yield skills, True
+        reconcile = VAULT_SKILLS | (MCP_DEPENDENCIES.keys() if allowed is not None else set())
+        yield skills, disabled, reconcile
 
 
 def install(providers, home=None, root=RA_ROOT):
     """Install or remove managed skills. Returns the number of errors."""
     try:
-        with skill_sources(root) as (skills, configured):
-            return install_targets(skills, providers, home, root, configured)
+        with skill_sources(root) as (skills, disabled, reconcile):
+            return install_targets(skills, providers, home, root, disabled, reconcile)
     except (OSError, ValueError) as e:
         log(f"error: {e}")
         return 1
 
 
-def install_targets(skills, providers, home, root, configured):
+def install_targets(skills, providers, home, root, disabled, reconcile):
     active = targets(providers, home=home, root=root)
-    destinations = targets(mcp_registry.known_providers(root), home=home, root=root,
-                           include_old_work=True) if configured else active
+    old = targets(mcp_registry.known_providers(root), home=home, root=root, include_old_work=True) if reconcile else []
+    destinations = dict.fromkeys(active + old)
     errors = 0
     for t in destinations:
         for name, src in skills.items():
             dst = t / name
-            if t not in active and (name not in MCP_DEPENDENCIES or not os.path.lexists(dst)):
+            if t not in active and name not in reconcile:
                 continue
-            if src is None and not os.path.lexists(dst):
+            if (src is None or t not in active) and not os.path.lexists(dst):
                 continue
             try:
                 r = f"disabled (backup: {backup_skill(dst)})" if src is None else install_one(src, t, name)
@@ -248,10 +259,10 @@ def install_targets(skills, providers, home, root, configured):
                 log(f"error: {name} -> {t}: {e}")
                 errors += 1
                 if src is None:
-                    tracing.write_action("agentctl", "mcp.skill.disable", "error", "skill_remove_failed")
+                    tracing.write_action("agentctl", disabled[name], "error", "skill_remove_failed")
                 continue
             if src is None:
-                tracing.write_action("agentctl", "mcp.skill.disable", "ok")
+                tracing.write_action("agentctl", disabled[name], "ok")
             if r != "unchanged":
                 log(f"{name} -> {t / name}: {r}")
     return errors
@@ -259,7 +270,7 @@ def install_targets(skills, providers, home, root, configured):
 
 def status(providers, home=None, root=RA_ROOT):
     lines = []
-    with skill_sources(root) as (skills, _):
+    with skill_sources(root) as (skills, _, _):
         for name, src in skills.items():
             for t in targets(providers, home=home, root=root):
                 dst = t / name

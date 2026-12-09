@@ -167,8 +167,8 @@ class HookTest(unittest.TestCase):
             subprocess.run(["bash", str(INSTALL), str(clone), "repo"], check=True, capture_output=True, env=GIT_ENV)
             # the old probe would now report "write access: NO"
             self.assertNotEqual(git(clone, "push", "--dry-run", "origin", "HEAD", check=False).returncode, 0)
-            r = subprocess.run(["bash", "-c", probe], env={**GIT_ENV, "DEST": str(clone)}, capture_output=True,
-                               text=True)
+            r = subprocess.run(["bash", "-c", probe], env={**GIT_ENV, "DEST": str(clone), "url": str(remote)},
+                               capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(git(remote, "for-each-ref").stdout, "")
 
@@ -240,7 +240,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.hook(repo, ".local").read_text(), "#!/bin/sh\necho b\n")
 
     def test_exempt_repos_get_no_guard(self):
-        for name in ("my-vault", "remote-agent-memory", "reading-companion", "owner-Brain"):
+        for name in ("remote-agent-memory", "reading-companion", "Reading-Companion"):
             with self.subTest(name=name):
                 repo = self.clone(name)
                 r = self.install(repo)
@@ -248,9 +248,9 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse(self.hook(repo).exists())
 
     def test_exempt_repo_loses_an_earlier_guard_and_gets_its_own_hook_back(self):
-        repo = self.clone("my-vault")
+        repo = self.clone("reading-companion")
         self.hook(repo).write_text(LEGACY)
-        self.assertIn("removed from my-vault", self.install(repo).stdout)
+        self.assertIn("removed from reading-companion", self.install(repo).stdout)
         self.assertFalse(self.hook(repo).exists())
         shutil.copy(HOOK, self.hook(repo))
         self.hook(repo, ".local").write_text("#!/bin/sh\necho mine\n")
@@ -264,7 +264,7 @@ class InstallTest(unittest.TestCase):
     def test_exempt_list_covers_every_repo_that_pushes_main(self):
         text = INSTALL.read_text()
         exempt = re.search(r"^EXEMPT=\(([^)]*)\)", text, re.M).group(1).split()
-        self.assertEqual(sorted(exempt), ["my-vault", "reading-companion", "remote-agent-memory"])
+        self.assertEqual(sorted(exempt), ["reading-companion", "remote-agent-memory"])
         # memory-backup.sh pushes the backup clone's main
         backup = (ROOT / "host/lib/memory-backup.sh").read_text()
         self.assertIn("workspace/remote-agent-memory", backup)
@@ -280,21 +280,21 @@ class InstallTest(unittest.TestCase):
 class AgentctlTest(unittest.TestCase):
     def test_clone_installs_the_guard_before_allowing_the_repo(self):
         body = (ROOT / "host/bin/agentctl").read_text().split("cmd_clone() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertTrue(body.rstrip().endswith('install_pre_push "$1"\n  github_repo_allow "$1"'))
+        self.assertTrue(body.rstrip().endswith('install_pre_push "$1" "$dest" || return 1\n  github_repo_allow "$1"'))
         install = (ROOT / "host/bin/agentctl").read_text().split("cmd_install() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("\n  ensure_git_hooks\n", install)
+        self.assertIn("\n  ensure_git_hooks || return 1\n", install)
 
     def test_install_reapplies_to_every_listed_clone(self):
         with tempfile.TemporaryDirectory() as d:
             home = pathlib.Path(d, "home")
             ws = home / "workspace"
             ws.mkdir(parents=True)
-            for name in ("remote-agent", "personalAccounting", "my-vault"):
+            for name in ("remote-agent", "personalAccounting", "personal-notes"):
                 git(d, "init", "-q", "-b", "main", str(ws / name))
             (ws / "personalAccounting/.git/hooks/pre-push").write_text(LEGACY)
-            (ws / "my-vault/.git/hooks/pre-push").write_text(LEGACY)
+            (ws / "personal-notes/.git/hooks/pre-push").write_text(LEGACY)
             repos = pathlib.Path(d, "repos")
-            repos.write_text("o/remote-agent\no/personalAccounting\no/my-vault\no/not-cloned\no/..\nbad line\n")
+            repos.write_text("o/remote-agent\no/personalAccounting\no/personal-notes\no/not-cloned\no/..\nbad line\n")
             script = (f"AGENT_USER=agent; AGENT_HOME='{home}'; RA_ROOT='{ROOT / 'host'}'; GITHUB_REPOS_FILE='{repos}'\n"
                       'log() { echo "LOG $*"; }\n'
                       'sudo() { [ "$1 $2 $3" = "-u agent -H" ] || exit 9; shift 3; "$@"; }\n'
@@ -304,13 +304,138 @@ class AgentctlTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             for name in ("remote-agent", "personalAccounting"):
                 self.assertEqual((ws / name / ".git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
-            self.assertFalse((ws / "my-vault/.git/hooks/pre-push").exists())
+            self.assertEqual((ws / "personal-notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
             self.assertNotIn("LOG", r.stdout)  # no warnings: not-cloned and bad lines are skipped quietly
 
     def test_install_without_a_repo_list(self):
         script = ("GITHUB_REPOS_FILE=/nonexistent/repos\n" + agentctl_function("ensure_git_hooks")
                   + "ensure_git_hooks && echo ok\n")
         self.assertEqual(subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout, "ok\n")
+
+    def test_only_the_configured_vault_clone_is_exempt(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            for clone in (root / "custom notes", workspace / "notes"):
+                git(root, "init", "-q", str(clone))
+                git(clone, "remote", "add", "origin", "git@github.com:owner/notes.git")
+            repo_list = root / "repos"
+            repo_list.write_text("other/notes\n")
+            vault_hook = root / "custom notes/.git/hooks/pre-push"
+            vault_hook.write_text(LEGACY)
+            env = {**GIT_ENV, "RA_TRACES": str(root / "traces"), "RA_TRACE_ID": "t_0123456789abcdef"}
+            functions = agentctl_function("install_pre_push") + agentctl_function("ensure_git_hooks")
+            script = r"""
+AGENT_HOME=$1 RA_ROOT=$2 GITHUB_REPOS_FILE="$1/repos" AGENT_USER=agent
+VAULT_REPO=$4 VAULT_PATH="$1/custom notes" VAULT_ENABLED=$3
+log() { echo "$*" >&2; }
+sudo() { shift 3; "$@"; }
+load_channel_switches() {
+  [ "$*" = apply-vault-policy ] || return 9
+  echo "$VAULT_REPO" > "$AGENT_HOME/retained"
+}
+""" + functions + "\nensure_git_hooks"
+            shell = ["bash", "-eu", "-c", script, "_", d, str(ROOT / "host")]
+            r = subprocess.run([*shell, "true", "Other/Notes"], capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("clone of vault.repo", r.stderr)
+            self.assertTrue(vault_hook.exists())
+            self.assertFalse((root / "retained").exists())
+            for enabled in ("true", "false"):
+                r = subprocess.run([*shell, enabled, "Owner/Notes"],
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((root / "retained").read_text(), "Owner/Notes\n")
+                self.assertEqual(vault_hook.exists(), enabled == "false")
+                self.assertEqual((workspace / "notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
+            [log] = (root / "traces/turns").glob("*.jsonl")
+            events = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([e["outcome"] for e in events], ["error", "ok", "ok"])
+            for event in events:
+                self.assertEqual((event["action"], event["trace_id"], event["meta"]),
+                                 ("vault.hook.reconcile", "t_0123456789abcdef", {}))
+
+    def test_disabled_vault_provisioning_stops_before_access(self):
+        script = r"""
+AGENT_HOME=/home/agent
+repo_check() { :; }
+load_channel_switches() { [ "$*" = "repo-policy OWNER/Notes" ] || return 9; return 3; }
+as_agent_repo() { echo "would run as agent"; }
+install_pre_push() { echo "would set hook"; }
+github_repo_allow() { echo "would add to allowlist"; }
+"""
+        for func in ("cmd_clone", "cmd_repo_key"):
+            result = subprocess.run(["bash", "-eu", "-c", script + agentctl_function(func) + f"\n{func} OWNER/Notes"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def clone_with_fake_github(self, d, prepare):
+        """cmd_clone owner/notes against a fake ssh that serves local bare repos and logs every target."""
+        root = pathlib.Path(d)
+        remotes, home = root / "remotes", root / "home"
+        for name in ("notes", "vault"):
+            seed = root / f"seed-{name}"
+            git(root, "init", "-q", "-b", "main", str(seed))
+            git(seed, "commit", "-q", "--allow-empty", "-m", name)
+            git(root, "clone", "-q", "--bare", str(seed), str(remotes / f"owner/{name}.git"))
+        dest = home / "workspace/notes"
+        git(root, "clone", "-q", str(remotes / "owner/notes.git"), str(dest))
+        git(root / "seed-notes", "commit", "-q", "--allow-empty", "-m", "newer")
+        git(root / "seed-notes", "push", "-q", str(remotes / "owner/notes.git"), "main")
+        prepare(dest)
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh/deploy_owner__notes").write_text("key")
+        ssh_log = root / "ssh.log"
+        fake_ssh = root / "fake-ssh"
+        fake_ssh.write_text(f'#!/bin/bash\necho "$*" >> "{ssh_log}"\ncd "{remotes}" && exec sh -c "${{@: -1}}"\n')
+        fake_ssh.chmod(0o755)
+        script = r"""
+AGENT_HOME=$1 AGENT_USER=agent VAULT_REPO=owner/vault VAULT_PATH="$1/vault"
+repo_check() { :; }
+load_channel_switches() { :; }
+install_pre_push() { :; }
+github_repo_allow() { echo allowed; }
+die() { echo "$*" >&2; exit 1; }
+sudo() { shift 3; "$@"; }
+""" + agentctl_function("as_agent_repo") + agentctl_function("cmd_clone") + "\ncmd_clone owner/notes"
+        env = {**GIT_ENV, "HOME": str(home), "GIT_SSH_COMMAND": str(fake_ssh)}
+        r = subprocess.run(["bash", "-eu", "-c", script, "_", str(home)], capture_output=True, text=True, env=env)
+        return r, dest, (ssh_log.read_text() if ssh_log.exists() else ""), remotes
+
+    @NEEDS
+    def test_existing_clone_reaches_only_the_approved_repo(self):
+        """An agent-writable .git/config cannot point the pull or the write probe at the disconnected vault."""
+        vault = "git@github.com:owner/vault.git"
+
+        def redirect(dest):
+            git(dest, "remote", "add", "vault", vault)
+            git(dest, "config", "branch.main.remote", "vault")
+            git(dest, "config", "remote.origin.pushurl", vault)
+
+        with tempfile.TemporaryDirectory() as d:
+            r, dest, ssh_log, remotes = self.clone_with_fake_github(d, redirect)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("allowed", r.stdout)
+            self.assertIn("git-upload-pack 'owner/notes.git'", ssh_log)
+            self.assertIn("git-receive-pack 'owner/notes.git'", ssh_log)
+            self.assertNotIn("vault", ssh_log)
+            self.assertEqual(git(dest, "rev-parse", "HEAD").stdout,
+                             git(remotes / "owner/notes.git", "rev-parse", "main").stdout)
+            self.assertEqual(git(dest, "config", "--get-all", "remote.origin.pushurl", check=False).stdout, "")
+
+    @NEEDS
+    def test_url_rewrites_to_another_repo_are_refused(self):
+        approved, vault = "git@github.com:owner/notes.git", "git@github.com:owner/vault.git"
+        for key in ("insteadOf", "pushInsteadOf"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as d:
+                r, _, ssh_log, _ = self.clone_with_fake_github(
+                    d, lambda dest, key=key: git(dest, "config", f"url.{vault}.{key}", approved))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("refusing", r.stderr)
+                self.assertNotIn("vault", ssh_log)
+                self.assertNotIn("allowed", r.stdout)
 
 
 class DevJobPushTest(unittest.TestCase):

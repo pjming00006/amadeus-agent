@@ -399,7 +399,8 @@ prune_traces() {
 # per-project Claude memory and links ~/.claude/CLAUDE.md + ~/.codex/AGENTS.md.
 ensure_shared_memory() {
   sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" ||
-    log "warning: shared memory setup failed; agents keep their old memory until the next install"
+    { log "warning: shared memory setup failed; agents keep their old memory until the next install"; return 0; }
+  sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/agent_memory.py" "$AGENT_HOME/agent-memory"
 }
 
 # Shared MCP servers (docs/MCP.md): one registry (host/mcp/servers/<name>/server.json) for every
@@ -553,11 +554,16 @@ install_unit() {
 
 load_channel_switches() {
   local policy
-  policy=$(python3 -I "$RA_ROOT/lib/host_config.py" channel-policy) || return 1
+  if [ "$#" -eq 0 ]; then set -- channel-policy; fi
+  policy=$(python3 -I "$RA_ROOT/lib/host_config.py" "$@") || return "$?"
   TELEGRAM_SWITCH=$(jq -r '.channels.telegram' <<<"$policy")
   TELEGRAM_CONFIGURED=$(jq -r '.channels.telegram_configured' <<<"$policy")
   SLACK_SWITCH=$(jq -r '.channels.slack' <<<"$policy")
   MCP_CONFIGURED=$(jq -r 'has("mcp")' <<<"$policy")
+  VAULT_CONFIGURED=$(jq -r '.vault != null' <<<"$policy")
+  VAULT_ENABLED=$(jq -r '.vault.enabled // false' <<<"$policy")
+  VAULT_REPO=$(jq -r '.vault.repo // empty' <<<"$policy")
+  VAULT_PATH=$(jq -r '.vault.clone_path // empty' <<<"$policy")
 }
 
 check_telegram_iam() {
@@ -810,7 +816,7 @@ ensure_skills() {
   # shellcheck disable=SC2016 # expanded by the agent-user shell
   if ! as_agent_cmd 'cd ~ && python3 -I "$1/lib/skills.py" install "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"; then
     log "warning: installing skills had errors (agentctl skills status)"
-    [ "${MCP_CONFIGURED:-false}" = false ] || return 1
+    return 1
   fi
 }
 
@@ -978,10 +984,10 @@ cmd_install() {
   ensure_user
   ensure_apps
   prune_traces
-  ensure_shared_memory
+  ensure_shared_memory || return 1
+  ensure_git_hooks || return 1
   local skills_failed=0
   ensure_skills || skills_failed=1
-  ensure_git_hooks
   refresh_work_accounts
   log "installing provider $(provider_name)"
   # Installing is account-independent: personal, so a work Remote Control account without a
@@ -1120,6 +1126,11 @@ switch_aware_bundle() {
 }
 
 compatible_bundle() {
+  if [ "${VAULT_CONFIGURED:-false}" = true ] &&
+     ! python3 -I "$1/lib/host_config.py" channel-policy | jq -e '.vault_identity_supported == true' >/dev/null; then
+    log "this host bundle cannot apply the current vault policy"
+    return 1
+  fi
   if [ "${MCP_CONFIGURED:-false}" = true ] && [ ! -f "$1/systemd/remote-agent-mcp-check@.service" ]; then
     log "this host bundle predates MCP switches and cannot apply the current policy"
     return 1
@@ -1437,13 +1448,17 @@ repo_check() {
 as_agent_repo() {
   local repo=$1 snippet=$2
   local key="$AGENT_HOME/.ssh/deploy_${repo//\//__}"
-  local dest="$AGENT_HOME/workspace/${repo#*/}"
+  local dest=${3:-"$AGENT_HOME/workspace/${repo#*/}"}
   sudo -u "$AGENT_USER" -H env REPO="$repo" KEY="$key" DEST="$dest" bash -c "set -euo pipefail; cd ~; $snippet"
 }
 
 # Prints the repo's deploy public key, creating it if needed.
 cmd_repo_key() {
   repo_check "${1:-}"
+  load_channel_switches repo-policy "$1" || return "$?"
+  if [ "${1,,}" = "${VAULT_REPO,,}" ]; then
+    load_channel_switches apply-vault-policy || return 1
+  fi
   # shellcheck disable=SC2016 # expanded by the agent-user shell, not here
   as_agent_repo "$1" '
     [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "remote-agent@$(hostname) $REPO" -f "$KEY"
@@ -1467,53 +1482,94 @@ github_repo_allow() {
   echo "ra-github: may now read $1"
 }
 
-# Clones (or fast-forwards) the repo into ~/workspace/<name> using its deploy key.
+# Clones (or fast-forwards) the repo using its deploy key.
 cmd_clone() {
   repo_check "${1:-}"
+  load_channel_switches repo-policy "$1" || return "$?"
+  local repo=$1 dest="$AGENT_HOME/workspace/${1#*/}"
+  if [ "${repo,,}" = "${VAULT_REPO,,}" ]; then
+    dest=$VAULT_PATH
+    if [ -d "$dest/.git" ] || [ -f "$dest/.git" ]; then
+      install_pre_push "$repo" "$dest" || return 1
+    fi
+    load_channel_switches apply-vault-policy || return 1
+  elif [ -n "$VAULT_PATH" ] && [ "$(realpath -m -- "$dest")" = "$(realpath -m -- "$VAULT_PATH")" ]; then
+    die "The clone path is reserved for the configured personal knowledge vault"
+  fi
   # shellcheck disable=SC2016 # expanded by the agent-user shell, not here
   as_agent_repo "$1" '
     [ -f "$KEY" ] || { echo "no deploy key for $REPO; run: agentctl repo-key $REPO" >&2; exit 1; }
     ssh_cmd="ssh -i $KEY -o IdentitiesOnly=yes"
-    if [ -d "$DEST/.git" ]; then
+    # Every network operation names the approved URL itself: the clone'"'"'s config (upstreams, pushurl,
+    # insteadOf rewrites) is agent-writable and must not send fetches or pushes to another repo.
+    url="git@github.com:$REPO.git"
+    if [ -d "$DEST/.git" ] || [ -f "$DEST/.git" ]; then
       # An existing clone may use HTTPS (e.g. a temporary token): move it to the deploy key.
-      url="git@github.com:$REPO.git"
       if [ "$(git -C "$DEST" remote get-url origin)" != "$url" ]; then
         echo "switching origin from $(git -C "$DEST" remote get-url origin | sed -E "s#//[^@/]*@#//#") to $url"
         git -C "$DEST" remote set-url origin "$url"
       fi
-      git -C "$DEST" config core.sshCommand "$ssh_cmd"
-      git -C "$DEST" pull --ff-only
-    else
-      GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:$REPO.git" "$DEST"
+      git -C "$DEST" config --unset-all remote.origin.pushurl || true
       git -C "$DEST" config core.sshCommand "$ssh_cmd"
     fi
+    git_dir=$DEST; [ -d "$DEST" ] || git_dir=.
+    if [ "$(git -C "$git_dir" ls-remote --get-url "$url")" != "$url" ]; then
+      echo "refusing: git config rewrites $url to another URL" >&2; exit 1
+    fi
+    if [ -d "$DEST/.git" ] || [ -f "$DEST/.git" ]; then
+      branch=$(git -C "$DEST" symbolic-ref --short HEAD)
+      git -C "$DEST" fetch "$url" "refs/heads/$branch"
+      git -C "$DEST" merge --ff-only FETCH_HEAD
+    else
+      GIT_SSH_COMMAND="$ssh_cmd" git clone "$url" "$DEST"
+      git -C "$DEST" config core.sshCommand "$ssh_cmd"
+    fi
+    if [ "$(git -C "$DEST" remote get-url --push --all origin)" != "$url" ]; then
+      echo "refusing: git config rewrites pushes to $url to another URL" >&2; exit 1
+    fi
     # Read-only probe: a dry run to a branch name nobody uses, past the pre-push guard (it refuses main).
-    git -C "$DEST" push --dry-run --no-verify origin HEAD:refs/heads/agent/write-check >/dev/null 2>&1 &&
+    git -C "$DEST" push --dry-run --no-verify "$url" HEAD:refs/heads/agent/write-check >/dev/null 2>&1 &&
       echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
-    echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"'
-  install_pre_push "$1"
+    echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"' "$dest" ||
+    return 1
+  install_pre_push "$1" "$dest" || return 1
   github_repo_allow "$1"
 }
 
 # The pre-push guard (lib/git-hooks/pre-push: refuses pushes to main/master, so code goes on agent/* branches
 # and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh
-# (which holds the list of exempt repos that push their main on purpose). Never fails.
+# (which holds the list of other exempt repos that push their main on purpose).
 install_pre_push() {
-  local name=${1#*/}
-  sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/git-hooks/install-pre-push.sh" "$AGENT_HOME/workspace/$name" "$name" </dev/null ||
-    log "warning: pre-push guard not installed in ~/workspace/$name"
+  local repo=$1 dest=$2 mode='' vault_repo=${VAULT_REPO:-}
+  if [ "${repo,,}" = "${vault_repo,,}" ]; then
+    mode=disabled
+    if [ "${VAULT_ENABLED:-false}" = true ] && [ "$dest" = "$VAULT_PATH" ]; then
+      mode=enabled
+    fi
+  fi
+  if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/git-hooks/install-pre-push.sh" "$dest" "$repo" "$mode" </dev/null; then
+    log "warning: pre-push guard not installed in $dest"
+    [ -z "$mode" ]
+  fi
 }
 
 # agentctl install: the guard again for every clone on root's repo list (replaces hand-made or older copies,
 # covers a new host). Repos not cloned here are skipped.
 ensure_git_hooks() {
-  local repo
+  local repo dest
+  if [ "${VAULT_ENABLED:-false}" = true ] || { [ -n "${VAULT_REPO:-}" ] && [ -d "$VAULT_PATH" ]; }; then
+    install_pre_push "$VAULT_REPO" "$VAULT_PATH" || return 1
+  fi
+  if [ -n "${VAULT_REPO:-}" ]; then
+    load_channel_switches apply-vault-policy || return 1
+  fi
   [ -f "$GITHUB_REPOS_FILE" ] && [ ! -L "$GITHUB_REPOS_FILE" ] || return 0
   while IFS= read -r repo || [ -n "$repo" ]; do
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || continue
     case "${repo#*/}" in . | ..) continue ;; esac
-    [ -d "$AGENT_HOME/workspace/${repo#*/}" ] || continue
-    install_pre_push "$repo"
+    dest="$AGENT_HOME/workspace/${repo#*/}"
+    [ -d "$dest" ] && [ "$dest" != "${VAULT_PATH:-}" ] || continue
+    install_pre_push "$repo" "$dest" || return 1
   done <"$GITHUB_REPOS_FILE"
 }
 

@@ -34,6 +34,7 @@ from unittest import mock
 
 import support
 from support import FakeGitHub, FakeTelegram
+from ra_common import instance_switches
 
 support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
@@ -152,6 +153,40 @@ class GitCase(unittest.TestCase):
 
 
 class ScanTest(GitCase):
+    def test_push_refuses_a_disconnected_vault_in_any_origin_push_url(self):
+        self.sh(self.clone, "remote", "set-url", "--push", "origin", str(self.origin))
+        self.sh(self.clone, "remote", "set-url", "--add", "--push", "origin",
+                "ssh://git@ssh.github.com:443/Owner/Notes.git")
+        vault = {"enabled": False, "repo": "owner/notes", "clone_path": str(self.tmp / "notes")}
+
+        real_run = subprocess.run
+
+        def local_git(command, **kwargs):
+            self.assertNotEqual(command[:2], ["git", "push"])
+            return real_run(command, **kwargs)
+
+        with (mock.patch.object(instance_switches, "load", return_value={"vault": vault}),
+              mock.patch.object(subprocess, "run", side_effect=local_git)):
+            dev_jobs.git(self.clone, "fetch", "origin")
+            with self.assertRaisesRegex(dev_jobs.JobError, "vault is disabled"):
+                dev_jobs.git(self.clone, "push", "--quiet", "origin", "HEAD:refs/heads/agent/job", check=False)
+
+    def test_disconnected_vault_is_not_fetched_or_pushed(self):
+        vault = {"enabled": False, "repo": "owner/r", "clone_path": str(self.clone)}
+        with (mock.patch.object(instance_switches, "load", return_value={"vault": vault}),
+              mock.patch.object(self.gh, "open_prs") as open_prs,
+              mock.patch.object(dev_jobs.subprocess, "run") as command):
+            self.assertIsNone(self.scan(trace_id="t_0123456789abcdef"))
+            command.assert_not_called()
+            for verb in ("fetch", "push"):
+                with self.assertRaisesRegex(dev_jobs.JobError, "vault is disabled"):
+                    dev_jobs.git(self.clone, verb, "origin")
+            self.assertTrue(all(call.args[0][:2] == ["git", "rev-parse"] for call in command.call_args_list))
+            open_prs.assert_not_called()
+        [event] = trace_events("pr_sync.scan")
+        self.assertEqual((event["outcome"], event["reason"], event["trace_id"]),
+                         ("refused", "vault_disabled", "t_0123456789abcdef"))
+
     def test_a_card_to_a_migrated_dev_chat_goes_to_the_supergroup(self):
         from chat import chat_delivery, dev_chat
         old, new = "-1009184937176", -1007397461802

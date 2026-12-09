@@ -3,13 +3,15 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 ## Giving the agent repos
 
 ```bash
-make repo-add REPO=pjming00006/my-vault
+make repo-add REPO=owner/project
 ```
 
 This does five things:
 1. The host creates a per-repo SSH key at `~/.ssh/deploy_<owner>__<repo>`.
 2. Your local `gh` (which needs admin on the repo) registers the key as a **write deploy key** titled "remote-agent (aws)".
-3. The host clones the repo to `~/workspace/<repo>`, with `core.sshCommand` pinned to that key.
+3. The host clones the repo to `~/workspace/<repo>` or the path in the
+   [vault policy](../architecture/instance-switches.md#personal-knowledge-vault),
+   with `core.sshCommand` pinned to that key.
 4. The clone gets the pre-push guard (below).
 5. The repo goes on root's list of repos [`ra-github`](#github-pr-status-ra-github) may read.
 
@@ -22,9 +24,9 @@ that you merge. GitHub's free plan has no branch protection for private repos, s
 (`host/lib/git-hooks/pre-push`) refuses those pushes in each clone. `agentctl clone` installs it (new and existing
 clones), and every deploy puts it back into every clone on root's repo list, replacing older copies. A different
 pre-push hook already in a clone is kept as `.git/hooks/pre-push.local` and runs after the guard. Repos that push
-their main on purpose get no guard: `my-vault` (auto-commit and push), `remote-agent-memory` (the
-nightly memory backup) and `reading-companion` (a reading log pushed after every check-in); the list is
-`EXEMPT` in `host/lib/git-hooks/install-pre-push.sh`. It's a guardrail against habit and mistakes, **not a
+their main on purpose get no guard. This covers `remote-agent-memory` (the nightly memory backup),
+`reading-companion` (a reading log pushed after every check-in) and the clone configured by an enabled
+[vault policy](../architecture/instance-switches.md#personal-knowledge-vault). It's a guardrail against habit and mistakes, **not a
 security boundary**: the agent owns the clone and could remove the hook or pass `--no-verify`.
 
 ### New GitHub repos (ra-repo)

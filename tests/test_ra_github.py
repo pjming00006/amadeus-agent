@@ -330,6 +330,14 @@ class RepoAllowlistTest(Base):
         self.assertIn("Other → Owner/Other (no clone in ~/workspace)", out)
         self.assertNotIn("someoneelse", out)
 
+    def test_disconnected_vault_is_excluded_from_the_allowlist(self):
+        allow(self.tmp, "owner/repo", "Owner/Notes")
+        vault = {"enabled": False, "repo": "owner/notes", "clone_path": "/srv/personal-notes"}
+        with mock.patch.object(rg.instance_switches, "load", return_value={"vault": vault}):
+            self.assertEqual(rg.allowed_repos("owner"), ["owner/repo"])
+            self.refused("prs", "notes")
+        self.assertEqual(self.api.calls, [])
+
     def test_a_clone_in_the_workspace_adds_nothing(self):
         # The agent owns ~/workspace: a fake clone pointing at another private repo of the owner isn't read.
         make_clone(self.ws, "secret", "git@github.com:owner/secret.git")

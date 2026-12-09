@@ -13,6 +13,7 @@ from unittest import mock
 
 import support
 from ra_common import approval, instance_switches, trace
+import agent_memory
 import host_config
 import job_routes
 import named_profiles
@@ -26,8 +27,10 @@ class SwitchPolicyTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.file = self.root / "instance.json"
+        self.identity = self.root / "vault-identity.json"
         self.flag = self.root / "telegram.disabled"
-        self.enterContext(mock.patch.multiple(instance_switches, PATH=self.file, TELEGRAM_DISABLED=self.flag))
+        self.enterContext(mock.patch.multiple(instance_switches, PATH=self.file, TELEGRAM_DISABLED=self.flag,
+                                             VAULT_IDENTITY=self.identity))
         # The test runner can write fixtures as an ordinary user. Test UID and mode enforcement separately.
         self.enterContext(mock.patch.object(
             instance_switches, "_protected", side_effect=lambda info: not info.st_mode & 0o022))
@@ -49,7 +52,8 @@ class SwitchPolicyTest(unittest.TestCase):
             with mock.patch.object(host_config.subprocess, "run", return_value=SimpleNamespace(returncode=enabled)):
                 code, out, _ = self.command("instance-switches")
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out), {"channels": {"telegram": True, "slack": enabled == 0}})
+            self.assertEqual(json.loads(out), {"channels": {"telegram": True, "slack": enabled == 0},
+                                              "vault": {"enabled": False}})
         self.flag.touch()
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
         self.assertEqual(self.command("channel-start", "slack")[0], 0)
@@ -60,7 +64,8 @@ class SwitchPolicyTest(unittest.TestCase):
         self.write(telegram=False, slack=True)
         code, out, _ = self.command("instance-switches")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), {"channels": {"telegram": False, "slack": True}})
+        self.assertEqual(json.loads(out), {"channels": {"telegram": False, "slack": True},
+                                          "vault": {"enabled": False}})
         self.assertEqual(self.command("channel-start", "slack")[0], 0)
         self.assertEqual(self.command("channel-start", "telegram")[0], 3)
         self.trace.assert_called_with("agentctl", 3, action="telegram.start", reason="channel_disabled")
@@ -71,6 +76,81 @@ class SwitchPolicyTest(unittest.TestCase):
                     read(*args)
             client.assert_not_called()
             root_aws.assert_not_called()
+
+    def test_vault_policy_and_memory_prompt_profiles(self):
+        vault = {"enabled": True, "repo": "owner/my-notes", "clone_path": "/srv/notes/Personal Notes"}
+        with mock.patch.object(agent_memory, "memory_dir", return_value=self.root):
+            for configured in (vault, {**vault, "enabled": False}, {"enabled": False}):
+                self.file.write_text(json.dumps({"channels": {"slack": False}, "vault": configured}))
+                self.assertEqual(json.loads(self.command("instance-switches")[1])["vault"], configured)
+                for profile in ("lean", "full"):
+                    prompt = agent_memory.memory_section("codex", profile)
+                    for value in ("vault", "my-notes", vault["clone_path"]):
+                        self.assertEqual(value in prompt, configured["enabled"], prompt)
+                    self.assertNotIn("{PERSONAL_NOTES}", prompt)
+            self.file.unlink()
+            self.assertNotIn("vault", agent_memory.memory_section("codex", "full"))
+
+    def test_vault_rejects_missing_or_invalid_enabled_configuration(self):
+        for config, error in (
+            ({}, "vault.enabled"),
+            ({"enabled": "yes"}, "JSON boolean"),
+            ({"enabled": True}, "vault.repo"),
+            ({"enabled": True, "repo": "notes"}, "vault.repo"),
+            ({"enabled": True, "repo": "owner/.."}, "vault.repo"),
+            ({"enabled": True, "repo": "owner/notes"}, "vault.clone_path"),
+            ({"enabled": True, "repo": "owner/notes", "clone_path": "~/notes"}, "vault.clone_path"),
+            ({"enabled": True, "repo": "owner/notes", "clone_path": "/srv/../notes"}, "vault.clone_path"),
+        ):
+            with self.subTest(config=config):
+                self.file.write_text(json.dumps({"vault": config}))
+                code, out, err = self.command("channel-policy")
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(error, err)
+                with self.assertRaisesRegex(instance_switches.SwitchError, error):
+                    agent_memory.memory_section("codex", "full")
+
+    def test_applied_vault_stays_disconnected_when_section_or_file_is_removed(self):
+        config = {"enabled": True, "repo": "owner/notes", "clone_path": str(self.root / "custom notes")}
+        self.file.write_text(json.dumps({"vault": config}))
+        self.assertEqual(self.command("channel-policy")[0], 0)
+        self.assertEqual(self.command("repo-policy", "owner/project")[0], 0)
+        self.assertFalse(self.identity.exists())
+        self.assertEqual(self.command("apply-vault-policy")[0], 0)
+        self.assertEqual(self.identity.stat().st_mode & 0o777, 0o644)
+        self.trace.assert_called_with("agentctl", 0, action="vault.identity.retain", reason=None)
+        disabled = {**config, "enabled": False}
+        for switch in ({"vault": {"enabled": False}}, {}, None):
+            with self.subTest(switch=switch):
+                if switch is None:
+                    self.file.unlink()
+                else:
+                    self.file.write_text(json.dumps(switch))
+                self.assertEqual(instance_switches.disconnected_vault(), disabled)
+                self.assertEqual(json.loads(self.command("instance-switches")[1])["vault"], disabled)
+                code, out, err = self.command("repo-policy", "Owner/Notes")
+                self.assertEqual((code, out), (3, ""))
+                self.assertIn("vault is disabled", err)
+                self.trace.assert_called_with("agentctl", 3, action="vault.repo.refuse", reason="vault_disabled")
+                self.assertEqual(self.command("repo-policy", "owner/project")[0], 0)
+        self.file.write_text(json.dumps({"vault": {**config, "repo": "owner/other"}}))
+        self.assertIn("identity retained", self.command("instance-switches")[2])
+        self.identity.chmod(0o666)
+        self.assertIn("root-owned", self.command("instance-switches")[2])
+
+    def test_vault_validation_reserves_the_memory_backup_checkout_and_aliases(self):
+        dest = self.root / "workspace/remote-agent-memory"
+        dest.mkdir(parents=True)
+        alias = self.root / "notes"
+        alias.symlink_to(dest, target_is_directory=True)
+        with mock.patch.object(instance_switches, "MEMORY_BACKUP_PATH", dest):
+            for path in (dest, alias, alias / "nested", dest.parent):
+                cfg = {"enabled": True, "repo": "owner/notes", "clone_path": str(path)}
+                self.file.write_text(json.dumps({"vault": cfg}))
+                code, out, err = self.command("channel-policy")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("reserved memory backup checkout", err)
 
     def test_mcp_allowlist_validation(self):
         self.assertIsNone(instance_switches.mcp_allowlist(instance_switches.load()))

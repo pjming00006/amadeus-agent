@@ -12,8 +12,9 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 Tier 0 clones get a pre-push guard (`host/lib/git-hooks/pre-push`, installed by `agentctl clone` and
 re-applied by every `agentctl install`): pushes to `main`/`master` are refused, so code goes on `agent/*`
 branches and PRs the owner merges (GitHub's free plan has no branch protection for private repos). Repos that
-push their main on purpose (`my-vault`, `remote-agent-memory`, `reading-companion`) are exempt (`EXEMPT` in
-`host/lib/git-hooks/install-pre-push.sh`). It guards against habit and mistakes and is not a security boundary:
+push their main on purpose are exempt. This covers `remote-agent-memory`, `reading-companion` and the clone
+configured by an enabled [vault policy](instance-switches.md#personal-knowledge-vault).
+It guards against habit and mistakes and is not a security boundary:
 the agent owns the clone and can remove the hook or use `--no-verify`.
 
 A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The

@@ -93,6 +93,7 @@ from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line, set_work
 from devjobs import job_failures
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
+from devjobs.dev_job_git import JobError, git, github_repo_from_url
 from devjobs.dev_job_steps import JobSteps
 from devjobs.dev_job_routing import RouteSteps, SafeStartFailure, route_fields
 from devjobs import dev_job_worker
@@ -228,39 +229,12 @@ def jobs_summary(tz_name=None, now=None):
 
 # --- Shell helpers -----------------------------------------------------------
 
-class JobError(Exception):
-    """A job failure with an optional reason for recovery."""
-
-    def __init__(self, msg, reason=None):
-        super().__init__(msg)
-        self.reason = reason
-
-
 class Cancelled(Exception):
     pass
 
 
-def git(cwd, *args, check=True):
-    """git in cwd; writes to a clone's shared .git (dev_job_leases.LOCKED_GIT) under the repo's lock."""
-    if leases.needs_git_lock(args):
-        try:
-            with leases.git_lock(leases.repo_name(str(cwd))):
-                p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
-        except TimeoutError as e:
-            raise JobError(f"git {args[0]}: {e}") from None
-    else:
-        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
-    if check and p.returncode != 0:
-        raise JobError(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()[-400:]}")
-    return p.stdout.strip()
-
-
 def github_repo(repo_dir):
-    url = git(repo_dir, "remote", "get-url", "origin")
-    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(\.git)?$", url)
-    if not m:
-        raise JobError(f"origin isn't a GitHub repo: {url}")
-    return m.group(1)
+    return github_repo_from_url(git(repo_dir, "remote", "get-url", "origin"))
 
 
 def default_branch(repo_dir):
