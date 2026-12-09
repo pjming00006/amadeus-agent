@@ -254,8 +254,12 @@ provider_chat() {
     args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --strict-mcp-config
       --allowedTools Read Grep Glob "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)"
       "Bash(git status:*)" "Bash(make validate)")
-    local model; model=$(setting review_model claude-sonnet-5-5)
-    [ "$model" != default ] && args+=(--model "$model")
+    local -x RA_MODEL
+    RA_MODEL=${RA_REVIEW_MODEL:-$(setting review_model claude-sonnet-5-5)}
+    if [ -z "${RA_REVIEW_MODEL:-}" ] && [ "$RA_MODEL" = default ]; then
+      RA_MODEL=""
+    fi
+    [ -z "$RA_MODEL" ] || args+=(--model "$RA_MODEL")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
     if [ -n "${RA_MODEL:-}" ]; then
@@ -293,19 +297,22 @@ provider_chat() {
   fi
 }
 
-# A rejected model can exit before emitting JSON.
+# A rejected model can exit before emitting a result, even after a review stream starts.
 claude_chat_command() {
-  if [ -z "${RA_MODEL:-}" ] || [ "${RA_READONLY:-}" = 1 ]; then
+  if [ -z "${RA_MODEL:-}" ]; then
     "$@"
     return
   fi
   local err out rc=0
   err=$(mktemp) || return 1
   out=$("$@" 2>"$err") || rc=$?
-  if [ "$rc" = 1 ] && [ -z "$out" ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err"; then
+  [ -z "$out" ] || printf '%s\n' "$out"
+  if [ "$rc" = 1 ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err" &&
+    { [ -z "$out" ] || { [ "${RA_READONLY:-}" = 1 ] &&
+      jq -Rne 'all(inputs | (try fromjson catch null) | objects; .type != "result" and has("type"))' \
+        <<<"$out" >/dev/null; }; }; then
     jq -nc '{type:"result", is_error:true, raw_model_refusal:true, result:"There is an issue with the selected model"}'
   else
-    [ -z "$out" ] || printf '%s\n' "$out"
     cat "$err" >&2
   fi
   rm -f "$err"
@@ -365,7 +372,7 @@ claude_parse() {
         | first // null
       else null end;
     def model_rejected:
-      ($ENV.RA_MODEL // "") != "" and $ENV.RA_READONLY != "1" and test($model_refusal; "i");
+      ($ENV.RA_MODEL // "") != "" and test($model_refusal; "i");
     def rejection:
       if type != "string" then null
       elif quota_label != null then "quota"
@@ -519,8 +526,9 @@ claude_parse() {
       $result
     | {session_id, text: .result, error: (if .is_error then (terminal_text // .subtype // "Provider error") else null end),
       metrics: {
-        model: (if (.modelUsage | type) == "object" then
-                  (.modelUsage | to_entries | max_by(.value.costUSD // 0) | .key?) else null end),
+        model: ((if (.modelUsage | type) == "object" then
+                   (.modelUsage | to_entries | max_by(.value.costUSD // 0) | .key?) else null end)
+                // (if $ENV.RA_READONLY == "1" and ($ENV.RA_MODEL // "") != "" then $ENV.RA_MODEL else null end)),
         duration_ms, num_turns, total_cost_usd,
         usage: ((.usage // {}) as $u | {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
           cache_read_input_tokens: $u.cache_read_input_tokens,
@@ -531,13 +539,15 @@ claude_parse() {
       else . end
     | if (.error // "" | model_rejected) then
         del(.limited, .resets)
-        | . + {model_refused: true, error: "This account can\u0027t use model \($ENV.RA_MODEL). Change or retire the profile.",
+        | . + {model_refused: true, error: (if $ENV.RA_READONLY == "1" then
+                   "This account can\u0027t use review model \($ENV.RA_MODEL)."
+                 else "This account can\u0027t use model \($ENV.RA_MODEL). Change or retire the profile." end),
                session_id: null}
       else . end
     | if $ordered then
         (try retry_reason($stream) catch null) as $reason
         | if $reason == "quota" then . + {safe_retry: "quota", limited: true, error: (.error // "Usage limit reached")}
-          elif $reason == "model_refused" and .model_refused then
+          elif $reason == "model_refused" and .model_refused and $ENV.RA_READONLY != "1" then
             . + {safe_retry: "model_refused", unavailable: .error}
           elif $ENV.RA_UNATTENDED_ROUTE != "1" then .
           elif $reason == "auth" then

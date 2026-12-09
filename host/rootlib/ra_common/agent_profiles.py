@@ -32,6 +32,21 @@ class Profile:
     defaults: dict
     revision: int = 1
     retired: bool = False
+    review_model: str | None = None
+
+    def record(self):
+        data = asdict(self)
+        if self.review_model is None:
+            del data["review_model"]
+        return data
+
+
+def validate_model(agent, account, value):
+    if agent not in NATIVE_MODEL_AGENTS or account not in routes.ACCOUNTS:
+        raise ValueError("Model pins are supported for Claude and Codex profiles.")
+    if value is not None and (not isinstance(value, str) or not MODEL.fullmatch(value)):
+        raise ValueError("Use a model name of up to 96 letters, digits, dots, underscores or hyphens, starting with a letter or digit.")
+    return value
 
 
 def validate_name(value, profiles, id_=None):
@@ -54,13 +69,13 @@ def validate_defaults(value, validate_preferences):
     return defaults
 
 
-def new_profile(name, target, defaults, profiles):
+def new_profile(name, target, defaults, profiles, review_model=None):
     if len(profiles) >= MAX_PROFILES:
         raise Refused("The profile registry has reached its limit.")
     id_ = "p-" + secrets.token_hex(12)
     while id_ in profiles:
         id_ = "p-" + secrets.token_hex(12)
-    return Profile(id_, name, target.agent, target.account, target.alias, defaults)
+    return Profile(id_, name, target.agent, target.account, target.alias, defaults, review_model=review_model)
 
 
 def active(profiles, id_):
@@ -89,7 +104,7 @@ def apply_edit(profiles, before, after):
 
 
 def decode(record, validate_preferences):
-    if not isinstance(record, dict) or record.keys() != Profile.__dataclass_fields__.keys():
+    if not isinstance(record, dict) or record.keys() - {"review_model"} != Profile.__dataclass_fields__.keys() - {"review_model"}:
         raise ValueError("Invalid profile record.")
     p = Profile(**record)
     if (not isinstance(p.id, str) or not (PROFILE_ID.fullmatch(p.id) or Ref(p.id) in BUILTINS
@@ -105,6 +120,10 @@ def decode(record, validate_preferences):
         hidden_char(c) for c in p.name
     ):
         raise ValueError("Invalid profile name.")
+    if p.review_model is not None:
+        if not PROFILE_ID.fullmatch(p.id):
+            raise ValueError("Only custom profiles support a review model.")
+        validate_model(p.agent, p.account, p.review_model)
     return replace(p, defaults=validate_defaults(p.defaults, validate_preferences))
 
 
@@ -132,7 +151,7 @@ def load(directory, validate_preferences, owner=0):
 
 def save(directory, profiles):
     files.ensure_dir(directory, mode=0o755)
-    data = {"v": 1, "profiles": [asdict(profiles[key]) for key in sorted(profiles)]}
+    data = {"v": 1, "profiles": [profiles[key].record() for key in sorted(profiles)]}
     files.write_private(os.path.join(directory, FILENAME), json.dumps(data, ensure_ascii=False), mode=0o644)
 
 
@@ -154,7 +173,7 @@ def registry(profiles, destinations, local_provider=None):
         if ref in result:
             result[ref] = replace(result[ref], name=p.name)
         elif not p.retired and PROFILE_ID.fullmatch(p.id):
-            result[ref] = destinations.Destination(ref, p.agent, p.account, p.alias, p.name)
+            result[ref] = destinations.Destination(ref, p.agent, p.account, p.alias, p.name, review_model=p.review_model)
     return result
 
 
@@ -181,4 +200,5 @@ def route_references(state, id_):
 
 def describe(profile, summarize_defaults):
     model = f" · Model: {profile.alias}" if profile.agent in NATIVE_MODEL_AGENTS and profile.alias else ""
-    return f"{profile.name}{model} · {summarize_defaults(profile.defaults)}"
+    review = f" · Review model: {profile.review_model}" if profile.review_model else ""
+    return f"{profile.name}{model}{review} · {summarize_defaults(profile.defaults)}"
