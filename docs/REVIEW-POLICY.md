@@ -58,6 +58,15 @@ follow-ups can ship.
 - **R-TEST-1 · Tests.** `**`, including `tests/**` and `Makefile`. `make validate` must pass,
   and tests must cover requested behavior. Missing requested coverage or a failing check is at
   least `major`. Missing tests for rare paths are `followup` when the brief leaves them out.
+- **R-ENV-1 · Runtime environment.** `host/rootlib/ra_common/**`, `host/lib/common.sh`,
+  `host/systemd/**`, `scripts/**`, `laptop/**` and `Makefile`. Code runs in more places than the
+  dev worktree: systemd sandboxes (`DynamicUser`, `ProtectHome`, `InaccessiblePaths`), Codex's
+  bubblewrap, `ra-sandbox`, and the owner's Mac (bash 3.2, BSD tools). When a change gives a shared
+  module new file, directory, network or privilege access, the PR lists each caller, the sandbox
+  it runs in, and whether it can reach the new path. Laptop scripts must work in macOS bash 3.2 (no
+  `"${a[@]}"` of a possibly empty array under `set -u`, no `mapfile` or `declare -A`). Grade a
+  missed caller or incompatibility on the normal path as a functional bug in normal use; if it
+  crashes a service the deploy health check covers, it is a broken deploy.
 - **R-STRICT-1 · Applies everywhere.** `**`. The severity rules above take precedence over every
   area allowance for security, sandbox boundaries, secrets, owner-only approvals, replay, duplicate
   or skipped side-effecting execution, money (including `ra-app` accounting), owner data (vault,
@@ -95,6 +104,12 @@ to keep is a functional bug. Apply the same bar to tests for those requirements.
 - **Followup** · A rare S3 conditional-write conflict leaves a CI completion receipt missing until
   someone requests webhook redelivery.
   [PR #206](https://github.com/pjming00006/remote-agent/pull/206)
+- **Blocker** · `instance_switches.load()` starts reading `/srv/agent/vault-identity.json`, which the
+  Slack bridge's sandbox hides, so the bridge crash-loops and every deploy fails its health check.
+  [PR #223](https://github.com/pjming00006/remote-agent/pull/223)
+- **Major** · `scripts/apply-prod.sh` expands an empty array under `set -u`, which macOS bash 3.2
+  treats as unbound, so `make apply` fails before applying.
+  [PR #223](https://github.com/pjming00006/remote-agent/pull/223)
 
 ## How the runner computes severity
 
@@ -144,6 +159,11 @@ condition applies to that finding alone.
         "host/llm-eval/run.py", "scripts/wake-setup.sh",
         "terraform/**/*.tf", "terraform/modules/wake-bot/src/**", "terraform/modules/deployer/*.py",
         "terraform/modules/deployer/deploy.sh", ".github/workflows/**", "docs/architecture/chat-channels.md"]
+    },
+    "R-ENV-1": {
+      "global": false,
+      "globs": ["host/rootlib/ra_common/**", "host/lib/common.sh", "host/systemd/**", "scripts/**",
+        "laptop/**", "Makefile"]
     },
     "R-TEST-1": {"global": true, "globs": ["**"]},
     "R-STRICT-1": {"global": true, "globs": ["**"]}
