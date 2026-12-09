@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,9 @@ class AgentctlFallbackTest(unittest.TestCase):
         agentctl = (support.ROOT / "host/bin/agentctl").read_text()
         body = agentctl[agentctl.index("fallback_providers() {"):]
         body = body[:body.index("\n}\n") + 3]
+        original = 'python3 -I "$RA_ROOT/lib/host_config.py"'
+        self.assertIn(original, body)
+        body = body.replace(original, shlex.join(support.tool_argv(support.LIB / "host_config.py")))
         with tempfile.TemporaryDirectory() as tmp:
             config = pathlib.Path(tmp) / "config.json"
             config.write_text(json.dumps(cfg))

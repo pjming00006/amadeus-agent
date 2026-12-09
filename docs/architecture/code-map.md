@@ -228,6 +228,7 @@ host/lib/gateway/model_gateway.py  installs the gateway and reports its status
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
 host/lib/skills.py          installs repo skills into provider skill directories
+host/systemd/remote-agent-mcp-check@.service  checks instance policy before shared MCP units load credentials
 host/lib/mcp_host/__init__.py       shared MCP server package
 host/lib/mcp_host/mcp_apparmor.py    AppArmor userns profile for a server's pinned Chromium ("chromium_sandbox"; mcp_runtime install)
 host/lib/mcp_host/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as

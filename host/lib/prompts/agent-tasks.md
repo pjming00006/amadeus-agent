@@ -97,7 +97,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - A new private GitHub repo, `sudo ra-repo`: ra-repo.md
 - PR status, CI checks and logs, issues, `sudo ra-github`: ra-github.md
 - Sending a file to the owner's Telegram, `tg-send`; deleting files they sent: files.md
-- MCP tools (forum, award and cash flights, hotels, browser, laptop browser), `sudo ra-homeline`: mcp.md
+{MCP_GUIDE}
 - Third-party GitHub repos, `ra-sandbox fetch|review|run`: sandbox.md
 - Powering off this host, `sudo ra-sleep`: power.md
 - The GPU model box, `sudo ra-gpu`: gpu.md

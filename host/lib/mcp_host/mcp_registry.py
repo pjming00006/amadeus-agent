@@ -562,11 +562,13 @@ def lock_python_input(name, root=RA_ROOT):
     return [f"{n}=={v}" for n, v in python_packages(entry)]
 
 
-def load(root=RA_ROOT):
+def load(root=RA_ROOT, *, allowlist=None):
     """Every server.json, validated, sorted by name. Raises RegistryError listing all problems."""
     root = pathlib.Path(root)
     out, errs = [], []
     for d in sorted(p for p in servers_dir(root).glob("*") if p.is_dir()):
+        if allowlist is not None and d.name not in allowlist:
+            continue
         try:
             entry = json.loads((d / "server.json").read_text())
         except (OSError, ValueError) as e:
@@ -585,6 +587,31 @@ def load(root=RA_ROOT):
     if errs:
         raise RegistryError("; ".join(errs))
     return out
+
+
+def instance_allowlist(root=RA_ROOT):
+    """Load the root-owned switch file, reporting policy errors alongside registry errors."""
+    import host_config
+
+    switches = host_config.instance_policy()
+    try:
+        return switches.mcp_allowlist(switches.load(root))
+    except switches.SwitchError as exc:
+        raise RegistryError(str(exc)) from None
+
+
+def excluded(root, allowlist):
+    if allowlist is None:
+        return set()
+    import host_config
+
+    return host_config.instance_policy().mcp_server_names(root) - allowlist
+
+
+def filter_guidance(text, enabled_names):
+    """Render Markdown blocks gated on individual shared MCP servers."""
+    return re.sub(r"^<!-- mcp: ([a-z0-9_-]+) -->\n(.*?)^<!-- /mcp -->\n",
+                  lambda m: m[2] if m[1] in enabled_names else "", text, flags=re.M | re.S)
 
 
 def normalize(entry, directory, root=RA_ROOT):

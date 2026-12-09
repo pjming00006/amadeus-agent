@@ -424,15 +424,25 @@ def load_tool(name):
     return point_traces(mod)
 
 
-# Runs a root tool's file as `python3 -I <tool> ARGS...` would, with host/rootlib's ra_common imported first
-# (the loader then skips /usr/local/lib/remote-agent, which a dev machine or CI doesn't have).
-TOOL_BOOT = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); import ra_common; sys.argv = sys.argv[2:]; "
-             "runpy.run_path(sys.argv[0], run_name='__main__')")
+# Import the repo's ra_common before the tool can load the host's copy, and isolate the instance policy.
+TOOL_BOOT = """
+import pathlib
+import runpy
+import sys
+
+sys.path.insert(0, sys.argv.pop(1))
+from ra_common import instance_switches
+
+switch_dir = pathlib.Path(sys.argv.pop(1))
+instance_switches.PATH = switch_dir / "instance.json"
+instance_switches.TELEGRAM_DISABLED = switch_dir / "telegram.disabled"
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+"""
 
 
 def tool_argv(script, *args):
-    """argv for subprocess: the root tool `script` with `args`, isolated (-I) like under sudo."""
-    return [sys.executable, "-I", "-c", TOOL_BOOT, str(ROOTLIB), str(script), *args]
+    """Run a host or root tool in isolated mode with the test suite's local policy paths."""
+    return [sys.executable, "-I", "-c", TOOL_BOOT, str(ROOTLIB), _SWITCH_DIR.name, str(script), *args]
 
 
 LAMBDA_ACTIVITY = []  # events the wake-bot Lambda's activity.record() stored (never S3 in a test)
