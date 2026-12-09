@@ -11,10 +11,37 @@ POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
 RULE_BULLET = re.compile(r"^- \*\*(R-[A-Z]+-\d+) · ", re.M)
 STRUCTURED_FIELDS = {"effect", "trigger", "rule"}
 TRIGGERS = ("normal", "rare", "owner_only_rare")
+OWNER_DECISION = r"Owner decision(?: \d{4}-\d{2}-\d{2})?: "
+BRIEF_RISK = r"[^.!?;:\s][^.!?;:]*"
 BRIEF_ACCEPTANCE = re.compile(
-    r"(?:[-*] )?(?:Owner decision(?: \d{4}-\d{2}-\d{2})?: )?"
-    r"(?:Grade|Accept) [^.!?;:\s][^.!?;:]* as (?:a )?follow-?up\.?", re.I
+    rf"(?:[-*] )?(?:(?:{OWNER_DECISION})?(?:Grade|Accept) {BRIEF_RISK} as"
+    rf"|{OWNER_DECISION}(?:The|This|That) {BRIEF_RISK} is) (?:a )?follow-?up\.?", re.I
 )
+BRIEF_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def brief_accepts(task, quote):
+    if not isinstance(quote, str) or not BRIEF_ACCEPTANCE.fullmatch(quote):
+        return False
+    fence = ""
+    quoted = False
+    for line in task.splitlines():
+        marker = BRIEF_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            quoted = False
+        elif line.lstrip().startswith(">"):
+            # A block quote's paragraph can continue without the > marker.
+            quoted = True
+        elif not line.strip():
+            quoted = False
+        elif not quoted and line == quote:
+            return True
+    return False
 
 
 class ReviewPolicy:
@@ -71,8 +98,7 @@ class ReviewPolicy:
                                              or not reason.strip()))):
             raise ValueError("Invalid structured finding facts")
         quote = finding.get("accepted_by_brief")
-        if (self.honor_brief_acceptance and case != "merge_conflict" and isinstance(quote, str)
-                and BRIEF_ACCEPTANCE.fullmatch(quote) and quote in task.splitlines()):
+        if self.honor_brief_acceptance and case != "merge_conflict" and brief_accepts(task, quote):
             return "followup"
         override = self.cases.get(case, {})
         effect = override.get("effects", {}).get(effect, effect)

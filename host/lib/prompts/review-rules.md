@@ -58,9 +58,10 @@ refused. Nobody is watching live.
     trigger it, or if you cannot establish that only the owner can. For either rare trigger, give a
     one-line `trigger_reason` naming the condition. Report the actual trigger even under a strict brief.
   - `accepted_by_brief` (optional): when the supplied policy allows it, quote the entire line from
-    the original job brief that affirmatively assigns this specific risk to `followup`. Follow the
-    acceptance wording in the policy. Keep accepted risks in the findings so the runner can list them
-    as PR follow-ups. Omit this field for any risk the brief does not explicitly accept.
+    the original job brief that affirmatively assigns this specific risk to `followup`. Quote the
+    brief's own instruction and follow the wording in the policy. Skip examples, quoted material
+    and pasted transcripts. Keep accepted risks in the findings so the runner can list them as PR
+    follow-ups. Omit this field for any risk the brief does not explicitly accept.
   - `rule`: a relevant rule ID from the supplied policy, or `none`. The rule is a citation.
   - `policy_case` (optional): `money_or_owner_data`, `owner_data_loss`, `broken_deploy`, `merge_conflict`,
     `wrong_chat` (delivery to the wrong chat),
