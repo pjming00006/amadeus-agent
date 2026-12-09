@@ -145,6 +145,7 @@ class SlackBridge:
                            wall_ms=None if started is None else int((time.monotonic() - started) * 1000))
 
     async def dispatch(self, row, destination):
+        model, instruction = self.model, self.instruction
         try:
             await self.api.require_internal(destination)
         except SlackError as exc:
@@ -153,7 +154,7 @@ class SlackBridge:
             return
         if self.stopping.is_set():
             return
-        if self.model is None:
+        if model is None:
             action("dispatch", "refused", row["trace"], "model_not_configured")
             self.store.ready(row, SETUP_REPLY, notice=True)
             return
@@ -162,7 +163,7 @@ class SlackBridge:
         started = time.monotonic()
         try:
             reply = await asyncio.to_thread(
-                self.model.reply, [{"role": "system", "content": self.instruction}, *messages],
+                model.reply, [{"role": "system", "content": instruction}, *messages],
             )
         except ValueError:
             self.store.ready(row, MODEL_ERROR, notice=True)

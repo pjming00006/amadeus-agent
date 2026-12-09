@@ -323,9 +323,9 @@ class GroupCardTest(unittest.TestCase):
             completed = threading.Event()
             original = self.cards.event
 
-            def event(*args):
+            def event(*args, **kwargs):
                 try:
-                    return original(*args)
+                    return original(*args, **kwargs)
                 finally:
                     completed.set()
 

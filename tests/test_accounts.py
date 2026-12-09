@@ -493,7 +493,7 @@ class BridgeAccountTest(TempHome):
 
         class FakePopen:
             def __init__(self, *a, env=None, **k):
-                if env is not None:  # the agent CLI's env; other subprocesses (none expected) inherit ours
+                if env is not None and 'provider_chat "$1"' in a[0][2]:
                     seen.update(env)
                 raise OSError("stop here")
 

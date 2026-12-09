@@ -60,6 +60,8 @@ class Workers:
     def enqueue(self, mid, item):
         """Hand a pending item ({"handle", "sent", "body", ...}) to the workers. Call with self.cond held."""
         item.setdefault("at", time.monotonic())  # arrival: the turn event's queue_ms
+        if item["body"].get("queued_here"):
+            item["settings_waited"] = self.settings_barrier.blocked(lane(item["body"]), item["sent"])
         self.pending[mid] = item
         self.cond.notify_all()  # every worker: one may be waiting inside chat_album.gather
 
@@ -87,12 +89,21 @@ class Workers:
             if key in self.running or key in seen:
                 continue  # one turn per chat at a time; and never pass an older message of the same chat
             seen.add(key)
+            if self.settings_barrier.blocked(key, self.pending[mid]["sent"]):
+                continue
             if exclusive(body) and self.running:
                 continue
             if self.tb.turn_kind(body) == "task" and tasks >= TASK_TURNS:
                 continue
             return mid
         return None
+
+    def settings_predecessors(self, key, sent):
+        """Earlier turns already held for a change should run before a second change."""
+        active = self.running.get(key)
+        return (active and active.settings_waited and active.sent < sent) or any(
+            item.get("settings_waited") and lane(item["body"]) == key and item["sent"] < sent
+            for item in self.pending.values())
 
     def next_message(self):
         """Blocks until pick() allows a pending message; takes it as a running Turn in its lane."""
@@ -107,6 +118,7 @@ class Workers:
             body, now = item["body"], time.monotonic()
             turn = Turn(lane(body), self.tb.turn_kind(body), self.lock, item["sent"], body)
             turn.started_at, turn.exclusive = now, exclusive(body)
+            turn.settings_waited = item.get("settings_waited", False)
             self.running[turn.key] = turn
             at = item.get("at", now)
             # Slot wait: the part of the queue wait after its chat's previous turn ended (cap, task
@@ -174,6 +186,7 @@ class Workers:
         deadline = start + seconds
         with self.cond:
             self.stopping = True
+            self.cond.notify_all()
             running = len(self.running)
             if self.running:
                 log(f"stopping: waiting up to {seconds} s for {len(self.running)} running turn(s)")

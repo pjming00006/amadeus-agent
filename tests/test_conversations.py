@@ -263,6 +263,9 @@ class BridgeControlsTest(ConversationTestBase):
     """Buttons and /here, /where through the Bridge (no threads: the worker's handle() is called here)."""
 
     def setUp(self):
+        from chat.settings_barrier import Change
+
+        self.enterContext(mock.patch.object(Change, "threaded", Change.run))
         super().setUp()
         self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
         self.addCleanup(setattr, chat_idle, "minutes", chat_idle.minutes)
@@ -326,7 +329,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.say("another message")  # in A: the stay button is out of date now
         before = json.loads(json.dumps(self.state))
         self.dispatch({"command": "stay", "token": token, "text": ""}, 10 ** 6)
-        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
         self.assertEqual(self.state, before)
         self.assertEqual(self.bridge.pending, {})
 
@@ -338,7 +341,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.run_pending()
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.dispatch({"command": "stay", "token": token, "text": ""}, 10 ** 6 + 1)
-        self.assertIn("out of date", self.tg.texts()[-1], "a second tap")
+        self.assertIn("Not changed, still using", self.tg.texts()[-1], "a second tap")
 
     def test_bridge_command_and_button_outcomes_share_queue_trace(self):
         tid = "t_0123456789abcdef"
@@ -347,7 +350,10 @@ class BridgeControlsTest(ConversationTestBase):
             self.dispatch({"text": "/here", "trace_id": tid}, 901)
             self.dispatch({"command": "go", "token": "a1b2c3d4", "trace_id": tid}, 902)
             self.dispatch({"text": "/chats 15", "trace_id": tid}, 903)
-        self.assertEqual([call.args[1:5] for call in trace.call_args_list],
+        self.assertEqual([call.args[1:5] for call in trace.call_args_list if call.args[1] == "chat.settings"],
+                         [("chat.settings", "ok", None, tid), ("chat.settings", "refused", "busy", tid),
+                          ("chat.settings", "refused", "not_found", tid)])
+        self.assertEqual([call.args[1:5] for call in trace.call_args_list if call.args[1] != "chat.settings"],
                          [("bridge.new", "ok", None, tid), ("bridge.here", "noop", "usage", tid),
                           ("bridge.go", "refused", "busy", tid), ("bridge.chats", "refused", "not_found", tid)])
         self.assertNotIn("private first message", repr(trace.call_args_list))
@@ -525,7 +531,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"command": "go", "token": self.chat()["conv_id"], "text": ""}, 10 ** 6 + 3)
         self.assertIn("Already here", self.tg.texts()[-1])
         self.dispatch({"text": "/chats 9"}, 10 ** 6 + 4)
-        self.assertIn("no conversation number 9", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
 
     def test_chats_refuses_while_a_reply_runs(self):
         self.say("topic A")
@@ -535,7 +541,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"text": "next question"}, 10 ** 6 + 1)  # waiting for the worker
         before = self.chat()["conv_id"]
         self.dispatch({"text": "/chats 2"}, 10 ** 6 + 2)
-        self.assertIn("a reply is still running", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
         self.assertEqual(self.chat()["conv_id"], before)
 
     def test_chats_empty(self):
@@ -745,7 +751,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"text": "keep going"}, (t + 1) * 1000)
         item, newer = self.bridge.next_message()
         self.dispatch({"command": "idle_new", "token": self.chat()["idle"]["token"]}, (t + 2) * 1000)
-        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
         self.assertEqual(self.chat()["conv_id"], old)
         self.assertFalse(newer.aborted)
         self.bridge.finished(newer, item["body"])
@@ -923,7 +929,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.say("I'm back")  # the owner kept going
         conv = self.chat()["conv_id"]
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 50 * 60) * 1000)
-        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
         self.assertEqual(self.chat()["conv_id"], conv)
         # /new since the notice: stale too, and the next tick takes the button off that reply.
         t1 = int(self.chat()["last_reply"])
@@ -931,7 +937,7 @@ class BridgeControlsTest(ConversationTestBase):
         token, mid = self.idle_token(), self.chat()["idle"]["msg"]
         self.dispatch({"text": "/new"}, (t1 + 41 * 60) * 1000)
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t1 + 42 * 60) * 1000)
-        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
         self.bridge.idle_tick(t1 + 43 * 60)
         self.assertEqual(self.tg.button_edits[-1], (1, mid, None))
         self.bridge.idle_tick(t1 + 44 * 60)
@@ -946,7 +952,7 @@ class BridgeControlsTest(ConversationTestBase):
         conv = self.chat()["conv_id"]
         self.assertIn("stalled", self.chat())
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 46 * 60) * 1000)
-        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertIn("Not changed, still using", self.tg.texts()[-1])
         self.assertEqual(self.chat()["conv_id"], conv)
         self.assertIn("stalled", self.chat(), "Continue with still has its message")
 
