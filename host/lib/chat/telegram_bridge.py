@@ -158,9 +158,8 @@ def logged_in(agent, account=accounts.DEFAULT):
     return accounts.logged_in(agent, account)
 
 
-def pick_fallback(current, agents, account=accounts.DEFAULT, same_account=False, task_account_source=None):
-    return task_execution.fallback(current, agents, fallback_agents(), logged_in, account, same_account,
-                                   task_account_source, RA_ROOT)
+def pick_fallback(current, agents, account=accounts.DEFAULT):
+    return chat_selection.pick_fallback(current, agents, fallback_agents(), logged_in, account)
 
 
 def chat_agents():

@@ -53,13 +53,9 @@ class ProfileContractTest(unittest.TestCase):
 
         state["rules"]["task"]["ref"] = self.second.id
         state["chain"] = ["claude-alt", self.first.id]
-        plan = job_routes.plan("task", "claude", inherited_account="alt", state=state, registry=self.registry)
+        plan = job_routes.plan("task", "claude", state=state, registry=self.registry)
         self.assertEqual([step.candidate.id for step in plan], [self.second.id, "claude-alt", self.first.id])
         self.assertEqual([step.destination.account for step in plan], [None, "alt", None])
-        plan = job_routes.plan("task", "claude", account="alt", state=state, registry=self.registry)
-        self.assertIsNotNone(plan[0].blocked)
-        self.assertIsNone(plan[1].blocked)
-
         state["rules"] = {"dev": {"ref": self.second.id}}
         dev = job_routes.plan("dev", "claude", state=state, registry=self.registry)[0]
         self.assertIn("dev jobs", job_routes.problem(dev, check_login=False))

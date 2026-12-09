@@ -130,12 +130,12 @@ class AgentDevOriginTest(Isolated):
         p.start()
         self.addCleanup(p.stop)
         self.agent_dev = support.load_tool("agent-dev")
-        p = mock.patch.object(self.agent_dev.accounts, "logged_in", lambda agent, account, root=None: True)
+        p = mock.patch.object(self.agent_dev.job_routes.accounts, "logged_in", lambda *a, **k: True)
         p.start()
         self.addCleanup(p.stop)
 
     def start(self, env, *argv):
-        argv = ["agent-dev", *(argv or ("start", "--repo", "r", "--agent", "claude", "--task", "Do it."))]
+        argv = ["agent-dev", *(argv or ("start", "--repo", "r", "--profile", "claude-main", "--task", "Do it."))]
         with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"):
             self.agent_dev.main()
         return dev_jobs.list_jobs()[-1]
@@ -181,7 +181,7 @@ class BridgeBase(Isolated):
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None, images=(), conv_id=None, model=None):
+                   task_kind=None, images=(), conv_id=None, model=None, **route):
         self.calls.append({"agent": agent, "session": session, "text": text, "chat": chat_id, "account": account,
                            "trace": dict(trace or {}), "task_kind": task_kind, "conv_id": conv_id})
         sid, reply, outcome = self.replies.pop(0) if self.replies else (f"{agent}-new", "The worker restarted "

@@ -23,7 +23,7 @@ import support  # (sys.path, env scrub)
 support.stub_boto3()
 import cli_guard  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
-from devjobs import dev_job_sync  # noqa: E402
+from devjobs import dev_job_sync, dev_job_routing  # noqa: E402
 
 ROOT = support.ROOT
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
@@ -105,6 +105,41 @@ class JobHarness(unittest.TestCase):
         with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)):
             verdict, _ = runner.run()
         return job, verdict
+
+
+class FirstRouteTest(JobHarness):
+    def test_only_a_verified_first_turn_refusal_advances(self):
+        for safe in (True, False):
+            with self.subTest(safe=safe):
+                job = {"id": "abcdef", "agent": "claude", "account": "main",
+                       "route_id": "claude-main", "route_mode": "down",
+                       "route_remaining": ["codex-alt"], "task": "Change", "repo": "r"}
+                runner = dev_jobs.Runner(job, None, None)
+                self.addCleanup(runner.logf.close)
+                runner.base_dev_rules = "rules"
+                failure = {"error": "quota", "limited": True}
+                if safe:
+                    failure["safe_retry"] = "quota"
+
+                def provider(agent, account, session, extra, root):
+                    proc = mock.Mock(returncode=1 if agent == "claude" else 0)
+                    reply = failure if agent == "claude" else {"session_id": "s", "text": "done"}
+                    proc.communicate.return_value = json.dumps(reply), ""
+                    return proc
+
+                with mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=provider) as start, \
+                        mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)):
+                    if safe:
+                        self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules"), ("s", "done"))
+                        self.assertEqual(job["run_profile_id"], "codex-alt")
+                        self.assertEqual([call.args[:2] for call in start.call_args_list],
+                                         [("claude", "main"), ("codex", "alt")])
+                    else:
+                        with self.assertRaises(dev_jobs.JobError):
+                            runner.agent_turn(None, "Change", self.tmp, "rules")
+                        start.assert_called_once()
+                    env = start.call_args.args[3]
+                    self.assertEqual((env["RA_ORDERED_ROUTE"], env["RA_UNATTENDED_ROUTE"]), ("1", "1"))
 
 
 class StructuredReviewTest(JobHarness):

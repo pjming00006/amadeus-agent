@@ -82,6 +82,30 @@ def find(agent, account, alias=None, *, registry=None):
                  if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
 
 
+def task_profile_id(value):
+    if value is not None and (not isinstance(value, str) or not ID.fullmatch(value)):
+        raise ValueError("Use a valid profile ID.")
+    return value
+
+
+def legacy_task_pin(task):
+    """Read an older task's pin. Some old records omitted the main account field."""
+    agent = task.get("agent")
+    if not isinstance(agent, str) or not agent or agent == "auto":
+        return None
+    if re.fullmatch(r"p-[0-9a-f]{24}", agent):
+        return agent
+    source = task.get("account_source")
+    if source == "inherited" or (source != "explicit" and not task.get("account")):
+        return None
+    account = task.get("account") or "main"
+    if account == "main" and agent in ("local", "deepseek"):
+        target = resolve(Ref("local" if agent == "local" else "deepseek-flash"))
+    else:
+        target = find(agent, account)
+    return target.ref.id if target else None
+
+
 def chain_ids(value):
     """Validate persisted and signed identity lists without requiring the registry to be available."""
     if not isinstance(value, list) or len(value) > MAX_CHAIN or any(
@@ -110,4 +134,10 @@ def route_argument(kind, words):
             return f"deepseek-{login}", "", mode
         if login in ("", "main", "alt"):
             return agent, login, mode
-    raise ValueError("use a destination and optional fallback mode, or a fallback mode for chat")
+    if kind != CHAT and len(words) == 1 and valid_profile_name(words[0]):
+        return words[0], "", mode
+    raise ValueError("use a profile and optional fallback mode, or a fallback mode for chat")
+
+
+def valid_profile_name(value):
+    return isinstance(value, str) and 0 < len(value) <= 60 and value.strip() == value and value.isprintable()

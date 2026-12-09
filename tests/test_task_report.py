@@ -205,7 +205,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("expected 7 · ok 6 · failed 1 · missing 0", t1)
         self.assertIn("- Thu 2026-11-26 09:00 PST: failed: timeout", t1)
         self.assertIn("Schedule: cron(0 9 * * ? *) (every day at 09:00, America/Los_Angeles)", t1)
-        self.assertIn("Agent: auto · main", t1)
+        self.assertIn("Profile: default", t1)
         self.assertIn("expected 5 · ok 4 · failed 0 · missing 1", t2)
         self.assertIn("- Thu 2026-11-26 07:30 PST: missing: no run recorded", t2)
         self.assertTrue(t3.startswith("✅ t3"), t3)
@@ -242,13 +242,13 @@ class ReportTest(unittest.TestCase):
         subject, body = self.report(listed=False)
         self.assertIn("Note: agent-tasks list failed (lambda down)", body)
 
-    def test_accountless_task_keeps_no_login_in_list_and_registry(self):
-        self.task("t1", "cron(0 9 ? * SAT *)", agent="deepseek", account=None)
-        task_alerts.remember([dict(self.listed[0], account="main")], at(24, 9))
+    def test_task_profile_is_reported_from_list_and_registry(self):
+        self.task("t1", "cron(0 9 ? * SAT *)", profile="deepseek-pro")
+        task_alerts.remember(self.listed, at(24, 9))
         self.run_("t1", at(28, 9))
         for listed in (True, False):
             _, body = self.report(listed=listed)
-            self.assertIn("Agent: deepseek\n", body)
+            self.assertIn("Profile: deepseek-pro\n", body)
 
     def test_settle_waits_for_uptime(self):
         up = self.dir / "uptime"

@@ -28,9 +28,8 @@ agent and account (▶), whether every agent's accounts are logged in, and what 
 | Caller | Account |
 |---|---|
 | Telegram chat turns | the chat's account, picked with `/new` and kept until the next `/new`; replies on work are labeled `[claude (alt)]` |
-| The usage-limit fallback | the same account on the fallback provider when it has one, else personal (then without the chat history, and the button says so: "Continue with codex (main)"); scheduled tasks never fall back onto another account |
-| Scheduled tasks | the account of the chat that created it (`agent-tasks --account` overrides; `/at` and `/every` typed in Telegram: personal) |
-| Dev jobs | `agent-dev start --account alt\|personal`, else the account of the chat that queued it; stored in the job (shown in `/jobs`, `/job`) |
+| Chat fallback | the same account on the fallback provider when it has one, else personal (then without the chat history, and the button says so: "Continue with codex (main)") |
+| Background work | the login of the profile chosen by [job routing](routing.md) |
 | Remote Control (Claude app) | `agent_settings.remote_control_account` (default `main`); `/new` never changes or restarts it |
 | `/agent`, `/usage` | show the account; `/usage` lists each logged-in account |
 

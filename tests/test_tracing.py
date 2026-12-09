@@ -225,6 +225,7 @@ class PropagationTest(unittest.TestCase):
         runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "claude", "round": 2},
                                                             float("inf"), lambda: None)
         runner.phase = ("dev", 2)
+        runner.init_route(runner.job, dev_jobs.RA_ROOT)
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen):
             runner.agent_turn(None, "task", self.tmp, "rules")
             runner.agent_turn("s", "review it", self.tmp, "rules", readonly=True)
@@ -252,6 +253,7 @@ class PropagationTest(unittest.TestCase):
         runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "claude"}, float("inf"),
                                                             lambda: None)
         runner.phase = None
+        runner.init_route(runner.job, dev_jobs.RA_ROOT)
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), self.assertRaises(dev_jobs.JobError):
             runner.agent_turn(None, "task", self.tmp, "rules")
         (e,) = events("turns")

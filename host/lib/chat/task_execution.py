@@ -111,26 +111,3 @@ def launch_options(execution, env, bridge_timeout):
     env.update(RA_ATTEMPT_ID=execution["attempt_id"] if execution else None,
                RA_REASONING_EFFORT=effective.get("launch_reasoning_effort"))
     return effective.get("bridge_timeout_seconds", bridge_timeout)
-
-
-def fallback(current, agents, ordered, logged_in, account, same_account, task_account_source, root):
-    """Use the gateway binding for eligible scheduled tasks in the legacy provider order."""
-    required_account = accounts.DEFAULT if account is None and task_account_source is not None else account
-    for agent in ordered:
-        if agent == current or agent not in agents:
-            continue
-        gateway = task_account_source is not None and accounts.single_binding(agent, root)
-        if gateway and task_account_source == "explicit":
-            continue
-        if gateway:
-            if same_account and account not in (None, accounts.DEFAULT) and task_account_source != "inherited":
-                continue
-            if logged_in(agent, accounts.DEFAULT):
-                return agent, None
-        else:
-            binding = accounts.pick(agent, account)
-            if same_account and binding != required_account:
-                continue
-            if logged_in(agent, binding):
-                return agent, binding
-    return None, None

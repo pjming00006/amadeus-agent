@@ -214,11 +214,9 @@ def block(tid, info, count, ok, failed, missing, issues, suppressed, tz):
     expr = info.get("schedule")
     schedule = f"{expr} ({task_schedule.describe(expr)}, {info.get('timezone') or '?'})" if expr else "unknown"
     until = f" until {info['until']}" if info.get("until") else ""
-    account = info.get("account", "main")
-    login = f" · {account}" if account else ""
     lines = [f"{'⚠️' if issues else '✅'} {tid} · {task_alerts.one_line(info.get('summary'), 100) or '-'}",
              f"Schedule: {schedule}{until}",
-             f"Agent: {info.get('agent') or 'auto'}{login}",
+             f"Profile: {info.get('profile') or 'default'}",
              f"{'≈' if task_schedule.kind(expr) == 'rate' else ''}expected {count} · ok {ok} · "
              f"failed {len(failed)} · missing {len(missing)}"]
     for t, what in issues:

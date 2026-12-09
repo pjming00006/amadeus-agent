@@ -253,12 +253,12 @@ def check_change(op, kind, agent, account, mode=""):
         if agent or account or not mode:
             raise Refused("chat routing takes a fallback mode only")
         return
-    if agent_profiles.PROFILE_ID.fullmatch(agent):
-        if kind == "dev":
-            raise Refused("Saved profiles are unavailable for dev jobs.")
-        profile_modules()
-    dest = route_target(agent)
-    if kind == "dev" and dest and dest.agent == "local" and dest.alias:
+    dest = route_target(agent.lower())
+    if dest is None and not account:
+        # Bare legacy provider names keep working until existing route controls are replaced.
+        if agent not in ("claude", "codex", "deepseek"):
+            dest = agent_profiles.resolve_name(routing_registry(), agent)
+    if kind == "dev" and dest and dest.alias:
         raise Refused("Model aliases aren't supported for dev jobs.")
     if dest and account and not (agent == dest.agent and dest.account is None and account == routes.DEFAULT_ACCOUNT):
         raise Refused("a destination ID includes its own account binding")
@@ -285,13 +285,12 @@ def new_rule(agent, account, dest=None):
 
 def status_lines(state):
     chain, rules = state.get("chain"), state["rules"]
-    out = [f"Global chain: {routes.chain_text(chain)}"]
+    registry = routing_registry()
+    out = [f"Global chain: {routes.chain_text(chain, registry)}"]
     for kind in routes.KINDS:
         rule = rules.get(kind)
-        mode = (rule or {}).get("mode")
-        effective = "none" if rule or chain is not None else "legacy"
-        fallback = (mode or "default") if chain else routes.fallback_text(effective, mode)
-        out.append(f"{routes.LABELS[kind]}: {routes.rule_text(rule)} · Fallback: {fallback}")
+        mode = (rule or {}).get("mode", "down")
+        out.append(f"{routes.LABELS[kind]}: {routes.rule_text(rule, registry)} · Fallback: {mode}")
     fallback = routes.chat_fallback_text(state)
     out.append(f"Telegram chats: selected conversation · Fallback: {fallback}")
     return out
@@ -306,7 +305,7 @@ def apply_change(op, kind, agent, account, at, by, via, mode=""):
             state["chain"] = split_chain(agent)
         else:
             state.pop("chain", None)
-        target = routes.chain_text(state.get("chain"))
+        target = routes.chain_text(state.get("chain"), routing_registry())
     elif op == "set":
         rule = {} if kind == destinations.CHAT else new_rule(agent, account, dest)
         if mode:
@@ -321,7 +320,7 @@ def apply_change(op, kind, agent, account, at, by, via, mode=""):
     state["changed"] = max(state["changed"], int(at))
     save_rules(state)
     metadata = ({"chain": state.get("chain")} if kind == destinations.CHAIN
-                else {"agent": agent or None, "account": account or None, "mode": mode or None})
+                else {"agent": dest.ref.id if dest else agent or None, "account": account or None, "mode": mode or None})
     trace(f"routes.{op}", kind=kind, via=via.split(":")[0], **metadata)
     log_event("changed", action=op, kind=kind, **metadata,
               request=via.split(":")[1] if via.startswith("proposal:") else None, by_telegram=by.split(":")[1])
@@ -331,7 +330,7 @@ def apply_change(op, kind, agent, account, at, by, via, mode=""):
     title = "🧭 Routing set" if op == "set" else "🧭 Routing reset"
     if kind == destinations.CHAT:
         return f"{title}\nWork: {what}\nFallback: {mode or 'down'}"
-    suffix = f"\nFallback: {mode}" if mode else ""
+    suffix = f"\nFallback: {mode or 'down'}" if op == "set" else ""
     return f"{title}\nWork: {what}\nRuns on: {target}{suffix}"
 
 
@@ -572,8 +571,9 @@ def render_preview(meta, h):
         return profile_preview(meta, h)
     extra = []
     if meta["kind"] == destinations.CHAIN:
-        previous = routes.chain_text(meta["before_chain"])
-        new = routes.chain_text(split_chain(meta["agent"]) if meta["op"] == "set" else None)
+        legacy = meta["v"] < 3
+        previous = routes.chain_text(meta["before_chain"], legacy_preview=legacy)
+        new = routes.chain_text(split_chain(meta["agent"]) if meta["op"] == "set" else None, legacy_preview=legacy)
     elif meta["kind"] == destinations.CHAT:
         previous, new = meta["was"], meta.get("mode") or "down"
     else:
@@ -593,7 +593,8 @@ def render_preview(meta, h):
         else:
             new = "default"
     if "mode" in meta and meta["kind"] != destinations.CHAT:
-        extra.append(f"Fallback: {meta['mode'] or 'default (down if ranked, top if off-list)'}")
+        default = "default (down if ranked, top if off-list)" if meta["v"] < 3 else "down"
+        extra.append(f"Fallback: {meta['mode'] or default}")
     return "\n".join([
         f"🧭 Change job routing? (request {meta['id']})",
         f"Work: {routes.LABELS[meta['kind']]}",
@@ -629,6 +630,8 @@ def propose(op, kind, agent, account, now, profile_args=(), mode=""):
             state = load_rules()
             current = state["rules"].get(kind)
             was = (current or {}).get("mode", "down") if kind == destinations.CHAT else routes.rule_text(current)
+            if dest:
+                agent, account = dest.ref.id, ""
             change = {"agent": agent if op == "set" else "", "account": account if op == "set" else "", "was": was}
             if kind in routes.RULE_KINDS and op == "set":
                 change["mode"] = mode
@@ -636,13 +639,12 @@ def propose(op, kind, agent, account, now, profile_args=(), mode=""):
                 change["before_chain"] = state.get("chain")
             elif op == "set" and agent_profiles.PROFILE_ID.fullmatch(agent):
                 profile = agent_profiles.active(load_profiles(), agent)
-                login = f" ({profile.agent} · {profile.account})" if profile.account else ""
-                change["profile_route_label"] = f"{profile.name}{login} · {profile.id}"
+                change["profile_route_label"] = f"{profile.name} · {profile.id}"
             elif dest and dest.ref not in destinations.BUILTINS:
                 change["route_label"] = dest.label
         approval.take_slot(path("proposed.json"), STATE_DIR, now, MAX_PER_DAY, "routing proposals")
         rid = secrets.token_hex(6)
-        meta = {"v": 2, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
+        meta = {"v": 3, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
                 **change}
         if chat is not None:
             meta["chat"] = chat
@@ -729,7 +731,8 @@ def command_signing_input(t):
 
 
 COMMAND_SHAPE = {"v": lambda v: v == 1, "act": "routes".__eq__, "op": OPS.__contains__,
-                 "kind": (*routes.RULE_KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: len(v) <= 800 and all(routes.AGENT.fullmatch(x) for x in v.split(",") if x),
+                 "kind": (*routes.RULE_KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: isinstance(v, str) and (not v or destinations.valid_profile_name(v)
+                     or len(v) <= 800 and all(routes.AGENT.fullmatch(x) for x in v.split(","))),
                  "account": lambda v: v in ("", *routes.ACCOUNTS), "n": NONCE.fullmatch,
                  "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
                  "sig": approval.HEX64}
@@ -744,7 +747,7 @@ def apply_command(token, now):
     op, kind = token["op"], token["kind"]
     agent, account = (token["agent"], token["account"]) if op == "set" else ("", "")
     if op == "set" and ((not agent and kind not in (destinations.CHAIN, destinations.CHAT)) or kind == "all"):
-        raise Refused("/routes set needs one kind and an agent")
+        raise Refused("/routes set needs one kind and a profile")
     with lock():
         used = read_json(path("nonces.json"), [])
         used = used if isinstance(used, list) else []

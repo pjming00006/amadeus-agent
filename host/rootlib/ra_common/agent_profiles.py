@@ -142,6 +142,20 @@ def registry(profiles, destinations, local_provider=None):
     return result
 
 
+def resolve_name(registry, value):
+    """Resolve a stable ID first, then an unambiguous profile name."""
+    from ra_common.destinations import Ref
+
+    if target := registry.get(Ref(value)):
+        return target
+    matches = [dest for dest in registry.values() if dest.label.casefold() == value.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise Refused("That profile name is ambiguous. Use its ID.")
+    raise Refused("That profile is unknown or retired.")
+
+
 def route_references(state, id_):
     kinds = [routes.LABELS[kind] for kind, rule in state["rules"].items() if rule.get("ref") == id_]
     if id_ in (chain := state.get("chain") or ()):

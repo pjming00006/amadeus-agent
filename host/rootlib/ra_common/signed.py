@@ -50,7 +50,9 @@ TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
 # What a Retry takes over from the failed job (lib/devjobs/job_failures.py retry()): these must still be what root
 # signed, and the new job is built from root's copy of them.
-RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues", "after")
+JOB_ROUTE_FIELDS = ("profile_id", "route_id", "route_mode", "route_remaining")
+RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues", "after",
+                *JOB_ROUTE_FIELDS)
 NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "
             "(no chains). Suggest it to the owner instead")
 
@@ -126,7 +128,7 @@ def job_branch(job):
 
 def check_continuation(source, child):
     """A worker may continue the same task and checkout after one other job."""
-    fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection", "sync")
+    fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection", "sync", *JOB_ROUTE_FIELDS)
     extra = ("id", "status", "created", "continues", "after", "continuation_of", "trace_id", "origin_trace_id",
              "merge_review")
     if (child.keys() - set(fields + extra) or any(source.get(field) != child.get(field) for field in fields)

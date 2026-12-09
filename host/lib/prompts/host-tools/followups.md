@@ -6,6 +6,7 @@ tomorrow", "re-check this award seat in 3 days", "see if the CI run finished". U
 Confirm: it is active at once and the owner gets an FYI ("⏰ Follow-up set" with the time and <reason>) with a Cancel
 button. Use `create` instead for anything the owner asked to schedule, anything recurring, reminders for the
 owner, or anything that would send, share or change something when it runs.
+- Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise use the follow-up route.
 - `--reason` is one line the owner reads in the FYI (max 200 characters). The prompt says what to check,
   where, and what to report (max 2,000 characters, with emoji counting as two).
 - For long or multiline prompts, write a UTF-8 file in the shared workspace or `/tmp` first. Run
