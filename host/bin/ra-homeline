@@ -133,7 +133,7 @@ load_rootlib()
 
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, sealed  # noqa: E402
+from ra_common import activity, approval, files, instance_switches, sealed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
@@ -1059,8 +1059,14 @@ def systemctl(*args):
 
 def cmd_install():
     need_owner("--install")
+    try:
+        allowed = instance_switches.mcp_allowlist(instance_switches.load())
+    except instance_switches.SwitchError as exc:
+        raise Failed(str(exc)) from None
+    browser = allowed is None or "browser" in allowed
+    laptop = allowed is None or "laptop-browser" in allowed
     files.ensure_dir(PUBLIC_DIR, mode=0o755)
-    cfg = load_config()
+    cfg = load_config() if browser or laptop else None
     if cfg is None:
         changed = False
         for p in (DROPIN, path("browser.json")):
@@ -1072,27 +1078,32 @@ def cmd_install():
             systemctl("try-restart", BROWSER_UNIT)
         install_laptop(None)
         trace("homeline.install", set_up=False)
+        if not (browser or laptop):
+            return "browser MCP servers are disabled on this install", {}
         return "home line: not set up (make home-line-setup on the laptop; README: Home line)", {}
     ip, note = join_tailnet()
     if ip and cfg.get("host_address") != ip:
         cfg["host_address"] = ip
         write_private(path("config.json"), json.dumps(cfg))
     creds = json.dumps({"address": cfg["address"], "port": cfg["port"], "token": cfg["token"], "tz": TZ_NAME})
-    changed = write_if_changed(path("browser.json"), creds, 0o600, private=True)
-    changed = write_if_changed(DROPIN, dropin_text(cfg), 0o644) or changed
+    changed = False
+    if browser:
+        changed = write_if_changed(path("browser.json"), creds, 0o600, private=True)
+        changed = write_if_changed(DROPIN, dropin_text(cfg), 0o644) or changed
     if changed:
         systemctl("daemon-reload")
         systemctl("try-restart", BROWSER_UNIT)
-    laptop_changed = install_laptop(cfg)
-    trace("homeline.install", set_up=True, changed=changed, laptop=laptop_config(cfg) is not None)
+    laptop_changed = install_laptop(cfg if laptop else None)
+    lc = laptop_config(cfg) if laptop else None
+    trace("homeline.install", set_up=True, changed=changed, laptop=lc is not None)
     lines = [f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}",
              f"host address: {ip or 'unknown'}",
              f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)"]
     if changed:
         lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
-    lc = laptop_config(cfg)
-    lines.append(f"laptop browser: Mac {lc['address']}:{lc['port']}" if lc else
-                 "laptop browser: not paired (rerun make home-line-setup on the laptop)")
+    if laptop:
+        lines.append(f"laptop browser: Mac {lc['address']}:{lc['port']}" if lc else
+                     "laptop browser: not paired (rerun make home-line-setup on the laptop)")
     if laptop_changed:
         lines.append(f"laptop browser config updated; {LAPTOP_UNIT} restarted if it was running")
     return "\n".join(lines), {}

@@ -53,18 +53,32 @@ def rules(server):
 
 
 def sync(ctx, servers, state):
+    return _sync(ctx, servers, state, set())
+
+
+def prune(ctx, blocked, state):
+    return _sync(ctx, None, state, blocked)
+
+
+def _sync(ctx, servers, state, blocked):
     path = state_file(ctx)
     cfg = _load(ctx, path)
     current = cfg.get("mcpServers")
     current = dict(current) if isinstance(current, dict) else {}
     ours = dict(state.get("servers", {}))
+    for name in blocked:
+        if name in current:
+            del current[name]
+            ctx.log(f"claude {ctx.account}: removed disabled MCP server {name}")
+        ours.pop(name, None)
+    wanted = {s["name"] for s in servers} if servers is not None else set(ours)
     for name in list(ours):
-        if name not in {s["name"] for s in servers}:
+        if name not in wanted:
             if current.get(name) == ours[name]:
                 del current[name]
                 ctx.log(f"claude {ctx.account}: removed MCP server {name}")
             del ours[name]
-    for s in servers:
+    for s in servers or []:
         want = entry(s)
         have = current.get(s["name"])
         if have is not None and s["name"] not in ours and have != want:
@@ -84,13 +98,21 @@ def sync(ctx, servers, state):
     perms = settings.get("permissions")
     perms = dict(perms) if isinstance(perms, dict) else {}
     before = json.dumps(perms, sort_keys=True)
+    prefixes = {"mcp__" + name for name in blocked}
+
+    def allowed(rule):
+        return "__".join(rule.split("__", 2)[:2]) not in prefixes
+
     for kind, idx in (("allow", 0), ("deny", 1)):
-        want = [r for s in servers if s["name"] in ours for r in rules(s)[idx]]
+        want = ([r for s in servers if s["name"] in ours for r in rules(s)[idx]]
+                if servers is not None else added[kind])
+        want = [r for r in want if allowed(r)]
         have = [r for r in perms.get(kind, []) if isinstance(r, str)] if isinstance(perms.get(kind), list) else []
+        have = [r for r in have if allowed(r)]
         others = [r for r in perms.get(kind, []) if not isinstance(r, str)] if isinstance(perms.get(kind), list) else []
         mine = [r for r in added[kind] if r in want]  # ours and still wanted
         have = [r for r in have if r in want or r not in added[kind]]  # drop ours that aren't wanted
-        for r in want:
+        for r in want if servers is not None else []:
             if r not in have:
                 have.append(r)
                 mine.append(r)

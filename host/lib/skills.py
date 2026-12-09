@@ -32,17 +32,26 @@ import pathlib
 import re
 import shutil
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import accounts  # noqa: E402  (same directory)
+from mcp_host import mcp_registry  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 RESERVED = {"synced"}  # claude.ai's synced skills: <claude account dir>/skills/synced
 SKILLS_DIR_RE = re.compile(r"^SKILLS_DIR=([A-Za-z0-9_.-]+)\s*$", re.M)
 BACKUP_DIR = "skills-backup"
+MCP_DEPENDENCIES = {
+    "award-trip-search": {"seats-aero"},
+    "flight-price-baseline": {"google-flights"},
+    "web-ladder": {"browser", "laptop-browser"},
+}
 
 
 def log(msg):
@@ -77,14 +86,14 @@ def skills_subdir(provider, root=RA_ROOT):
     return sub if sub and sub not in (".", "..") else None
 
 
-def targets(providers, home=None, root=RA_ROOT):
+def targets(providers, home=None, root=RA_ROOT, *, include_old_work=False):
     """Skills dirs to install into (pathlib.Path, deduplicated, personal ones first)."""
     out, seen = [], set()
     for p in providers:
         sub = skills_subdir(p, root)
         if not sub:
             continue
-        for acct in accounts.accounts_of(p, root):
+        for acct in accounts.ACCOUNTS if include_old_work else accounts.accounts_of(p, root):
             d = accounts.config_dir(p, acct, home=home, root=root)
             if d is None:
                 continue
@@ -152,6 +161,13 @@ def _backup_path(target_dir, name):
     return cand
 
 
+def backup_skill(dst):
+    bak = _backup_path(dst.parent, dst.name)
+    bak.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(dst, bak)  # Move the symlink itself if the skill is linked.
+    return bak
+
+
 def install_one(src, target_dir, name):
     """Installs skill src as target_dir/name. Returns "unchanged", "modes", "installed" or
     "replaced[ (backup: PATH)]"."""
@@ -173,30 +189,69 @@ def install_one(src, target_dir, name):
                 shutil.rmtree(dst)
             result = "replaced"
         else:
-            bak = _backup_path(target_dir, name)
-            bak.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(dst, bak)  # moves a symlink itself, never its target
-            result = f"replaced (backup: {bak})"
+            result = f"replaced (backup: {backup_skill(dst)})"
     os.rename(tmp, dst)
     return result
 
 
+@contextmanager
+def skill_sources(root):
+    """Prepare skill trees for this install. A None source removes the installed skill."""
+    allowed = mcp_registry.instance_allowlist(root)
+    skills = repo_skills(root)
+    if allowed is None:
+        yield skills, False
+        return
+    # Skills use the install allowlist. Runtime install and registration separately
+    # validate enabled entries, so a broken server build cannot block skill cleanup.
+    with tempfile.TemporaryDirectory() as staging:
+        for name in skills.keys() & MCP_DEPENDENCIES.keys():
+            if not (MCP_DEPENDENCIES[name] & allowed):
+                skills[name] = None
+                continue
+            src = skills[name]
+            raw = (src / "SKILL.md").read_text()
+            rendered = mcp_registry.filter_guidance(raw, allowed)
+            if rendered != raw:
+                dst = pathlib.Path(staging) / name
+                shutil.copytree(src, dst, symlinks=True)
+                (dst / "SKILL.md").write_text(rendered)
+                skills[name] = dst
+        yield skills, True
+
+
 def install(providers, home=None, root=RA_ROOT):
-    """Installs every repo skill into every target. Returns the number of errors."""
+    """Install or remove managed skills. Returns the number of errors."""
     try:
-        skills = repo_skills(root)
-    except ValueError as e:
+        with skill_sources(root) as (skills, configured):
+            return install_targets(skills, providers, home, root, configured)
+    except (OSError, ValueError) as e:
         log(f"error: {e}")
         return 1
+
+
+def install_targets(skills, providers, home, root, configured):
+    active = targets(providers, home=home, root=root)
+    destinations = targets(mcp_registry.known_providers(root), home=home, root=root,
+                           include_old_work=True) if configured else active
     errors = 0
-    for t in targets(providers, home=home, root=root):
+    for t in destinations:
         for name, src in skills.items():
+            dst = t / name
+            if t not in active and (name not in MCP_DEPENDENCIES or not os.path.lexists(dst)):
+                continue
+            if src is None and not os.path.lexists(dst):
+                continue
             try:
-                r = install_one(src, t, name)
+                r = f"disabled (backup: {backup_skill(dst)})" if src is None else install_one(src, t, name)
             except OSError as e:
                 log(f"error: {name} -> {t}: {e}")
                 errors += 1
+                if src is None:
+                    tracing.write_action("agentctl", "mcp.skill.disable", "error", "skill_remove_failed")
                 continue
+            if src is None:
+                tracing.write_action("agentctl", "mcp.skill.disable", "ok")
             if r != "unchanged":
                 log(f"{name} -> {t / name}: {r}")
     return errors
@@ -204,16 +259,19 @@ def install(providers, home=None, root=RA_ROOT):
 
 def status(providers, home=None, root=RA_ROOT):
     lines = []
-    for name, src in repo_skills(root).items():
-        for t in targets(providers, home=home, root=root):
-            dst = t / name
-            if not os.path.lexists(dst):
-                state = "missing"
-            elif dst.is_dir() and not dst.is_symlink() and same_content(src, dst):
-                state = "ok"
-            else:
-                state = "differs (next install replaces it, with a backup)"
-            lines.append(f"{name}: {dst} {state}")
+    with skill_sources(root) as (skills, _):
+        for name, src in skills.items():
+            for t in targets(providers, home=home, root=root):
+                dst = t / name
+                if src is None:
+                    state = "disabled"
+                elif not os.path.lexists(dst):
+                    state = "missing"
+                elif dst.is_dir() and not dst.is_symlink() and same_content(src, dst):
+                    state = "ok"
+                else:
+                    state = "differs (next install replaces it, with a backup)"
+                lines.append(f"{name}: {dst} {state}")
     return lines
 
 
@@ -225,7 +283,7 @@ def main(argv):
         return 1 if install(argv[1:]) else 0
     try:
         print("\n".join(status(argv[1:])) or "no skills")
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         log(f"error: {e}")
         return 1
     return 0

@@ -21,7 +21,9 @@ import unittest
 from unittest import mock
 
 import support
+import host_config
 from support import ROOT
+from ra_common import instance_switches, trace
 from mcp_host import mcp_apparmor  # noqa: E402
 from mcp_host import mcp_registry as reg  # noqa: E402
 from mcp_host import mcp_runtime as rt  # noqa: E402
@@ -522,6 +524,37 @@ class SyncTest(SyncBase):
         self.assertEqual(self.codex_cfg()["mcp_servers"]["mine"], {"command": "x"})
         self.assertEqual(self.sync()[0], 0)
         self.assertIn("demo", self.codex_cfg()["mcp_servers"])
+
+    def test_allowlist_removes_stale_registrations_from_all_accounts(self):
+        self.add(remote_server())
+        self.assertEqual(self.sync()[0], 0)
+        # Remove the ownership ledger and sync only one of the previously configured providers.
+        mcp_sync.state_path(self.home).unlink()
+        policy = self.root / "instance.json"
+        policy.write_text('{"mcp": {"enabled": ["seats-aero"]}}')
+        with (mock.patch.object(instance_switches, "PATH", policy),
+              mock.patch.object(instance_switches, "_protected", return_value=True),
+              mock.patch.object(mcp_sync.tracing, "write_action") as trace_action):
+            self.assertEqual(self.sync(("codex",))[0], 0)
+            trace_action.assert_any_call("agentctl", "mcp.registration.prune", "ok", server_count=1)
+            for account in ("main", "alt"):
+                self.assertNotIn("demo", self.claude_cfg(account)["mcpServers"])
+                self.assertNotIn("demo", self.codex_cfg(account)["mcp_servers"])
+                self.assertIn("seats-aero", self.claude_cfg(account)["mcpServers"])
+                self.assertIn("seats-aero", self.codex_cfg(account)["mcp_servers"])
+            self.assertNotIn("mcp__demo__read", self.settings()["permissions"]["allow"])
+            self.assertIn("mine", self.claude_cfg()["mcpServers"])
+            self.assertIn("mine", self.codex_cfg()["mcp_servers"])
+
+    def test_disabled_laptop_sync_never_reads_its_credential(self):
+        self.add(node_server("laptop-browser", port=39151))
+        policy = self.root / "instance.json"
+        policy.write_text('{"mcp": {"enabled": []}}')
+        with (mock.patch.object(instance_switches, "PATH", policy),
+              mock.patch.object(instance_switches, "_protected", return_value=True),
+              mock.patch.object(mcp_sync.laptop_auth, "read_token") as token):
+            self.assertEqual(self.sync()[0], 0)
+            token.assert_not_called()
 
     def test_only_the_loopback_browsers_get_provider_trace_headers(self):
         for provider in ("claude", "codex", "local"):
@@ -1112,7 +1145,8 @@ class RuntimeTest(TempRoot):
         """Every enabled local server runs as ra-mcp-<name> (the template's User=ra-mcp-%i): install creates them."""
         self.add(dict(node_server(), name="other", port=39159, state=True))
         (self.root / "systemd").mkdir()
-        shutil.copy(HOST / "systemd/ra-mcp@.service", self.root / "systemd/ra-mcp@.service")
+        for template in (rt.UNIT_TEMPLATE, rt.CHECK_TEMPLATE):
+            shutil.copy(HOST / "systemd" / template, self.root / "systemd" / template)
         systemd = pathlib.Path(self.tmp.name) / "systemd"
         created, restarted = [], []
 
@@ -1149,8 +1183,44 @@ class RuntimeTest(TempRoot):
         # The state dir path stays the same: systemd chowns the old ra-mcp-owned one to the new user on start.
         self.assertIn("StateDirectory=ra-mcp/other\n", (systemd / "ra-mcp@other.service.d/50-registry.conf").read_text())
 
+    def test_empty_allowlist_stops_service_and_skips_install_and_probe(self):
+        policy = self.root / "instance.json"
+        policy.write_text('{"mcp": {"enabled": []}}')
+        systemd = pathlib.Path(self.tmp.name) / "systemd"
+        dropin = systemd / "ra-mcp@demo.service.d"
+        dropin.mkdir(parents=True)
+        (dropin / "50-registry.conf").write_text("old drop-in")
+        with (mock.patch.object(instance_switches, "PATH", policy),
+              mock.patch.object(instance_switches, "_protected", return_value=True),
+              mock.patch.object(rt.os, "geteuid", return_value=0),
+              mock.patch.object(rt, "SYSTEMD", systemd),
+              mock.patch.object(rt, "unit_text", return_value="unit"),
+              mock.patch.object(rt, "systemctl",
+                                return_value=subprocess.CompletedProcess([], 0, "", "")) as systemctl,
+              mock.patch.object(rt, "ensure_packages") as apt,
+              mock.patch.object(rt, "ensure_server") as build,
+              mock.patch.object(rt, "probe") as probe,
+              mock.patch.object(mcp_apparmor, "remove"),
+              mock.patch.object(trace, "trace_write") as trace_action,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(host_config.main(["mcp-start", "demo"]), 3)
+            trace_action.assert_called_with("agentctl", 3, action="mcp.start", reason="mcp_disabled")
+            self.assertEqual(rt.cmd_install(self.root, self.mcp_home), 0)
+            self.assertEqual(rt.cmd_status(self.root), 0)
+        systemctl.assert_any_call("disable", "--now", "ra-mcp@demo.service")
+        trace_action.assert_any_call("agentctl", False, action="mcp.stop", reason=None)
+        self.assertFalse(dropin.exists())
+        self.assertIn("demo: disabled on this install", out.getvalue())
+        for call in (apt, build, probe):
+            call.assert_not_called()
+
     def test_unit_is_hardened(self):
         text = (HOST / "systemd/ra-mcp@.service").read_text()
+        self.assertIn("Requires=remote-agent-mcp-check@%i.service\n", text)
+        self.assertIn("After=remote-agent-mcp-check@%i.service\n", text)
+        guard = (HOST / "systemd" / rt.CHECK_TEMPLATE).read_text()
+        self.assertIn("/lib/host_config.py mcp-start %i", guard)
+        self.assertNotRegex(guard, r"(?m)^(EnvironmentFile|LoadCredential)=")
         # Its own user per server (never the shared ra-mcp, never root by a missing drop-in).
         self.assertRegex(text, r"(?m)^User=ra-mcp-%i$")
         self.assertRegex(text, r"(?m)^Group=ra-mcp-%i$")
@@ -1212,7 +1282,7 @@ class RemoteStatusTest(TempRoot):
 class WiringTest(unittest.TestCase):
     def test_agentctl_installs_and_reports(self):
         text = (HOST / "bin/agentctl").read_text()
-        self.assertIn("ensure_mcp\n", text.split("cmd_install()", 1)[1].split("\n}\n", 1)[0])
+        self.assertIn("ensure_mcp || return 1", text.split("cmd_install()", 1)[1].split("\n}\n", 1)[0])
         self.assertIn("mcp) cmd_mcp", text)
         self.assertIn('python3 -I "$1/lib/mcp_host/mcp_sync.py" sync', text)
 

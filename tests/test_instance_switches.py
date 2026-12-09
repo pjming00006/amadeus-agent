@@ -72,6 +72,33 @@ class SwitchPolicyTest(unittest.TestCase):
             client.assert_not_called()
             root_aws.assert_not_called()
 
+    def test_mcp_allowlist_validation(self):
+        self.assertIsNone(instance_switches.mcp_allowlist(instance_switches.load()))
+        self.write(slack=True)
+        self.assertIsNone(instance_switches.mcp_allowlist(instance_switches.load()))
+        for names in ([], ["browser"]):
+            self.file.write_text(json.dumps({"mcp": {"enabled": names}}))
+            self.assertEqual(instance_switches.mcp_allowlist(instance_switches.load()), set(names))
+            self.assertEqual(json.loads(self.command("channel-policy")[1])["mcp"], {"enabled": names})
+        for section, error in (({}, "mcp.enabled is required"), ({"enabled": True}, "JSON list"),
+                               ({"enabled": [True]}, "server names"), ({"enabled": ["browser", "browser"]}, "duplicate"),
+                               ({"enabled": ["no-such-server"]}, "Unknown MCP servers")):
+            with self.subTest(section=section):
+                self.file.write_text(json.dumps({"mcp": section}))
+                with self.assertRaisesRegex(instance_switches.SwitchError, error):
+                    instance_switches.load()
+
+    def test_only_enabled_mcp_guidance_reaches_chat_prompts(self):
+        for channels in ({}, {"telegram": False}):
+            for names in ([], ["google-flights"], ["browser"], ["laptop-browser"]):
+                self.file.write_text(json.dumps({"mcp": {"enabled": names}, "channels": channels}))
+                for agent in ("claude", "local"):
+                    text = prompt_profile.instructions(agent, "UTC", "12:00", "/files", {})
+                    self.assertNotIn("mcp.md", text)
+                    for server in ("google-flights", "google-hotels", "seats-aero", "nitan", "laptop-browser"):
+                        self.assertEqual(server in text, server in names)
+                    self.assertEqual("mcp__browser__browser_open" in text, "browser" in names)
+
     def test_old_flag_takes_precedence_over_explicit_true(self):
         self.write(telegram=True)
         self.flag.touch()

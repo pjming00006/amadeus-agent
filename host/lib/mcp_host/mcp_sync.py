@@ -7,13 +7,14 @@ that has a config dir (lib/accounts.py: main always, work once `login --account 
   - every enabled server meant for (provider, account) is written into the CLI's user-level MCP
     config, with its tools auto-approved (only the managed servers' tools, honouring allow/deny);
   - servers this script added earlier and that are now disabled or gone are removed again;
-  - anything the owner added by hand (another server, a same-named one, other keys) stays as it is.
+  - hand-added entries stay, except for server names explicitly disabled on this install.
 Headless runs (Telegram chats, scheduled tasks, dev jobs) and Remote Control sessions all read
 those user-level configs, so nothing else needs to pass MCP flags.
 
 providers/<name>/mcp.py contract (provider-specific file formats stay in the provider's dir):
   sync(ctx, servers, state) -> state   write the config; return the new state to keep
   registered(ctx) -> set of names      MCP server names the account's config has (any origin)
+  prune(ctx, blocked, state) -> state   remove explicitly disabled server names, including stale entries
   SHARED (optional)                    files the alt account links from the main one; linked
                                        first when missing (lib/common.sh share_into does the same)
   config_file(ctx) (optional)          the one file sync writes: accounts where it is the same real
@@ -46,6 +47,7 @@ import accounts  # noqa: E402  (same directory)
 from browser_trace import TRACE_HEADER  # noqa: E402
 import laptop_mcp_auth as laptop_auth  # noqa: E402
 from mcp_host import mcp_registry as reg  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
@@ -97,11 +99,11 @@ def load_provider(name, root=RA_ROOT):
     return accounts.load_provider_module(name, "mcp", root)
 
 
-def contexts(provider, home=None, root=RA_ROOT):
+def contexts(provider, home=None, root=RA_ROOT, *, include_old_work=False):
     """(account, ctx) for each account of the provider whose config dir exists."""
     home = pathlib.Path.home() if home is None else pathlib.Path(home)
     personal = accounts.config_dir(provider, accounts.DEFAULT, home, root)
-    for account in accounts.accounts_of(provider, root):
+    for account in accounts.ACCOUNTS if include_old_work else accounts.accounts_of(provider, root):
         d = accounts.config_dir(provider, account, home, root)
         if d is None or not d.is_dir() or (account != accounts.DEFAULT and d.is_symlink()):
             continue
@@ -110,13 +112,13 @@ def contexts(provider, home=None, root=RA_ROOT):
         yield account, ctx
 
 
-def groups(mod, provider, home=None, root=RA_ROOT):
+def groups(mod, provider, home=None, root=RA_ROOT, *, include_old_work=False):
     """The provider's accounts as [[(account, ctx), ...]]: one group per config file. With
     mod.config_file(ctx) (codex), accounts whose file is the same real file (a alt account links
     the personal one, lib/common.sh share_into) form one group and are synced once. mod.SHARED
     names are linked into a alt account that has none first, as share_into would."""
     out, by_file = [], {}
-    for account, ctx in contexts(provider, home, root):
+    for account, ctx in contexts(provider, home, root, include_old_work=include_old_work):
         for name in getattr(mod, "SHARED", ()):
             share(ctx, name)
         key = os.path.realpath(mod.config_file(ctx)) if hasattr(mod, "config_file") else None
@@ -142,19 +144,29 @@ def desired(servers, provider, account):
 def sync(providers, home=None, root=RA_ROOT, *, clear=False):
     """Register in every account of the given providers. Returns the number of failures."""
     home = pathlib.Path.home() if home is None else pathlib.Path(home)
-    servers = [] if clear else reg.load(root)  # RegistryError: leave every config alone
+    allowed = reg.instance_allowlist(root)
+    blocked = reg.excluded(root, allowed)
+    providers = list(dict.fromkeys(providers))
+    try:
+        servers = [] if clear else reg.load(root, allowlist=allowed)
+        registry_error = None
+    except reg.RegistryError as exc:
+        if not blocked:
+            raise
+        # Disconnect opted-out servers even when an enabled server's registry entry is broken.
+        servers, registry_error = [], exc
     sp = state_path(home)
     try:
         all_state = json.loads(sp.read_text())
     except (OSError, ValueError):
         all_state = {}
     failures = 0
-    for p in dict.fromkeys(providers):
+    for p in dict.fromkeys([*providers, *(reg.known_providers(root) if blocked else [])]):
         mod = load_provider(p, root)
         if mod is None:
             log(f"{p}: no providers/{p}/mcp.py; its agents get no MCP servers")
             continue
-        for group in groups(mod, p, home, root):
+        for group in groups(mod, p, home, root, include_old_work=bool(blocked)):
             keys = [f"{p}/{a}" for a, _ in group]
             ctx = group[0][1]
             prev = {}
@@ -162,26 +174,40 @@ def sync(providers, home=None, root=RA_ROOT, *, clear=False):
                 for field, v in all_state.get(k, {}).items():
                     prev[field] = sorted(set(prev.get(field, [])) | set(v)) if isinstance(v, list) else v
             try:
+                if blocked:
+                    prev = mod.prune(ctx, blocked, prev)
+                    tracing.write_action("agentctl", "mcp.registration.prune", "ok",
+                                         server_count=len(blocked))
+                    for k in keys:
+                        all_state[k] = prev
+                if p not in providers or registry_error is not None:
+                    continue
                 wanted = {}
                 for a, _ in group:  # accounts sharing one config file get the union of their servers
+                    if a not in accounts.accounts_of(p, root):
+                        continue
                     wanted.update({s["name"]: s for s in desired(servers, p, a)})
                 clients = [dict(s, headers=laptop_auth.client_headers(s)) for s in wanted.values()]
                 if any("Authorization" in s["headers"] for s in clients):
                     ctx.write_text = partial(write_text, private=True)
-                new = mod.sync(ctx, clients, prev if len(keys) > 1 else all_state.get(keys[0], {}))
+                new = mod.sync(ctx, clients, prev)
                 for k in keys:
                     all_state[k] = new
             except Exception as e:  # noqa: BLE001 (one broken account mustn't stop the others)
                 failures += 1
-                log(f"warning: {'+'.join(keys)}: {type(e).__name__}: {e}; left as it was")
+                log(f"warning: {'+'.join(keys)}: {type(e).__name__}: {e}; sync incomplete")
+                if blocked:
+                    tracing.write_action("agentctl", "mcp.registration.sync", "error", "account_sync_failed")
     sp.parent.mkdir(parents=True, exist_ok=True)
     write_text(sp, json.dumps(all_state, indent=2, sort_keys=True) + "\n", private=True)
+    if registry_error is not None:
+        raise registry_error
     return failures
 
 
 def registrations(providers, home=None, root=RA_ROOT):
     """{server name: ["claude personal", ...]} for every registry server."""
-    out = {s["name"]: [] for s in reg.load(root)}
+    out = {s["name"]: [] for s in reg.load(root, allowlist=reg.instance_allowlist(root))}
     for p in dict.fromkeys(providers):
         mod = load_provider(p, root)
         if mod is None:
@@ -206,7 +232,7 @@ def main(argv):
                 print(f"{name}: registered in {', '.join(where) if where else 'no account'}")
             return 0
         except reg.RegistryError as e:
-            log(f"error: registry invalid, no config changed: {e}")
+            log(f"error: MCP configuration invalid: {e}")
             return 1
     print("usage: mcp_sync.py sync|clear|status PROVIDER...", file=sys.stderr)
     return 2
