@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # memory-backup.sh: nightly git backup of the shared agent memory (~/agent-memory) to a private
-# GitHub repo. Run as the agent user by remote-agent-memory-backup.timer (23:30 America/Los_Angeles,
-# Persistent=true), or now with `sudo agentctl memory-backup`. Plain bash + git + rsync: no LLM.
+# GitHub repo. Run as the agent user by remote-agent-memory-backup.timer, or now with
+# `sudo agentctl memory-backup`. Plain bash + git + rsync: no LLM.
 #
 # ~/agent-memory stays the live folder every agent reads and writes; it never becomes a git tree.
-# The backup is a separate clone, ~/workspace/remote-agent-memory (made by `sudo ra-repo` after the
+# The backup is a separate clone under ~/workspace (made by `sudo ra-repo` after the
 # owner's Create, with a write deploy key in core.sshCommand). Each run:
 #   1. checks the backup destination and updates the generated notes guidance in the memory README;
 #   2. exits 0 with "remote not set up" when the clone doesn't exist yet;
@@ -26,7 +26,6 @@ STATE_DIR=$HOME/.local/state/remote-agent
 STATUS=$STATE_DIR/memory-backup.status
 RA_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 BRANCH=main
-TZ_NAME=America/Los_Angeles
 
 export GIT_TERMINAL_PROMPT=0
 
@@ -52,6 +51,17 @@ backup_action() {
 SECRET_RE='-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{33}'
 
 # --- 1. check the destination and reconcile the README in the live folder ------
+policy=$(python3 -I "$RA_ROOT/lib/host_config.py" channel-policy) || {
+  backup_action memory_backup.prepare error --reason invalid_switches
+  finish 1 error "could not read the memory backup policy (see the service log)"
+}
+if [ "$(jq -r '.memory.backup' <<<"$policy")" = false ]; then
+  backup_action memory_backup.prepare refused --reason backup_disabled
+  finish 0 skipped "memory backup is disabled on this install"
+fi
+checkout=$(jq -r '.memory_backup_subdir // empty' <<<"$policy")
+[ -z "$checkout" ] || REPO=$HOME/$checkout
+TZ_NAME=$(jq -r '.memory.timezone // empty' <<<"$policy")
 [ -d "$MEM" ] || finish 1 error "memory folder $MEM missing"
 RA_TRACE_ID=$backup_trace_id python3 -I "$RA_ROOT/lib/agent_memory.py" "$MEM" "$REPO" ||
   finish 1 error "could not prepare the memory backup (see the service log)"
@@ -115,7 +125,12 @@ fi
 committed=""
 changed=$(g diff --cached --name-only | wc -l)
 if [ "$changed" -gt 0 ]; then
-  msg="sync $(TZ=$TZ_NAME date +%F): $changed changed"
+  if [ -n "$TZ_NAME" ]; then
+    today=$(TZ="$TZ_NAME" date +%F)
+  else
+    today=$(date +%F)
+  fi
+  msg="sync $today: $changed changed"
   g -c user.name=remote-agent -c "user.email=remote-agent@$(hostname)" -c commit.gpgsign=false \
     commit -q -m "$msg" || {
       rc=$?

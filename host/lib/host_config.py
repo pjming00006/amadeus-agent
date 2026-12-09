@@ -105,8 +105,13 @@ def switch_command(argv):
                     ["systemctl", "is-enabled", "--quiet", "remote-agent-slack.service"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 ).returncode == 0
+            memory = policy.memory(configured)
             print(json.dumps({"channels": channels,
                               "vault": (configured or {}).get("vault") if internal else vault,
+                              "memory": memory,
+                              **({"memory_backup_subdir": policy.memory_backup_subdir(memory["repo"])}
+                                 if internal and "repo" in memory else {}),
+                              **({"memory_configured": "memory" in (configured or {})} if internal else {}),
                               **({"vault_identity_supported": True} if internal else {}),
                               **({"mcp": configured["mcp"]} if configured and "mcp" in configured else {})},
                              indent=2))

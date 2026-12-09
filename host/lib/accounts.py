@@ -231,6 +231,8 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_ga
             e.pop(k, None)
         else:
             e[k] = v
+    switches = host_config.instance_policy()
+    e["RA_SHARED_MEMORY_ENABLED"] = "1" if switches.memory(switches.load())["enabled"] else "0"
     p = subprocess.Popen(["bash", "-c", provider_script(provider, 'provider_chat "$1"', root, strict=True),
                           "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=e, start_new_session=True, **popen_kw)
