@@ -15,6 +15,9 @@ from ra_common import agent_profiles, destinations, routes  # noqa: E402
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 KINDS = routes.KINDS
+# Kinds without a rule of their own (no /routes setting): they start at the top of the global chain and use the
+# provider checks of the mapped kind. jobfail: a failed dev job's investigation without a saved chain.
+CHAIN_ONLY = {"jobfail": "task"}
 LABELS = routes.LABELS
 ROUTES_FILE = routes.ROUTES_FILE
 OWNER_UID = 0  # who must own the rules file (tests: themselves)
@@ -131,11 +134,11 @@ def plan(kind, default_agent, *, pin=None, state=None, root=None, registry=None)
     """Plan a fresh background turn from its pin, kind default and global chain."""
     from chat import chat_selection
 
-    if kind not in KINDS:
+    if kind not in KINDS and kind not in CHAIN_ONLY:
         raise ValueError(f"unknown routing kind {kind!r}")
     state = load() if state is None else state
     root = root or RA_ROOT
-    rule = state["rules"].get(kind)
+    rule = state["rules"].get(kind) if kind in KINDS else None
     mode = (rule or {}).get("mode", "down")
     chain = state.get("chain")
     if not chain:
@@ -192,7 +195,7 @@ def ordered_candidates(kind, candidates, root, registry, rule=None, mode=None):
 
 
 def resolve(*args, **kwargs):
-    """Primary selection for callers inspecting a route. Dispatchers consume plan()."""
+    """Primary selection for callers inspecting a route. Dispatchers consume route_dispatch.plan()."""
     return plan(*args, **kwargs)[0]
 
 
@@ -205,7 +208,7 @@ def problem(sel, agents=None, check_login=True, root=None):
         return None
     # The legacy provider checks use personal for a single gateway credential.
     login = sel.account or accounts.DEFAULT
-    why = routes.support_problem(sel.kind, sel.agent, login, provider_text(sel.agent, root))
+    why = routes.support_problem(CHAIN_ONLY.get(sel.kind, sel.kind), sel.agent, login, provider_text(sel.agent, root))
     if why:
         return why
     if agents is not None and sel.agent not in agents:
@@ -231,7 +234,7 @@ def skip_code(sel, agents=None, root=None):
         if sel.settings.requested_alias and not sel.settings.effective_alias:
             return "alias_unavailable"
         return "profile_unavailable"
-    if routes.support_problem(sel.kind, sel.agent, sel.account or accounts.DEFAULT, provider_text(sel.agent, root)):
+    if routes.support_problem(CHAIN_ONLY.get(sel.kind, sel.kind), sel.agent, sel.account or accounts.DEFAULT, provider_text(sel.agent, root)):
         return "unsupported"
     if agents is not None and sel.agent not in agents:
         return "provider_unavailable"

@@ -2,7 +2,8 @@
 follow-up (telegram_bridge.run_task), a forwarded-email turn (lib/chat/mail_turns.py) or a failed dev job's
 investigation in a fresh conversation (lib/devjobs/job_failures.py).
 
-Fresh email, scheduled tasks and follow-ups dispatch an ordered routing plan. A NO_UPDATE reply sends nothing.
+Fresh email, scheduled tasks, follow-ups and investigations walk an ordered candidate chain through the shared
+dispatcher (lib/route_dispatch.py). A NO_UPDATE reply sends nothing.
 A labeled reply is sent and its conversation is parked in the chat state (the owner replies
 to it to go on). `run` is the caller's bookkeeping: task_alerts.Run (failure emails), mail_turns.Run or
 job_failures.Run. buttons: under the reply (job_failures: Retry).
@@ -14,9 +15,9 @@ The bridge's functions are reached through `tb` (the bridge module), so tests th
 
 import job_routes
 import named_profiles
+import route_dispatch
 import task_alerts
 from chat import chat_delivery, chat_selection, task_execution
-from chat.chat_reply import SAFE_RETRY_REASONS
 from chat.chat_turn import current_turn
 import task_preferences
 from chat.telegram_format import md_escape
@@ -99,70 +100,67 @@ def run(tb, tg, agents, msg, run, label, prompt, trace, task, task_kind, state=N
 
 
 def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
-    """Return the first terminal attempt. Advance only on preflight or a provider replay-safety signal."""
-    reasons = []
-    last_rejection = None
+    """Walk the plan through route_dispatch. -> ((selection, run_agent result, attempt trace), notice lines), or
+    (None, notice lines) when no candidate ran to the end. Scheduled work checks for cancellation before a replay."""
     turn = current_turn()
+    last_rejection = None
 
     def check_cancellation():
         return tb.chat_decisions.task_cancelled(task_kind, run.task_id, run.queued or run.started)
 
     replay_check = check_cancellation if task_kind in ("task", "followup") else None
 
-    for position, sel in enumerate(candidates, 1):
-        meta = {"trace_id": trace["trace_id"], "task_id": trace.get("task_id"), "position": position}
+    def check(sel):
         why = job_routes.problem(sel, agents)
         if why:
-            job_routes.record(sel, "skipped", job_routes.skip_code(sel, agents), **meta)
-            reasons.append(f"Skipped {sel.label()} · {why}")
-            continue
+            return route_dispatch.Skip(why, job_routes.skip_code(sel, agents))
         try:
-            launch = named_profiles.route_launch(sel)
+            return named_profiles.route_launch(sel)
         except ValueError as e:
-            job_routes.record(sel, "skipped", "profile_unavailable", **meta)
-            reasons.append(f"Skipped {sel.label()} · {e}")
-            continue
-        job_routes.record(sel, "started", **meta)
+            return route_dispatch.Skip(str(e), "profile_unavailable")
+
+    def attempt(sel, launch, step):
+        nonlocal last_rejection
+        step.started()
         account = sel.destination.account
         guarded = last_rejection is not None
         if guarded:
             launch["replay_check"] = replay_check
             attempt = dict(trace, fallback=True)
         else:
-            attempt = run.use_fallback(sel.agent, account, trace) if reasons else trace
+            attempt = run.use_fallback(sel.agent, account, trace) if step.reasons else trace
         result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=account,
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
         limit = result[2]
+        value = (sel, result, attempt)
         outcome = attempt.get("outcome") or ("error" if limit else "ok")
         if guarded and attempt.get("reason") == "cancellation_unverified":
-            job_routes.record(sel, "refused", "cancellation_unverified", **meta)
-            return last_rejection
+            previous, reasons = last_rejection
+            return route_dispatch.Attempt(previous, "refused", "cancellation_unverified", stop=True, reasons=reasons)
         aborted = outcome == "aborted" or (turn and turn.aborted)
         retry = (limit or {}).get("safe_retry")
-        cancelled = replay_check() if replay_check and not aborted and retry in SAFE_RETRY_REASONS else False
+        safe = retry in route_dispatch.SAFE_RETRY_REASONS
+        cancelled = replay_check() if replay_check and not aborted and safe else False
         if aborted or cancelled is True:
-            job_routes.record(sel, "aborted", "cancelled", **meta)
             attempt["outcome"] = "aborted"
-            return (sel, result, attempt), reasons
+            return route_dispatch.Attempt(value, "aborted", "cancelled", stop=True)
         if guarded:
             run.use_fallback(sel.agent, account, trace).update(attempt)
-        if (reasons or guarded) and task_kind in ("task", "followup"):
+        if (step.reasons or guarded) and task_kind in ("task", "followup"):
             run.fallback_profile = sel.label()
-        if retry in SAFE_RETRY_REASONS and cancelled is False:
-            job_routes.record(sel, "retry", retry, **meta)
+        if safe and cancelled is False:
             if replay_check:
-                last_rejection = (sel, result, attempt), reasons.copy()
-            reasons.append(tb.limit_note(sel.label(), limit))
-            continue
+                last_rejection = value, step.reasons.copy()
+            return route_dispatch.Attempt(value, retry=retry, note=tb.limit_note(sel.label(), limit))
         reason = "replay_unverified" if limit else attempt.get("reason") or "completed"
         if cancelled is None:
             reason = "cancellation_unverified"
-        job_routes.record(sel, outcome, reason, **meta)
-        return (sel, result, attempt), reasons
-    tracing.write_action("bridge", "route.exhausted", "refused", "no_eligible_candidate", trace["trace_id"],
-                         kind=candidates[0].kind, task_id=trace.get("task_id"), candidates=len(candidates))
-    return None, reasons
+        return route_dispatch.Attempt(value, outcome, reason)
+
+    result = route_dispatch.dispatch(candidates, attempt, trace_id=trace["trace_id"], check=check,
+                                     meta={"task_id": trace.get("task_id")})
+    return result.value, result.reasons
 
 
 def task_pin(task):
@@ -197,7 +195,7 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
             return alerts.not_run(tg, chat_id, label, "The stored task settings are invalid.", trace=trace)
     try:
         pin = task_pin(task)
-        candidates = named_profiles.plan(kind, tb.default_agent(), pin=pin)
+        candidates = route_dispatch.plan(kind, tb.default_agent(), pin=pin)
     except job_routes.RouteError as e:
         alerts = task_alerts.Run(task, kind, tb.default_agent(), None, tb.TIMEZONE, queued, owner=msg.get("user_id"))
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=trace["task_id"])

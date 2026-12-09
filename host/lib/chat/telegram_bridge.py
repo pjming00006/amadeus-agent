@@ -86,13 +86,15 @@ import named_profiles
 import accounts  # same directory
 import agent_memory  # same directory
 import prompt_profile
+import route_dispatch
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import profile_error, start_failure, unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
-from chat.chat_turn import (continue_route, guard_replay, keep_for_stay, load_route_state, next_route, plan_route,
+from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_stay, load_route_state, plan_route, ran,
                             provider_result, run_with_typing, switch_agent as switch_chat_agent)
+from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
@@ -401,12 +403,12 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
     agents = chat_agents()
-    unavailable = None
+    unavailable, catalog_failed = None, False
     try:
         profiles, registry = chat_selection.catalog()
     except Failed:
         profiles, registry = {}, named_profiles.registry({})
-        unavailable = "The profile catalog is unreadable."
+        unavailable, catalog_failed = "The profile catalog is unreadable.", True
     dest = chat_selection.target(profile_id, registry)
     label = chat_selection.name(profile_id, registry)
     model = dest.alias if dest else None
@@ -458,20 +460,23 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
     if turn.aborted:
         return "refused", "superseded"
-    if unavailable:
-        if unavailable == f"{agent} isn't available on this host":
-            unavailable = "The profile is unavailable on this host."
+    if unavailable == f"{agent} isn't available on this host":
+        unavailable = "The profile is unavailable on this host."
+
+    def attempt(sel, step):
+        step.started()
+        reply = run_with_typing(run_agent, tg, agent, session, context + with_summary(prompt, summary),
+                                msg, turn, images, account, trace, model, **options)
+        return attempt_of(turn, reply, trace)
+
+    problem = route_dispatch.Skip(unavailable, "provider_preflight") if unavailable else None
+    result, walk_note = dispatch_chat(sys.modules[__name__], route, selected, problem, attempt, needs, agents,
+                                      None if catalog_failed else registry, trace["trace_id"])
+    reply = ran(result)
+    if reply is None:
         _, reply, limit = unavailable_before_dispatch(agent, unavailable, True)
-        job_routes.record(selected, "skipped", "provider_preflight", trace["trace_id"])
     else:
-        if selected:
-            job_routes.record(selected, "started", trace_id=trace["trace_id"])
-        session, reply, limit = run_with_typing(run_agent, tg, agent, session, context + with_summary(prompt, summary),
-                                                msg, turn, images, account, trace, model, **options)
-        if selected:
-            retry = (limit or {}).get("safe_retry")
-            job_routes.record(selected, "retry" if retry else trace.get("outcome") or ("error" if limit else "ok"),
-                              retry or trace.get("reason"), trace["trace_id"])
+        session, reply, limit = reply
     fallback_note = None
     failed = limit is None and trace.get("outcome") == "error"
     if failed:
@@ -479,9 +484,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
     if limit is not None and not turn.aborted:
         if route is not None:
             route["reason"] = limit_note(label, limit)
-            fallback_note = next_route(sys.modules[__name__], route, limit, needs, agents, trace["trace_id"])
-        else:
-            fallback_note = "The routing rules are unreadable."
+        fallback_note = walk_note
     conv = None
 
     def update(chat):

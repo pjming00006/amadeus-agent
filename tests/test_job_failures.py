@@ -25,6 +25,7 @@ from devjobs import dev_jobs  # noqa: E402
 import idle_stop  # noqa: E402
 from devjobs import job_failures  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
+from tracing import tracing  # noqa: E402
 from test_dev_jobs_sessions import JobHarness  # noqa: E402
 
 OWNER = "42"
@@ -292,7 +293,8 @@ class BridgeTest(BridgeBase):
         self.assertEqual(len(chat["convs"]), 2, "a new parked conversation next to the origin")
 
     def test_another_agent_or_account_goes_fresh(self):
-        self.failed(origin={"conv_id": "orig0001", "agent": "codex", "account": "main"})
+        self.failed(origin={"conv_id": "orig0001", "agent": "codex", "account": "main"},
+                    route_id="codex-main", route_remaining=[])
         self.chat_with(parked={"orig0001": ("claude", "main", "s-orig")})
         job_failures.tick(self.bridge, self.now)
         self.work_once()
@@ -365,6 +367,40 @@ class BridgeTest(BridgeBase):
         job_failures.tick(self.bridge, self.now)
         self.work_once()
         self.assertEqual(self.tg.sent[0]["chat_id"], OWNER)
+
+    def test_investigation_walks_the_failed_jobs_saved_chain(self):
+        """Regression (job 8948pu): a job that failed on a Claude quota left its investigation on the same quota
+        with one hand-built candidate. The investigation walks the job's saved chain instead."""
+        self.failed(agent="claude", account="main", route_id="claude-main", route_mode="down",
+                    route_remaining=["codex-main"])
+        self.replies = [(None, "claude error: quota", "limited"), ("codex-new", "It hit a quota. Retry later.", "ok")]
+        quota = {"resets": "5pm", "safe_retry": "quota"}
+
+        def agent(name, *a, **k):
+            sid, reply, limit = self.fake_agent(name, *a, **k)
+            return sid, reply, quota if name == "claude" else limit
+
+        tb.run_agent = agent
+        with mock.patch.object(tracing, "write_action") as events:
+            job_failures.tick(self.bridge, self.now)
+            self.work_once()
+        self.assertEqual([(c["agent"], c["account"]) for c in self.calls], [("claude", "main"),
+                                                                             ("codex", "main")])
+        text, buttons = self.tg.last()
+        self.assertIn("It hit a quota. Retry later.", text)
+        self.assertEqual(buttons, [("Retry", f"chat:retry:{JOB}")])
+        decisions = [(c.args[2], c.args[3], c.kwargs.get("candidate")) for c in events.call_args_list
+                     if c.args[1] == "route.resolve"]
+        self.assertEqual(decisions, [("started", None, "claude-main"), ("retry", "quota", "claude-main"),
+                                     ("started", None, "codex-main"), ("ok", "completed", "codex-main")])
+        self.assertFalse(any(c.args[1] == "route.exhausted" for c in events.call_args_list))
+
+    def test_a_job_without_a_saved_chain_uses_a_fresh_plan(self):
+        self.failed(origin={"conv_id": "gone0001", "agent": "codex", "account": "main"})
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (call,) = self.calls
+        self.assertEqual((call["agent"], call["account"]), ("claude", "main"))
 
     def test_usage_limit_without_fallback_says_not_investigated_with_retry(self):
         self.failed()
