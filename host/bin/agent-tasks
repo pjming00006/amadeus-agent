@@ -56,7 +56,7 @@ Every run writes one trace action event (tool "agent-tasks", action "tasks.<subc
 Times are the owner's local time (the time zone in the /<name>/chat config), never
 UTC. The create reply includes "next_run" in plain local time to check against.
 Use --profile NAME_OR_ID to pin a task or follow-up. Otherwise it uses the routing default.
-Use edit --profile default to clear a pin, or leave --profile out to keep it.
+Use edit --clear-profile to clear a pin.
 
 Prints JSON. Chat and user come from RA_CHAT_ID / RA_USER_ID (set by the bridge),
 falling back to the first allowlisted Telegram user.
@@ -298,7 +298,10 @@ def main():
     mv.add_argument("id")
     for parser in (c, edit, f):
         parser.allow_abbrev = False
-        parser.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
+        route = parser.add_mutually_exclusive_group() if parser is edit else parser
+        route.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
+        if parser is edit:
+            route.add_argument("--clear-profile", action="store_true", help="use the routing default")
         parser.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
     a = p.parse_args()
     if getattr(a, "old_route", None) is not None:
@@ -341,10 +344,11 @@ def main():
         if getattr(a, "todo", False):
             return refuse(a.action, "To-dos do not run a profile.", "invalid_profile")
         try:
-            req["profile_id"] = None if a.action == "edit" and profile == "default" else (
-                named_profiles.resolve_pin(profile).ref.id)
+            req["profile_id"] = named_profiles.resolve_pin(profile).ref.id
         except ValueError as e:
             return refuse(a.action, str(e), "invalid_profile")
+    elif getattr(a, "clear_profile", False):
+        req["profile_id"] = None
     if a.action in ("create", "edit"):
         try:
             preferences = preferences_of(a)
@@ -352,9 +356,10 @@ def main():
             return refuse(a.action, str(e), "invalid_preferences")
         if a.action == "edit":
             if preferences and a.clear:
-                return refuse(a.action, "Use --clear on its own or with --profile.", "invalid_preferences")
-            if not (preferences or a.clear or profile is not None):
-                return refuse(a.action, "Specify --profile, execution settings or --clear.", "invalid_preferences")
+                return refuse(a.action, "Use --clear without execution settings.", "invalid_preferences")
+            if not (preferences or a.clear or "profile_id" in req):
+                return refuse(a.action, "Specify --profile, --clear-profile, execution settings or --clear.",
+                              "invalid_preferences")
         if preferences or (a.action == "edit" and a.clear):
             req["preferences"] = preferences
     if a.action == "create":

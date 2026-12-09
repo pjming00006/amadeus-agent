@@ -49,14 +49,6 @@ def parse(text):
         if kind == destinations.CHAIN:
             return "set", kind, destinations.chain_argument([arg.lower() for arg in args]), "", ""
         if kind in RULE_KINDS:
-            # Keep old one-word IDs and login shorthands case-insensitive.
-            normalized = [arg.lower() for arg in args]
-            if len(args) > 1 and normalized[-1] in destinations.FALLBACK_MODES:
-                args[-1] = normalized[-1]
-            if (kind == destinations.CHAT or destinations.ID.fullmatch(normalized[0])
-                    and (len(args) == 1 or normalized[1] in (*destinations.FALLBACK_MODES,
-                                                             "main", "alt", "flash", "pro"))):
-                args = normalized
             return "set", kind, *destinations.route_argument(kind, args)
     except ValueError:
         pass

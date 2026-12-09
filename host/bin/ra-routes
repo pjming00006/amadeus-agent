@@ -231,7 +231,7 @@ def route_target(value):
     return destinations.resolve(ref)
 
 
-def check_change(op, kind, agent, account, mode=""):
+def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
     """Refused unless op/kind/agent/account make a change root may apply."""
     if op not in OPS:
         raise Refused(f"unknown change {op!r}")
@@ -253,11 +253,10 @@ def check_change(op, kind, agent, account, mode=""):
         if agent or account or not mode:
             raise Refused("chat routing takes a fallback mode only")
         return
-    dest = route_target(agent.lower())
-    if dest is None and not account:
-        # Bare legacy provider names keep working until existing route controls are replaced.
-        if agent not in ("claude", "codex", "deepseek"):
-            dest = agent_profiles.resolve_name(routing_registry(), agent)
+    dest = agent_profiles.resolve_name(routing_registry(), agent, missing_ok=True) if resolve_names and not account else None
+    agent = agent.lower()
+    if dest is None:
+        dest = route_target(agent)
     if kind == "dev" and dest and dest.alias:
         raise Refused("Model aliases aren't supported for dev jobs.")
     if dest and account and not (agent == dest.agent and dest.account is None and account == routes.DEFAULT_ACCOUNT):
@@ -277,6 +276,7 @@ def split_chain(argument):
 
 
 def new_rule(agent, account, dest=None):
+    agent = agent.lower()
     dest = dest or destinations.resolve(destinations.Ref(agent))
     if not dest:
         dest = destinations.find(agent, account or routes.DEFAULT_ACCOUNT)
@@ -298,7 +298,7 @@ def status_lines(state):
 
 def apply_change(op, kind, agent, account, at, by, via, mode=""):
     """Apply the already authorized change with the lock held."""
-    dest = check_change(op, kind, agent, account, mode)
+    dest = check_change(op, kind, agent, account, mode, resolve_names=not via.startswith("proposal:"))
     state = load_rules()
     if kind == destinations.CHAIN:
         if op == "set":

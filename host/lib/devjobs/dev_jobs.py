@@ -529,7 +529,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                   ("Continues", continues_label(cont) if cont else None))
 
         self.base_dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
-        self.dev_rules = self.with_dev_memory(self.base_dev_rules)
+        self.dev_rules = self.base_dev_rules if self.route_pending else self.with_dev_memory(self.base_dev_rules)
         if cont:
             return self.begin_continuation(pr)
         self.phase = ("dev", 0)

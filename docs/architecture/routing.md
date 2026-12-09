@@ -20,7 +20,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 ```mermaid
 flowchart LR
-  own["owner: /routes set email deepseek"] --> lam["wake-bot Lambda<br/>routes.py signs it"]
+  own["owner: /routes set email deepseek-pro"] --> lam["wake-bot Lambda<br/>routes.py signs it"]
   ag["agent: sudo ra-routes propose"] -->|"Approve / Discard card"| lam
   lam -->|"routes_approval (SQS)"| br["chat bridge<br/>email_relay"]
   br -->|"sudo -n ra-routes --approval"| root["ra-routes (root)<br/>checks, writes"]
@@ -61,7 +61,9 @@ as "no rules": every routable job fails visibly ("the routing rules can't be rea
 
 Defaults store a profile ID and optional mode. Older rules with a provider and login still load. Legacy
 task records with a provider and explicit login map to a built-in pin at read time. Provider-only and inherited
-login records use the default. The bridge logs the legacy task ID once per run so it can be recreated.
+login records use the default. Records with an older login of unknown origin also use the default.
+`agent-tasks list` marks them with `legacy_account_unverified` for the owner to check before recreating them.
+The bridge logs legacy task IDs as they run.
 
 #### Changing the rules
 
@@ -80,15 +82,15 @@ existing activity log.
 binding and alias. The ranking and fallback order use their IDs. Unknown IDs keep their persisted position
 and are skipped at preflight.
 
-`job_routes.plan()` checks candidate availability, login and support for the kind. Scheduled tasks and
-fresh email share the ordered dispatcher with follow-ups. Each attempt resolves the profile alias and
+`job_routes.plan()` orders the candidates. Scheduled tasks, fresh email and follow-ups share a dispatcher
+that checks profile availability, login and support for the kind. Each attempt resolves the profile alias and
 execution defaults before launch. The dispatcher trusts the adapter's structured replay-safety signal.
 Stderr alone, incomplete streams and timeouts stop the route. Scheduled work also checks for durable
 cancellation intent before replay. An unavailable cancellation check stops replay.
 
-Dev jobs sign the profile pin and remaining order at queue time. Preflight checks readiness and current quota.
-A job can advance after a verified refusal of its first turn. The chosen runtime profile is used
-for subsequent rounds.
+Dev jobs sign the profile pin and full candidate order at queue time. The worker checks each candidate's
+current registration, readiness and quota when starting the first turn. A job can advance after a verified
+refusal of that turn. The chosen runtime profile is used for subsequent rounds.
 
 Telegram starts each message on the selected conversation's route, including for a resumed session. With a
 configured chain, it uses the same fallback order and safe retry signals, with `down` as the default mode.

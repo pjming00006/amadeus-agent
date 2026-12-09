@@ -176,7 +176,9 @@ def task_pin(task):
         return task["profile_id"]
     if any(key in task for key in ("agent", "account", "account_source")):
         pin = destinations.legacy_task_pin(task)
-        log(f"warning: task {task.get('id')} uses legacy routing (profile {pin or 'default'}); recreate it.")
+        hint = " Check whether its old login was intentional." if not pin and (
+            destinations.legacy_task_account_unverified(task)) else ""
+        log(f"warning: task {task.get('id')} uses legacy routing (profile {pin or 'default'}). Recreate it.{hint}")
         return pin
     return None
 

@@ -62,6 +62,19 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.assertTrue(any(e.get("action") == "rename" and e.get("outcome") == "done"
                             for e in routing.routes_activity()))
 
+    def test_commands_and_proposals_match_a_profile_named_like_a_provider(self):
+        id_ = self.set_profile("create", "claude-alt", "Codex")
+        catalog = self.rt.load_profiles()
+        self.assertEqual(named_profiles.resolve_pin("Codex", catalog).ref.id, id_)
+        [body], _ = self.command("/routes set task Codex top")
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["task"]["ref"], id_)
+        code, _, err = self.run_it("propose", "followup", "Codex", "top")
+        self.assertEqual(code, 0, err)
+        [body] = self.tap()
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["followup"]["ref"], id_)
+
     def test_exact_preview_owner_discard_and_replay(self):
         code, _, err = self.run_it("profiles", "propose", "create", "claude-alt", "Research")
         self.assertEqual(code, 0, err)

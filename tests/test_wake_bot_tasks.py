@@ -403,10 +403,20 @@ class TasksTest(unittest.TestCase):
         self.assertEqual((out["ok"], events[0]["source"], events[0]["action"]), (True, "task", "deliver"))
 
     def test_old_tasks_show_their_mapped_pin(self):
-        d = tasks.as_dict({"State": "ENABLED", "ScheduleExpression": "cron(0 9 ? * MON-FRI *)"},
-                          {"id": "t1", "summary": "x", "prompt": "p", "agent": "claude"})
-        self.assertEqual(d["profile"], "default")
-        self.assertTrue(d["legacy_routing"])
+        schedule = {"State": "ENABLED", "ScheduleExpression": "cron(0 9 ? * MON-FRI *)"}
+        task = {"id": "t1", "summary": "x", "prompt": "p", "agent": "codex"}
+        for fields, expected_pin, unverified in (
+            ({}, "default", False),
+            ({"account": "alt"}, "default", True),
+            ({"account": "alt", "account_source": "explicit"}, "codex-alt", False),
+            ({"account_source": "explicit"}, "codex-main", False),
+            ({"account": "alt", "account_source": "inherited"}, "default", False),
+        ):
+            with self.subTest(fields=fields):
+                d = tasks.as_dict(schedule, task | fields)
+                self.assertEqual(d["profile"], expected_pin)
+                self.assertTrue(d["legacy_routing"])
+                self.assertEqual(d.get("legacy_account_unverified", False), unverified)
 
     def test_create_is_unchanged(self):
         # Normal create: t<hex>, DISABLED, kept until a one-time run fires, Confirm + Cancel, no kind in the input.

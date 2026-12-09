@@ -142,7 +142,7 @@ def registry(profiles, destinations, local_provider=None):
     return result
 
 
-def resolve_name(registry, value):
+def resolve_name(registry, value, *, missing_ok=False):
     """Resolve a stable ID first, then an unambiguous profile name."""
     from ra_common.destinations import Ref
 
@@ -153,6 +153,8 @@ def resolve_name(registry, value):
         return matches[0]
     if matches:
         raise Refused("That profile name is ambiguous. Use its ID.")
+    if missing_ok:
+        return None
     raise Refused("That profile is unknown or retired.")
 
 

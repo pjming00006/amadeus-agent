@@ -56,25 +56,18 @@ class RouteSteps:
 
     def first_turn(self, text, workdir, rules, readonly):
         """Try the signed launch order, advancing only on a verified pre-work refusal."""
-        registry = None
         reasons = []
+        start = self.route_id
         mode = self.job.get("route_mode", "down")
         self.ordered_start = True
         try:
             try:
-                return self.attempt(None, text, workdir, rules, readonly)
-            except SafeStartFailure as e:
-                reasons.append(str(e))
-                self.record_route("retry", e.reason, self.route_id, mode)
-            for id_ in self.job.get("route_remaining", ()):
+                registry = named_profiles.registry(named_profiles.load())
+            except Failed as e:
+                self.record_route("refused", "rules_unreadable", start, mode)
+                self.fail(str(e))
+            for id_ in (start, *self.job.get("route_remaining", ())):
                 self.check_cancel()
-                if registry is None:
-                    try:
-                        registry = named_profiles.registry(named_profiles.load())
-                    except Failed as e:
-                        self.record_route("refused", "rules_unreadable", id_, mode)
-                        reasons.append(str(e))
-                        break
                 ref = destinations.Ref(id_)
                 dest = destinations.resolve(ref, registry)
                 sel = job_routes.make_selection("dev", dest, "chain", "chain", ordered=True, ref=ref,
@@ -88,7 +81,7 @@ class RouteSteps:
                 self.dev_rules = self.with_dev_memory(self.base_dev_rules)
                 self.update(run_profile_id=id_)
                 self.record_route("started", None, id_, mode)
-                self.note(f"Trying {sel.label()} after a launch refusal.")
+                self.note(f"Starting on {sel.label()}.")
                 try:
                     return self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly)
                 except SafeStartFailure as e:

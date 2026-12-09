@@ -41,7 +41,7 @@ stays visible by ID and refuses new attempts.
 
 - **Task or follow-up:** use `agent-tasks create|followup --profile NAME_OR_ID` to pin a profile.
   The card and `agent-tasks list` show its ID or `default`.
-- **Edit a task:** use `agent-tasks edit ID --profile NAME_OR_ID`. Use `--profile default` to clear a pin.
+- **Edit a task:** use `agent-tasks edit ID --profile NAME_OR_ID`. Use `--clear-profile` to clear a pin.
 - **Dev job:** use `agent-dev start --profile NAME_OR_ID`. Dev jobs require a profile supported for dev work.
 - **Kind default:** use `/routes set KIND PROFILE [down|top|none]` for `task`, `followup`, `email` or `dev`.
 - **Global chain:** put profile IDs in order with `/routes set chain ID …`. Profiles with the same model
