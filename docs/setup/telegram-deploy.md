@@ -35,8 +35,9 @@ buttons**; `/deploy <commit>` still works. The bot can't use the App key instead
 library to sign App tokens.
 
 How it stays safe when the agent writes the code:
-- **Checked before you merge.** GitHub Actions runs `make validate` on every push (no AWS access), so each
-  commit shows ✅/❌ on GitHub.
+- **Validation.** Dev jobs run `make validate` locally, and the host checks the merge result for eligible agent
+  PRs before you merge. GitHub Actions checks pushes to `main` outside the documentation filters, and you
+  can run it by hand on a branch. See [CI results](ci-results.md).
 - **You pick the commit.** Only your allowlisted Telegram account can trigger a deploy, for an exact commit on `main`
   you reviewed. The agent can push code but can't deploy it. GitHub Actions never gets AWS credentials.
 - **Only what you merged on GitHub.** The agent's deploy key can push to `main` (a private repo on GitHub Free has no

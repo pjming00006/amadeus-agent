@@ -288,7 +288,7 @@ host/lib/devjobs/github_auth.py     selects the GitHub identity and provides the
 host/lib/devjobs/job_queue.py       queues signed jobs and serializes claims and cancellation
 host/lib/devjobs/pr_sync.py         manages sync cards for open PRs with merge conflicts
 host/lib/devjobs/pr_validate.py     runs and reports pre-merge checks for open PRs
-host/lib/devjobs/ci_results.py      validates structured test summaries and records CI and pre-merge runs
+host/lib/devjobs/ci_results.py      records GitHub validate attempts (main pushes and manual runs) and host pre-merge checks
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/site-ladder        agent's web-ladder memory: get/record/list/forget per site (no sudo; action events, metadata)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
@@ -389,6 +389,7 @@ laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdl
 .github/dependabot.yml      weekly Dependabot updates (pip-compile pairs, actions, Terraform locks; MCP locks
                             security-only); .github/workflows/chrome-pin.yml + scripts/chrome-pin-check.py:
                             weekly issue when the browser's Chrome pin is behind stable. README "Dependabot"
+.github/workflows/validate.yml  make validate on main pushes outside the documentation filters and on manual runs
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
 scripts/test_runner.py      unittest runner for `make test` with per-test timings and structured results (docs/setup/testing.md)

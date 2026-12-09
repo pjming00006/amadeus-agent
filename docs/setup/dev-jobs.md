@@ -5,7 +5,8 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 Ask in chat, e.g. *"have a dev agent add X to remote-agent"*. The agent queues a job with `agent-dev` and
 replies right away; you keep chatting while the job runs in `remote-agent-jobs.service`:
 
-1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch and commits.
+1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch, runs
+   `make validate` locally and commits. The same check is required before each review fix commit.
 2. The branch is pushed (repo deploy key) and a **GitHub PR** is opened. Its description is the dev agent's
    final reply in four sections, **Why / What / Validation / Deployment** (the last says `/deploy <sha>` vs
    `/deploy <sha> now`, what restarts, and any laptop-only steps). A reply without them is wrapped under What.
@@ -75,6 +76,10 @@ merge result) and keeps one silent **🛠 Pre-merge checks** message per repo in
 (see Sync card)`. It re-runs when `main` or the PR moves, never twice for the same pair. A PR that starts failing
 also sends one normal message. Merging stays yours on GitHub
 ([details](../architecture/dev-jobs.md#background-dev-jobs)).
+
+GitHub Actions runs `validate` on pushes to `main` that include more than documentation changes. You
+can also run it by hand on a branch. Pre-merge checks use the repo webhook and show their results in
+the dev chat. See [CI results](ci-results.md).
 
 Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the
 webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` for a new one) and prints what to

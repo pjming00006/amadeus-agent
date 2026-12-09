@@ -18,7 +18,8 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [Architecture](docs/setup/overview.md#architecture)
   - [Layout](docs/setup/layout.md#layout)
   - [Testing](docs/setup/testing.md#testing)
-  - [CI results](docs/setup/ci-results.md)
+  - [CI results](docs/setup/ci-results.md) for pushes to `main` (docs-only pushes are skipped), manual runs
+    and host pre-merge checks
   - [Cost (us-west-2, on-demand)](docs/setup/cost.md#cost-us-west-2-on-demand)
   - [Account budget alerts](docs/setup/budget-alerts.md#account-budget-alerts)
   - [Data volume snapshots](docs/setup/snapshots.md#data-volume-snapshots)
