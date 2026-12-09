@@ -69,7 +69,7 @@ flowchart LR
   lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]
   cb --> co["clone with read-only key,<br/>check out exact SHA on main"]
   co --> chk["every new first-parent commit<br/>made by GitHub (web-flow signed)?<br/>stop if not"]
-  chk --> plan["terraform plan<br/>stop if anything is destroyed"]
+  chk --> plan["terraform plan<br/>check resource destruction and the host's Telegram restriction"]
   plan --> ap["terraform apply"]
   ap --> host["start host if stopped,<br/>SSM: agentctl update [--now]"]
   host --> tg["result to Telegram,<br/>last-sha to SSM"]
@@ -86,6 +86,11 @@ commit being deployed. So does `deploy_notice.py`, which builds the result messa
 titles shipped (from the merge commits), what restarted, what restarts later, infra changes in plain words and
 how long it took; ❌ with where it stopped, one plain reason, the state it leaves (nothing changed, infra
 updated, host rolled back) and the log link. Raw logs stay in the build log (`deploy-logs` on the host).
+
+CodeBuild and laptop prod applies check the saved Terraform plan before applying it. A
+rollback that would restore the host role's Telegram access stops before any changes.
+Use the [instance switch instructions](instance-switches.md#aws-access-and-rollback)
+when deploying an older checkout from the laptop or intentionally restoring access.
 
 **Only commits merged on GitHub deploy.** The boundary: agents write code, push `agent/*` branches, open and
 review PRs; only you click Merge on GitHub and `/deploy`. GitHub enforces the first part only through who may

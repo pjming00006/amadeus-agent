@@ -2,7 +2,7 @@
 # Laptop-side setup for Telegram /deploy (terraform/modules/deployer).
 #   key [--rotate]      read-only GitHub deploy key for CodeBuild: created here,
 #                       registered with your `gh`, private half stored in SSM only
-#   sync [--if-enabled] copy terraform/envs/prod/terraform.tfvars to SSM so
+#   sync [--if-enabled [file]] copy prod terraform.tfvars to SSM so
 #                       Telegram deploys use the same settings as the laptop
 #   allow [<sha>...]    let these commits through Telegram /deploy's merged-on-GitHub check
 #                       (deployer/check-commits.sh); replaces the list, no SHA clears it
@@ -53,6 +53,7 @@ setup_key() {
 }
 
 sync_tfvars() {
+  local prod_tfvars=${1:-$prod_tfvars}
   if [ "$flag" = --if-enabled ] && [ "$(tfvar telegram_deploy "$prod_tfvars")" != true ]; then
     return
   fi
@@ -96,7 +97,7 @@ mark_deployed() {
 
 case "$cmd" in
   key) setup_key ;;
-  sync) sync_tfvars ;;
+  sync) sync_tfvars "${6:-}" ;;
   allow) shift 4; allow_commits "$@" ;;
   mark) mark_deployed "$flag" ;;
   *) echo "usage: deploy-setup.sh <aws> <region> <prefix> key [--rotate] | sync [--if-enabled] | allow [<sha>...] | mark <sha>" >&2; exit 2 ;;

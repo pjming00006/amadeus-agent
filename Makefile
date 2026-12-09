@@ -92,8 +92,12 @@ plan: ## terraform plan
 
 .PHONY: apply
 apply: ## terraform apply (infra + upload host/ bundle + config)
+ifeq ($(ENV),prod)
+	bash ./scripts/apply-prod.sh "$(TERRAFORM)" "$(TF_DIR)" "$(VENV)/bin/python"
+	$(DEPLOY_SETUP) sync --if-enabled "$(TF_DIR)/terraform.tfvars"
+else
 	$(TF) apply
-	@if [ "$(ENV)" = prod ]; then $(DEPLOY_SETUP) sync --if-enabled; fi
+endif
 
 .PHONY: deploy
 deploy: apply host-ids ## Apply, then make the running host pull the new bundle/config (NOW=1: restart even mid-session)
