@@ -184,9 +184,10 @@ def run_routes_status(tg, body, agents=None):
         except Failed:
             profiles = {}
             profiles_unreadable = True
+        registry = named_profiles.registry(profiles)
         lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state,
-                                        registry=named_profiles.registry(profiles))
-        lines += named_profiles.route_status(profiles, state)
+                                        registry=registry)
+        lines += named_profiles.route_status(profiles, state, registry)
         if profiles_unreadable:
             lines.append("⚠️ Saved profiles are unreadable.")
         text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND PROFILE [down|top|none]",

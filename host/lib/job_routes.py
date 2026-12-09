@@ -244,7 +244,7 @@ def skip_code(sel, agents=None, root=None):
     return "not_ready"
 
 
-def record(sel, outcome, reason=None, trace_id=None, tool="bridge", **meta):
+def record(sel, outcome, reason=None, trace_id=None, tool="bridge", *, readonly=False, sandbox=None, **meta):
     """The route.resolve action event (metadata only). sel None: the rules couldn't be read (reason says why)."""
     if sel is not None:
         meta.update(kind=sel.kind, agent=sel.agent or None, account=sel.destination.account if sel.destination else None,
@@ -252,6 +252,10 @@ def record(sel, outcome, reason=None, trace_id=None, tool="bridge", **meta):
                     candidate=sel.candidate.id if sel.candidate else None, alias=sel.settings.effective_alias,
                     mode=sel.mode,
                     requested_alias=sel.settings.requested_alias if sel.settings.effective_alias else None)
+        if sel.destination and sandbox is None:
+            sandbox = accounts.codex_sandbox(sel.agent, sel.destination.sandbox, readonly=readonly)
+    if sandbox:
+        meta["sandbox"] = sandbox
     return tracing.write_action(tool, "route.resolve", outcome, reason, trace_id, **meta)
 
 
@@ -299,6 +303,7 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
 
     state = load() if state is None else state
     chain = state.get("chain")
+    settings = accounts.sandbox_settings()
     out = []
     for kind in KINDS:
         candidates = plan(kind, host_config.default_agent(), state=state, root=root, registry=registry)
@@ -306,7 +311,8 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
         why = problem(sel, agents, check_login, root)
         rank = f" · rank {chain.index(sel.candidate.id) + 1}" if chain and sel.candidate.id in chain else ""
         mode = (state["rules"].get(kind) or {}).get("mode", "down")
-        out.append(f"{LABELS[kind]}: {sel.label()}{rank} · Fallback: {mode} · " +
+        sandbox = agent_profiles.sandbox_label(sel.agent, sel.destination.sandbox, settings) if sel.destination else ""
+        out.append(f"{LABELS[kind]}: {sel.label()}{rank}{sandbox} · Fallback: {mode} · " +
                    (f"⚠️ {why}" if why else "ready"))
     out.append(f"{LABELS[destinations.CHAT]}: current profile · Fallback: {routes.chat_fallback_text(state)}")
     out.append(f"Global chain: {routes.chain_text(chain, registry)}")

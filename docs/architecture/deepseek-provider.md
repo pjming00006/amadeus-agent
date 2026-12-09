@@ -107,7 +107,8 @@ Parked conversations keep their profile IDs. The bridge passes the profile's mod
 - `deepseek_model_alias`: `deepseek-flash` (default) or `deepseek-pro`, used to map old chats without a saved model and for
   unqualified background routes. An invalid setting is reported as unavailable (it never uses
   `local-qwen` or `luna`).
-- `deepseek_chat_sandbox`, `deepseek_turn_timeout_minutes`: as `local_*` (defaults `workspace-write`, 15).
+- `deepseek_chat_sandbox`: deprecated default for profiles with no [sandbox override](../setup/agent-profiles.md#sandbox).
+- `deepseek_turn_timeout_minutes`: as `local_turn_timeout_minutes` (default 15).
 - `deepseek_mcp_servers`: `all` (default), `none`, or names (`providers/deepseek/mcp.py`).
 - `deepseek_prompt_profile`: `full` (default; its window is big) or `lean`.
 - `model_gateway_daily_usd_<alias>`: the gateway's daily budget per alias (default `2`).
@@ -117,7 +118,7 @@ Parked conversations keep their profile IDs. The bridge passes the profile's mod
 `providers/local/provider.sh` reads three variables that a sourcing provider sets after it:
 
 - `LOCAL_AGENT`: the name in messages and tool trace events (`codex/tool_trace.py` `PROVIDERS`), and the
-  settings prefix (`<name>_model_alias`, `_chat_sandbox`, `_turn_timeout_minutes`, `_wake_timeout_minutes`).
+  settings prefix (`<name>_model_alias`, `_turn_timeout_minutes`, `_wake_timeout_minutes`).
 - `LOCAL_ALIAS_DEFAULT`: the alias when the setting is unset.
 - `LOCAL_ALIASES`: the aliases the setting may name (empty: any).
 

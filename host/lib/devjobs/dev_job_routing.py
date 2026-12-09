@@ -1,9 +1,12 @@
-"""Profile selection for the first agent turn of a dev job."""
+"""Profile selection and sandbox resolution for dev job turns."""
 
+import accounts
 import job_routes
+import named_profiles
 import route_dispatch
 import usage_limits
 from devjobs.dev_job_cards import job_account
+from ra_common import Failed, agent_profiles, destinations
 from ra_common.signed import JOB_ROUTE_FIELDS
 
 
@@ -42,7 +45,21 @@ class RouteSteps:
         if self.route_pending and session is None:
             self.route_pending = False
             return self.first_turn(text, workdir, rules, readonly)
-        return self.attempt(session, text, workdir, rules, readonly)
+        sandbox = self.turn_sandbox(readonly)
+        return self.attempt(session, text, workdir, rules, readonly, sandbox)
+
+    def turn_sandbox(self, readonly):
+        if accounts.read_only(readonly) or not self.route_id or self.agent not in agent_profiles.CODEX_AGENTS:
+            return accounts.codex_sandbox(self.agent, readonly=readonly)
+        # Keep the chosen login and models. Read the approved sandbox again for each launch.
+        try:
+            registry = named_profiles.registry(named_profiles.load())
+        except Failed as e:
+            self.fail(str(e))
+        dest = registry.get(destinations.Ref(self.route_id))
+        if dest is None or (dest.agent, dest.binding) != (self.agent, self.account):
+            self.fail("The selected profile is unavailable or its login changed.")
+        return accounts.codex_sandbox(self.agent, dest.sandbox)
 
     def with_dev_memory(self, rules):
         try:
@@ -77,17 +94,18 @@ class RouteSteps:
                 self.review_model = sel.destination.review_model
                 self.dev_rules = self.with_dev_memory(self.base_dev_rules)
                 self.update(run_profile_id=sel.candidate.id)
-                step.started()
                 self.note(f"Starting on {sel.label()}.")
                 try:
+                    sandbox = self.turn_sandbox(readonly)
+                    step.started(sandbox=sandbox)
                     return route_dispatch.Attempt(
-                        self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly),
+                        self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly, sandbox),
                         "ok", "completed")
                 except SafeStartFailure as e:
                     return route_dispatch.Attempt(retry=e.reason, note=str(e))
 
             result = route_dispatch.dispatch(candidates, attempt, trace_id=trace_id, check=check, tool="dev_job",
-                                             meta=meta)
+                                             meta=dict(meta, readonly=True) if accounts.read_only(readonly) else meta)
         finally:
             self.ordered_start = False
         if result.selection is None:
