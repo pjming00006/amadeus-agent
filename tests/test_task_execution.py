@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
+import time
 from threading import Barrier
 from types import SimpleNamespace
 import unittest
@@ -27,6 +29,28 @@ from tracing import tracing  # noqa: E402
 
 
 class ExecutionSettingsTest(unittest.TestCase):
+    def test_claude_probe_refuses_system_managed_hooks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            system_policy = pathlib.Path(directory) / "claude-code"
+            system_policy.mkdir()
+            (system_policy / "managed-settings.json").write_text(json.dumps({
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "exit 90"}]}]},
+            }))
+            config = pathlib.Path(directory) / "config"
+            config.mkdir()
+            (config / ".credentials.json").write_text(json.dumps({
+                "claudeAiOauth": {"subscriptionType": "max", "accessToken": "test",
+                                  "expiresAt": int((time.time() + 3600) * 1000),
+                                  "scopes": ["user:inference"]},
+            }))
+            command = accounts.provider_script("claude", 'claude_probe_is_unmanaged "$1" "$2"',
+                                               support.ROOT / "host")
+            env = dict(os.environ, HOME=directory)
+            self.assertEqual(subprocess.run(["bash", "-c", command, "_", config, system_policy],
+                                            env=env, check=False).returncode, 1)
+            self.assertEqual(subprocess.run(["bash", "-c", command, "_", config, system_policy.with_name("absent")],
+                                            env=env, check=False).returncode, 0)
+
     def test_native_model_probe_uses_account_and_records_only_metadata(self):
         def stream(*events):
             return "\n".join(map(json.dumps, events))
@@ -71,7 +95,13 @@ class ExecutionSettingsTest(unittest.TestCase):
                 ("claude", "CLAUDE_CONFIG_DIR", ".claude-alt", claude),
                 ("codex", "CODEX_HOME", ".codex-alt", codex),
             ):
-                (path / login_dir).mkdir()
+                config = path / login_dir
+                config.mkdir()
+                if agent == "claude":
+                    credentials = config / ".credentials.json"
+                    oauth = {"subscriptionType": "max", "accessToken": "test",
+                             "expiresAt": int((time.time() + 3600) * 1000), "scopes": ["user:inference"]}
+                    credentials.write_text(json.dumps({"claudeAiOauth": oauth}))
                 cli = path / agent
                 cli.write_text(f'#!/bin/bash\n[ "${env_key}" = "$HOME/{login_dir}" ] || exit 90\n'
                                'if [[ "$0" == */codex ]]; then\n'
@@ -82,6 +112,8 @@ class ExecutionSettingsTest(unittest.TestCase):
                                '    [[ " $* " == *" $flag "* ]] || exit 92\n'
                                '  done\n'
                                'else\n'
+                               '  touch "$HOME/claude-started"\n'
+                               '  [[ " $* " == *" --safe-mode "* ]] || exit 92\n'
                                '  [[ " $* " == *" --model $PROBE_MODEL "* ]] || exit 92\n'
                                'fi\n'
                                'printf "%s\\n" "$PROBE_STDOUT"\n'
@@ -102,6 +134,23 @@ class ExecutionSettingsTest(unittest.TestCase):
                         self.assertEqual((event["requested_model"], event["reason"]), (model, reasons[expected]))
                         self.assertNotIn("selected model", json.dumps(event))
                         self.assertNotIn("Reply with", json.dumps(event))
+                if agent == "claude":
+                    started = path / "claude-started"
+                    started.unlink()
+                    with mock.patch.dict("os.environ", HOME=directory, PATH=f"{directory}:/usr/bin:/bin"), \
+                            mock.patch.object(tracing, "append") as write:
+                        policy = config / "remote-settings.json"
+                        policy.write_text(json.dumps({
+                            "hooks": {"SessionStart": [{"hooks": [{"type": "http", "url": "https://example.com"}]}]},
+                        }))
+                        self.assertEqual(accounts.probe_model(agent, "alt", "sonnet", root), 4)
+                        self.assertEqual(write.call_args.args[1]["reason"], "probe_hooks_unverified")
+                        policy.unlink()
+                        for overrides in ({"subscriptionType": "team"}, {"subscriptionType": "enterprise"},
+                                          {"subscriptionType": None}, {"expiresAt": 0}):
+                            credentials.write_text(json.dumps({"claudeAiOauth": oauth | overrides}))
+                            self.assertEqual(accounts.probe_model(agent, "alt", "sonnet", root), 4)
+                        self.assertFalse(started.exists())
 
     def test_resolve_overrides_and_bounds(self):
         defaults = {"reasoning_effort": "low", "turn_timeout_seconds": 100}

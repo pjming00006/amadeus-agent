@@ -466,6 +466,10 @@ def probe_profile_model(profile):
         raise Failed("The model check could not finish. Try again.") from None
     if result.returncode == 3:
         raise Refused(f"The {profile['agent']} {profile['account']} account can't use model {profile['alias']}.")
+    if result.returncode == 4:
+        raise Refused(f"Could not check model {profile['alias']} for the {profile['agent']} {profile['account']} account. "
+                      "The check requires an unmanaged Claude Pro or Max login so startup hooks stay off. "
+                      "Use an unpinned profile if managed settings apply.")
     if result.returncode:
         raise Failed(f"Could not verify model {profile['alias']} for the {profile['agent']} {profile['account']} account. "
                      "Check the login and try again.")
