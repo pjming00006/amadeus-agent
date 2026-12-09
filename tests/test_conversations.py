@@ -9,6 +9,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -17,8 +18,7 @@ import support
 from support import ROOT, FakeTelegram
 
 support.stub_boto3()
-from chat import bridge_controls  # noqa: E402
-from chat import chat_idle  # noqa: E402
+from chat import bridge_controls, chat_idle, settings_barrier  # noqa: E402
 from chat.chat_history import handoff_prompt  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
@@ -284,6 +284,20 @@ class BridgeControlsTest(ConversationTestBase):
             item, turn = self.bridge.next_message()
             self.bridge.handle_message(item["body"], turn)
             self.bridge.finished(turn, item["body"])
+
+    def run_pending_and_wait_for_refusal(self):
+        sent = threading.Event()
+        send = self.tg.send
+
+        def capture(chat_id, text, **kwargs):
+            result = send(chat_id, text, **kwargs)
+            if "Not changed, still using" in text:
+                sent.set()
+            return result
+
+        with mock.patch.object(self.tg, "send", side_effect=capture):
+            self.run_pending()
+            self.assertTrue(sent.wait(1))
 
     def switched(self):
         """A, /new codex-main -> B, then a reply to A that switched (turn not run yet). -> (stay data, turn)."""
@@ -710,14 +724,11 @@ class BridgeControlsTest(ConversationTestBase):
                     if newer_pending:
                         self.dispatch({"text": "keep going"}, tap_time - 1)
                     self.dispatch({"command": command, "token": buttons[button][1].split(":")[2]}, tap_time)
-                    if newer_pending:
-                        self.assertIn("out of date", self.tg.texts()[-1])
-                        self.assertEqual(len(self.bridge.pending), 1)
-                    elif command == "idle_summary":
+                    if command == "idle_summary":
                         self.assertEqual(self.chat()["conv_id"], old)
                         with self.bridge.cond:
                             self.assertIsNone(self.bridge.pick(), "summary waits for the publishing worker")
-                        self.assertEqual(len(self.bridge.pending), 1)
+                        self.assertEqual(len(self.bridge.pending), 2 if newer_pending else 1)
                     else:
                         self.assertIn("New conversation", self.tg.texts()[-1])
                     return result
@@ -735,6 +746,8 @@ class BridgeControlsTest(ConversationTestBase):
                     with mock.patch.object(tb, "run_agent", side_effect=summarize) as agent:
                         self.run_pending()
                     agent.assert_called_once()
+                elif newer_pending:
+                    self.run_pending_and_wait_for_refusal()
                 else:
                     self.run_pending()
                 if newer_pending:
@@ -793,6 +806,55 @@ class BridgeControlsTest(ConversationTestBase):
         self.say("anything else?", sent=(t + 3) * 1000)
         self.assertNotIn("Open PR #12", self.calls[-1][2])
 
+    def test_summary_deadline_keeps_released_turn_in_its_current_conversation(self):
+        t = self.idle_chat()
+        old = self.chat()["conv_id"]
+        self.bridge.idle_tick(t + 31 * 60)
+        entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+        run_change = settings_barrier.Change.run
+
+        def summarize(agent, session, prompt, *args, trace, **kwargs):
+            if "at most 300 words" in prompt:
+                entered.set()
+                if not release.wait(2):
+                    raise AssertionError("test did not release summary")
+                trace["outcome"] = "ok"
+                return session, "Late summary", None
+            return self.fake_agent(agent, session, prompt, *args, trace=trace, **kwargs)
+
+        def run(change, operation):
+            try:
+                run_change(change, operation)
+            finally:
+                completed.set()
+
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.2),
+              mock.patch.object(settings_barrier.Change, "run", run),
+              mock.patch.object(tb, "run_agent", side_effect=summarize)):
+            self.dispatch({"command": "idle_summary", "token": self.idle_token()}, (t + 32 * 60) * 1000)
+            self.dispatch({"text": "keep going"}, (t + 32 * 60 + 1) * 1000)
+            item, turn = self.bridge.next_message()
+            timer = turn.change.timer
+            worker = threading.Thread(target=self.bridge.handle_message, args=(item["body"], turn), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                with self.bridge.cond:
+                    self.assertIsNone(self.bridge.pick())
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+                self.bridge.finished(turn, item["body"])
+                self.run_pending()
+                self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"))
+            finally:
+                release.set()
+                self.assertTrue(completed.wait(1))
+                timer.join(1)
+        self.assertEqual(self.chat()["conv_id"], old)
+        self.assertNotIn("previous_summary", self.chat())
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using claude-main"), 1)
+        self.assertFalse(any("New conversation" in line for line in self.tg.texts()))
+
     def test_idle_summary_failure_starts_plain_conversation(self):
         trace_id = "t_0123456789abcdef"
         for outcome, reply, limit, reason in (("limited", "Limit", {}, "limited"),
@@ -819,13 +881,13 @@ class BridgeControlsTest(ConversationTestBase):
                 self.assertIn(old, self.chat()["convs"])
                 self.assertIn("The summary failed.", self.tg.texts()[-1])
 
-    def test_queued_summary_is_superseded_by_new(self):
+    def test_later_new_follows_queued_summary(self):
         t = self.idle_chat()
         self.bridge.idle_tick(t + 31 * 60)
         self.dispatch({"command": "idle_summary", "token": self.idle_token()}, (t + 32 * 60) * 1000)
         self.dispatch({"text": "/new codex-main"}, (t + 33 * 60) * 1000)
         self.run_pending()
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.chat()["profile_id"], "codex-main")
 
     def test_summary_tap_becomes_stale_after_an_earlier_message_is_delivered_late(self):
@@ -834,10 +896,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"command": "idle_summary", "token": self.idle_token()}, (t + 33 * 60) * 1000)
         self.dispatch({"text": "keep going"}, (t + 32 * 60) * 1000)
         old = self.chat()["conv_id"]
-        self.run_pending()
+        self.run_pending_and_wait_for_refusal()
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.chat()["conv_id"], old)
-        self.assertIn("Button out of date", self.tg.texts()[-1])
 
     def test_context_header_uses_previous_turn_and_stays_out_of_history(self):
         self.idle_chat(tokens=79_999)

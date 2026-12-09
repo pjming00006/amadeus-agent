@@ -62,7 +62,7 @@ def provider_text(provider, root=RA_ROOT):
 
     def read():
         try:
-            return path.read_text()
+            return path.read_text(errors="replace")
         except OSError:
             return ""
 

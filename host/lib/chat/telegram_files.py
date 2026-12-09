@@ -194,7 +194,7 @@ def parse_features(text, known=FEATURES):
     return {w for w in words if w in known}
 
 
-def provider_features(ra_root, agent, known=FEATURES, model=None):
+def provider_features(ra_root, agent, known=FEATURES, model=None, *, timeout=10):
     """Runs provider_features from providers/<agent>/provider.sh -> set (empty if missing/failing). known: the
     words to keep (default: /agent's FEATURES; lib/chat/gpu_wake.py asks for its own). model: the conversation's
     model (RA_MODEL, lib/chat/chat_selection.py model_env; None: the provider's default, never inherited)."""
@@ -204,7 +204,7 @@ def provider_features(ra_root, agent, known=FEATURES, model=None):
     if model:
         env["RA_MODEL"] = model
     try:
-        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=pathlib.Path.home(),
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout, cwd=pathlib.Path.home(),
                            env=env)
     except (OSError, subprocess.TimeoutExpired):
         return set()

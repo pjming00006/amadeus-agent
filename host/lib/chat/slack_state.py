@@ -83,10 +83,9 @@ class TurnStore:
     def interrupted(self):
         return self.db.execute("SELECT * FROM mentions WHERE phase IN ('running', 'sending')").fetchall()
 
-    def pending(self):
-        return self.db.execute(
-            "SELECT * FROM mentions WHERE phase IN ('queued', 'ready') ORDER BY seq LIMIT 1"
-        ).fetchone()
+    def pending(self, eligible=None):
+        rows = self.db.execute("SELECT * FROM mentions WHERE phase IN ('queued', 'ready') ORDER BY seq")
+        return next((row for row in rows if eligible is None or eligible(row)), None)
 
     def context(self, row):
         past = self.db.execute("""

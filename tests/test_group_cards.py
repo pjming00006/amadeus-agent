@@ -17,7 +17,7 @@ for key, val in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALL
     os.environ.setdefault(key, val)
 support.stub_boto3()
 import usage_limits  # noqa: E402
-from chat import group_cards, overview, telegram_bridge as tb  # noqa: E402
+from chat import group_cards, overview, settings_barrier, telegram_bridge as tb  # noqa: E402
 
 OWNER = "42"
 FIRST, SECOND = -401, -402
@@ -85,7 +85,8 @@ class GroupCardTest(unittest.TestCase):
         self.bridge = tb.Bridge(self.tg, self.sqs, "q", {OWNER, "99"}, {}, owner=OWNER)
         self.query = mock.Mock(side_effect=snapshot)
         self.patch(usage_limits, "query", self.query)
-        self.patch(tb, "save_state", mock.Mock())
+        self.patch(tb, "STATE_FILE", self.path.with_name("chats.json"))
+        self.patch(settings_barrier.Change, "threaded", settings_barrier.Change.run)
         self.patch(tb, "default_agent", lambda: "codex")
         self.patch(tb, "chat_agents", lambda: ["claude", "codex"])
         self.patch(tb, "TIMEZONE", "America/Los_Angeles")

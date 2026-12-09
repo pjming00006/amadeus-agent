@@ -7,6 +7,7 @@ Fake Telegram and agent turns; provider_features runs the real deepseek provider
 file. No network, no AWS, no DeepSeek.
 """
 
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 import os
@@ -199,11 +200,106 @@ class SettingsBarrierTest(BridgeBase):
 
     def test_failed_state_write_leaves_old_profile_in_effect(self):
         self.state["1"] = {"profile_id": FLASH}
-        with mock.patch.object(tb, "save_state", side_effect=OSError("disk write failed")):
+        with mock.patch.object(host_config, "stage_json", side_effect=OSError("disk write failed")):
             self.ingest("/new deepseek-pro")
             self.join_threads()
         self.dispatch("use the active profile")
         self.assertEqual(self.calls[-1]["model"], FLASH)
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+
+    def test_slow_state_write_releases_chat_without_delaying_other_chat(self):
+        entered = threading.Event()
+        stage = host_config.stage_json
+        self.state["1"] = {"profile_id": FLASH}
+
+        @contextmanager
+        def slow_stage(path, state, *args, **kwargs):
+            with stage(path, state, *args, **kwargs) as publish:
+                if state.get("1", {}).get("profile_id") == PRO:
+                    entered.set()
+                    if not self.release.wait(2):
+                        raise AssertionError("test did not release persistence")
+                yield publish
+
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.3),
+              mock.patch.object(host_config, "stage_json", slow_stage)):
+            self.ingest("/new deepseek-pro")
+            self.assertTrue(entered.wait(1))
+            self.ingest("waiting")
+            self.ingest("other chat", chat=2)
+            with self.bridge.cond:
+                self.assertEqual(self.bridge.pick(), "m3")
+                timer = self.bridge.settings_barrier.lanes["1"][0].timer
+            item, turn = self.bridge.next_message()
+            self.bridge.handle_message(item["body"], turn)
+            self.bridge.finished(turn, item["body"])
+            with self.bridge.cond:
+                self.assertTrue(self.bridge.cond.wait_for(lambda: self.bridge.pick() == "m2", timeout=1))
+            item, turn = self.bridge.next_message()
+            self.join_threads()
+            self.bridge.handle_message(item["body"], turn)
+            self.bridge.finished(turn, item["body"])
+            timer.join(1)
+        self.assertEqual([(call["text"], call["model"]) for call in self.calls],
+                         [("other chat", None), ("waiting", FLASH)])
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+        self.assertEqual(tb.load_state()["1"]["profile_id"], FLASH)
+
+    def test_continue_releases_chat_while_attachment_preflight_is_stalled(self):
+        checking = threading.Event()
+        checked = threading.Event()
+        self.state["1"] = {"profile_id": FLASH, "stalled": {
+            "needs": ["images"], "route": {"offer": "test", "target": "codex-main",
+                                          "remaining": [], "mode": "down", "label": "codex-main"},
+        }}
+        target = tb.job_routes.problem
+        budgets = []
+
+        def readiness(selection, *args, **kwargs):
+            if selection.agent == "codex":
+                budgets.append(kwargs["login_timeout"])
+                return None
+            return target(selection, *args, **kwargs)
+
+        def features(agent, model, *, timeout):
+            budgets.append(timeout)
+            checking.set()
+            if not self.release.wait(2):
+                raise AssertionError("test did not release preflight")
+            return {"images"}
+
+        run_change = settings_barrier.Change.run
+
+        def run(change, operation):
+            try:
+                run_change(change, operation)
+            finally:
+                checked.set()
+
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.2),
+              mock.patch.object(settings_barrier.Change, "run", run),
+              mock.patch.object(tb.job_routes, "problem", side_effect=readiness),
+              mock.patch.object(tb, "agent_features", side_effect=features)):
+            self.ingest("", command="fallback", agent="codex-main", route_offer="test")
+            self.ingest("while checking")
+            item, turn = self.bridge.next_message()
+            timer = turn.change.timer
+            worker = threading.Thread(target=self.bridge.handle_message, args=(item["body"], turn), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(checking.wait(1))
+                self.assertTrue(worker.is_alive())
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+                self.bridge.finished(turn, item["body"])
+                self.run_pending()
+            finally:
+                self.release.set()
+                self.assertTrue(checked.wait(1))
+                timer.join(1)
+        self.assertEqual([(call["text"], call["model"]) for call in self.calls], [("while checking", FLASH)])
+        self.assertGreater(budgets[1], 0)
+        self.assertLessEqual(budgets[1], budgets[0])
         self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
 
     def test_second_change_keeps_the_message_between_changes(self):
@@ -236,9 +332,31 @@ class SettingsBarrierTest(BridgeBase):
         self.dispatch("/new deepseek-pro")
         support.write_routes({"chat": {"mode": "none"}}, chain=[PRO])
         self.addCleanup(support.write_routes, {})
+        provider_file = tb.RA_ROOT / "providers/deepseek/provider.sh"
+        read = pathlib.Path.read_text
+        generations = []
+        launch_metadata = []
+
+        def read_text(path, *args, **kwargs):
+            if path == provider_file:
+                generations.append(path)
+                if len(generations) > 1:
+                    return ""
+            return read(path, *args, **kwargs)
+
+        def launch(agent, *args, **kwargs):
+            launch_metadata.append((accounts.single_binding(agent, tb.RA_ROOT), cs.models_of(agent)))
+            return self.fake_agent(agent, *args, **kwargs)
+
         with (mock.patch.object(agent_profiles, "load", wraps=agent_profiles.load) as profiles,
-              mock.patch.object(tb.job_routes.routes, "load", wraps=tb.job_routes.routes.load) as routes):
+              mock.patch.object(tb.job_routes.routes, "load", wraps=tb.job_routes.routes.load) as routes,
+              mock.patch.object(tb, "chat_agents", side_effect=lambda: tb.job_routes.chat_capable(tb.RA_ROOT)) as agents,
+              mock.patch.object(pathlib.Path, "read_text", read_text),
+              mock.patch.object(tb, "run_agent", side_effect=launch)):
             self.dispatch("launch")
+        agents.assert_called_once()
+        self.assertEqual(generations, [provider_file])
+        self.assertEqual(launch_metadata, [(True, {"flash": FLASH, "pro": PRO})])
         profiles.assert_called_once()
         routes.assert_called_once()
         self.assertEqual(self.calls[-1]["model"], PRO)

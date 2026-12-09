@@ -20,10 +20,12 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 A chat holds later turns while a settings change is pending in that chat. The hold ends
 when the change succeeds, fails, or reaches 10 seconds. Waiting turns start in order
-using the settings in effect when they start. The Slack mention pilot uses the model
-configured at startup and has no in-chat settings controls.
+using the settings in effect when they start. A summary or profile readiness check
+that times out leaves the conversation unchanged. Both bridges use the same dispatch
+rule. The Slack mention pilot uses its startup model and has no in-chat settings controls.
 
-Each turn uses one snapshot of its host settings, profile catalog and routing rules.
+Each turn uses one snapshot of its host settings, profile catalog, routing rules and
+provider metadata.
 The provider launch receives the same settings used for preflight. The Claude model
 probe checks the login directory it will use. Claude can still reread its credential
 files and discover managed policy at startup.
