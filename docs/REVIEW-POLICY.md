@@ -99,6 +99,7 @@ to keep is a functional bug. Apply the same bar to tests for those requirements.
 ## How the runner computes severity
 
 The runner reads this policy from the review base and selects area rules using the changed paths.
+The external API globs cover integrations and design docs that depend on those APIs.
 The reviewer reports the effect, trigger and any special policy case. The runner looks up the
 severity, applies any minimum, and uses the result for approval. Put `Review: strict rare cases` on
 its own line in a brief to grade all rare triggers as normal. A requirement for a particular rare
@@ -130,7 +131,19 @@ condition applies to that finding alone.
         "host/lib/prompts/dev-job-rules.md"]
     },
     "R-LEGACY-1": {"global": true, "globs": ["**"]},
-    "R-API-1": {"global": true, "globs": ["**"]},
+    "R-API-1": {
+      "global": false,
+      "globs": ["host/apps/**", "host/bin/agentctl", "host/bin/ra-app", "host/bin/ra-calendar",
+        "host/bin/ra-drive", "host/bin/ra-email", "host/bin/ra-github", "host/bin/ra-gpu",
+        "host/bin/ra-mail", "host/bin/ra-repo", "host/bin/tg-send", "host/lib/host_config.py",
+        "host/lib/chat/slack_api.py", "host/lib/chat/slack_bridge.py", "host/lib/chat/telegram_api.py",
+        "host/lib/chat/telegram_bridge.py", "host/lib/chat/telegram_files.py", "host/lib/chat/email_relay.py",
+        "host/lib/devjobs/github_auth.py", "host/lib/devjobs/ci_results.py", "host/lib/devjobs/dev_jobs.py",
+        "host/lib/devjobs/dev_job_review.py", "host/lib/devjobs/pr_sync.py", "host/lib/devjobs/pr_validate.py",
+        "host/rootlib/ra_common/google.py", "host/llm-eval/run.py", "scripts/wake-setup.sh",
+        "terraform/**/*.tf", "terraform/modules/wake-bot/src/**", "terraform/modules/deployer/*.py",
+        ".github/workflows/**", "docs/architecture/chat-channels.md"]
+    },
     "R-TEST-1": {"global": true, "globs": ["**"]},
     "R-STRICT-1": {"global": true, "globs": ["**"]}
   },

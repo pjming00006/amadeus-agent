@@ -90,10 +90,11 @@ def verdict_block(text):
         verdict = str(r.get("verdict", "")).strip().lower()
         if verdict not in VERDICTS:
             continue
-        findings = r.get("findings") if isinstance(r.get("findings"), list) else []
-        result = {"verdict": verdict, "summary": str(r.get("summary") or ""),
-                  "findings": [f for f in findings if isinstance(f, dict)]}
-        if result["findings"]:
+        findings = r.get("findings")
+        if not isinstance(findings, list) or any(not isinstance(f, dict) for f in findings):
+            continue
+        result = {"verdict": verdict, "summary": str(r.get("summary") or ""), "findings": findings}
+        if findings:
             result["verdict"] = "changes" if blocking_findings(result) else "approve"
         return result
     return None

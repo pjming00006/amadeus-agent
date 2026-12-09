@@ -38,10 +38,12 @@ class ReviewSteps:
             policy = review_policy.ReviewPolicy(source)
         except (ValueError, KeyError, TypeError):
             self.fail("The review policy on the base branch is invalid.")
-        paths = self._git(self.review_dir, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
-        return policy, policy.select(paths.split("\0")[:-1] + list(changed_paths))
+        if changed_paths is None:
+            paths = self._git(self.review_dir, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
+            changed_paths = paths.split("\0")[:-1]
+        return policy, policy.select(changed_paths)
 
-    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=()):
+    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None):
         """One reviewer turn (resuming its session) and its verdict, posted on the PR. rnd: the review round, or
         "merge" (lib/devjobs/dev_job_sync.py). The verdict comes from the final message, else an earlier message of the
         same turn, else one re-ask in the same session (module docstring); the job log and the
@@ -62,7 +64,7 @@ class ReviewSteps:
         self.note(f"{'merge review' if rnd == 'merge' else f'review {rnd}'}:\n{review}")
         result, found = find_review(review, self.last_texts)
         if not found:
-            self.note(f"no verdict block in {where}; asking the reviewer for it once")
+            self.note(f"No valid verdict block in {where}. Asking the reviewer once.")
             self.review_session, again = self.agent_turn(self.review_session, self.load("verdict"), self.review_dir,
                                                          rules, readonly=True)
             self.update(review_session=self.review_session)

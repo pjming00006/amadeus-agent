@@ -2,24 +2,14 @@
 
 import json
 import re
-from fnmatch import fnmatchcase
 
+from devjobs.dev_job_leases import matches_path
 from devjobs.dev_job_pr import SEVERITIES, blocking_findings
 
 POLICY_PATH = "docs/REVIEW-POLICY.md"
 POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
 RULE_BULLET = re.compile(r"^- \*\*(R-[A-Z]+-\d+) · ", re.M)
 STRUCTURED_FIELDS = {"effect", "trigger", "rule"}
-
-
-def matches_path(path, glob):
-    """Match repository path segments, with ** spanning any number of segments."""
-    if not glob:
-        return not path
-    part, *rest = glob
-    if part == "**":
-        return matches_path(path, rest) or bool(path and matches_path(path[1:], glob))
-    return bool(path and fnmatchcase(path[0], part) and matches_path(path[1:], rest))
 
 
 class ReviewPolicy:
