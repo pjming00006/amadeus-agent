@@ -15,6 +15,8 @@ terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags),
                             modules/deployer/check-commits.sh + web-flow.gpg: deploys only commits GitHub made
                             (web merges), `make deploy-allow` lets others through; fails closed
                             on a rewritten main (`make deploy-mark` after a laptop deploy; ARCHITECTURE §6)
+                            modules/deployer/check_host_telegram.py checks saved prod plans in CodeBuild and
+                            scripts/apply-prod.sh (laptop) to preserve the host's Telegram IAM restriction
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,

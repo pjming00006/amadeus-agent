@@ -66,14 +66,21 @@ no AWS account.
 ## AWS access and rollback
 
 On an existing AWS host, deploy the switch-aware bundle before creating `instance.json`.
+If you use Telegram deploys, update the CodeBuild safety check from the laptop with
+`make apply ENV=deployer` before switching Telegram off.
 To switch Telegram off, set `host_telegram_access = false` in the prod Terraform variables
 and apply from the laptop. This revokes the instance role's access to the Telegram token,
 chat queue, chat parameter and direct wake-bot invocation. The installer checks the
 applied setting from SSM when the local file explicitly turns Telegram off.
 Use SSM to set the local switch and run `sudo agentctl install`. For a host that could
 previously read the bot token, rotate it to invalidate any old copies. The Lambda keeps
-its own permissions. To turn Telegram back on, restore the role's access in Terraform,
-set the local switch to `true`, and run `sudo agentctl install` again.
+its own permissions. To turn Telegram back on, first set the local switch to `true`.
+Then set `host_telegram_access = true` and run `make apply ALLOW_HOST_TELEGRAM_ACCESS=1`
+from the laptop. Run `sudo agentctl install` again to start the bridge.
 
 Rollback to a bundle from before instance switches is available on legacy installs.
 Once you explicitly set a channel, roll back to a bundle that supports the switch file.
+Telegram and laptop deploys reject plans that drop the applied Telegram restriction
+before running Terraform apply. For a laptop rollback, run `make deploy TF_DIR=<target>/terraform/envs/prod`
+from the current checkout. Prepare the target worktree with the same prod backend
+and variables. The current checkout supplies the deployment check.
