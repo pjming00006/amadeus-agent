@@ -1,0 +1,91 @@
+"""Select review rules and grade finding facts using the target branch's review policy."""
+
+import json
+import re
+
+from devjobs.dev_job_leases import matches_path
+from devjobs.dev_job_pr import SEVERITIES, blocking_findings
+
+POLICY_PATH = "docs/REVIEW-POLICY.md"
+POLICY_BLOCK = re.compile(r"^```json review-policy\n(.*?)\n```$", re.M | re.S)
+RULE_BULLET = re.compile(r"^- \*\*(R-[A-Z]+-\d+) · ", re.M)
+STRUCTURED_FIELDS = {"effect", "trigger", "rule"}
+
+
+class ReviewPolicy:
+    def __init__(self, text):
+        block = POLICY_BLOCK.search(text)
+        if not block:
+            raise ValueError("Missing review-policy JSON block")
+        config = json.loads(block[1])
+        self.matrix = config["matrix"]
+        self.cases = config["cases"]
+        self.strict_marker = config["strict_rare_marker"]
+        self.rules = config["rules"]
+
+        prose = text[:block.start()]
+        assumptions = prose.index("## Operating assumptions")
+        areas = prose.index("## Rules by area", assumptions)
+        overrides = prose.index("## Task overrides", areas)
+        examples = prose.index("## Calibration examples", overrides)
+        self.globals = prose[assumptions:areas].strip()
+        self.overrides = prose[overrides:examples].strip()
+        area_text = prose[areas:overrides]
+        bullets = list(RULE_BULLET.finditer(area_text))
+        self.area_rules = {bullet[1]: area_text[bullet.start():end].strip()
+                           for bullet, end in zip(bullets, [b.start() for b in bullets[1:]] + [len(area_text)])}
+        if self.rules.keys() != self.area_rules.keys():
+            raise ValueError("Review policy rule IDs must match the area rules")
+
+    def select(self, paths):
+        paths = [path.split("/") for path in paths]
+        return frozenset(rule for rule, scope in self.rules.items()
+                         if scope["global"] or any(matches_path(path, glob.split("/"))
+                                                   for glob in scope["globs"] for path in paths))
+
+    def strict_rare(self, task):
+        return any(line.strip() == self.strict_marker for line in task.splitlines())
+
+    def prompt(self, selected, task):
+        rules = "\n".join(prose for rule, prose in self.area_rules.items() if rule in selected)
+        marker = f"\n\nActive task override: {self.strict_marker}" if self.strict_rare(task) else ""
+        return (f"\n\n# Review policy for this diff\n\n{self.globals}\n\n## Applicable area rules\n\n"
+                f"{rules}\n\n{self.overrides}{marker}\n")
+
+    def grade(self, finding, task):
+        """Return the policy severity, or None for a legacy finding."""
+        if not STRUCTURED_FIELDS <= finding.keys():
+            return None
+        effect, trigger = finding["effect"], finding["trigger"]
+        case = finding.get("policy_case", "none")
+        reason = finding.get("trigger_reason")
+        if (not isinstance(effect, str) or effect not in self.matrix or trigger not in ("normal", "rare")
+                or not isinstance(case, str) or (case != "none" and case not in self.cases)
+                or (trigger == "rare" and (not isinstance(reason, str) or len(reason.splitlines()) != 1
+                                          or not reason.strip()))):
+            raise ValueError("Invalid structured finding facts")
+        override = self.cases.get(case, {})
+        trigger = override.get("trigger", "normal" if self.strict_rare(task) else trigger)
+        effect = override.get("effects", {}).get(effect, effect)
+        severity = self.matrix[effect][trigger]
+        return max(severity, override.get("minimum", severity), key=SEVERITIES.index)
+
+    def apply(self, result, selected, task, note):
+        for index, finding in enumerate(result["findings"], 1):
+            proposed = finding["model_severity"] = finding.get("severity")
+            rule = finding.get("rule", "none")
+            if rule != "none" and (not isinstance(rule, str) or rule not in selected):
+                finding["rule"] = "none"
+                note(f"Review finding {index} cites an inapplicable rule.")
+            try:
+                severity = self.grade(finding, task)
+            except ValueError:
+                # A malformed finding cannot clear the review gate.
+                severity = "blocker" if proposed == "blocker" else "major"
+                note(f"Review finding {index} has invalid policy facts.")
+            if severity is not None:
+                finding["severity"] = severity
+                model = proposed if proposed in SEVERITIES else "not supplied"
+                differs = " differs" if proposed in SEVERITIES and proposed != severity else ""
+                note(f"Review finding {index} severity{differs}: model {model}, policy {severity}.")
+        result["verdict"] = "changes" if blocking_findings(result) else "approve"

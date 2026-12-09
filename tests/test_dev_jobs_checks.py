@@ -329,7 +329,7 @@ class VerdictTest(JobTest):
         self.assertEqual((job["status"], job["verdict"]), ("done", "approve"))
         self.assertEqual(self.roles(), ["review" if i in (1, 2, 4) else "dev" for i in range(5)])
         reask = self.calls[2][0]
-        self.assertIn("ended without the verdict block", reask)
+        self.assertIn("ended without a readable verdict block", reask)
         self.assertIn("only one fenced ```json block", reask)
         self.assertEqual(self.calls[2][1]["RA_READONLY"], "1")
         self.assertIn("found in: re-ask", self.job_log())
@@ -353,7 +353,7 @@ class VerdictTest(JobTest):
         self.assertEqual(self.roles(), ["dev", "review", "dev", "review", "review"])
         self.assertIn("Review of a merge resolution only", self.calls[3][0])
         self.assertIn("ran it after the sync turn: `make validate` passed", self.calls[3][0])
-        self.assertIn("ended without the verdict block", self.calls[4][0])
+        self.assertIn("ended without a readable verdict block", self.calls[4][0])
         self.assertIn("verdict approve (the merge review), found in: re-ask", self.job_log())
 
     def test_merge_review_without_any_verdict_fails(self):
@@ -385,6 +385,16 @@ class FindReviewTest(unittest.TestCase):
         self.assertIsNone(dev_job_pr.verdict_block('```json\n{"verdict": \n```'))
         self.assertEqual(dev_job_pr.find_review(bad, [REVIEW_CHANGES])[0]["verdict"], "changes")
         self.assertEqual(dev_job_pr.parse_review(bad)["verdict"], "unknown")
+
+    def test_malformed_findings_make_the_whole_verdict_unreadable(self):
+        for fields in ({}, {"findings": None}, {"findings": {}}, {"findings": [MINOR, "blocking issue"]}):
+            with self.subTest(fields=fields):
+                reply = "```json\n" + json.dumps({"verdict": "changes", **fields}) + "\n```"
+                self.assertIsNone(dev_job_pr.verdict_block(reply))
+
+    def test_empty_findings_are_valid_only_for_approval(self):
+        self.assertEqual(dev_job_pr.verdict_block(REVIEW_APPROVE)["verdict"], "approve")
+        self.assertIsNone(dev_job_pr.verdict_block(REVIEW_APPROVE.replace('"approve"', '"changes"')))
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")

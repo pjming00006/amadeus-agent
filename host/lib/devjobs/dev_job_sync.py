@@ -384,7 +384,17 @@ class SyncSteps:
             self.fail("The saved merge head changed. Review the PR's latest commit.", reason="pr_head_changed")
         # A deferred resolution is reviewed against the commit it merged. final_check handles the current base.
         saved_base = self._git(self.review_dir, "rev-parse", f"{sync['merge']}^2") if sync.get("head") else None
-        later = "" if head == sync["merge"] else f", followed by commits up to `{head[:7]}` (validate fixes)"
+        merge = sync["merge"]
+        paths = set(sync["files"])
+        # Compare the actual resolution to Git's automatic merge to exclude inherited changes from both parents.
+        resolution = self._git(self.review_dir, "show", "--remerge-diff", "--format=", "--name-only",
+                               "--no-renames", "-z", merge)
+        paths.update(resolution.split("\0")[:-1])
+        later = ""
+        if head != merge:
+            later = f", followed by commits up to `{head[:7]}` (validate fixes)"
+            fixes = self._git(self.review_dir, "diff", "--name-only", "--no-renames", "-z", merge, head)
+            paths.update(fixes.split("\0")[:-1])
         reply = sync["reply"].strip()
         if len(reply) > REPLY_CHARS:
             reply = reply[:REPLY_CHARS].rstrip() + "\n… (cut)"
@@ -392,7 +402,7 @@ class SyncSteps:
                         files=bullets(sync["files"]), merge=sync["merge"], later=later,
                         check=self.merge_check(saved_base),
                         validate=sync.get("check") or "not run", reply=reply or "(nothing)")
-        return self.review_turn("merge", ask, base_ref=saved_base)
+        return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=paths)
 
     def final_check(self):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module

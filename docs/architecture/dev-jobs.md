@@ -72,6 +72,23 @@ unchanged since round 1 can block only at blocker severity. The reviewer carries
 follow-ups. At the end, the runner lists them under **Follow-ups** in the PR description and shows the
 count on the job card. A merge-only review can add follow-ups while retaining those from the full review.
 
+**Review policy.** When the target base contains the machine-readable block in
+[REVIEW-POLICY.md](../REVIEW-POLICY.md), the worker matches changed paths against its globs and
+supplies the matching rules and global rules. Merge-only reviews select rules from conflict paths,
+merge resolution edits and later fixes. The reviewer reports the effect, trigger, reason for a rare
+trigger and applicable rule ID. The worker applies
+the policy matrix and brief overrides, logs the model and computed severities, and uses the computed
+grade in the PR comment and approval gate. Findings from older reviewers use their proposed
+severity. A malformed findings list follows the verdict retry flow. Repos without a machine-readable
+policy keep the generic review flow.
+
+The offline tests check 25 labelled findings from prior reviews against the matrix. To measure how
+a gateway model classifies the same findings, run
+`python3 scripts/llm-eval/run.py review --alias <gateway-alias>` from this checkout. It sends the
+paraphrased findings and brief context to the selected model, withholds the labels, and prints
+agreement for both computed and proposed severity. This evaluation is opt-in and uses the model
+gateway's normal billing. CI runs the offline tests.
+
 **No other agents in jobs.** Dev and reviewer sessions must not hand work to other agent CLIs (`codex`,
 `claude`, `agent-dev`, `agentctl`); their own subagents (Claude's Agent tool) stay available. Both rules
 prompts say so, and `lib/cli_guard.py` enforces it: the runner passes `RA_CLI_GUARD`, a directory of stubs

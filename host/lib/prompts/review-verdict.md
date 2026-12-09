@@ -1,8 +1,13 @@
-Your review turn ended without the verdict block, so the runner can't read your verdict. Reply now with
+Your review turn ended without a readable verdict block. Reply now with
 only one fenced ```json block, in the format the rules give:
   {"verdict": "approve" | "changes", "summary": "one paragraph",
-    "findings": [{"file": "path", "line": 0, "severity": "blocker" | "major" | "minor" | "followup", "issue": "...", "fix": "..."}]}
+    "findings": [{"file": "path", "line": 0, "issue": "...", "fix": "...",
+      "effect": "...", "trigger": "...", "trigger_reason": "...", "rule": "...", "policy_case": "...",
+      "severity": "blocker" | "major" | "minor" | "followup"}]}
 
 Base it on the review you just did. Don't run any commands and don't start the review again. If a check you
 started didn't finish, say so in the summary and decide without it.
-Say "approve" when only minor findings or follow-ups remain, or when there are no findings.
+With a supplied policy, give the policy facts using the allowed values in the review rules. Include a
+one-line trigger reason for rare findings. The policy case and proposed severity are optional. Without
+a supplied policy, include severity and omit the policy fields. Say "approve" when no blocker or major
+findings remain. A "changes" verdict must include at least one finding.

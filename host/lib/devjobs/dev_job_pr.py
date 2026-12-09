@@ -69,6 +69,7 @@ def pr_body(reply, job, note=None):
 
 
 VERDICTS = ("approve", "changes")
+SEVERITIES = ("followup", "minor", "major", "blocker")
 # How find_review found the verdict (job log, dev_job.verdict trace event).
 FINAL, EARLIER, REASK = "final message", "earlier message", "re-ask"
 
@@ -89,10 +90,13 @@ def verdict_block(text):
         verdict = str(r.get("verdict", "")).strip().lower()
         if verdict not in VERDICTS:
             continue
-        findings = r.get("findings") if isinstance(r.get("findings"), list) else []
-        result = {"verdict": verdict, "summary": str(r.get("summary") or ""),
-                  "findings": [f for f in findings if isinstance(f, dict)]}
-        if result["findings"]:
+        findings = r.get("findings")
+        if not isinstance(findings, list) or any(not isinstance(f, dict) for f in findings):
+            continue
+        if verdict == "changes" and not findings:
+            continue
+        result = {"verdict": verdict, "summary": str(r.get("summary") or ""), "findings": findings}
+        if findings:
             result["verdict"] = "changes" if blocking_findings(result) else "approve"
         return result
     return None
@@ -125,7 +129,8 @@ def format_findings(result, *, blocking_only=False):
     findings = blocking_findings(result) if blocking_only else result["findings"]
     out = [f"Reviewer summary: {result['summary']}", ""] if findings == result["findings"] else []
     for i, f in enumerate(findings, 1):
-        out.append(f"{i}. [{f.get('severity', '?')}] {finding_location(f)}: {f.get('issue', '')}")
+        rule = f" · {f['rule']}" if "model_severity" in f and "rule" in f else ""
+        out.append(f"{i}. [{f.get('severity', '?')}{rule}] {finding_location(f)}: {f.get('issue', '')}")
         if f.get("fix"):
             out.append(f"   Suggested fix: {f['fix']}")
     return "\n".join(out)
