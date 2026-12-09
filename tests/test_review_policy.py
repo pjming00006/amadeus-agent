@@ -60,6 +60,80 @@ class ReviewPolicyTest(unittest.TestCase):
         self.assertEqual(POLICY.grade({**facts, "effect": "observability", "policy_case": "required_record"}, ""),
                          "followup")
 
+    def test_owner_acceptance_requires_a_verbatim_quote_from_the_brief(self):
+        case = next(case for case in CASES if case["id"] == "accepted-preflight-race")
+        facts, task = case["facts"], case["task"]
+        self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": task}, task), "followup")
+        self.assertEqual(POLICY.grade(facts, f"{task}\nReview: strict rare cases"), "followup")
+        self.assertEqual(POLICY.grade(facts, task.lower()), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "policy_case": "merge_conflict"}, task), "blocker")
+        for quote in (None, True, "", " ", task + "\n"):
+            with self.subTest(quote=quote):
+                self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": quote}, task + "\n"), "blocker")
+
+    def test_owner_acceptance_requires_a_complete_affirmative_decision(self):
+        case = next(case for case in CASES if case["id"] == "accepted-preflight-race")
+        facts = case["facts"]
+        decision = "Grade the Claude preflight race as followup."
+        rejected = "Owner decision: Do not grade the Claude preflight race as followup."
+        rejected_declaration = "Owner decision: The Claude preflight race is not a followup."
+        ordinary = "Test the Claude preflight race."
+        for task, quote in (
+            (ordinary, ordinary),
+            (rejected, rejected),
+            (rejected, "grade the Claude preflight race as followup."),
+            (rejected_declaration, rejected_declaration),
+            (f"{decision} The owner rejected that proposal.", decision),
+            (f"{decision[:-1]} only with a separate owner approval.", decision[:-1]),
+        ):
+            with self.subTest(task=task, quote=quote):
+                self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": quote}, task), "blocker")
+        accepted = "- Accept the Claude preflight race as a follow-up."
+        self.assertEqual(POLICY.grade({**facts, "accepted_by_brief": accepted}, f"{ordinary}\n{accepted}"),
+                         "followup")
+
+    def test_owner_acceptance_ignores_fenced_and_quoted_material(self):
+        case = next(case for case in CASES if case["id"] == "accepted-preflight-race")
+        facts, decision = case["facts"], case["task"]
+        for example in (
+            f"```text\n{decision}\n```",
+            f"  ~~~~text\n~~~\n{decision}\n  ~~~~~",
+            f"```\n~~~\n{decision}\n```",
+            f"```\n{decision}",
+            f"> {decision}",
+            f"> Excerpt from another brief\n{decision}",
+            f"    {decision}",
+        ):
+            with self.subTest(example=example):
+                self.assertEqual(POLICY.grade(facts, example), "blocker")
+        brief = f"```text\n{decision}\n```\n\n{decision}"
+        self.assertEqual(POLICY.grade(facts, brief), "followup")
+
+    def test_owner_only_trigger_preserves_strict_overrides_and_other_effects(self):
+        facts = next(case["facts"] for case in CASES if case["id"] == "owner-only-preflight-race")
+        self.assertEqual(POLICY.grade(facts, "Review: strict rare cases"), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "policy_case": "required_behavior"}, ""), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "effect": "duplicate_or_skipped_execution"}, ""), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "effect": "functional"}, ""), "followup")
+        with self.assertRaises(ValueError):
+            POLICY.grade({**facts, "trigger_reason": ""}, "")
+
+    def test_wrong_chat_honors_owner_only_security_grade_unless_brief_is_strict(self):
+        facts = {"effect": "security", "trigger": "owner_only_rare", "rule": "R-CHAT-1", "policy_case": "wrong_chat",
+                 "trigger_reason": "The owner races two of their own commands."}
+        self.assertEqual(POLICY.grade(facts, ""), "followup")
+        self.assertEqual(POLICY.grade(facts, "Review: strict rare cases"), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "trigger": "rare"}, ""), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "effect": "functional"}, ""), "major")
+
+    def test_older_base_policy_keeps_both_exceptions_disabled(self):
+        source = (support.ROOT / POLICY_PATH).read_text()
+        old_policy = ReviewPolicy(source.replace('  "honor_brief_acceptance": true,\n', "")
+                                  .replace(', "owner_only_rare": "followup"', ""))
+        for case in CASES:
+            if case["id"] in {"accepted-preflight-race", "owner-only-preflight-race"}:
+                self.assertEqual(old_policy.grade(case["facts"], case.get("task", "")), "blocker")
+
     def test_recomputes_verdict_and_keeps_legacy_severity(self):
         findings = [
             {"effect": "observability", "trigger": "normal", "rule": "R-OBS-1", "severity": "blocker",
