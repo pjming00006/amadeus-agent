@@ -1,0 +1,8 @@
+[Unit]
+Description=Check remote-agent switch for %i
+After=srv-agent.mount
+
+[Service]
+Type=oneshot
+# Keep this separate from the channel units. A unit's own ExecCondition can load its credentials.
+ExecStart=/usr/bin/python3 -I /opt/remote-agent/lib/host_config.py channel-start %i

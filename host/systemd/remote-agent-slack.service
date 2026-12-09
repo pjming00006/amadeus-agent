@@ -1,8 +1,11 @@
 [Unit]
 Description=Slack mention pilot for remote-agent
+Requires=remote-agent-channel-check@slack.service
+After=remote-agent-channel-check@slack.service
 Wants=network-online.target
 After=network-online.target
-ConditionPathExists=/etc/remote-agent/slack.json
+ConditionPathExists=|/etc/remote-agent/slack.json
+ConditionPathExists=|/etc/remote-agent/instance.json
 
 [Service]
 DynamicUser=yes
