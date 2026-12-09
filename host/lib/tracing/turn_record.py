@@ -94,9 +94,19 @@ def current(pid=None):
 
 
 def sandboxed():
-    """True when this process can't check root's records because it runs in a user namespace (a Codex sandbox):
-    callers still refuse, but say why (SANDBOXED)."""
-    return turn.in_user_namespace()
+    """Look for a sandbox after root's records or signature are unavailable."""
+    if turn.in_user_namespace():
+        return True
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as status:
+            if any(line.split() == ["NoNewPrivs:", "1"] for line in status):
+                return True
+    except OSError:
+        pass
+    try:
+        return os.stat("/etc/sudo.conf").st_uid == 65534
+    except OSError:
+        return False
 
 
 SANDBOXED = ("can't verify the turn kind inside a sandbox, so this is refused. Run `{cmd}` as one plain "

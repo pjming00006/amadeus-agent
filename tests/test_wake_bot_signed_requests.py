@@ -349,7 +349,7 @@ class RaTurnSignTest(unittest.TestCase):
 class AgentSideTest(unittest.TestCase):
     """agent-tasks and the dev-job queue use root's signature; skipping their own checks doesn't help."""
 
-    def test_agent_tasks_sends_roots_signed_request(self):
+    def run_tasks(self, argv, kind=None, skip_own_check=False):
         agent_tasks = support.load_tool("agent-tasks")
         calls = []
 
@@ -358,34 +358,72 @@ class AgentSideTest(unittest.TestCase):
                 calls.append(json.loads(Payload)["task_request"])
                 return {"Payload": io.BytesIO(b'{"ok": true}')}
 
-        def run(argv, kind=None, skip_own_check=False):
-            calls.clear()
-            cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
-            with (live_turn(kind) if kind else mock.patch.object(turn, "KINDS", turn.KINDS)), \
-                    mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
-                    mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
-                    mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-                    mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
-                    mock.patch.object(agent_tasks.turn_record, "current",
-                                      (lambda pid=None: None) if skip_own_check else turn_record.current), \
-                    mock.patch.object(sys, "argv", ["agent-tasks", *argv]), \
-                    mock.patch("sys.stdout", io.StringIO()) as out:
-                return agent_tasks.main(), list(calls), out.getvalue()
+        cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
+        with (live_turn(kind) if kind else mock.patch.object(turn, "KINDS", turn.KINDS)), \
+                mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+                mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                mock.patch.object(agent_tasks.turn_record, "current",
+                                  (lambda pid=None: None) if skip_own_check else turn_record.current), \
+                mock.patch.object(sys, "argv", ["agent-tasks", *argv]), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            return agent_tasks.main(), calls, out.getvalue()
 
+    def test_agent_tasks_sends_roots_signed_request(self):
         followup = ["followup", "--in", "2d", "--reason", "r", "--prompt", "p"]
-        code, sent, _ = run(followup)
+        code, sent, _ = self.run_tasks(followup)
         self.assertEqual(code, 0)
         signed.check_task(KEY, sent[0], time.time())
         self.assertIsNone(sent[0]["origin_kind"])
-        code, sent, out = run(followup, "jobfail", skip_own_check=True)
+        code, sent, out = self.run_tasks(followup, "jobfail", skip_own_check=True)
         self.assertEqual((code, sent), (1, []))
         self.assertIn("Not signed by root", out)
-        code, sent, out = run(followup, "followup", skip_own_check=True)
+        code, sent, out = self.run_tasks(followup, "followup", skip_own_check=True)
         self.assertEqual((code, sent), (1, []))
         self.assertIn("no chains", out)
-        code, sent, _ = run(["list"], "jobfail")
+        code, sent, _ = self.run_tasks(["list"], "jobfail")
         self.assertEqual((code, [c["action"] for c in sent]), (0, ["list"]))
         self.assertNotIn("sig", sent[0])
+
+    def test_agent_tasks_reads_prompt_file_into_the_signed_request(self):
+        prompt = "Check tomorrow's reply.\n第二行 📅\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "task prompt.txt")
+            path.write_text(prompt, encoding="utf-8")
+            for argv in (["create", "--at", "2026-12-31 09:00", "--summary", "Tomorrow"],
+                         ["followup", "--in", "2d", "--reason", "Reply"]):
+                with self.subTest(action=argv[0]):
+                    code, sent, _ = self.run_tasks([*argv, "--prompt-file", str(path)])
+                    self.assertEqual(code, 0)
+                    (req,) = sent
+                    signed.check_task(KEY, req, time.time())
+                    self.assertEqual(req["prompt"], prompt)
+                    self.assertNotIn(str(path), json.dumps(req))
+                    for options in ([], ["--prompt-file", str(path), "--prompt", "inline"]):
+                        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                            self.run_tasks([*argv, *options])
+                        self.assertEqual(error.exception.code, 2)
+
+    def test_agent_tasks_rejects_bad_files_before_signing(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(turn_record, "sign") as sign:
+            path = pathlib.Path(directory, "prompt.txt")
+            for data, expected in ((None, "Can't read --prompt-file"), (b" \n", "is empty"), (b"\xff", "UTF-8"),
+                                   (b"x" * (signed.MAX_REQUEST + 1), "too large")):
+                with self.subTest(error=expected):
+                    if data is not None:
+                        path.write_bytes(data)
+                    code, sent, out = self.run_tasks(["followup", "--in", "2d", "--reason", "Reply",
+                                                      "--prompt-file", str(path)])
+                    self.assertEqual((code, sent), (1, []))
+                    self.assertIn(expected, json.loads(out)["error"])
+            fifo = pathlib.Path(directory, "prompt.fifo")
+            os.mkfifo(fifo)
+            code, sent, out = self.run_tasks(["followup", "--in", "2d", "--reason", "Reply",
+                                              "--prompt-file", str(fifo)])
+            self.assertEqual((code, sent), (1, []))
+            self.assertIn("needs a regular file", json.loads(out)["error"])
+            sign.assert_not_called()
 
     def test_queue_job_is_refused_in_a_jobfail_turn(self):
         job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
