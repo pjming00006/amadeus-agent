@@ -397,7 +397,7 @@ class AgentCliTest(unittest.TestCase):
 
 
 class SandboxedRefusalTest(unittest.TestCase):
-    """Records unreadable from inside a sandbox (Codex's user namespace): still refused, but said so."""
+    """Explain sandboxed record and signing failures without changing the refusal."""
 
     def unknown(self, tool, sandboxed):
         return mock.patch.multiple(tool.turn_record, current=lambda pid=None: "unknown",
@@ -405,7 +405,7 @@ class SandboxedRefusalTest(unittest.TestCase):
 
     def test_agent_tasks(self):
         agent_tasks = support.load_tool("agent-tasks")
-        for sandboxed, want, reason in ((True, "inside a sandbox", "sandboxed"),
+        for sandboxed, want, reason in ((True, "inside the agent sandbox", "sandboxed"),
                                         (False, "investigates a failed dev job", "read_only")):
             traced = []
             with self.subTest(sandboxed=sandboxed), self.unknown(agent_tasks, sandboxed), \
@@ -417,6 +417,42 @@ class SandboxedRefusalTest(unittest.TestCase):
                 self.assertEqual(agent_tasks.main(), 1)
                 self.assertIn(want, out.getvalue())
                 self.assertEqual(traced, [reason])
+
+    def test_sandbox_detection_without_a_user_namespace(self):
+        for no_new_privs, sudo_owner, expected in ((1, 0, True), (0, 65534, True), (0, 0, False)):
+            with self.subTest(no_new_privs=no_new_privs, sudo_owner=sudo_owner), \
+                    mock.patch.object(turn, "in_user_namespace", return_value=False), \
+                    mock.patch.object(turn_record, "open", mock.mock_open(read_data=f"NoNewPrivs:\t{no_new_privs}\n"),
+                                      create=True), \
+                    mock.patch.object(turn_record.os, "stat", return_value=types.SimpleNamespace(st_uid=sudo_owner)):
+                self.assertEqual(turn_record.sandboxed(), expected)
+
+    def test_agent_tasks_signing_error_keeps_sudo_output(self):
+        agent_tasks = support.load_tool("agent-tasks")
+        sudo_error = "sudo: /etc/sudo.conf is owned by uid 65534\nsudo: The no new privileges flag is set"
+        cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
+        argv = ["agent-tasks", "create", "--at", "2026-12-31 09:00", "--summary", "Tomorrow", "--prompt", "p"]
+        for sandboxed in (True, False):
+            with self.subTest(sandboxed=sandboxed), \
+                    mock.patch.multiple(turn_record, current=lambda: None, sandboxed=lambda: sandboxed), \
+                    mock.patch.object(turn_record, "sign", return_value=(None, sudo_error, False)), \
+                    mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                    mock.patch.object(agent_tasks.host_config, "env_file_defaults"), \
+                    mock.patch.object(agent_tasks.host_config, "chat_config", return_value=cfg), \
+                    mock.patch.object(agent_tasks.host_config, "aws_client") as client, \
+                    mock.patch.object(agent_tasks, "trace") as trace, \
+                    mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(agent_tasks.main(), 1)
+                error = json.loads(out.getvalue())["error"]
+                self.assertTrue(error.endswith(f"Not signed by root: {sudo_error}"))
+                if sandboxed:
+                    for hint in ("inside the agent sandbox", "one-plain-command rule", "without quote concatenation",
+                                 "--prompt-file"):
+                        self.assertIn(hint, error)
+                else:
+                    self.assertEqual(error, f"Not signed by root: {sudo_error}")
+                client.assert_not_called()
+                self.assertEqual(trace.call_args.kwargs["refused"], "sandboxed" if sandboxed else "sign_failed")
 
     def test_agent_dev(self):
         agent_dev = support.load_tool("agent-dev")
