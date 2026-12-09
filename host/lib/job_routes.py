@@ -80,20 +80,23 @@ def load(path=None, owner=None):
 def provider_text(agent, root=None):
     if not routes.AGENT.fullmatch(str(agent)):
         return None
-    try:
-        return ((root or RA_ROOT) / "providers" / agent / "provider.sh").read_text(errors="replace")
-    except OSError:
-        return None
+    return accounts.provider_text(agent, root or RA_ROOT) or None
 
 
 def chat_capable(root=None):
     """Providers here that implement provider_chat (the bridge's chat_agents)."""
-    found = []
-    for p in sorted(((root or RA_ROOT) / "providers").glob("*/provider.sh")):
-        facts = routes.provider_facts(p.read_text(errors="replace"))
-        if facts and facts["chat"]:
-            found.append(p.parent.name)
-    return found
+    root = root or RA_ROOT
+
+    def read():
+        found = []
+        for path in sorted((root / "providers").glob("*/provider.sh")):
+            agent = path.parent.name
+            facts = routes.provider_facts(provider_text(agent, root))
+            if facts and facts["chat"]:
+                found.append(agent)
+        return found
+
+    return host_config.turn_value(("chat_capable", root), read)
 
 
 def dev_capable(agent, root=None):

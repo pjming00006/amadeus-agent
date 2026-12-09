@@ -463,7 +463,9 @@ class BridgeTest(unittest.TestCase):
         self.pump(lambda: "reply to fresh" in self.tg.texts())
         self.pump(lambda: not self.sqs.messages)
         self.assertEqual(self.agent_log, ["fresh"])
-        self.assertEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main", "reply to fresh"])
+        self.pump(lambda: "❌ Not changed, still using legacy:fake:main" in self.tg.texts())
+        self.assertCountEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main",
+                                              "❌ Not changed, still using legacy:fake:main", "reply to fresh"])
 
     def test_older_new_after_a_newer_new_is_ignored(self):
         tb.chat_agents = lambda: ["fake", "other"]

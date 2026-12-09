@@ -183,8 +183,8 @@ def now_text():
 TG = None  # the bridge's Telegram client (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
 
 
-def agent_features(agent, model=None):  # optional provider_features, as a set; model: the conversation's
-    return telegram_files.provider_features(RA_ROOT, agent, model=chat_selection.model_env(agent, model))
+def agent_features(agent, model=None, *, timeout=10):  # optional provider_features, as a set; model: the conversation's
+    return telegram_files.provider_features(RA_ROOT, agent, model=chat_selection.model_env(agent, model), timeout=timeout)
 
 
 def instructions(agent=None):
@@ -251,7 +251,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                model=None, execution=None, ordered=False, replay_check=None, sandbox=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
-    if unattended and turn and turn.aborted:
+    check_abort = turn and (unattended or turn.change is not None)
+    if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
@@ -261,7 +262,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
-    if unattended and turn and turn.aborted:
+    if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
         if execution:
@@ -323,8 +324,7 @@ def handle(tg, allowed, state, msg, turn=None):
         mod = chat_decisions if msg.get(chat_decisions.KIND) else job_failures if msg.get("jobfail") else mail_turns
         return mod.run(sys.modules[__name__], tg, agents, msg, state, turn.lock)
     if msg.get("command") == "fallback":
-        switch_agent(tg, state, key, msg, agents, turn)
-        return
+        return switch_agent(tg, state, key, msg, agents, turn)
     inbound = None
     if text and not (msg.get("command") or msg.get("here") or text.startswith("/")
                      or msg.get("file") or msg.get("files") or msg.get("media_group_id")):
@@ -346,7 +346,7 @@ def handle(tg, allowed, state, msg, turn=None):
         return chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
                          r.get("need"), attachments=len(saved_files or r.get("saved_paths") or images),
                          message=r.get("message"), saved_files=saved_files, saved_paths=r.get("saved_paths") or (),
-                         route_state=route_state, trace_id=trace_id)
+                         route_state=route_state, trace_id=trace_id, agents=agents)
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
     if not text and not files:
@@ -381,7 +381,7 @@ def handle(tg, allowed, state, msg, turn=None):
     return chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, None,
                      len(saved_files), message=message,
                      saved_files=saved_files,
-                     route_state=route_state, trace_id=trace_id, inbound=inbound)
+                     route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
 
 
 def turn_kind(body):
@@ -397,7 +397,7 @@ def current_selection(state, key, *, preserve_route=False):
 
 
 def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachments=0, *,
-              message=None, saved_files=(), saved_paths=(), route_state, trace_id,
+              message=None, saved_files=(), saved_paths=(), route_state, trace_id, agents,
               inbound: InboundText | None = None):
     """Run, save and index a turn in the selected conversation."""
     agent, session, account = sel
@@ -411,7 +411,6 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
         profile_id = chat_selection.profile_id(chat, default_agent())
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
-    agents = chat_agents()
     unavailable, catalog_failed = None, False
     try:
         profiles, registry = chat_selection.catalog()
@@ -570,7 +569,12 @@ def older_than_new(state, key, turn):
 
 def new_conversation(state, key, profile_id, sent=0, *, previous_summary="", carry=None):
     """Save a fresh conversation before publishing it to the workers. Caller holds the state lock."""
-    chat = deepcopy(state.get(key, {}))
+    chat = fresh_conversation(state.get(key, {}), profile_id, sent, previous_summary=previous_summary, carry=carry)
+    save_chat(state, key, chat)
+
+
+def fresh_conversation(previous, profile_id, sent, *, previous_summary="", carry=None):
+    chat = deepcopy(previous)
     conversations.start_new(chat, profile_id)
     if previous_summary:
         chat["previous_summary"] = previous_summary
@@ -578,7 +582,7 @@ def new_conversation(state, key, profile_id, sent=0, *, previous_summary="", car
         chat["new_at"] = sent
     if carry:
         conversations.carry(chat, carry, sent)
-    save_chat(state, key, chat)
+    return chat
 
 
 def save_chat(state, key, chat):
@@ -786,6 +790,10 @@ class Bridge(Controls, Workers):
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
+        if (body.get("command") in ("idle_summary", "fallback")
+                and str(body.get("user_id")) in self.allowed):
+            self.queue_setting_turn(body, mid, receipt, sent)
+            return
         if body.get("command") in self.BUTTONS:  # buttons: answered now
             if (str(body.get("user_id")) in self.allowed
                     and body["command"] in ("go", "stay", "idle_new")):
@@ -807,8 +815,7 @@ class Bridge(Controls, Workers):
                 log(f"error answering {text.split()[0]}: {e!r}")
             return
         with self.cond:
-            held = self.settings_barrier.blocked(lane(body), sent)
-            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body, "settings_waited": held})
+            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
             chat_album.arrived(self.album_seen, body)
             if task:
                 self.mark(idle_stop.on_task_queued(self.marker, task.get("id"), activity, int(time.time())))

@@ -166,6 +166,26 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
     def context(self, call):
         return [(item["role"], item["content"]) for item in self.remote.model[call]["messages"]][1:]
 
+    async def test_settings_barrier_holds_only_the_matching_thread(self):
+        root = "001.0100"
+        held = mention("E1", "<@UBOT> first", ts=root)
+        followup = mention("E2", "<@UBOT> second", ts="001.0200", root=root)
+        other = mention("E3", "<@UBOT> other conversation", ts="001.0300")
+        turn = slack_bridge.normalize(INSTALL, BOT, held, "t_0123456789abcdef")
+        change = self.bridge.settings_barrier.submit(
+            self.store.scope(turn.destination), time.time(), {"trace_id": turn.trace_id}, "test",
+            lambda _change: None, skip=lambda: None)
+        self.addCleanup(change.timer.cancel)
+        async with run_background(self.bridge.work()):
+            await self.receive(held, followup, other)
+            await until(lambda: self.rows()[2]["phase"] == "done")
+            self.assertEqual([row["phase"] for row in self.rows()], ["queued", "queued", "done"])
+            self.assertEqual(self.context(0), [("user", "other conversation")])
+            await asyncio.to_thread(change.finish, "ok")
+            await until(lambda: all(row["phase"] == "done" for row in self.rows()))
+        self.assertEqual(self.context(1), [("user", "first")])
+        self.assertEqual(self.context(2)[-1], ("user", "second"))
+
     async def test_only_mentions_use_scoped_thread_context(self):
         root = "001.0100"
         top = mention("E1", "<@UBOT> remember blue kite", ts=root)
