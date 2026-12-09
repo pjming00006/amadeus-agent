@@ -103,6 +103,72 @@ def prune(ctx, blocked, state):
     return _sync(ctx, [], state, blocked=blocked)
 
 
+def statements(text):
+    """Use TOML parsing to keep multiline values together, even when they contain table headers."""
+    pending = ""
+    for line in text.splitlines(keepends=True):
+        pending += line
+        try:
+            parsed = tomllib.loads(pending)
+        except tomllib.TOMLDecodeError:
+            continue
+        yield pending, parsed
+        pending = ""
+    if pending:
+        raise ValueError("Could not isolate TOML statements")
+
+
+def prune_inline(statement, blocked):
+    """Expand a top-level inline MCP table into dotted assignments so sync can add tables later."""
+    remainder = statement.split("=", 1)[1].lstrip()[1:]
+    kept = []
+    while not remainder.lstrip().startswith("}"):
+        for end in re.finditer(r"[,}]", remainder):
+            member = remainder[:end.start()].strip()
+            try:
+                parsed = tomllib.loads("mcp_servers = {" + member + "}")["mcp_servers"]
+            except tomllib.TOMLDecodeError:
+                continue
+            if parsed.keys() - blocked:
+                kept.append(f"mcp_servers.{member}\n")
+            remainder = remainder[end.start() + (end.group() == ","):]
+            break
+        else:
+            raise ValueError("Could not isolate inline MCP entries")
+    tail = remainder.lstrip()[1:]
+    if tail.strip():  # keep the inline table's trailing comment
+        kept.append(tail.lstrip(" \t"))
+    return "".join(kept)
+
+
+def prune_tables(text, blocked):
+    """Keep statements outside the blocked MCP tables, including unrelated comments and values."""
+    kept = []
+    at_root = True
+    in_mcp = drop_table = False
+    for statement, parsed in statements(text):
+        if not parsed:
+            marker = MARK_RE.match(statement)
+            if marker is None or marker.group(1) not in blocked:
+                kept.append(statement)
+        elif statement.lstrip().startswith("["):
+            at_root = False
+            mcp = parsed.get("mcp_servers")
+            in_mcp = isinstance(mcp, dict) and not mcp
+            drop_table = isinstance(mcp, dict) and bool(mcp.keys() & blocked)
+            if not drop_table:
+                kept.append(statement)
+        elif not drop_table:
+            mcp = parsed if in_mcp else parsed.get("mcp_servers", {}) if at_root else {}
+            if not isinstance(mcp, dict) or not mcp.keys() & blocked:
+                kept.append(statement)
+            elif not in_mcp and statement.split("=", 1)[1].lstrip().startswith("{") and (
+                tomllib.loads(statement.split("=", 1)[0] + " = true") == {"mcp_servers": True}
+            ):
+                kept.append(prune_inline(statement, blocked))
+    return "".join(kept)
+
+
 def _sync(ctx, servers, state, *, blocked=None):
     path = config_file(ctx)
     text = ctx.read_text(path) or ""
@@ -121,13 +187,14 @@ def _sync(ctx, servers, state, *, blocked=None):
             keep.append(s)
     # Drop our old tables (any sub-tables too) and the marker lines; keep every other line in place,
     # including other comments above a table of ours.
-    rest = "".join("".join(ln for ln in unmarked(lead) if ln.strip()) if name in ours
-                   else "".join(unmarked(lead + lines) if blocked is None else lead + lines)
-                   for name, lead, lines in sections(text))
-    rest = re.sub(r"\n{3,}", "\n\n", rest).strip("\n")
-    tables = "\n\n".join(table(s) for s in keep)
-    new = "\n\n".join(p for p in (rest, tables) if p)
-    new = new + "\n" if new else ""
+    if blocked is not None:
+        new = prune_tables(text, ours)
+    else:
+        rest = "".join("".join(ln for ln in unmarked(lead) if ln.strip()) if name in ours
+                       else "".join(unmarked(lead + lines)) for name, lead, lines in sections(text))
+        tables = "\n\n".join(table(s) for s in keep)
+        new = "\n\n".join(p for p in (rest.strip("\n"), tables) if p)
+        new = new + "\n" if new else ""
     after = tomllib.loads(new)  # raises before anything is written
     expect = {k: v for k, v in before.items() if k != "mcp_servers"}
     got = {k: v for k, v in after.items() if k != "mcp_servers"}

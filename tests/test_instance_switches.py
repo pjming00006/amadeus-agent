@@ -95,6 +95,14 @@ class SwitchPolicyTest(unittest.TestCase):
                 for agent in ("claude", "local"):
                     text = prompt_profile.instructions(agent, "UTC", "12:00", "/files", {})
                     self.assertNotIn("mcp.md", text)
+                    if agent == "local" and not channels:
+                        core = prompt_profile.TASKS["full"]
+                        self.assertIn(str(core), text)
+                        core_text = core.read_text()
+                        self.assertNotIn("mcp.md", core_text)
+                        self.assertIn(f"{prompt_profile.TOOLS_DIR}/", text)
+                        text += core_text
+                        text += "\n".join(p.read_text() for p in prompt_profile.TOOLS_DIR.glob("*.md"))
                     for server in ("google-flights", "google-hotels", "seats-aero", "nitan", "laptop-browser"):
                         self.assertEqual(server in text, server in names)
                     self.assertEqual("mcp__browser__browser_open" in text, "browser" in names)

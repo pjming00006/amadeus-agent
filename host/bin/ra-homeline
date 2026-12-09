@@ -312,13 +312,14 @@ def tailnet_address(text):
     return str(addr) if any(addr in net for net in TAILNET) else None
 
 
-def load_config():
-    """config.json, or None when the home line isn't set up."""
+def load_config(*, browser=True):
+    """Load the shared pairing, validating the host browser's fields only when needed."""
     cfg = read_json(path("config.json"))
     if not isinstance(cfg, dict):
         return None
-    if not (tailnet_address(cfg.get("address")) and type(cfg.get("port")) is int
-            and isinstance(cfg.get("token"), str) and len(cfg["token"]) >= 32):
+    if not tailnet_address(cfg.get("address")) or (browser and not (
+        type(cfg.get("port")) is int and isinstance(cfg.get("token"), str) and len(cfg["token"]) >= 32
+    )):
         raise Failed(f"{path('config.json')} is damaged; rerun make home-line-setup on the laptop")
     return cfg
 
@@ -1017,10 +1018,9 @@ def laptop_config(cfg):
     return {"address": cfg["address"], "port": port, "token": cfg["laptop_token"]}
 
 
-def install_laptop(cfg):
+def install_laptop(lc):
     """Give ra-mcp@laptop-browser its credential and drop-in (or take them away); restart it when that changed
     (try-restart: only if it runs, i.e. its server.json is enabled). Returns whether anything changed."""
-    lc = laptop_config(cfg)
     changed = False
     if lc is None:
         for p in (LAPTOP_DROPIN, path("laptop-browser.json")):
@@ -1066,41 +1066,47 @@ def cmd_install():
     browser = allowed is None or "browser" in allowed
     laptop = allowed is None or "laptop-browser" in allowed
     files.ensure_dir(PUBLIC_DIR, mode=0o755)
-    cfg = load_config() if browser or laptop else None
-    if cfg is None:
-        changed = False
+    cfg = load_config(browser=browser) if browser or laptop else None
+    changed = False
+    if cfg is None or not browser:
         for p in (DROPIN, path("browser.json")):
             if os.path.lexists(p):
                 os.unlink(p)
                 changed = True
+    if cfg is None:
         if changed:
             systemctl("daemon-reload")
-            systemctl("try-restart", BROWSER_UNIT)
+            if browser:
+                systemctl("try-restart", BROWSER_UNIT)
         install_laptop(None)
         trace("homeline.install", set_up=False)
         if not (browser or laptop):
             return "browser MCP servers are disabled on this install", {}
         return "home line: not set up (make home-line-setup on the laptop; README: Home line)", {}
     ip, note = join_tailnet()
-    if ip and cfg.get("host_address") != ip:
+    # The pairing file contains both credentials. Only rewrite it when both servers are enabled.
+    if browser and laptop and ip and cfg.get("host_address") != ip:
         cfg["host_address"] = ip
         write_private(path("config.json"), json.dumps(cfg))
-    creds = json.dumps({"address": cfg["address"], "port": cfg["port"], "token": cfg["token"], "tz": TZ_NAME})
-    changed = False
     if browser:
+        creds = json.dumps({"address": cfg["address"], "port": cfg["port"], "token": cfg["token"], "tz": TZ_NAME})
         changed = write_if_changed(path("browser.json"), creds, 0o600, private=True)
         changed = write_if_changed(DROPIN, dropin_text(cfg), 0o644) or changed
     if changed:
         systemctl("daemon-reload")
-        systemctl("try-restart", BROWSER_UNIT)
-    laptop_changed = install_laptop(cfg if laptop else None)
+        if browser:
+            systemctl("try-restart", BROWSER_UNIT)
     lc = laptop_config(cfg) if laptop else None
+    laptop_changed = install_laptop(lc)
     trace("homeline.install", set_up=True, changed=changed, laptop=lc is not None)
-    lines = [f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}",
-             f"host address: {ip or 'unknown'}",
-             f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)"]
-    if changed:
-        lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
+    lines = [f"host address: {ip or 'unknown'}"]
+    if browser:
+        lines.insert(0, f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}")
+        lines.append(f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)")
+        if changed:
+            lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
+    else:
+        lines.append(f"Tailscale: {note}")
     if laptop:
         lines.append(f"laptop browser: Mac {lc['address']}:{lc['port']}" if lc else
                      "laptop browser: not paired (rerun make home-line-setup on the laptop)")

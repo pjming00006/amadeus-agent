@@ -76,8 +76,10 @@ no AWS account.
 
 - After editing the list, run `sudo agentctl install` on the host. It stops and disables
   previously installed local servers outside the list and removes disabled server names
-  from host-managed provider account files, including old accounts. Disabled servers
-  are omitted from host guidance. Dependent repo skills leave the active skills folders
+  from host-managed provider account files, including old accounts. Claude permission rules
+  added by the owner stay in place when a server is disabled and re-enabled. Disabled servers
+  are omitted from host guidance, including the files referenced by the lean prompt.
+  Dependent repo skills leave the active skills folders
   when none of their servers are enabled. Existing copies move to `skills-backup`.
 - Check `sudo agentctl mcp status` for disabled servers, enabled server health and account
   registrations. Start a new Remote Control session to reload the account registrations.
