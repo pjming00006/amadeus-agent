@@ -27,6 +27,7 @@ from chat import chat_idle  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 from chat import telegram_files as tf  # noqa: E402
+from ra_common import agent_profiles, destinations  # noqa: E402
 from test_conversations import FakeBridgeSQS  # noqa: E402
 from test_local_provider import HAVE_SHELL  # noqa: E402
 
@@ -221,17 +222,58 @@ class BridgeModelTest(BridgeBase):
         self.assertIn("Profile: deepseek-pro", self.notices()[-1])
 
     def test_new_keeps_profile_until_an_explicit_destination(self):
-        from ra_common import agent_profiles, destinations
-
         base = destinations.BUILTINS[destinations.Ref(PRO)]
         profile = agent_profiles.new_profile("pro-long", base, {}, {})
-        with mock.patch.object(tb.named_profiles, "load", return_value={profile.id: profile}):
+        with mock.patch.object(tb.named_profiles, "load", return_value={profile.id: profile}), \
+                mock.patch.object(accounts, "logged_in", return_value=True) as login:
             self.dispatch("/new PRO-LONG")
             self.dispatch("/new")
             self.assertEqual(self.state["1"]["profile_id"], profile.id)
             self.assertIn("Profile: pro-long", self.notices()[-1])
             self.dispatch("/new deepseek-pro")
+        self.assertEqual([call.kwargs["model"] for call in login.call_args_list], [PRO, PRO])
         self.assertEqual(self.state["1"]["profile_id"], PRO)
+
+    def test_unavailable_custom_profile_keeps_running_and_queued_turns(self):
+        base = destinations.BUILTINS[destinations.Ref(PRO)]
+        profiles = {}
+        for dest, name in ((base, "expired"), (destinations.Destination(base.ref, base.agent, None, "missing"),
+                                               "missing-model")):
+            profile = agent_profiles.new_profile(name, dest, {}, profiles)
+            profiles[profile.id] = profile
+        self.dispatch("/new deepseek-flash")
+        self.dispatch("earlier")
+        with self.bridge.cond:
+            self.bridge.enqueue("running", {"handle": None, "sent": 1, "body": {"chat_id": 1, "text": "running"}})
+        _, turn = self.bridge.next_message()
+        with self.bridge.cond:
+            self.bridge.enqueue("waiting", {"handle": None, "sent": 2, "body": {"chat_id": 1, "text": "waiting"}})
+        before = deepcopy(self.state)
+        with mock.patch.object(tb.named_profiles, "load", return_value=profiles), \
+                mock.patch.object(accounts, "logged_in", return_value=False) as login:
+            for name in ("expired", "missing-model"):
+                self.bridge.cmd_new({"chat_id": 1, "user_id": USER}, f"/new {name}", "command", "receipt", 10**7)
+                self.assertIn("❌ Nothing changed", self.tg.texts()[-1])
+                self.assertEqual(self.state, before)
+                self.assertFalse(turn.aborted)
+                self.assertEqual(list(self.bridge.pending), ["waiting"])
+        login.assert_called_once()
+        self.assertEqual(login.call_args.kwargs["model"], PRO)
+
+    def test_runtime_error_uses_renamed_profile(self):
+        base = destinations.BUILTINS[destinations.Ref(PRO)]
+        profile = agent_profiles.Profile(PRO, "pro", base.agent, base.account, base.alias, {})
+
+        def fail(*args, trace, **kwargs):
+            trace.update(outcome="error", reason="provider_error")
+            return None, "deepseek failed (exit 1):\nraw diagnostic", None
+
+        with mock.patch.object(tb.named_profiles, "load", return_value={PRO: profile}), \
+                mock.patch.object(tb, "run_agent", side_effect=fail):
+            self.dispatch("/new pro -- hello")
+        self.assertIn("Profile: pro", self.tg.texts()[-1])
+        self.assertNotIn("deepseek", self.tg.texts()[-1])
+        self.assertNotIn("raw diagnostic", str(self.state["1"]["history"]))
 
     def test_load_migrates_current_and_parked_sessions(self):
         tb.STATE_FILE.write_text(json.dumps({"1": {"agent": "claude", "account": "alt", "session": "s",

@@ -95,7 +95,8 @@ import handler as h
 import email_approval
 import task_preferences
 import task_settings
-from destinations import legacy_task_account_unverified, legacy_task_pin, task_profile_id
+from destinations import (legacy_task_account_unverified, legacy_task_pin, task_profile_id, task_profile_label,
+                          task_profile_name)
 from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
 from tgfmt import BUTTON, notice, shorten, title_entities
 
@@ -337,7 +338,7 @@ def get(task_id):
 
 
 def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
-           kind=None, nonce=None, origin_trace_id=None, preferences=None):
+           profile_name=None, kind=None, nonce=None, origin_trace_id=None, preferences=None):
     """Store one schedule and its optional profile pin."""
     profile_id = task_profile_id(profile_id)
     if profile_id and kind == TODO:
@@ -363,6 +364,8 @@ def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
     task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "profile_id": profile_id,
             "prompt": prompt, "summary": shorten(summary)}
+    if name := task_profile_name(profile_id, profile_name):
+        task["profile_name"] = name
     title = chat_title(chat_id)
     if title:
         task["chat_title"] = title
@@ -801,11 +804,12 @@ def create_followup(req):
                          "Use `agent-tasks create` instead (the owner confirms it).")
     task_id = create(chat_id, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
                      kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
-                     profile_id=request_pin(req), preferences=req.get("preferences"))
+                     profile_id=request_pin(req), profile_name=req.get("profile_name"), preferences=req.get("preferences"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
-    text = notice("⏰ Follow-up set", ("Task", task_id), ("Next run", shown), ("Profile", d["profile"]), ("Reason", reason),
+    text = notice("⏰ Follow-up set", ("Task", task_id), ("Next run", shown),
+                  ("Profile", task_profile_label(d["profile"], d.get("profile_name"))), ("Reason", reason),
                   f"\nIt will check:\n{prompt}")
     try:
         r = h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True, text=text,
@@ -824,7 +828,7 @@ def create_followup(req):
                          "Try again later, or tell the owner directly.") from e
     return {"ok": True, "id": task_id, "kind": FOLLOWUP, "state": "active (the owner was told and can cancel it)",
             "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
-            "profile": d["profile"]}
+            "profile": d["profile"], **({"profile_name": d["profile_name"]} if "profile_name" in d else {})}
 
 
 def utf16_len(text):
@@ -836,12 +840,14 @@ def as_dict(s, t, now=None, inspect_settings=False):
     prompt = t.get("prompt") or ""
     prefs = t.get("preferences", {})
     routing = t
+    state = {}
     if inspect_settings and is_agent_task(s, t) and s["State"] == "ENABLED":
         state, _ = task_settings.read(s, t)
         prefs = task_settings.effective(s, t, state)
         routing = task_settings.routing(t, state)
     legacy = "profile_id" not in routing and any(key in routing for key in ("agent", "account", "account_source"))
     profile = legacy_task_pin(routing) if legacy else routing.get("profile_id")
+    name = task_profile_name(profile, task_settings.profile_name(t, state))
     return {
         **({"preferences": prefs} if prefs else {}),
         **({"legacy_routing": True} if legacy and not is_todo(t) else {}),
@@ -852,6 +858,7 @@ def as_dict(s, t, now=None, inspect_settings=False):
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "profile": profile or "default",
+        **({"profile_name": name} if name else {}),
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
         "chat": chat_label(t),
         "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
@@ -886,7 +893,7 @@ def describe(d, next_line=True, legacy_label=None):
     if d.get("kind") == TODO:  # no agent runs it: the owner's own action item
         return (f"{d['id']} · to-do · {d['state']} · {d['summary']}{nxt}\n"
                 f"   {d['schedule']} {d['timezone']}{until}")
-    profile = legacy_label or f"Profile: {d['profile']}"
+    profile = legacy_label or f"Profile: {task_profile_label(d['profile'], d.get('profile_name'))}"
     preferences = f"\n   Execution settings: {task_preferences.summary(d['preferences'])}" if d.get("preferences") else ""
     return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
             f"   {d['schedule']} {d['timezone']}{until} · {profile}\n"
@@ -925,7 +932,7 @@ def card(s, t, now=None):
     lines.append(f"  Chat: {d['chat']}")
     extra = [d["until"] and f"until {d['until']}"]
     if not todo:
-        lines.append(f"  Profile: {d['profile']}")
+        lines.append(f"  Profile: {task_profile_label(d['profile'], d.get('profile_name'))}")
     if d.get("preferences"):
         lines.append(f"  Execution settings: {task_preferences.summary(d['preferences'])}")
     if any(extra):
@@ -1425,6 +1432,7 @@ def create_request(req):
         raise ValueError(f"Unknown task kind {kind!r}: use a task or a to-do.")
     task_id = create(chat_id, req.get("user_id", ""), req.get("prompt"), req.get("summary"), expr,
                      req.get("until"), profile_id=request_pin(req), nonce=req.get("nonce"),
+                     profile_name=req.get("profile_name"),
                      origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None,
                      preferences=req.get("preferences"))
     s, t = get(task_id)
@@ -1449,7 +1457,7 @@ def create_request(req):
                          "Nothing was created.")
     out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
            "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
-           "profile": d["profile"]}
+           "profile": d["profile"], **({"profile_name": d["profile_name"]} if "profile_name" in d else {})}
     if d.get("preferences"):
         out["preferences"] = d["preferences"]
     if d["kind"] == TODO:

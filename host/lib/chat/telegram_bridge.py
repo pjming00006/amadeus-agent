@@ -89,7 +89,7 @@ import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
-from chat.chat_reply import start_failure, unavailable_before_dispatch
+from chat.chat_reply import profile_error, start_failure, unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_turn import (continue_route, guard_replay, keep_for_stay, load_route_state, next_route, plan_route,
                             provider_result, run_with_typing, switch_agent as switch_chat_agent)
@@ -472,6 +472,9 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
             job_routes.record(selected, "retry" if retry else trace.get("outcome") or ("error" if limit else "ok"),
                               retry or trace.get("reason"), trace["trace_id"])
     fallback_note = None
+    failed = limit is None and trace.get("outcome") == "error"
+    if failed:
+        reply = profile_error(label, trace.get("reason"))
     if limit is not None and not turn.aborted:
         if route is not None:
             route["reason"] = limit_note(label, limit)
@@ -508,7 +511,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
             offer_fallback(tg, msg, label, limit, note=fallback_note)
         ids = []
     else:
-        display = reply if profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
+        display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
         ids, parts = send_turn_reply(tg, msg, display, inbound)
     conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
     conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts)

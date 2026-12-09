@@ -12,6 +12,8 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
 
 - **Profile:** a task starts on its pin, its kind default or the global chain. If a profile is named in the
   request, the agent can pin it with `--profile NAME_OR_ID`. See [routing](routing.md) for fallback.
+  Telegram task cards keep the name recorded when the pin was proposed. Older pins may show their ID.
+  `agent-tasks list` shows the current name.
 - **Times** are always your `timezone`, never UTC. The Confirm message shows the next run in plain local time,
   e.g. *Next run: Tue Nov 24 20:30 PST (in 1h 2m)*, and warns with ⚠️ when a one-time task's summary says
   "today"/"tonight"/"tomorrow" but the time is on another day. Check that line before tapping Confirm.

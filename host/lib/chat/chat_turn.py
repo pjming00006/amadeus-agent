@@ -14,7 +14,7 @@ import job_routes
 import named_profiles
 from chat import chat_idle, chat_selection, conversations
 from chat.chat_history import handoff_prompt, remember, with_summary
-from chat.chat_reply import limit_note, parse_reply
+from chat.chat_reply import limit_note, parse_reply, profile_error
 from chat.text_turn import InboundText
 from chat.telegram_format import notice
 from ra_common import Failed, destinations
@@ -333,6 +333,9 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     job_routes.record(selected, "started", trace_id=trace_id)
     session, reply, limit = run_with_typing(tb.run_agent, tg, agent, None, prompt, msg, turn, images, account,
                                             trace, model=model, ordered=True, **options)
+    failed = limit is None and trace.get("outcome") == "error"
+    if failed:
+        reply = profile_error(label, trace.get("reason"))
     note = None
     if not turn.aborted:
         retry = (limit or {}).get("safe_retry")
@@ -360,7 +363,8 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         return
     if limit is not None:
         return continue_route(tb, tg, state, key, msg, agents, turn, route, label, limit, note, trace_id, inbound=inbound)
-    ids, parts = tb.send_turn_reply(tg, msg, tb.labeled(label, reply), inbound, in_reply_to=False)
+    display = reply if failed else tb.labeled(label, reply)
+    ids, parts = tb.send_turn_reply(tg, msg, display, inbound, in_reply_to=False)
     conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts if limit is None else None)
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(tg, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])

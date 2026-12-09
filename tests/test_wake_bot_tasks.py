@@ -199,6 +199,22 @@ class TasksTest(unittest.TestCase):
         self.assertIn("Profile: codex-alt", self.sent[-1][1]["text"])
         self.assertFalse(self.create(at="2026-11-30 09:00", summary="Mon 09:00", profile_id="Bad One!")["ok"])
 
+    def test_named_pin_is_shown_and_frozen_in_confirmation(self):
+        pin = "p-" + "a" * 24
+        out = self.create(at="2026-11-25 09:00", profile_id=pin, profile_name="pro")
+        card = self.confirmation(out)
+        self.assertEqual((out["profile"], out["profile_name"]), (pin, "pro"))
+        self.assertIn(f"Profile: pro · {pin}", card["text"])
+        self.assertFalse(tasks.is_confirm_message(dict(card, text=card["text"].replace("Profile: pro", "Profile: new")),
+                                                  f"task:on:{out['id']}", out["id"]))
+        self.confirm(out["id"], card)
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+        self.assertIn(f"Profile: pro · {pin}", tasks.handle_command("tasks", "/tasks", 7, "42"))
+
+        followup = self.followup(profile_id=pin, profile_name="new")
+        self.assertEqual((followup["profile"], followup["profile_name"]), (pin, "new"))
+        self.assertIn(f"Profile: new · {pin}", self.sent[-1][1]["text"])
+
     def test_create_rejects_utc(self):
         for req in ({"at": "2026-11-25T04:30:00Z"}, {"schedule": "at(2026-11-25T04:30:00Z)"}):
             out = self.create(summary="Today 20:30", **req)
@@ -805,7 +821,7 @@ class TasksTest(unittest.TestCase):
         )
         self.enterContext(mock.patch.object(tasks.activity, "BUCKET", "test"))
         self.enterContext(mock.patch.object(tasks.activity, "s3", return_value=s3))
-        out = self.create(at="2026-11-24 20:30", profile_id="claude-alt",
+        out = self.create(at="2026-11-24 20:30", profile_id="claude-alt", profile_name="work-long",
                           preferences={"reasoning_effort": "low"})
         tid = out["id"]
         create_card = self.confirmation(out)
@@ -818,7 +834,7 @@ class TasksTest(unittest.TestCase):
         def edit_request(value):
             req = {"action": "edit", "id": tid, "preferences": value, "chat_id": "7", "user_id": "42"}
             if "turn_timeout_seconds" in value:
-                req["profile_id"] = "codex-main"
+                req.update(profile_id="codex-main", profile_name="quick")
             return req
 
         def propose(value):
@@ -859,6 +875,8 @@ class TasksTest(unittest.TestCase):
             failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
         self.assertFalse(failed["ok"])
         second, = newer
+        self.assertIn("Current profile: work-long · claude-alt", second["message"]["text"])
+        self.assertIn("Proposed profile: quick · codex-main", second["message"]["text"])
         tasks.handle_callback(first)
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
         tasks.handle_callback(dict(second, **{"from": {"id": 7}}))
@@ -880,6 +898,7 @@ class TasksTest(unittest.TestCase):
                          {k: v for k, v in persisted.items() if k not in ("chat_id", "chat_title")})
         listed = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((listed["preferences"], listed["profile"]), (approved, "codex-main"))
+        self.assertEqual(listed["profile_name"], "quick")
 
         clear_pin = self.sign({"action": "edit", "id": tid, "profile_id": None, "chat_id": "7", "user_id": "42"})
         self.assertTrue(tasks.handle_request(clear_pin)["ok"])
@@ -890,6 +909,7 @@ class TasksTest(unittest.TestCase):
         tasks.handle_callback({"id": "cq", "from": {"id": 42}, "data": data, "message": message})
         listed = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((listed["preferences"], listed["profile"]), (approved, "default"))
+        self.assertNotIn("profile_name", listed)
 
         self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
         h.handle_scheduled({"id": tid, "preferences": {"reasoning_effort": "high"}, "account": "main"})

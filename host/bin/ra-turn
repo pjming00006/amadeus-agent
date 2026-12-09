@@ -108,7 +108,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, signed, trace, turn  # noqa: E402
+from ra_common import activity, agent_profiles, approval, files, routes, signed, trace, turn  # noqa: E402
 
 USAGE = __doc__.split("\n\n")[1]
 SECRETS_DIR = "/srv/agent/secrets"
@@ -164,6 +164,12 @@ def cmd_sign(what, stdin, now):
     if what == "task":
         action = req.get("action")
         trace.trace(request=action if action in signed.SIGNED_ACTIONS else "other")
+        # Attest the display name from the approved catalog. The agent supplies only the pin.
+        req.pop("profile_name", None)
+        if isinstance(id_ := req.get("profile_id"), str):
+            profiles = agent_profiles.load(routes.ROUTES_DIR, lambda defaults: defaults)
+            if id_ in profiles and not profiles[id_].retired:
+                req["profile_name"] = profiles[id_].name
         out = signed.sign_task(load_key(), req, kind, now)
     else:
         trace.trace(job=job_id_of(req))

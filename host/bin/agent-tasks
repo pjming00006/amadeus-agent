@@ -340,11 +340,13 @@ def main():
 
     req = {"action": a.action}
     profile = getattr(a, "profile", None)
+    selected_profile = None
     if profile is not None:
         if getattr(a, "todo", False):
             return refuse(a.action, "To-dos do not run a profile.", "invalid_profile")
         try:
-            req["profile_id"] = named_profiles.resolve_pin(profile).ref.id
+            selected_profile = named_profiles.resolve_pin(profile)
+            req["profile_id"] = selected_profile.ref.id
         except ValueError as e:
             return refuse(a.action, str(e), "invalid_profile")
     elif getattr(a, "clear_profile", False):
@@ -407,6 +409,9 @@ def main():
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
+    if (selected_profile and isinstance(out, dict) and out.get("ok")
+            and out.get("profile") == selected_profile.ref.id):
+        out.setdefault("profile_name", selected_profile.label)
     if req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
         out["note"] = f"Confirm card sent to {target['label']}"
     if a.action == "list" and isinstance(out, dict) and out.get("ok"):
