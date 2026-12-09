@@ -352,6 +352,15 @@ class RulesTextTest(unittest.TestCase):
                 self.assertNotIn(remote_agent_only, rules)
         self.assertIn("patch-style duplication", dev_jobs.REVIEW_RULES_FILE.read_text())
 
+    def test_dev_rules_read_targeted_and_self_review(self):
+        dev = dev_jobs.DEV_RULES_FILE.read_text()
+        self.assertIn("Read in a targeted way", dev)
+        self.assertIn("git diff --stat", dev)
+        self.assertIn("Self-review before handoff", dev)
+        self.assertIn("each fix turn", dev)
+        self.assertIn("Skip this in sync turns and check fix turns", dev)
+        self.assertIn("the self-review\n  line", dev)  # the Validation section reports it
+
     def test_placeholders_are_filled(self):
         dev = dev_jobs.load_rules(dev_jobs.DEV_RULES_FILE, branch="agent/x-abcdef", repo="o/r")
         review = dev_jobs.load_rules(dev_jobs.REVIEW_RULES_FILE, branch="agent/x-abcdef", repo="o/r",
