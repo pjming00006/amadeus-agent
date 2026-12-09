@@ -240,7 +240,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.hook(repo, ".local").read_text(), "#!/bin/sh\necho b\n")
 
     def test_exempt_repos_get_no_guard(self):
-        for name in ("my-vault", "remote-agent-memory", "owner-Brain"):
+        for name in ("my-vault", "remote-agent-memory", "notes-repo", "owner-Brain"):
             with self.subTest(name=name):
                 repo = self.clone(name)
                 r = self.install(repo)
@@ -264,7 +264,7 @@ class InstallTest(unittest.TestCase):
     def test_exempt_list_covers_every_repo_that_pushes_main(self):
         text = INSTALL.read_text()
         exempt = re.search(r"^EXEMPT=\(([^)]*)\)", text, re.M).group(1).split()
-        self.assertEqual(sorted(exempt), ["my-vault", "remote-agent-memory"])
+        self.assertEqual(sorted(exempt), ["my-vault", "notes-repo", "remote-agent-memory"])
         # memory-backup.sh pushes the backup clone's main
         backup = (ROOT / "host/lib/memory-backup.sh").read_text()
         self.assertIn("workspace/remote-agent-memory", backup)
