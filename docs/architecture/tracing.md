@@ -111,7 +111,8 @@ runner, PR sync/validate, the pre-push guard):
   `mcp.start`, `mcp.stop`, `mcp.registration.prune`, `mcp.registration.sync` and `mcp.skill.disable`
   record switch checks, service stops and cleanup of provider accounts and skills;
   `vault.hook.reconcile` records pre-push guard setup for the configured clone. `vault.skill.disable`
-  records removal of a managed skill when the vault is off. Neither event includes a repository or path.
+  records removal of a managed skill when the vault is off. `vault.identity.retain` records saving the
+  applied vault identity. `vault.repo.refuse` records requests for Git access to a disconnected vault.
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `chats.migrated` (tool
   `chat_titles`: the host recorded a group's supergroup migration, meta `old` and `new` chat ids, once per pair); `devchat.set`,
@@ -193,7 +194,8 @@ runner, PR sync/validate, the pre-push guard):
   `capabilities.read` (tool `agent-capabilities`) and `bridge.capabilities` record only built-in IDs
   and fixed outcome codes. Telegram links the read to the button tap with the same trace ID.
   `sandbox.fetch`, `sandbox.review`, `sandbox.run` carry the caller's trace ID and fixed outcome codes.
-  `memory_backup.commit` and `memory_backup.push` share a trace ID within each backup run.
+  `memory_backup.readme`, `memory_backup.prepare` (refusals and errors), `memory_backup.commit` and
+  `memory_backup.push` share a trace ID within each backup run.
   Job routing ([routing](routing.md)): `route.resolve` (tool `bridge` for fresh email turns, tasks and follow-ups,
   `agent-dev` for new dev jobs: meta `kind`, `agent`, `account`, `agent_source` / `account_source` explicit / route /
   default, `strict`, `task_id`; refused `route_unavailable` / `not_logged_in`, error `rules_unreadable`),

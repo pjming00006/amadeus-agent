@@ -351,20 +351,20 @@ sudo() { shift 3; "$@"; }
                 self.assertEqual((event["action"], event["trace_id"], event["meta"]),
                                  ("vault.hook.reconcile", "t_0123456789abcdef", {}))
 
-    def test_disabled_vault_clone_request_does_not_run_git(self):
+    def test_disabled_vault_provisioning_stops_before_access(self):
         script = r"""
 AGENT_HOME=/home/agent
 repo_check() { :; }
-load_channel_switches() { VAULT_REPO=owner/notes VAULT_PATH=/some/notes VAULT_ENABLED=false; }
-die() { echo "$*" >&2; exit 1; }
-as_agent_repo() { echo "would clone"; }
-install_pre_push() { :; }
-github_repo_allow() { :; }
-""" + agentctl_function("cmd_clone") + "\ncmd_clone OWNER/Notes"
-        result = subprocess.run(["bash", "-eu", "-c", script], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("vault is disabled", result.stderr)
+load_channel_switches() { [ "$*" = "repo-policy OWNER/Notes" ] || return 9; return 3; }
+as_agent_repo() { echo "would run as agent"; }
+install_pre_push() { echo "would set hook"; }
+github_repo_allow() { echo "would add to allowlist"; }
+"""
+        for func in ("cmd_clone", "cmd_repo_key"):
+            result = subprocess.run(["bash", "-eu", "-c", script + agentctl_function(func) + f"\n{func} OWNER/Notes"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual(result.stdout, "")
 
 
 class DevJobPushTest(unittest.TestCase):

@@ -113,21 +113,28 @@ With the vault enabled, the host's memory prompts identify the configured reposi
 clone path. The flight-price baseline skill uses that clone when Google Flights is
 available. The configured clone can push to its main branch under the owner's vault rules.
 The host installer checks the clone and its origin before applying the exemption.
+The vault path must be separate from shared agent memory and its nightly backup checkout
+(`/srv/agent/home/workspace/remote-agent-memory`), including paths that resolve there
+through symlinks.
 For a new clone, use [`make repo-add`](../setup/repos.md#giving-the-agent-repos) after
 setting the policy. Deploys do not create or sync the clone.
 
 With the vault off, the host omits its guidance and backs up the managed flight-price
-baseline skill outside the active skills folders. Keep `repo` and `clone_path` alongside
-`"enabled": false` when switching off an existing vault. This lets the host restore the
-pre-push guard even for a custom clone path and refuse a request to clone or pull that repo.
-Dev-job Git operations, PR scans and `ra-github` also skip the disconnected repository.
-Run `sudo agentctl install` to apply the change, then start a new agent session.
+baseline skill outside the active skills folders. On first apply, the installer or repo
+tools retain the identity in root-owned `/srv/agent/vault-identity.json` on the data volume.
+Both setting `"vault": {"enabled": false}` and removing the section keep that identity.
+The installer uses it to restore the pre-push guard on custom clone paths. Deploy-key
+requests, cloning, dev-job Git operations, PR scans and `ra-github` refuse the disconnected
+repository. To disconnect a legacy vault that never used the switch, set `repo` and
+`clone_path` alongside `"enabled": false` on the first apply. Run `sudo agentctl install`
+to apply the change, then start a new agent session.
 
-When converting a personal host to a work host, also revoke the vault's deploy key and
+To finish disconnecting a vault with existing GitHub access, revoke its deploy key and
 remove its GitHub App access and its entry in `/srv/agent/secrets/github/repos`. Move the
-existing clone out of the agent's reach and disable saved tasks that use it. Review skill
-backups and shared memory for old references. The host preserves those files and owner instructions,
-including an existing memory README.
+existing clone out of the agent's reach and disable saved tasks that use it. Before configuring
+a different repository or path, complete those steps and remove `/srv/agent/vault-identity.json`
+as root. Review skill backups and shared memory for old references. The host refreshes the
+generated notes paragraph in the memory README and preserves owner edits and instructions.
 
 ### First upgrade on the personal host
 
