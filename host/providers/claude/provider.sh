@@ -201,7 +201,11 @@ provider_chat() {
     fi
     bin=claude
   fi
-  PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+  if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
+    claude_chat_json env "PATH=$(cli_guard_path)" "$bin" "${args[@]}"
+  else
+    PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+  fi
 }
 
 # Dev jobs (RA_CLI_GUARD, lib/devjobs/dev_jobs.py): Bash deny rules, one per line, that keep the session
@@ -231,33 +235,180 @@ claude_guard_rules() {
 # "texts" (RA_REPLY_TEXTS=1 only): the text of every assistant message of the turn, in order; subagents'
 # messages (parent_tool_use_id set) are left out.
 claude_chat_json() {
-  jq -nc '
+  if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
+    local parsed status=0 helper
+    helper="$(dirname "${BASH_SOURCE[0]}")/route_trace.py"
+    if [ "$#" = 0 ]; then set -- cat; fi
+    # Keep the pipeline exit status, including when only the CLI was killed.
+    parsed=$(set -o pipefail
+      "$@" | claude_parse -R
+    ) || status=$?
+    python3 -I "$helper" "$status" <<< "$parsed"
+    return "$status"
+  else
+    claude_parse
+  fi
+}
+
+claude_parse() {
+  jq -nc "$@" '
+    # Match known quota wording for classification.
+    def quota_label:
+      if type == "string" then
+        (["(?:(?:org|organization|channel)[\u0027\u2019]s )?monthly (?:spend|usage)",
+          "individual (?:spend|usage)|5-hour|weekly|session|fast|Opus|Sonnet|Fable|usage|usage credit"] | join("|")) as $windows
+        | [capture("\\A(?<label>You[\u0027\u2019]ve hit your (?:(?:(?:\($windows)) )?limit|team[\u0027\u2019]s pooled group budget)|You[\u0027\u2019]re out of usage credits|Your org is out of usage|Usage is paused for your organization|Usage limit reached)(?=\\z|[. ·])"; "i").label]
+        | first // null
+      else null end;
     def rejection:
       if type != "string" then null
-      elif test("\\A(You[\u0027\u2019]ve hit your (?:[\\w-]+ )?limit|Usage limit reached)(\\z|[. ·])"; "i") then "quota"
+      elif quota_label != null then "quota"
       elif test("\\A(?:Please run /login · )?API Error: 401 (?:Unauthorized\\b|\\{[^\\n]*\"authentication_error\")")
         or . == "Failed to authenticate: OAuth session expired and could not be refreshed" then "auth"
       elif test("\\AAPI Error: 429 \\{[^\\n]*\"rate_limit_error\"") then "quota"
       elif test("\\AAPI Error: 529 \\{[^\\n]*\"overloaded_error\"") then "capacity"
       else null end;
-    def assistant_rejection:
+    def terminal_text:
+      if (.result | type == "string" and length > 0) then .result
+      elif .subtype == "error_during_execution" and (.errors | type == "array" and length == 1)
+        and (.errors[0] | type == "string") then .errors[0]
+      else null end;
+    def zero_count: . == null or . == 0;
+    def zero_server_tool_counts: . == null or (type == "object" and all(.[]; zero_count));
+    def no_server_tools:
+      (.usage.server_tool_use | zero_server_tool_counts) and
+      (.modelUsage == null or (.modelUsage | type == "object" and all(.[];
+        type == "object" and (.webSearchRequests | zero_count))));
+    def zero_output:
+      . == null or (type == "object" and (.output_tokens | zero_count));
+    # Synthetic Claude API error messages can report stop_sequence with an empty sequence.
+    def rejection_stop:
+      . == null or . == "end_turn" or . == "stop_sequence";
+    def matching_quota_error($terminal; $rate_rejected):
+      .type == "assistant" and .is_api_error_message == true and
+      (.api_error == "usage_limit_reached" or ($rate_rejected and .error == "rate_limit")) and
+      ($terminal | type == "string" and length > 0 and (rejection == null or rejection == "quota")) and
+      (.message.content | type == "array" and length == 1 and .[0].type == "text" and .[0].text == $terminal);
+    def assistant_rejection($terminal; $rate_rejected):
       .type == "assistant" and .parent_tool_use_id == null and .agent_id == null and .aborted != true
-      and (.error as $tag | (.message.content | type == "array" and length > 0 and all(.[];
-        .type == "text" and ((.text | rejection) as $reason |
+      and (.message.usage | zero_output and (.server_tool_use | zero_server_tool_counts))
+      and (.message.stop_reason | rejection_stop)
+      and (.message.stop_sequence == null or .message.stop_sequence == "")
+      and (matching_quota_error($terminal; $rate_rejected) or
+        (.error as $tag | .message.content | type == "array" and length > 0 and all(.[];
+        type == "object" and .type == "text" and (.text | type == "string") and
+        ((.text | rejection) as $reason |
           ($tag == "rate_limit" and $reason == "quota") or
           ($tag == "authentication_failed" and $reason == "auth") or
           (($tag == "overloaded" or $tag == "server_error") and $reason == "capacity")))));
+    def status_token:
+      type == "string" and test("\\A[A-Za-z0-9_-]{1,64}\\z");
+    def envelope:
+      del(.type, .subtype, .uuid, .session_id);
+    def session_state:
+      .type == "system" and .subtype == "session_state_changed" and
+      ([.uuid, .session_id] | all(.[]; . == null or status_token)) and
+      (envelope | del(.state) == {});
     def status_only:
-      (.type == "system" and .subtype == "init") or
-      (.type == "rate_limit_event" and
-        (.rate_limit_info.status | . == "allowed" or . == "allowed_warning" or . == "rejected")) or
-      (.type == "auth_status" and (.isAuthenticating | type == "boolean"));
-    [inputs] as $stream
-    | [$stream[] | objects] as $ev
+      if .type == "rate_limit_event" then
+        (.rate_limit_info | type == "object" and (.status | type == "string"))
+        and (envelope | del(.rate_limit_info) == {})
+      elif .type == "auth_status" then
+        (.isAuthenticating | type == "boolean") and (.output == null or .output == [])
+        and (envelope | del(.isAuthenticating, .output) == {})
+      elif .type == "system" and .subtype == "api_retry" then
+        ([.attempt, .max_retries, .retry_delay_ms] | all(.[]; type == "number" and . >= 0))
+        and (.error_status == null or (.error_status | type == "number"))
+        and (.error | status_token)
+        and (envelope | del(.attempt, .max_retries, .retry_delay_ms, .error_status, .error) == {})
+      elif .type == "system" and .subtype == "session_state_changed" then
+        session_state and (.state == "idle" or .state == "running")
+      elif .type == "system" and .subtype == "init" then
+        # Init is the CLI configuration snapshot. Work and message events have
+        # their own types and must never pass through the generic status case.
+        (has("message") or has("content") or has("text") or has("event") or has("output") or
+          has("tool_use_id") or has("parent_tool_use_id") or has("result") | not)
+      else
+        (.type | status_token) and
+        (.type == "system" or (.type | test("(^|_)status($|_)")) or .status != null or .state != null) and
+        ([.type, .subtype] | all(.[]; . == null or
+          (status_token and
+            (test("tool|hook|task|agent|command|file|thinking|stream|output|compact|assistant|user|result"; "i") | not)))) and
+        ([.status, .state, .permissionMode, .uuid, .session_id] | all(.[]; . == null or status_token)) and
+        .status != "compacting" and (envelope | del(.status, .state, .permissionMode) == {})
+      end;
+    def terminal_rejection:
+      type == "object" and .type == "result" and .is_error == true and
+      (.subtype == null or .subtype == "success" or .subtype == "error_during_execution") and
+      (.terminal_reason | . == null or . == "completed" or . == "api_error") and
+      .interrupted_by_shutdown != true and .stopped_by_permission_check != true and
+      (.stop_reason | rejection_stop) and
+      (.result == null or (.result | type == "string")) and
+      (.errors == null or .errors == [] or .errors == [terminal_text]) and
+      (.usage | zero_output) and no_server_tools and
+      (.modelUsage == null or (.modelUsage | all(.[]; .outputTokens | zero_count))) and
+      (.num_turns == null or .num_turns == 0 or .num_turns == 1) and
+      (.permission_denials == null or .permission_denials == []) and
+      .structured_output == null and .deferred_tool_use == null and .local_command == null and
+      .message == null and .content == null;
+    def retry_reason($stream):
+      [$stream | to_entries[] | select(.value | type == "object" and .type == "result")] as $results
+      | $results[0].value as $end
+      | if ($results | length == 1) and ($end | terminal_rejection) and
+           (any($stream[] | .. | objects; .type == "tool_use" or .type == "tool_result" or
+             .type == "server_tool_use") | not) then
+          $results[0].key as $index
+          | $stream[:$index] as $before
+          | ($end | terminal_text) as $text
+          | ([$before[] | objects | select(.type == "rate_limit_event") |
+              .rate_limit_info | objects | .status] | last == "rejected") as $rate_rejected
+          | if all($before[]; type == "object" and (status_only or assistant_rejection($text; $rate_rejected))) and
+               all($stream[$index + 1:][]; type == "object" and session_state and .state == "idle") then
+              ($text | rejection) //
+              (if $end.api_error == "usage_limit_reached" or ($rate_rejected and $text == null) or
+                  any($before[]; matching_quota_error($text; $rate_rejected))
+               then "quota" else null end)
+            else null end
+        else null end;
+    def event_label($allowed):
+      . as $label
+      | if type != "string" then null
+        elif ($allowed | index($label)) != null then $label
+        else "unknown" end;
+    def summary:
+      if type != "object" then {type: "invalid"} else
+        {type: (.type | event_label(["system", "assistant", "user", "result", "rate_limit_event",
+           "auth_status", "stream_event", "tool_progress", "tool_use_summary"])),
+         subtype: (.subtype | event_label(["init", "api_retry", "session_state_changed", "status",
+           "task_started", "task_progress", "task_notification", "hook_started", "hook_progress", "hook_response",
+           "success", "error_during_execution", "error_max_turns", "error_max_budget_usd",
+           "error_max_structured_output_retries"])),
+         is_error: (.is_error | if type == "boolean" then . else null end),
+         api_error: (.api_error | event_label(["usage_limit_reached"])),
+         terminal_reason: (.terminal_reason | event_label(["completed", "api_error", "aborted_tools",
+           "hook_stopped", "stop_hook_prevented", "aborted_streaming"])),
+         tool_use_blocks: ([.. | objects | select(.type == "tool_use")] | length),
+         assistant_text_blocks: (if .type == "assistant" then
+           ([.message? | objects | .content? | arrays | .[] | objects | select(.type == "text")] | length)
+           else 0 end)}
+        + (if .type == "rate_limit_event" then
+             {rate_limit_info: ((.rate_limit_info | objects // {}) |
+               {status: (.status | event_label(["allowed", "allowed_warning", "rejected"])),
+                resetsAt: (.resetsAt | numbers // null)}
+               | with_entries(select(.value != null)))}
+           elif .type == "result" then {rejection: (terminal_text | rejection),
+             server_tool_activity: (try (no_server_tools | not) catch null)}
+           else {} end)
+        | with_entries(select(.value != null))
+      end;
+    def reply($stream; $ordered):
+    [$stream[] | objects] as $ev
     | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
-        | .message.content[]? | select(.type == "text") | .text | select(. != "")]) as $texts
-    | [$ev[] | select(.type == "result" or (has("type") | not))] | last | objects
-    | {session_id, text: .result, error: (if .is_error then (.result // .subtype) else null end),
+        | .message? | objects | .content? | arrays | .[] | objects | select(.type == "text") | .text | select(. != "")]) as $texts
+    | ([$ev[] | select(.type == "result" or (has("type") | not))] | last) as $result
+    | if $result == null then null else
+      $result
+    | {session_id, text: .result, error: (if .is_error then (terminal_text // .subtype // "Provider error") else null end),
       metrics: {
         model: (if (.modelUsage | type) == "object" then
                   (.modelUsage | to_entries | max_by(.value.costUSD // 0) | .key?) else null end),
@@ -266,24 +417,22 @@ claude_chat_json() {
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}
     | if $ENV.RA_REPLY_TEXTS == "1" then . + {texts: $texts} else . end
-    | if (.error // "" | test("hit your .*limit|usage limit reached"; "i")) then
-        . + {limited: true, resets: ([.error | capture("resets? (?<r>.+?)\\.?$"; "i") | .r] | first)}
+    | if (.error // "" | (rejection == "quota" or test("hit your .*limit|usage limit reached"; "i"))) then
+        . + {limited: true, resets: ([.error | capture("resets? (?<r>[^·]+?)\\.? *(?:·|$)"; "i") | .r] | first)}
       else . end
-    | if $ENV.RA_ORDERED_ROUTE == "1" and
-         all($stream[:-1][]; type == "object" and (status_only or assistant_rejection)) and
-         ($stream[-1] | type == "object" and .type == "result" and .is_error == true and
-           (.permission_denials // [] | . == []) and
-           (.subtype == null or .subtype == "success" or .subtype == "error_during_execution"))
-      then
-        ($stream[-1] | .result //
-          (if .subtype == "error_during_execution" and (.errors | type == "array" and length == 1)
-           then .errors[0] else null end) | rejection) as $reason
-        | if $reason == "quota" then . + {safe_retry: "quota", limited: true}
+    | if $ordered then
+        (try retry_reason($stream) catch null) as $reason
+        | if $reason == "quota" then . + {safe_retry: "quota", limited: true, error: (.error // "Usage limit reached")}
           elif $ENV.RA_UNATTENDED_ROUTE != "1" then .
           elif $reason == "auth" then
             . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
           elif $reason == "capacity" then
             . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
           else . end
-      else . end'
+      else . end
+    end;
+    if $ENV.RA_ORDERED_ROUTE == "1" then
+      [inputs | select(test("\\S")) | (try fromjson catch null)] as $stream
+      | {reply: reply($stream; true), events: [$stream[] | summary]}
+    else reply([inputs]; false) | objects end'
 }
