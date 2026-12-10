@@ -533,7 +533,10 @@ class RulesTextTest(unittest.TestCase):
         self.assertIn("Self-review before handoff", dev)
         self.assertIn("each fix turn", dev)
         self.assertIn("Skip this in sync turns and check fix turns", dev)
-        self.assertIn("the self-review\n  line", dev)  # the Validation section reports it
+        flat = " ".join(dev.split())
+        self.assertIn("the self-review line", flat)  # the Validation section reports it
+        self.assertIn("rerun the targeted tests for what you changed", flat)  # the full check is the runner's
+        self.assertIn("(`git grep -n`, `grep -rn`, or `rg -n` if available;", flat)  # Codex's sandbox has no rg
 
     def test_placeholders_are_filled(self):
         dev = dev_jobs.load_rules(dev_jobs.DEV_RULES_FILE, branch="agent/x-abcdef", repo="o/r")
