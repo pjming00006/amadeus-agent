@@ -32,9 +32,10 @@ flowchart LR
 - A regular `~/.claude/CLAUDE.md` is moved to `~/agent-memory/INSTRUCTIONS.md`; `~/.claude/CLAUDE.md` and
   `~/.codex/AGENTS.md` become symlinks to it. agentctl only moves and links it, never writes its contents. A
   differing file already at a link path is left alone and logged.
-- Full Codex and DeepSeek prompts include `lib/prompts/agent-memory.md` and the current `MEMORY.md`
-  on interactive startup and in chat, scheduled, and writable dev turns. Read-only reviews and the
-  lean profile point to `MEMORY.md` on disk for the name entry. Claude uses its native memory.
+- When shared memory is enabled, full Codex and DeepSeek prompts include `lib/prompts/agent-memory.md`
+  and the current `MEMORY.md` on interactive startup and in chat, scheduled, and writable dev turns.
+  Read-only reviews and the lean profile point to `MEMORY.md` on disk for the name entry. Claude uses
+  its native memory.
   Codex adds `--add-dir ~/agent-memory` for headless turns using `workspace-write`.
 - **Boundary:** memory is the owner's preferences and working context (how they like agents to work,
   corrections, standing decisions, ongoing projects with agents, pointers). Diaries, learning and reading
