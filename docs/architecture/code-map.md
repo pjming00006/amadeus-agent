@@ -106,7 +106,8 @@ host/providers/openai_text/completions.py  stateless text inference for the Slac
 host/systemd/remote-agent-slack.service   opt-in always-on Slack service and private state
 host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
 host/lib/chat/__init__.py        Telegram bridge package
-host/lib/chat/telegram_api.py   outbound Telegram Bot API client for the bridge, dev jobs and tg-send
+host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
+host/lib/chat/owner_notice.py   host owner notices, files and pins through logical chat destinations
 host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
 host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces
@@ -142,7 +143,6 @@ host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (
 host/lib/chat/overview.py        the pinned overview in the owner's private chat (/overview on|off): waiting approvals
                             (activity log, no sudo), PR cards, dev jobs, tasks due; edited on change (tick), debounced
 host/lib/chat/group_cards.py     owner-authorized group conversation pins: lifecycle, menus and scoped quota cache
-host/lib/chat/pinned_card.py     silent Telegram send/pin and tracked unpin operations shared with overview.py
 host/lib/chat/todos.py           the owner's fired to-dos (agent-tasks create --todo): one occurrence per (task, due) in
                             todos.json until cleared, card text, Clear button; written only by group_cards' worker
 host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last

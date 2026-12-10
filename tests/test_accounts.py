@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import LIB, ROOT, FakeTelegram
 
@@ -734,7 +735,7 @@ class DevJobAccountTest(TempHome):
                     with mock.patch.dict(os.environ, env):
                         self.assertTrue(self.real_logged_in("local", "main"))
                         tg = FakeTelegram()
-                        tb.email_relay.run_routes_status(tg, {"chat_id": 42}, agents=["local", "codex"])
+                        tb.email_relay.run_routes_status(notice_sender(tg), {"chat_id": 42}, agents=["local", "codex"])
                         job, _ = self.start_plain()
                         selected = self.launch(job)
                     readiness = "ready" if expected == "local" else "⚠️ login or gateway isn't ready"

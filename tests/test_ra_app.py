@@ -25,6 +25,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import ROOT, load_tool
 
@@ -1586,13 +1587,13 @@ class LambdaTest(unittest.TestCase):
 class BridgeTest(unittest.TestCase):
     def test_runs_ra_app(self):
         calls, sent = [], []
-        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
+        tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append(text))
 
         def runner(argv, input, capture_output, timeout, env):
             calls.append((argv, json.loads(input), timeout))
             return types.SimpleNamespace(returncode=3, stdout=b'{"text": "not done", "notified": false}', stderr=b"")
 
-        email_relay.run_app_approval(tg, {"chat_id": 7, "app_approval": {"id": "x"}}, runner)
+        email_relay.run_app_approval(notice_sender(tg), {"chat_id": 7, "app_approval": {"id": "x"}}, runner)
         self.assertEqual(calls, [(["sudo", "-n", "/usr/local/bin/ra-app", "--approval"], {"id": "x"}, 3600)])
         self.assertEqual(sent, ["not done"])
         self.assertTrue(email_relay.wanted({"app_approval": {}}))

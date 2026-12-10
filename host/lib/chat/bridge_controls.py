@@ -47,6 +47,7 @@ import named_profiles
 import accounts  # same directory
 import host_config
 from chat.settings_barrier import current_change, unchanged
+from chat import owner_notice
 from chat import capability_card
 from chat import chat_decisions
 from chat import chat_idle
@@ -105,8 +106,8 @@ class Controls:
         dest = chat_selection.current(chat, self.tb.default_agent())
         label = dest.label if dest else chat_selection.profile_id(chat, self.tb.default_agent())
         try:
-            self.tg.send(body["chat_id"], notice(unchanged(label)),
-                         reply_to=body.get("message_id"))
+            self.notices.send_text(owner_notice.Origin(body["chat_id"]), notice(unchanged(label)),
+                                   reply_to=body.get("message_id"))
         except Exception as e:  # noqa: BLE001
             log(f"couldn't send settings result: {type(e).__name__}")
 
@@ -116,7 +117,7 @@ class Controls:
 
     def setting_reply(self, chat_id, text, outcome="ok", reason=None):
         if self.setting_result(outcome, reason):
-            self.tg.send(chat_id, text)
+            self.notices.send_text(owner_notice.Origin(chat_id), text)
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -139,8 +140,9 @@ class Controls:
             with self.cond:
                 self.cond.wait_for(lambda: not self.settings_barrier.blocked(str(chat_id), sent))
             chat = self.chat_copy(chat_id)
-            delivered = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()),
-                                     buttons=[(BUTTON["capabilities"], "chat:capabilities")])
+            delivered = self.notices.send_text(owner_notice.Origin(chat_id),
+                                               self.tb.agent_report(chat, self.tb.chat_agents()),
+                                               buttons=[(BUTTON["capabilities"], "chat:capabilities")]).ids
             return ("ok", None) if delivered else ("error", "send_failed")
 
         threading.Thread(target=self.control, args=(body, "agent", run), daemon=True).start()
@@ -151,18 +153,18 @@ class Controls:
         cfg = host_config.load()
         dest = chat_selection.current(chat, self.tb.default_agent())
         if dest is None:
-            self.tg.send(chat_id, notice("⚠️ Profile unavailable"))
+            self.notices.send_text(owner_notice.Origin(chat_id), notice("⚠️ Profile unavailable"))
             tracing.write_action("bridge", "bridge.capabilities", "refused", "profile_unavailable", body["trace_id"])
             return
         report = named_profiles.report(dest, cfg)
-        sent = self.tg.send(chat_id, capability_card.render(report, dest.label))
+        sent = self.notices.send_text(owner_notice.Origin(chat_id), capability_card.render(report, dest.label)).ids
         tracing.write_action("bridge", "bridge.capabilities", "ok" if sent else "error",
                              None if sent else "send_failed", body["trace_id"],
                              destination=report.destination.id)
 
     def answer(self, chat_id, name, fn, *args):
         try:
-            self.tg.send(chat_id, fn(*args))
+            self.notices.send_text(owner_notice.Origin(chat_id), fn(*args))
         except Exception as e:  # noqa: BLE001
             log(f"error answering {name}: {e!r}")
 
@@ -182,14 +184,15 @@ class Controls:
             cards = getattr(self, "group_cards", None)
             if not cards:
                 self.delete(receipt)
-                return self.tg.send(body["chat_id"], notice("❌ Conversation card unavailable"))
+                return self.notices.send_text(owner_notice.Origin(body["chat_id"]),
+                                              notice("❌ Conversation card unavailable")).ids
             cards.submit("command", body, receipt)
             return
         if how == "overview" and (str(body.get("chat_id")) != str(self.owner)
                                   or str(body.get("user_id")) != str(self.owner)):
             self.delete(receipt)
             tracing.write_action("bridge", "overview.set", "refused", "not_owner_chat", tracing.new_trace_id())
-            return self.tg.send(body["chat_id"], notice("⛔ Owner only"))
+            return self.notices.send_text(owner_notice.Origin(body["chat_id"]), notice("⛔ Owner only")).ids
         if how == "slow" and group_cards.group_id(body.get("chat_id")) and getattr(self, "group_cards", None):
             self.group_cards.submit("usage", body, receipt)
             return
@@ -197,7 +200,7 @@ class Controls:
             self.delete(receipt)
             tracing.write_action("bridge", "mailchat.command", "refused", "not_owner",
                                  trace_id=tracing.new_trace_id())
-            return self.tg.send(body["chat_id"], notice("⛔ Owner only"))
+            return self.notices.send_text(owner_notice.Origin(body["chat_id"]), notice("⛔ Owner only")).ids
         if how in ("new", "here"):  # may queue a turn: keep the SQS message until it runs
             body = dict(body, trace_id=tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id())
             result = self.control(body, name, getattr(self, f"cmd_{how}"), body, text, mid, receipt, sent)
@@ -209,7 +212,7 @@ class Controls:
             return result
         self.delete(receipt)
         if how is None:
-            self.tg.send(body["chat_id"], self.tb.UNKNOWN)
+            self.notices.send_text(owner_notice.Origin(body["chat_id"]), self.tb.UNKNOWN)
             return
         if how == "mailchat":
             return self.cmd_mailchat(body["chat_id"], text, mail_order(body))
@@ -226,13 +229,13 @@ class Controls:
         from chat import mail_turns
 
         def run():
-            return mail_turns.command(self.tg, self.owner, chat_id, text, order)
+            return mail_turns.command(self.notices, self.owner, chat_id, text, order)
 
         threading.Thread(target=self.answer, args=(chat_id, "/mailchat", run), daemon=True).start()
 
     def cmd_devchat(self, chat_id, text):  # the owner's (Bridge.command checked the user); getChat: own thread
         def run():
-            name = chat_titles.title_of(chat_id, tg=self.tg) if str(chat_id).startswith("-") else None
+            name = chat_titles.title_of(chat_id, notices=self.notices) if str(chat_id).startswith("-") else None
             return dev_chat.command(chat_id, text, name)
         threading.Thread(target=self.answer, args=(chat_id, "/devchat", run), daemon=True).start()
 
@@ -247,7 +250,7 @@ class Controls:
             card = dev_job_gates.release_card(parts[1])
             if card:
                 message, buttons = card
-                self.tg.send(chat_id, message, buttons=buttons, silent=True)
+                self.notices.send_text(owner_notice.Origin(chat_id), message, buttons=buttons, silent=True)
 
     def cmd_stopjob(self, chat_id, text):
         outcome = ("error", "missing_outcome")
@@ -256,7 +259,7 @@ class Controls:
             nonlocal outcome
             outcome = status, reason
 
-        self.tg.send(chat_id, self.tb.job_command(text, on_outcome=record))
+        self.notices.send_text(owner_notice.Origin(chat_id), self.tb.job_command(text, on_outcome=record))
         return outcome
 
     def cmd_slow(self, chat_id, text):
@@ -277,8 +280,8 @@ class Controls:
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
 
     def cmd_where(self, chat_id, text):
-        sent = self.tg.send(chat_id, conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE,
-                                                                self.tb.default_agent()))
+        report = conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE, self.tb.default_agent())
+        sent = self.notices.send_text(owner_notice.Origin(chat_id), report).ids
         return ("ok", None) if sent else ("error", "send_failed")
 
     def cmd_chats(self, chat_id, text):
@@ -291,7 +294,7 @@ class Controls:
                                                            self.tb.default_agent())
                 if chat is not None:
                     self.tb.save_state(self.state)
-            sent = self.tg.send(chat_id, text, buttons=buttons)
+            sent = self.notices.send_text(owner_notice.Origin(chat_id), text, buttons=buttons).ids
             return ("ok", None) if sent else ("error", "send_failed")
         with self.lock:
             chat = self.state.get(str(chat_id)) or {}
@@ -359,15 +362,16 @@ class Controls:
                 self.tb.save_state(self.state)
                 where = conversations.title(conversations.current(chat))
             log(f"chat {key}: /here kept a quote for the next message")
-            self.tg.send(body["chat_id"], notice("📎 Quote kept", ("Conversation", conversations.quoted(where)),
-                                                 "Your next message here gets it as context."))
+            reply = notice("📎 Quote kept", ("Conversation", conversations.quoted(where)),
+                           "Your next message here gets it as context.")
+            self.notices.send_text(owner_notice.Origin(body["chat_id"]), reply)
             return "ok", "quote_kept"
         if not rest:
             self.delete(receipt)
-            self.tg.send(body["chat_id"], notice("ℹ️ /here", "Usage: reply to a message with /here [text]",
-                                                 "Answers in the current conversation (the quote as context), "
-                                                 "never switches. Without text, the quote goes with your next "
-                                                 "message."))
+            reply = notice("ℹ️ /here", "Usage: reply to a message with /here [text]",
+                           "Answers in the current conversation (the quote as context), "
+                           "never switches. Without text, the quote goes with your next message.")
+            self.notices.send_text(owner_notice.Origin(body["chat_id"]), reply)
             return "noop", "usage"
         self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True, queued_here=True))
 
@@ -472,7 +476,7 @@ class Controls:
             f"{', stopped a turn' if stopped else ''}"
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         if confirm:
-            self.tg.send(chat_id, reply)
+            self.notices.send_text(owner_notice.Origin(chat_id), reply)
         return "ok", None
 
     def init_ci(self, bucket=None, path=None):
@@ -518,7 +522,7 @@ class Controls:
             return chat_reactions.receive(self, body, self.tb.save_state)
         if chat_decisions.PUSH_KEY in body:
             return chat_decisions.receive(self, body)
-        pr_sync.request_rescan(body.get("repo"), self.tg, getattr(self, "owner", None), body.get("trace_id"))
+        pr_sync.request_rescan(body.get("repo"), self.notices, getattr(self, "owner", None), body.get("trace_id"))
 
     # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----
 
@@ -568,7 +572,7 @@ class Controls:
                                                        str(body.get("token") or ""), body["chat_id"]),
                              daemon=True).start()
         elif body.get("command") == "sync_ignore":  # the Lambda already said "Ignored": no reply
-            threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.tg, getattr(self, "owner", None)),
+            threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.notices, getattr(self, "owner", None)),
                              daemon=True).start()
         else:
             return self.control(body, action, self.tap_idle_new, body, mid, sent)
@@ -675,7 +679,7 @@ class Controls:
             return "error", "timeout"
         summary, reason = "", "provider_error"
         try:
-            resumed, reply, limit = run_with_typing(tb.run_agent, self.tg, agent, session, SUMMARY_PROMPT.read_text(),
+            resumed, reply, limit = run_with_typing(tb.run_agent, self.notices, agent, session, SUMMARY_PROMPT.read_text(),
                                                    body, turn, account=launch_account, trace=trace, model=model,
                                                    **options)
             if limit is not None:
@@ -731,9 +735,9 @@ class Controls:
             if due or stale:
                 self.tb.save_state(self.state)
         for key, mid in stale:  # an out-of-date notice on a reply: its button goes (the idle line stays)
-            self.tg.edit_buttons(chat_ref(key), mid)
+            self.notices.edit_buttons(owner_notice.Origin(chat_ref(key)), mid)
         for key, info, target, token in due:
-            chat_idle.show(self.tg, self.state, key, self.lock, self.tb.save_state, chat_ref(key), info, target,
+            chat_idle.show(self.notices, self.state, key, self.lock, self.tb.save_state, chat_ref(key), info, target,
                            token, tracing.new_trace_id())
 
 

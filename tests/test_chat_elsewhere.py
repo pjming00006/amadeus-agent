@@ -22,6 +22,7 @@ import types
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support  # noqa: F401
 from test_chat_decisions import GROUP, OWNER, Base
 from chat import chat_decisions as cd  # noqa: E402
@@ -77,7 +78,7 @@ class DigestTest(unittest.TestCase):
         chat_titles.STATE.write_text(json.dumps({GROUP: {"title": 'Remi"nders]', "checked": T0, "seen": T0}}))
         self.addCleanup(chat_titles.STATE.unlink)
         tg = mock.Mock()
-        chat_titles.set_client(tg)
+        chat_titles.set_client(notice_sender(tg))
         self.addCleanup(chat_titles.set_client, None)
         self.assertEqual(ce.where({"chat": GROUP}, OWNER), ' in group (untrusted title) "Reminders"')
         self.assertEqual(ce.where({"chat": "-100555"}, OWNER), " in a group")

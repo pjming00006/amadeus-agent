@@ -515,6 +515,12 @@ def write_provider(ra_root, name, body=""):
     return path
 
 
+def notice_sender(client):
+    from chat.owner_notice import TelegramNotices
+
+    return TelegramNotices(client) if client is not None else None
+
+
 class FakeTelegram:
     """telegram_api.Telegram: every send() recorded in .sent as a dict of its arguments. With ids=True it
     answers with message ids like the real one (.parts per send: a split reply), so the bridge indexes its

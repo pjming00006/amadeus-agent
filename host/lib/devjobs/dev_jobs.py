@@ -66,7 +66,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import cli_guard
-from chat import dev_chat
+from chat import dev_chat, owner_notice
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
@@ -792,7 +792,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
 
 # The worker loop (threads, scheduling, restart after a deploy): lib/devjobs/dev_job_worker.py.
 spawn, main = dev_job_worker.spawn, dev_job_worker.main
-telegram, code_hash = dev_job_worker.telegram, dev_job_worker.code_hash
+notice_channel, code_hash = owner_notice.worker_channel, dev_job_worker.code_hash
 
 
 if __name__ == "__main__":

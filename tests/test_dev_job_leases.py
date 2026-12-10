@@ -21,6 +21,7 @@ import threading
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 
 support.stub_boto3()
@@ -380,7 +381,8 @@ class WorkerTest(JobsDirTest):
 
         self.finish = finish
         code = mock.Mock(side_effect=lambda: next(hashes, "same"))
-        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram", lambda: (tg, 42 if tg else None)), \
+        with mock.patch.object(dev_jobs, "spawn", spawn), \
+                mock.patch.object(dev_jobs, "notice_channel", lambda: (notice_sender(tg), 42 if tg else None)), \
                 mock.patch.object(dev_jobs, "code_hash", code), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
                 mock.patch("devjobs.dev_job_worker.turn_record.migrate_job", return_value=None), \
@@ -529,7 +531,7 @@ class PRGateTest(JobsDirTest):
         review = {"summary": "Findings remain.", "findings": []}
         with mock.patch.object(dev_jobs.Runner, "run", return_value=("changes", review)), \
                 mock.patch.object(dev_jobs, "remove_checkouts"), mock.patch.object(dev_jobs.dev_chat, "send") as send:
-            dev_jobs.run_job(holder, tg, 42)
+            dev_jobs.run_job(holder, notice_sender(tg), 42)
         self.assertEqual(send.call_args.kwargs["buttons"], [("Release", f"joblease:lease:{jid}")])
         return dev_jobs.load_job(jid)
 
@@ -587,7 +589,7 @@ class PRGateTest(JobsDirTest):
         gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
         with mock.patch.object(pr_sync, "_scan", return_value=(None, {}, {})), \
                 mock.patch.object(pr_sync.pr_validate, "request"):
-            pr_sync.scan("ra", support.FakeTelegram(), 42, gh=gh, trigger="start")
+            pr_sync.scan("ra", notice_sender(support.FakeTelegram()), 42, gh=gh, trigger="start")
         self.assertEqual(gh.unmerged_closure_windows.call_args_list, [mock.call(193), mock.call(194)])
         self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), ("ra", 193)), "open")
         self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load()), [newer_hold])

@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 import support
-from support import FakeTelegram
+from support import notice_sender, FakeTelegram
 
 support.stub_boto3()
 from chat import gpu_idle_notice as gin  # noqa: E402
@@ -23,6 +23,10 @@ T0 = 1_800_000_000.0
 class Bridge:
     def __init__(self, owner="42"):
         self.owner, self.tg = owner, FakeTelegram()
+
+    @property
+    def notices(self):
+        return notice_sender(self.tg)
 
 
 class GpuIdleNoticeTest(unittest.TestCase):

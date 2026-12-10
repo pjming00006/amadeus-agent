@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 
+from chat import owner_notice
 from chat.telegram_format import notice
 from tracing import tracing
 from host_config import log  # noqa: F401  (same directory)
@@ -52,7 +53,7 @@ def stderr_tail(p, chars):
     return p.stderr.decode("utf-8", "replace").strip()[-chars:] or f"exit {p.returncode}"
 
 
-def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
+def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
                        failed="❌ Email approval failed", flag="--approval", timeout=300, *, complete=None):
     """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
     owner if the tool couldn't, or what it reports when it doesn't notify them itself."""
@@ -89,7 +90,7 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         send_result = not complete or complete(outcome, None if outcome == "ok" else "tool_exit")
         if result.get("ok") and body.get("keep_approval") and chat_id and body.get("message_id"):
             try:
-                tg.edit_buttons(chat_id, body["message_id"])
+                notices.edit_buttons(owner_notice.Origin(chat_id), body["message_id"])
             except Exception as e:  # noqa: BLE001
                 log(f"{key}: could not remove approval buttons ({e.__class__.__name__})")
         if not send_result:
@@ -112,7 +113,7 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
         try:
-            ids = tg.send(chat_id, text)
+            ids = notices.send_text(owner_notice.Origin(chat_id), text).ids
         except Exception:
             record("bridge.approval_notice", "error", "send_failed", via="bridge")
             raise
@@ -121,7 +122,7 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         record("bridge.approval_notice", "refused", "no_chat")
 
 
-def run_sendas_status(tg, body, runner=subprocess.run):
+def run_sendas_status(notices, body, runner=subprocess.run):
     """/sendas: report who external mail is From now (read-only; the buttons are on the Lambda's message)."""
     chat_id = body.get("chat_id")
     try:
@@ -132,30 +133,30 @@ def run_sendas_status(tg, body, runner=subprocess.run):
     except Exception as e:  # noqa: BLE001
         text = f"❌ Couldn't read the sender setting\nReason: {e}"
     if chat_id:
-        tg.send(chat_id, text)
+        notices.send_text(owner_notice.Origin(chat_id), text)
 
 
-def run_drive_approval(tg, body, runner=subprocess.run):
+def run_drive_approval(notices, body, runner=subprocess.run):
     """Pass a signed Drive share approval to root-run ra-drive."""
-    run_email_approval(tg, body, runner, RA_DRIVE, "drive_approval", "❌ Drive share approval failed")
+    run_email_approval(notices, body, runner, RA_DRIVE, "drive_approval", "❌ Drive share approval failed")
 
 
-def run_app_approval(tg, body, runner=subprocess.run):
+def run_app_approval(notices, body, runner=subprocess.run):
     """Pass a signed app request approval to root-run ra-app (venv build / apply can take a while)."""
-    run_email_approval(tg, body, runner, RA_APP, "app_approval", "❌ App request failed", timeout=3600)
+    run_email_approval(notices, body, runner, RA_APP, "app_approval", "❌ App request failed", timeout=3600)
 
 
-def run_calendar_approval(tg, body, runner=subprocess.run):
+def run_calendar_approval(notices, body, runner=subprocess.run):
     """Pass a signed Google Calendar change approval to root-run ra-calendar."""
-    run_email_approval(tg, body, runner, RA_CALENDAR, "calendar_approval", "❌ Calendar approval failed")
+    run_email_approval(notices, body, runner, RA_CALENDAR, "calendar_approval", "❌ Calendar approval failed")
 
 
-def run_homeline_approval(tg, body, runner=subprocess.run):
+def run_homeline_approval(notices, body, runner=subprocess.run):
     """Pass a signed /homeline on|off or home-line page approval to root-run ra-homeline."""
-    run_email_approval(tg, body, runner, RA_HOMELINE, "homeline_approval", "❌ Home line change failed")
+    run_email_approval(notices, body, runner, RA_HOMELINE, "homeline_approval", "❌ Home line change failed")
 
 
-def run_homeline_status(tg, body, runner=subprocess.run):
+def run_homeline_status(notices, body, runner=subprocess.run):
     """/homeline status or /laptop status ("laptop": true): what root-run ra-homeline reports (read-only)."""
     chat_id = body.get("chat_id")
     title, name, flag = (("💻 Laptop browser", "the laptop browser", "--laptop-status") if body.get("laptop") is True
@@ -168,15 +169,15 @@ def run_homeline_status(tg, body, runner=subprocess.run):
     except Exception as e:  # noqa: BLE001
         text = f"❌ Couldn't read {name}\nReason: {e}"
     if chat_id:
-        tg.send(chat_id, text)
+        notices.send_text(owner_notice.Origin(chat_id), text)
 
 
-def run_routes_approval(tg, body, runner=subprocess.run, *, complete=None):
+def run_routes_approval(notices, body, runner=subprocess.run, *, complete=None):
     """Pass a signed /routes set|reset or a routing proposal's tap to root-run ra-routes."""
-    run_email_approval(tg, body, runner, RA_ROUTES, "routes_approval", "❌ Routing not changed", complete=complete)
+    run_email_approval(notices, body, runner, RA_ROUTES, "routes_approval", "❌ Routing not changed", complete=complete)
 
 
-def run_routes_status(tg, body, agents=None):
+def run_routes_status(notices, body, agents=None):
     """/routes: the rules from root's file and whether each can run now (read-only)."""
     import job_routes  # host/lib
     import named_profiles
@@ -208,10 +209,10 @@ def run_routes_status(tg, body, agents=None):
         text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)
     if body.get("chat_id"):
-        tg.send(body["chat_id"], text)
+        notices.send_text(owner_notice.Origin(body["chat_id"]), text)
 
 
-def run_profiles_status(tg, body):
+def run_profiles_status(notices, body):
     from chat import chat_selection
     from ra_common import Failed
 
@@ -224,31 +225,32 @@ def run_profiles_status(tg, body):
     except Failed:
         text = notice("⚠️ Profile catalog unavailable")
         outcome, reason = "error", "catalog_unreadable"
-    sent = tg.send(body["chat_id"], text)
+    sent = notices.send_text(owner_notice.Origin(body["chat_id"]), text).ids
     tracing.write_action("bridge", "route.profiles_status", outcome if sent else "error",
                          reason if sent else "send_failed", trace_id)
 
 
-def run_task_list(tg, body):
+def run_task_list(notices, body):
     from named_profiles import task_list_catalog
     from ra_common.destinations import task_list_text
 
     trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
     task_list = body["task_list"]
     catalog = task_list_catalog()
-    sent = tg.send(body["chat_id"], task_list_text(task_list["heading"], task_list["cards"], catalog))
+    text = task_list_text(task_list["heading"], task_list["cards"], catalog)
+    sent = notices.send_text(owner_notice.Origin(body["chat_id"]), text).ids
     tracing.write_action("bridge", "bridge.tasks_list", "ok" if sent else "error",
                          None if sent else "send_failed", trace_id, catalog_available=catalog is not None)
 
 
-def run_repo_created(tg, body, runner=subprocess.run):
+def run_repo_created(notices, body, runner=subprocess.run):
     """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
-    run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
+    run_email_approval(notices, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
 
 
-def run_idle_approval(tg, body, runner=subprocess.run):
+def run_idle_approval(notices, body, runner=subprocess.run):
     """Pass the owner's signed /idle change to root-run ra-idle."""
-    run_email_approval(tg, body, runner, RA_IDLE, "idle_approval", "❌ Idle settings not changed")
+    run_email_approval(notices, body, runner, RA_IDLE, "idle_approval", "❌ Idle settings not changed")
 
 
 def changes_routing(body):
@@ -268,10 +270,10 @@ def wanted(body):
                                        or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
 
 
-def relay(tg, body):
+def relay(notices, body):
     """The bridge's entry point (in a thread): a signed approval / tap, or a /sendas status request."""
     if "peer_approval" in body:
-        run_email_approval(tg, body, tool=RA_MAIL, key="peer_approval", failed="❌ Mail change failed")
+        run_email_approval(notices, body, tool=RA_MAIL, key="peer_approval", failed="❌ Mail change failed")
     elif body.get("peer_status"):
         try:
             p = subprocess.run(["sudo", "-n", RA_MAIL, "peers"], capture_output=True, timeout=60)
@@ -279,30 +281,30 @@ def relay(tg, body):
                 else notice("❌ Mail status unavailable")
         except (OSError, subprocess.TimeoutExpired):
             text = notice("❌ Mail status unavailable")
-        tg.send(body["chat_id"], text)
+        notices.send_text(owner_notice.Origin(body["chat_id"]), text)
     elif "email_approval" in body:
-        run_email_approval(tg, body)
+        run_email_approval(notices, body)
     elif "drive_approval" in body:
-        run_drive_approval(tg, body)
+        run_drive_approval(notices, body)
     elif "app_approval" in body:
-        run_app_approval(tg, body)
+        run_app_approval(notices, body)
     elif "calendar_approval" in body:
-        run_calendar_approval(tg, body)
+        run_calendar_approval(notices, body)
     elif "repo_created" in body:
-        run_repo_created(tg, body)
+        run_repo_created(notices, body)
     elif "homeline_approval" in body:
-        run_homeline_approval(tg, body)
+        run_homeline_approval(notices, body)
     elif body.get("homeline_status"):
-        run_homeline_status(tg, body)
+        run_homeline_status(notices, body)
     elif "routes_approval" in body:
-        run_routes_approval(tg, body)
+        run_routes_approval(notices, body)
     elif "idle_approval" in body:
-        run_idle_approval(tg, body)
+        run_idle_approval(notices, body)
     elif body.get("profiles_status"):
-        run_profiles_status(tg, body)
+        run_profiles_status(notices, body)
     elif body.get("routes_status"):
-        run_routes_status(tg, body)
+        run_routes_status(notices, body)
     elif body.get("task_list"):
-        run_task_list(tg, body)
+        run_task_list(notices, body)
     else:
-        run_sendas_status(tg, body)
+        run_sendas_status(notices, body)

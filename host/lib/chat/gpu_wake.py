@@ -24,7 +24,9 @@ to wake the box. Metadata only.
 import json
 import subprocess
 import time
+from functools import partial
 
+from chat import owner_notice
 from chat import telegram_files
 from chat.telegram_format import notice
 from tracing import tracing
@@ -89,13 +91,14 @@ def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
         "ra-gpu refused to start it (sudo ra-gpu status)" if code == 3 else "ra-gpu couldn't start it")
 
 
-def before_turn(ra_root, agent, tg, chat_id, trace_id, extra):
+def before_turn(ra_root, agent, notices, chat_id, trace_id, extra):
     """The bridge's hook before each provider_chat call: for an agent with FEATURE, ensure_ready() (the notice
-    goes to chat_id through tg) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
+    goes to chat_id through notices) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
     extra["RA_GPU_READY"] = None
     if not needs_gpu(ra_root, agent, extra.get("RA_MODEL")):
         return None
-    ready, why = ensure_ready((lambda text: tg.send(chat_id, text)) if tg is not None and chat_id else None, trace_id)
+    send = partial(notices.send_text, owner_notice.Origin(chat_id)) if notices is not None and chat_id else None
+    ready, why = ensure_ready(send, trace_id)
     if why:
         return unavailable(why)
     if ready:
