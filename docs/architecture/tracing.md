@@ -139,7 +139,8 @@ runner, PR sync/validate, the pre-push guard):
   `count`); `dev_job.retry` (the owner's Retry tap, its own trace id: `ok` with meta `job_id`, `new_job`,
   `continued`, or `refused` with a reason code), `dev_job.root_check` (a queued job root wouldn't run, the job's
   trace id: `refused`/`root_refused`, `error`/`root_unavailable`; meta `job_id`); `dev_job.check` (the runner's
-  repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
+  repo check after a sync, dev or fix turn, the job's trace id; meta `stage` `sync` / `dev` / `fix`, `round`,
+  `attempt`, `exit_code`, `duration_ms`: `ok`, `error` with reason `failed` / `timeout` /
   `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`), `dev_job.git_merge` (the merge the
   runner starts before a sync turn: `ok` with reason `resolved` (no agent turn needed) or `conflicts`, `error`/
   `not_started`; meta `conflicts`, `rerere`, `left` counts), `dev_job.timing` (terminal status, job id and
