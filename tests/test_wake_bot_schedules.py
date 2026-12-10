@@ -1,0 +1,258 @@
+"""The wake bot's schedule store port (schedule_store.py) and its EventBridge adapter (eventbridge_schedules.py):
+the stored shape and the create / update parameters must not change, because live schedules are never migrated.
+"""
+
+import json
+import os
+import types
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+from botocore.exceptions import ClientError
+
+import support
+
+import test_wake_bot_tasks as twt
+
+import activity  # noqa: E402
+import eventbridge_schedules  # noqa: E402
+import handler as h  # noqa: E402
+import schedule_store  # noqa: E402
+import tasks  # noqa: E402
+
+LA = twt.LA
+GROUP = "bot-tasks"
+ROLE = "arn:aws:iam::1:role/scheduler"
+LAMBDA = "arn:aws:lambda:us-west-2:1:function:bot"
+CREATED = datetime(2026, 11, 20, 17, 0, 0, 123000, tzinfo=timezone.utc)
+RETRY = {"MaximumRetryAttempts": 2, "MaximumEventAgeInSeconds": 3600}
+SAVED_INSTANCE = "32b4bf7ecc6afcfe46d484b8b139f417fde21309357e11e23c984900e1a20bd7"
+
+
+class RecordingScheduler(twt.FakeScheduler):
+    """FakeScheduler that keeps every write's parameters, in order."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.writes = []
+
+    def create_schedule(self, **kw):
+        self.writes.append(("create", kw))
+        super().create_schedule(**kw)
+
+    def update_schedule(self, **kw):
+        self.writes.append(("update", kw))
+        super().update_schedule(**kw)
+
+    def delete_schedule(self, **kw):
+        self.writes.append(("delete", kw))
+        super().delete_schedule(**kw)
+
+
+def live_schedule(task, expression, **fields):
+    """A GetSchedule answer for a schedule stored before the port existed."""
+    return {"ResponseMetadata": {"HTTPStatusCode": 200}, "Arn": f"arn:aws:scheduler:us-west-2:1:schedule/{task['id']}",
+            "Name": task["id"], "GroupName": GROUP, "ScheduleExpression": expression,
+            "ScheduleExpressionTimezone": "America/Los_Angeles", "FlexibleTimeWindow": {"Mode": "OFF"},
+            "State": "ENABLED", "Description": "d", "CreationDate": CREATED, "LastModificationDate": CREATED,
+            "Target": {"Arn": LAMBDA, "RoleArn": ROLE, "Input": json.dumps({"scheduled_task": task}),
+                       "RetryPolicy": RETRY}, **fields}
+
+
+def written(stored, **changes):
+    """UpdateSchedule parameters that send a stored schedule back with some fields changed."""
+    read_only = ("ResponseMetadata", "Arn", "CreationDate", "LastModificationDate")
+    return {k: v for k, v in stored.items() if k not in read_only} | changes
+
+
+class ScheduleStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.now = twt.NOW
+        self.sched = RecordingScheduler(lambda: self.now)
+        self.sent, self.queued = [], []
+        support.LAMBDA_ACTIVITY.clear()
+        for mod, k, v in (
+                (eventbridge_schedules, "sched", self.sched), (eventbridge_schedules, "GROUP", GROUP),
+                (eventbridge_schedules, "SCHEDULER_ROLE", ROLE), (h, "FUNCTION_ARN", LAMBDA),
+                (tasks, "TZ_NAME", "America/Los_Angeles"), (tasks, "now_utc", lambda: tasks.utc(self.now)),
+                (tasks, "owner_in", lambda chat_id: True), (tasks.pysecrets, "token_hex", lambda n: "ab" * n),
+                (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
+                (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
+                (h, "send_to_bridge", self.queued.append), (h, "ensure_running", lambda *a, **kw: None)):
+            self.enterContext(mock.patch.object(mod, k, v))
+        self.enterContext(mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "42"}))
+        eventbridge_schedules._migrated.clear()
+        self.addCleanup(eventbridge_schedules._migrated.clear)
+
+    def request(self, **req):
+        signed = support.signed_task({"chat_id": "42", "user_id": "42", **req}, None, self.now.timestamp())
+        out = tasks.handle_request(signed)
+        self.assertTrue(out["ok"], out)
+        return signed["nonce"]
+
+    def created(self):
+        (kind, params), = self.sched.writes
+        self.assertEqual(kind, "create")
+        return params
+
+    def expected(self, task, expression, state, description, **extra):
+        return {"Name": task["id"], "GroupName": GROUP, "ScheduleExpression": expression,
+                "ScheduleExpressionTimezone": "America/Los_Angeles", "FlexibleTimeWindow": {"Mode": "OFF"},
+                "State": state, "Description": description,
+                "Target": {"Arn": LAMBDA, "RoleArn": ROLE, "Input": json.dumps({"scheduled_task": task}),
+                           "RetryPolicy": RETRY}, **extra}
+
+    # --- parameters sent to EventBridge ---
+
+    def test_one_time_task_parameters(self):
+        nonce = self.request(action="create", prompt="Call mom", summary="Tomorrow 09:00", at="2026-11-25 09:00")
+        task = {"id": "tabab", "chat_id": 42, "user_id": "42", "profile_id": None, "prompt": "Call mom",
+                "summary": "Tomorrow 09:00", "nonce": nonce}
+        params = self.expected(task, "at(2026-11-25T09:00:00)", "DISABLED", "Tomorrow 09:00",
+                               ActionAfterCompletion="NONE")
+        self.assertEqual(self.created(), params)
+
+        self.sched.writes.clear()
+        schedule_store.update("tabab", enabled=True)
+        moved = dict(task, chat_id=-1009)
+        schedule_store.update("tabab", task=moved)
+        self.assertEqual(self.sched.writes, [
+            ("update", dict(params, State="ENABLED")),
+            ("update", dict(params, State="ENABLED", Target=dict(
+                params["Target"], Input=json.dumps({"scheduled_task": moved}))))])
+
+    def test_cron_task_with_an_end_date_parameters(self):
+        long_summary = "Weekdays " + "x" * 600
+        tasks.create(42, "42", "Summarize", long_summary, "cron(0 9 ? * MON-FRI *)", "2026-12-31", enabled=True)
+        params = self.created()
+        task = {"id": "tabab", "chat_id": 42, "user_id": "42", "profile_id": None, "prompt": "Summarize",
+                "summary": tasks.shorten(long_summary), "instance_id": "ab" * 16}
+        end = datetime(2027, 1, 1, 7, 59, 59, tzinfo=timezone.utc)
+        self.assertEqual(params, self.expected(task, "cron(0 9 ? * MON-FRI *)", "ENABLED", long_summary[:512],
+                                               EndDate=end))
+        self.sched.writes.clear()
+        schedule_store.update("tabab", enabled=False)
+        self.assertEqual(self.sched.writes, [("update", dict(params, State="DISABLED"))])
+
+    def test_todo_parameters(self):
+        nonce = self.request(action="create", kind="todo", prompt="Water the plants", summary="Daily",
+                             schedule="cron(0 9 * * ? *)")
+        task = {"id": "tabab", "chat_id": 42, "user_id": "42", "profile_id": None, "prompt": "Water the plants",
+                "summary": "Daily", "kind": "todo", "nonce": nonce}
+        self.assertEqual(self.created(), self.expected(task, "cron(0 9 * * ? *)", "DISABLED", "Daily"))
+
+    def test_followup_parameters(self):
+        nonce = self.request(action="followup", prompt="Check mail", reason="Hotel reply", **{"in": "1d"})
+        task = {"id": "fabab", "chat_id": 42, "user_id": "42", "profile_id": None,
+                "prompt": tasks.FOLLOWUP_PREAMBLE + "Check mail", "summary": "Follow-up: Hotel reply",
+                "kind": "followup", "nonce": nonce}
+        params = self.expected(task, "at(2026-11-25T18:28:00)", "ENABLED", "Follow-up: Hotel reply",
+                               ActionAfterCompletion="NONE")
+        self.assertEqual(self.created(), params)
+        self.sched.writes.clear()
+        self.assertTrue(tasks.handle_request({"action": "cancel", "id": "fabab"})["ok"])
+        self.assertEqual(self.sched.writes, [("update", dict(params, State="DISABLED"))])
+
+    # --- schedules stored before the port ---
+
+    def store(self, task, expression, **fields):
+        stored = live_schedule(task, expression, **fields)
+        self.sched.schedules[task["id"]] = stored
+        return stored
+
+    def test_stored_schedules_list(self):
+        base = {"chat_id": 42, "user_id": "42", "prompt": "p", "profile_id": None}
+        self.store(dict(base, id="t0001", summary="Digest"), "cron(0 9 * * ? *)",
+                   EndDate=datetime(2027, 1, 1, 7, 59, 59, tzinfo=timezone.utc),
+                   LastModificationDate=CREATED + timedelta(days=1))
+        self.store(dict(base, id="t0002", summary="Once"), "at(2026-11-25T09:00:00)", State="DISABLED",
+                   ActionAfterCompletion="NONE")
+        self.store(dict(base, id="f0003", summary="Follow-up: x", kind="followup",
+                        prompt=tasks.FOLLOWUP_PREAMBLE + "look"), "at(2026-11-25T10:00:00)",
+                   ActionAfterCompletion="NONE")
+        listed = tasks.handle_request({"action": "list"})["tasks"]
+        self.assertEqual([(t["id"], t["kind"], t["state"], t["schedule"], t["timezone"], t["until"], t["prompt"],
+                           t["active_since"]) for t in listed], [
+            ("t0001", "task", "active", "cron(0 9 * * ? *)", "America/Los_Angeles", "2026-12-31", "p",
+             "2026-11-21T09:00:00-08:00"),
+            ("t0002", "task", "pending", "at(2026-11-25T09:00:00)", "America/Los_Angeles", None, "p", None),
+            ("f0003", "followup", "active", "at(2026-11-25T10:00:00)", "America/Los_Angeles", None, "look",
+             "2026-11-20T09:00:00-08:00")])
+        self.assertEqual(self.sched.writes, [])
+
+    def test_stored_task_fires_and_is_deleted(self):
+        task = {"id": "t0001", "chat_id": 42, "user_id": "42", "prompt": "p", "summary": "Once", "profile_id": None}
+        self.store(task, "at(2026-11-24T20:30:00)", ActionAfterCompletion="NONE")
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        h.handle_scheduled({"id": "t0001", "prompt": "forged"})
+        self.assertEqual([(m["text"], m["task"]["id"]) for m in self.queued], [("p", "t0001")])
+        self.assertEqual(self.sched.writes, [("delete", {"Name": "t0001", "GroupName": GROUP})])
+
+    def test_unreadable_or_mismatched_schedule_is_refused(self):
+        task = {"id": "t0001", "chat_id": 42, "prompt": "p"}
+        stored = self.store(task, "cron(30 20 * * ? *)")
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        for fields, reason in (({"Target": {"Input": "not json"}}, "unreadable task"),
+                               ({"Target": {"Input": "{}"}}, "unreadable task"), ({"Target": {}}, "unreadable task"),
+                               ({"Name": "t0002"}, "id mismatch"), ({"State": "DISABLED"}, "not active")):
+            with self.subTest(reason=reason, fields=fields):
+                self.sched.schedules["t0001"] = stored | fields
+                self.assertEqual(tasks.fired({"id": "t0001"}), (None, reason))
+
+    def test_stored_schedules_cancel(self):
+        self.store({"id": "t0001", "chat_id": 42, "prompt": "p"}, "cron(0 9 * * ? *)")
+        followup = self.store({"id": "f0002", "chat_id": 42, "prompt": "p", "kind": "followup"},
+                              "at(2026-11-25T10:00:00)", ActionAfterCompletion="NONE")
+        order = []
+        record = activity.record
+        with mock.patch.object(activity, "record", side_effect=lambda source, action, *a, **kw: order.append(
+                (action, len(self.sched.writes))) or record(source, action, *a, **kw)):
+            for task_id in ("t0001", "f0002"):
+                self.assertTrue(tasks.handle_request({"action": "cancel", "id": task_id})["ok"])
+        self.assertEqual(self.sched.writes, [("delete", {"Name": "t0001", "GroupName": GROUP}),
+                                             ("update", written(followup, State="DISABLED"))])
+        self.assertEqual(order, [("cancel_intent", 0), ("cancel", 1), ("cancel_intent", 1), ("cancel", 2)])
+
+    def test_old_one_time_schedule_is_switched_unchanged(self):
+        stored = self.store({"id": "t0001", "chat_id": 42, "prompt": "p"}, "at(2026-11-25T09:00:00)",
+                            ActionAfterCompletion="DELETE")
+        self.store({"id": "t0002", "chat_id": 42, "prompt": "p"}, "cron(0 9 * * ? *)")
+        self.assertEqual(eventbridge_schedules.migrate_one_time(), 1)
+        self.assertEqual(self.sched.writes, [("update", written(stored, ActionAfterCompletion="NONE"))])
+
+    def test_task_settings_stay_bound_to_the_creation_time(self):
+        self.store({"id": "t0001", "nonce": "n"}, "cron(0 9 * * ? *)")
+        schedule, task = tasks.get("t0001")
+        self.assertIs(schedule.created, CREATED)
+        # sha256("2026-11-20T17:00:00.123000+00:00/n"): the value saved settings carry.
+        self.assertEqual(tasks.task_settings.instance(schedule, task), SAVED_INSTANCE)
+
+    # --- errors ---
+
+    def test_neutral_errors_keep_the_schedulers_text(self):
+        with self.assertRaisesRegex(schedule_store.NotFound, "t9999"):
+            schedule_store.get("t9999")
+        with mock.patch.object(self.sched, "create_schedule", side_effect=twt.Invalid("Invalid Schedule Expression")):
+            reply = tasks.handle_command("every", "/every day 09:00: p", 42, "42")
+        self.assertIn("Scheduler rejected it: Invalid Schedule Expression", reply)
+
+    def test_other_errors_propagate(self):
+        throttled = ClientError({"Error": {"Code": "ThrottlingException"}}, "GetSchedule")
+        with mock.patch.object(self.sched, "get_schedule", side_effect=throttled), \
+                self.assertRaises(ClientError) as caught:
+            schedule_store.get("t0001")
+        self.assertIs(caught.exception, throttled)
+
+    def test_list_reads_every_page_and_skips_deleted_schedules(self):
+        self.store({"id": "t0001"}, "cron(0 9 * * ? *)")
+        self.store({"id": "t0002"}, "cron(0 9 * * ? *)")
+        pages = [{"Schedules": [{"Name": "t0001"}, {"Name": "t0009"}]}, {}, {"Schedules": [{"Name": "t0002"}]}]
+        paginator = types.SimpleNamespace(paginate=lambda GroupName: pages if GroupName == GROUP else [])
+        with mock.patch.object(self.sched, "get_paginator", return_value=paginator):
+            self.assertEqual(schedule_store.list_ids(), ["t0001", "t0009", "t0002"])
+            self.assertEqual([s.id for s in schedule_store.list_all()], ["t0001", "t0002"])
+
+
+if __name__ == "__main__":
+    unittest.main()

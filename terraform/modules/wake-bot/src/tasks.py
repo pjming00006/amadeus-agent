@@ -1,7 +1,7 @@
-"""Scheduled tasks for the wake bot, stored as EventBridge Scheduler schedules.
+"""Scheduled tasks for the wake bot: the rules. schedule_store.py is the port to the scheduler that
+stores and fires them.
 
-Each task is one schedule in TASK_GROUP. Its target is this Lambda, and the
-target input carries the task's ID, delivery chat, prompt, summary and optional profile ID.
+Each task is one stored schedule, which carries the task's ID, delivery chat, prompt, summary and optional profile ID.
 When it fires, handler.handle_scheduled() queues the prompt for the host and wakes it if needed.
 
 New schedules use the owner's runtime time zone. An
@@ -60,13 +60,12 @@ the tapped card is in. Cancel changes nothing. Request and tap are activity even
 
 Firing (fired, handler.handle_scheduled): the host's role may invoke this function too, so the event's
 task is never trusted. Only its id counts; the prompt, chat, user, profile and kind come from the stored
-schedule, which must be in GROUP, ENABLED and due now (not_due); anything else is refused with an activity
+schedule, which must exist, be enabled and due now (not_due); anything else is refused with an activity
 event (fire/refused, id and reason code only). One-time schedules are therefore kept until they fire
-(ActionAfterCompletion NONE; older DELETE ones are switched by migrate_one_time) and deleted right after
-(after_fire) or by prune.
+and deleted right after (after_fire) or by prune.
 
 Follow-ups are named f<hex> (tasks: t<hex>) and carry "kind": "followup". They are kept
-after they ran or were cancelled (ActionAfterCompletion NONE; cancel disables them), so the
+after they ran or were cancelled (cancel disables them), so the
 daily limit can count them without any other storage; such finished ones are hidden from
 lists and deleted once they were created before today (prune).
 
@@ -79,14 +78,13 @@ it, so a one-time to-do outlives its deleted schedule. at() and cron() only: a r
 function can work out, and the host dedupes occurrences by (task, scheduled time).
 """
 
-import json
 import os
 import re
 import secrets as pysecrets
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 import activity
@@ -95,6 +93,7 @@ from activity_event import valid_trace_id
 import handler as h
 import email_approval
 import owner_decision
+import schedule_store
 import task_preferences
 import settings_runtime
 import task_settings
@@ -103,12 +102,10 @@ from destinations import (legacy_task_account_unverified, legacy_task_pin, task_
 from email_approval import is_owner, normalize
 from tgfmt import BUTTON, notice, shorten
 
-GROUP = os.environ.get("TASK_GROUP", "")
-SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
 TZ_NAME = os.environ.get("TIMEZONE", "UTC")
 MAX_TASKS = int(os.environ.get("MAX_TASKS", "20") or 20)
 MIN_INTERVAL_MINUTES = 15
-MAX_PROMPT = 4000  # schedule target input is capped at 8 KB
+MAX_PROMPT = 4000  # the scheduler stores at most 8 KB per task
 
 FOLLOWUP = "followup"
 TODO = "todo"
@@ -119,7 +116,7 @@ FOLLOWUP_MAX_PENDING = 5
 FOLLOWUP_MAX_PER_DAY = 10
 FOLLOWUP_MAX_REASON = 200
 FOLLOWUP_MAX_PROMPT = 2000  # UTF-16 units, like Telegram: the FYI shows it in full (4096 max)
-# EventBridge Scheduler retries a target for up to an hour; don't prune one that may still fire.
+# The scheduler retries a firing for up to an hour; don't prune one that may still fire.
 FOLLOWUP_RETRY_WINDOW = timedelta(hours=1)
 # Fixed, so as_dict can strip it again. NO_UPDATE: the bridge sends nothing for that reply.
 FOLLOWUP_PREAMBLE = (
@@ -129,8 +126,6 @@ FOLLOWUP_PREAMBLE = (
     "(agent-tasks): if something like that seems needed, suggest it to the owner in your reply instead. "
     "If nothing changed and there is nothing worth telling the owner, reply with exactly NO_UPDATE "
     "and nothing else.\n\nYour note for this follow-up:\n")
-
-sched = boto3.client("scheduler")
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -148,7 +143,7 @@ def tz(name=None):
 
 
 def schedule_zone(schedule):
-    return tz(schedule.get("ScheduleExpressionTimezone") or "UTC")
+    return tz(schedule.timezone)
 
 
 def now_utc():
@@ -291,7 +286,7 @@ def relative(when, now):
 
 def next_run_text(expr, now=None, end=None, *, zone=None):
     """'Tue Nov 24 20:30 PST (in 1h 2m)', or a plain explanation for rate(). end: the
-    schedule's EndDate (--until), after which it never runs."""
+    schedule's end (--until), after which it never runs."""
     now = now or now_local()
     when = next_run(expr, now, zone=zone)
     if when is None:
@@ -326,8 +321,7 @@ def mismatch_warning(summary, expr, now=None, *, zone=None):
 def new_task_id(prefix):
     """A short id no schedule has yet. Ids are only 4 hex digits and cancelled/ran follow-ups
     are kept (daily limit), so a random pick can collide with an existing schedule."""
-    taken = {item["Name"] for page in sched.get_paginator("list_schedules").paginate(GroupName=GROUP)
-             for item in page.get("Schedules", [])}
+    taken = set(schedule_store.list_ids())
     for _ in range(50):
         task_id = prefix + pysecrets.token_hex(2)
         if task_id not in taken:
@@ -336,21 +330,13 @@ def new_task_id(prefix):
 
 
 def list_all():
-    out = []
-    for page in sched.get_paginator("list_schedules").paginate(GroupName=GROUP):
-        for item in page.get("Schedules", []):
-            try:
-                out.append(get(item["Name"]))
-            except sched.exceptions.ResourceNotFoundException:
-                pass
-    return out
-
-
+    """Every stored (schedule, task) pair."""
+    return [(s, s.task) for s in schedule_store.list_all()]
 
 
 def get(task_id):
-    s = sched.get_schedule(Name=task_id, GroupName=GROUP)
-    return s, json.loads(s["Target"]["Input"])["scheduled_task"]
+    s = schedule_store.get(task_id)
+    return s, s.task
 
 
 def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
@@ -395,50 +381,10 @@ def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
         task["origin_trace_id"] = origin_trace_id
-    params = {
-        "Name": task_id,
-        "GroupName": GROUP,
-        "ScheduleExpression": expression,
-        "ScheduleExpressionTimezone": tz_name(),
-        "FlexibleTimeWindow": {"Mode": "OFF"},
-        "State": "ENABLED" if enabled else "DISABLED",
-        "Description": summary[:512],
-        "Target": {
-            "Arn": h.FUNCTION_ARN,
-            "RoleArn": SCHEDULER_ROLE,
-            "Input": json.dumps({"scheduled_task": task}),
-            "RetryPolicy": {"MaximumRetryAttempts": 2, "MaximumEventAgeInSeconds": 3600},
-        },
-    }
-    if until:
-        params["EndDate"] = end_of_day_utc(until)
-    if expression.startswith("at("):
-        # Kept after it fired (not DELETE): handle_scheduled reads the stored task when it fires, so the
-        # schedule must still exist then. handle_scheduled (or prune) deletes a one-time task afterwards.
-        params["ActionAfterCompletion"] = "NONE"
-    sched.create_schedule(**params)
+    schedule_store.create(schedule_store.Schedule(
+        id=task_id, expression=expression, timezone=tz_name(), enabled=enabled,
+        end=end_of_day_utc(until) if until else None, task=task), description=summary)
     return task_id
-
-
-KEEP_ON_UPDATE = ["Name", "GroupName", "ScheduleExpression", "ScheduleExpressionTimezone", "FlexibleTimeWindow",
-                  "Target", "Description", "StartDate", "EndDate", "ActionAfterCompletion", "KmsKeyArn", "State"]
-
-
-def update(task_id, state=None, task=None, after=None):
-    """Rewrite a schedule as it is, with a new State, task (the target's input) and/or ActionAfterCompletion."""
-    s = sched.get_schedule(Name=task_id, GroupName=GROUP)
-    params = {k: s[k] for k in KEEP_ON_UPDATE if s.get(k) is not None}
-    if state:
-        params["State"] = state
-    if after:
-        params["ActionAfterCompletion"] = after
-    if task is not None:
-        params["Target"] = dict(params["Target"], Input=json.dumps({"scheduled_task": task}))
-    sched.update_schedule(**params)
-
-
-def set_state(task_id, state):
-    update(task_id, state=state)
 
 
 def chat_title(chat_id):
@@ -471,14 +417,14 @@ def with_titles(items, cache=None):
 
 
 def retarget(task_id, t, chat_id):
-    """Point task task_id (its target input t) at chat_id, with that chat's title: a migrated group
+    """Point task task_id (its stored task t) at chat_id, with that chat's title: a migrated group
     (chat_gone_request) or the owner's Confirm on a move card. -> the new task dict."""
     t = dict(t, chat_id=int(chat_id))
     t.pop("chat_title", None)
     title = chat_title(chat_id)
     if title:
         t["chat_title"] = title
-    update(task_id, task=t)
+    schedule_store.update(task_id, task=t)
     return t
 
 
@@ -515,14 +461,14 @@ def cancel(task_id, *, actor, via=None):
                     record("cancel", "failed", "cancellation_intent_write_failed")
                     return {"ok": False, "id": task_id, "error": CANCEL_INTENT_FAILED, "retryable": True}
                 if followup:
-                    set_state(task_id, "DISABLED")
+                    schedule_store.update(task_id, enabled=False)
                 else:
-                    sched.delete_schedule(Name=task_id, GroupName=GROUP)
+                    schedule_store.delete(task_id)
                 record("cancel", "cancelled")
                 return {"ok": True, "id": task_id, "state": "cancelled"}
-    except sched.exceptions.ResourceNotFoundException:
+    except schedule_store.NotFound:
         pass
-    except Exception as e:  # noqa: BLE001 (botocore ClientError: throttling, access denied...)
+    except Exception as e:  # noqa: BLE001 (scheduler trouble: throttling, access denied...)
         record("cancel", "failed", "schedule_update_failed")
         return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}. Try again.",
                 "retryable": True, "scheduler_error": True}
@@ -555,18 +501,18 @@ def is_todo(t):
 
 def pending_followup(s, now=None):
     """Enabled and not run yet."""
-    when = next_run(s["ScheduleExpression"], now, zone=schedule_zone(s))
-    return s.get("State") == "ENABLED" and when is not None and when > (now or now_local())
+    when = next_run(s.expression, now, zone=schedule_zone(s))
+    return s.enabled and when is not None and when > (now or now_local())
 
 
 def is_one_time(s):
-    return s.get("ScheduleExpression", "").startswith("at(")
+    return s.expression.startswith("at(")
 
 
 def ran_one_time(s, t, now):
     """A one-time task (not a follow-up) more than FOLLOWUP_RETRY_WINDOW past its time: handle_scheduled
     deletes it once it fired, so this one was never delivered or wasn't deleted. Nothing more will come."""
-    return not is_followup(s, t) and is_one_time(s) and finished_followup(dict(s, State="ENABLED"), now)
+    return not is_followup(s, t) and is_one_time(s) and finished_followup(replace(s, enabled=True), now)
 
 
 def live(items, now=None):
@@ -582,15 +528,14 @@ def start_of_today(now):
 
 
 def created_today(s, now):
-    c = s.get("CreationDate")
-    return c is not None and c >= start_of_today(now)
+    return s.created is not None and s.created >= start_of_today(now)
 
 
 def finished_followup(s, now):
     """Cancelled, or its time is more than FOLLOWUP_RETRY_WINDOW past (Scheduler may still be
     delivering it until then)."""
-    when = next_run(s["ScheduleExpression"], now, zone=schedule_zone(s))
-    return s.get("State") != "ENABLED" or when is None or \
+    when = next_run(s.expression, now, zone=schedule_zone(s))
+    return not s.enabled or when is None or \
         when.astimezone(timezone.utc) < now.astimezone(timezone.utc) - FOLLOWUP_RETRY_WINDOW
 
 
@@ -603,12 +548,12 @@ def prune(items, now=None):
         if (is_followup(s, t) and finished_followup(s, now) and not created_today(s, now)) or \
                 ran_one_time(s, t, now):
             try:
-                sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
-            except sched.exceptions.ResourceNotFoundException:
+                schedule_store.delete(s.id)
+            except schedule_store.NotFound:
                 pass
             else:
-                if s.get("State") == "DISABLED" and not is_followup(s, t):
-                    activity.record("task", "expire", "expired", s["Name"], "system",
+                if not s.enabled and not is_followup(s, t):
+                    activity.record("task", "expire", "expired", s.id, "system",
                                     details={"origin_trace_id": t.get("origin_trace_id")})
             continue
         keep.append((s, t))
@@ -619,7 +564,7 @@ def prune(items, now=None):
 
 # The host's instance role may invoke this function (agent-tasks), so a {"scheduled_task": ...} event proves
 # nothing: anything on the host could send one with its own prompt and chat. Only the id counts; the task
-# that runs is the stored schedule's target input, which only this function writes (the host role can't
+# that runs is the one stored with the schedule, which only this function writes (the host role can't
 # create or change schedules, chat.tf DenyChangingTaskSchedules). The schedule must also be active and due.
 FIRE_EARLY = timedelta(minutes=5)  # clock skew between Scheduler and this function
 FIRE_LATE = FOLLOWUP_RETRY_WINDOW + timedelta(minutes=10)  # Scheduler's retries + Lambda's async queue
@@ -637,10 +582,9 @@ def not_due(s, now):
     """A fixed reason when schedule s can't be firing now, else None. at(): within FIRE_EARLY before to
     FIRE_LATE after its time. cron(): a firing time in that window. rate() and cron syntax next_run can't
     work out: not checked (the schedule still has to exist and be active)."""
-    expr = s.get("ScheduleExpression", "")
+    expr = s.expression
     zone = schedule_zone(s)
-    end = s.get("EndDate")
-    if end is not None and utc(end) < utc(now) - FIRE_LATE:
+    if s.end is not None and utc(s.end) < utc(now) - FIRE_LATE:
         return "ended"
     if expr.startswith("at("):
         when = next_run(expr, now, zone=zone)
@@ -661,26 +605,26 @@ def fired(event_task, now=None):
         return None, "bad id"
     try:
         s, t = get(task_id)
-    except sched.exceptions.ResourceNotFoundException:
+    except schedule_store.NotFound:
         return None, "no such task"
     except (KeyError, TypeError, ValueError):
         return None, "unreadable task"
-    if t.get("id") != task_id or s.get("Name") != task_id:
+    if t.get("id") != task_id or s.id != task_id:
         return None, "id mismatch"
-    if s.get("State") != "ENABLED":
+    if not s.enabled:
         return None, "not active"
     reason = not_due(s, now or now_utc())
     return (None, reason) if reason else ((s, t), None)
 
 
 def after_fire(s, t):
-    """A one-time task (not a follow-up: those are kept for the daily count) is deleted once queued, as
-    ActionAfterCompletion DELETE did before, so the same id can't be fired twice."""
+    """A one-time task (not a follow-up: those are kept for the daily count) is deleted once queued,
+    so the same id can't be fired twice."""
     if is_followup(s, t) or not is_one_time(s):
         return
     try:
-        sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
-    except sched.exceptions.ResourceNotFoundException:
+        schedule_store.delete(s.id)
+    except schedule_store.NotFound:
         pass
 
 
@@ -690,7 +634,7 @@ def occurrence_time(s, now=None):
     minute. The host keys a to-do's occurrence by it, so a retried or re-queued firing is never a second one."""
     zone = schedule_zone(s)
     now = (now or now_utc()).astimezone(zone)
-    expr = s.get("ScheduleExpression", "")
+    expr = s.expression
     if expr.startswith("at("):
         when = next_run(expr, now, zone=zone)
         if when is not None:
@@ -720,30 +664,6 @@ def refused_fire(event_task, reason):
     task_id = task_id if is_task_id(task_id) else None
     activity.record("followup" if is_followup_id(task_id) else "task", "fire", "refused", task_id, "system", "",
                     {"reason": reason})
-
-
-_migrated = []
-
-
-def migrate_one_time():
-    """Schedules created before fired() existed: one-time tasks with ActionAfterCompletion DELETE may be
-    gone when this function reads them, so the run would be refused. Switch them to NONE (once per
-    execution environment; handler: on a firing and on the webhook check). Never raises."""
-    if _migrated:
-        return 0
-    _migrated.append(True)
-    n = 0
-    try:
-        for s, t in list_all():
-            if is_one_time(s) and s.get("ActionAfterCompletion") == "DELETE":
-                update(s["Name"], after="NONE")
-                n += 1
-    except Exception as e:  # noqa: BLE001 (retried in the next execution environment)
-        _migrated.clear()
-        print(f"one-time task migration failed: {e.__class__.__name__}: {e}")
-    if n:
-        print(f"one-time tasks kept until they fire: {n}")
-    return n
 
 
 DURATION = re.compile(r"(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?", re.I)
@@ -836,8 +756,8 @@ def create_followup(req):
             raise RuntimeError(f"Telegram said {r.error!r}"[:200])
     except Exception as e:  # noqa: BLE001 - any failure: the owner wasn't told, so it must not run
         try:
-            sched.delete_schedule(Name=task_id, GroupName=GROUP)
-        except sched.exceptions.ResourceNotFoundException:
+            schedule_store.delete(task_id)
+        except schedule_store.NotFound:
             pass
         print(f"follow-up {task_id}: FYI failed ({type(e).__name__}: {e}); deleted it")
         raise ValueError("Couldn't tell the owner about this follow-up in Telegram, so it was not set. "
@@ -858,7 +778,7 @@ def as_dict(s, t, now=None, inspect_settings=False):
     prefs = t.get("preferences", {})
     routing = t
     state = {}
-    if inspect_settings and is_agent_task(s, t) and s["State"] == "ENABLED":
+    if inspect_settings and is_agent_task(s, t) and s.enabled:
         state, _ = task_settings.read(s, t)
         prefs = task_settings.effective(s, t, state)
         routing = task_settings.routing(t, state)
@@ -872,14 +792,14 @@ def as_dict(s, t, now=None, inspect_settings=False):
         **({"legacy_account_unverified": True} if legacy and not is_todo(t) and not profile
            and legacy_task_account_unverified(routing) else {}),
         "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
-        "state": "active" if s["State"] == "ENABLED" else "cancelled" if followup else "pending",
-        "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
-        "until": s["EndDate"].astimezone(zone).strftime("%Y-%m-%d") if s.get("EndDate") else None,
+        "state": "active" if s.enabled else "cancelled" if followup else "pending",
+        "schedule": s.expression, "timezone": s.timezone,
+        "until": s.end.astimezone(zone).strftime("%Y-%m-%d") if s.end else None,
         "summary": t.get("summary"), "profile": profile or "default",
         **({"profile_name": name} if name else {}),
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
         "chat": chat_label(t),
-        "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate"), zone=zone),
+        "next_run": next_run_text(s.expression, now, end=s.end, zone=zone),
         "active_since": active_since(s),
     }
 
@@ -888,8 +808,8 @@ def active_since(s):
     """When an enabled task was switched on (ISO, local): its last change, i.e. the Confirm tap (an
     agent-tasks task: only Confirm changes it), else its creation (/at, /every, follow-ups). The host's
     weekly report (lib/tracing/task_report.py) counts expected runs from here. None while pending/cancelled."""
-    when = s.get("LastModificationDate") or s.get("CreationDate")
-    return when.astimezone(schedule_zone(s)).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
+    when = s.modified or s.created
+    return when.astimezone(schedule_zone(s)).isoformat(timespec="seconds") if s.enabled and when else None
 
 
 def legacy_confirm_label(task):
@@ -932,7 +852,7 @@ def card(s, t, now=None):
     now = now or now_local()
     d = as_dict(s, t, now, inspect_settings=True)
     since = d["active_since"] and datetime.fromisoformat(d["active_since"])
-    since = since or (s.get("CreationDate") and s["CreationDate"].astimezone(tz()))
+    since = since or (s.created and s.created.astimezone(tz()))
     todo = d["kind"] == TODO
     if d["state"] == "pending":
         emoji, state = "⏳", "to-do, pending (waiting for Confirm)" if todo else "pending (waiting for Confirm)"
@@ -942,7 +862,7 @@ def card(s, t, now=None):
         emoji, state = "🗑", d["state"]
     head = " · ".join(x for x in (since and f"{since:%m/%d %H:%M}", d["id"], state) if x)
     lines = [f"{emoji} {head}", f"  {shorten(d['summary'] or d['schedule'])}"]
-    nxt = next_run_short(s["ScheduleExpression"], now, end=s.get("EndDate"), zone=schedule_zone(s))
+    nxt = next_run_short(s.expression, now, end=s.end, zone=schedule_zone(s))
     if nxt:
         lines.append(f"  Next run: {nxt}")
     if d["timezone"] != tz_name():
@@ -963,8 +883,8 @@ def list_cards():
     now = now_local()
     # Active first (soonest next run first), then pending.
     latest = datetime.max.replace(tzinfo=timezone.utc)
-    items.sort(key=lambda st: (st[0].get("State") != "ENABLED",
-                               next_run(st[0]["ScheduleExpression"], now, zone=schedule_zone(st[0])) or latest,
+    items.sort(key=lambda st: (not st[0].enabled,
+                               next_run(st[0].expression, now, zone=schedule_zone(st[0])) or latest,
                                st[1].get("id") or ""))
     return notice("⏰ Tasks", ("Time zone for new tasks", tz_name())), [card(s, t, now) for s, t in items]
 
@@ -1131,7 +1051,7 @@ def run_request(req):
         return {"ok": False, "error": f"unknown action {action!r}"}
     except (ValueError, KeyError) as e:
         return {"ok": False, "error": str(e)}
-    except sched.exceptions.ValidationException as e:
+    except schedule_store.Rejected as e:
         return {"ok": False, "error": f"Scheduler rejected it: {e}"}
 
 
@@ -1159,7 +1079,7 @@ def chat_gone_request(req):
             raise ValueError(f"bad task id {rid!r}")
         try:
             s, t = get(rid)
-        except sched.exceptions.ResourceNotFoundException:
+        except schedule_store.NotFound:
             pass  # a one-time task the Scheduler deleted after it fired: its chat's other tasks still move
         if t is not None and str(t.get("chat_id")) != chat:
             raise ValueError(f"task {rid} doesn't deliver to chat {chat}")
@@ -1188,7 +1108,7 @@ def move_chat_tasks(old, new, details, items, reporter=None):
     """A confirmed migration old -> new (the caller asked Telegram): every task in items [(schedule, task)]
     delivering to old (once each) moves to new (retarget), one move_chat "done" event each (actor system;
     details, plus "reported_by" for the tasks that didn't report it). -> the moved ids."""
-    here = {s["Name"]: (s, t) for s, t in items if str(t.get("chat_id")) == str(old)}
+    here = {s.id: (s, t) for s, t in items if str(t.get("chat_id")) == str(old)}
     moved = []
     for rid, (s, t) in here.items():
         retarget(rid, t, new)
@@ -1244,7 +1164,7 @@ def move_request(req):
     dest = chat_id_of(req.get("chat_id"))
     try:
         s, t = get(task_id)
-    except sched.exceptions.ResourceNotFoundException:
+    except schedule_store.NotFound:
         return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id}"}
     (s, t), = with_titles([(s, t)])
     out = {"id": task_id, "summary": t.get("summary") or "", "from_chat": str(t.get("chat_id") or "")}
@@ -1294,7 +1214,7 @@ def handle_move_callback(tap):
 
     try:
         s, t = get(task_id)
-    except sched.exceptions.ResourceNotFoundException:
+    except schedule_store.NotFound:
         record("noop", reason="no longer exists")
         cards.toast(tap, "ℹ️ This task no longer exists")
         return cards.finish(tap, "ℹ️ This task no longer exists") if chat_id else h.http(200, "ok")
@@ -1416,7 +1336,7 @@ def chat_migrated(msg):
     if here and chat_state(old)[2] != str(new):
         print(f"migration {old} -> {new} not confirmed by Telegram; nothing moved")
         for s, t in here:
-            activity.record("followup" if is_followup(s, t) else "task", "move_chat", "refused", s["Name"], "system",
+            activity.record("followup" if is_followup(s, t) else "task", "move_chat", "refused", s.id, "system",
                             t.get("summary") or "", {"chat": str(old), "to": str(new), "reason": "not confirmed"})
         return []
     return move_chat_tasks(old, new, {"chat": str(old), "to": str(new), "reason": "the group became a supergroup"},
@@ -1472,8 +1392,8 @@ def create_request(req):
         problem = type(e).__name__
     if problem:
         try:
-            sched.delete_schedule(Name=task_id, GroupName=GROUP)
-        except sched.exceptions.ResourceNotFoundException:
+            schedule_store.delete(task_id)
+        except schedule_store.NotFound:
             pass
         print(f"task {task_id}: Confirm card failed ({problem}); deleted it")
         raise ValueError(f"Couldn't post the Confirm card in {where} ({chat_label(t)}): Telegram said {problem}. "
@@ -1499,9 +1419,9 @@ def is_agent_task(schedule, task):
 def get_active_settings_task(task_id):
     try:
         s, t = get(task_id)
-    except sched.exceptions.ResourceNotFoundException:
+    except schedule_store.NotFound:
         raise ValueError("This task no longer exists.") from None
-    if not is_agent_task(s, t) or s["State"] != "ENABLED":
+    if not is_agent_task(s, t) or not s.enabled:
         raise ValueError("Settings can be edited on active scheduled agent tasks.")
     return s, t
 
@@ -1518,12 +1438,12 @@ def is_confirm_message(tap):
     """The tap is on the confirmation handle_request sent for its task, on its Confirm button: the text
     re-rendered from the schedule as of the card's send time (the platform's, so the agent can't set it; 30 s
     back to 1 s ahead, for the "in 1h 2m" rendered just before sending), only the title as formatting.
-    Raises ResourceNotFoundException for a task that's gone."""
+    Raises schedule_store.NotFound for a task that's gone."""
     text, date = tap.text, tap.shown_at
     if text is None or date is None or not tap.label_is(BUTTON["confirm"]) or tap.markup == cards.FORMATTED:
         return False
     s, t = get(tap.request_id)
-    if s.get("State") != "DISABLED":
+    if s.enabled:
         return False
     zone = schedule_zone(s)
     for delta in (1, 0, -30):
@@ -1585,10 +1505,10 @@ def handle_callback(tap):
             record("refused", "not the task's own confirmation")
             return cards.ack(tap, "This message can't confirm a task.")
         try:
-            set_state(task_id, "ENABLED")
+            schedule_store.update(task_id, enabled=True)
             result = f"✅ Confirmed: /cancel {task_id} stops it"
             record("confirmed")
-        except sched.exceptions.ResourceNotFoundException:
+        except schedule_store.NotFound:
             result = "ℹ️ This task no longer exists"
             record("noop", "not_found")
         except Exception:
@@ -1690,7 +1610,7 @@ def handle_command(cmd, text, chat_id, user_id):
             expr, summary, until = parse_every(spec)
         try:
             task_id = create(chat_id, user_id, prompt, summary, expr, until, enabled=True)
-        except (ValueError, sched.exceptions.ValidationException) as e:
+        except (ValueError, schedule_store.Rejected) as e:
             activity.record("task", cmd, "refused", None, h.who(user_id), summary, {"reason": str(e)})
             raise
         nxt = next_run_text(expr, end=end_of_day_utc(until) if until else None)
@@ -1699,5 +1619,5 @@ def handle_command(cmd, text, chat_id, user_id):
                       ("Next run", nxt), f"/cancel {task_id} stops it.")
     except ValueError as e:
         return notice("❌ Not scheduled", ("Reason", str(e)))
-    except sched.exceptions.ValidationException as e:
+    except schedule_store.Rejected as e:
         return notice("❌ Not scheduled", ("Reason", f"Scheduler rejected it: {e}"))

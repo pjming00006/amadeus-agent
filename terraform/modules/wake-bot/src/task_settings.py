@@ -1,4 +1,4 @@
-"""Owner-approved task settings stored independently of Scheduler's full-record updates."""
+"""Owner-approved task settings stored independently of the schedule store's full-record updates."""
 
 import hashlib
 import json
@@ -13,6 +13,7 @@ from activity_event import valid_trace_id
 from destinations import legacy_task_pin, task_profile_id, task_profile_label, task_profile_name
 import email_approval
 import handler as h
+import schedule_store
 import task_preferences
 from tgfmt import BUTTON, notice
 
@@ -22,7 +23,7 @@ TTL = 86400
 
 def instance(schedule, task):
     """Bind approvals to the schedule's incarnation even if the short ID is reused."""
-    created = schedule["CreationDate"].isoformat()
+    created = schedule.created.isoformat()
     return hashlib.sha256(f"{created}/{task.get('instance_id') or task.get('nonce', '')}".encode()).hexdigest()
 
 
@@ -166,7 +167,7 @@ def decide(tap, get_task):
             return finish("refused", "Task settings changed. Ask again for a new confirmation.", "stale_card")
     except ValueError:
         return finish("noop", "This task is no longer active.", "inactive_task")
-    except ClientError:
+    except (ClientError, schedule_store.Rejected):
         return finish("failed", "Task settings could not be saved.", "storage_failed")
     return (finish("confirmed", "✅ Task settings updated") if verb == "ec"
             else finish("discarded", "🗑 Task settings discarded"))

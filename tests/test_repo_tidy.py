@@ -35,6 +35,14 @@ WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "tasks.py"}
 WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "task_settings.py",
                            "tasks.py", "telegram_settings.py"}
 CARD_FIELDS = re.compile(r"inline_keyboard|callback_data|reply_markup|\bentities\b")
+# Wake-bot files that may import boto3: those that did before adapters were the rule (known debt), plus the schedule
+# store's adapter. New code calls cloud services through an adapter module.
+WAKE_BOT_BOTO3 = {"activity.py", "bill.py", "deploy.py", "eventbridge_schedules.py", "handler.py"}
+# Task rules use the neutral port (schedule_store.py), never EventBridge Scheduler's names.
+WAKE_BOT_SCHEDULE_RULES = {"schedule_store.py", "task_settings.py", "tasks.py"}
+SCHEDULER_NAMES = re.compile(r"ScheduleExpression|EndDate|CreationDate|LastModificationDate|ActionAfterCompletion|"
+                             r"GroupName|ResourceNotFoundException|ValidationException|\b(?:ENABLED|DISABLED)\b|\bsched\b|"
+                             r"\b(?:create|update|delete|get|list)_schedules?\b")
 CLIENT_METHODS = {"send", "call", "edit", "edit_text", "edit_buttons", "upload", "download", "typing_while", "_message"}
 
 
@@ -52,6 +60,25 @@ def telegram_client_uses(source):
             if (node.attr.lstrip("_") in ("Telegram", "telegram_api")
                     or (receiver in ("tg", "TG", "Telegram", "telegram_client") and node.attr in CLIENT_METHODS)):
                 yield node.lineno
+
+
+def imports(source, module):
+    """Whether source imports module (or from it), at any level."""
+    for node in ast.walk(ast.parse(source)):
+        names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                 else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+        if any(name.split(".")[0] == module for name in names):
+            return True
+    return False
+
+
+def code_only(source):
+    """The source without comments and docstrings."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and ast.get_docstring(node) is not None:
+            node.body = node.body[1:] or [ast.Pass()]
+    return ast.unparse(tree)
 
 
 class RepoTidyTest(unittest.TestCase):
@@ -77,6 +104,16 @@ class RepoTidyTest(unittest.TestCase):
                 if path.name in WAKE_BOT_CARD_PRODUCERS:
                     self.assertNotRegex(source, CARD_FIELDS, "card producers use cards.Card and cards.Tap")
         self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
+
+    def test_wake_bot_boto3_stays_in_known_files(self):
+        using = {path.name for path in WAKE_BOT.glob("*.py") if imports(path.read_text(), "boto3")}
+        self.assertEqual(using, WAKE_BOT_BOTO3, "call cloud services through an adapter module")
+
+    def test_task_rules_use_the_schedule_store_port(self):
+        for name in sorted(WAKE_BOT_SCHEDULE_RULES):
+            with self.subTest(file=name):
+                self.assertNotRegex(code_only((WAKE_BOT / name).read_text()), SCHEDULER_NAMES,
+                                    "reach schedules through schedule_store.py")
 
     def test_rejects_client_imports_and_aliases_from_adapters(self):
         for source in (

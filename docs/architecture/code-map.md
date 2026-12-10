@@ -79,6 +79,9 @@ wake-bot/src/settings_runtime.py  Load a fresh settings snapshot per Lambda invo
 wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
 wake-bot/src/cards.py           Owner cards: the neutral card and tap model and the send port
 wake-bot/src/telegram_cards.py  Telegram adapter for owner cards: buttons, taps, group check, moved notice
+wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
+wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
+wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
 host/lib/chat/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
