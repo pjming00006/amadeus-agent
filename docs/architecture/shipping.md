@@ -37,6 +37,9 @@ flowchart LR
 | `ra-mcp@<name>` (shared MCP servers, [MCP.md](../MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
 
+The installed agent unit records the active provider script's checksum. This lets install detect changes
+after the bundle is swapped. The first deploy that adds the checksum also triggers the normal restart decision.
+
 `agentctl install` also prints what it did as `RA_DEPLOY <what> <unit>` lines on stdout (`restarted`,
 `deferred`, `later` for the job worker after its job, `unchanged`, `not-logged-in`, `stopped`;
 `lib/mcp_host/mcp_runtime.py` adds its `ra-mcp@<name>` lines). The Telegram deploy result reads them

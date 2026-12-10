@@ -165,6 +165,7 @@ def switch_command(argv):
                               "memory": memory,
                               **({"memory_backup_subdir": policy.memory_backup_subdir(memory["repo"])}
                                  if internal and "repo" in memory else {}),
+                              **({"legacy_memory_backup_path": str(policy.MEMORY_BACKUP_PATH)} if internal else {}),
                               **({"memory_configured": "memory" in (configured or {})} if internal else {}),
                               **({"vault_identity_supported": True} if internal else {}),
                               **({"mcp": configured["mcp"]} if configured and "mcp" in configured else {})},

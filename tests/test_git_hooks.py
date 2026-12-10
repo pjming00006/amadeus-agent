@@ -239,24 +239,31 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.hook(repo).read_text(), "#!/bin/sh\necho a\n")
         self.assertEqual(self.hook(repo, ".local").read_text(), "#!/bin/sh\necho b\n")
 
-    def test_legacy_backup_gets_no_guard(self):
+    def test_backup_basename_alone_does_not_exempt_a_clone(self):
         repo = self.clone("remote-agent-memory")
         result = self.install(repo)
-        self.assertEqual((result.returncode, result.stdout), (0, ""))
-        self.assertFalse(self.hook(repo).exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.hook(repo).exists())
 
     def test_personal_repo_name_no_longer_exempts_a_clone(self):
         repo = self.clone("notes-repo")
+        remote = self.d / "origin.git"
+        git(self.d, "init", "--bare", str(remote))
+        git(repo, "remote", "add", "origin", str(remote))
+        git(repo, "commit", "--allow-empty", "-m", "Reading entry")
         self.assertEqual(self.install(repo).returncode, 0)
         self.assertTrue(self.hook(repo).exists())
+        self.assertNotEqual(git(repo, "push", "--dry-run", "origin", "HEAD:refs/heads/main", check=False).returncode, 0)
         git(repo, "config", "--local", "remote-agent.allowMainPush", "true")
         self.assertEqual(self.install(repo).returncode, 0)
         self.assertFalse(self.hook(repo).exists())
+        git(repo, "push", "--dry-run", "origin", "HEAD:refs/heads/main")
 
     def test_exempt_repo_loses_an_earlier_guard_and_gets_its_own_hook_back(self):
-        repo = self.clone("remote-agent-memory")
+        repo = self.clone("direct-push")
+        git(repo, "config", "--local", "remote-agent.allowMainPush", "true")
         self.hook(repo).write_text(LEGACY)
-        self.assertIn("removed from remote-agent-memory", self.install(repo).stdout)
+        self.assertIn("removed from direct-push", self.install(repo).stdout)
         self.assertFalse(self.hook(repo).exists())
         shutil.copy(HOOK, self.hook(repo))
         self.hook(repo, ".local").write_text("#!/bin/sh\necho mine\n")
@@ -318,6 +325,37 @@ class AgentctlTest(unittest.TestCase):
         script = ("GITHUB_REPOS_FILE=/nonexistent/repos\n" + agentctl_function("ensure_git_hooks")
                   + "ensure_git_hooks && echo ok\n")
         self.assertEqual(subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout, "ok\n")
+
+    def test_install_exempts_the_legacy_path_or_the_configured_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = pathlib.Path(d)
+            legacy = home / "workspace/remote-agent-memory"
+            configured = home / ".local/state/remote-agent/memory-backups/team/private-backup"
+            sibling = home / "workspace/private-backup"
+            for path in (legacy, configured, sibling):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                git(home, "init", "-q", str(path))
+            for path in (legacy, configured):
+                (path / ".git/hooks/pre-push").write_text(LEGACY)
+            functions = agentctl_function("install_pre_push") + "\n" + agentctl_function("ensure_git_hooks")
+            script = r"""
+AGENT_USER=agent AGENT_HOME=$1 RA_ROOT=$2 GITHUB_REPOS_FILE="$1/repos"
+LEGACY_MEMORY_BACKUP_PATH="$1/workspace/remote-agent-memory"
+sudo() { shift 3; "$@"; }
+printf '%s\n' old/remote-agent-memory other/private-backup >"$GITHUB_REPOS_FILE"
+""" + functions + r"""
+ensure_git_hooks
+test ! -e "$LEGACY_MEMORY_BACKUP_PATH/.git/hooks/pre-push"
+MEMORY_CONFIGURED=true MEMORY_REPO=team/private-backup
+MEMORY_BACKUP_SUBDIR=.local/state/remote-agent/memory-backups/team/private-backup
+ensure_git_hooks
+test ! -e "$AGENT_HOME/$MEMORY_BACKUP_SUBDIR/.git/hooks/pre-push"
+test -x "$LEGACY_MEMORY_BACKUP_PATH/.git/hooks/pre-push"
+test -x "$AGENT_HOME/workspace/private-backup/.git/hooks/pre-push"
+"""
+            result = subprocess.run(["bash", "-eu", "-c", script, "_", d, str(ROOT / "host")],
+                                    capture_output=True, text=True, env=GIT_ENV)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_only_the_configured_vault_clone_is_exempt(self):
         with tempfile.TemporaryDirectory() as d:

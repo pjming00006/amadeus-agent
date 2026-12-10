@@ -5,7 +5,10 @@
 
 import importlib.util
 import json
+from pathlib import Path
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -56,11 +59,58 @@ class ForecastTest(unittest.TestCase):
         agentctl = (support.ROOT / "host/bin/agentctl").read_text()
         self.assertIn(f"RESTART_QUIET_MINUTES={restarts.QUIET_MINUTES}\n", agentctl)
         self.assertEqual(notice.QUIET_MINUTES, restarts.QUIET_MINUTES)
-        # The agent's fingerprint: hostname, config, its unit and the active provider's provider.sh.
-        self.assertIn('"/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh"', agentctl)
+        self.assertIn('cat "$CONFIG" "$SYSTEMD_DIR/$UNIT"', agentctl)
 
 
 class AgentctlSummaryTest(unittest.TestCase):
+    def test_install_detects_provider_change_after_bundle_swap(self):
+        functions = "\n".join(support.agentctl_function(name) for name in
+                              ("cmd_install", "install_unit", "fingerprint", "deploy_note", "restart_service"))
+        script = r"""
+RA_ROOT=$1 SYSTEMD_DIR=$2 CONFIG=$2/config RESTART_FLAG=$2/restart-pending
+UNIT=remote-agent.service CHAT_UNIT=remote-agent-chat.service JOBS_UNIT=remote-agent-jobs.service
+AGENT_USER=agent TMUX_SOCKET=agent TELEGRAM_CONFIGURED=true SLACK_SWITCH=false MEMORY_BACKUP=false
+CHANNEL_CHECK_UNIT=remote-agent-channel-check@.service EVAL_UNIT=remote-agent-llm-eval.service
+EVAL_PATH=remote-agent-llm-eval.path IDLE_UNITS=() BACKUP_UNITS=()
+for fn in need_root log load_channel_switches remove_disabled_channels remove_disabled_memory_backup \
+          install_tool_links ensure_needrestart_conf refresh_config check_telegram_iam set_hostname \
+          dpkg refresh_owner_timezone ensure_bwrap ensure_sandbox ensure_swap ensure_no_sshd ensure_user \
+          ensure_apps prune_traces ensure_shared_memory ensure_git_hooks ensure_skills refresh_work_accounts \
+          as_provider as_agent fallback_providers gateway_providers ensure_mcp ensure_gateway \
+          remove_browser_experiment ensure_home_line ensure_analytics install_chat_units install_report_timer \
+          install_mail_archive_timer install_gpu_stop_unit; do
+  eval "$fn() { :; }"
+done
+systemctl() { echo "$*"; }
+provider_name() { echo codex; }
+running_jobs() { return 1; }
+agent_quiet() { return 1; }
+""" + functions + r"""
+echo '{"provider":"codex"}' >"$CONFIG"
+install_unit >/dev/null
+echo '# changed startup instructions' >>"$RA_ROOT/providers/codex/provider.sh"
+cmd_install
+test -f "$RESTART_FLAG"
+cmd_install --now
+test ! -e "$RESTART_FLAG"
+cmd_install
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "host"
+            units = root / "units"
+            units.mkdir()
+            shutil.copytree(support.ROOT / "host/systemd", bundle / "systemd")
+            provider = bundle / "providers/codex/provider.sh"
+            provider.parent.mkdir(parents=True)
+            provider.write_text("# previous provider\n")
+            result = subprocess.run(["bash", "-e", "-c", script, "_", str(bundle), str(units)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(notice.host_notes(result.stdout)["unchanged"], ["remote-agent.service"])
+        self.assertIn("RA_DEPLOY deferred remote-agent.service", result.stdout)
+        self.assertIn("RA_DEPLOY restarted remote-agent.service", result.stdout)
+
     def test_install_reports_every_restart_decision(self):
         src = (support.ROOT / "host/bin/agentctl").read_text()
         notes = re.findall(r"deploy_note (\S+) \"\$(\w+)\"", src)

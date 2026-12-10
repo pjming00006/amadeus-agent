@@ -29,7 +29,9 @@ their main on purpose get no guard. This covers the nightly memory backup and th
 security boundary**: the agent owns the clone and could remove the hook or pass `--no-verify`.
 
 For another repo where you want direct pushes to main, run `git config --local remote-agent.allowMainPush true`
-inside its clone on the host as the agent user. The next host install removes the guard from that clone.
+inside its clone on the host as the agent user. Set this before deploying if the clone previously pushed to
+main under a built-in exemption. The next host install removes the guard from that clone.
+After deploy, run `git push --dry-run origin HEAD:refs/heads/main` from the clone's main branch to check it.
 
 ### New GitHub repos (ra-repo)
 

@@ -37,10 +37,7 @@ exempt() {
     enabled|memory) return 0 ;;
     disabled|guarded) return 1 ;;
   esac
-  # Legacy installs use this checkout slot for the nightly backup. Other
-  # direct-push workflows use the checkout's local Git config.
-  [ "${name,,}" = remote-agent-memory ] ||
-    [ "$(git -C "$dir" config --local --bool --get remote-agent.allowMainPush)" = true ]
+  [ "$(git -C "$dir" config --local --bool --get remote-agent.allowMainPush)" = true ]
 }
 
 common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||

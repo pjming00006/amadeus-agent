@@ -547,6 +547,9 @@ cmd_mcp() {
 
 install_unit() {
   local u tz=${MEMORY_TIMEZONE:+ $MEMORY_TIMEZONE}
+  # Compare with the installed unit because update has already swapped the bundle.
+  local provider_sha
+  provider_sha=$(sha256sum <"$RA_ROOT/providers/$(provider_name)/provider.sh") || return 1
   if [ "${MEMORY_CONFIGURED:-false}" = false ] && [ -n "${OWNER_TIMEZONE:-}" ]; then
     tz=" $OWNER_TIMEZONE"
   fi
@@ -555,7 +558,7 @@ install_unit() {
   [ "$TELEGRAM_CONFIGURED" = false ] || units+=("$CHAT_UNIT")
   [ "$SLACK_SWITCH" = false ] || units+=("$SLACK_UNIT")
   for u in "${units[@]}"; do
-    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g; s#@MEMORY_TIMEZONE@#$tz#g" \
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g; s#@MEMORY_TIMEZONE@#$tz#g; s#@PROVIDER_SHA@#${provider_sha%% *}#g" \
       "$RA_ROOT/systemd/$u" >"$SYSTEMD_DIR/$u"
   done
   systemctl daemon-reload
@@ -606,6 +609,7 @@ load_channel_switches() {
   MEMORY_BACKUP=$(jq -r '.memory.backup' <<<"$policy")
   MEMORY_REPO=$(jq -r '.memory.repo // empty' <<<"$policy")
   MEMORY_BACKUP_SUBDIR=$(jq -r '.memory_backup_subdir // empty' <<<"$policy")
+  LEGACY_MEMORY_BACKUP_PATH=$(jq -r '.legacy_memory_backup_path // empty' <<<"$policy")
   MEMORY_TIMEZONE=$(jq -r '.memory.timezone // empty' <<<"$policy")
 }
 
@@ -953,7 +957,7 @@ refresh_work_accounts() {
   done
 }
 
-fingerprint() { { hostname; cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null; } | sha256sum; }
+fingerprint() { { hostname; cat "$CONFIG" "$SYSTEMD_DIR/$UNIT" 2>/dev/null; } | sha256sum; }
 
 # Epoch seconds of a provider's last activity over all its accounts with a dir (0 if unknown).
 provider_activity() {
@@ -1668,10 +1672,9 @@ cmd_clone() {
 }
 
 # The pre-push guard (lib/git-hooks/pre-push: refuses pushes to main/master, so code goes on agent/* branches
-# and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh
-# (which also recognizes the legacy memory backup checkout).
+# and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh.
 install_pre_push() {
-  local repo=$1 dest=$2 name=${1#*/} mode='' vault_repo=${VAULT_REPO:-}
+  local repo=$1 dest=$2 mode='' vault_repo=${VAULT_REPO:-}
   if [ "${repo,,}" = "${vault_repo,,}" ]; then
     mode=disabled
     if [ "${VAULT_ENABLED:-false}" = true ] && [ "$dest" = "$VAULT_PATH" ]; then
@@ -1680,9 +1683,11 @@ install_pre_push() {
   elif [ "${MEMORY_CONFIGURED:-false}" = true ]; then
     if [ "${repo,,}" = "${MEMORY_REPO,,}" ] && [ "$dest" = "$AGENT_HOME/${MEMORY_BACKUP_SUBDIR:-}" ]; then
       mode=memory
-    elif [ "${name,,}" = remote-agent-memory ]; then
+    elif [ "$dest" = "${LEGACY_MEMORY_BACKUP_PATH:-}" ]; then
       mode=guarded
     fi
+  elif [ "$dest" = "${LEGACY_MEMORY_BACKUP_PATH:-}" ]; then
+    mode=memory
   fi
   if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/git-hooks/install-pre-push.sh" "$dest" "$repo" "$mode" </dev/null; then
     log "warning: pre-push guard not installed in $dest"
