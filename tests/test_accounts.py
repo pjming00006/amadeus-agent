@@ -279,9 +279,10 @@ class ChatSelectionTest(TempHome):
         builtins = cs.named_profiles.registry({})
         profile = agent_profiles.new_profile("Quick", builtins[destinations.Ref("claude-main")], {}, {})
         registry = cs.named_profiles.registry({profile.id: profile})
-        picked = cs.pick_new({}, self.AGENTS, "QUICK", "claude", registry)
-        self.assertEqual(picked.ref.id, profile.id)
-        self.assertEqual(cs.pick_new({"profile_id": picked.ref.id}, self.AGENTS, "", "codex", registry), picked)
+        with mock.patch.object(accounts, "logged_in", return_value=True):
+            picked = cs.pick_new({}, self.AGENTS, "QUICK", "claude", registry)
+            self.assertEqual(picked.ref.id, profile.id)
+            self.assertEqual(cs.pick_new({"profile_id": picked.ref.id}, self.AGENTS, "", "codex", registry), picked)
         with self.assertRaises(Refused):
             cs.pick_new({}, self.AGENTS, "claude work", "claude", registry)
 
