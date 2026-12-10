@@ -157,6 +157,10 @@ def main():
     atexit.register(temp_home.cleanup)
     home = Path(temp_home.name)
     os.environ["HOME"] = str(home)
+    # An inherited override can point outside HOME.
+    git_config = home / ".gitconfig"
+    git_config.touch()
+    os.environ["GIT_CONFIG_GLOBAL"] = str(git_config)
     for key, relative_path in {
         "XDG_CACHE_HOME": ".cache",
         "XDG_CONFIG_HOME": ".config",
