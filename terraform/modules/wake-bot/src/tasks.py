@@ -90,6 +90,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 import activity
+import cards
 from activity_event import valid_trace_id
 import handler as h
 import email_approval
@@ -99,8 +100,8 @@ import settings_runtime
 import task_settings
 from destinations import (legacy_task_account_unverified, legacy_task_pin, task_profile_id, task_profile_label,
                           task_list_text, task_profile_name)
-from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
-from tgfmt import BUTTON, notice, shorten, title_entities
+from email_approval import is_owner, normalize
+from tgfmt import BUTTON, notice, shorten
 
 GROUP = os.environ.get("TASK_GROUP", "")
 SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
@@ -829,12 +830,10 @@ def create_followup(req):
                   ("Profile", task_profile_label(d["profile"], d.get("profile_name"))), ("Reason", reason),
                   f"\nIt will check:\n{prompt}")
     try:
-        r = h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True, text=text,
-                           entities=title_entities(text),
-                           reply_markup={"inline_keyboard": [[
-                               {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
-        if not (isinstance(r, dict) and r.get("ok")):
-            raise RuntimeError(f"Telegram said {r!r}"[:200])
+        r = cards.send(cards.Card(chat_id, text, cards.actions("task", [[("del", BUTTON["cancel"])]], task_id),
+                                  cards.TITLED))
+        if not r.ok:
+            raise RuntimeError(f"Telegram said {r.error!r}"[:200])
     except Exception as e:  # noqa: BLE001 - any failure: the owner wasn't told, so it must not run
         try:
             sched.delete_schedule(Name=task_id, GroupName=GROUP)
@@ -1256,13 +1255,12 @@ def move_request(req):
     if not owner_in(dest):
         return dict(out, ok=False, error="The owner isn't in this chat (or Telegram didn't say), so a task can't "
                                          "move here.")
-    r = h.telegram_send(int(dest), move_text(t, chat_label(t)), reply_markup={"inline_keyboard": [[
-        {"text": BUTTON["confirm"], "callback_data": f"task:mv2:{task_id}"},
-        {"text": BUTTON["cancel"], "callback_data": f"task:mvno2:{task_id}"}]]})
-    if not (isinstance(r, dict) and r.get("ok")):
+    r = cards.send(cards.Card(int(dest), move_text(t, chat_label(t)), cards.actions(
+        "task", [[("mv2", BUTTON["confirm"]), ("mvno2", BUTTON["cancel"])]], task_id), cards.TITLED))
+    if not r.ok:
         return dict(out, ok=False, error="Couldn't post the Confirm card in this chat; nothing changed.")
     return dict(out, ok=True, state="waiting: the owner must tap Confirm in this chat",
-                now_delivers_to=chat_label(t), card_id=move_card_id(dest, (r.get("result") or {}).get("message_id")))
+                now_delivers_to=chat_label(t), card_id=move_card_id(dest, r.message))
 
 
 def move_card_id(chat_id, message_id):
@@ -1272,29 +1270,23 @@ def move_card_id(chat_id, message_id):
     return None
 
 
-def is_move_message(msg, data, task_id, t):
-    """msg is the card move_request posted for task_id, tapped on its Confirm button, as rendered now (titles
-    refreshed the same way), dated by Telegram within MOVE_MAX_AGE; only the bold title as formatting."""
-    text, date = msg.get("text"), msg.get("date")
-    labels = tapped_labels(msg, data)
-    if not isinstance(text, str) or not isinstance(date, int) or not labels:
-        return False
-    if any(label != BUTTON["confirm"] for label in labels):
-        return False
-    title = title_entities(text)
-    if any(e not in title and (e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or []):
+def is_move_message(tap, t):
+    """The tap is on the card move_request posted for its task, on its Confirm button, as rendered now (titles
+    refreshed the same way), dated by the platform within MOVE_MAX_AGE; only the title as formatting."""
+    text, date = tap.text, tap.shown_at
+    if text is None or date is None or not tap.label_is(BUTTON["confirm"]) or tap.markup == cards.FORMATTED:
         return False
     if now_local().timestamp() - date > MOVE_MAX_AGE:
         return False
     return normalize(text) == normalize(move_text(t, chat_label(t)))
 
 
-def handle_move_callback(cq, verb, task_id):
+def handle_move_callback(tap):
     """Only the owner's taps reach here (handle_callback checked is_owner)."""
-    user_id, msg, chat_id = h.callback_parts(cq)
+    user_id, chat_id, verb, task_id = tap.actor, tap.destination, tap.action, tap.request_id
     source = "followup" if is_followup_id(task_id) else "task"
     # Old cards have only a task ID in the proposal log. Keep that join for their callbacks.
-    card_id = move_card_id(chat_id, msg.get("message_id")) if verb.endswith("2") else None
+    card_id = move_card_id(chat_id, tap.message) if verb.endswith("2") else None
 
     def record(outcome, summary="", **details):
         activity.record(source, "move", outcome, task_id, h.who(user_id), MOVE_SUBJECT + summary if summary else "",
@@ -1304,18 +1296,18 @@ def handle_move_callback(cq, verb, task_id):
         s, t = get(task_id)
     except sched.exceptions.ResourceNotFoundException:
         record("noop", reason="no longer exists")
-        h.answer_callback(cq, "ℹ️ This task no longer exists")
-        return h.append_result(chat_id, msg, "ℹ️ This task no longer exists") if chat_id else h.http(200, "ok")
+        cards.toast(tap, "ℹ️ This task no longer exists")
+        return cards.finish(tap, "ℹ️ This task no longer exists") if chat_id else h.http(200, "ok")
     summary = t.get("summary") or ""
     if verb in ("mvno", "mvno2"):
         record("discarded", summary)
         result = "🗑 Cancelled. It still delivers where it did."
     else:
         (s, shown), = with_titles([(s, t)])
-        if not chat_id or not is_move_message(msg, cq.get("data"), task_id, shown):
+        if not chat_id or not is_move_message(tap, shown):
             print(f"move callback for {task_id} on a message that isn't its move card")
             record("refused", reason="not the task's own move card")
-            return h.answer_ok(cq, "This message can't move a task.")
+            return cards.ack(tap, "This message can't move a task.")
         if str(t.get("chat_id")) == str(chat_id):
             record("noop", summary, reason="already delivers here")
             result = "ℹ️ It already delivers to this chat"
@@ -1330,8 +1322,8 @@ def handle_move_callback(cq, verb, task_id):
                 raise
             record("confirmed", summary, **{"from": str(t.get("chat_id"))})
             result = "✅ Moved: its results now come to this chat"
-    h.answer_callback(cq, result)
-    return h.append_result(chat_id, msg, result) if chat_id else h.http(200, "ok")
+    cards.toast(tap, result)
+    return cards.finish(tap, result) if chat_id else h.http(200, "ok")
 
 
 def migrated_to(chat_id, answer):
@@ -1473,12 +1465,9 @@ def create_request(req):
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
     try:
-        r = h.telegram_send(chat_id, confirm_text(d, warning),
-                            reply_markup={"inline_keyboard": [[
-                                {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
-                                {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
-        problem = None if isinstance(r, dict) and r.get("ok") else \
-            str((r or {}).get("description") if isinstance(r, dict) else r or "no answer")[:160]
+        r = cards.send(cards.Card(chat_id, confirm_text(d, warning), cards.actions(
+            "task", [[("on", BUTTON["confirm"]), ("del", BUTTON["cancel"])]], task_id), cards.TITLED))
+        problem = None if r.ok else str(r.error or "no answer")[:160]
     except Exception as e:  # noqa: BLE001 - any failure: no card, so nobody can confirm it
         problem = type(e).__name__
     if problem:
@@ -1525,20 +1514,15 @@ def from_chat_of(req):
 
 # --- Telegram ----------------------------------------------------------------
 
-def is_confirm_message(msg, data, task_id):
-    """msg is the confirmation handle_request sent for task_id, tapped on its Confirm button: the text
-    re-rendered from the schedule as of the message's date (Telegram's, so the agent can't set it; 30 s back
-    to 1 s ahead, for the "in 1h 2m" rendered just before sending), only the bold title as formatting.
+def is_confirm_message(tap):
+    """The tap is on the confirmation handle_request sent for its task, on its Confirm button: the text
+    re-rendered from the schedule as of the card's send time (the platform's, so the agent can't set it; 30 s
+    back to 1 s ahead, for the "in 1h 2m" rendered just before sending), only the title as formatting.
     Raises ResourceNotFoundException for a task that's gone."""
-    text, date = msg.get("text"), msg.get("date")
-    labels = tapped_labels(msg, data)
-    if not isinstance(text, str) or not isinstance(date, int) or not labels:
+    text, date = tap.text, tap.shown_at
+    if text is None or date is None or not tap.label_is(BUTTON["confirm"]) or tap.markup == cards.FORMATTED:
         return False
-    title = title_entities(text)
-    if (any(label != BUTTON["confirm"] for label in labels)
-            or any(e not in title and (e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
-        return False
-    s, t = get(task_id)
+    s, t = get(tap.request_id)
     if s.get("State") != "DISABLED":
         return False
     zone = schedule_zone(s)
@@ -1560,17 +1544,19 @@ def activity_task(task_id):
         return {}
 
 
-def handle_callback(cq):
+def handle_callback(tap):
     """Confirm/Cancel buttons on a pending task, Cancel on a follow-up (f<hex>: never "on"), Confirm/Cancel on a
-    move card (handle_move_callback). Only the owner's taps count (email_approval.is_owner:
-    the first allowlisted user), as for every other approval."""
-    user_id, msg, chat_id = h.callback_parts(cq)
-    edit = re.fullmatch(r"task:(ec|ex):(t[0-9a-f]{4}):([0-9a-f]{32})", cq.get("data") or "")
-    if edit:
-        return task_settings.decide(cq, *edit.groups(), get_active_settings_task)
-    m = re.fullmatch(r"task:(on|del|mv2?|mvno2?):([tf][0-9a-f]{4})", cq.get("data") or "")
-    task_id = m[2] if m else None
-    verb = {"on": "confirm", "del": "cancel"}.get(m[1], "move") if m else "tap"
+    move card (handle_move_callback), Confirm/Cancel on a settings card (task_settings.decide). Only the owner's
+    taps count (email_approval.is_owner: the first allowlisted user), as for every other approval."""
+    user_id, chat_id = tap.actor, tap.destination
+    task_card = tap.kind == "task"
+    if (task_card and tap.action in ("ec", "ex") and re.fullmatch(r"t[0-9a-f]{4}", tap.request_id)
+            and re.fullmatch(r"[0-9a-f]{32}", tap.token)):
+        return task_settings.decide(tap, get_active_settings_task)
+    ok = (task_card and tap.action in ("on", "del", "mv", "mv2", "mvno", "mvno2")
+          and bool(re.fullmatch(r"[tf][0-9a-f]{4}", tap.request_id)) and not tap.token)
+    task_id = tap.request_id if ok else None
+    verb = {"on": "confirm", "del": "cancel"}.get(tap.action, "move") if ok else "tap"
 
     task = {}
 
@@ -1580,24 +1566,24 @@ def handle_callback(cq):
         details = {"reason": reason, "origin_trace_id": task.get("origin_trace_id")}
         activity.record(source, verb, outcome, task_id, h.who(user_id), subject, details)
 
-    if not is_owner(user_id) or not m or (m[1] == "on" and is_followup_id(m[2])):
-        record("refused", "not the owner" if m and not is_owner(user_id) else "not allowed")
-        return h.answer_ok(cq, "Not allowed.")
-    action = m[1]
+    if not is_owner(user_id) or not ok or (tap.action == "on" and is_followup_id(task_id)):
+        record("refused", "not the owner" if ok and not is_owner(user_id) else "not allowed")
+        return cards.ack(tap, "Not allowed.")
+    action = tap.action
     if verb == "move":
-        return handle_move_callback(cq, action, task_id)
+        return handle_move_callback(tap)
     if action == "del":
         out = cancel(task_id, actor=h.who(user_id), via="button")
         if out.get("retryable"):
             error = CANCEL_SCHEDULER_FAILED if out.get("scheduler_error") else out["error"]
-            return h.answer_ok(cq, f"❌ {error}")
+            return cards.ack(tap, f"❌ {error}")
         result = "🗑 Cancelled" if out["ok"] else "ℹ️ Already gone"
     else:
         task = activity_task(task_id)
-        if not is_confirm_message(msg, cq.get("data"), task_id):
+        if not is_confirm_message(tap):
             print(f"task callback for {task_id} on a message that isn't its confirmation")
             record("refused", "not the task's own confirmation")
-            return h.answer_ok(cq, "This message can't confirm a task.")
+            return cards.ack(tap, "This message can't confirm a task.")
         try:
             set_state(task_id, "ENABLED")
             result = f"✅ Confirmed: /cancel {task_id} stops it"
@@ -1608,10 +1594,10 @@ def handle_callback(cq):
         except Exception:
             record("failed", "schedule_update_failed")
             raise
-    h.answer_callback(cq, result)
+    cards.toast(tap, result)
     if not chat_id:
         return h.http(200, "ok")
-    return h.append_result(chat_id, msg, result)
+    return cards.finish(tap, result)
 
 
 UNITS = {"m": "minute", "h": "hour", "d": "day"}

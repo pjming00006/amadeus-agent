@@ -130,7 +130,7 @@ class DeployTest(unittest.TestCase):
         self.assertLess(text.index("• second"), text.index("• first"))  # newest first
         self.assertIn(f"compare/{LAST}...{HEAD}", text)
         row = r["reply_markup"]["inline_keyboard"][0]
-        self.assertEqual([b["callback_data"][:-13] for b in row], [f"deploy:{HEAD}", f"deploy:{HEAD}:now"])
+        self.assertEqual([b["callback_data"][:-13] for b in row], [f"deploy:d:{HEAD}", f"deploy:n:{HEAD}"])
         self.assertNotEqual(row[0]["callback_data"][-12:], row[1]["callback_data"][-12:])
         self.assertEqual([b["text"] for b in row], ["Deploy aaaaaaa", "Deploy aaaaaaa Now"])
         for b in row:
@@ -334,7 +334,7 @@ class DeployTest(unittest.TestCase):
         foreign = {"message_id": 6, "chat": {"id": 7}, "text": "🔔 Reminder: stretch",
                    "reply_markup": {"inline_keyboard": [[{"text": "Deploy aaaaaaa", "callback_data": plain}]]}}
         self.refused(plain, foreign)  # a genuine button under another message
-        forged = f"deploy:{OLD}:{'A' * 12}"  # an SHA the Lambda never offered, with a guessed MAC
+        forged = f"deploy:d:{OLD}:{'A' * 12}"  # an SHA the Lambda never offered, with a guessed MAC
         fake = {"message_id": 6, "chat": {"id": 7},
                 "text": msg["text"].replace(HEAD, OLD).replace("aaaaaaa", "ccccccc"),
                 "reply_markup": {"inline_keyboard": [[{"text": "Deploy ccccccc", "callback_data": forged}]]}}
@@ -349,7 +349,7 @@ class DeployTest(unittest.TestCase):
         import tasks
         seen = []
         orig = tasks.handle_callback
-        tasks.handle_callback = lambda cq: seen.append(cq["data"]) or handler.http(200, "ok")
+        tasks.handle_callback = lambda tap: seen.append(f"{tap.kind}:{tap.action}:{tap.request_id}") or handler.http(200, "ok")
         try:
             self.tap("task:on:t1a2b")
         finally:

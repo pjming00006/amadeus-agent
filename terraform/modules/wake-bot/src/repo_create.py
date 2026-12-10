@@ -12,7 +12,7 @@ and asks this function to show the request:
 A tap (handle_callback; the webhook secret, re-read from SSM, and the owner's user ID are checked) is
 accepted only if it matches the stored proposal exactly: the id names a stored proposal, the hash is that
 proposal's, it hasn't expired, the message the owner tapped under is this function's own rendering of it
-(plain text, no hidden entities) and the tapped button carries the right label. The proposal is deleted
+(plain text, no hidden formatting) and the tapped button carries the right label. The proposal is deleted
 first (single use), then Create runs exactly these GitHub calls with the admin token (an SSM SecureString
 only this function's role can read; the host role is denied it, chat.tf), allowlisted in check_request():
   GET  /user                         the token's account must be GITHUB_OWNER
@@ -40,11 +40,11 @@ import urllib.error
 import urllib.request
 
 import activity
+import cards
 from activity_event import valid_trace_id
 from chat.chat_delivery import note as delivery_note, with_note
 import handler as h
-from email_approval import (AUTO_ENTITIES, approval_route, is_owner, normalize, send_routed, tapped_labels, tell_moved,
-                            webhook_secret_now)
+from email_approval import approval_route, is_owner, normalize, send_routed, tell_moved
 
 TOKEN_NAME = "github-repo-admin-token"
 PROPOSAL_TTL = 24 * 3600
@@ -53,7 +53,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # same rule as NAME_RE
 DESCRIPTION_MAX = 200
 PUBKEY_RE = re.compile(r"ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [^\n]*)?")
 ID_RE = re.compile(r"[0-9a-f]{12}")
-CALLBACK_RE = re.compile(r"repo:([cd]):([0-9a-f]{12}):([0-9a-f]{32})")
+HASH_RE = re.compile(r"[0-9a-f]{32}")
 LABELS = {"c": "✅ Create private repo", "d": "🗑 Discard"}
 KEY_TITLE = "remote-agent (aws)"
 API = "https://api.github.com"
@@ -219,18 +219,16 @@ def handle_proposal(req):
     if reason:
         p["fallback_reason"] = reason
     hp = proposal_hash(p)
-    buttons = [[{"text": LABELS[a], "callback_data": f"repo:{a}:{p['id']}:{hp}"} for a in ("c", "d")]]
-    r = send_routed(chat, render(p), asked=asked, kind="repo", reason=reason, trace_id=origin_trace_id,
-                    title=False, reply_markup={"inline_keyboard": buttons})
-    if not (r or {}).get("ok"):
-        return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
-    p["chat_id"], p["message_id"] = chat, r["result"].get("message_id")
+    card = cards.Card(chat, render(p), cards.actions("repo", [[(a, LABELS[a]) for a in ("c", "d")]], p["id"], hp))
+    r = send_routed(card, asked=asked, kind="repo", reason=reason, trace_id=origin_trace_id)
+    if not r.ok:
+        return {"ok": False, "error": f"Telegram refused the message: {r.error}"}
+    p["chat_id"], p["message_id"] = chat, r.message
     try:
         h.ssm.put_parameter(Name=param(p["id"]), Value=json.dumps(p), Type="String", Overwrite=False)
     except Exception as e:  # noqa: BLE001 (the buttons would point at nothing: take them away)
         print(f"repo request {p['id']}: couldn't store it: {e!r}")
-        h.telegram_api("editMessageReplyMarkup", chat_id=chat, message_id=p["message_id"],
-                       reply_markup={"inline_keyboard": []})
+        cards.clear_sent(chat, p["message_id"])
         return {"ok": False, "error": "couldn't store the request"}
     tell_moved(moved_from)
     print(f"repo request {p['id']} ({p['owner']}/{name}) shown to the owner in chat {chat}")
@@ -252,8 +250,7 @@ def handle_discard(req):
                     if p.get("name") else "", {"via": "ra-repo", "origin_trace_id": p.get("origin_trace_id")})
     if p.get("chat_id") and p.get("message_id"):
         try:
-            h.telegram_api("editMessageText", chat_id=p["chat_id"], message_id=p["message_id"],
-                           text=render(p) + "\n\n🗑 Discarded by the agent.", disable_web_page_preview=True)
+            cards.edit_sent(p["chat_id"], p["message_id"], render(p) + "\n\n🗑 Discarded by the agent.")
         except Exception as e:  # noqa: BLE001
             print(f"repo request {pid}: couldn't update the message: {e!r}")
     print(f"repo request {pid} discarded by the host")
@@ -262,87 +259,77 @@ def handle_discard(req):
 
 # --- the tap -------------------------------------------------------------------------------------------
 
-def handle_callback(cq, headers):
+def handle_callback(tap):
     """Create / Discard under a repo proposal."""
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
-    data = cq.get("data") or ""
-    m = CALLBACK_RE.fullmatch(data)
+    user_id, chat_id = tap.actor, tap.destination
+    ok = (tap.kind == "repo" and tap.action in LABELS and bool(ID_RE.fullmatch(tap.request_id))
+          and bool(HASH_RE.fullmatch(tap.token)))
     p = None
     trace_id = activity.new_trace_id()
 
     def record(outcome, reason=None, actor=None):
-        activity.record("repo", "discard" if m and m[1] == "d" else "create", outcome, m[2] if m else None,
-                        actor or h.who(user_id), f"{p['owner']}/{p['name']}" if p else "",
+        activity.record("repo", "discard" if ok and tap.action == "d" else "create", outcome,
+                        tap.request_id if ok else None, actor or h.who(user_id),
+                        f"{p['owner']}/{p['name']}" if p else "",
                         {"reason": reason, "trace_id": trace_id,
                          "origin_trace_id": p.get("origin_trace_id") if p else None})
 
-    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+    if not cards.authentic(tap):
         print("repo callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not ok or not chat_id or not user_id.isdigit():
         print(f"rejected repo callback from {user_id}")
         record("refused", "not allowed")
-        return answer(cq, "Not allowed.")
-    action, pid, hp = m[1], m[2], m[3]
+        return answer(tap, "Not allowed.")
+    action, pid, hp = tap.action, tap.request_id, tap.token
     p = load(pid) if proposals_path() else None
     if not p:
         record("refused", "expired, already used or discarded")
-        return answer(cq, "This request expired, was already used or was discarded.", chat_id, msg)
-    text = msg.get("text")
-    labels = tapped_labels(msg, data)
-    if (proposal_hash(p) != hp or not isinstance(text, str) or normalize(text) != normalize(render(p))
-            or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])
-            or not labels or any(label != LABELS[action] for label in labels)):
+        return answer(tap, "This request expired, was already used or was discarded.", True)
+    if (proposal_hash(p) != hp or tap.text is None or normalize(tap.text) != normalize(render(p))
+            or tap.markup != cards.PLAIN or not tap.label_is(LABELS[action])):
         print(f"repo callback for {pid} on a message that isn't its proposal")
         record("refused", "not the request's own message")
-        return answer(cq, "This message can't create a repository.")
+        return answer(tap, "This message can't create a repository.")
     if not take(pid):
         record("refused", "already used")
-        return answer(cq, "This request was already used.", chat_id, msg)
+        return answer(tap, "This request was already used.", True)
     if p["exp"] <= time.time():
         record("expired", actor="system")
-        return answer(cq, "This request expired; ask the agent again.", chat_id, msg)
+        return answer(tap, "This request expired; ask the agent again.", True)
     if action == "d":
         print(f"repo request {pid} discarded by {user_id}")
         record("discarded")
-        return answer(cq, "Discarded.", chat_id, msg, "🗑 Discarded. Nothing was created.")
+        return answer(tap, "Discarded.", True, "🗑 Discarded. Nothing was created.")
     record("approved")
-    h.notify_approval("repo", pid, trace_id, "ack_failed", lambda: h.answer_callback(cq, "Creating…"),
+    h.notify_approval("repo", pid, trace_id, "ack_failed", lambda: cards.toast(tap, "Creating…"),
                       origin_trace_id=p.get("origin_trace_id"))
     try:
         result = create(p)
     except Refused as e:
         print(f"repo request {pid}: refused: {e}")
         record("failed", "github_refused", actor="system")
-        return done(chat_id, msg, f"❌ Not created: {e}")
+        return cards.finish(tap, f"❌ Not created: {e}")
     except Exception as e:  # noqa: BLE001
         print(f"repo request {pid}: failed: {e!r}")
         record("failed", "create_failed", actor="system")
-        return done(chat_id, msg, f"❌ Failed: {e.__class__.__name__}. Nothing more was tried; see `make wake-logs`.")
+        return cards.finish(tap, f"❌ Failed: {e.__class__.__name__}. Nothing more was tried; see `make wake-logs`.")
     print(f"repo request {pid}: created {result}, approved by {user_id}")
     record("done", actor="system")
     clone_trace = activity.new_trace_id()
-    note = h.queue_approval({"repo_created": {"id": pid, "owner": p["owner"], "name": p["name"]},
-                             "chat_id": chat_id, "user_id": user_id, "text": "", "trace_id": clone_trace},
+    note = h.queue_approval(cards.bridge_body(tap, about_card=False, repo_created={"id": pid, "owner": p["owner"], "name": p["name"]},
+                                              trace_id=clone_trace),
                             "repo", pid, origin_trace_id=p.get("origin_trace_id"), decision_trace_id=trace_id)
-    return done(chat_id, msg, f"✅ Created private repo {result} with the host's deploy key. "
-                              f"The host clones it into ~/workspace/{p['name']} and reports here."
-                + (f"\n{note}" if note else ""))
+    return cards.finish(tap, f"✅ Created private repo {result} with the host's deploy key. "
+                             f"The host clones it into ~/workspace/{p['name']} and reports here."
+                        + (f"\n{note}" if note else ""))
 
 
-def answer(cq, toast, chat_id=None, msg=None, line=None):
-    """Toast; with chat_id, also end the proposal message (no more buttons)."""
-    h.answer_callback(cq, toast)
-    return done(chat_id, msg, line or toast) if chat_id else h.http(200, "ok")
-
-
-def done(chat_id, msg, line):
-    return h.http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"), "disable_web_page_preview": True,
-                                   "text": f"{msg.get('text') or ''}\n\n{line}"[:4096]}), "application/json")
+def answer(tap, toast, end=False, line=None):
+    """Toast; with end, also end the proposal card (no more buttons)."""
+    cards.toast(tap, toast)
+    return cards.finish(tap, line or toast) if end else h.http(200, "ok")
 
 
 # --- GitHub: the only calls this function makes with the admin token ---------------------------------

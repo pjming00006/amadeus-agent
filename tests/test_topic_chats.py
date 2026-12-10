@@ -115,7 +115,8 @@ class LambdaBase(unittest.TestCase):
                 "entities": p.get("entities", []), "reply_markup": p["reply_markup"]}
 
     def tap(self, data, msg, user=42):
-        return tasks.handle_callback({"id": "cq", "from": {"id": user}, "data": data, "message": msg})
+        import telegram_cards
+        return tasks.handle_callback(telegram_cards.parse({"id": "cq", "from": {"id": user}, "data": data, "message": msg}))
 
 
 class MoveTest(LambdaBase):
