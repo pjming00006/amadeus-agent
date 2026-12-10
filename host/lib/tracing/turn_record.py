@@ -11,7 +11,8 @@ current(): the recorded kind of the turn this process is part of (agent-dev, age
 /proc, never from the environment. None outside such a turn; "unknown" when the records can't be read (callers
 treat it as read-only: fail closed).
 
-sign(what, obj): `sudo ra-turn sign task|job` -> root's signed request / job stamp (agent-tasks, dev_jobs.queue_job);
+sign(what, obj): `sudo ra-turn sign task|job|decision` -> root's signed request / job stamp / decision (agent-tasks,
+dev_jobs.queue_job, agent-dev decide); check_decision(req): `sudo ra-turn check decision` (a paused job's runner);
 check_job(job): `sudo ra-turn check job` (the dev-job runner, before it runs a job); verify_job(job): `sudo ra-turn
 verify job` (the bridge's Retry tap: root's own copy of the failed job, when its record wasn't changed). All return
 (result, problem, refused): refused is True when root said no (exit 3), not when it couldn't be asked. trace_id:
@@ -157,6 +158,12 @@ def check_job(job, run=None, trace_id=None):
     (None, problem, refused)."""
     out, problem, refused = _root(["check", "job"], job, run, trace_id)
     return (True, None, False) if problem is None else (None, problem, refused)
+
+
+def check_decision(req, run=None, trace_id=None):
+    """Root checks the owner's signed decision for a paused job (`sudo ra-turn check decision`, the runner only).
+    req: {"job", "since", "decision"}. -> ({"job", "choice"}, None, False) or (None, problem, refused)."""
+    return _json_answer(*_root(["check", "decision"], req, run, trace_id))
 
 
 def sign_continuation(job, trace_id=None):

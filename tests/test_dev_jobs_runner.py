@@ -70,7 +70,9 @@ class RunnerFlowTest(JobHarness):
         self.replies = [("dev-1", PR_BODY.format(what="a")), ("rev-1", REVIEW_CHANGES),
                         ("dev-2", PR_BODY.format(what="b")), ("rev-1", REVIEW_CHANGES),
                         ("dev-3", PR_BODY.format(what="c")), ("rev-1", REVIEW_CHANGES)]
-        job, verdict = self.run_job()
+        # The owner says continue after round 2 (lib/devjobs/dev_job_decision.py; tests/test_dev_job_decision.py).
+        with mock.patch.object(dev_jobs.Runner, "await_decision", lambda runner, rnd, result: "continue"):
+            job, verdict = self.run_job()
         self.assertEqual(verdict, "changes")
         self.assertEqual(len(self.calls), 2 * dev_jobs.MAX_ROUNDS)
         self.assertEqual(job["round"], dev_jobs.MAX_ROUNDS)

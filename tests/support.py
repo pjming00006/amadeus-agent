@@ -192,6 +192,8 @@ def _sign(what, obj, run=None, trace_id=None):
         kind = ra_common.turn.kind_of()
         if what == "task":
             return ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time()), None, False
+        if what == "decision":
+            return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
         stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time())
         keep_signed(obj)
         return stamp, None, False
@@ -233,6 +235,22 @@ def _migrate_job(checkpoint, trace_id=None):
 
 
 turn_record.migrate_job = _migrate_job
+USED_DECISIONS = {}  # nonce -> when root's check took it (the root-only dev-jobs-decisions.json)
+
+
+def _check_decision(req, run=None, trace_id=None):
+    import time
+    ROOT_CALLS.append(("check_decision", trace_id))
+    now = int(time.time())
+    try:
+        jid, choice, nonce = ra_common.signed.check_decision(SIGN_KEY, req, now, USED_DECISIONS)
+    except ra_common.Refused as e:
+        return None, str(e), True
+    USED_DECISIONS[nonce] = now
+    return {"job": jid, "choice": choice}, None, False
+
+
+turn_record.check_decision = _check_decision
 
 
 def agent_actions(action):

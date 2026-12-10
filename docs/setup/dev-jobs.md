@@ -20,7 +20,12 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    It fixes and pushes, then the reviewer checks the fixes and changed code. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
-   At most **3 review rounds** and **120 minutes** per job.
+   At most **3 review rounds** and **120 minutes** per job. If review round 2 still has blocking findings,
+   the job pauses (`needs decision`) and the agent explains the findings in the chat that queued it. Answer
+   there with **continue** (one more fix and review round), **accept** (done, "accepted with follow-ups": the
+   findings go on the PR as follow-ups) or **stop** (done, findings left); the agent runs
+   `agent-dev decide ID continue|accept|stop`. No answer within 24 h ends it with findings left
+   ([details](../architecture/dev-jobs.md#background-dev-jobs)).
    If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
    agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
    PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
