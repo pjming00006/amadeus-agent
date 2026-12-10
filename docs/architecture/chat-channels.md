@@ -103,12 +103,19 @@ a separate capability tied to an enrolled issuer. Support for buttons alone gran
 
 ## Host owner notices
 
-Use `chat.owner_notice` for host chat delivery. The bridge and worker bind a sender at startup.
-`send_text` sends a system notice with the usual bold title or renders light Markdown with
-`markdown=True`. It returns message references scoped to the chat that actually received each
-part, including after migration or private fallback. Use those references to edit delivered
-notices. Card and pin operations return delivery status for the caller to track.
-`send_file` takes file bytes after the caller validates them.
+Use `chat.owner_notice` for synchronous host chat delivery.
+
+- `owner_notice.py` defines logical destinations, delivery results and the `NoticeChannel`
+  protocol. The worker and file entry points select the configured adapter.
+- `telegram_notices.py` binds the Telegram bot and implements text delivery, edits, typing and
+  file uploads. A Slack notice adapter would implement the same protocol in `slack_notices.py`
+  and keep Slack channel and thread checks there.
+- `telegram_groups.py` handles Telegram chat and member lookups, named groups and migrations.
+  The Telegram conversation cards and overview use it for pinned cards.
+
+`send_text` returns references scoped to the chat that received each part, including after
+migration or private fallback. Use those references to edit notices. `send_file` takes file
+bytes after the caller validates them.
 
 - `Private` addresses the owner. The file CLI uses the chat config's allowlist and prefers the
   private chat of the current turn when it belongs to an allowed user.
@@ -121,18 +128,17 @@ notices. Card and pin operations return delivery status for the caller to track.
   An inconclusive lookup prevents delivery.
 
 `chat_delivery` and `dev_chat` keep the routing decisions for stored chats, including delivery
-reports and private fallback. They send through `owner_notice`, while task alerts still handle email.
-The current binding is Telegram. Slack turns use the Slack reply adapter and keep their own thread
-and channel checks.
+reports and private fallback. They send through the notice channel. Task alerts also handle email.
 
 Only these files under `host/lib/chat/` may call the Telegram Bot API directly or import its client.
 `tests/test_repo_tidy.py` checks the host allowlist.
 
-- `owner_notice.py`
 - `telegram_api.py`
 - `telegram_bridge.py`
 - `telegram_files.py`
 - `telegram_format.py`
+- `telegram_groups.py`
+- `telegram_notices.py`
 - `telegram_reply.py`
 
 Root-tool approval cards still go through the wake bot.

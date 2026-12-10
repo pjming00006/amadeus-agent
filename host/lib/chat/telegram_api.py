@@ -7,7 +7,6 @@ import urllib.error
 import urllib.request
 
 from chat import telegram_format
-from chat.telegram_failures import chat_failure_reason
 from host_config import log  # noqa: F401  (same directory)
 
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
@@ -24,6 +23,13 @@ def chat_unavailable(answer):
             and any(text in str(answer.get("description") or "").lower() for text in UNAVAILABLE_TEXT))
 
 
+def migration_target(answer):
+    """Return the new chat ID from a refused Bot API response."""
+    if isinstance(answer, dict) and not answer.get("ok"):
+        return (answer.get("parameters") or {}).get("migrate_to_chat_id")
+    return None
+
+
 def chat_gone(answer):
     """Telegram's refusal of a send -> (reason, new chat id or None) when the chat is gone or unusable (chat not
     found, bot kicked / not a member / blocked, no right to post, a group migrated to a supergroup: the new id),
@@ -31,7 +37,7 @@ def chat_gone(answer):
     if not isinstance(answer, dict) or answer.get("ok"):
         return None
     desc = " ".join(str(answer.get("description") or "").split())[:200]
-    new = (answer.get("parameters") or {}).get("migrate_to_chat_id")
+    new = migration_target(answer)
     if new:
         return desc or "the group became a supergroup", str(new)
     if answer.get("error_code") == 403 or any(t in desc.lower() for t in GONE_TEXT):
@@ -50,24 +56,6 @@ def membership_status(answer):
     if status in ("creator", "administrator", "member", "restricted"):
         return True
     return None
-
-
-def private_group_failure(tg, chat, owner):
-    """Reason the existing owner-and-bot check failed, or None when it passed."""
-    try:
-        answer = tg.call("getChatMember", chat_id=int(chat), user_id=int(owner))
-        member = membership_status(answer)
-        if member is False:
-            return "owner_absent"
-        if member is None:
-            return chat_failure_reason(answer)
-        answer = tg.call("getChatMemberCount", chat_id=int(chat))
-    except Exception:  # noqa: BLE001
-        return "check_failed"
-    if isinstance(answer, dict) and answer.get("ok"):
-        count = answer.get("result")
-        return None if type(count) is int and count == 2 else "check_failed"
-    return chat_failure_reason(answer)
 
 
 class Telegram:

@@ -27,11 +27,11 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import file_policy  # noqa: E402
 import host_config  # noqa: E402
-from chat import owner_notice  # noqa: E402
+from chat import owner_notice, telegram_notices  # noqa: E402
 from tracing import tracing  # noqa: E402
 
-MAX_BYTES = owner_notice.MAX_BYTES
-MAX_CAPTION = owner_notice.MAX_CAPTION
+MAX_BYTES = telegram_notices.MAX_BYTES
+MAX_CAPTION = telegram_notices.MAX_CAPTION
 
 # The refusal list (executables, scripts, secrets by name and location) lives in lib/file_policy.py,
 # shared with ra-drive's uploads.

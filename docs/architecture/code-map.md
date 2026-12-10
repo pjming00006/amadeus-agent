@@ -105,9 +105,9 @@ host/lib/chat/json_http.py       fixed-host HTTPS JSON requests for Slack and th
 host/providers/openai_text/completions.py  stateless text inference for the Slack pilot
 host/systemd/remote-agent-slack.service   opt-in always-on Slack service and private state
 host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
-host/lib/chat/__init__.py        Telegram bridge package
+host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
-host/lib/chat/owner_notice.py   host owner notices, files and pins through logical chat destinations
+host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results
 host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
 host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces
@@ -131,6 +131,8 @@ host/lib/laptop_mcp_auth.py   local bearer for the laptop-browser MCP server (in
 host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> fullbrowser -> home -> laptop -> owner; host names,
                             levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
+host/lib/chat/telegram_groups.py  Telegram pins, chat and member lookups, migration and named groups
+host/lib/chat/telegram_notices.py Telegram notice delivery and file uploads
 host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
                                 legacy text intake, reply routing and text reply delivery for Telegram
 host/lib/chat/text_turn.py       scoped text turn identities, message references and text reply operation

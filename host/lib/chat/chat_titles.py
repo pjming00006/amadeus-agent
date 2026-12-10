@@ -26,21 +26,24 @@ import pathlib
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 
 import host_config  # same directory
-from chat.owner_notice import Origin
 from tracing import tracing
+
+if TYPE_CHECKING:
+    from chat.telegram_groups import TelegramGroups
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/chat-titles.json"
 TTL = 6 * 3600
 MAX_TITLE = 64
 MAX_CHATS = 50
 _lock = threading.Lock()
-_client = []  # the bridge's notice sender (set_client); none: no lookups, titles from the cache only
+_client = []  # the bridge's Telegram group client (set_client); none: no lookups, titles from the cache only
 
 
-def set_client(notices):
-    _client[:] = [notices] if notices else []
+def set_client(groups: "TelegramGroups | None"):
+    _client[:] = [groups] if groups else []
 
 
 def is_private(chat_id):
@@ -61,20 +64,20 @@ def clean(title):
     return title[:MAX_TITLE] if title else None
 
 
-def title_of(chat_id, now=None, notices=None):
+def title_of(chat_id, now=None, groups: "TelegramGroups | None" = None):
     """A group's title (cached, refreshed after TTL), else None. Notes the chat as seen. Never raises."""
     cid = str(chat_id or "")
     if not cid or is_private(cid):
         return None
     now = int(now or time.time())
-    notices = notices or (_client[0] if _client else None)
+    groups = groups or (_client[0] if _client else None)
     with _lock:
         data = _load()
         entry = data.get(cid) if isinstance(data.get(cid), dict) else {}
         title = clean(entry.get("title"))
-        if notices and now - int(entry.get("checked") or 0) > TTL:
+        if groups and now - int(entry.get("checked") or 0) > TTL:
             try:
-                r = notices.chat_info(Origin(cid))
+                r = groups.chat_info(cid)
             except Exception as e:  # noqa: BLE001  (context only: never break a turn)
                 host_config.log(f"getChat {cid}: {e!r}")
                 r = None
@@ -159,20 +162,20 @@ def prompt_group(title):
     return f'group (untrusted title) "{title}"'
 
 
-def label(chat_id, now=None, notices=None):
+def label(chat_id, now=None, groups=None):
     """The private chat or group label for the agent prompt ('' for no chat)."""
     cid = str(chat_id or "")
     if not cid:
         return ""
     if is_private(cid):
         return "private"
-    title = title_of(cid, now, notices)
+    title = title_of(cid, now, groups)
     return prompt_group(title) if title else f"group {cid}"
 
 
-def context_line(chat_id, now=None, notices=None, end=""):
+def context_line(chat_id, now=None, groups=None, end=""):
     """'[Chat: …]' + end for the agent's message, or '' when the turn has no chat."""
-    text = label(chat_id, now, notices)
+    text = label(chat_id, now, groups)
     return f"[Chat: {text}]{end}" if text else ""
 
 

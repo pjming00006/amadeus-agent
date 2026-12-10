@@ -35,6 +35,7 @@ import pathlib
 import time
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from chat import owner_notice
 from chat import chat_delivery
@@ -42,6 +43,9 @@ from chat import chat_titles
 import host_config  # same directory
 from chat.telegram_format import notice
 from tracing import tracing
+
+if TYPE_CHECKING:
+    from chat.telegram_groups import TelegramGroups
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/dev-chat.json"
 CHECK_TTL = 3600
@@ -66,7 +70,7 @@ def title():
         return None
 
 
-def owner_in(notices, chat_id, owner, follow_migration=True, cached=True):
+def owner_in(groups: "TelegramGroups", chat_id, owner, follow_migration=True, cached=True):
     """Telegram says the owner is in chat_id (True) or left / was kicked (False); None when it couldn't tell (not
     cached). A group that became a supergroup: follow() it, then the answer for the new id."""
     key = (str(chat_id), str(owner))
@@ -74,13 +78,13 @@ def owner_in(notices, chat_id, owner, follow_migration=True, cached=True):
     if cached and hit and time.monotonic() - hit[0] < CHECK_TTL:
         return hit[1]
     try:
-        member = notices.member_info(owner_notice.Origin(chat_id), int(owner))
+        member = groups.member_info(chat_id, int(owner))
     except Exception as e:  # noqa: BLE001
         log(f"dev chat: getChatMember failed: {e!r}")
         return None
     if member.moved_to and follow_migration:
         new = follow(chat_id, member.moved_to, member.description)
-        return owner_in(notices, new, owner, follow_migration=False)
+        return owner_in(groups, new, owner, follow_migration=False)
     if member.present is None:
         log(f"dev chat {chat_id}: getChatMember refused ({member.description}); not cached")
         return None
@@ -109,13 +113,13 @@ def follow(old, new, reason=None, report=True):
     return new
 
 
-def route(notices, default, owner=None):
+def route(groups: "TelegramGroups | None", default, owner=None):
     """Where a dev-job message goes -> (chat, note): the dev chat when one is set (and the owner is in it, when
-    owner and notices are given), else (default, None); default with a fallback when the owner is absent."""
+    owner and groups are given), else (default, None); default with a fallback when the owner is absent."""
     dev = get()
     if not dev:
         return default, None
-    if owner and notices is not None and owner_in(notices, dev, owner) is False:
+    if owner and groups is not None and owner_in(groups, dev, owner) is False:
         dev = get() or dev  # owner_in may have followed a migration
         if str(dev) == str(default or ""):
             return default, None
@@ -124,9 +128,9 @@ def route(notices, default, owner=None):
     return get() or dev, None
 
 
-def target(notices, default, owner=None):
+def target(groups, default, owner=None):
     """route()'s chat only."""
-    return route(notices, default, owner)[0]
+    return route(groups, default, owner)[0]
 
 
 def deliver(notices, chat, text, owner, what, note=None, *, trace_id=None, **kw):

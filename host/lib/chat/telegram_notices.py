@@ -1,0 +1,157 @@
+"""Telegram delivery for host notices and files."""
+
+import mimetypes
+import os
+
+import host_config
+from chat import telegram_api
+from chat.owner_notice import Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
+from chat.telegram_failures import chat_failure_reason
+from chat.telegram_groups import TelegramGroups, telegram_destination
+from chat.text_turn import Destination, MessageRef
+
+
+MAX_BYTES = 50 * 1024 * 1024
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_CAPTION = 1024
+PHOTO_EXTENSIONS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+TEXT_LIMIT = telegram_api.TG_LIMIT
+
+
+def configured_private(config, preferred=None):
+    users = host_config.chat_users(config)
+    if not users:
+        raise DeliveryError("no Telegram owner configured (telegram_user_ids is empty)")
+    return Private(preferred if preferred in users else users[0])
+
+
+def _chat(destination):
+    if isinstance(destination, Private):
+        return destination.owner
+    if isinstance(destination, Origin):
+        chat = destination.chat
+        if isinstance(chat, Destination):
+            if (chat.platform != "telegram" or chat.install_id != host_config.ra_name()
+                    or chat.thread_id or chat.workspace_id):
+                raise DeliveryError("unsupported owner notice destination")
+            return int(chat.chat_id)
+        return chat
+    raise TypeError("expected a private or origin destination")
+
+
+class TelegramNotices:
+    """Bind the Telegram client at the entry point. Callers use logical destinations and delivery results."""
+
+    def __init__(self, client, config=None):
+        self._client = client
+        self._config = config
+        self.groups = TelegramGroups(client)
+
+    def send_text(self, destination, text, *, trace_id=None, reply_to=None, buttons=None,
+                  markdown=False, silent=False, title=None):
+        """Send text with the usual notice title or light Markdown. Return references to delivered parts."""
+        options = {"reply_to": reply_to, "buttons": buttons, "markdown": markdown, "silent": silent,
+                   "title": title}
+        if isinstance(destination, Dev):
+            chat, fallback = self.dev_route(destination.default, destination.owner)
+            if not chat:
+                return Delivery([])
+            return self.send_dev(chat, text, destination.owner, ("job", destination.job_id), fallback,
+                                 trace_id=trace_id, **options)
+        if isinstance(destination, NamedGroup):
+            return self.groups.send_named(destination, text, self.send_text, trace_id, options)
+        chat = _chat(destination)
+        errors = []
+        ids = self._client.send(chat, text, errors=errors, **options)
+        gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
+        failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
+        return Delivery(ids, telegram_destination(chat), failure, bool(errors))
+
+    def dev_route(self, default, owner):
+        from chat import dev_chat
+
+        return dev_chat.route(self.groups, default, owner)
+
+    def send_dev(self, chat, text, owner, what, fallback=None, *, trace_id=None, reply_to=None,
+                 buttons=None, markdown=False, silent=False, title=None):
+        """Use an already selected dev route, returning the actual destination and message references."""
+        from chat import dev_chat
+
+        return dev_chat.deliver(self, chat, text, owner, what, fallback, trace_id=trace_id, reply_to=reply_to,
+                                buttons=buttons, markdown=markdown, silent=silent, title=title)
+
+    def edit_text(self, destination, message_id, text, *, html=False, buttons=None):
+        return self._client.edit_text(_chat(destination), message_id, text, html=html, buttons=buttons)
+
+    def edit_notice(self, message, text):
+        return self._client.edit(_chat(Origin(message.destination)), int(message.message_id), text)
+
+    def message_ref(self, destination, message_id):
+        """Restore a reference from a previously saved chat and message ID."""
+        return MessageRef(telegram_destination(_chat(destination)), str(message_id))
+
+    def typing_while(self, destination, stop):
+        self._client.typing_while(_chat(destination), stop)
+
+    def edit_buttons(self, destination, message_id):
+        return self._client.edit_buttons(_chat(destination), message_id)
+
+    def send_file(self, destination, name, data, *, caption=None, meta=None):
+        """Upload bytes already cleared by the caller's file policy."""
+        method, field, mime = _file_details(name, len(data), meta)
+        if self._config is not None and isinstance(destination, Private):
+            destination = configured_private(self._config, destination.owner)
+        answer = self._client.upload(method, _chat(destination), field, name, data, mime, caption or None)
+        if not (answer or {}).get("ok"):
+            raise DeliveryError(f"Telegram refused it: {(answer or {}).get('description') or 'no answer'}")
+        return field
+
+
+def telegram_channel(config, ssm):
+    """Bind the host chat config to the Telegram adapter."""
+    return TelegramNotices(telegram_api.Telegram(host_config.bot_token(config, ssm)), config)
+
+
+def worker_channel():
+    """Return the configured notice sender and default private chat, if available."""
+    try:
+        if not host_config.instance_policy().telegram_clients_enabled():
+            return None, None
+        ssm = host_config.aws_client("ssm")
+        try:
+            config = host_config.chat_config(ssm)
+        except ssm.exceptions.ParameterNotFound:
+            return None, None
+        if config:
+            users = host_config.chat_users(config)
+            return telegram_channel(config, ssm), (users[0] if users else None)
+    except Exception as e:  # noqa: BLE001
+        host_config.log(f"telegram unavailable: {e!r}")
+    return None, None
+
+
+def _file_type(name, size):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in PHOTO_EXTENSIONS and size <= MAX_PHOTO_BYTES:
+        return "sendPhoto", "photo", PHOTO_EXTENSIONS[ext]
+    return "sendDocument", "document", mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+def _file_details(name, size, meta):
+    method, field, mime = _file_type(name, size)
+    if meta is not None:
+        meta.update(bytes=size, kind=field)
+    return method, field, mime
+
+
+def send_configured_file(destination, name, data, *, caption=None, meta=None):
+    """Use the configured bot and its private-chat allowlist for the file CLI."""
+    try:
+        ssm = host_config.aws_client("ssm")
+        config = host_config.chat_config(ssm)
+        channel = telegram_channel(config, ssm)
+    except Exception as e:  # noqa: BLE001
+        _file_details(name, len(data), meta)
+        raise DeliveryError(f"Telegram isn't set up or not reachable ({e.__class__.__name__}); "
+                            "is the wake bot deployed (make telegram-setup)?") from None
+    return channel.send_file(destination, name, data, caption=caption, meta=meta)
