@@ -46,11 +46,16 @@ class TestRunnerTest(unittest.TestCase):
         caller_home = self.root / "caller-home"
         caller_home.mkdir()
         (caller_home / "login.json").touch()
+        caller_git_config = caller_home / "gitconfig"
+        caller_git_config.write_text("[ra-test]\n\tcaller-home = visible\n", encoding="utf-8")
         xdg_keys = (
             "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
             "XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS",
         )
-        self.env.update(HOME=str(caller_home), **dict.fromkeys(xdg_keys, str(caller_home)))
+        self.env.update(
+            HOME=str(caller_home), GIT_CONFIG_GLOBAL=str(caller_git_config),
+            **dict.fromkeys(xdg_keys, str(caller_home)),
+        )
         self.write_module("test_home", f"""
             import os
             import subprocess
@@ -72,6 +77,10 @@ class TestRunnerTest(unittest.TestCase):
                         [sys.executable, "-c", "from pathlib import Path; print(Path.home())"], text=True,
                     ).strip()
                     self.assertEqual(Path(child_home), home_at_import)
+                    git_config = subprocess.run(
+                        ["git", "config", "--get", "ra-test.caller-home"], capture_output=True, text=True,
+                    )
+                    self.assertEqual(git_config.returncode, 1, git_config.stdout + git_config.stderr)
                     Path("observed-home").write_text(child_home)
         """)
         homes = set()
