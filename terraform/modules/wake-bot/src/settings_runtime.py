@@ -14,7 +14,7 @@ _snapshot = ContextVar("owner_settings_snapshot", default=None)
 def store(defaults=None):
     return user_settings.Store(activity.s3() if activity.BUCKET else None, activity.BUCKET,
                                defaults if defaults is not None else {"timezone": os.environ.get("TIMEZONE", "UTC")},
-                               activity.put_json)
+                               activity.put_versioned_json)
 
 
 def begin():

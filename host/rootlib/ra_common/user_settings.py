@@ -1,7 +1,6 @@
 """Owner-wide preferences and conditional storage shared by the host and the wake bot."""
 
 import json
-import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -63,11 +62,11 @@ def host_store(boto3, region, project):
 
 
 class Store:
-    def __init__(self, s3, bucket, defaults, put=None):
+    def __init__(self, s3, bucket, defaults, put_versioned=None):
         self.s3 = s3
         self.bucket = bucket
         self.defaults = defaults
-        self.put = put
+        self.put_versioned = put_versioned
 
     def read(self):
         """Return state and its ETag. A scoped ListBucket grant can make a missing key return 403."""
@@ -106,12 +105,9 @@ class Store:
         return result
 
     def write(self, state, etag):
-        if not self.bucket or self.put is None:
+        if not self.bucket or self.put_versioned is None:
             raise OSError("Settings storage is unavailable.")
-        condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
-        # Make every mutation a new generation, including ones that restore the original value.
-        if self.put(STATE_KEY, dict(state, revision=secrets.token_hex(16)),
-                    conflict_is_stale=True, **condition) is None:
+        if self.put_versioned(STATE_KEY, state, etag) is None:
             raise Conflict()
 
     def set(self, key, value, order):

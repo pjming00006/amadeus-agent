@@ -46,10 +46,7 @@ def write(task_id, state, etag):
     """Return the new ETag, or None if another request won the write."""
     if not activity.BUCKET:
         raise ValueError("Task settings storage is unavailable.")
-    condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
-    state = dict(state, revision=secrets.token_hex(16))
-    result = activity.put_json(PREFIX + task_id, state, conflict_is_stale=True, **condition)
-    return result["ETag"] if result is not None else None
+    return activity.put_versioned_json(PREFIX + task_id, state, etag)
 
 
 def effective(schedule, task, state=None):

@@ -70,7 +70,7 @@ def load_rootlib():
 load_rootlib()
 
 
-from ra_common import Failed, Refused, approval, signed, trace, user_settings  # noqa: E402
+from ra_common import Failed, Refused, approval, signed, trace, turn, user_settings  # noqa: E402
 
 ENV_FILE = "/etc/remote-agent/env"
 SECRETS_DIR = "/srv/agent/secrets"
@@ -93,6 +93,7 @@ def run(argv):
         raise Refused(USAGE)
     _, key, raw = argv
     trace.trace("settings.propose", setting=key if key in user_settings.REGISTRY else None)
+    turn.refuse_side_effect("ra-settings propose")
     try:
         value = user_settings.validate(key, raw)
     except ValueError as exc:
