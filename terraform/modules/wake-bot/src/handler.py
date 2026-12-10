@@ -76,7 +76,6 @@ Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 `make telegram-setup` / `make wake-shortcut`, never by Terraform.
 """
 
-import hmac
 import json
 import os
 import re
@@ -90,6 +89,7 @@ import boto3
 import activity
 from activity_event import valid_trace_id
 from commands import HELP
+from owner_decision import same
 from tgfmt import BUTTON, kept_bold, notice, split_messages, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
@@ -157,10 +157,6 @@ def recheck_secret(name):
     _secret_rechecked[name] = now
     _secrets.pop(name, None)
     return secret(name)
-
-
-def same(a, b):
-    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
 def matches_secret(value, name):

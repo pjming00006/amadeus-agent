@@ -1,0 +1,214 @@
+{
+  "email": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "send",
+    "sig": "ab8bd94fd2291ea70552a8404f48c02b130739909f9c0a6f5de6e53178477508"
+  },
+  "drive": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "share",
+    "sig": "7e72b5091637937d576475f188f210d1e26b82af8f4d19a2bece37e3e70b81ef"
+  },
+  "app": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "approve",
+    "sig": "e9ac141c5ebb881266fdedab8819cd742153159f50fe88c024d28cf55d53b9ab"
+  },
+  "calendar": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "approve",
+    "sig": "9014202da9e4e2f3ea3e8b71bd4ad8c9a01a841bcaee0b293e8be5ba60393b37"
+  },
+  "homeline": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "approve",
+    "sig": "7a90d0fcdfd040adbe210d5c00555869701b757795699d46da068c3e8f7b5a7e"
+  },
+  "routes": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "approve",
+    "sig": "65e8d3907cb3798f6532351db8dc6762daef99d8cf53b0c0533b1c7d25800646"
+  },
+  "peer": {
+    "v": 1,
+    "id": "aaaaaaaaaaaa",
+    "h": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "exp": 1700003600,
+    "p": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "u": "42",
+    "a": "ignore",
+    "sig": "5c7a6a938ffb8855cea05b6defa680e8d2207a48a4c818c269c9bbb274dd6471"
+  },
+  "sendas": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "set_from",
+    "mode": "me",
+    "sig": "ced792c10a986db334cc5139890e3e05beeba1fa2843e83293f6c444bd6cd04d"
+  },
+  "peer_command": {
+    "v": 2,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "peer",
+    "op": "off",
+    "arg": "example",
+    "order": "1700000000:123",
+    "sig": "08877aed33c7e3b245a18309d49742be41518f0d8a3594195746ed31b764499e"
+  },
+  "homeline_switch": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "switch",
+    "mode": "on",
+    "sig": "6a47facca0865a2ea1be03f13fea1b0002efa6ed3ed379cc4d0368e77e2c608a"
+  },
+  "laptop_switch": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "laptop",
+    "mode": "on",
+    "sig": "bb5af9106e3e56ae61a5e1a42e9d3a622f6580162e1c3be820aecc039c9c470d"
+  },
+  "idle_command": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "idle",
+    "op": "set",
+    "name": "hold",
+    "value": "30",
+    "sig": "636c35674ecfda2e5b7e0f1c125137c6a3ba0e58eb21e5ab7c051ec008d1e69c"
+  },
+  "routes_command": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "routes",
+    "op": "set",
+    "kind": "task",
+    "agent": "claude",
+    "account": "main",
+    "mode": "down",
+    "sig": "e3f311a5fbedc778d3036f338740f4a4565a2b0117f1065291b565ff17d7423d"
+  },
+  "routes_command_legacy": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "routes",
+    "op": "set",
+    "kind": "task",
+    "agent": "claude",
+    "account": "main",
+    "sig": "eef72f27a1b73f003f58998f41653abe5508af264a2843168549f9c9cd6016b6"
+  },
+  "profiles_command": {
+    "v": 1,
+    "iat": 1700000000,
+    "exp": 1700003600,
+    "n": "dddddddddddddddddddddddddddddddd",
+    "u": "42",
+    "act": "profiles",
+    "op": "rename",
+    "source": "fast",
+    "name": "Rapidé",
+    "sig": "8d8590c73bb8e8ff031e71b6723e95b9acce6f4e0087a90d9732e78d0665fd5d"
+  },
+  "deploy": {
+    "sha": "abcdef0123abcdef0123abcdef0123abcdef0123",
+    "now": false,
+    "sig": "Y53Tp1v38AoS"
+  },
+  "deploy_now": {
+    "sha": "abcdef0123abcdef0123abcdef0123abcdef0123",
+    "now": true,
+    "sig": "waQoySOKJRhy"
+  },
+  "task_request": {
+    "action": "create",
+    "title": "Café",
+    "v": 1,
+    "origin_kind": null,
+    "exp": 1700000300,
+    "nonce": "dddddddddddddddddddddddddddddddd",
+    "sig": "f917bc9c82884b1970951a975e9eac70671d1b5e025308937ebdc5596a1579f4"
+  },
+  "gpu_request": {
+    "action": "start",
+    "via": "bridge",
+    "v": 1,
+    "exp": 1700000300,
+    "nonce": "dddddddddddddddddddddddddddddddd",
+    "sig": "4f84ab77e4457323f82a74994d7318ac90d81eed917354e15f1465b937c00321"
+  },
+  "job_v1": {
+    "id": "abc123",
+    "task": "Café",
+    "status": "queued",
+    "iat": 1700000000,
+    "sig": "ffb08b324585b6ccf704e83a9cf824261ceff3b5cbc53c468337c86ceb9f633d"
+  },
+  "job_v2": {
+    "id": "abc123",
+    "task": "Café",
+    "status": "queued",
+    "iat": 1700000000,
+    "sig": "dc24858cc14b942de3b8f1e602863b6efcfaf00d3525372361d83f68d5f97d73"
+  },
+  "job_decision": {
+    "v": 1,
+    "job": "abc123",
+    "choice": "accept",
+    "iat": 1700000000,
+    "nonce": "dddddddddddddddddddddddddddddddd",
+    "sig": "20ad1d0d999d78286fc532b0c8ae763a85e80566c3ffc80fd37c630c3442a48b"
+  }
+}

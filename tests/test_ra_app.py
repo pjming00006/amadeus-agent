@@ -32,6 +32,7 @@ from support import ROOT, load_tool
 ra = load_tool("ra-app")
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -618,11 +619,11 @@ class Base(unittest.TestCase):
     def proposals(self):
         return [c["app_proposal"] for c in self.bot.calls if "app_proposal" in c]
 
-    def token(self, prop, action="approve", text=None, exp=None, sign=None):
+    def token(self, prop, action="approve", text=None, exp=None, signing_kind="app"):
         t = {"v": 1, "id": prop["id"], "h": prop["hash"], "a": action,
              "exp": int(time.time()) + 600 if exp is None else exp,
              "p": ra.approval.preview_sha(prop["text"] if text is None else text), "u": OWNER_TG}
-        t["sig"] = (sign or ea.sign_app)(bytes.fromhex(KEY), t)
+        t["sig"] = owner_decision.sign(signing_kind, bytes.fromhex(KEY), t)
         return t
 
     def approve(self, token):
@@ -1070,7 +1071,7 @@ class ApprovalTest(Base):
         bad = self.token(self.prop)
         bad["sig"] = "0" * 64
         self.assertEqual(self.approve(bad)[0], 3)
-        self.assertEqual(self.approve(self.token(self.prop, sign=ea.sign_drive))[0], 3, "another domain's signature")
+        self.assertEqual(self.approve(self.token(self.prop, signing_kind="drive"))[0], 3, "another domain's signature")
         self.assertEqual(self.approve(self.token(self.prop, text="📦 Approve new code for demo? harmless"))[0], 3)
         self.assertEqual(self.approve(self.token(self.prop, exp=int(time.time()) - 1))[0], 3)
         self.assertEqual(self.approve(self.token(self.prop, exp=int(time.time()) + 99999))[0], 3)
@@ -1577,9 +1578,9 @@ class LambdaTest(unittest.TestCase):
         tok = body["app_approval"]
         self.assertEqual((tok["a"], tok["p"]), ("approve", ra.approval.preview_sha("the preview")))
         ra.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS)
-        self.assertEqual(ea.app_signing_input(tok), ra.approval.signing_input(ra.SIGNING_DOMAIN, tok))
-        self.assertNotEqual(tok["sig"], ea.sign_drive(bytes.fromhex(KEY), tok))
-        self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))
+        self.assertEqual(owner_decision.signing_input("app", tok), ra.approval.signing_input(ra.SIGNING_DOMAIN, tok))
+        self.assertNotEqual(tok["sig"], owner_decision.sign("drive", bytes.fromhex(KEY), tok))
+        self.assertNotEqual(tok["sig"], owner_decision.sign("email", bytes.fromhex(KEY), tok))
 
 
 class BridgeTest(unittest.TestCase):

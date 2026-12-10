@@ -25,6 +25,7 @@ import support
 from support import live_turn
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -47,9 +48,9 @@ def last_event(directory):
 class SameBytesTest(unittest.TestCase):
     def test_host_and_lambda_sign_the_same_bytes(self):
         body = {"action": "create", "prompt": "Erinnere mich: 日本 ✅", "chat_id": "-100", "b": [1, None, True]}
-        self.assertEqual(tasks.canonical(body), signed.canonical(body))
-        self.assertEqual(tasks.request_mac(KEY, body), signed.mac(KEY, signed.TASK_DOMAIN, signed.canonical(body)))
-        self.assertEqual((tasks.SIGN_DOMAIN, tasks.REQUEST_TTL, tuple(tasks.SIGNED_ACTIONS)),
+        self.assertEqual(owner_decision.canonical(body), signed.canonical(body))
+        self.assertEqual(owner_decision.sign("task_request", KEY, body), signed.mac(KEY, signed.TASK_DOMAIN, signed.canonical(body)))
+        self.assertEqual((owner_decision.KINDS["task_request"][0], tasks.REQUEST_TTL, tuple(tasks.SIGNED_ACTIONS)),
                          (signed.TASK_DOMAIN, signed.TASK_TTL, signed.SIGNED_ACTIONS))
         self.assertNotEqual(signed.TASK_DOMAIN, signed.JOB_DOMAIN)
 

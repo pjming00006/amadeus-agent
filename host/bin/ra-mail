@@ -89,7 +89,6 @@ import email.policy
 import email.utils
 import getpass
 import hashlib
-import hmac
 import html
 import html.parser
 import json
@@ -168,7 +167,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, correspondents, delegations, files, google  # noqa: E402
+from ra_common import activity, approval, correspondents, delegations, files, google, signed  # noqa: E402
 from ra_common import owner_tz, sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.files import NotSudo, drop_privileges, is_root  # noqa: E402
@@ -3339,7 +3338,7 @@ def apply_card(token, key, now):
             raise Refused(f"card {rid} expired; the email stays in the archive")
         shown = [render_card(meta, h)] + ([render_card(meta, h, fallback=True)]
                                           if meta.get("resume") and action != "resume" else [])
-        if not any(hmac.compare_digest(approval.preview_sha(t), token["p"]) for t in shown):
+        if not any(signed.matches(approval.preview_sha(t), token["p"]) for t in shown):
             raise Refused("the message you tapped isn't this card's own text")
         if action in ("process", "resume") and not peer_still_on(meta, load_peers()):
             raise Refused("this correspondent or thread is paused, or its rule has changed")

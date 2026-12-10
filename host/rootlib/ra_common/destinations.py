@@ -184,7 +184,14 @@ def valid_profile_name(value):
     return isinstance(value, str) and 0 < len(value) <= 60 and value.strip() == value and value.isprintable()
 
 
+PROFILE_COMMAND_DOMAIN = "ra-profile-command/v1"
+
+
+def profile_command_payload(token):
+    """Encode the owner request to prepare a profile preview."""
+    return "\n".join([token["act"], token["op"], token["source"], token["name"],
+                      token["n"], str(token["iat"]), str(token["exp"]), token["u"]])
+
+
 def profile_command_input(token):
-    """Sign the owner request to prepare a profile preview, independently of approval taps."""
-    return "\n".join(["ra-profile-command/v1", token["act"], token["op"], token["source"], token["name"],
-                      token["n"], str(token["iat"]), str(token["exp"]), token["u"]]).encode()
+    return f"{PROFILE_COMMAND_DOMAIN}\n{profile_command_payload(token)}".encode("utf-8")

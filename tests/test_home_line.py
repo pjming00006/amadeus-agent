@@ -41,6 +41,7 @@ rh = load_tool("ra-homeline")
 from ra_common import activity, sealed  # noqa: E402
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -830,11 +831,10 @@ class RootBase(unittest.TestCase):
 
 class SwitchTest(RootBase):
     def token(self, mode, iat=None, n=None, key=KEY):
-        import homeline
         now = int(time.time())
         t = {"v": 1, "act": "switch", "mode": mode, "n": n or os.urandom(16).hex(), "iat": iat or now,
              "exp": now + 600, "u": OWNER_TG}
-        t["sig"] = homeline.sign_switch(bytes.fromhex(key), t)
+        t["sig"] = owner_decision.sign("homeline_switch", bytes.fromhex(key), t)
         return t
 
     def apply(self, token):
@@ -1185,7 +1185,7 @@ class LambdaTest(unittest.TestCase):
         tok = self.queued[-1]["homeline_approval"]
         self.assertEqual((tok["act"], tok["mode"], tok["u"]), ("switch", "on", OWNER_TG))
         rh.check_switch_token(tok, bytes.fromhex(KEY), int(time.time()))
-        self.assertEqual(self.hl.switch_signing_input(tok), rh.switch_signing_input(tok))
+        self.assertEqual(owner_decision.signing_input("homeline_switch", tok), rh.switch_signing_input(tok))
         self.say("/homeline off")
         self.assertEqual(self.queued[-1]["homeline_approval"]["mode"], "off")
         ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
