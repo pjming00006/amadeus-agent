@@ -5,7 +5,7 @@ from unittest import mock
 
 import support  # noqa: F401
 
-from chat import chat_delivery, chat_titles, dev_chat, owner_notice, telegram_api  # noqa: E402
+from chat import chat_delivery, chat_titles, dev_chat, owner_notice, telegram_api, telegram_groups, telegram_notices  # noqa: E402
 from chat.text_turn import Destination, MessageRef  # noqa: E402
 
 TRACE = "t_" + "a" * 16
@@ -14,11 +14,11 @@ TRACE = "t_" + "a" * 16
 class OwnerNoticeTest(unittest.TestCase):
     def setUp(self):
         self.client = telegram_api.Telegram("test")
-        self.channel = owner_notice.TelegramNotices(self.client)
+        self.channel = telegram_notices.TelegramNotices(self.client)
         self.client.call = mock.Mock(return_value={"ok": True, "result": {"message_id": 7}})
 
     def test_origin_keeps_channel_and_normal_formatting(self):
-        with mock.patch.object(owner_notice.host_config, "ra_name", return_value="test"):
+        with mock.patch.object(telegram_notices.host_config, "ra_name", return_value="test"):
             target = owner_notice.Origin(Destination("test", "telegram", "-101"))
             sent = self.channel.send_text(target, "**Update**", markdown=True)
             self.assertEqual(sent.messages, (MessageRef(target.chat, "7"),))
@@ -45,7 +45,7 @@ class OwnerNoticeTest(unittest.TestCase):
             {"ok": True, "result": {"message_id": 7}},
         ]
         with (mock.patch.object(chat_titles, "_load", return_value=state),
-              mock.patch.object(owner_notice.tracing, "write_action") as trace):
+              mock.patch.object(telegram_groups.tracing, "write_action") as trace):
             sent = self.channel.send_text(owner_notice.NamedGroup(title, 42), "Update", trace_id=TRACE)
         self.assertEqual(sent.messages[0].destination.chat_id, "-101")
         self.assertEqual(self.client.call.call_args_list, [
@@ -62,7 +62,7 @@ class OwnerNoticeTest(unittest.TestCase):
                                         (403, "Forbidden: bot was kicked from the group chat")):
             with (self.subTest(error_code=error_code),
                   mock.patch.object(chat_titles, "_load", return_value=state),
-                  mock.patch.object(owner_notice.tracing, "write_action") as trace):
+                  mock.patch.object(telegram_groups.tracing, "write_action") as trace):
                 self.client.call.reset_mock()
                 self.client.call.side_effect = [
                     {"ok": False, "error_code": error_code, "description": description},
@@ -80,7 +80,7 @@ class OwnerNoticeTest(unittest.TestCase):
         for state in ({"-90": {}}, {"-90": {}, "-101": {}}, {"-101": {}, "-90": {}}):
             with (self.subTest(state=state),
                   mock.patch.object(chat_titles, "_load", return_value=state),
-                  mock.patch.object(owner_notice.tracing, "write_action")):
+                  mock.patch.object(telegram_groups.tracing, "write_action")):
                 self.client.call.reset_mock()
                 answers = {"-90": moved, "-101": self.group(-101, "Updates")}
                 lookup_order = list(state) if "-101" in state else ["-90", "-101"]
@@ -102,7 +102,7 @@ class OwnerNoticeTest(unittest.TestCase):
                          {"ok": False, "error_code": 403, "description": "Forbidden"}):
             with (self.subTest(response=response),
                   mock.patch.object(chat_titles, "_load", return_value=state),
-                  mock.patch.object(owner_notice.tracing, "write_action") as trace):
+                  mock.patch.object(telegram_groups.tracing, "write_action") as trace):
                 self.client.call.reset_mock()
                 self.client.call.side_effect = [self.group(-101, "Updates"), response]
                 sent = self.channel.send_text(owner_notice.NamedGroup("Updates", 42), "Update", trace_id=TRACE)
@@ -118,7 +118,7 @@ class OwnerNoticeTest(unittest.TestCase):
                                  (None, "title_unverified")):
             with (self.subTest(response=response),
                   mock.patch.object(chat_titles, "_load", return_value={"-101": {"title": "Updates"}}),
-                  mock.patch.object(owner_notice.tracing, "write_action") as trace):
+                  mock.patch.object(telegram_groups.tracing, "write_action") as trace):
                 self.client.call.reset_mock(return_value=True)
                 self.client.call.return_value = response
                 self.assertFalse(self.channel.send_text(target, "Update", trace_id=TRACE).messages)
@@ -129,7 +129,7 @@ class OwnerNoticeTest(unittest.TestCase):
         state = {"-101": {"title": "Updates"}, "-102": {"title": "Old title"}}
         target = owner_notice.NamedGroup("Updates", 42)
         with (mock.patch.object(chat_titles, "_load", return_value=state),
-              mock.patch.object(owner_notice.tracing, "write_action") as trace):
+              mock.patch.object(telegram_groups.tracing, "write_action") as trace):
             self.client.call.side_effect = [self.group(-101, "Updates"), self.group(-102, "Updates")]
             self.assertFalse(self.channel.send_text(target, "Update", trace_id=TRACE).messages)
             self.assertEqual(self.client.call.call_args_list, [
@@ -166,19 +166,19 @@ class OwnerNoticeTest(unittest.TestCase):
         report.assert_called_once()
 
     def test_worker_respects_instance_switch_before_loading_chat_config(self):
-        with (mock.patch.object(owner_notice.host_config, "instance_policy") as policy,
-              mock.patch.object(owner_notice.host_config, "aws_client") as client):
+        with (mock.patch.object(telegram_notices.host_config, "instance_policy") as policy,
+              mock.patch.object(telegram_notices.host_config, "aws_client") as client):
             policy.return_value.telegram_clients_enabled.return_value = False
             self.assertEqual(owner_notice.worker_channel(), (None, None))
             client.assert_not_called()
 
     def test_worker_uses_the_first_configured_owner(self):
         config = {"telegram_user_ids": [42, 43], "bot_token_parameter": "/test/token"}
-        with (mock.patch.object(owner_notice.host_config, "instance_policy"),
-              mock.patch.object(owner_notice.host_config, "aws_client") as client,
-              mock.patch.object(owner_notice.host_config, "chat_config", return_value=config),
-              mock.patch.object(owner_notice.host_config, "bot_token", return_value="test") as token):
+        with (mock.patch.object(telegram_notices.host_config, "instance_policy"),
+              mock.patch.object(telegram_notices.host_config, "aws_client") as client,
+              mock.patch.object(telegram_notices.host_config, "chat_config", return_value=config),
+              mock.patch.object(telegram_notices.host_config, "bot_token", return_value="test") as token):
             channel, owner = owner_notice.worker_channel()
         token.assert_called_once_with(config, client.return_value)
-        self.assertIsInstance(channel, owner_notice.TelegramNotices)
+        self.assertIsInstance(channel, telegram_notices.TelegramNotices)
         self.assertEqual(owner, "42")

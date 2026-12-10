@@ -61,9 +61,8 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import host_config  # same directory
-from chat import owner_notice
-from chat.owner_notice import TEXT_LIMIT as TG_LIMIT
 from chat.telegram_format import notice, shorten
+from chat.telegram_notices import TEXT_LIMIT as TG_LIMIT
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/overview.json"
@@ -419,7 +418,7 @@ class Overview:
         mode = "edit"
         pin_reason = None
         if mid:
-            answer = self.bridge.notices.edit_card(owner_notice.Private(owner), mid, text, html=True)
+            answer = self.bridge.groups.edit_card(owner, mid, text, html=True)
             if answer.missing:
                 mid, mode = None, "recreate"
             elif not answer.ok:
@@ -445,10 +444,10 @@ class Overview:
 
     def create(self, owner, text):
         """Send and pin silently. Return the message ID and any pin failure code."""
-        answer = self.bridge.notices.send_card(owner_notice.Private(owner), text, html=True)
+        answer = self.bridge.groups.send_card(owner, text, html=True)
         mid = int(answer.message.message_id) if answer.message else None
         if mid:
-            pinned = self.bridge.notices.pin(owner_notice.Private(owner), mid)
+            pinned = self.bridge.groups.pin(owner, mid)
             if not pinned.ok:
                 log(f"overview: couldn't pin it: {pinned.description}")
                 return mid, "pin_failed"
@@ -456,13 +455,13 @@ class Overview:
 
     def check_pinned(self, owner, mid):
         """Restore a missing pin. Return whether it was restored and any failure code."""
-        chat = self.bridge.notices.chat_info(owner_notice.Private(owner))
+        chat = self.bridge.groups.chat_info(owner)
         info = chat.info
         if info is None:
             return False, "pin_check_failed"
         if info.has_pin:
             return False, None
-        if not self.bridge.notices.pin(owner_notice.Private(owner), mid).ok:
+        if not self.bridge.groups.pin(owner, mid).ok:
             return False, "pin_failed"
         return True, None
 
@@ -492,7 +491,7 @@ class Overview:
                 mid, owner = st.get("message_id"), self.bridge.owner
                 unpinned = None
                 if mid and owner:
-                    unpinned = self.bridge.notices.unpin(owner_notice.Private(owner), mid).ok
+                    unpinned = self.bridge.groups.unpin(owner, mid).ok
                 save({"on": False})
                 tracing.write_action("bridge", "overview.off", "ok", "unpin_failed" if unpinned is False else None,
                                      trace)

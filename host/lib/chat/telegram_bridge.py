@@ -106,8 +106,9 @@ import host_config  # same directory
 import idle_stop
 import job_routes
 from devjobs import job_failures, pr_sync
-from chat import mail_turns, owner_notice
+from chat import mail_turns
 from chat import telegram_files, telegram_reply
+from chat.telegram_notices import TelegramNotices
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import task_execution, unattended_turn
@@ -323,7 +324,7 @@ def handle(tg, allowed, state, msg, turn=None):
         return
     if msg.get("mail") or msg.get("jobfail") or msg.get(chat_decisions.KIND):
         mod = chat_decisions if msg.get(chat_decisions.KIND) else job_failures if msg.get("jobfail") else mail_turns
-        return mod.run(sys.modules[__name__], owner_notice.TelegramNotices(tg), agents, msg, state, turn.lock)
+        return mod.run(sys.modules[__name__], TelegramNotices(tg), agents, msg, state, turn.lock)
     if msg.get("command") == "fallback":
         return switch_agent(tg, state, key, msg, agents, turn)
     inbound = None
@@ -368,13 +369,13 @@ def handle(tg, allowed, state, msg, turn=None):
         saved_files = [(str(path), item) for path, item in telegram_files.save_many(tg, msg, files, now)]
         images = [path for path, item in saved_files if telegram_files.is_image(item)]
         if not saved_files:
-            return sw and keep_for_stay(tb, owner_notice.TelegramNotices(tg), state, key, msg, turn, sw, None, None, (), None)
+            return sw and keep_for_stay(tb, TelegramNotices(tg), state, key, msg, turn, sw, None, None, (), None)
     message = text  # Context-free text. Ordered attachments are added after preflight.
     if saved_files:
         brief = None
     else:
         text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
-    back = sw and keep_for_stay(tb, owner_notice.TelegramNotices(tg), state, key, msg, turn, sw, text, brief, images, None, message,
+    back = sw and keep_for_stay(tb, TelegramNotices(tg), state, key, msg, turn, sw, text, brief, images, None, message,
                                preserve_route=preserve_route, saved_files=saved_files)
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
@@ -401,7 +402,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
               message=None, saved_files=(), saved_paths=(), route_state, trace_id, agents,
               inbound: InboundText | None = None):
     """Run, save and index a turn in the selected conversation."""
-    notices = owner_notice.TelegramNotices(tg)
+    notices = TelegramNotices(tg)
     agent, session, account = sel
     trace = {"trace_id": trace_id, "entry": "telegram", "attachments": attachments}
     ordered = route_state is not None
@@ -556,7 +557,7 @@ def offer_fallback(tg, msg, profile, limit, *, routed=None, note=None):
 
 
 def switch_agent(tg, *args, **kwargs):
-    return switch_chat_agent(sys.modules[__name__], tg, *args, notices=owner_notice.TelegramNotices(tg), **kwargs)
+    return switch_chat_agent(sys.modules[__name__], tg, *args, notices=TelegramNotices(tg), **kwargs)
 
 
 def older_than_new(state, key, turn):
@@ -642,7 +643,7 @@ def job_command(text, on_outcome=None):
 
 
 def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
-    return unattended_turn.run_task(sys.modules[__name__], owner_notice.TelegramNotices(tg), agents, msg, task, state, lock, queued)
+    return unattended_turn.run_task(sys.modules[__name__], TelegramNotices(tg), agents, msg, task, state, lock, queued)
 
 
 # --- Main loop -----------------------------------------------------------------
@@ -689,7 +690,8 @@ class Bridge(Controls, Workers):
     def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
                  keep_awake=False):
         self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
-        self.notices = owner_notice.TelegramNotices(tg)
+        self.notices = TelegramNotices(tg)
+        self.groups = self.notices.groups
         self.tb.NOTICES = self.notices  # run_agent's side notices (gpu_wake)
         self.owner = owner              # the owner's chat (= user) id for forwarded-email turns; None: off
         # idle_stop marker (None: don't keep one, e.g. tests); activity() -> the default
@@ -876,7 +878,7 @@ def main():
                     set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None), keep_awake=True)
-    chat_titles.set_client(bridge.notices)  # "[Chat: …]" lines: group titles via getChat
+    chat_titles.set_client(bridge.groups)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
     bridge.init_ci(bridge.activity_bucket, STATE_FILE.with_name("ci-receipts.json"))
