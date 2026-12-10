@@ -175,6 +175,24 @@ job release). Only their wake-bot label checks use the adapter's `tapped_labels`
 The host model in `chat/owner_notice.py` is not in the Lambda bundle, so the wake bot has its own
 card model with the same meaning.
 
+## Task destinations
+
+Scheduled tasks, to-dos and follow-ups (`tasks.py`) deliver to a `Destination`: a platform plus an
+opaque chat id. `tasks.py` compares and passes destinations and never interprets the id. The type
+and the chat lookups are the port `terraform/modules/wake-bot/src/chats.py`.
+
+- **Port.** Parse a chat id, private or group, title, the owner's private chats, whether the owner is
+  in the chat, and its state: reachable, replaced by a new id, or the refusal text. It also parses the
+  platform's "this group has a new id" message into old and new. `tasks.py` decides which tasks move,
+  what is recorded and what is refused.
+- **Telegram adapter.** `telegram_chats.py` owns Telegram's id rules, `getChat`, `getChatMember` and
+  the group-migration fields.
+- **Stored form.** New and rewritten tasks carry `"platform": "telegram"` next to `chat_id`. The Lambda
+  sets it. A task without `platform` is a Telegram task, so older schedules run unchanged. `chat_id`
+  keeps its name, value and type, so earlier Lambda code can read new tasks after a rollback.
+- **Still Telegram only.** The queue message and the signed `agent-tasks` request carry a bare `chat_id`.
+  A second platform would need `platform` there too, and an adapter chosen by it.
+
 ## Telegram feature inventory and Slack v1
 
 **Do** ships in the pilot. **Degrade** ships a smaller form. **Later** leaves the corresponding

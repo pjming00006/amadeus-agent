@@ -79,6 +79,8 @@ wake-bot/src/settings_runtime.py  Load a fresh settings snapshot per Lambda invo
 wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
 wake-bot/src/cards.py           Owner cards: the neutral card and tap model and the send port
 wake-bot/src/telegram_cards.py  Telegram adapter for owner cards: buttons, taps, group check, moved notice
+wake-bot/src/chats.py           Task destinations: platform + opaque chat id, their stored form and the chat-lookup port
+wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, group migration
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
@@ -455,8 +457,8 @@ scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the h
                             docs/architecture/gpu-model-server.md
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call); owner cards go through cards.py (telegram_cards.py
-                            renders them and parses taps); the chat queue (send_to_bridge) and SSM (ssm_value,
-                            secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
+                            renders them and parses taps), task chat lookups through chats.py (telegram_chats.py);
+                            the chat queue (send_to_bridge) and SSM (ssm_value, secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             owner_decision.py: signing registry and signature checks for decisions and root-signed requests;
                             restarts.py: the /deploy overview's restart forecast from the changed files;
                             task_settings.py: owner-approved preference edits in the bot-only task-settings S3 prefix;

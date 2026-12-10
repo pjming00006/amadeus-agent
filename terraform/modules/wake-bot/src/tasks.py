@@ -13,8 +13,8 @@ Ways to create a task:
     the allowlisted user typed it.
   - The host's `agent-tasks` tool (the agent turning plain language into a
     schedule): created DISABLED, and a Confirm/Cancel message goes to Telegram, in a chat
-    the owner is in (owner_in, as for move). Only a Confirm tap from the owner enables it, and only under that message as
-    this Lambda rendered it (confirm_text, re-rendered from the schedule at the message's
+    the owner is in (chats.owner_in, as for move). Only a Confirm tap from the owner enables it, and only
+    under that message as this Lambda rendered it (confirm_text, re-rendered from the schedule at the message's
     date) with the Confirm label: the agent holds the bot token, so it could otherwise put
     a task:on button under any message or label it anything.
   - `agent-tasks followup` (a one-time check-back the agent sets for itself, e.g. "see
@@ -29,27 +29,28 @@ them (`sudo ra-turn sign task`, ra_common/signed.py). Root signs nothing for a f
 investigation turn, no followup or move for a follow-up's run, and puts its own record of the turn in
 origin_kind; the agent user can invoke this function directly, so nothing else would stop it.
 
-Which chat: chat_id is where the task delivers and where its Confirm card goes: the chat it was created in, or
-with `agent-tasks create --chat` another chat the owner named (create_request; the asking chat comes along as
-from_chat_id, only for the activity log and the decision line back to that conversation). Both are in root's
-signature; the owner must be in the target chat and the card must arrive there, else nothing is created. A group's title is kept with the task (chat_title, from getChat
-at creation) so /tasks can say where each task delivers ("private" or the group's title, else the id). When the
-host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup: host
-lib/chat/chat_delivery.py), it sends the result to a migrated group's new id (Telegram's migrate_to_chat_id), else
-the owner's private chat, and reports {"action": "chat_gone"} here (chat_gone_request): Telegram's getChat decides
-what happened. A confirmed migration moves EVERY live task and follow-up on the old id to the new one at once
+Which chat: chat_id is where the task delivers and where its Confirm card goes: the chat it was created in, or with
+`agent-tasks create --chat` another chat the owner named (create_request; the asking chat comes along as from_chat_id,
+only for the activity log and the decision line back to that conversation). Both are in root's signature; the owner
+must be in the target chat and the card must arrive there, else nothing is created. Code here works on a
+chats.Destination (platform + opaque chat id) and asks the chats.py port about the chat; a stored task keeps
+"platform" and "chat_id" (no "platform", from before it existed: Telegram). A group's title is kept with the task
+(chat_title, looked up at creation) so /tasks can say where each task delivers ("private" or the group's title, else
+the id). When the host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup:
+host lib/chat/chat_delivery.py), it sends the result to a migrated group's new id, else the owner's private chat, and
+reports {"action": "chat_gone"} here (chat_gone_request): the platform's own answer (chats.state) decides what
+happened. A confirmed migration moves EVERY live task and follow-up on the old id to the new one at once
 (move_chat_tasks: the schedule's target is rewritten, one move_chat activity event per task), whichever task, job or
 dev-chat message reported it, even a one-time task the Scheduler already deleted; any other report is one deliver
 event.
 
-Titles: tasks created before chat_title was kept show a group's id; list, /tasks and chats refresh them from getChat
-(with_titles: once per chat per call, nothing written). `agent-tasks chats` (chats_request) lists the chats the bot
-knows: the owner's private chat, every chat a task delivers to and the groups the host has seen the owner use, each
-with its title and task count. Each group is checked with getChat: "reachable" only when Telegram answers with the
-chat; a group that became a supergroup (migrate_to_chat_id on getChat's refusal, or, for a basic group getChat still
-answers, on getChatMember's: migrated_to) is folded into its new id, the old id under "was" (read-only: nothing moves here). Telegram's own migrate service
-message (handler.py -> chat_migrated) moves that group's tasks to the new id at once, after getChat confirms it; if
-it never came (or came before this code ran), the first refused delivery to the old id moves them all
+Titles: tasks created before chat_title was kept show a group's id; list, /tasks and chats look them up (with_titles:
+once per chat per call, nothing written). `agent-tasks chats` (chats_request) lists the chats the bot knows: the
+owner's private chat, every chat a task delivers to and the groups the host has seen the owner use, each with its
+title and task count. Each group is checked (chats.state): "reachable" only when the platform answers with the chat; a
+group replaced by a new id is folded into it, the old id under "was" (read-only: nothing moves here). The platform's
+own message about a new id (handler.py -> chat_migrated) moves that group's tasks at once, after chats.state confirms
+it; if it never came (or came before this code ran), the first refused delivery to the old id moves them all
 (chat_gone_request).
 
 Moving a task (`agent-tasks move ID`, move_request): the destination is always the chat the request came from (the
@@ -89,6 +90,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 import activity
 import cards
+import chats
 from activity_event import valid_trace_id
 import handler as h
 import email_approval
@@ -339,9 +341,9 @@ def get(task_id):
     return s, s.task
 
 
-def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
+def create(destination, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
            profile_name=None, kind=None, nonce=None, origin_trace_id=None, preferences=None):
-    """Store one schedule and its optional profile pin."""
+    """Store one schedule, the chat it delivers to (a chats.Destination) and its optional profile pin."""
     profile_id = task_profile_id(profile_id)
     if profile_id and kind == TODO:
         raise ValueError("To-dos do not run a profile.")
@@ -364,11 +366,11 @@ def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
 
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
-    task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "profile_id": profile_id,
+    task = {"id": task_id, **chats.to_stored(destination), "user_id": str(user_id), "profile_id": profile_id,
             "prompt": prompt, "summary": shorten(summary)}
     if name := task_profile_name(profile_id, profile_name):
         task["profile_name"] = name
-    title = chat_title(chat_id)
+    title = chats.title(destination)
     if title:
         task["chat_title"] = title
     if kind in (FOLLOWUP, TODO):
@@ -387,41 +389,28 @@ def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled
     return task_id
 
 
-def chat_title(chat_id):
-    """A group's title (getChat) to keep with its task, for /tasks; None for a private chat or when Telegram
-    doesn't say."""
-    try:
-        if int(chat_id) > 0:
-            return None
-    except (TypeError, ValueError):
-        return None
-    r = h.telegram_answer("getChat", chat_id=int(chat_id))
-    title = ((r or {}).get("result") or {}).get("title") if isinstance(r, dict) and r.get("ok") else None
-    return shorten(" ".join(str(title).split()), 64) if title else None
-
-
 def with_titles(items, cache=None):
     """(schedule, task) pairs with a refreshed chat_title for group tasks that have none (created before titles
-    were kept): one getChat per chat, in memory only (nothing is written). cache: {chat id: title or None}."""
+    were kept): one lookup per chat, in memory only (nothing is written). cache: {destination: title or None}."""
     cache = {} if cache is None else cache
     out = []
     for s, t in items:
-        cid = str(t.get("chat_id") or "")
-        if cid.startswith("-") and not t.get("chat_title"):
-            if cid not in cache:
-                cache[cid] = chat_title(cid)
-            if cache[cid]:
-                t = dict(t, chat_title=cache[cid])
+        dest = chats.from_stored(t)
+        if not t.get("chat_title") and not chats.private(dest):
+            if dest not in cache:
+                cache[dest] = chats.title(dest)
+            if cache[dest]:
+                t = dict(t, chat_title=cache[dest])
         out.append((s, t))
     return out
 
 
-def retarget(task_id, t, chat_id):
-    """Point task task_id (its stored task t) at chat_id, with that chat's title: a migrated group
+def retarget(task_id, t, destination):
+    """Point task task_id (its stored task t) at destination, with that chat's title: a migrated group
     (chat_gone_request) or the owner's Confirm on a move card. -> the new task dict."""
-    t = dict(t, chat_id=int(chat_id))
+    t = dict(t, **chats.to_stored(destination))
     t.pop("chat_title", None)
-    title = chat_title(chat_id)
+    title = chats.title(destination)
     if title:
         t["chat_title"] = title
     schedule_store.update(task_id, task=t)
@@ -429,12 +418,11 @@ def retarget(task_id, t, chat_id):
 
 
 def chat_label(t):
-    """Where a task delivers: "private" (a private chat: its id is the user's), the group's title in quotes,
-    else the group's id."""
-    cid = str(t.get("chat_id") or "")
-    if cid.isdigit():
+    """Where a task delivers: "private", the group's title in quotes, else the group's id."""
+    dest = chats.from_stored(t)
+    if chats.private(dest):
         return "private"
-    return f'"{t["chat_title"]}"' if t.get("chat_title") else cid or "unknown"
+    return f'"{t["chat_title"]}"' if t.get("chat_title") else str(dest) or "unknown"
 
 
 CANCEL_INTENT_FAILED = "Couldn't save the cancellation. The schedule is still in place. Try again."
@@ -713,13 +701,12 @@ def create_followup(req):
         raise ValueError("This run was started by a follow-up, and follow-ups can't set more follow-ups "
                          "(no chains). Tell the owner instead, or use `agent-tasks create` if they asked "
                          "for a task (they confirm it in Telegram).")
-    chat_id, user_id = str(req.get("chat_id", "")).strip(), str(req.get("user_id", "")).strip()
+    dest, user_id = chats.parse(req.get("chat_id")), str(req.get("user_id", "")).strip()
     # Runs without a Confirm, so the FYI, its Cancel button and the results must reach the owner:
-    # only an allowlisted user's private chat (its ID is the user's ID), never a chat the host names.
-    if chat_id not in h.ALLOWED_USER_IDS or user_id not in h.ALLOWED_USER_IDS:
+    # only an allowlisted user's private chat, never a chat the host names.
+    if dest not in chats.owner_chats() or user_id not in h.ALLOWED_USER_IDS:
         raise ValueError("Follow-ups can only be set from the owner's private chat with the bot. "
                          "Use `agent-tasks create` instead (the owner confirms it).")
-    chat_id = int(chat_id)
     reason = " ".join((req.get("reason") or "").split())
     if not reason:
         raise ValueError("A follow-up needs --reason (what you're checking back on, shown to the owner).")
@@ -740,7 +727,7 @@ def create_followup(req):
     if sum(created_today(s, now) for s, _ in followups) >= FOLLOWUP_MAX_PER_DAY:
         raise ValueError(f"Already {FOLLOWUP_MAX_PER_DAY} follow-ups set today (the most per day). "
                          "Use `agent-tasks create` instead (the owner confirms it).")
-    task_id = create(chat_id, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
+    task_id = create(dest, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
                      kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
                      profile_id=request_pin(req), profile_name=req.get("profile_name"), preferences=req.get("preferences"))
     d = as_dict(*get(task_id))
@@ -750,7 +737,7 @@ def create_followup(req):
                   ("Profile", task_profile_label(d["profile"], d.get("profile_name"))), ("Reason", reason),
                   f"\nIt will check:\n{prompt}")
     try:
-        r = cards.send(cards.Card(chat_id, text, cards.actions("task", [[("del", BUTTON["cancel"])]], task_id),
+        r = cards.send(cards.Card(dest.chat_id, text, cards.actions("task", [[("del", BUTTON["cancel"])]], task_id),
                                   cards.TITLED))
         if not r.ok:
             raise RuntimeError(f"Telegram said {r.error!r}"[:200])
@@ -959,19 +946,17 @@ def request_origin(req):
     out = {}
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
         out["conv"] = req["conv_id"]
-    target = str(req.get("chat_id") or "").strip()
-    if not re.fullmatch(r"-?[0-9]{1,20}", target):
-        target = None
+    target = chats.parse(req.get("chat_id"))
     asked_in = from_chat_of(req) if req.get("action") == "create" else None
     if asked_in and asked_in != target:
-        out["chat"] = asked_in
+        out["chat"] = str(asked_in)
         if target:
-            out["to"] = target
-            title = chat_title(target)
+            out["to"] = str(target)
+            title = chats.title(target)
             if title:
                 out["to_title"] = title
     elif target:
-        out["chat"] = target
+        out["chat"] = str(target)
     if re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", str(req.get("account") or "")):
         out["account"] = req["account"]
     return out
@@ -1062,16 +1047,16 @@ GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "deci
 def chat_gone_request(req):
     """The bridge couldn't use a stored chat and sent to the owner's private chat or a migrated group's new id
     (host lib/chat/chat_delivery.py; req "sent_to": where the message went instead, only recorded). The host's word
-    is only the agent user's claim, so Telegram decides (getChat on that chat): a group that became a supergroup
+    is only the agent user's claim, so the platform decides (chats.state on that chat): a group with a new id
     moves EVERY live task and follow-up delivering to the old id to the new one (move_chat_tasks, as chat_migrated
     does), one move_chat event each, also when the report comes from a one-time task the Scheduler already deleted,
-    a job or the dev chat (then the reporter itself gets the deliver event below). A chat Telegram can't use either
-    is recorded as gone (actor system); one Telegram still knows (the bot may only have lost the right to post) as
+    a job or the dev chat (then the reporter itself gets the deliver event below). A chat the platform can't use either
+    is recorded as gone (actor system); one it still knows (the bot may only have lost the right to post) as
     the agent's report. Nothing else changes."""
-    kind, rid, chat = req.get("kind"), str(req.get("id") or ""), str(req.get("chat_id") or "")
-    sent_to = str(req.get("sent_to") or "")
-    if kind not in GONE_SOURCES or not re.fullmatch(r"-?[0-9]{1,20}", chat) or \
-            not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid) or sent_to and not re.fullmatch(r"-?[0-9]{1,20}", sent_to):
+    kind, rid, chat = req.get("kind"), str(req.get("id") or ""), chats.parse(req.get("chat_id"))
+    sent_to = chats.parse(req.get("sent_to"))
+    if kind not in GONE_SOURCES or chat is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid) or \
+            req.get("sent_to") and sent_to is None:
         raise ValueError("bad chat_gone request")
     source, s, t = GONE_SOURCES[kind], None, None
     if source != "chat":
@@ -1081,15 +1066,14 @@ def chat_gone_request(req):
             s, t = get(rid)
         except schedule_store.NotFound:
             pass  # a one-time task the Scheduler deleted after it fired: its chat's other tasks still move
-        if t is not None and str(t.get("chat_id")) != chat:
+        if t is not None and chats.from_stored(t) != chat:
             raise ValueError(f"task {rid} doesn't deliver to chat {chat}")
-    answer = h.telegram_answer("getChat", chat_id=int(chat))
     # A route check can report a private delivery without triggering the existing send-refusal migration path.
-    new = None if req.get("notice_only") is True else migrated_to(chat, answer)
-    refused = isinstance(answer, dict) and not answer.get("ok") or bool(new)
-    details = {"chat": chat, "reason": " ".join(str(req.get("reason") or "").split())[:160] or None,
-               "telegram": answer.get("description") if refused and not answer.get("ok") else None,
-               "sent_to": sent_to or None}
+    state = chats.state(chat, follow=req.get("notice_only") is not True)
+    new, refused = state.moved_to, state.reachable is False
+    details = {"chat": str(chat), "reason": " ".join(str(req.get("reason") or "").split())[:160] or None,
+               "telegram": state.error,
+               "sent_to": str(sent_to) if sent_to else None}
     if req.get("daily_fallback") is True:
         details["daily_fallback"] = True
     summary = (t or {}).get("summary") or ""
@@ -1105,10 +1089,10 @@ def chat_gone_request(req):
 
 
 def move_chat_tasks(old, new, details, items, reporter=None):
-    """A confirmed migration old -> new (the caller asked Telegram): every task in items [(schedule, task)]
-    delivering to old (once each) moves to new (retarget), one move_chat "done" event each (actor system;
-    details, plus "reported_by" for the tasks that didn't report it). -> the moved ids."""
-    here = {s.id: (s, t) for s, t in items if str(t.get("chat_id")) == str(old)}
+    """A confirmed migration old -> new (destinations; the caller asked the platform): every task in items
+    [(schedule, task)] delivering to old (once each) moves to new (retarget), one move_chat "done" event each (actor
+    system; details, plus "reported_by" for the tasks that didn't report it). -> the moved ids."""
+    here = {s.id: (s, t) for s, t in items if chats.from_stored(t) == old}
     moved = []
     for rid, (s, t) in here.items():
         retarget(rid, t, new)
@@ -1118,34 +1102,20 @@ def move_chat_tasks(old, new, details, items, reporter=None):
         moved.append(rid)
     return moved
 
+
 # --- Chats and moving a task to another chat (agent-tasks chats / move) ---------------------------------
 
 MOVE_SUBJECT = "Move here: "
 MOVE_MAX_AGE = 86400  # a move card older than this (by Telegram's date) can't be confirmed any more
 MAX_KNOWN_CHATS = 50
-MEMBER = ("creator", "administrator", "member", "restricted")
 
 
-def owner_in(chat_id):
-    """An allowlisted user can read chat_id: their own private chat, or a group Telegram says they're in."""
-    cid = str(chat_id)
-    if cid in h.ALLOWED_USER_IDS:
-        return True
-    if not cid.startswith("-"):
-        return False
-    for uid in sorted(h.ALLOWED_USER_IDS):
-        r = h.telegram_answer("getChatMember", chat_id=int(cid), user_id=int(uid))
-        status = ((r or {}).get("result") or {}).get("status") if isinstance(r, dict) and r.get("ok") else None
-        if status in MEMBER:
-            return True
-    return False
-
-
-def chat_id_of(value, missing="No current chat: `agent-tasks move` only works in a Telegram chat turn."):
-    v = str(value if value is not None else "").strip()
-    if not re.fullmatch(r"-?[0-9]{1,20}", v):
+def destination_in(value, missing="No current chat: `agent-tasks move` only works in a Telegram chat turn."):
+    """The destination a request names; ValueError (missing) when it has no well-formed one."""
+    dest = chats.parse(value)
+    if dest is None:
         raise ValueError(missing)
-    return v
+    return dest
 
 
 def move_text(t, from_label):
@@ -1161,21 +1131,21 @@ def move_request(req):
     task_id = str(req.get("id") or "")
     if not TASK_ID.fullmatch(task_id):
         raise ValueError(f"bad task id {task_id!r}")
-    dest = chat_id_of(req.get("chat_id"))
+    dest = destination_in(req.get("chat_id"))
     try:
         s, t = get(task_id)
     except schedule_store.NotFound:
         return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id}"}
     (s, t), = with_titles([(s, t)])
-    out = {"id": task_id, "summary": t.get("summary") or "", "from_chat": str(t.get("chat_id") or "")}
+    out = {"id": task_id, "summary": t.get("summary") or "", "from_chat": str(chats.from_stored(t))}
     if is_followup(s, t) and not pending_followup(s):
         return dict(out, ok=False, error=f"follow-up {task_id} already ran or was cancelled")
-    if str(t.get("chat_id")) == dest:
+    if chats.from_stored(t) == dest:
         return dict(out, ok=False, error=f"{task_id} already delivers to this chat ({chat_label(t)}); nothing to move")
-    if not owner_in(dest):
+    if not chats.owner_in(dest):
         return dict(out, ok=False, error="The owner isn't in this chat (or Telegram didn't say), so a task can't "
                                          "move here.")
-    r = cards.send(cards.Card(int(dest), move_text(t, chat_label(t)), cards.actions(
+    r = cards.send(cards.Card(dest.chat_id, move_text(t, chat_label(t)), cards.actions(
         "task", [[("mv2", BUTTON["confirm"]), ("mvno2", BUTTON["cancel"])]], task_id), cards.TITLED))
     if not r.ok:
         return dict(out, ok=False, error="Couldn't post the Confirm card in this chat; nothing changed.")
@@ -1183,10 +1153,10 @@ def move_request(req):
                 now_delivers_to=chat_label(t), card_id=move_card_id(dest, r.message))
 
 
-def move_card_id(chat_id, message_id):
+def move_card_id(destination, message_id):
     """Join each move proposal to its own card. Several cards may refer to one task."""
-    if type(message_id) is int and re.fullmatch(r"-?[0-9]{1,20}", str(chat_id)):
-        return f"{chat_id}:{message_id}"
+    if type(message_id) is int and destination is not None:
+        return f"{destination}:{message_id}"
     return None
 
 
@@ -1203,32 +1173,32 @@ def is_move_message(tap, t):
 
 def handle_move_callback(tap):
     """Only the owner's taps reach here (handle_callback checked is_owner)."""
-    user_id, chat_id, verb, task_id = tap.actor, tap.destination, tap.action, tap.request_id
+    user_id, dest, verb, task_id = tap.actor, chats.parse(tap.destination), tap.action, tap.request_id
     source = "followup" if is_followup_id(task_id) else "task"
     # Old cards have only a task ID in the proposal log. Keep that join for their callbacks.
-    card_id = move_card_id(chat_id, tap.message) if verb.endswith("2") else None
+    card_id = move_card_id(dest, tap.message) if verb.endswith("2") else None
 
     def record(outcome, summary="", **details):
         activity.record(source, "move", outcome, task_id, h.who(user_id), MOVE_SUBJECT + summary if summary else "",
-                        dict({"to": str(chat_id) if chat_id else None, "card_id": card_id}, **details))
+                        dict({"to": str(dest) if dest else None, "card_id": card_id}, **details))
 
     try:
         s, t = get(task_id)
     except schedule_store.NotFound:
         record("noop", reason="no longer exists")
         cards.toast(tap, "ℹ️ This task no longer exists")
-        return cards.finish(tap, "ℹ️ This task no longer exists") if chat_id else h.http(200, "ok")
+        return cards.finish(tap, "ℹ️ This task no longer exists") if dest else h.http(200, "ok")
     summary = t.get("summary") or ""
     if verb in ("mvno", "mvno2"):
         record("discarded", summary)
         result = "🗑 Cancelled. It still delivers where it did."
     else:
         (s, shown), = with_titles([(s, t)])
-        if not chat_id or not is_move_message(tap, shown):
+        if not dest or not is_move_message(tap, shown):
             print(f"move callback for {task_id} on a message that isn't its move card")
             record("refused", reason="not the task's own move card")
             return cards.ack(tap, "This message can't move a task.")
-        if str(t.get("chat_id")) == str(chat_id):
+        if chats.from_stored(t) == dest:
             record("noop", summary, reason="already delivers here")
             result = "ℹ️ It already delivers to this chat"
         elif is_followup(s, t) and not pending_followup(s):
@@ -1236,105 +1206,66 @@ def handle_move_callback(tap):
             result = "ℹ️ This follow-up already ran or was cancelled"
         else:
             try:
-                retarget(task_id, t, chat_id)
+                retarget(task_id, t, dest)
             except Exception:
                 record("failed", summary, reason="schedule_update_failed")
                 raise
-            record("confirmed", summary, **{"from": str(t.get("chat_id"))})
+            record("confirmed", summary, **{"from": str(chats.from_stored(t))})
             result = "✅ Moved: its results now come to this chat"
     cards.toast(tap, result)
-    return cards.finish(tap, result) if chat_id else h.http(200, "ok")
-
-
-def migrated_to(chat_id, answer):
-    """A group that became a supergroup -> the new id (str), else None. answer: getChat's on chat_id. Telegram's
-    parameters.migrate_to_chat_id on a getChat refusal, or, when getChat still answers for a basic group (type
-    "group" or none), on getChatMember's refusal for an allowlisted user: the one call seen to carry it live
-    (2026-12-04, the dev chat). Whether getChat refuses an old group is unverified."""
-    if not isinstance(answer, dict):
-        return None
-    if not answer.get("ok"):
-        new = (answer.get("parameters") or {}).get("migrate_to_chat_id")
-    elif (answer.get("result") or {}).get("type") not in (None, "group") or not h.ALLOWED_USER_IDS:
-        return None
-    else:
-        r = h.telegram_answer("getChatMember", chat_id=int(chat_id), user_id=int(sorted(h.ALLOWED_USER_IDS)[0]))
-        new = (r.get("parameters") or {}).get("migrate_to_chat_id") \
-            if isinstance(r, dict) and not r.get("ok") else None
-    return str(new) if new and str(new) != str(chat_id) else None
-
-
-def chat_state(chat_id):
-    """getChat on a group -> (title or None, reachable, new id or None). reachable: True when Telegram answers
-    with the chat, False when it refuses or the group became a supergroup (then the new id, migrated_to()),
-    None when Telegram couldn't be reached."""
-    r = h.telegram_answer("getChat", chat_id=int(chat_id))
-    if not isinstance(r, dict):
-        return None, None, None
-    new = migrated_to(chat_id, r)
-    if r.get("ok"):
-        title = (r.get("result") or {}).get("title")
-        return (shorten(" ".join(str(title).split()), 64) if title else None), not new, new
-    return None, False, new
+    return cards.finish(tap, result) if dest else h.http(200, "ok")
 
 
 def chats_request(req):
     """agent-tasks chats: the owner's private chat(s), every chat a task delivers to, and the chats the host
-    knows (req "known": ids the bridge has seen; only kept when Telegram still knows the chat), with title and
-    tasks. A group that became a supergroup (getChat on the old id says so) is folded into its new id: one entry,
+    knows (req "known": ids the bridge has seen; only kept when the platform still knows the chat), with title and
+    tasks. A group replaced by a new id (chats.state on the old one says so) is folded into it: one entry,
     the old id under "was", its tasks counted there (they move on their next run, chat_gone_request). Read-only."""
     items = live(prune(list_all()))
     by_chat = {}
     for s, t in items:
-        by_chat.setdefault(str(t.get("chat_id") or ""), []).append(t)
-    known = [str(x) for x in (req.get("known") or [])[:MAX_KNOWN_CHATS] if re.fullmatch(r"-?[0-9]{1,20}", str(x))]
-    ids = list(dict.fromkeys([*sorted(h.ALLOWED_USER_IDS), *by_chat, *known]))
-    info = {}  # group id -> chat_state(): one getChat per group
+        by_chat.setdefault(chats.from_stored(t), []).append(t)
+    known = [d for d in map(chats.parse, (req.get("known") or [])[:MAX_KNOWN_CHATS]) if d]
+    mine = chats.owner_chats()
+    dests = [d for d in dict.fromkeys([*mine, *by_chat, *known]) if str(d)]
+    info = {}  # group -> chats.state(): one lookup per group
 
-    def look(cid):
-        if cid not in info:
-            info[cid] = chat_state(cid)
-        return info[cid]
+    def look(dest):
+        if dest not in info:
+            info[dest] = chats.state(dest)
+        return info[dest]
 
-    moved = {cid: look(cid)[2] for cid in ids if cid.startswith("-") and look(cid)[2]}  # old -> new (one hop)
+    moved = {d: look(d).moved_to for d in dests if not chats.private(d) and look(d).moved_to}  # old -> new (one hop)
     out = []
-    for cid in dict.fromkeys(moved.get(cid, cid) for cid in ids):
-        if not cid:
-            continue
-        olds = [o for o, n in moved.items() if n == cid]
-        tasks_here = by_chat.get(cid, []) + [t for o in olds for t in by_chat.get(o, [])]
-        entry = {"chat_id": cid, "tasks": len(tasks_here), "task_ids": [t.get("id") for t in tasks_here]}
-        if not cid.startswith("-"):
-            if cid not in h.ALLOWED_USER_IDS:
+    for dest in dict.fromkeys(moved.get(d, d) for d in dests):
+        olds = [o for o, n in moved.items() if n == dest]
+        tasks_here = by_chat.get(dest, []) + [t for o in olds for t in by_chat.get(o, [])]
+        entry = {"chat_id": str(dest), "tasks": len(tasks_here), "task_ids": [t.get("id") for t in tasks_here]}
+        if chats.private(dest):
+            if dest not in mine:
                 continue  # not a chat the owner has with the bot
             out.append(dict(entry, kind="private", title=None, label="private"))
             continue
-        title, reachable, _ = look(cid)
-        title = title or next((t.get("chat_title") for t in tasks_here if t.get("chat_title")), None)
+        state = look(dest)
+        title = state.title or next((t.get("chat_title") for t in tasks_here if t.get("chat_title")), None)
         if not title and not tasks_here:
-            continue  # a chat the host named that Telegram doesn't know (or the bot left): not listed
+            continue  # a chat the host named that the platform doesn't know (or the bot left): not listed
         if olds:
-            entry["was"] = olds
-        out.append(dict(entry, kind="group", title=title, label=f'"{title}"' if title else cid,
-                        reachable=reachable))
+            entry["was"] = [str(o) for o in olds]
+        out.append(dict(entry, kind="group", title=title, label=f'"{title}"' if title else str(dest),
+                        reachable=state.reachable))
     return {"ok": True, "chats": out}
 
 
-def chat_migrated(msg):
-    """Telegram's service message for a group that became a supergroup (webhook "message" with
-    migrate_to_chat_id in the old group, migrate_from_chat_id in the new one; both may come). Telegram must name
-    the same new id for the old one (migrated_to: getChat, else getChatMember); then every live task delivering to
-    the old id moves there (move_chat_tasks, as chat_gone_request does on a delivery refusal), one move_chat activity event each
+def chat_migrated(old, new):
+    """The platform's message says group old is now new (chats.parse_move; anyone could have sent it). The platform
+    must name the same new id for the old one (chats.state); then every live task delivering to the old id moves
+    there (move_chat_tasks, as chat_gone_request does on a delivery refusal), one move_chat activity event each
     (actor system). Not confirmed: one move_chat "refused" event per such task (reason "not confirmed"), nothing
     moves. No task on the old id: nothing is asked or recorded."""
-    chat = (msg.get("chat") or {}).get("id")
-    old, new = (chat, msg.get("migrate_to_chat_id")) if msg.get("migrate_to_chat_id") else \
-        (msg.get("migrate_from_chat_id"), chat)
-    if not (isinstance(old, int) and isinstance(new, int) and old < 0 and new < 0 and old != new):
-        return []
-    here = [(s, t) for s, t in live(list_all()) if str(t.get("chat_id")) == str(old)]  # live(): not finished ones
-    if here and chat_state(old)[2] != str(new):
-        print(f"migration {old} -> {new} not confirmed by Telegram; nothing moved")
+    here = [(s, t) for s, t in live(list_all()) if chats.from_stored(t) == old]  # live(): not finished ones
+    if here and chats.state(old).moved_to != new:
+        print(f"migration {old} -> {new} not confirmed by the platform; nothing moved")
         for s, t in here:
             activity.record("followup" if is_followup(s, t) else "task", "move_chat", "refused", s.id, "system",
                             t.get("summary") or "", {"chat": str(old), "to": str(new), "reason": "not confirmed"})
@@ -1366,17 +1297,17 @@ def create_request(req):
     chat. With --chat (from_chat_id: the chat the agent was asked in) that is another chat the owner named; both
     are in root's signature, so neither changes afterwards. The owner must be in it and the card must arrive
     there, else nothing is created."""
-    chat_id = int(chat_id_of(req.get("chat_id"), "No chat to confirm in."))
-    elsewhere = from_chat_of(req) is not None and from_chat_of(req) != str(chat_id)
+    dest = destination_in(req.get("chat_id"), "No chat to confirm in.")
+    elsewhere = from_chat_of(req) not in (None, dest)
     where = "that chat" if elsewhere else "this chat"
-    if not owner_in(chat_id):
+    if not chats.owner_in(dest):
         raise ValueError(f"The owner isn't in {where} (or Telegram didn't say, e.g. the bot isn't in it), so a "
                          f"task can't be created there.")
     expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
     kind = req.get("kind")
     if kind not in (None, "task", TODO):
         raise ValueError(f"Unknown task kind {kind!r}: use a task or a to-do.")
-    task_id = create(chat_id, req.get("user_id", ""), req.get("prompt"), req.get("summary"), expr,
+    task_id = create(dest, req.get("user_id", ""), req.get("prompt"), req.get("summary"), expr,
                      req.get("until"), profile_id=request_pin(req), nonce=req.get("nonce"),
                      profile_name=req.get("profile_name"),
                      origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None,
@@ -1385,7 +1316,7 @@ def create_request(req):
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
     try:
-        r = cards.send(cards.Card(chat_id, confirm_text(d, warning), cards.actions(
+        r = cards.send(cards.Card(dest.chat_id, confirm_text(d, warning), cards.actions(
             "task", [[("on", BUTTON["confirm"]), ("del", BUTTON["cancel"])]], task_id), cards.TITLED))
         problem = None if r.ok else str(r.error or "no answer")[:160]
     except Exception as e:  # noqa: BLE001 - any failure: no card, so nobody can confirm it
@@ -1427,9 +1358,8 @@ def get_active_settings_task(task_id):
 
 
 def from_chat_of(req):
-    """create --chat: the chat the agent was asked in (a well-formed id), else None."""
-    v = str(req.get("from_chat_id") or "").strip()
-    return v if re.fullmatch(r"-?[0-9]{1,20}", v) else None
+    """create --chat: the chat the agent was asked in, else None."""
+    return chats.parse(req.get("from_chat_id"))
 
 
 # --- Telegram ----------------------------------------------------------------
@@ -1609,7 +1539,7 @@ def handle_command(cmd, text, chat_id, user_id):
         else:
             expr, summary, until = parse_every(spec)
         try:
-            task_id = create(chat_id, user_id, prompt, summary, expr, until, enabled=True)
+            task_id = create(chats.parse(chat_id), user_id, prompt, summary, expr, until, enabled=True)
         except (ValueError, schedule_store.Rejected) as e:
             activity.record("task", cmd, "refused", None, h.who(user_id), summary, {"reason": str(e)})
             raise
