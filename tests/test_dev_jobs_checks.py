@@ -6,6 +6,9 @@ Telegram and agent turns (test_dev_jobs_salvage.GitJobTest).
 - after a sync turn the runner runs `make validate` itself: passes -> review as before (the prompt says so);
   fails -> one fresh fix turn with the failing output, then a second run; fails again -> needs attention, the
   merge never reaches origin; each run's duration in the job log and a dev_job.check trace event
+- after a dev or fix turn (turn_check) the runner runs the same check before the push: passes -> review (the prompt
+  says so); fails -> one check fix turn, then a second run; still failing -> the reviewer gets the result; a fix turn
+  without commits isn't checked again; dev_job.check events carry the stage
 - until the check has passed, nothing of the merge reaches origin or stays on the local branch: a usage limit or
   provider error in the fix turn, a timeout in the sync turn, a cancel or the job deadline during a check run
   (which still leaves its duration and a dev_job.check event); uncommitted changes make a pass a failure
@@ -55,6 +58,11 @@ def trace_actions(action):
     return out
 
 
+def checks(stage):
+    """The dev_job.check events of the runner's check after `stage` (sync | dev | fix) turns."""
+    return [e for e in trace_actions("dev_job.check") if e["meta"].get("stage") == stage]
+
+
 class JobTest(MainMoves, GitJobTest):
     def setUp(self):
         super().setUp()
@@ -87,7 +95,7 @@ class RepoCheckAfterSyncTest(JobTest):
         self.assertNotIn("Run the repo's check", sync_ask)
         self.assertIn("The runner's repo check after the merge: `make validate` passed.", self.calls[2][0])
         self.assertRegex(self.job_log(), r"repo check \(`make validate`, run 1\): passed in \d+ min \d+ s")
-        (e,) = trace_actions("dev_job.check")
+        (e,) = checks("sync")
         self.assertEqual((e["tool"], e["outcome"], e["reason"], e["trace_id"]), ("dev_job", "ok", None, job["trace_id"]))
         self.assertEqual((e["meta"]["job_id"], e["meta"]["attempt"], e["meta"]["exit_code"]), ("abcdef", 1, 0))
         self.assertIsInstance(e["meta"]["duration_ms"], int)
@@ -112,7 +120,7 @@ class RepoCheckAfterSyncTest(JobTest):
         # Nested make can log its working directory before the check output.
         self.assertIn("\ncheck: check.txt is not ok\n", log)
         self.assertRegex(log, r"run 2\): passed in")
-        events = trace_actions("dev_job.check")
+        events = checks("sync")
         self.assertEqual([(e["outcome"], e["reason"], e["meta"]["attempt"]) for e in events],
                          [("error", "failed", 1), ("ok", None, 2)])
         self.assertNotIn("check.txt", json.dumps(events))  # metadata only
@@ -129,7 +137,7 @@ class RepoCheckAfterSyncTest(JobTest):
         self.assertIn("check: check.txt is not ok", msg)
         self.assertNotIn("/deploy", msg)
         self.assertEqual(self.sh(self.origin, "rev-list", "--merges", "--count", f"main..{job['branch']}"), "0")
-        self.assertEqual([e["outcome"] for e in trace_actions("dev_job.check")], ["error", "error"])
+        self.assertEqual([e["outcome"] for e in checks("sync")], ["error", "error"])
 
     def assert_merge_kept_off(self, job):
         """Neither origin nor the local branch (if cleanup kept it) has the merge."""
@@ -161,7 +169,7 @@ class RepoCheckAfterSyncTest(JobTest):
         job = self.run_job()
         self.assertEqual((job["status"], job["error"]), ("failed", "job took longer than 120 min"))
         self.assert_merge_kept_off(job)
-        self.assertEqual(trace_actions("dev_job.check"), [])  # never got to the check
+        self.assertEqual(checks("sync"), [])  # never got to the check
 
     def test_uncommitted_fix_doesnt_count_as_a_pass(self):
         def edit_only(cwd):
@@ -172,7 +180,7 @@ class RepoCheckAfterSyncTest(JobTest):
         self.assertIn("still fails", job["attention"])
         self.assertIn("these changes aren't committed", self.job_log())
         self.assertIn(" M check.txt", self.job_log())
-        self.assertEqual([(e["outcome"], e["reason"]) for e in trace_actions("dev_job.check")],
+        self.assertEqual([(e["outcome"], e["reason"]) for e in checks("sync")],
                          [("error", "failed"), ("error", "uncommitted")])
         self.assert_merge_kept_off(job)
 
@@ -189,7 +197,7 @@ class RepoCheckAfterSyncTest(JobTest):
         job = self.run_job()
         self.assertEqual(job["status"], "cancelled")
         self.assertRegex(self.job_log(), r"run 1\): stopped in \d+ min \d+ s \(cancelled\)")
-        (e,) = trace_actions("dev_job.check")
+        (e,) = checks("sync")
         self.assertEqual((e["outcome"], e["reason"], e["trace_id"]), ("error", "cancelled", job["trace_id"]))
         self.assertIsInstance(e["meta"]["duration_ms"], int)
         self.assert_merge_kept_off(job)
@@ -198,7 +206,7 @@ class RepoCheckAfterSyncTest(JobTest):
         self.steps = self.synced(self.slow_check(lambda: setattr(self.runner, "deadline", 0)))
         job = self.run_job()
         self.assertEqual((job["status"], job["error"]), ("failed", "job took longer than 120 min"))
-        (e,) = trace_actions("dev_job.check")
+        (e,) = checks("sync")
         self.assertEqual((e["outcome"], e["reason"]), ("error", "job_timeout"))
         self.assert_merge_kept_off(job)
 
@@ -210,7 +218,7 @@ class RepoCheckAfterSyncTest(JobTest):
         job = self.run_job()
         self.assertEqual(job["verdict"], "approve")
         self.assertIn("no repo check found", self.job_log())
-        (e,) = trace_actions("dev_job.check")
+        (e,) = checks("sync")
         self.assertEqual((e["outcome"], e["reason"]), ("refused", "no_check"))
 
     def test_repo_check_finds_the_validate_target_only(self):
@@ -223,6 +231,92 @@ class RepoCheckAfterSyncTest(JobTest):
         self.assertEqual(dev_job_sync.repo_check(d), ["make", "validate"])
 
 
+@unittest.skipUnless(shutil.which("git") and shutil.which("make"), "needs git and make")
+class RepoCheckAfterDevTurnTest(JobTest):
+    """The runner's check after a dev or fix turn (dev_job_sync.turn_check), before the push and the review."""
+    CHECK_LINE = "The runner's repo check after the last dev turn: "
+
+    def dev(self, *more):
+        return [edit_f("branch version\n", "the change"), *more, PR_BODY.format(what="x")]
+
+    def test_dev_turn_check_passes_then_review(self):
+        self.steps = [self.dev(), REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"]), ("done", "approve"))
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertIn(self.CHECK_LINE + "`make validate` passed", self.calls[1][0])
+        self.assertRegex(self.job_log(), r"dev turn: repo check \(`make validate`, run 1\): passed in \d+ min \d+ s")
+        (e,) = checks("dev")
+        self.assertEqual((e["outcome"], e["reason"], e["trace_id"]), ("ok", None, job["trace_id"]))
+        self.assertEqual((e["meta"]["job_id"], e["meta"]["round"], e["meta"]["attempt"]), ("abcdef", "0", 1))
+        self.assertIsInstance(e["meta"]["duration_ms"], int)
+
+    def test_dev_turn_check_fails_then_check_fix_turn_then_passes(self):
+        self.steps = [self.dev(set_check("bad")), [set_check("ok"), "Fixed check.txt in 1234567."], REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"]), ("done", "approve"))
+        self.assertEqual(self.roles(), ["dev", "dev", "review"])
+        fix_ask, fix_env = self.calls[1]
+        for text in ("Check fix turn", "after the last dev turn", "Command: `make validate`",
+                     "check: check.txt is not ok", "Don't run the full check yourself"):
+            self.assertIn(text, fix_ask)
+        self.assertNotIn("merge commit", fix_ask)
+        self.assertIn("Background dev job", fix_env["RA_INSTRUCTIONS"])  # the dev rules
+        self.assertEqual(job["dev_sessions"], ["s1", "s2"])  # a fresh session for the check fix turn
+        self.assertIn(self.CHECK_LINE + "`make validate` passed after a check fix turn", self.calls[2][0])
+        events = checks("dev")
+        self.assertEqual([(e["outcome"], e["reason"], e["meta"]["attempt"]) for e in events],
+                         [("error", "failed", 1), ("ok", None, 2)])
+        self.assertNotIn("check.txt", json.dumps(events))  # metadata only
+        self.assertEqual(self.sh(self.origin, "show", f"{job['branch']}:check.txt"), "ok")
+
+    def test_check_still_failing_goes_to_the_reviewer(self):
+        self.steps = [self.dev(set_check("bad")), ["Couldn't find it."], REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"]), ("done", "approve"))  # the reviewer decides, not the runner
+        self.assertEqual(self.roles(), ["dev", "dev", "review"])
+        review_ask = self.calls[2][0]
+        self.assertIn(self.CHECK_LINE + "`make validate` FAILED, also after one check fix turn", review_ask)
+        self.assertIn("check: check.txt is not ok", review_ask)
+        self.assertEqual([e["outcome"] for e in checks("dev")], ["error", "error"])
+
+    def test_fix_turn_check_fails_then_check_fix_turn_then_passes(self):
+        self.steps = [self.dev(), REVIEW_CHANGES,
+                      [set_check("bad"), PR_BODY.format(what="fixed")],
+                      [set_check("ok"), "Fixed check.txt."],
+                      REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"], job["round"]), ("done", "approve", 2))
+        self.assertEqual(self.roles(), ["dev", "review", "dev", "dev", "review"])
+        self.assertIn("Check fix turn", self.calls[3][0])
+        self.assertIn(self.CHECK_LINE + "`make validate` passed after a check fix turn (it failed right after the "
+                      "fix turn)", self.calls[4][0])
+        self.assertEqual([(e["outcome"], e["meta"]["round"], e["meta"]["attempt"]) for e in checks("fix")],
+                         [("error", "1", 1), ("ok", "1", 2)])
+        self.assertEqual(len(checks("dev")), 1)
+        self.assertEqual(self.sh(self.origin, "show", f"{job['branch']}:check.txt"), "ok")
+
+    def test_fix_turn_without_commits_is_not_checked_again(self):
+        self.steps = [self.dev(), REVIEW_CHANGES, PR_BODY.format(what="described"), REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual(job["verdict"], "approve")
+        self.assertEqual(checks("fix"), [])
+        self.assertIn(self.CHECK_LINE + "not run again (the fix turn made no commits); the last run: "
+                      "`make validate` passed", self.calls[3][0])
+
+    def test_a_repo_without_the_check_is_noted(self):
+        self.sh(self.clone, "rm", "--quiet", "Makefile")
+        self.sh(self.clone, "commit", "--quiet", "-m", "no Makefile")
+        self.sh(self.clone, "push", "--quiet", "origin", "HEAD:main")
+        self.steps = [self.dev(), REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual(job["verdict"], "approve")
+        self.assertIn("nothing run after the dev turn", self.job_log())
+        self.assertIn(self.CHECK_LINE + "none found", self.calls[1][0])
+        (e,) = checks("dev")
+        self.assertEqual((e["outcome"], e["reason"]), ("refused", "no_check"))
+
+
 class RulesTest(unittest.TestCase):
     def test_rules_say_foreground_and_no_self_matching_waits(self):
         dev = dev_jobs.DEV_RULES_FILE.read_text()
@@ -233,8 +327,10 @@ class RulesTest(unittest.TestCase):
         self.assertIn("pgrep -f", review)
         sync = dev_jobs.PROMPT_FILES["sync"].read_text()
         self.assertIn("the runner runs it right after this", sync)
-        self.assertIn("Sync turns and check fix turns", dev)  # the runner's check overrides "run it first"
-        self.assertIn("even where these rules or the repo's", dev)
+        self.assertIn("Sync turns and check fix turns", dev)
+        # The runner runs the full check after every turn; that overrides the repo's "run it first".
+        self.assertIn("Don't run the repo's full check", dev)
+        self.assertIn("even where the repo's\n  AGENTS.md says", dev)
 
 
 EARLIER_APPROVE = "Done reading.\n" + REVIEW_APPROVE

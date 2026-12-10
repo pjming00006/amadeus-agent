@@ -264,7 +264,8 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             lib/devjobs/dev_job_sync.py: fresh-base checks, git first (zdiff3 + shared rerere, runner-started
                             merge), sync turns (lib/prompts/dev-job-sync.md: only the files still conflicting + main's
                             commits on them), the
-                            runner's repo check after them (+ one fix turn, lib/prompts/dev-job-check-fix.md), merge-only
+                            runner's repo check after them (+ one fix turn, lib/prompts/dev-job-check-fix.md) and after
+                            each dev/fix turn (turn_check, lib/prompts/dev-job-turn-check-fix.md), merge-only
                             reviews (lib/prompts/review-merge.md), final check, sync jobs;
                             lib/devjobs/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
                             RA_REPLY_TEXTS) or one re-ask (lib/prompts/review-verdict.md), the PR review comment;

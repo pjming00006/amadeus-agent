@@ -5,8 +5,9 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 Ask in chat, e.g. *"have a dev agent add X to remote-agent"*. The agent queues a job with `agent-dev` and
 replies right away; you keep chatting while the job runs in `remote-agent-jobs.service`:
 
-1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch, runs
-   `make validate` locally and commits. The same check is required before each review fix commit.
+1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch, runs the
+   targeted tests and commits. The job then runs `make validate` itself, once after each dev or fix turn;
+   a failure goes back to a fresh dev session to fix, and the reviewer sees the result.
    It reads code in a targeted way (search first, then line ranges) and reviews its own diff with the
    reviewer's rules before handing off, in the first turn and in each fix turn
    ([why](../architecture/dev-jobs.md#background-dev-jobs)).
