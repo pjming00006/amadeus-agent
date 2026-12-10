@@ -3,6 +3,7 @@
 """
 
 import contextlib
+import dataclasses
 import datetime
 import io
 import html
@@ -94,15 +95,15 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual(ts.describe(expr), want, expr)
 
     def test_lambda_lists_active_since(self):
-        s = {"State": "ENABLED", "ScheduleExpression": "cron(0 9 * * ? *)",
-             "ScheduleExpressionTimezone": "America/Los_Angeles",
-             "CreationDate": datetime.datetime(2026, 11, 20, 18, 0, tzinfo=datetime.timezone.utc),
-             "LastModificationDate": datetime.datetime(2026, 11, 25, 18, 0, tzinfo=datetime.timezone.utc)}
+        s = lambda_tasks.schedule_store.Schedule(
+            "t1", "cron(0 9 * * ? *)", "America/Los_Angeles", enabled=True,
+            created=datetime.datetime(2026, 11, 20, 18, 0, tzinfo=datetime.timezone.utc),
+            modified=datetime.datetime(2026, 11, 25, 18, 0, tzinfo=datetime.timezone.utc))
         self.addCleanup(setattr, lambda_tasks, "TZ_NAME", lambda_tasks.TZ_NAME)
         lambda_tasks.TZ_NAME = "America/Los_Angeles"
         d = lambda_tasks.as_dict(s, {"id": "t1", "prompt": "p"})
         self.assertEqual(d["active_since"], "2026-11-25T10:00:00-08:00", "the Confirm tap")
-        self.assertIsNone(lambda_tasks.as_dict(dict(s, State="DISABLED"), {"id": "t1"})["active_since"])
+        self.assertIsNone(lambda_tasks.as_dict(dataclasses.replace(s, enabled=False), {"id": "t1"})["active_since"])
 
 
 class ExpectedTest(unittest.TestCase):
