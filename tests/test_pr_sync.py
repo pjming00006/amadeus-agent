@@ -32,6 +32,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import FakeGitHub, FakeTelegram
 from ra_common import instance_switches
@@ -127,7 +128,7 @@ class GitCase(unittest.TestCase):
         self.sh(self.clone, "switch", "--quiet", "main")
 
     def scan(self, **kw):
-        return pr_sync.scan("r", self.tg, 1, gh=self.gh, **kw)
+        return pr_sync.scan("r", notice_sender(self.tg), 1, gh=self.gh, **kw)
 
     def cards(self):
         """Card messages sent so far (text)."""
@@ -199,7 +200,7 @@ class ScanTest(GitCase):
         self.merge_on_main(["f.txt"])
         reports = []
         with mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None, **kw: reports.append((what, chat))):
-            self.assertEqual(pr_sync.scan("r", self.tg, old, gh=self.gh, owner=1), 76)
+            self.assertEqual(pr_sync.scan("r", notice_sender(self.tg), old, gh=self.gh, owner=1), 76)
         self.assertEqual([s["chat_id"] for s in self.tg.sent], [old, str(new)])
         self.assertTrue(self.tg.sent[-1]["text"].startswith("⚠️ PR conflicts with main\nRepo: r"))
         self.assertEqual(dev_chat.get(), str(new), "dev-chat.json follows")
@@ -217,7 +218,7 @@ class ScanTest(GitCase):
         FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
         self.merge_on_main(["f.txt"])
         with mock.patch.object(chat_delivery, "report", lambda *a, **kw: None):
-            self.assertEqual(pr_sync.scan("r", self.tg, "-1001", gh=self.gh, owner=1), 76)
+            self.assertEqual(pr_sync.scan("r", notice_sender(self.tg), "-1001", gh=self.gh, owner=1), 76)
         self.assertEqual(self.tg.sent[-1]["chat_id"], 1)
         self.assertEqual(self.tg.sent[-1]["text"].split("\n")[1],
                          '↪️ Sent here: dev chat "Dev" is not usable (bot removed); Run /devchat here in the group.')
@@ -395,11 +396,11 @@ class ProgressionTest(GitCase):
         with mock.patch.object(dev_jobs, "github_repo", lambda d: "owner/repo"), \
                 mock.patch.object(dev_jobs, "GitHubAuth", lambda repo, note: auth), \
                 mock.patch.object(dev_jobs, "GitHub", lambda a, repo: self.gh):
-            self.assertEqual(pr_sync.ignore(card, self.tg, 1), "r")
+            self.assertEqual(pr_sync.ignore(card, notice_sender(self.tg), 1), "r")
             self.assertTrue(pr_sync.wait_for_rescans())
         self.assertEqual(self.cards()[-1].split("\n")[4], "#78 · A change")  # the rescan sent #78's card
         self.assertEqual(self.edits(), [])  # the ignored card isn't touched (the Lambda marked it)
-        self.assertIsNone(pr_sync.ignore(card, self.tg, 1))  # a second Ignore changes nothing
+        self.assertIsNone(pr_sync.ignore(card, notice_sender(self.tg), 1))  # a second Ignore changes nothing
         self.assertTrue(self.tap(f"{card}:76").startswith("⚠️ Card out of date"))
         self.merge_branch("agent/b-bbbbbb", 77)
         self.assertEqual(self.scan(), 76)  # a new main commit: #76 is the oldest again
@@ -495,7 +496,7 @@ class RescanTest(GitCase):
         self.assertIsNone(pr_sync.local_repo("owner/other"))
         self.assertIsNone(pr_sync.local_repo("../../etc"))
         self.assertIsNone(pr_sync.local_repo(None))
-        self.assertFalse(pr_sync.request_rescan("owner/other", self.tg, 1, "t_00000000000000aa"))
+        self.assertFalse(pr_sync.request_rescan("owner/other", notice_sender(self.tg), 1, "t_00000000000000aa"))
         (ev,) = trace_events("pr_sync.rescan")
         self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"]), ("t_00000000000000aa", "refused",
                                                                          "unknown_repo"))
@@ -509,10 +510,10 @@ class RescanTest(GitCase):
             started.set()
             release.wait(5)
         with mock.patch.object(pr_sync, "scan", scan):
-            self.assertTrue(pr_sync.request_rescan("owner/repo", self.tg, 1, "t_0000000000000001"))
+            self.assertTrue(pr_sync.request_rescan("owner/repo", notice_sender(self.tg), 1, "t_0000000000000001"))
             self.assertTrue(started.wait(5))  # the first scan runs...
             for n in (2, 3, 4):  # ...a burst meanwhile is one more scan
-                pr_sync.request_rescan("owner/repo", self.tg, 1, f"t_000000000000000{n}")
+                pr_sync.request_rescan("owner/repo", notice_sender(self.tg), 1, f"t_000000000000000{n}")
             release.set()
             self.assertTrue(pr_sync.wait_for_rescans())
         self.assertEqual(calls, [("r", "webhook", "t_0000000000000001"), ("r", "webhook", "t_0000000000000002")])
@@ -521,7 +522,7 @@ class RescanTest(GitCase):
     def test_a_failing_scan_never_stops_the_thread(self):
         self.sh(self.clone, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
         with mock.patch.object(pr_sync, "scan", side_effect=RuntimeError("GitHub down")):
-            pr_sync.request_rescan("owner/repo", self.tg, 1)
+            pr_sync.request_rescan("owner/repo", notice_sender(self.tg), 1)
             self.assertTrue(pr_sync.wait_for_rescans())
         self.assertIsNone(pr_sync._rescans["worker"])
 
@@ -550,7 +551,7 @@ class WhenTest(unittest.TestCase):
             seen.append(repo)
             raise RuntimeError("boom")
         with mock.patch.object(dev_jobs, "list_jobs", lambda: jobs), mock.patch.object(pr_sync, "scan", scan):
-            pr_sync.scan_all("TG", 1)
+            pr_sync.scan_all(notice_sender(FakeTelegram()), 1)
         self.assertEqual(seen, ["a", "b"])
 
 
@@ -575,7 +576,7 @@ class BridgeTest(unittest.TestCase):
         calls = []
         with mock.patch.object(pr_sync, "request_rescan", lambda *a: calls.append(a)):
             self.dispatch({"command": "pr_rescan", "repo": "owner/repo", "trace_id": "t_0000000000000001"})
-        self.assertEqual(calls, [("owner/repo", self.tg, 42, "t_0000000000000001")])
+        self.assertEqual(calls, [("owner/repo", self.bridge.notices, 42, "t_0000000000000001")])
         self.assertEqual(self.bridge.pending, {})
         self.assertIn("h-m1", self.sqs.deleted)
         self.assertEqual(self.bridge.marker, {})
@@ -649,7 +650,7 @@ class BridgeTest(unittest.TestCase):
         with mock.patch.object(pr_sync, "ignore", lambda *a: calls.append(a)):
             self.dispatch({"command": "sync_ignore", "chat_id": 42, "user_id": "42", "token": "abcd1234"})
             self.wait(lambda: calls)
-        self.assertEqual(calls, [("abcd1234", self.tg, 42)])
+        self.assertEqual(calls, [("abcd1234", self.bridge.notices, 42)])
         self.assertEqual(self.tg.sent, [])
 
     def test_only_allowlisted_users(self):

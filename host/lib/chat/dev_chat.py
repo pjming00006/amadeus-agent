@@ -34,12 +34,14 @@ import json
 import pathlib
 import time
 
+from dataclasses import replace
+
+from chat import owner_notice
 from chat import chat_delivery
 from chat import chat_titles
 import host_config  # same directory
-from tracing import tracing
-from chat.telegram_api import membership_status
 from chat.telegram_format import notice
+from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/dev-chat.json"
 CHECK_TTL = 3600
@@ -64,7 +66,7 @@ def title():
         return None
 
 
-def owner_in(tg, chat_id, owner, follow_migration=True, cached=True):
+def owner_in(notices, chat_id, owner, follow_migration=True, cached=True):
     """Telegram says the owner is in chat_id (True) or left / was kicked (False); None when it couldn't tell (not
     cached). A group that became a supergroup: follow() it, then the answer for the new id."""
     key = (str(chat_id), str(owner))
@@ -72,24 +74,18 @@ def owner_in(tg, chat_id, owner, follow_migration=True, cached=True):
     if cached and hit and time.monotonic() - hit[0] < CHECK_TTL:
         return hit[1]
     try:
-        r = tg.call("getChatMember", chat_id=int(chat_id), user_id=int(owner))
+        member = notices.member_info(owner_notice.Origin(chat_id), int(owner))
     except Exception as e:  # noqa: BLE001
         log(f"dev chat: getChatMember failed: {e!r}")
         return None
-    if not isinstance(r, dict):
+    if member.moved_to and follow_migration:
+        new = follow(chat_id, member.moved_to, member.description)
+        return owner_in(notices, new, owner, follow_migration=False)
+    if member.present is None:
+        log(f"dev chat {chat_id}: getChatMember refused ({member.description}); not cached")
         return None
-    if not r.get("ok"):
-        new = (r.get("parameters") or {}).get("migrate_to_chat_id")
-        if new and follow_migration:
-            new = follow(chat_id, new, r.get("description"))
-            return owner_in(tg, new, owner, follow_migration=False)
-        log(f"dev chat {chat_id}: getChatMember refused ({r.get('description')}); not cached")
-        return None
-    ok = membership_status(r)
-    if ok is None:
-        return None
-    _checked[key] = (time.monotonic(), ok)
-    return ok
+    _checked[key] = (time.monotonic(), member.present)
+    return member.present
 
 
 def follow(old, new, reason=None, report=True):
@@ -113,13 +109,13 @@ def follow(old, new, reason=None, report=True):
     return new
 
 
-def route(tg, default, owner=None):
+def route(notices, default, owner=None):
     """Where a dev-job message goes -> (chat, note): the dev chat when one is set (and the owner is in it, when
-    owner and tg are given), else (default, None); default with a fallback when the owner is absent."""
+    owner and notices are given), else (default, None); default with a fallback when the owner is absent."""
     dev = get()
     if not dev:
         return default, None
-    if owner and tg is not None and owner_in(tg, dev, owner) is False:
+    if owner and notices is not None and owner_in(notices, dev, owner) is False:
         dev = get() or dev  # owner_in may have followed a migration
         if str(dev) == str(default or ""):
             return default, None
@@ -128,34 +124,33 @@ def route(tg, default, owner=None):
     return get() or dev, None
 
 
-def target(tg, default, owner=None):
+def target(notices, default, owner=None):
     """route()'s chat only."""
-    return route(tg, default, owner)[0]
+    return route(notices, default, owner)[0]
 
 
-def deliver(tg, chat, text, owner, what, note=None, *, trace_id=None, **kw):
-    """tg.send(chat, text, **kw) for a route() answer -> chat_delivery.Delivery. note: route()'s fallback when
-    it skipped a stored chat. The dev chat goes through chat_delivery, and a migration it
-    hits moves STATE too (follow())."""
+def deliver(notices, chat, text, owner, what, note=None, *, trace_id=None, **kw):
+    """Deliver to a selected route and return its chat and message IDs.
+
+    Apply the route's fallback note when it skipped the stored dev chat. A migration of the dev
+    chat also updates its saved ID.
+    """
     dev = get()
     if note:
         kind = "devchat" if note.reason == "owner_absent" else what[0]
-        return chat_delivery.send(tg, chat, text, owner, (kind, what[1]), fallback=note, trace_id=trace_id, **kw)
+        return chat_delivery.send(notices, chat, text, owner, (kind, what[1]), fallback=note, trace_id=trace_id, **kw)
     if dev and str(chat) == dev and str(chat) != str(owner or ""):
-        d = chat_delivery.send(tg, chat, text, owner, ("devchat", what[1]),
+        d = chat_delivery.send(notices, chat, text, owner, ("devchat", what[1]),
                                group_title=title(), report_what=what, trace_id=trace_id, **kw)
         if d.moved_to:
             follow(chat, d.moved_to, d.reason, report=False)  # chat_delivery reported it already
         return d
-    return chat_delivery.Delivery(tg.send(chat, text, **kw), str(chat), asked=str(chat))
+    return replace(notices.send_text(owner_notice.Origin(chat), text, **kw), asked=str(chat))
 
 
-def send(tg, default, text, owner, job_id, **kw):
-    """A job message to route()'s chat, through deliver(). -> message ids."""
-    chat, note = route(tg, default, owner)
-    if not chat:
-        return []
-    return deliver(tg, chat, text, owner, ("job", job_id), note, **kw).ids or []
+def send(notices, default, text, owner, job_id, **kw):
+    """Send a job notice to the configured dev destination."""
+    return notices.send_text(owner_notice.Dev(default, owner, job_id), text, **kw).ids or []
 
 
 # --- /devchat (the chat bridge, lib/chat/bridge_controls.py) -----------------------------------------------

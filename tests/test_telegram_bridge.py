@@ -13,10 +13,12 @@ import unittest
 from unittest.mock import patch
 
 import support
+from support import notice_sender
 from support import FakeTelegram
 
 # The bridge creates boto3 clients at import time; a stub keeps the test offline.
 support.stub_boto3()
+from chat import telegram_api
 from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
@@ -143,7 +145,8 @@ class BridgeTest(unittest.TestCase):
             return {"ok": True, "result": {"message_id": mid}}
 
         transport.answers = {"sendMessage": send_message}
-        self.bridge.tg = tb.Telegram("test-token")
+        self.bridge.tg = telegram_api.Telegram("test-token")
+        self.bridge.notices = notice_sender(self.bridge.tg)
         self.bridge.tg.call = transport.call
         paragraph = " ".join(["More detail."] * 200)
         reply = f"**Answer**\n\n{paragraph}\n\n{paragraph}"

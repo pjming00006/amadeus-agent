@@ -61,9 +61,8 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import host_config  # same directory
-from chat import pinned_card
-from chat.pinned_card import edit_ok, gone, ok
-from chat.telegram_api import TG_LIMIT
+from chat import owner_notice
+from chat.owner_notice import TEXT_LIMIT as TG_LIMIT
 from chat.telegram_format import notice, shorten
 from tracing import tracing
 
@@ -420,11 +419,10 @@ class Overview:
         mode = "edit"
         pin_reason = None
         if mid:
-            answer = self.call("editMessageText", chat_id=int(owner), message_id=mid, text=text, parse_mode="HTML",
-                               disable_web_page_preview=True)
-            if gone(answer):
+            answer = self.bridge.notices.edit_card(owner_notice.Private(owner), mid, text, html=True)
+            if answer.missing:
                 mid, mode = None, "recreate"
-            elif not edit_ok(answer):
+            elif not answer.ok:
                 tracing.write_action("bridge", "overview.refresh", "error", "edit_failed", trace, mode=mode, **counts)
                 return "error"
             elif safety:
@@ -445,29 +443,26 @@ class Overview:
                                  mode=mode, **counts)
         return mode
 
-    def call(self, method, **params):
-        return self.bridge.tg.call(method, **params)
-
     def create(self, owner, text):
         """Send and pin silently. Return the message ID and any pin failure code."""
-        answer = pinned_card.send(self.call, owner, text, parse_mode="HTML")
-        mid = pinned_card.message_id(answer)
+        answer = self.bridge.notices.send_card(owner_notice.Private(owner), text, html=True)
+        mid = int(answer.message.message_id) if answer.message else None
         if mid:
-            pinned = pinned_card.pin(self.call, owner, mid)
-            if not ok(pinned):
-                log(f"overview: couldn't pin it: {(pinned or {}).get('description')}")
+            pinned = self.bridge.notices.pin(owner_notice.Private(owner), mid)
+            if not pinned.ok:
+                log(f"overview: couldn't pin it: {pinned.description}")
                 return mid, "pin_failed"
         return mid, None
 
     def check_pinned(self, owner, mid):
         """Restore a missing pin. Return whether it was restored and any failure code."""
-        chat = self.call("getChat", chat_id=int(owner))
-        info = chat.get("result") if ok(chat) else None
-        if not isinstance(info, dict):
+        chat = self.bridge.notices.chat_info(owner_notice.Private(owner))
+        info = chat.info
+        if info is None:
             return False, "pin_check_failed"
-        if info.get("pinned_message"):
+        if info.has_pin:
             return False, None
-        if not ok(pinned_card.pin(self.call, owner, mid)):
+        if not self.bridge.notices.pin(owner_notice.Private(owner), mid).ok:
             return False, "pin_failed"
         return True, None
 
@@ -497,7 +492,7 @@ class Overview:
                 mid, owner = st.get("message_id"), self.bridge.owner
                 unpinned = None
                 if mid and owner:
-                    unpinned = ok(pinned_card.unpin(self.call, owner, mid))
+                    unpinned = self.bridge.notices.unpin(owner_notice.Private(owner), mid).ok
                 save({"on": False})
                 tracing.write_action("bridge", "overview.off", "ok", "unpin_failed" if unpinned is False else None,
                                      trace)

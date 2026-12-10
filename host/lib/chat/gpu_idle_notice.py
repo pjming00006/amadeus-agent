@@ -23,6 +23,7 @@ import threading
 import time
 
 import host_config
+from chat import owner_notice
 from chat import gpu_wake
 from chat.telegram_format import notice
 from gateway import model_gateway
@@ -153,9 +154,8 @@ def _check_and_send(bridge, owner, left, idle, status, st):
         if state != "healthy":
             tracing.write_action("bridge", "bridge.gpu_idle_notice", "skipped", "not_healthy", trace_id, **meta)
             return
-        errors = []
-        bridge.tg.send(owner, text(left, idle), errors=errors)
-        ok = not errors
+        result = bridge.notices.send_text(owner_notice.Private(owner), text(left, idle))
+        ok = not result.failed
         tracing.write_action("bridge", "bridge.gpu_idle_notice", "ok" if ok else "error",
                              None if ok else "send_failed", trace_id, **meta)
     except Exception as e:  # noqa: BLE001

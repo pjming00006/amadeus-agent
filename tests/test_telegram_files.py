@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 from datetime import datetime, timezone
 
+from support import notice_sender
 import support
 from support import ROOT, FakeTelegram
 
@@ -541,9 +542,10 @@ class TgSendTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.up = FakeUploader()
         cfg = {"telegram_user_ids": ["42", "43"], "bot_token_parameter": "/x/token"}
-        for k, v in {"load_config": lambda: (cfg, "T0KEN"), "telegram": lambda token: self.up}.items():
-            self.addCleanup(setattr, tg_send, k, getattr(tg_send, k))
-            setattr(tg_send, k, v)
+        adapter = tg_send.owner_notice
+        self.enterContext(mock.patch.object(adapter.host_config, "aws_client"))
+        self.enterContext(mock.patch.object(adapter.host_config, "chat_config", return_value=cfg))
+        self.enterContext(mock.patch.object(adapter, "telegram_channel", return_value=notice_sender(self.up)))
 
     def file(self, name, data=b"hello", mode=0o600):
         p = self.tmp / name
@@ -553,12 +555,12 @@ class TgSendTest(unittest.TestCase):
         return p
 
     def test_method_choice(self):
-        self.assertEqual(tg_send.method_for("a.JPG", 100), ("sendPhoto", "photo", "image/jpeg"))
-        self.assertEqual(tg_send.method_for("a.png", 100)[0], "sendPhoto")
-        self.assertEqual(tg_send.method_for("a.png", 11 * 1024 * 1024)[0], "sendDocument")
-        self.assertEqual(tg_send.method_for("a.gif", 100)[0], "sendDocument")
-        self.assertEqual(tg_send.method_for("a.pdf", 100), ("sendDocument", "document", "application/pdf"))
-        self.assertEqual(tg_send.method_for("noext", 100)[2], "application/octet-stream")
+        self.assertEqual(tg_send.owner_notice._file_type("a.JPG", 100), ("sendPhoto", "photo", "image/jpeg"))
+        self.assertEqual(tg_send.owner_notice._file_type("a.png", 100)[0], "sendPhoto")
+        self.assertEqual(tg_send.owner_notice._file_type("a.png", 11 * 1024 * 1024)[0], "sendDocument")
+        self.assertEqual(tg_send.owner_notice._file_type("a.gif", 100)[0], "sendDocument")
+        self.assertEqual(tg_send.owner_notice._file_type("a.pdf", 100), ("sendDocument", "document", "application/pdf"))
+        self.assertEqual(tg_send.owner_notice._file_type("noext", 100)[2], "application/octet-stream")
 
     def test_sends_to_the_owner_chat_only(self):
         p = self.file("chart.png")
@@ -567,9 +569,16 @@ class TgSendTest(unittest.TestCase):
         self.assertEqual(self.up.calls[-1], ("sendPhoto", "43", "photo", "chart.png", 5, "image/png", "Here"))
         tg_send.send(str(self.file("r.pdf")), environ={"RA_CHAT_ID": "-100123"})  # not an owner: ignored
         self.assertEqual(self.up.calls[-1][:3], ("sendDocument", "42", "document"))
-        self.assertEqual(tg_send.owner_chat({"telegram_user_ids": [42]}, {}), "42")
+        self.assertEqual(tg_send.owner_notice.Private.configured({"telegram_user_ids": [42]}).owner, "42")
         with self.assertRaises(tg_send.Failed):
-            tg_send.owner_chat({"telegram_user_ids": []}, {})
+            tg_send.owner_notice.Private.configured({"telegram_user_ids": []})
+
+    def test_reads_environment_defaults_before_selecting_the_private_chat(self):
+        with (mock.patch.dict(os.environ, {"RA_CHAT_ID": ""}),
+              mock.patch.object(tg_send.host_config, "env_file_defaults",
+                                side_effect=lambda: os.environ.update(RA_CHAT_ID="43"))):
+            tg_send.send(str(self.file("r.pdf")))
+        self.assertEqual(self.up.calls[-1][:3], ("sendDocument", "43", "document"))
 
     def test_size_and_caption_limits(self):
         big = self.file("big.zip")

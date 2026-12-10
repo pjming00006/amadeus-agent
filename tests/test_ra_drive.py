@@ -22,6 +22,7 @@ import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import FakeSSM, ROOT, load_tool
 
@@ -876,13 +877,13 @@ class EndToEndTest(ShareBase):
 class BridgeTest(unittest.TestCase):
     def test_runs_ra_drive(self):
         calls, sent = [], []
-        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
+        tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append(text))
 
         def runner(argv, input, capture_output, timeout, env):
             calls.append((argv, json.loads(input)))
             return types.SimpleNamespace(returncode=3, stdout=b'{"text": "not done", "notified": false}', stderr=b"")
 
-        email_relay.run_drive_approval(tg, {"chat_id": 7, "drive_approval": {"id": "x"}}, runner)
+        email_relay.run_drive_approval(notice_sender(tg), {"chat_id": 7, "drive_approval": {"id": "x"}}, runner)
         self.assertEqual(calls, [(["sudo", "-n", "/usr/local/bin/ra-drive", "--approval"], {"id": "x"})])
         self.assertEqual(sent, ["not done"])
         self.assertTrue(email_relay.wanted({"drive_approval": {}}))

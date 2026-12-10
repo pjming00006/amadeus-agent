@@ -17,6 +17,7 @@ import types
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 
 support.add_wake_bot_src()
@@ -486,7 +487,7 @@ class HostBase(unittest.TestCase):
 class ChatContextTest(HostBase):
     def test_every_turn_says_which_chat_it_is_in(self):
         tg = FakeBotAPI({-1001: DEV})
-        chat_titles.set_client(tg)
+        chat_titles.set_client(notice_sender(tg))
         self.assertEqual(chat_titles.context_line("42"), "[Chat: private]")
         self.assertEqual(chat_titles.context_line(-1001), '[Chat: group (untrusted title) "Dev"]')
         self.assertEqual(chat_titles.context_line("-1001"), '[Chat: group (untrusted title) "Dev"]')
@@ -504,9 +505,9 @@ class ChatContextTest(HostBase):
         moved = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1006},
                  "description": "Bad Request: group chat was upgraded to a supergroup chat"}
         tg = FakeBotAPI({-5405: {"ok": True, "result": {"title": "Reminders"}}})
-        self.assertEqual(chat_titles.title_of("-5405", tg=tg), "Reminders")
+        self.assertEqual(chat_titles.title_of("-5405", notices=notice_sender(tg)), "Reminders")
         tg.chats[-5405] = moved
-        self.assertEqual(chat_titles.title_of("-5405", now=10**10, tg=tg), "Reminders", "the old title is kept")
+        self.assertEqual(chat_titles.title_of("-5405", now=10**10, notices=notice_sender(tg)), "Reminders", "the old title is kept")
         self.assertEqual(chat_titles.migrations(), {"-5405": "-1006"})
         self.assertEqual(chat_titles.known(), ["-1006"], "the old id is left out, the new one is in")
         self.assertEqual(chat_titles.cached_title("-1006"), "Reminders")
@@ -514,11 +515,11 @@ class ChatContextTest(HostBase):
         chat_titles.STATE.unlink()
         sent = support.FakeTelegram(ids=True, refuse={"-5407": dict(moved, parameters={"migrate_to_chat_id": -1008})})
         with mock.patch.object(chat_delivery, "report", lambda *a, **kw: None):
-            chat_delivery.send(sent, -5407, "t", OWNER, ("task", "t1"))
+            chat_delivery.send(notice_sender(sent), -5407, "t", OWNER, ("task", "t1"))
         self.assertEqual(chat_titles.migrations(), {"-5407": "-1008"})
 
     def test_run_agent_passes_the_chat_line(self):
-        chat_titles.set_client(FakeBotAPI({-1001: DEV}))
+        chat_titles.set_client(notice_sender(FakeBotAPI({-1001: DEV})))
         process = types.SimpleNamespace(returncode=0)
         result = '{"session_id":"s","text":"reply","error":null}'
         with mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
@@ -777,14 +778,14 @@ class DevChatTest(HostBase):
 
     def test_target_and_send(self):
         tg = FakeBotAPI(members={(-1001, 42): "member"})
-        self.assertEqual(dev_chat.target(tg, "-1009", OWNER), "-1009", "unset: the job's chat")
+        self.assertEqual(dev_chat.target(notice_sender(tg), "-1009", OWNER), "-1009", "unset: the job's chat")
         dev_chat.save("-1001", "Dev")
-        self.assertEqual(dev_chat.target(tg, "-1009", OWNER), "-1001")
-        dev_chat.send(tg, OWNER, "🛠 Job ab12cd started", OWNER, "ab12cd")
+        self.assertEqual(dev_chat.target(notice_sender(tg), "-1009", OWNER), "-1001")
+        dev_chat.send(notice_sender(tg), OWNER, "🛠 Job ab12cd started", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], "-1001")
         dev_chat._checked.clear()
         tg.members.clear()
-        self.assertEqual(dev_chat.target(tg, "-1009", OWNER), "-1009", "the owner isn't in it: ignored")
+        self.assertEqual(dev_chat.target(notice_sender(tg), "-1009", OWNER), "-1009", "the owner isn't in it: ignored")
 
     def test_a_gone_dev_chat_falls_back_to_the_owner(self):
         tg = FakeBotAPI(members={(-1001, 42): "member"}, refuse={"-1001": support.FakeTelegram.GONE})
@@ -792,7 +793,7 @@ class DevChatTest(HostBase):
         reports = []
         with mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None, **kw: reports.append((what, chat))), \
                 mock.patch.object(chat_delivery, "claim_report", return_value=True):
-            dev_chat.send(tg, OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
+            dev_chat.send(notice_sender(tg), OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
         self.assertIn('↪️ Sent here: dev chat "Dev" is not usable (bot removed)', tg.sent[-1]["text"])
         self.assertEqual(reports, [(("job", "ab12cd"), "-1001")])
@@ -817,7 +818,7 @@ class DevChatTest(HostBase):
         dev_chat.save(str(self.OLD), "Dev")
         set_at = json.loads(dev_chat.STATE.read_text())["set_at"]
         before = len(trace_events())
-        dev_chat.send(tg, OWNER, "🛠 Job ab12cd started", OWNER, "ab12cd")
+        dev_chat.send(notice_sender(tg), OWNER, "🛠 Job ab12cd started", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], str(self.NEW), "delivered to the supergroup")
         self.assertEqual(tg.sent[-1]["text"], "🛠 Job ab12cd started", "no fallback line: it's the dev chat")
         data = json.loads(dev_chat.STATE.read_text())
@@ -832,14 +833,14 @@ class DevChatTest(HostBase):
         (ev,) = [e for e in trace_events()[before:] if e.get("action") == "chats.migrated"]
         self.assertEqual(ev["meta"], {"old": str(self.OLD), "new": str(self.NEW)})
         tg.calls.clear()
-        self.assertEqual(dev_chat.target(tg, "-1009", OWNER), str(self.NEW))
+        self.assertEqual(dev_chat.target(notice_sender(tg), "-1009", OWNER), str(self.NEW))
         self.assertEqual(tg.calls, [], "the new id's membership is cached")
 
     def test_a_migration_seen_on_a_send_moves_the_dev_chat_too(self):
         reports = self.reports()
         tg = FakeBotAPI(members={(self.OLD, 42): "member"}, refuse={str(self.OLD): self.MIGRATED}, ids=True)
         dev_chat.save(str(self.OLD), "Dev")
-        dev_chat.send(tg, OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
+        dev_chat.send(notice_sender(tg), OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
         self.assertEqual([s["chat_id"] for s in tg.sent], [str(self.OLD), str(self.NEW)])
         self.assertEqual(dev_chat.get(), str(self.NEW))
         self.assertEqual(reports, [(("job", "ab12cd"), str(self.OLD), self.MIGRATED["description"])], "reported once")
@@ -847,11 +848,11 @@ class DevChatTest(HostBase):
     def test_the_owner_not_in_the_dev_chat_gets_a_visible_line(self):
         tg = FakeBotAPI(members={(-1001, 42): "left"})
         dev_chat.save("-1001", "Dev")
-        dev_chat.send(tg, OWNER, "✅ Job ab12cd done\nRepo: r", OWNER, "ab12cd")
+        dev_chat.send(notice_sender(tg), OWNER, "✅ Job ab12cd done\nRepo: r", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
         self.assertEqual(tg.sent[-1]["text"], '✅ Job ab12cd done\n↪️ Sent here: dev chat "Dev" is not usable '
                          '(owner not in it); Run /devchat here in the group.\nRepo: r')
-        self.assertEqual(dev_chat.route(tg, "-1001", OWNER), ("-1001", None), "the job's own chat is the dev chat")
+        self.assertEqual(dev_chat.route(notice_sender(tg), "-1001", OWNER), ("-1001", None), "the job's own chat is the dev chat")
         tg.members[(-1001, 42)] = "kicked"
         self.assertFalse(dev_chat._checked[("-1001", OWNER)][1], "a real answer is cached")
 
@@ -861,9 +862,9 @@ class DevChatTest(HostBase):
             dev_chat._checked.clear()
             tg = FakeBotAPI(member_answers={-1001: answer})
             dev_chat.save("-1001", "Dev")
-            self.assertEqual(dev_chat.route(tg, "-1009", OWNER), ("-1001", None), answer)
+            self.assertEqual(dev_chat.route(notice_sender(tg), "-1009", OWNER), ("-1001", None), answer)
             self.assertEqual(dev_chat._checked, {}, answer)
-            dev_chat.target(tg, "-1009", OWNER)
+            dev_chat.target(notice_sender(tg), "-1009", OWNER)
             self.assertEqual([m for m, _ in tg.calls].count("getChatMember"), 2, "asked again next time")
         self.assertEqual(dev_chat.get(), "-1001")
 
@@ -873,19 +874,19 @@ class DevChatTest(HostBase):
         from devjobs import pr_sync
         tg = FakeBotAPI(members={(-1001, 42): "member"})
         dev_chat.save("-1001", "Dev")
-        runner = types.SimpleNamespace(job={"id": "ab12cd"}, tg=tg, chat_id=OWNER, owner=OWNER, note=lambda msg: None)
+        runner = types.SimpleNamespace(job={"id": "ab12cd"}, tg=notice_sender(tg), chat_id=OWNER, owner=OWNER, note=lambda msg: None)
         dev_jobs.Runner.tell(runner, "started", ("Repo", "remote-agent"))
         self.assertEqual(tg.sent[-1]["chat_id"], "-1001")
-        bridge = type("B", (), {"tg": tg, "owner": OWNER, "allowed": {OWNER}})()
+        bridge = type("B", (), {"notices": notice_sender(tg), "owner": OWNER, "allowed": {OWNER}})()
         self.assertEqual(job_failures.chat_of(bridge, {"chat_id": OWNER}), "-1001")
         scanned = []
         with mock.patch.object(pr_sync, "scan", lambda repo, tg_, chat, **kw: scanned.append(chat)), \
                 mock.patch.object(pr_sync, "dev_jobs", lambda: type("D", (), {"list_jobs": lambda: [{"repo": "r"}]})):
-            pr_sync.scan_all(tg, OWNER)
+            pr_sync.scan_all(notice_sender(tg), OWNER)
         self.assertEqual(scanned, ["-1001"])
         scanned.clear()
         with mock.patch.object(pr_sync, "scan", lambda repo, tg_, chat, **kw: scanned.append(chat)):
-            pr_sync.queue_rescan("r", tg, OWNER, None, "webhook")  # webhook + Ignore rescans
+            pr_sync.queue_rescan("r", notice_sender(tg), OWNER, None, "webhook")  # webhook + Ignore rescans
             pr_sync.wait_for_rescans()
         self.assertEqual(scanned, ["-1001"])
         dev_chat.STATE.unlink()

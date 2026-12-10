@@ -18,6 +18,7 @@ import types
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
 from support import ROOT
 
@@ -728,13 +729,13 @@ class LaptopLambdaTest(thl.LambdaTest):
 class LaptopBridgeTest(unittest.TestCase):
     def test_status_goes_to_laptop_status(self):
         calls, sent = [], []
-        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
+        tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append(text))
 
         def runner(argv, input, capture_output, timeout):
             calls.append(argv)
             return types.SimpleNamespace(returncode=0, stdout=b"Switch: off", stderr=b"")
 
-        thl.email_relay.run_homeline_status(tg, {"chat_id": 7, "homeline_status": True, "laptop": True}, runner)
+        thl.email_relay.run_homeline_status(notice_sender(tg), {"chat_id": 7, "homeline_status": True, "laptop": True}, runner)
         self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-homeline", "--laptop-status"]])
         self.assertEqual(sent, ["💻 Laptop browser\nSwitch: off"])
 

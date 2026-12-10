@@ -23,6 +23,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import ROOT, FakeSSM, load_tool
 
@@ -1218,15 +1219,15 @@ class LambdaTest(unittest.TestCase):
 class BridgeTest(unittest.TestCase):
     def test_relays_to_ra_homeline(self):
         calls, sent = [], []
-        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
+        tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append(text))
 
         def runner(argv, input, capture_output, timeout):
             calls.append(argv)
             out = b"Switch: on" if "--status" in argv else b'{"text": "\\ud83c\\udfe0 Home line on", "notified": false}'
             return types.SimpleNamespace(returncode=0, stdout=out, stderr=b"")
 
-        email_relay.run_homeline_approval(tg, {"chat_id": 7, "homeline_approval": {"act": "switch"}}, runner)
-        email_relay.run_homeline_status(tg, {"chat_id": 7, "homeline_status": True}, runner)
+        email_relay.run_homeline_approval(notice_sender(tg), {"chat_id": 7, "homeline_approval": {"act": "switch"}}, runner)
+        email_relay.run_homeline_status(notice_sender(tg), {"chat_id": 7, "homeline_status": True}, runner)
         self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-homeline", "--approval"],
                                  ["sudo", "-n", "/usr/local/bin/ra-homeline", "--status"]])
         self.assertEqual(sent, ["🏠 Home line on", "🏠 Home line\nSwitch: on"])

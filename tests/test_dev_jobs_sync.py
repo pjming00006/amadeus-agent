@@ -28,6 +28,7 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401  (sys.path, env scrub)
+from support import notice_sender
 from support import FakeGitHub
 
 support.stub_boto3()
@@ -170,7 +171,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
         fake = self.popen()
         with mock.patch.object(dev_jobs.accounts, "start_chat",
                                lambda agent, account, session, extra, root: fake([], env=extra)):
-            dev_jobs.run_job(child, self.tg, None)
+            dev_jobs.run_job(child, notice_sender(self.tg), None)
         self.assertEqual(self.roles(), ["dev", "review"])
         self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")
 
@@ -240,7 +241,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
                 mock.patch.object(pr_sync, "refresh_dependencies"):
             dev_jobs.save_job(legacy)
             for _ in range(2):
-                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), self.tg, 1)
+                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), notice_sender(self.tg), 1)
         self.assertEqual(migrate.call_args_list, [mock.call({"id": "abcdef", "digest": digest}, trace_id=None),
                                                   mock.call({}), mock.call({})])
         sign.assert_called_once()
@@ -265,7 +266,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
                 dev_jobs.save_job(changed)
                 if changed is legacy:
                     edit_f("changed since parking\n", "unexpected commit")(wt)
-                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), self.tg, 1)
+                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), notice_sender(self.tg), 1)
                 self.assertEqual(dev_jobs.load_job(legacy["id"])["status"], "failed")
                 self.assertTrue(wt.exists())
                 self.assertEqual(self.origin_log(legacy["branch"]), [])
@@ -568,7 +569,7 @@ class SyncContinueTest(MainMoves, GitJobTest):
                 fake = self.popen()
                 with mock.patch.object(dev_jobs.accounts, "start_chat",
                                        lambda agent, account, session, extra, root, fake=fake: fake([], env=extra)):
-                    dev_jobs.run_job(child, self.tg, None)
+                    dev_jobs.run_job(child, notice_sender(self.tg), None)
                 self.assertEqual(self.roles(), ["dev", "review"] * (2 if prepared else 1))
                 self.assertIn("Review of a merge resolution only", self.calls[-1][0])
                 self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")

@@ -17,6 +17,7 @@ import types
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import ROOT, load_tool
 
@@ -426,12 +427,12 @@ class RaIdleTest(TempDir):
 
         body = {"idle_approval": {"act": "idle"}, "chat_id": 7}
         self.assertTrue(email_relay.wanted(body))
-        tg = types.SimpleNamespace(send=lambda chat, text: [1])
-        email_relay.run_idle_approval(tg, body, runner)
+        tg = types.SimpleNamespace(send=lambda chat, text, **_options: [1])
+        email_relay.run_idle_approval(notice_sender(tg), body, runner)
         self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-idle", "--approval"]])
         relayed = []
         with mock.patch.object(email_relay, "run_idle_approval", lambda tg, body: relayed.append(body)):
-            email_relay.relay(tg, body)
+            email_relay.relay(notice_sender(tg), body)
         self.assertEqual(relayed, [body])
 
 

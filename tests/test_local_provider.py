@@ -19,6 +19,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import ROOT, FakeTelegram
 
@@ -656,8 +657,8 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         for name, fn in (("needs_gpu", lambda root, agent, model=None: agent == "local"), ("ra_gpu", self.fake_ra_gpu)):
             self.addCleanup(setattr, tb.gpu_wake, name, getattr(tb.gpu_wake, name))
             setattr(tb.gpu_wake, name, fn)
-        self.addCleanup(setattr, tb, "TG", tb.TG)
-        tb.TG = self.tg
+        self.addCleanup(setattr, tb, "NOTICES", tb.NOTICES)
+        tb.NOTICES = notice_sender(self.tg)
         self.addCleanup(setattr, tb.accounts, "start_chat", tb.accounts.start_chat)
         tb.accounts.start_chat = lambda *a, **kw: self.fail("local's provider_chat must not run")
 
@@ -711,7 +712,7 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         batch = {"forwards": [{"id": "m1"}]}
         with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
             candidates = tb.route_dispatch.plan("email", "claude")
-            unattended_turn.run(tb, self.tg, tb.chat_agents(), {"chat_id": 1, "user_id": USER}, mail_turns.Run(batch),
+            unattended_turn.run(tb, notice_sender(self.tg), tb.chat_agents(), {"chat_id": 1, "user_id": USER}, mail_turns.Run(batch),
                                 "📧 Email", "the note", {"entry": "mail", "trace_id": tracing.new_trace_id()},
                                 {"id": "mail-m1"}, "mail", candidates=candidates)
         self.assertEqual([c[0] for c in self.calls], ["local", "claude"])

@@ -12,6 +12,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import FakeTelegram
 
@@ -81,14 +82,14 @@ class DeliveryTest(unittest.TestCase):
 
     def test_a_reachable_chat_is_left_alone(self):
         tg = FakeTelegram(ids=True)
-        sent = chat_delivery.send(tg, -5, "⏰ Title\nText", OWNER, ("task", "t1"))
+        sent = chat_delivery.send(notice_sender(tg), -5, "⏰ Title\nText", OWNER, ("task", "t1"))
         self.assertEqual((sent.chat_id, sent.reason, sent.fell_back, len(sent.ids)), ("-5", None, False, 1))
         self.assertEqual(self.reports, [])
         self.assertEqual(tg.texts(), ["⏰ Title\nText"])
 
     def test_owner_fallback_with_a_note_after_the_title(self):
         tg = FakeTelegram(ids=True, refuse={"-5": FakeTelegram.GONE})
-        sent = chat_delivery.send(tg, -5, "🛠 Job ab12cd not investigated\nReason: x", OWNER, ("jobfail", "ab12cd"),
+        sent = chat_delivery.send(notice_sender(tg), -5, "🛠 Job ab12cd not investigated\nReason: x", OWNER, ("jobfail", "ab12cd"),
                                   buttons=[("Retry", "chat:retry:ab12cd")])
         self.assertTrue(sent.fell_back)
         self.assertEqual((sent.chat_id, sent.asked), (OWNER, "-5"))
@@ -100,7 +101,7 @@ class DeliveryTest(unittest.TestCase):
 
     def test_the_owners_own_chat_has_no_fallback(self):
         tg = FakeTelegram(ids=True, refuse={OWNER: FakeTelegram.GONE})
-        sent = chat_delivery.send(tg, OWNER, "x", OWNER, ("task", "t1"))
+        sent = chat_delivery.send(notice_sender(tg), OWNER, "x", OWNER, ("task", "t1"))
         self.assertEqual((sent.ids, sent.fell_back, len(tg.sent)), ([], False, 1))
         self.assertTrue(sent.reason)
 
@@ -108,7 +109,7 @@ class DeliveryTest(unittest.TestCase):
         # 2026-12-05 tf234: the old group refuses with migrate_to_chat_id; the result must not be lost.
         tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED})
         with mock.patch.object(chat_titles, "record_migration") as recorded:
-            sent = chat_delivery.send(tg, -5, "⏰ One time: reminder\nRent the car", OWNER, ("task", "tf234"),
+            sent = chat_delivery.send(notice_sender(tg), -5, "⏰ One time: reminder\nRent the car", OWNER, ("task", "tf234"),
                                       markdown=True)
         self.assertEqual([m["chat_id"] for m in tg.sent], [-5, "-1001234"], "straight to the new id, not the owner")
         self.assertEqual(tg.sent[-1]["text"], "⏰ One time: reminder\nRent the car", "the same text, no note")
@@ -118,7 +119,7 @@ class DeliveryTest(unittest.TestCase):
 
     def test_a_migrated_group_that_fails_too_falls_back_to_the_owner(self):
         tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED, "-1001234": FakeTelegram.GONE})
-        sent = chat_delivery.send(tg, -5, "t", OWNER, ("followup", "f1a2b"))
+        sent = chat_delivery.send(notice_sender(tg), -5, "t", OWNER, ("followup", "f1a2b"))
         self.assertEqual([m["chat_id"] for m in tg.sent], [-5, "-1001234", OWNER])
         self.assertTrue(sent.fell_back)
         self.assertEqual(sent.reason, FakeTelegram.GONE["description"])
@@ -127,7 +128,7 @@ class DeliveryTest(unittest.TestCase):
 
     def test_job_failure_notices_fall_back_too(self):
         tg = FakeTelegram(ids=True, refuse={"-5": FakeTelegram.GONE})
-        job_failures.Run({"id": "ab12cd"}, OWNER).not_run(tg, "-5", "🛠 Job ab12cd failed", "agent x isn't available")
+        job_failures.Run({"id": "ab12cd"}, OWNER).not_run(notice_sender(tg), "-5", "🛠 Job ab12cd failed", "agent x isn't available")
         self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
         self.assertIn("↪️ Sent here: job ab12cd chat", tg.sent[-1]["text"])
 
@@ -141,7 +142,7 @@ class DeliveryTest(unittest.TestCase):
         with mock.patch.object(tracing, "write_action") as events:
             for kind, noun, hint in kinds:
                 with self.subTest(kind=kind):
-                    sent = chat_delivery.send(tg, OWNER, "Title", OWNER, (kind, "t1"),
+                    sent = chat_delivery.send(notice_sender(tg), OWNER, "Title", OWNER, (kind, "t1"),
                                               fallback=chat_delivery.Fallback("-5", "owner_absent", "Inbox\nName"))
                     self.assertTrue(sent.fell_back)
                     self.assertEqual(tg.texts()[-1].count("↪️ Sent here:"), 1)
@@ -164,7 +165,7 @@ class DeliveryTest(unittest.TestCase):
                 tg = FakeTelegram(ids=True, refuse={str(chat): FakeTelegram.GONE})
                 with mock.patch.object(chat_delivery, "report") as report:
                     for body in ("First", "Second"):
-                        sent = chat_delivery.send(tg, chat, body, OWNER, ("mail", "t1"))
+                        sent = chat_delivery.send(notice_sender(tg), chat, body, OWNER, ("mail", "t1"))
                         self.assertTrue(sent.fell_back)
                     report.assert_called_once_with(("mail", "t1"), str(chat), FakeTelegram.GONE["description"],
                                                    sent_to=OWNER, notice_only=False, daily_fallback=True)
@@ -176,9 +177,9 @@ class DeliveryTest(unittest.TestCase):
     def test_mail_report_does_not_block_a_later_task_migration_check(self):
         tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED, "-1001234": FakeTelegram.GONE})
         with mock.patch.object(chat_delivery, "report") as report, mock.patch.object(chat_titles, "record_migration"):
-            chat_delivery.send(tg, OWNER, "Mail", OWNER, ("mail", "mail1"),
+            chat_delivery.send(notice_sender(tg), OWNER, "Mail", OWNER, ("mail", "mail1"),
                                fallback=chat_delivery.Fallback("-5", "check_failed"))
-            sent = chat_delivery.send(tg, -5, "Task", OWNER, ("task", "t1"))
+            sent = chat_delivery.send(notice_sender(tg), -5, "Task", OWNER, ("task", "t1"))
         self.assertTrue(sent.fell_back)
         self.assertEqual(report.call_args_list, [
             mock.call(("mail", "mail1"), "-5", "check_failed", sent_to=OWNER, notice_only=True, daily_fallback=True),

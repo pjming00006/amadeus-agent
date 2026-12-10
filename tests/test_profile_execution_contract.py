@@ -8,6 +8,7 @@ import re
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 import host_config
 import job_routes
@@ -214,7 +215,7 @@ class ProfileDispatchTest(unittest.TestCase):
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(bridge.turn_record, "kill_strays"), \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            mail_turns.run(bridge, support.FakeTelegram(), ["local", "claude"],
+            mail_turns.run(bridge, notice_sender(support.FakeTelegram()), ["local", "claude"],
                            {"chat_id": 42, "user_id": 42, "mail": batch})
 
         expected = [first] if retire else [first, second]
