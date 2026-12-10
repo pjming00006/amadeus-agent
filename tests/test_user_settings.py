@@ -132,6 +132,25 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(traced.call_args.args, ("ra-settings", code))
         return code, out.getvalue(), err.getvalue()
 
+    def test_read_only_turn_can_show_but_cannot_propose(self):
+        root = support.load_tool("ra-settings")
+        with (mock.patch.object(root.turn, "kind_of", return_value="jobfail"),
+              mock.patch.object(root.os, "geteuid", return_value=0),
+              mock.patch.object(root.approval, "load_approval_key") as load_key,
+              mock.patch.object(root.signed, "mac") as sign,
+              mock.patch.object(root.approval, "invoke_bot") as invoke,
+              mock.patch.object(root.trace, "trace_write") as traced,
+              redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(root.main(["propose", "timezone", "Asia/Tokyo"]), 3)
+            traced.assert_called_once_with("ra-settings", 3, reason="refused")
+            load_key.assert_not_called()
+            sign.assert_not_called()
+            invoke.assert_not_called()
+            self.assertIn("ra-settings propose is not allowed here", err.getvalue())
+            code, out, err = self.tool("show")
+            self.assertEqual(code, 0, err)
+            self.assertIn("America/Los_Angeles (default)", out)
+
     def proposal(self, value):
         code, out, err = self.tool("propose", "timezone", value)
         self.assertEqual(code, 0, err)

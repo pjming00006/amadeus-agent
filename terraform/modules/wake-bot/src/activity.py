@@ -64,6 +64,15 @@ def put_json(key, document, *, conflict_is_stale=False, **condition):
         raise
 
 
+def put_versioned_json(key, document, etag):
+    """Write a new generation and return its ETag, or None if the snapshot is stale."""
+    condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+    # A write that restores an earlier value must still invalidate earlier snapshots.
+    version = dict(document, revision=secrets.token_hex(16))
+    result = put_json(key, version, conflict_is_stale=True, **condition)
+    return result["ETag"] if result is not None else None
+
+
 def event_key(ev):
     suffix = secrets.token_hex(4)
     if (ev["source"] in ("task", "followup") and ev["action"] == "cancel_intent" and ev["outcome"] == "done"
