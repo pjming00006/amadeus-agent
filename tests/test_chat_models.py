@@ -352,6 +352,7 @@ class SettingsBarrierTest(BridgeBase):
               mock.patch.object(tb, "chat_agents", side_effect=lambda: tb.job_routes.chat_capable(tb.RA_ROOT)) as agents,
               mock.patch.object(pathlib.Path, "read_text", read_text),
               mock.patch.object(tb, "run_agent", REAL_RUN_AGENT),
+              mock.patch.object(accounts, "logged_in", return_value=True),
               mock.patch.object(accounts, "start_chat", side_effect=launch),
               mock.patch.object(tb.gpu_wake, "before_turn", return_value=None),
               mock.patch.object(tb.turn_record, "kill_strays"),

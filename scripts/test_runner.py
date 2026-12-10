@@ -1,8 +1,11 @@
 """Run the offline unittest suite and write test metadata."""
 
+import atexit
 import json
+import os
 import platform
 import sys
+import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
@@ -10,7 +13,6 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host/lib"))
-from host_config import write_json  # noqa: E402
 
 RESULTS = Path(".build/test-results.json")
 SUMMARY_PREFIX = "RA_TEST_SUMMARY "
@@ -71,6 +73,8 @@ class ReportingRunner(unittest.TextTestRunner):
     resultclass = TimedResult
 
     def run(self, test):
+        from host_config import write_json
+
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         start = time.perf_counter()
         result = super().run(test)
@@ -147,6 +151,29 @@ class SelectionLoader(unittest.TestLoader):
 
 
 def main():
+    # Set home before discovery, including for modules that resolve paths at import time.
+    # Keep it in place until exit so test subprocesses and exit handlers inherit it.
+    temp_home = tempfile.TemporaryDirectory(prefix="ra-test-home-")
+    atexit.register(temp_home.cleanup)
+    home = Path(temp_home.name)
+    os.environ["HOME"] = str(home)
+    # An inherited override can point outside HOME.
+    git_config = home / ".gitconfig"
+    git_config.touch()
+    os.environ["GIT_CONFIG_GLOBAL"] = str(git_config)
+    for key, relative_path in {
+        "XDG_CACHE_HOME": ".cache",
+        "XDG_CONFIG_HOME": ".config",
+        "XDG_DATA_HOME": ".local/share",
+        "XDG_STATE_HOME": ".local/state",
+        "XDG_RUNTIME_DIR": "run",
+        "XDG_CONFIG_DIRS": "config-dirs",
+        "XDG_DATA_DIRS": "data-dirs",
+    }.items():
+        path = home / relative_path
+        path.mkdir(mode=0o700, parents=True)
+        os.environ[key] = str(path)
+
     selections = [
         name.removeprefix("./").removeprefix("tests/").removeprefix("tests.").removesuffix(".py")
         for name in sys.argv[1:]

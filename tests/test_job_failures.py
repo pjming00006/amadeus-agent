@@ -170,9 +170,13 @@ class BridgeBase(Isolated):
     def setUp(self):
         super().setUp()
         self.calls, self.replies = [], []
+        self.enterContext(mock.patch.object(
+            tb.accounts, "logged_in",
+            side_effect=lambda agent, account, *args, **kwargs: agent in {"claude", "codex"} and account == "main",
+        ))
         for k, v in {"STATE_FILE": self.tmp / "chats.json", "chat_agents": lambda: ["claude", "codex"],
                      "default_agent": lambda: "claude", "fallback_agents": lambda: [],
-                     "logged_in": lambda agent, account="main": True, "run_agent": self.fake_agent}.items():
+                     "run_agent": self.fake_agent}.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
         self.tg = FakeTelegram(ids=True)
