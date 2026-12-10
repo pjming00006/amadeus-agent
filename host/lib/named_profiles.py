@@ -4,6 +4,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 import accounts
+import host_config
 import job_routes  # sets up the host's ra_common import path
 from ra_common import Failed, Refused, agent_profiles
 
@@ -17,7 +18,9 @@ def load():
 
         return task_preferences.validate(value)
 
-    return agent_profiles.load(Path(job_routes.ROUTES_FILE).parent, validate, owner=job_routes.OWNER_UID)
+    directory = Path(job_routes.ROUTES_FILE).parent
+    return host_config.turn_value(("profiles", directory, job_routes.OWNER_UID),
+                                  lambda: agent_profiles.load(directory, validate, owner=job_routes.OWNER_UID))
 
 
 def route_status(profiles, state, catalog):
