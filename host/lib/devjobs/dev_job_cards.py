@@ -151,11 +151,15 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
     return "\n".join(lines)
 
 
-def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits=None, held=False):
-    """One job's card; verbose (/job <id>, agent-dev show): plus its details and the log's tail."""
+def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits=None, held=False,
+             auto_release=None):
+    """One job's card; verbose (/job <id>, agent-dev show): plus its details and the log's tail. auto_release:
+    the held lease's auto-release line (dev_job_gates.auto_release_line)."""
     text = job_card(job, now, tz_name, waits=waits, held=held)
     if not verbose:
         return text
+    if auto_release:
+        text += f"\n  {auto_release}"
     created = parse_time(job.get("created"))
     if created:
         created = created.astimezone(host_config.zone(tz_name or host_config.DEFAULT_TZ))
@@ -165,6 +169,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     for label, value in (*route,
                          ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
+                         ("Keep hold", "yes (its PR's lease is never auto-released)" if job.get("keep_hold") else None),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
                          ("Error", job.get("error"))):
         if value:

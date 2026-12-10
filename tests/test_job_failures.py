@@ -115,6 +115,7 @@ class WorkerSpoolTest(JobHarness):
             pass
         with mock.patch.object(dev_jobs, "telegram", lambda: (tg, OWNER)), \
                 mock.patch.object(dev_jobs, "remove_checkouts", lambda j, note=None: None), \
+                mock.patch("devjobs.dev_job_worker.keep_awake"), \
                 mock.patch.object(dev_jobs.time, "sleep", side_effect=Stop), self.assertRaises(Stop):
             dev_jobs.main()
         self.assertEqual(dev_jobs.load_job("abcdef")["status"], "failed")

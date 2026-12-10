@@ -13,7 +13,9 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   Use `agent-dev list` or `agent-dev show ID` for the reason a job waits, and `agent-dev cancel ID` to cancel.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch. `--task` defaults to the earlier job's task. Unresolved PRs hold their files until merged,
-  closed, or released by the owner. A continuation uses the held scope by default.
+  closed, or released by the owner. A continuation uses the held scope by default. A held lease with no owner
+  decision is auto-released after a set time (default 2 h); add `--keep-hold` only when the owner wants a PR
+  to keep its files until they decide.
 - Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise use the dev route.
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a

@@ -139,6 +139,23 @@ two jobs plus two chat turns, hence the memory gate below.
   leaves the hold in place. A cancelled continuation
   leaves the previous hold in place. Merge and close also release the lease. The owner can tap **Release**
   on the result notice or under `/job ID`.
+- **Auto-release** (`dev_job_gates.auto_release`, each worker pass under the claim lock, before scheduling).
+  A held lease is released like a Release tap (`released_leases[id] = "auto"`: lease only, `--after` merge
+  dependencies stay; a salvage continuation keeps waiting for the merge instead of showing `Blocked`) once
+  `agent_settings.dev_jobs_auto_release_minutes` (default 120, 0 = never) passed since the window began. The
+  window begins at the holder's stored `finished` time, or later when another job on the same PR ended after it
+  (a cancelled continuation or Sync restarts it); it is paused while a continuation or Sync of that PR is queued
+  or running. Release, merge and close already end the hold, and a new hold has a new `finished`, so a new
+  window. The stored times make the first pass after a host stop release overdue leases. A job queued with
+  `agent-dev start --keep-hold` (signed field `keep_hold`; continuations, Sync jobs and Retry inherit it) is
+  never auto-released. Each release sends one line to the job's result chat and writes the trace events of a
+  Release tap with `actor=auto` (`dev_job.release`) and `trigger=auto` (`dev_job.lease` `release`). The
+  activity log isn't written: the worker runs as the agent, which never writes it. While a release is pending
+  and a queued job (same repo, overlapping scope, no unmet `--after`) waits for it, the worker's keep-awake
+  thread keeps one hold per PR through the central API ([power](power.md#keep-awake-holds-and-idle-settings);
+  source `dev-jobs`, key `pr-<number>-<repo>`, until the release time + 5 min) and drops it when the lease is
+  released or nothing waits. `awake_hold_max_minutes` caps such a hold too, so a window longer than the cap can
+  still idle-stop the host; the first pass after the next start releases it.
 - **Dependencies.** Repeat `--after JOB_ID` for jobs whose PRs must merge. IDs are checked when queued and
   stored in the root-signed record. An approved but open PR still blocks. If a prerequisite is cancelled or
   its PR closes without merging, the job stays queued and shows `Blocked`, even if the PR later merges.
@@ -188,7 +205,8 @@ two jobs plus two chat turns, hence the memory gate below.
 - **Trace events** (`dev_job.lease`, metadata only: counts, job ids, reason codes, never globs or file names):
   `grant` (job starts), `widen`, `pause` (waiting for a running holder), `resume`, `overlap` (took files held by
   a job that waits for it), `hold` and `release`. The branch push records the `defer` stage. The queue and
-  job end record the `pr_wait` reason. The wake bot records Release taps in the activity log.
+  job end record the `pr_wait` reason. The wake bot records Release taps in the activity log; an auto-release
+  is traced with `trigger=auto` only.
 
 Queue order (`dev_jobs.queue_order`) is sync jobs, continuations, then new jobs, oldest first within each group.
 A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off and hold back the
