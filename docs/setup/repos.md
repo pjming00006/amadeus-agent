@@ -111,14 +111,13 @@ sudo ra-github issue remote-agent 14 --comments # state, labels, assignees, link
   agent is told to treat them as data.
 - **Limits:** 10 runs a minute, 12 GitHub requests per run (20 for `pr`, `checks` and `logs`), 15 s per request,
   capped output; `logs` shows at most 3 jobs and 500 lines each.
-- **Checks need read access to them:** add **Checks: Read-only** and **Commit statuses: Read-only** to the App
-  (GitHub asks you to accept the new permissions on the installation) or to the PR token. Without them `pr` and
-  `checks` say the checks aren't readable; everything else works.
-- **What failed and the logs need Actions: Read-only.** On the PR token (fine-grained) add **Actions:
-  Read-only**: `pr` and `checks` then list each failed job with its failed steps, and `logs` works. A
-  fine-grained token can't read check runs, so annotations and check summaries show only with the App: give it
-  **Checks: Read-only** and **Actions: Read-only** (accept the new permissions on the installation). Without
-  Actions access the answers say "not readable (the credential lacks Actions: Read)"; the rest still works.
+- **Check runs and annotations.** With fine-grained credentials, the Checks API requires a GitHub App
+  with **Checks: Read-only**. An unreadable check runs message in `pr` or `checks` is expected with a
+  fine-grained PAT, which has no Checks permission. [GitHub's token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
+- **Actions CI needs Actions: Read-only.** This permission covers failed jobs and steps in `pr` and
+  `checks`, job logs in `ra-github logs`, and test artifacts in `ra-github validate-result`. It is
+  available to both a fine-grained PAT and a GitHub App. PR heads normally have no `validate` runs because
+  the workflow runs on qualifying pushes to `main` and manual dispatch. See [CI results](ci-results.md).
 - **Issues need Issues: Read-only.** Add it to the App (GitHub asks you to accept the new permission on the
   installation) or to the PR token. Without it `issues` and `issue` say "the credential can't read issues" and
   name the permission; everything else works.
