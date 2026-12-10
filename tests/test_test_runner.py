@@ -42,6 +42,48 @@ class TestRunnerTest(unittest.TestCase):
         self.assertLessEqual(len(lines[0].encode()) + 1, 4096)
         return json.loads(self.results.read_text()), json.loads(lines[0][len(PREFIX):])
 
+    def test_discovery_and_selection_get_a_fresh_home(self):
+        caller_home = self.root / "caller-home"
+        caller_home.mkdir()
+        (caller_home / "login.json").touch()
+        xdg_keys = (
+            "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS",
+        )
+        self.env.update(HOME=str(caller_home), **dict.fromkeys(xdg_keys, str(caller_home)))
+        self.write_module("test_home", f"""
+            import os
+            import subprocess
+            import sys
+            import unittest
+            from pathlib import Path
+
+            home_at_import = Path.home()
+
+            class Cases(unittest.TestCase):
+                def test_home(self):
+                    self.assertEqual(Path.home(), home_at_import)
+                    self.assertFalse((home_at_import / "login.json").exists())
+                    xdg_paths = [Path(os.environ[key]) for key in {xdg_keys!r}]
+                    for path in xdg_paths:
+                        self.assertTrue(path.is_dir())
+                        self.assertIn(home_at_import, path.parents)
+                    child_home = subprocess.check_output(
+                        [sys.executable, "-c", "from pathlib import Path; print(Path.home())"], text=True,
+                    ).strip()
+                    self.assertEqual(Path(child_home), home_at_import)
+                    Path("observed-home").write_text(child_home)
+        """)
+        homes = set()
+        for selectors in ((), ("tests/test_home.py",)):
+            run = self.run_command(sys.executable, "-m", "scripts.test_runner", *selectors)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            home = Path((self.root / "observed-home").read_text())
+            self.assertNotEqual(home, caller_home)
+            self.assertFalse(home.exists(), "the runner removes its temporary home")
+            homes.add(home)
+        self.assertEqual(len(homes), 2)
+
     def test_discovery_writes_pass_results(self):
         self.write_module("test_one", """
             import unittest

@@ -308,7 +308,8 @@ class GatewayChatHarness(unittest.TestCase):
     def chat(self, settings=None, session="", **env):
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"provider": "claude", "settings": {"tool_trace": "off", **(settings or {})}}))
-        base = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "RA_GATEWAY_API_KEY")}
+        base = {k: v for k, v in os.environ.items()
+                if k not in ("CODEX_HOME", "RA_GATEWAY_API_KEY", "RA_CODEX_SANDBOX")}
         script = (f". '{ROOT}/host/lib/common.sh'; . '{self.PROVIDER_DIR}/provider.sh'; provider_chat '{session}'")
         p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hello", capture_output=True,
                            text=True, timeout=60, env=dict(
