@@ -204,7 +204,7 @@ def host_why(host_out, status):
 def why_text(a):
     """-> (one-line reason, extra lines to keep, e.g. the commits to allow)."""
     detail = [ln for ln in (a.detail or "").splitlines() if ln.strip()]
-    if a.stage == "updating the host":
+    if a.stage == "updating the host" and (a.status or not detail):  # a detail without a status: nothing was sent
         return host_why(a.host, a.status), []
     if a.stage == "checking it was merged on GitHub" and detail and detail[0].startswith("Not merged"):
         return "some commits weren't merged on GitHub (pushed straight to main)", detail[1:]
