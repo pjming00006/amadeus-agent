@@ -113,7 +113,7 @@ class WorkerSpoolTest(JobHarness):
 
         class Stop(Exception):
             pass
-        with mock.patch.object(dev_jobs, "telegram", lambda: (tg, OWNER)), \
+        with mock.patch.object(dev_jobs, "notice_channel", lambda: (tg, OWNER)), \
                 mock.patch.object(dev_jobs, "remove_checkouts", lambda j, note=None: None), \
                 mock.patch("devjobs.dev_job_worker.keep_awake"), \
                 mock.patch.object(dev_jobs.time, "sleep", side_effect=Stop), self.assertRaises(Stop):

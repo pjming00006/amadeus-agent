@@ -24,7 +24,9 @@ to wake the box. Metadata only.
 import json
 import subprocess
 import time
+from functools import partial
 
+from chat import owner_notice
 from chat import telegram_files
 from chat.telegram_format import notice
 from tracing import tracing
@@ -95,7 +97,8 @@ def before_turn(ra_root, agent, tg, chat_id, trace_id, extra):
     extra["RA_GPU_READY"] = None
     if not needs_gpu(ra_root, agent, extra.get("RA_MODEL")):
         return None
-    ready, why = ensure_ready((lambda text: tg.send(chat_id, text)) if tg is not None and chat_id else None, trace_id)
+    send = partial(owner_notice.send_text, tg, owner_notice.Origin(chat_id)) if tg is not None and chat_id else None
+    ready, why = ensure_ready(send, trace_id)
     if why:
         return unavailable(why)
     if ready:

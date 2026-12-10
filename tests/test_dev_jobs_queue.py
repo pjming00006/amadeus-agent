@@ -107,7 +107,7 @@ class QueueTest(unittest.TestCase):
             run_job(j, tg, chat)
             return mock.Mock(is_alive=lambda: False)
 
-        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram",
+        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "notice_channel",
                                                                                  lambda: (None, None)), \
                 mock.patch.object(dev_jobs, "code_hash", lambda: "same"), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
@@ -245,7 +245,7 @@ class QueueTraceTest(unittest.TestCase):
             return root_checked(record, tg, chat, locked)
 
         with (
-            mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),
+            mock.patch.object(dev_jobs, "notice_channel", return_value=(None, None)),
             mock.patch.object(dev_jobs, "code_hash", return_value="same"),
             mock.patch.object(dev_jobs.leases, "mem_available_mb", return_value=4096),
             mock.patch.object(support.turn_record, "migrate_job", return_value=None),
@@ -333,7 +333,7 @@ class QueueTraceTest(unittest.TestCase):
         dead = job("run003", "running", "", trace_id="t_adc0000000000005")
         dev_jobs.save_job(restarted)
         with (
-            mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),
+            mock.patch.object(dev_jobs, "notice_channel", return_value=(None, None)),
             mock.patch.object(dev_jobs, "code_hash", return_value="same"),
             mock.patch.object(dev_jobs.time, "sleep", side_effect=Stop),
             mock.patch.object(dev_jobs, "remove_checkouts") as cleanup,

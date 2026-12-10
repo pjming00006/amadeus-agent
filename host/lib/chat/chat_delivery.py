@@ -6,6 +6,7 @@ import json
 import pathlib
 from dataclasses import dataclass, field
 
+from chat import owner_notice
 from peer_keyboard import FALLBACK_PREFIX
 
 REASONS = {
@@ -131,7 +132,7 @@ def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None,
     line = fallback_note(what, fallback, reason=reason)
     # Peer approvals hash the original preview. The adapter removes only this footer before signing.
     text = f"{text}\n{line}" if exact else with_note(text, line, kw.get("markdown"))
-    ids = tg.send(chat, text, **kw) or []
+    ids = owner_notice.send_text(tg, owner_notice.Origin(chat), text, **kw) or []
     action = "mailchat.fallback" if what[0] in ("mail", "peer_mail") else "chat_delivery.fallback"
     tracing.write_action("chat_delivery", action, "ok" if ids else "error", reason,
                          tracing.valid_trace_id(trace_id) or tracing.current_trace_id() or tracing.new_trace_id(),
@@ -154,15 +155,15 @@ def send(tg, chat_id, text, owner, what, *, exact=False, check_migration=None, f
          group_title=None, trace_id=None, report_what=None, **kw):
     """Send to the selected chat, or use the existing migration and private fallback routes."""
     import host_config
-    from chat import chat_titles, telegram_api
+    from chat import chat_titles
     from chat.telegram_failures import chat_failure_reason
 
     if fallback:
         return send_fallback(tg, chat_id, text, what, fallback, exact=exact, trace_id=trace_id,
                              report_what=report_what, **kw)
     errors = []
-    ids = tg.send(chat_id, text, errors=errors, **kw) or []
-    gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
+    ids = owner_notice.send_text(tg, owner_notice.Origin(chat_id), text, errors=errors, **kw) or []
+    gone = owner_notice.chat_gone(errors[-1]) if errors and not ids else None
     if not gone:
         return Delivery(ids, str(chat_id), asked=str(chat_id))
     reason, new = gone
@@ -170,12 +171,12 @@ def send(tg, chat_id, text, owner, what, *, exact=False, check_migration=None, f
     if new and (check_migration is None or check_migration(tg, new, owner)):
         chat_titles.record_migration(chat_id, new)
         errors = []
-        ids = tg.send(new, text, errors=errors, **kw) or []
+        ids = owner_notice.send_text(tg, owner_notice.Origin(new), text, errors=errors, **kw) or []
         if ids:
             host_config.log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
             report(report_what or what, str(chat_id), reason, sent_to=new)
             return Delivery(ids, new, reason, moved_to=new, asked=str(chat_id))
-        again = telegram_api.chat_gone(errors[-1]) if errors else None
+        again = owner_notice.chat_gone(errors[-1]) if errors else None
         reason = again[0] if again else reason
     if not owner or str(owner) == str(chat_id):
         report(report_what or what, str(chat_id), reason)

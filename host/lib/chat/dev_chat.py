@@ -34,11 +34,11 @@ import json
 import pathlib
 import time
 
+from chat import owner_notice
 from chat import chat_delivery
 from chat import chat_titles
 import host_config  # same directory
 from tracing import tracing
-from chat.telegram_api import membership_status
 from chat.telegram_format import notice
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/dev-chat.json"
@@ -72,7 +72,7 @@ def owner_in(tg, chat_id, owner, follow_migration=True, cached=True):
     if cached and hit and time.monotonic() - hit[0] < CHECK_TTL:
         return hit[1]
     try:
-        r = tg.call("getChatMember", chat_id=int(chat_id), user_id=int(owner))
+        r = owner_notice.member_info(tg, owner_notice.Origin(chat_id), int(owner))
     except Exception as e:  # noqa: BLE001
         log(f"dev chat: getChatMember failed: {e!r}")
         return None
@@ -85,7 +85,7 @@ def owner_in(tg, chat_id, owner, follow_migration=True, cached=True):
             return owner_in(tg, new, owner, follow_migration=False)
         log(f"dev chat {chat_id}: getChatMember refused ({r.get('description')}); not cached")
         return None
-    ok = membership_status(r)
+    ok = owner_notice.membership_status(r)
     if ok is None:
         return None
     _checked[key] = (time.monotonic(), ok)
@@ -134,9 +134,11 @@ def target(tg, default, owner=None):
 
 
 def deliver(tg, chat, text, owner, what, note=None, *, trace_id=None, **kw):
-    """tg.send(chat, text, **kw) for a route() answer -> chat_delivery.Delivery. note: route()'s fallback when
-    it skipped a stored chat. The dev chat goes through chat_delivery, and a migration it
-    hits moves STATE too (follow())."""
+    """Deliver to a selected route and return its chat and message IDs.
+
+    Apply the route's fallback note when it skipped the stored dev chat. A migration of the dev
+    chat also updates its saved ID.
+    """
     dev = get()
     if note:
         kind = "devchat" if note.reason == "owner_absent" else what[0]
@@ -147,15 +149,13 @@ def deliver(tg, chat, text, owner, what, note=None, *, trace_id=None, **kw):
         if d.moved_to:
             follow(chat, d.moved_to, d.reason, report=False)  # chat_delivery reported it already
         return d
-    return chat_delivery.Delivery(tg.send(chat, text, **kw), str(chat), asked=str(chat))
+    ids = owner_notice.send_text(tg, owner_notice.Origin(chat), text, **kw)
+    return chat_delivery.Delivery(ids, str(chat), asked=str(chat))
 
 
 def send(tg, default, text, owner, job_id, **kw):
-    """A job message to route()'s chat, through deliver(). -> message ids."""
-    chat, note = route(tg, default, owner)
-    if not chat:
-        return []
-    return deliver(tg, chat, text, owner, ("job", job_id), note, **kw).ids or []
+    """Send a job notice to the configured dev destination."""
+    return owner_notice.send_text(tg, owner_notice.Dev(default, owner, job_id), text, **kw)
 
 
 # --- /devchat (the chat bridge, lib/chat/bridge_controls.py) -----------------------------------------------

@@ -1,4 +1,4 @@
-"""Minimal Telegram Bot API client for the chat bridge, dev jobs and tg-send (host side, outbound only)."""
+"""Minimal Bot API client for the host's Telegram adapter."""
 
 import http.client
 import json

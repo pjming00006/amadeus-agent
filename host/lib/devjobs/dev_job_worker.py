@@ -12,7 +12,6 @@ Everything goes through the dev_jobs module (dj.*), so tests patch one place.
 
 import hashlib
 import json
-import sys
 import threading
 import time
 
@@ -26,25 +25,6 @@ AWAKE = threading.Event()  # set: refresh the running jobs' keep-awake holds now
 def _dj():
     from devjobs import dev_jobs  # lazily: dev_jobs imports this module
     return dev_jobs
-
-
-def telegram():
-    """(Telegram client, default chat id) from the bridge's SSM config, or (None, None)."""
-    dj = _dj()
-    try:
-        if not dj.host_config.instance_policy().telegram_clients_enabled():
-            return None, None
-        sys.path.insert(0, str(dj.RA_ROOT / "lib"))
-        from chat import telegram_bridge as tb
-        cfg = tb.load_chat_config()
-        if not cfg:
-            return None, None
-        users = dj.host_config.chat_users(cfg)
-        # In a private chat the chat id is the user's id.
-        return tb.Telegram(dj.host_config.bot_token(cfg, tb.ssm)), (users[0] if users else None)
-    except Exception as e:  # noqa: BLE001
-        dj.log(f"telegram unavailable: {e!r}")
-        return None, None
 
 
 def code_hash():
@@ -192,7 +172,7 @@ def main():
     dj = _dj()
     dj.JOBS_DIR.mkdir(parents=True, exist_ok=True)
     started_with = dj.code_hash()
-    tg, default_chat = dj.telegram()
+    tg, default_chat = dj.notice_channel()
     rejected = set()
     threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
     recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)

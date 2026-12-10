@@ -28,6 +28,7 @@ import threading
 import time
 
 import host_config  # same directory
+from chat import owner_notice
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/chat-titles.json"
@@ -73,7 +74,7 @@ def title_of(chat_id, now=None, tg=None):
         title = clean(entry.get("title"))
         if tg and now - int(entry.get("checked") or 0) > TTL:
             try:
-                r = tg.call("getChat", chat_id=int(cid))
+                r = owner_notice.chat_info(tg, owner_notice.Origin(cid))
             except Exception as e:  # noqa: BLE001  (context only: never break a turn)
                 host_config.log(f"getChat {cid}: {e!r}")
                 r = None
@@ -175,7 +176,22 @@ def context_line(chat_id, now=None, tg=None, end=""):
     return f"[Chat: {text}]{end}" if text else ""
 
 
+def _current_groups():
+    return {cid: entry for cid, entry in _load().items()
+            if _group_id(cid) and isinstance(entry, dict) and not entry.get("migrated_to")}
+
+
 def known():
     """Group ids the bridge has seen a turn in (most recent first); a migrated group by its new id only."""
-    data = {k: v for k, v in _load().items() if isinstance(v, dict) and _group_id(k) and not v.get("migrated_to")}
+    data = _current_groups()
     return sorted(data, key=lambda k: -int(data[k].get("seen") or 0))
+
+
+def named_group(title):
+    """Resolve a unique, current group title from the same cache used by chat routing."""
+    wanted = clean(title)
+    if not wanted:
+        return None
+    hits = [cid for cid, entry in _current_groups().items()
+            if (clean(entry.get("title")) or "").casefold() == wanted.casefold()]
+    return hits[0] if len(hits) == 1 else None

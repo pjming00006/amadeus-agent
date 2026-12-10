@@ -114,7 +114,7 @@ from chat import task_execution, unattended_turn
 from chat.telegram_format import BUTTON, continue_button, notice
 from chat.bridge_controls import Controls
 from chat.bridge_workers import DRAIN_SECONDS, MAX_TURNS, TASK_TURNS, Workers, exclusive, lane  # noqa: F401
-from chat.telegram_api import TG_LIMIT, Telegram  # noqa: F401  (dev_jobs uses tb.Telegram)
+from chat.telegram_api import Telegram
 from chat.telegram_reply import send_turn_reply
 from chat.text_turn import InboundText
 

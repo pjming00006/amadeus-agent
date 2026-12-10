@@ -14,8 +14,8 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
    people (one box per person). So it stays:
    - **agent-agnostic**: see 3; no feature may only work with one provider unless it's marked as provider-specific.
    - **chat-platform-agnostic**: Telegram is one chat channel, not the system; Slack, Discord and others should be
-     able to plug in later. Don't add Telegram API calls outside the chat adapter (`host/lib/chat/telegram_*.py`,
-     the wake bot); describe approvals, cards, buttons and commands in platform-neutral terms in new code and
+     able to plug in later. Keep Telegram API calls in the chat adapter and the wake bot.
+     Describe approvals, cards, buttons and commands in platform-neutral terms in new code and
      prompts. A change that deepens Telegram coupling must say so in its PR.
    - **owner-agnostic**: no owner-specific values in code or prompts (names, emails, repos, chat IDs, time zone,
      personal apps); read them from per-install config. Existing hardcoded ones are known debt, not a pattern.
@@ -101,7 +101,9 @@ Shared helpers already exist; use them, and extend the shared one when it's miss
 a helper (or a near-copy with a tweak) into a new file.
 - `host/lib/host_config.py`: config.json and settings, SSM parameters/secrets, boto3 clients, chat config,
   time zone, `log()`, atomic JSON writes.
-- `host/lib/chat/telegram_api.py` (Bot API calls), `telegram_format.py` (Markdown -> Telegram HTML, `notice()`).
+- `host/lib/chat/owner_notice.py`: send host notices and files, edit messages and manage pins using logical
+  destinations. Keep direct Telegram access in the adapter files listed in [Chat channels](docs/architecture/chat-channels.md#host-owner-notices).
+- `host/lib/chat/telegram_api.py` (Bot API client), `telegram_format.py` (Markdown -> Telegram HTML, `notice()`).
 - `host/lib/accounts.py`: provider/account env, and `provider_script`/`start_chat` for calling provider.sh.
 - `host/lib/chat/chat_turn.py`, `chat_reply.py`: running a chat turn and parsing provider_chat replies.
 - `host/lib/tracing/tracing.py`: trace ids and events. `host/lib/devjobs/github_auth.py`: GitHub identity and PR calls.

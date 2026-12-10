@@ -73,7 +73,7 @@ import time
 
 import accounts  # same directory
 import named_profiles
-from chat import chat_delivery, dev_chat
+from chat import chat_delivery, dev_chat, owner_notice
 from devjobs import dev_job_gates, pr_validate
 from devjobs.dev_job_git import vault_git_disabled
 import host_config  # same directory
@@ -397,9 +397,10 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=N
 def mark_out_of_date(tg, card, why):
     """Edit an open card to say why it's out of date, without buttons (state: the caller's, locked)."""
     card["status"], card["outdated"] = "outdated", why
-    if card.get("message_id") and card.get("text") and hasattr(tg, "edit"):
+    if card.get("message_id") and card.get("text"):
         try:
-            tg.edit(card["chat_id"], card["message_id"], f"{card['text']}\n\n🗑 Out of date: {why}.")
+            owner_notice.edit_notice(tg, owner_notice.Origin(card["chat_id"]), card["message_id"],
+                                     f"{card['text']}\n\n🗑 Out of date: {why}.")
         except Exception as e:  # noqa: BLE001  (a tap on it is still refused: the card isn't live)
             log(f"PR conflicts card: couldn't mark it out of date: {e!r}")
 
