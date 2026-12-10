@@ -348,6 +348,7 @@ CALLBACKS = {
     "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
     "calendar": (callback_handler("email_approval", "handle_calendar_callback"), "calendar"),
     "homeline": (callback_handler("email_approval", "handle_homeline_callback"), "homeline"),
+    "settings": (callback_handler("telegram_settings", "handle_callback"), "settings"),
     "routes": (callback_handler("email_approval", "handle_routes_callback"), "routes"),
     "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
     "task": (callback_handler("tasks", "handle_callback", False), "task"),
@@ -403,6 +404,10 @@ def handle_telegram(event, headers):
         return http(200, "ok")  # voice, video, stickers, edits...: not handled (yet)
 
     if user_id not in ALLOWED_USER_IDS:
+        if not file and command_name(text) == "settings":
+            import telegram_settings
+            telegram_settings.record("set" if len(text.split()) > 1 else "show", "refused", "system",
+                                     reason="not_owner")
         print(f"rejected telegram user {user_id}")
         return telegram_reply(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
 
@@ -421,8 +426,10 @@ def handle_telegram(event, headers):
     if where != BRIDGE:
         observe_group(msg, user_id, update_id)
     if where == LAMBDA:
+        if run is cmd_settings:
+            return run(text, chat_id, user_id, msg.get("date"), update_id, headers)
         if run is cmd_peer:
-            return run(text, chat_id, user_id, msg.get("date"), update.get("update_id"))
+            return run(text, chat_id, user_id, msg.get("date"), update_id)
         return run(text, chat_id, user_id)
     if where == BRIDGE:
         return forward_command(chat_id, user_id, msg, text, update_id)
@@ -690,6 +697,11 @@ def cmd_profiles(text, chat_id, user_id):
     return routes.cmd_profiles(text, chat_id, user_id)
 
 
+def cmd_settings(text, chat_id, user_id, date, update_id, headers):
+    import telegram_settings
+    return telegram_settings.command(text, chat_id, user_id, date, update_id, headers)
+
+
 def cmd_routes(text, chat_id, user_id):
     import routes
     return routes.cmd_routes(text, chat_id, user_id)
@@ -721,6 +733,7 @@ COMMANDS = {
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
     "routes": (LAMBDA, cmd_routes),
+    "settings": (LAMBDA, cmd_settings),
     "idle": (LAMBDA, cmd_idle),
     "profiles": (LAMBDA, cmd_profiles),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
@@ -1391,6 +1404,16 @@ def body_of(event):
 
 
 def handler(event, context):
+    import settings_runtime
+
+    snapshot = settings_runtime.begin()
+    try:
+        return dispatch(event, context)
+    finally:
+        settings_runtime.end(snapshot)
+
+
+def dispatch(event, context):
     global FUNCTION_ARN
     FUNCTION_ARN = context.invoked_function_arn.split(":function:")[0] + ":function:" + \
         context.function_name if context else FUNCTION_ARN
@@ -1438,6 +1461,9 @@ def handler(event, context):
     if "homeline_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["homeline_proposal"], "homeline")
+    if "settings_proposal" in event:
+        import telegram_settings
+        return telegram_settings.propose(event["settings_proposal"])
     if "routes_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["routes_proposal"], "routes")

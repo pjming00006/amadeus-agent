@@ -156,12 +156,13 @@ def due_tasks(tasks, now, zone, hours=24):
     for t in tasks:
         if t.get("state") != "active" or not t.get("schedule"):
             continue
+        task_zone = host_config.zone(t["timezone"]) if t.get("timezone") else zone
         try:
-            times = task_schedule.firings(t["schedule"], now, now + timedelta(hours=hours), zone) or []
+            times = task_schedule.firings(t["schedule"], now, now + timedelta(hours=hours), task_zone) or []
         except Exception:  # noqa: BLE001  (a schedule we can't read: not listed)
             times = []
         if t.get("until"):
-            times = [w for w in times if w.astimezone(zone).strftime("%Y-%m-%d") <= t["until"]]
+            times = [w for w in times if w.astimezone(task_zone).strftime("%Y-%m-%d") <= t["until"]]
         out += [(w, t) for w in times]
     return sorted(out, key=lambda x: x[0])
 
@@ -315,7 +316,7 @@ class Overview:
     # refresh thread ----
 
     def zone(self):
-        return host_config.zone(self.tz_name or self.bridge.tb.TIMEZONE)
+        return host_config.zone(self.tz_name or self.bridge.tb.timezone_name())
 
     def gather(self, now):
         """-> (data for render(), [source names that failed])."""
@@ -391,7 +392,7 @@ class Overview:
         """Gather, render, then edit (or create) the message. Never raises. -> mode (for tests)."""
         trace = tracing.new_trace_id()
         try:
-            with _lock:
+            with host_config.turn_settings(), _lock:
                 return self._refresh(safety, now or datetime.now(timezone.utc), trace)
         except Exception as e:  # noqa: BLE001
             log(f"overview: refresh failed: {e!r}")

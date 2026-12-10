@@ -95,6 +95,7 @@ class ScheduleTest(unittest.TestCase):
 
     def test_lambda_lists_active_since(self):
         s = {"State": "ENABLED", "ScheduleExpression": "cron(0 9 * * ? *)",
+             "ScheduleExpressionTimezone": "America/Los_Angeles",
              "CreationDate": datetime.datetime(2026, 11, 20, 18, 0, tzinfo=datetime.timezone.utc),
              "LastModificationDate": datetime.datetime(2026, 11, 25, 18, 0, tzinfo=datetime.timezone.utc)}
         self.addCleanup(setattr, lambda_tasks, "TZ_NAME", lambda_tasks.TZ_NAME)

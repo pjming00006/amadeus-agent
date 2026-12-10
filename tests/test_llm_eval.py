@@ -689,7 +689,7 @@ with patch.object(run.host_config, "owner_tz_name", side_effect=AssertionError("
         # Run the actual worker in another process. Only the model call is faked.
         worker = """
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0, sys.argv[1])
 import run
 
@@ -701,7 +701,8 @@ def fake_case(agent, case, data, run_dir, timeout):
 
 with patch.object(run.evalbox, "selftest", return_value=None), patch.object(run, "readiness", return_value=None), \\
         patch.object(run, "self_hosted", return_value=True), patch.object(run, "run_case", fake_case), \\
-        patch.object(run.host_config, "chat_config", return_value={"timezone": sys.argv[2]}), \\
+        patch.object(run.host_config, "owner_settings_store",
+                     return_value=Mock(snapshot=lambda: {"timezone": (sys.argv[2], "stored")})), \\
         patch.object(run.gpu_wake, "ra_gpu", side_effect=AssertionError("detached eval tried to run ra-gpu")):
     sys.exit(run.main(["detached-worker"]))
 """

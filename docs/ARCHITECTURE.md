@@ -40,6 +40,7 @@ unrelated changes don't edit the same file.
   - [Model capabilities and settings](architecture/model-capabilities.md#model-capabilities-and-settings)
   - [Context budget](architecture/context-budget.md#context-budget)
   - [Host instructions (core + on-demand tool files)](architecture/host-instructions.md#host-instructions-core--on-demand-tool-files)
+  - [User settings](architecture/user-settings.md)
   - [Job routing](architecture/routing.md#job-routing)
 - [3. Telegram message routing](architecture/telegram.md#3-telegram-message-routing)
   - [Files (photos and documents)](architecture/telegram.md#files-photos-and-documents)

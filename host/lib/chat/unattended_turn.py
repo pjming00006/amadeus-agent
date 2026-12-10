@@ -47,7 +47,7 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
         resumed = tb.conversations.add_turn(chat, cid, session, text, reply, sent.ids if here else [])
         if sent.ids and (not here or not resumed):
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, text,
-                                      reply, sent.ids, tb.TIMEZONE)
+                                      reply, sent.ids, tb.timezone_name())
         tb.save_state(state)
 
 
@@ -95,7 +95,7 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
         with lock:
             task = dict(task, run_profile_id=selected.candidate.id)
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
-                                      reply, sent.ids, tb.TIMEZONE, model=model)
+                                      reply, sent.ids, tb.timezone_name(), model=model)
             tb.save_state(state)
 
 
@@ -189,7 +189,7 @@ def run_task(tb, notices, agents, msg, task, state=None, lock=None, queued=None)
             trace["preferences"] = task_preferences.validate(task.get("preferences", {}))
         except ValueError:
             agent = tb.default_agent()
-            alerts = task_alerts.Run(task, kind, agent, None, tb.TIMEZONE, queued,
+            alerts = task_alerts.Run(task, kind, agent, None, tb.timezone_name(), queued,
                                      owner=msg.get("user_id"))
             scheduled_refusal(trace, "invalid_settings")
             return alerts.not_run(notices, chat_id, label, "The stored task settings are invalid.", trace=trace)
@@ -197,11 +197,11 @@ def run_task(tb, notices, agents, msg, task, state=None, lock=None, queued=None)
         pin = task_pin(task)
         candidates = route_dispatch.plan(kind, tb.default_agent(), pin=pin)
     except job_routes.RouteError as e:
-        alerts = task_alerts.Run(task, kind, tb.default_agent(), None, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+        alerts = task_alerts.Run(task, kind, tb.default_agent(), None, tb.timezone_name(), queued, owner=msg.get("user_id"))
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=trace["task_id"])
         return alerts.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
     sel = candidates[0]
     account = sel.destination.account if sel.destination else None
     task = dict(task, profile_id=pin)
-    alerts = task_alerts.Run(task, kind, sel.agent, account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    alerts = task_alerts.Run(task, kind, sel.agent, account, tb.timezone_name(), queued, owner=msg.get("user_id"))
     return run(tb, notices, agents, msg, alerts, label, prompt, trace, task, kind, state, lock, candidates=candidates)

@@ -1577,7 +1577,7 @@ def app_env(m, run, secret_bytes, python):
         elif kind == "data":
             env[var] = os.path.join(data_dir(m["app"]), val) if val else data_dir(m["app"])
         elif kind == "owner_timezone":
-            env[var] = owner_tz.installed()
+            env[var] = owner_tz.name()
         else:
             env[var] = val
     return env

@@ -30,7 +30,7 @@ flowchart LR
   `GET calendars/ID/events[/ID]`; and `POST/PATCH/DELETE calendars/ID/events[/ID]?sendUpdates=none` **only** when
   method, URL and body equal the call of the request being approved, while `--approval` runs. No `quickAdd`,
   `import`, `move`, `watch`, ACLs, settings or calendars. Redirects aren't followed (`ra_common/google.py`).
-- **Times.** Input and output are in the owner's zone (the chat config's `timezone`); new events are written as local time + that `timeZone`. Output never
+- **Times.** Input and output are in the owner's [current time zone](user-settings.md). New events use local time and that `timeZone`. Output never
   shows UTC.
 - **Untrusted text.** Anyone can put events on the owner's calendar by inviting them. Titles, places,
   descriptions and names are printed one line each (hidden, bidi and control characters, newlines too, become

@@ -122,7 +122,8 @@ RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
-TIMEZONE = "UTC"  # replaced from the chat config at startup
+TIMEZONE = "UTC"  # legacy fallback and standalone callers
+_runtime_settings = False
 
 ssm = boto3.client("ssm")
 sqs = boto3.client("sqs")
@@ -178,8 +179,12 @@ def save_state(state):
 
 # --- Agent -------------------------------------------------------------------
 
-def now_text():
-    return telegram_files.local_now(TIMEZONE).strftime("%A %Y-%m-%d %H:%M")
+def timezone_name():
+    return host_config.owner_tz_name() if _runtime_settings else TIMEZONE
+
+
+def now_text(tz_name=None):
+    return telegram_files.local_now(tz_name or timezone_name()).strftime("%A %Y-%m-%d %H:%M")
 
 
 NOTICES = None  # the bridge's notice sender (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
@@ -192,7 +197,8 @@ def agent_features(agent, model=None, *, timeout=10):  # optional provider_featu
 def instructions(agent=None):
     """lib/prompts/agent-tasks.md filled in, plus lib/prompts/agent-memory.md (+ MEMORY.md) for agents without native
     memory; the shorter lean files for an agent with that profile (lib/prompt_profile.py)."""
-    text = prompt_profile.instructions(agent, TIMEZONE, now_text(), telegram_files.FILES_DIR)
+    tz_name = timezone_name()
+    text = prompt_profile.instructions(agent, tz_name, now_text(tz_name), telegram_files.FILES_DIR)
     return agent_memory.with_memory(agent, text) if agent else text
 
 
@@ -200,7 +206,8 @@ def with_now(text, chat_id=None):
     """Every message to an agent starts with a fresh "[Now: …]" line, then "[Chat: …]" (lib/chat/chat_titles.py).
     RA_INSTRUCTIONS has {NOW} too, but some CLIs apply instructions only when a conversation starts (codex's
     developer_instructions): on a resumed one the agent would see when it began and get "today" wrong."""
-    return f"[Now: {now_text()} {TIMEZONE}]\n" + chat_titles.context_line(chat_id, end="\n") + text
+    tz_name = timezone_name()
+    return f"[Now: {now_text(tz_name)} {tz_name}]\n" + chat_titles.context_line(chat_id, end="\n") + text
 
 
 @host_config.turn_settings()
@@ -316,6 +323,7 @@ def handle(tg, allowed, state, msg, turn=None):
         return "refused", "not_allowed"
     key = str(chat_id)
     turn = turn or Turn(key, turn_kind(msg))
+    timezone_name()
     agents = chat_agents()
 
     task = msg.get("task")
@@ -365,7 +373,7 @@ def handle(tg, allowed, state, msg, turn=None):
         tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
     images, saved_files = [], []
     if files:
-        now = telegram_files.local_now(TIMEZONE)
+        now = telegram_files.local_now(timezone_name())
         saved_files = [(str(path), item) for path, item in telegram_files.save_many(tg, msg, files, now)]
         images = [path for path, item in saved_files if telegram_files.is_image(item)]
         if not saved_files:
@@ -467,8 +475,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
             telegram_files.send_unsupported(tg, msg, selector, need, saved_paths, targets, features_of)
             return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
-    prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
-    prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
+    prompt = chat_reactions.for_turn(state, key, turn, text, timezone_name(), save_state)  # + the owner's reactions
+    prompt = chat_elsewhere.for_turn(state, key, turn, prompt, timezone_name(), save_state, trace["trace_id"])  # other chats
     if turn.aborted:
         return "refused", "superseded"
     if unavailable == f"{agent} isn't available on this host":
@@ -632,14 +640,14 @@ def fast_reply(text, bridge_note=None, chat=None):
         return host_status.report(bridge_note)
     if cmd == "/usage":
         import usage_limits  # same directory; lazy, so a bug there can't break chat
-        return usage_limits.chat_report(chat, chat_agents(), fallback_agents(), TIMEZONE, default_agent())
+        return usage_limits.chat_report(chat, chat_agents(), fallback_agents(), timezone_name(), default_agent())
     return job_command(text)
 
 
 def job_command(text, on_outcome=None):
     """/jobs, /job <id>, /stopjob <id>: background dev jobs (lib/devjobs/dev_jobs.py)."""
     from devjobs import dev_jobs  # imported lazily so a job-module bug can't stop chat
-    return dev_jobs.telegram_command(text, TIMEZONE, on_outcome=on_outcome)
+    return dev_jobs.telegram_command(text, timezone_name(), on_outcome=on_outcome)
 
 
 def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
@@ -852,7 +860,7 @@ class Bridge(Controls, Workers):
             log(f"sqs delete failed: {e!r}")
 
 def main():
-    global TIMEZONE
+    global _runtime_settings
     policy = host_config.instance_policy().load()
     required = (policy or {}).get("channels", {}).get("telegram") is True
     cfg = load_chat_config()
@@ -871,7 +879,7 @@ def main():
     if required and not token.strip():
         log("Telegram is enabled. Set its bot token in SSM.")
         return 1
-    TIMEZONE = cfg.get("timezone") or "UTC"
+    _runtime_settings = True
     import host_status  # same directory
     from chat.telegram_api import Telegram
     bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],

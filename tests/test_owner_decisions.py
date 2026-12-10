@@ -12,7 +12,7 @@ support.add_wake_bot_src()
 import owner_decision  # noqa: E402
 
 # Recorded by running the original signers in origin/main at 2cd26193e38c46893fa7c3cc4ae418833eae77c4.
-# The deploy buttons carry 12 base64url characters. All other signatures are hex.
+# Settings signatures pin the new protocol. Button MACs are short base64url strings.
 GOLDEN = json.loads((support.ROOT / "tests/fixtures/owner_decisions.json").read_text())
 KEY = bytes(range(32))
 DEPLOY_KEY = b"owner-deploy-fixture"
