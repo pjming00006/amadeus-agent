@@ -20,6 +20,7 @@ import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
+import eventbridge_schedules  # noqa: E402
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
 import telegram_cards  # noqa: E402
@@ -78,7 +79,7 @@ class TasksTest(unittest.TestCase):
         self.now = NOW
         self.sched = FakeScheduler(lambda: self.now)
         self.sent = []
-        patches = [(tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
+        patches = [(eventbridge_schedules, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                    (tasks, "now_local", lambda: self.now),
                    (tasks, "now_utc", lambda: tasks.utc(self.now)),
                    (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
@@ -344,7 +345,7 @@ class TasksTest(unittest.TestCase):
     def test_a_migrated_groups_task_moves_to_the_new_chat(self):
         self.bot_api({-1009: self.TRIP})
         tid = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Group digest")["id"]
-        tasks.set_state(tid, "ENABLED")
+        tasks.schedule_store.update(tid, enabled=True)
         self.bot_api({-1009: self.MIGRATED, -1001234: self.SUPER})
         out, events = self.gone(tid, reason="Bad Request: group chat was upgraded to a supergroup chat")
         self.assertEqual(out, {"ok": True, "id": tid, "moved_to": "-1001234", "moved": [tid]})
@@ -457,7 +458,7 @@ class TasksTest(unittest.TestCase):
         self.assertEqual((out["ok"], events[0]["source"], events[0]["action"]), (True, "task", "deliver"))
 
     def test_old_tasks_show_their_mapped_pin(self):
-        schedule = {"State": "ENABLED", "ScheduleExpression": "cron(0 9 ? * MON-FRI *)"}
+        schedule = tasks.schedule_store.Schedule("t1", "cron(0 9 ? * MON-FRI *)", enabled=True)
         task = {"id": "t1", "summary": "x", "prompt": "p", "agent": "codex"}
         for fields, expected_pin, unverified in (
             ({}, "default", False),
@@ -832,7 +833,7 @@ class TasksTest(unittest.TestCase):
         h.sqs = types.SimpleNamespace(send_message=lambda **kw: sent.append(json.loads(kw["MessageBody"])))
         h.ensure_running = lambda origin=None: None
         tasks.activity.RECORDED.clear()
-        self.addCleanup(tasks._migrated.clear)
+        self.addCleanup(eventbridge_schedules._migrated.clear)
         return sent
 
     def queued(self, sent):
@@ -964,7 +965,7 @@ class TasksTest(unittest.TestCase):
         schedule, task = tasks.get(tid)
         del task["profile_id"]
         task.update(agent="claude", account="alt", account_source="explicit")
-        tasks.update(tid, task=task)
+        tasks.schedule_store.update(tid, task=task)
         self.assertEqual(tasks.as_dict(schedule, task)["profile"], "claude-alt")
         self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
         h.handle_scheduled({"id": tid, "profile_id": "deepseek-pro"})
@@ -1071,12 +1072,12 @@ class TasksTest(unittest.TestCase):
         tid = tasks.create("7", "42", "p", "x", "at(2026-11-25T09:00:00)", enabled=True)
         daily = tasks.create("7", "42", "p", "x", "cron(0 9 * * ? *)", enabled=True)
         self.sched.schedules[tid]["ActionAfterCompletion"] = "DELETE"  # created before fired() existed
-        self.assertEqual(tasks.migrate_one_time(), 1)
+        self.assertEqual(eventbridge_schedules.migrate_one_time(), 1)
         self.assertEqual(self.sched.schedules[tid]["ActionAfterCompletion"], "NONE")
         self.assertEqual(self.sched.schedules[tid]["State"], "ENABLED")
         self.assertEqual(self.stored(tid)["prompt"], "p")
         self.assertNotIn("ActionAfterCompletion", self.sched.schedules[daily])
-        self.assertEqual(tasks.migrate_one_time(), 0, "once per execution environment")
+        self.assertEqual(eventbridge_schedules.migrate_one_time(), 0, "once per execution environment")
 
     def test_host_role_cant_write_schedules(self):
         # fired() trusts the stored schedule, so only the Lambda may write one (wake-bot chat.tf).

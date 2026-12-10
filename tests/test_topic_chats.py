@@ -29,16 +29,17 @@ from chat import chat_titles  # noqa: E402
 from chat import dev_chat  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 
-h = tasks = twt = None
+eventbridge_schedules = h = tasks = twt = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3 (test_commands).
-    global h, tasks, twt
+    global eventbridge_schedules, h, tasks, twt
+    import eventbridge_schedules as schedules_module
     import handler
     import tasks as tasks_module
     import test_wake_bot_tasks
-    h, tasks, twt = handler, tasks_module, test_wake_bot_tasks
+    eventbridge_schedules, h, tasks, twt = schedules_module, handler, tasks_module, test_wake_bot_tasks
 
 OWNER = "42"
 DEV = {"ok": True, "result": {"id": -1001, "type": "supergroup", "title": "Dev"}}
@@ -77,7 +78,7 @@ class LambdaBase(unittest.TestCase):
                 return {"ok": True, "result": {"status": status or "left"}}
             return {"ok": True, "result": {"message_id": len(self.sent)}}
 
-        for mod, k, v in ((tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
+        for mod, k, v in ((eventbridge_schedules, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                           (tasks, "now_local", lambda: self.now), (h, "telegram_api", api),
                           (h, "ALLOWED_USER_IDS", {OWNER}),
                           (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY)):
@@ -90,7 +91,7 @@ class LambdaBase(unittest.TestCase):
                                          "prompt": "Summarize the day", "schedule": "cron(0 9 ? * MON-FRI *)",
                                          "summary": "Weekdays 09:00"}, **req))
         self.assertTrue(out["ok"], out)
-        tasks.set_state(out["id"], "ENABLED")
+        tasks.schedule_store.update(out["id"], enabled=True)
         return out["id"]
 
     def request(self, req):
@@ -238,7 +239,7 @@ class ChatsTest(LambdaBase):
         old = self.create(chat_id="-1003")
         t = self.task(old)
         t.pop("chat_title")  # created before titles were kept
-        tasks.update(old, task=t)
+        tasks.schedule_store.update(old, task=t)
         out = tasks.handle_request({"action": "chats", "known": ["-1002", "-1009", "nonsense", "-1001"]})
         self.assertTrue(out["ok"])
         got = {c["chat_id"]: (c["kind"], c["label"], c["tasks"]) for c in out["chats"]}
@@ -258,7 +259,7 @@ class ChatsTest(LambdaBase):
                            "description": "Bad Request: group chat was upgraded to a supergroup chat"}
         self.chats[new] = {"ok": True, "result": {"id": new, "type": "supergroup", "title": title}}
         tid = self.create(chat_id="-1003")
-        tasks.update(tid, task=dict(self.task(tid), chat_id=old, chat_title=title))
+        tasks.schedule_store.update(tid, task=dict(self.task(tid), chat_id=old, chat_title=title))
         return tid
 
     def test_a_migrated_group_is_one_entry_under_its_new_id(self):
@@ -277,7 +278,7 @@ class ChatsTest(LambdaBase):
 
     def test_an_unusable_group_is_not_reachable(self):
         tid = self.create(chat_id="-1003")
-        tasks.update(tid, task=dict(self.task(tid), chat_id=-5406, chat_title="Gone"))
+        tasks.schedule_store.update(tid, task=dict(self.task(tid), chat_id=-5406, chat_title="Gone"))
         out = tasks.handle_request({"action": "chats", "known": []})
         gone, = [c for c in out["chats"] if c["chat_id"] == "-5406"]
         self.assertEqual((gone["title"], gone["reachable"], gone["tasks"]), ("Gone", False, 1))

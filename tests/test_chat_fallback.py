@@ -1339,7 +1339,7 @@ class UnattendedReplayTest(unittest.TestCase):
         self.assertEqual((notices, failures), ([], 0))
 
     def test_owner_cancel_command_blocks_replay_without_interrupting_the_running_attempt(self):
-        from test_wake_bot_tasks import FakeScheduler, tasks
+        from test_wake_bot_tasks import FakeScheduler, eventbridge_schedules, tasks
 
         for response, decision in ((self.claude(), ("aborted", "cancelled")),
                                    (self.codex("Selected model is at capacity. Please try a different model."),
@@ -1369,7 +1369,7 @@ class UnattendedReplayTest(unittest.TestCase):
                 chain = ["codex-alt", "claude-alt"] if agent == "codex" else self.chain
                 s3 = types.SimpleNamespace(get_paginator=lambda _: types.SimpleNamespace(paginate=paginate))
                 activity = tasks.activity
-                with mock.patch.object(tasks, "sched", scheduler), \
+                with mock.patch.object(eventbridge_schedules, "sched", scheduler), \
                         mock.patch.object(activity, "push"), \
                         mock.patch.object(activity, "write", side_effect=lambda ev: objects.update(
                             {activity.event_key(ev): ev})), \
@@ -1408,7 +1408,7 @@ class UnattendedReplayTest(unittest.TestCase):
                 self.assertIn("claude-alt", notices[0])
 
     def test_cancel_after_retry_decision_during_login_or_gpu_preflight(self):
-        from test_wake_bot_tasks import FakeScheduler, tasks
+        from test_wake_bot_tasks import FakeScheduler, eventbridge_schedules, tasks
 
         for during in ("login", "gpu"):
             with self.subTest(during=during):
@@ -1441,7 +1441,7 @@ class UnattendedReplayTest(unittest.TestCase):
 
                 s3 = types.SimpleNamespace(get_paginator=lambda _: types.SimpleNamespace(paginate=paginate))
                 prompts = []
-                with mock.patch.object(tasks, "sched", scheduler), \
+                with mock.patch.object(eventbridge_schedules, "sched", scheduler), \
                         mock.patch.object(activity, "push"), \
                         mock.patch.object(activity, "write", side_effect=lambda ev: objects.update(
                             {activity.event_key(ev): ev})), \
@@ -1459,7 +1459,7 @@ class UnattendedReplayTest(unittest.TestCase):
     def test_cancellation_orders_storage_before_scheduler_and_blocks_in_flight_replay(self):
         from datetime import datetime, timezone
 
-        from test_wake_bot_tasks import NOW, FakeScheduler, tasks
+        from test_wake_bot_tasks import NOW, FakeScheduler, eventbridge_schedules, tasks
 
         for entry, task_id, kind in (("command", "t1234", "task"), ("button", "f1234", "followup"),
                                      ("request", "t1234", "task")):
@@ -1539,7 +1539,7 @@ class UnattendedReplayTest(unittest.TestCase):
                     s3 = types.SimpleNamespace(get_paginator=lambda _: types.SimpleNamespace(paginate=paginate))
                     method = "update_schedule" if kind == "followup" else "delete_schedule"
                     change_schedule = getattr(scheduler, method)
-                    with mock.patch.object(tasks, "sched", scheduler), \
+                    with mock.patch.object(eventbridge_schedules, "sched", scheduler), \
                             mock.patch.object(tasks, "now_local", return_value=NOW), \
                             mock.patch.object(tasks, "is_owner", return_value=True), \
                             mock.patch.object(tasks.h, "observe_group") as observe_group, \
