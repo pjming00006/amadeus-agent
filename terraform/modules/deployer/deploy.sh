@@ -213,9 +213,19 @@ aws ec2 wait instance-running --instance-ids "$id"
 cmd="RA_DEPLOY_SHA=$full agentctl update"
 if [ "$NOW" = 1 ]; then cmd+=" --now"; fi
 params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
-# Waits in "Pending" while a just-started host's SSM agent comes online.
-cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript --timeout-seconds 600 \
-  --comment "telegram deploy $short" --parameters "$params" --query Command.CommandId --output text)
+# A just-started host is refused with InvalidInstanceId until its SSM agent is online (nothing was sent then):
+# retry only that, every 10 s for about 5 min. `|| rc=$?` keeps a failed attempt away from set -e and the ERR trap.
+send_err=$(mktemp)
+for try in $(seq 0 30); do
+  rc=0
+  cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript --timeout-seconds 600 \
+    --comment "telegram deploy $short" --parameters "$params" --query Command.CommandId --output text 2>"$send_err") || rc=$?
+  cat "$send_err" >&2
+  if [ "$rc" -eq 0 ]; then break; fi
+  grep -q '(InvalidInstanceId)' "$send_err" || exit "$rc"
+  if [ "$try" -eq 30 ]; then detail="The host didn't come online in SSM within 5 min."; exit "$rc"; fi
+  sleep 10
+done
 status=Pending
 for _ in $(seq 1 120); do
   sleep 10
