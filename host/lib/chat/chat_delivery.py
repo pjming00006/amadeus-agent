@@ -6,7 +6,6 @@ import json
 import pathlib
 from dataclasses import dataclass, replace
 
-from chat.owner_notice import Origin
 from peer_keyboard import FALLBACK_PREFIX
 
 REASONS = {
@@ -115,6 +114,7 @@ def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=
                   raw_reason=None, **kw):
     """Send to the already selected alternate chat and record the fallback."""
     import host_config
+    from chat.owner_notice import Origin  # host-only; the wake-bot Lambda ships this module without it
     from tracing import tracing
 
     reason = fallback_reason(fallback)
@@ -145,6 +145,7 @@ def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=No
          group_title=None, trace_id=None, report_what=None, **kw):
     """Send to the selected chat, or use the existing migration and private fallback routes."""
     import host_config
+    from chat.owner_notice import Origin  # host-only; the wake-bot Lambda ships this module without it
     from chat import chat_titles
 
     if fallback:
