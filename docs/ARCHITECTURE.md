@@ -63,6 +63,7 @@ unrelated changes don't edit the same file.
   - [Topic groups: which chat a turn is in, moving a task](architecture/scheduled-tasks.md#topic-groups-which-chat-a-turn-is-in-moving-a-task)
   - [Failure emails and the weekly report](architecture/scheduled-tasks.md#failure-emails-and-the-weekly-report)
 - [5. Power: idle stop and wake](architecture/power.md#5-power-idle-stop-and-wake)
+  - [Keep-awake holds and idle settings](architecture/power.md#keep-awake-holds-and-idle-settings)
 - [6. Shipping changes](architecture/shipping.md#6-shipping-changes)
 - [7. Security boundaries](architecture/security.md#7-security-boundaries)
 - [8. Cost](architecture/cost.md#8-cost)

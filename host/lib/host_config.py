@@ -3,6 +3,7 @@
 - /etc/remote-agent/config.json (agentctl refresh_config, from SSM /<name>/config):
   load(), default_agent(), settings(), chat_fallback(), fallback_providers(), chat_idle_notice_minutes()
 - /etc/remote-agent/instance.json: local module switches (instance_policy())
+- awake(): keep-awake holds and idle settings (host/rootlib/ra_common/awake.py)
 - /etc/remote-agent/env (AWS_REGION, RA_NAME; cloud-init): env_file_defaults() for tools
   started outside the bridge (e.g. from a Remote Control session), which don't inherit them;
   ra_name() for the /<name>/... SSM paths
@@ -66,6 +67,15 @@ def instance_policy():
     from ra_common import instance_switches
 
     return instance_switches
+
+
+def awake():
+    """ra_common.awake (host/rootlib): keep-awake holds and the idle settings, the same code root's idle-check
+    runs. Import lazily, like instance_policy()."""
+    instance_policy()  # puts host/rootlib on sys.path
+    from ra_common import awake as module
+
+    return module
 
 
 def switch_command(argv):
