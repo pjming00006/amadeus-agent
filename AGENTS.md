@@ -128,8 +128,9 @@ this repo's details for them (and for anyone writing a PR here).
   running holders in memory. A job blocked by an unresolved PR saves its branch and ends. A signed
   continuation starts after the holder's PR merges.
 - **Validation:** while iterating, run the tests for the files you touched with `make test T="tests/test_example.py"`.
-  Run the full `make validate` (fmt, validate, ruff, shellcheck, tests) before each review commit or push.
-  Reviewers expect the full check. Say what was NOT tested (e.g. "not run against real AWS/GitHub/Telegram").
+  In a dev job, the runner runs the full `make validate` (fmt, validate, ruff, shellcheck, tests) once after
+  each dev or fix turn, before the push and the review; the agent doesn't, and reviewers rely on that result.
+  Outside dev jobs, run it before each push. Say what was NOT tested (e.g. "not run against real AWS/GitHub/Telegram").
 - **Deployment section of the PR description:**
   - Only docs, tests, `.github/` or laptop-side `scripts/` changed: "No deploy needed".
   - `host/` or `terraform/envs/prod` (or modules it uses) changed: "`/deploy <merge sha>` after merge"

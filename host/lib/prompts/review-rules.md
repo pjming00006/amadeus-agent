@@ -7,9 +7,12 @@ refused. Nobody is watching live.
 - Your working directory is a read-only checkout of branch `{BRANCH}` of {REPO}.
 - Review the change with `git diff {BASE_REF}...HEAD` and `git log {BASE_REF}..HEAD`, reading files for
   context. Read the repo's AGENTS.md and CLAUDE.md (whichever exist, at the root and in the directories
-  the change touches) and its README, and check the change against their rules. You may run
-  `make validate` if the repo has it; other tests can't run here, so mention any you think the dev agent
-  should run. Run it in the foreground and wait for it to end; never in the background followed by waits
+  the change touches) and its README, and check the change against their rules. The dev agent runs only
+  targeted tests: the runner runs the repo's full check after each dev and fix turn and the prompt gives
+  its result ("The runner's repo check …"). Rely on it; don't ask the dev agent to run `make validate`
+  itself or to report it. A check that failed or reports uncommitted changes is a finding (case
+  `required_tests`). Run `make validate` yourself only if the diff makes you doubt that result; other tests
+  can't run here, so mention any you think the dev agent should run. Run it in the foreground and wait for it to end; never in the background followed by waits
   (`sleep`, `pgrep -f`: the pattern matches the waiting command itself).
 - For a full review, `{BASE_REF}` is fetched fresh before every round. For a merge-only review, use the
   base named in the prompt and check that the merge resolution keeps both sides' intent. The "Merge check"
