@@ -21,14 +21,13 @@ The tools pass in their own paths (tests point them elsewhere); nothing here rea
 import datetime
 import fcntl
 import hashlib
-import hmac
 import json
 import os
 import pwd
 import re
 import unicodedata
 
-from ra_common import Failed, Refused, files
+from ra_common import Failed, Refused, files, signed
 
 APPROVAL_TTL = 3600  # the Lambda's signature is valid this long (email_approval.APPROVAL_TTL)
 REQUEST_ID = re.compile(r"[0-9a-f]{12}")
@@ -118,8 +117,7 @@ def check_token(token, key, now, domain, actions, again="ask the agent to make t
     if not (isinstance(token, dict) and set(token) == set(shape) and all(
             (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in shape.items())):
         raise Refused("not a well-formed approval")
-    want = hmac.new(key, signing_input(domain, token), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, token["sig"]):
+    if not signed.verify(key, signing_input(domain, token), token["sig"]):
         raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
     if token["exp"] <= now:
         raise Refused(f"the approval expired; {again}")
@@ -134,7 +132,7 @@ def check_signed_command(token, key, now, shape, signing_input, command, label):
             (isinstance(token[k], str) or k in ("v", "iat", "exp")) and valid(token[k])
             for k, valid in shape.items())):
         raise Refused(f"not a well-formed {label}")
-    if not hmac.compare_digest(hmac.new(key, signing_input(token), hashlib.sha256).hexdigest(), token["sig"]):
+    if not signed.verify(key, signing_input(token), token["sig"]):
         raise Refused(f"the {label}'s signature is wrong (not from the owner's Telegram)")
     if token["exp"] <= now:
         raise Refused(f"the {label} expired; send {command} again")

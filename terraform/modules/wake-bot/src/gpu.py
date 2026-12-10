@@ -13,17 +13,14 @@ Actions (GPU_INSTANCE_ID only; none when the box is off in Terraform):
 The activity log line and the trace event are ra-gpu's (root, on the host); this side only prints a log line.
 """
 
-import hashlib
-import hmac
 import os
 import re
 import time
 
 import email_approval
 import handler as h
-from tasks import canonical
+import owner_decision
 
-SIGN_DOMAIN = "ra-gpu-request/v1"  # ra_common.signed.GPU_DOMAIN
 ACTIONS = ("status", "start", "stop")
 REQUEST_TTL = 300  # ra_common.signed.GPU_TTL
 UNSIGNED = "not signed by the host's root (run sudo ra-gpu)"
@@ -40,10 +37,8 @@ def verify(req, now=None):
     key = email_approval.approval_key()
     if key is None:
         raise ValueError("the approval key isn't set up (make email-approval-key)")
-    sig = req.get("sig")
     body = {k: v for k, v in req.items() if k != "sig"}
-    want = hmac.new(key, f"{SIGN_DOMAIN}\n{canonical(body)}".encode("utf-8"), hashlib.sha256).hexdigest()
-    if not (isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{64}", sig) and hmac.compare_digest(sig, want)):
+    if not owner_decision.verify("gpu_request", key, req):
         raise ValueError(UNSIGNED)
     now = int(time.time()) if now is None else now
     if not (body.get("v") == 1 and type(body.get("exp")) is int and now < body["exp"] <= now + REQUEST_TTL + 60):

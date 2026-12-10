@@ -35,9 +35,6 @@ the full one. Only when GitHub can't be asked (no token, GitHub down) does a sho
 (the build still resolves it; details "resolved": false says the ids won't match).
 """
 
-import base64
-import hashlib
-import hmac
 import html
 import json
 import os
@@ -49,6 +46,7 @@ import boto3
 
 import activity
 import handler as h
+import owner_decision
 import restarts
 from email_approval import tapped_labels
 from tgfmt import notice
@@ -123,22 +121,16 @@ def plain_reply(last, reason=None):
                   reason and f"No deploy buttons: {reason}.")
 
 
-def button_mac(key, sha, now):
-    """The deploy button's MAC (module docstring): only this Lambda has the key."""
-    digest = hmac.new(key.encode(), f"ra-deploy-button/v1\n{sha}{':now' if now else ''}".encode(),
-                      hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(digest).decode()[:12]
-
-
 def label(sha, now):
     return f"Deploy {sha[:7]}{' Now' if now else ''}"
 
 
 def buttons(sha, key):
-    return {"inline_keyboard": [[
-        {"text": label(sha, now), "callback_data": f"deploy:{sha}{':now' if now else ''}:{button_mac(key, sha, now)}"}
-        for now in (False, True)
-    ]]}
+    row = []
+    for now in (False, True):
+        sig = owner_decision.sign("deploy", key.encode(), {"sha": sha, "now": now})
+        row.append({"text": label(sha, now), "callback_data": f"deploy:{sha}{':now' if now else ''}:{sig}"})
+    return {"inline_keyboard": [row]}
 
 
 def main_reply(last, token, key):
@@ -337,7 +329,7 @@ def handle_callback(cq):
 def is_own_button(msg, data, sha, now, mac):
     """The tapped button is one main_reply made: its MAC, its exact label, under an overview for that SHA."""
     key = h.secret("telegram-webhook-secret")
-    if not key or not hmac.compare_digest(mac, button_mac(key, sha, now)):
+    if not key or not owner_decision.verify("deploy", key.encode(), {"sha": sha, "now": now, "sig": mac}):
         return False
     labels = tapped_labels(msg, data)
     text = msg.get("text")

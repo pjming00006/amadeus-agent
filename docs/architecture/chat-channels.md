@@ -169,16 +169,25 @@ table in `handler.py` are the coverage lists for commands and actions.
 ## Approval trust
 
 Today Telegram's webhook secret authenticates ingress. The Lambda checks the enrolled
-numeric Telegram user ID, tapped preview and button label. The signing key lives in a
+numeric Telegram user ID, tapped preview and button label. The shared approval key lives in a
 Lambda-only SSM parameter and a root-only host copy.
 Root tools freeze the request and verify the per-tool HMAC,
 expiry, request hash and preview digest before execution. The digest normalizes Unicode and
 whitespace. Root owns the pending state and consumes decisions under a lock.
-`host/rootlib/ra_common/approval.py` implements the common checks.
-`host/rootlib/ra_common/signed.py` covers a different direction, where root stamps certain
-agent proposals and job records. Those stamps carry no owner authority. Task Confirm,
-repo creation, deploy and PR Sync have their own trusted callback and execution paths.
-Each needs a port that preserves its specific policy.
+`terraform/modules/wake-bot/src/owner_decision.py` owns the Lambda's signing domains and
+wire signatures. Deploy buttons use the webhook secret and are verified in the Lambda.
+`host/rootlib/ra_common/signed.py` verifies signatures on the host. `approval.py` checks
+the common token shape and expiry around that call. The Lambda also verifies root-signed
+task and GPU requests through its registry. Root-issued stamps attest to host policy
+checks. Task Confirm, repo creation and PR Sync have their own trusted callback and
+execution paths.
+
+To add a kind, register a unique versioned domain and its signing input in
+`owner_decision.py`. Select the kind in the trusted caller and supply its key. Route host
+verification through `signed.verify`, using `approval.py` for the shared card or command
+checks. Keep owner, preview, expiry and replay checks in the workflow that owns them.
+Add a fixed wire signature to `tests/fixtures/owner_decisions.json` and test it at both
+ends that handle it.
 
 Use the same root execution boundary for Slack with a versioned token. The existing token
 expects a decimal user ID and carries no platform or workspace. A separate Slack issuer key

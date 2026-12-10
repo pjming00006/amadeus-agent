@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "host/mcp/servers/laptop-browser"))
 import laptop_core as lc  # noqa: E402
 
 import test_home_line as thl  # noqa: E402  (RootBase: ra-homeline in temp dirs)
+import owner_decision  # noqa: E402 (Lambda path added by test_home_line)
 from ra_common import sealed  # noqa: E402
 
 rh = thl.rh
@@ -602,11 +603,10 @@ class RootSwitchTest(RootLaptopBase):
     """ra-homeline's side of /laptop on|off: the owner's signed command only; the agent may only switch off."""
 
     def token(self, mode, act="laptop", key=thl.KEY):
-        import homeline
         now = int(time.time())
         t = {"v": 1, "act": act, "mode": mode, "n": os.urandom(16).hex(), "iat": now, "exp": now + 600,
              "u": thl.OWNER_TG}
-        t["sig"] = homeline.sign_switch(bytes.fromhex(key), t)
+        t["sig"] = owner_decision.sign("laptop_switch" if act == "laptop" else "homeline_switch", bytes.fromhex(key), t)
         return t
 
     def apply(self, token):
@@ -688,7 +688,7 @@ class LaptopLambdaTest(thl.LambdaTest):
         tok = self.queued[-1]["homeline_approval"]
         self.assertEqual((tok["act"], tok["mode"], tok["u"]), ("laptop", "on", thl.OWNER_TG))
         rh.check_switch_token(tok, bytes.fromhex(thl.KEY), int(time.time()))
-        self.assertEqual(self.hl.switch_signing_input(tok), rh.switch_signing_input(tok))
+        self.assertEqual(owner_decision.signing_input("laptop_switch", tok), rh.switch_signing_input(tok))
         self.assertIn(rh.LAPTOP_SWITCH_DOMAIN.encode(), rh.switch_signing_input(tok))
         self.say("/laptop off")
         self.assertEqual(self.queued[-1]["homeline_approval"]["mode"], "off")

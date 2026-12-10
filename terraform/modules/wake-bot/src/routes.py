@@ -1,7 +1,5 @@
 """Owner-only signed routing commands for the host and read-only routing status."""
 
-import hashlib
-import hmac
 import secrets
 import shlex
 import time
@@ -9,26 +7,16 @@ import time
 import activity
 import destinations
 import handler as h
+import owner_decision
 from email_approval import APPROVAL_TTL, approval_key, is_owner
 from tgfmt import notice
 
-COMMAND_DOMAIN = "ra-routes-command/v1"
 KINDS = ("email", "task", "followup", "dev")
 RULE_KINDS = (*KINDS, destinations.CHAT)
 USAGE = ("/routes, /routes set KIND PROFILE [down|top|none], /routes set chat down|top|none, "
          "/routes reset KIND|chat|all, /routes set chain PROFILE …|empty, /routes reset chain")
 CHAIN_LINE = "Use /profiles to find names and IDs."
 KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs)."
-
-
-def signing_input(t):
-    """Same as command_signing_input() in host/bin/ra-routes."""
-    return "\n".join([COMMAND_DOMAIN, t["act"], t["op"], t["kind"], t["agent"], t["account"], t["n"], str(t["iat"]),
-                      str(t["exp"]), t["u"], *([t["mode"]] if "mode" in t else [])]).encode()
-
-
-def sign(key, token):
-    return hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
 
 
 def parse(text):
@@ -91,7 +79,7 @@ def cmd_routes(text, chat_id, user_id):
              "n": secrets.token_hex(16), "iat": now, "exp": now + APPROVAL_TTL, "u": str(user_id)}
     if mode:
         token["mode"] = mode
-    token["sig"] = sign(key, token)
+    token["sig"] = owner_decision.sign("routes_command", key, token)
     activity.record("routes", op, "approved", None, h.who(user_id), said, details)
     print(f"routes {op} {kind} by {user_id}")
     note = h.queue_for_bridge({"routes_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})
@@ -124,7 +112,7 @@ def cmd_profiles(text, chat_id, user_id):
         now = int(time.time())
         token = {"v": 1, "act": "profiles", "op": words[0], "source": words[1], "name": words[2],
                  "n": secrets.token_hex(16), "iat": now, "exp": now + APPROVAL_TTL, "u": str(user_id)}
-        token["sig"] = hmac.new(key, destinations.profile_command_input(token), hashlib.sha256).hexdigest()
+        token["sig"] = owner_decision.sign("profiles_command", key, token)
         body["routes_approval"] = token
     else:
         record("refused", "invalid_command")

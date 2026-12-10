@@ -62,7 +62,6 @@ root-owned copy in /usr/local/lib/remote-agent.
 import argparse
 import datetime
 import getpass
-import hmac
 import json
 import os
 import re
@@ -137,7 +136,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, google, history  # noqa: E402
+from ra_common import activity, approval, files, google, history, signed  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import block_lines, hidden_char, one_line, untrusted_block  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_reason, trace_write  # noqa: E402
@@ -1015,11 +1014,11 @@ def take_request(token, now):
             raise Refused(f"request {rid} isn't pending (expired or discarded)")
         meta = json.loads(read_private(request_file(rid)))
         h = approval.request_hash(meta)
-        if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
+        if meta.get("id") != rid or not signed.matches(h, token["h"]):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         link_request_trace(meta)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})

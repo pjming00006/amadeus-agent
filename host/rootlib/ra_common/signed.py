@@ -69,8 +69,26 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def _mac(key, message):
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
 def mac(key, domain, text):
-    return hmac.new(key, f"{domain}\n{text}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return _mac(key, _message(domain, text))
+
+
+def _message(domain, text):
+    return f"{domain}\n{text}".encode("utf-8")
+
+
+def matches(left, right):
+    """Compare a request or preview digest in constant time."""
+    return hmac.compare_digest(left, right)
+
+
+def verify(key, message, signature):
+    """Verify a signature over the caller's domain-prefixed wire bytes."""
+    return matches(_mac(key, message), signature)
 
 
 def refuse_for(kind, action, what):
@@ -119,7 +137,7 @@ def check_task(key, req, now):
     """The Lambda's check, here for the tests (src/tasks.py verify_signed() is the one that counts)."""
     sig = req.get("sig")
     body = {k: v for k, v in req.items() if k != "sig"}
-    if not (isinstance(sig, str) and HEX64(sig) and hmac.compare_digest(sig, mac(key, TASK_DOMAIN, canonical(body)))):
+    if not (isinstance(sig, str) and HEX64(sig) and verify(key, _message(TASK_DOMAIN, canonical(body)), sig)):
         raise Refused("not signed by the host's root")
     if not (type(req.get("exp")) is int and now < req["exp"] <= now + TASK_TTL + 60):
         raise Refused("the signature expired")
@@ -193,7 +211,7 @@ def check_job(key, job, now, checked):
         raise Refused("the job has no root signature (not queued through agent-dev)")
     version = stamp.get("v")
     domain = DURABLE_JOB_DOMAIN if version == 2 else JOB_DOMAIN
-    if version not in (1, 2) or not hmac.compare_digest(stamp["sig"], mac(key, domain, job_text(job, stamp["iat"]))):
+    if version not in (1, 2) or not verify(key, _message(domain, job_text(job, stamp["iat"])), stamp["sig"]):
         raise Refused("the job's signature doesn't match (changed after it was queued)")
     if stamp["iat"] > now + 60 or (version == 1 and stamp["iat"] <= now - JOB_MAX_AGE):
         raise Refused("the job's signature expired")
@@ -243,7 +261,7 @@ def check_decision(key, req, now, seen):
     if not isinstance(stamp, dict) or stamp.keys() != {"v", "job", "choice", "iat", "nonce", "sig"}:
         raise Refused("the decision has no root signature (not made with agent-dev decide)")
     sig, body = stamp["sig"], {k: v for k, v in stamp.items() if k != "sig"}
-    if not (isinstance(sig, str) and HEX64(sig) and hmac.compare_digest(sig, mac(key, DECISION_DOMAIN, canonical(body)))):
+    if not (isinstance(sig, str) and HEX64(sig) and verify(key, _message(DECISION_DOMAIN, canonical(body)), sig)):
         raise Refused("the decision's signature doesn't match")
     if stamp["v"] != 1 or stamp["job"] != jid or stamp["choice"] not in DECISIONS:
         raise Refused("the decision is for another job")

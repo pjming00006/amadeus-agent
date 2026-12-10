@@ -27,6 +27,7 @@ import support
 from support import ROOT
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -97,7 +98,7 @@ class LambdaTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_same_domain_and_bytes_as_root(self):
-        self.assertEqual((gpu.SIGN_DOMAIN, gpu.REQUEST_TTL, gpu.ACTIONS),
+        self.assertEqual((owner_decision.KINDS["gpu_request"][0], gpu.REQUEST_TTL, gpu.ACTIONS),
                          (signed.GPU_DOMAIN, signed.GPU_TTL, signed.GPU_ACTIONS))
         self.assertNotIn(signed.GPU_DOMAIN, (signed.TASK_DOMAIN, signed.JOB_DOMAIN))
 

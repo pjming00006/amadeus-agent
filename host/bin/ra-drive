@@ -78,7 +78,6 @@ import datetime
 import fcntl
 import getpass
 import hashlib
-import hmac
 import json
 import mimetypes
 import os
@@ -157,7 +156,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, google, history  # noqa: E402
+from ra_common import activity, approval, files, google, history, signed  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, size_text  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason, trace_write  # noqa: E402
@@ -1432,11 +1431,11 @@ def take_request(token, now):
             raise Refused(f"request {rid} isn't pending (expired or discarded)")
         meta = json.loads(read_private(request_file(rid)))
         h = approval.request_hash(meta)
-        if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
+        if meta.get("id") != rid or not signed.matches(h, token["h"]):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         link_request_trace(meta)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})

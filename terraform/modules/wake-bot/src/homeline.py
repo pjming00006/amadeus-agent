@@ -24,40 +24,26 @@ Over-budget page opens (the "Open … via the home line?" Approve / Discard card
 Activity log: on/off record one event here (approved by the owner); the host records the change itself.
 """
 
-import hashlib
-import hmac
 import secrets
 import time
 
 import activity
 import handler as h
+import owner_decision
 from email_approval import APPROVAL_TTL, approval_key, is_owner
 from tgfmt import notice
 
-SWITCH_DOMAIN = "ra-homeline-switch/v1"
-LAPTOP_SWITCH_DOMAIN = "ra-laptop-switch/v1"
 MODES = ("on", "off", "status")
-# Per command: token "act", signing domain, titles, the name in messages, the activity action's prefix, what
+# Per command: token "act", titles, the name in messages, the activity action's prefix, what
 # /<command> status says about a stopped host.
 SWITCHES = {
-    "homeline": {"act": "switch", "domain": SWITCH_DOMAIN, "title": "🏠 Home line", "label": "Home line",
+    "homeline": {"act": "switch", "title": "🏠 Home line", "label": "Home line",
                  "name": "the home line", "action": "",
                  "stopped": "The switch is kept on the host; nothing is opened while it's off."},
-    "laptop": {"act": "laptop", "domain": LAPTOP_SWITCH_DOMAIN, "title": "💻 Laptop browser",
+    "laptop": {"act": "laptop", "title": "💻 Laptop browser",
                "label": "Laptop browser", "name": "the laptop browser", "action": "laptop-",
                "stopped": "The switch is kept on the host; agents can't use your Mac while it's off."},
 }
-DOMAINS = {sw["act"]: sw["domain"] for sw in SWITCHES.values()}
-
-
-def switch_signing_input(t):
-    """Same as switch_signing_input() in host/bin/ra-homeline (the domain follows the act)."""
-    return "\n".join([DOMAINS[t["act"]], t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]),
-                      t["u"]]).encode()
-
-
-def sign_switch(key, token):
-    return hmac.new(key, switch_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def cmd_homeline(text, chat_id, user_id):
@@ -104,7 +90,7 @@ def cmd_switch(command, text, chat_id, user_id):
     now = int(time.time())
     token = {"v": 1, "act": sw["act"], "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": str(user_id)}
-    token["sig"] = sign_switch(key, token)
+    token["sig"] = owner_decision.sign(f"{command}_switch", key, token)
     activity.record("homeline", action, "approved", None, h.who(user_id), said)
     print(f"{command} {mode} by {user_id}")
     note = h.queue_for_bridge({"homeline_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})

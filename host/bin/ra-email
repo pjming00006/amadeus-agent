@@ -105,7 +105,6 @@ import email.utils
 import fcntl
 import getpass
 import hashlib
-import hmac
 import json
 import mimetypes
 import os
@@ -185,7 +184,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, correspondents, delegations, files, google, history  # noqa: E402
+from ra_common import activity, approval, correspondents, delegations, files, google, history, signed  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
@@ -224,7 +223,7 @@ PREVIEW_LIMIT = 3900           # Telegram message size, in UTF-16 code units (Te
 ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl install)
 DRAFT_ID = re.compile(r"[0-9a-f]{12}")
 ACTIONS = ("send", "allow", "discard")
-SIGNING_DOMAIN = "ra-email-approval/v1"  # the Lambda's signing_input(); /sendas taps: "ra-email-sendas/v1"
+SIGNING_DOMAIN = "ra-email-approval/v1"  # the wake bot's owner_decision.py; /sendas taps: "ra-email-sendas/v1"
 SENDAS_MODES = ("bot", "me")
 FROM_NEEDS_PROPOSE = ("--from only works with --propose (a draft the owner approves in Telegram); nothing was "
                       "sent. Mail that goes out without the owner's tap is always from the bot")
@@ -1341,11 +1340,11 @@ def take_draft(token, now, registry=None):
             raise Refused(f"draft {did} isn't pending (expired or discarded)")
         meta = json.loads(read_private(draft_file(did)))
         h = approval.request_hash(meta)  # binds the sha256 of the exact message bytes too
-        if meta.get("id") != did or not hmac.compare_digest(h, token["h"]):
+        if meta.get("id") != did or not signed.matches(h, token["h"]):
             raise Refused(f"draft {did} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"draft {did} expired")
-        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
         link_request_trace(meta)
         why = sender_still_set_up(meta) if token["a"] != "discard" else None
