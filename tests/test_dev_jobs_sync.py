@@ -241,7 +241,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
                 mock.patch.object(pr_sync, "refresh_dependencies"):
             dev_jobs.save_job(legacy)
             for _ in range(2):
-                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), self.tg, 1)
+                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), notice_sender(self.tg), 1)
         self.assertEqual(migrate.call_args_list, [mock.call({"id": "abcdef", "digest": digest}, trace_id=None),
                                                   mock.call({}), mock.call({})])
         sign.assert_called_once()
@@ -266,7 +266,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
                 dev_jobs.save_job(changed)
                 if changed is legacy:
                     edit_f("changed since parking\n", "unexpected commit")(wt)
-                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), self.tg, 1)
+                dev_job_worker.recover_jobs(dev_jobs.list_jobs(), notice_sender(self.tg), 1)
                 self.assertEqual(dev_jobs.load_job(legacy["id"])["status"], "failed")
                 self.assertTrue(wt.exists())
                 self.assertEqual(self.origin_log(legacy["branch"]), [])
