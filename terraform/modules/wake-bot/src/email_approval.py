@@ -1,4 +1,6 @@
-"""Telegram approval for emails to people off the ra-email allowlist (host/bin/ra-email).
+"""Owner approval cards for emails to people off the ra-email allowlist (host/bin/ra-email), and the cards below.
+
+Cards go out and taps come back through the neutral port (cards.py; Telegram adapter: telegram_cards.py).
 
 The host's root-only `ra-email` freezes such an email as a draft and asks this function to show it:
   {"email_proposal": {"id", "hash", "text", "chat"?}}  direct invoke: send `text` (the draft's preview, rendered
@@ -48,7 +50,7 @@ own signing domain:
 Which chat (approval_chat): every proposal and notice may carry "chat", the Telegram chat the owner asked from
 (RA_CHAT_ID on the host; the tool stores it with the request so the outcome notice follows). The agent sets its own
 environment, so it's untrusted: the message goes there only if it's a group with the owner in it and no one else
-but the bot (getChatMember, getChatMemberCount). Otherwise (any private chat, even another allowlisted user's), or
+but the bot (cards.route; the Telegram adapter asks Telegram). Otherwise (any private chat, even another allowlisted user's), or
 when a check fails, it goes to the owner's private chat (owner_chat); a group with other people in it gets a short
 notice that the approval went there, without any of the request. Only the owner's taps count (is_owner: the first
 ALLOWED_USER_IDS entry; other allowlisted users may chat, never approve), in either chat.
@@ -84,28 +86,22 @@ import time
 import unicodedata
 
 import activity
+import cards
 import handler as h
 import owner_decision
 from activity_event import valid_trace_id
 from chat.chat_delivery import REASONS, note as delivery_note, with_note
-from chat.telegram_failures import chat_failure_reason
 from peer_keyboard import FALLBACK_PREFIX, OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
-CALLBACK_RE = re.compile(r"email:([sad]):([0-9a-f]{12}):([0-9a-f]{32})")
 ID_RE = re.compile(r"[0-9a-f]{12}")
 HASH_RE = re.compile(r"[0-9a-f]{32}")
 ACTIONS = {"s": "send", "a": "allow", "d": "discard"}
-DRIVE_CALLBACK_RE = re.compile(r"drive:([sd]):([0-9a-f]{12}):([0-9a-f]{32})")
 DRIVE_ACTIONS = {"s": "share", "d": "discard"}
-APP_CALLBACK_RE = re.compile(r"app:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 APP_ACTIONS = {"a": "approve", "d": "discard"}
-CALENDAR_CALLBACK_RE = re.compile(r"calendar:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 CALENDAR_ACTIONS = {"a": "approve", "d": "discard"}
-HOMELINE_CALLBACK_RE = re.compile(r"homeline:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 HOMELINE_ACTIONS = {"a": "approve", "d": "discard"}
-ROUTES_CALLBACK_RE = re.compile(r"routes:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 ROUTES_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
 MAIL_FALLBACK_FOOTER = re.compile(
@@ -114,9 +110,6 @@ MAIL_FALLBACK_FOOTER = re.compile(
     + r'\((?:bot removed|owner not in it|group moved to a new id|cannot post|check failed)\); '
     + r'Run /mailchat here in the (?:new )?group with just you and the bot\.'
 )
-# Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
-# expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
-AUTO_ENTITIES = {"url", "email", "phone_number", "mention", "hashtag", "cashtag", "bot_command"}
 TG_MAX = 4096
 
 
@@ -142,12 +135,6 @@ def approval_key():
     return key if len(key) >= 32 else None
 
 
-def webhook_secret_now():
-    """The webhook secret straight from SSM, not the per-environment cache: after a rotation a warm
-    environment could otherwise still accept the old one, which the host could read before the IAM Deny."""
-    return h.ssm_value(f"{h.SECRETS_PREFIX}/telegram-webhook-secret")
-
-
 def owner_chat():
     """The first allowlisted Telegram user (a private chat's ID is the user's ID)."""
     ids = h.allowed_user_ids()
@@ -161,29 +148,9 @@ def is_owner(user_id):
     return owner is not None and str(user_id) == str(owner)
 
 
-MEMBER_STATUSES = {"creator", "administrator", "member"}
-OWNER_ONLY_GROUP = 2  # the owner and the bot
-
-
 def approval_route(asked):
-    """The request's destination, group to notify, and a reason if its group check failed."""
-    owner = owner_chat()
-    if type(asked) is not int or asked >= 0 or owner is None:
-        return owner, None, None
-    answer = h.telegram_answer("getChatMember", chat_id=asked, user_id=owner)
-    member = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
-    status = member.get("status") if isinstance(member, dict) else None
-    allowed = status in MEMBER_STATUSES or (status == "restricted" and member.get("is_member") is True)
-    if not allowed:
-        absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
-        return owner, None, "owner_absent" if absent else chat_failure_reason(answer)
-    answer = h.telegram_answer("getChatMemberCount", chat_id=asked)
-    count = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
-    if type(count) is int:
-        if 0 < count <= OWNER_ONLY_GROUP:
-            return asked, None, None
-        return owner, asked, "cannot_post"
-    return owner, None, chat_failure_reason(answer)
+    """The request's destination, group to notify, and a reason if its group check failed (cards.route)."""
+    return cards.route(asked, owner_chat())
 
 
 def approval_chat(asked):
@@ -192,43 +159,33 @@ def approval_chat(asked):
     return chat, moved_from
 
 
-MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "this group has other members."))
-
-
-def tell_moved(group):
-    """The content-free notice in a group whose request went to the private chat (best effort)."""
-    if not group:
-        return
-    try:
-        h.telegram_send(group, MOVED_NOTICE)
-    except Exception as e:  # noqa: BLE001 (the request itself is shown already)
-        print(f"moved notice to {group} failed: {e.__class__.__name__}")
+tell_moved = cards.tell_moved
 
 
 def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def send_routed(chat, text, *, asked, kind, reason, trace_id, separate_line=None, **extra):
-    """Send an approval and record the private fallback, including refused sends."""
+def send_routed(card, *, asked, kind, reason, trace_id, separate_line=None):
+    """Send an approval card (cards.send -> Sent) and record the private fallback, including refused sends."""
     if reason is None:
-        return h.telegram_send(chat, text, **extra)
+        return cards.send(card)
     sent = False
     trace_id = valid_trace_id(trace_id) or activity.new_trace_id()
     try:
         if separate_line:
-            result = h.telegram_send(chat, separate_line, title=False)
-            if not (result or {}).get("ok"):
+            result = cards.send(cards.Card(card.destination, separate_line))
+            if not result.ok:
                 return result
-        result = h.telegram_send(chat, text, **extra)
-        sent = bool((result or {}).get("ok"))
+        result = cards.send(card)
+        sent = result.ok
         return result
     finally:
         print(json.dumps({"type": "action", "action": "approval.fallback", "trace_id": trace_id,
                           "kind": kind, "outcome": "ok" if sent else "error", "reason": reason}))
         activity.record("chat", "deliver", "failed", actor="system",
-                        details={"chat": str(asked), "sent_to": str(chat) if sent else None, "reason": reason,
-                                 "trace_id": trace_id, "daily_fallback": True})
+                        details={"chat": str(asked), "sent_to": str(card.destination) if sent else None,
+                                 "reason": reason, "trace_id": trace_id, "daily_fallback": True})
 
 
 def handle_proposal(req, kind="email"):
@@ -248,8 +205,6 @@ def handle_proposal(req, kind="email"):
     # (ra-email says so with "allow": false; the preview names the addresses it would allow).
     rows = [row for row in k["buttons"] if not (kind == "email" and req.get("allow") is False
                                                 and any(letter == "a" for letter, _ in row))]
-    buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
-               for row in rows]
     separate_line = None
     if reason:
         line = delivery_note(("approval", kind), reason)
@@ -257,14 +212,15 @@ def handle_proposal(req, kind="email"):
             text = f"{text}\n{line}"
         else:
             separate_line = line  # Keep a full-size preview intact and show its routing line just before it.
-    # No bold title: the tap checks the preview has only Telegram's automatic entities.
-    r = send_routed(chat, text, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"),
-                    separate_line=separate_line, title=False, reply_markup={"inline_keyboard": buttons})
-    if not (r or {}).get("ok"):
-        return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
+    # PLAIN (no title): the tap checks the preview has no formatting beyond the platform's automatic links.
+    card = cards.Card(chat, text, cards.actions(kind, rows, did, dh))
+    r = send_routed(card, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"),
+                    separate_line=separate_line)
+    if not r.ok:
+        return {"ok": False, "error": f"Telegram refused the message: {r.error}"}
     tell_moved(moved_from)
     print(f"{kind} request {did} shown to the owner in chat {chat}")
-    return {"ok": True, "message_id": r["result"].get("message_id")}
+    return {"ok": True, "message_id": r.message}
 
 
 def handle_notice(req, kind="email"):
@@ -282,19 +238,16 @@ def handle_notice(req, kind="email"):
     text = text.encode("utf-16-le")[:2 * room].decode("utf-16-le", errors="ignore")
     if line:
         text = with_note(text, line)
-    result = send_routed(chat, text, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"))
-    return {"ok": bool((result or {}).get("ok"))}
+    result = send_routed(cards.Card(chat, text, style=cards.TITLED), asked=asked, kind=kind, reason=reason,
+                         trace_id=req.get("trace_id"))
+    return {"ok": result.ok}
 
 
-def answer(cq, text):
-    return h.answer_ok(cq, text)
-
-
-def queue_signed(cq, chat_id, user_id, msg, queue, token, toast, *, kind=None, trace_id=None, keep=False):
+def queue_signed(tap, queue, token, toast, *, kind=None, trace_id=None, keep=False):
     """Queue a signed token for the host like a chat message (waking it) under body key queue
-    (email_approval, drive_approval, ...), acknowledge the tap and remove the message's buttons:
+    (email_approval, drive_approval, ...), acknowledge the tap and remove the card's buttons:
     unless root may allow another tap (keep=True)."""
-    body = h.chat_body(chat_id, user_id, msg, "", **{queue: token})
+    body = cards.bridge_body(tap, **{queue: token})
     if keep:
         body["keep_approval"] = True
     if trace_id:
@@ -310,24 +263,23 @@ def queue_signed(cq, chat_id, user_id, msg, queue, token, toast, *, kind=None, t
             send()
 
     if not keep:
-        notify("ack_failed", lambda: h.answer_callback(cq, toast))
+        notify("ack_failed", lambda: cards.toast(tap, toast))
     if note:
-        notify("wake_notice_failed", lambda: h.telegram_send(chat_id, note))
+        notify("wake_notice_failed", lambda: cards.send(cards.Card(tap.destination, note, style=cards.TITLED)))
     if keep:
-        notify("ack_failed", lambda: h.answer_callback(cq, toast))
+        notify("ack_failed", lambda: cards.toast(tap, toast))
         return h.http(200, "ok")
-    return h.webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
-                          reply_markup={"inline_keyboard": []})
+    return cards.clear(tap)
 
 
-def handle_callback(cq, headers, kind="email"):
+def handle_callback(tap, kind="email"):
     """Send / Send + allow / Discard under a draft, or Share / Discard under a Drive share request: sign what
-    was tapped and queue it for the host. headers: the webhook request's (lower-cased); the secret is checked
-    again against SSM itself."""
+    was tapped and queue it for the host. The tap's channel credential is checked again (cards.authentic)."""
     k = KINDS[kind]
-    user_id, msg, chat_id = h.callback_parts(cq)
-    m = k["re"].fullmatch(cq.get("data") or "")
-    action, rid = (k["actions"][m[1]], m[2]) if m else ("approve", None)
+    user_id, chat_id, text = tap.actor, tap.destination, tap.text
+    ok = (tap.kind == kind and tap.action in k["actions"] and bool(ID_RE.fullmatch(tap.request_id))
+          and bool(HASH_RE.fullmatch(tap.token)))
+    action, rid = (k["actions"][tap.action], tap.request_id) if ok else ("approve", None)
 
     trace_id = activity.new_trace_id() if kind in ("email", "drive", "calendar", "app") else None
 
@@ -337,34 +289,30 @@ def handle_callback(cq, headers, kind="email"):
             details["tap"] = True
         activity.record(kind, action, outcome, rid, h.who(user_id), "", details)
 
-    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+    if not cards.authentic(tap):
         print(f"{kind} callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not ok or not chat_id or not user_id.isdigit():
         print(f"rejected {kind} callback from {user_id}")
         record("refused", "not allowed")
-        return answer(cq, "Not allowed.")
-    text = msg.get("text")
-    entities = msg.get("entities") or []
+        return cards.ack(tap, "Not allowed.")
     # The tapped button must carry the label handle_proposal gives that action: with the bot token the agent
     # could put "Discard" on a send/share/approve button, or a button on a message of its own.
-    labels = tapped_labels(msg, cq.get("data"))
-    if (not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities)
-            or not labels or any(label not in (k["labels"][m[1]], k.get("old_labels", {}).get(m[1]))
-                                 for label in labels)):
+    if (not text or tap.markup != cards.PLAIN
+            or not tap.label_is(*filter(None, (k["labels"][tap.action], k.get("old_labels", {}).get(tap.action))))):
         print(f"{kind} callback on a message that can't be a preview")
         record("refused", "not the request's own preview")
-        return answer(cq, k["not_preview"])
+        return cards.ack(tap, k["not_preview"])
     if not h.CHAT_QUEUE_URL:
         record("failed", "Telegram chat isn't set up")
-        return answer(cq, "⚠️ Telegram chat isn't set up, so the host can't get the approval.")
+        return cards.ack(tap, "⚠️ Telegram chat isn't set up, so the host can't get the approval.")
     key = approval_key()
     if not key:
         record("failed", "approvals aren't set up")
-        return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
+        return cards.ack(tap, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
     record("discarded" if action == "discard" else "approved")
-    if str(chat_id) == str(user_id):
+    if tap.private:
         preview, _, footer = text.rpartition("\n")
         if kind == "peer":
             recognized = MAIL_FALLBACK_FOOTER.fullmatch(footer)
@@ -372,18 +320,18 @@ def handle_callback(cq, headers, kind="email"):
             recognized = any(footer == delivery_note(("approval", kind), reason) for reason in REASONS)
         if preview and recognized:
             text = preview  # Root compares the signed hash with its complete original preview.
-    token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
+    token = {"v": 1, "id": rid, "h": tap.token, "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
     token["sig"] = owner_decision.sign(kind, key, token)
-    print(f"{kind} request {m[2]}: {action} approved by {user_id}")
+    print(f"{kind} request {rid}: {action} approved by {user_id}")
     # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
     keep = kind == "peer" or (kind == "email" and "Correspondent: Owner approval required" in text.splitlines())
     toast = "Checking the draft…" if keep and kind == "email" and action == "send" else k["results"][action]
-    return queue_signed(cq, chat_id, user_id, msg, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep)
+    return queue_signed(tap, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep)
 
 
-def handle_peer_callback(cq, headers):
-    return handle_callback(cq, headers, "peer")
+def handle_peer_callback(tap):
+    return handle_callback(tap, "peer")
 
 
 def cmd_peer(text, chat_id, user_id, date, update_id):
@@ -421,35 +369,34 @@ def cmd_peer(text, chat_id, user_id, date, update_id):
     return h.telegram_reply(chat_id, note or notice("⏳ Mail request queued"))
 
 
-def handle_drive_callback(cq, headers):
-    return handle_callback(cq, headers, "drive")
+def handle_drive_callback(tap):
+    return handle_callback(tap, "drive")
 
 
-def handle_app_callback(cq, headers):
-    return handle_callback(cq, headers, "app")
+def handle_app_callback(tap):
+    return handle_callback(tap, "app")
 
 
-def handle_calendar_callback(cq, headers):
-    return handle_callback(cq, headers, "calendar")
+def handle_calendar_callback(tap):
+    return handle_callback(tap, "calendar")
 
 
-def handle_homeline_callback(cq, headers):
-    return handle_callback(cq, headers, "homeline")
+def handle_homeline_callback(tap):
+    return handle_callback(tap, "homeline")
 
 
-def handle_routes_callback(cq, headers):
-    return handle_callback(cq, headers, "routes")
+def handle_routes_callback(tap):
+    return handle_callback(tap, "routes")
 
 
 KINDS = {
     # Peer cards are drawn by the bridge (lib/chat/mail_turns.py); every letter's label is listed for the check.
-    "peer": {"re": re.compile(r"peer:([prhi]):([0-9a-f]{12}):([0-9a-f]{32})"),
-             "actions": {"p": "process", "r": "resume", "h": "hold", "i": "ignore"},
+    "peer": {"actions": {"p": "process", "r": "resume", "h": "hold", "i": "ignore"},
              "queue": "peer_approval", "buttons": RESUME_BUTTONS, "old_labels": PEER_OLD_LABELS,
              "results": {"process": "Starting a new conversation…", "resume": "Sending it back to its conversation…",
                          "hold": "Keeping for later…", "ignore": "Ignoring…"},
              "not_preview": "This message can't approve processing an email."},
-    "email": {"re": CALLBACK_RE, "actions": ACTIONS, "queue": "email_approval",
+    "email": {"actions": ACTIONS, "queue": "email_approval",
               # "a" allows the To addresses only, the ones the preview lists (ra-email; never Cc).
               "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow To 7 Days")]],
               # Cards shown before the rename: same action, and the host allows To only for them too.
@@ -457,25 +404,25 @@ KINDS = {
               "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing To for 7 days…",
                           "discard": "Discarding…"},
               "not_preview": "This message can't approve an email."},
-    "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "queue": "drive_approval",
+    "drive": {"actions": DRIVE_ACTIONS, "queue": "drive_approval",
               "buttons": [[("s", BUTTON["share"]), ("d", BUTTON["discard"])]],
               "results": {"share": "Approved: sharing…", "discard": "Discarding…"},
               "not_preview": "This message can't approve a Drive share."},
-    "app": {"re": APP_CALLBACK_RE, "actions": APP_ACTIONS, "queue": "app_approval",
+    "app": {"actions": APP_ACTIONS, "queue": "app_approval",
             "buttons": [[("a", "✅ Approve"), ("d", "🗑 Discard")]],
             "results": {"approve": "Approved: running…", "discard": "Discarding…"},
             "not_preview": "This message can't approve an app request."},
-    "calendar": {"re": CALENDAR_CALLBACK_RE, "actions": CALENDAR_ACTIONS,
+    "calendar": {"actions": CALENDAR_ACTIONS,
                  "queue": "calendar_approval",
                  "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                  "results": {"approve": "Approved: changing the calendar…", "discard": "Discarding…"},
                  "not_preview": "This message can't approve a calendar change."},
-    "homeline": {"re": HOMELINE_CALLBACK_RE, "actions": HOMELINE_ACTIONS,
+    "homeline": {"actions": HOMELINE_ACTIONS,
                  "queue": "homeline_approval",
                  "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                  "results": {"approve": "Approved: the agent may open it once…", "discard": "Discarding…"},
                  "not_preview": "This message can't approve a home-line page."},
-    "routes": {"re": ROUTES_CALLBACK_RE, "actions": ROUTES_ACTIONS, "queue": "routes_approval",
+    "routes": {"actions": ROUTES_ACTIONS, "queue": "routes_approval",
                "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                "results": {"approve": "Approved: applying the change…", "discard": "Discarding…"},
                "not_preview": "This message can't approve a route or profile change."},
@@ -488,7 +435,6 @@ for _k in KINDS.values():
 
 # --- /sendas -----------------------------------------------------------------------------------------
 
-SENDAS_RE = re.compile(r"sendas:(bot|me)")
 SENDAS_TITLE = "✉️ Send external email as…"
 SENDAS_LABELS = {"bot": "Bot", "me": "Me (My Address)"}
 # Labels of /sendas menus sent before the buttons lost their emoji: still accepted for the same mode.
@@ -517,53 +463,42 @@ def cmd_sendas(text, chat_id, user_id):
         status = "the host reports it in a moment, below."
     else:
         status = f"unknown ({h.HOST_LABEL} is {state}). A tap wakes it, applies your choice and confirms."
-    buttons = [[{"text": SENDAS_LABELS[m], "callback_data": f"sendas:{m}"} for m in ("bot", "me")]]
-    # Not bolded: a tap is only honoured on a menu without formatting entities (handle_sendas_callback).
-    return h.telegram_reply(chat_id, sendas_text(status), reply_markup={"inline_keyboard": buttons}, title=False)
+    # PLAIN: a tap is only honoured on a menu without formatting (handle_sendas_callback).
+    return cards.reply(cards.Card(chat_id, sendas_text(status),
+                                  cards.actions("sendas", [[(m, SENDAS_LABELS[m]) for m in ("bot", "me")]])))
 
 
-def tapped_labels(msg, data):
-    """Labels of the buttons carrying `data` in the message the owner tapped (as Telegram reports it)."""
-    rows = ((msg.get("reply_markup") or {}).get("inline_keyboard") or []) if isinstance(msg, dict) else []
-    return [b.get("text") for row in rows if isinstance(row, list) for b in row
-            if isinstance(b, dict) and b.get("callback_data") == data]
-
-
-def handle_sendas_callback(cq, headers):
+def handle_sendas_callback(tap):
     """Bot / Me under /sendas: sign the mode the owner tapped and queue it for the host."""
-    user_id, msg, chat_id = h.callback_parts(cq)
-    data = cq.get("data") or ""
-    m = SENDAS_RE.fullmatch(data)
+    user_id, chat_id = tap.actor, tap.destination
+    ok = tap.kind == "sendas" and tap.action in SENDAS_LABELS and not tap.request_id and not tap.token
+    mode = tap.action if ok else None
 
     def record(outcome, reason=None):
-        activity.record("sendas", m[1] if m else "switch", outcome, None, h.who(user_id),
-                        f"send external email as {SENDAS_LABELS[m[1]]}" if m else "", {"reason": reason})
+        activity.record("sendas", mode or "switch", outcome, None, h.who(user_id),
+                        f"send external email as {SENDAS_LABELS[mode]}" if mode else "", {"reason": reason})
 
-    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+    if not cards.authentic(tap):
         print("sendas callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not ok or not chat_id or not user_id.isdigit():
         print(f"rejected sendas callback from {user_id}")
         record("refused", "not allowed")
-        return answer(cq, "Not allowed.")
-    mode = m[1]
-    text = msg.get("text")
-    labels = tapped_labels(msg, data)
-    if (not isinstance(text, str) or not text.startswith(SENDAS_TITLE) or not labels
-            or any(label not in (SENDAS_LABELS[mode], SENDAS_OLD_LABELS[mode]) for label in labels)
-            or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
+        return cards.ack(tap, "Not allowed.")
+    if (not (tap.text or "").startswith(SENDAS_TITLE) or tap.markup != cards.PLAIN
+            or not tap.label_is(SENDAS_LABELS[mode], SENDAS_OLD_LABELS[mode])):
         print("sendas callback on a message that isn't the /sendas menu")
         record("refused", "not the /sendas menu")
-        return answer(cq, "This message can't change the sender. Send /sendas.")
+        return cards.ack(tap, "This message can't change the sender. Send /sendas.")
     key = approval_key()
     if not key:
         record("failed", "approvals aren't set up")
-        return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
+        return cards.ack(tap, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
     record("approved")
     now = int(time.time())
     token = {"v": 1, "act": "set_from", "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": user_id}
     token["sig"] = owner_decision.sign("sendas", key, token)
     print(f"sendas {mode} approved by {user_id}")
-    return queue_signed(cq, chat_id, user_id, msg, "email_approval", token, f"Switching to {SENDAS_LABELS[mode]}…")
+    return queue_signed(tap, "email_approval", token, f"Switching to {SENDAS_LABELS[mode]}…")

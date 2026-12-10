@@ -16,7 +16,8 @@ Three entry points on one Lambda Function URL:
                    Lambda-only secret; a push to main or an agent PR's change queues one coalesced
                    "pr_rescan" for the bridge (never wakes the host).
 
-Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up;
+Inline buttons (callback_query): owner cards' handlers get the neutral tap (cards.py; telegram_cards.parse), the
+bridge's buttons ("chat", "joblease", "gcard", "todo") the callback query. "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up;
 Confirm/Cancel on a move card, task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
 "chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation", a failed
 dev job's Retry: the bridge's);
@@ -324,11 +325,14 @@ def send_to_bridge(body):
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps(body))
 
 
-def callback_handler(module, name, with_headers=True):
-    """A CALLBACKS entry: module.name(cq[, headers]), imported on first use."""
+def callback_handler(module, name):
+    """A CALLBACKS entry, imported on first use: a bridge button's handler here gets the callback query; an owner
+    card's handler in `module` gets the neutral tap (telegram_cards.parse: cards.py)."""
     def run(cq, headers):
-        fn = globals()[name] if module is None else getattr(__import__(module), name)
-        return fn(cq, headers) if with_headers else fn(cq)
+        if module is None:
+            return globals()[name](cq)
+        import telegram_cards
+        return getattr(__import__(module), name)(telegram_cards.parse(cq, headers))
     return run
 
 
@@ -336,11 +340,11 @@ def callback_handler(module, name, with_headers=True):
 # to tasks.handle_callback (it refuses what isn't "task:"). tests/test_activity.py taps each prefix and checks
 # it records its own activity events.
 CALLBACKS = {
-    "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
-    "joblease": (callback_handler(None, "handle_job_release_callback", False), "job"),
-    "gcard": (callback_handler(None, "handle_group_card_callback", False), "chat"),
-    "todo": (callback_handler(None, "handle_todo_callback", False), "chat"),
-    "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
+    "chat": (callback_handler(None, "handle_chat_callback"), "chat"),
+    "joblease": (callback_handler(None, "handle_job_release_callback"), "job"),
+    "gcard": (callback_handler(None, "handle_group_card_callback"), "chat"),
+    "todo": (callback_handler(None, "handle_todo_callback"), "chat"),
+    "deploy": (callback_handler("deploy", "handle_callback"), "deploy"),
     "email": (callback_handler("email_approval", "handle_callback"), "email"),
     "peer": (callback_handler("email_approval", "handle_peer_callback"), "peer"),
     "sendas": (callback_handler("email_approval", "handle_sendas_callback"), "sendas"),
@@ -351,7 +355,7 @@ CALLBACKS = {
     "settings": (callback_handler("telegram_settings", "handle_callback"), "settings"),
     "routes": (callback_handler("email_approval", "handle_routes_callback"), "routes"),
     "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
-    "task": (callback_handler("tasks", "handle_callback", False), "task"),
+    "task": (callback_handler("tasks", "handle_callback"), "task"),
 }
 
 
@@ -1135,8 +1139,8 @@ def chat_button_ok(msg, data, verb, arg):
     look-alike button or message ("Got it" that queues a sync job and is logged as the owner's choice),
     as for the email and deploy buttons. Not a MAC: the bridge runs as the agent's user, so no key there
     would be secret from it; the agent can still copy a whole card, and then the owner sees what it does."""
-    import email_approval  # lazily, like the other callbacks (it imports this module)
-    labels = email_approval.tapped_labels(msg, data)
+    import telegram_cards  # lazily, like the other callbacks (it imports this module)
+    labels = telegram_cards.tapped_labels(msg, data)
     text = msg.get("text") if isinstance(msg, dict) else None
     if not labels or not isinstance(text, str) or not text:
         return False
@@ -1179,8 +1183,8 @@ def handle_job_release_callback(cq):
     if user_id not in ALLOWED_USER_IDS or not match or not chat_id:
         activity.record("job", action, "refused", jid, actor, subject, {"reason": "not_allowed"})
         return answer_ok(cq, "Not allowed.")
-    import email_approval
-    labels = email_approval.tapped_labels(msg, data)
+    import telegram_cards
+    labels = telegram_cards.tapped_labels(msg, data)
     first = (msg.get("text") or "").split("\n", 1)[0]
     titles = ({f"🛠 Job {jid} dependencies"} if kind == "after" else
               {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention")}

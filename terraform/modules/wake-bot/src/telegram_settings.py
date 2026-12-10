@@ -6,17 +6,18 @@ import time
 from botocore.exceptions import BotoCoreError, ClientError
 
 import activity
+import cards
 from activity_event import valid_trace_id
 import email_approval as approval
 import handler as h
 import owner_decision
 from ra_common import user_settings
 import settings_runtime
-from tgfmt import BUTTON, notice, title_entities
+from tgfmt import BUTTON, notice
 
 REGISTRY = user_settings.REGISTRY
 NONCE = re.compile(r"[0-9a-f]{32}")
-CALLBACK = re.compile(r"settings:([ad]):([0-9a-f]{32}):([A-Za-z0-9_-]{12})")
+SIGNATURE = re.compile(r"[A-Za-z0-9_-]{12}")
 STORE_ERRORS = (BotoCoreError, ClientError, OSError, KeyError, TypeError)
 LABELS = {"a": BUTTON["apply"], "d": BUTTON["discard"]}
 UNAVAILABLE = "Settings storage is unavailable."
@@ -34,7 +35,9 @@ def changed(key, value):
 
 
 def verified_webhook(headers):
-    return h.same(headers.get("x-telegram-bot-api-secret-token"), approval.webhook_secret_now())
+    """A command's webhook request carries the current secret (re-read; taps use cards.authentic)."""
+    import telegram_cards  # commands arrive through Telegram's webhook entry with its headers
+    return telegram_cards.authentic_request(headers)
 
 
 def command(text, chat, user, date, update_id, headers):
@@ -83,9 +86,9 @@ def button_token(action, key, proposal, chat):
             "u": str(chat), "p": approval.preview_sha(preview(key, proposal))}
 
 
-def callback_data(signing_key, action, key, proposal, chat):
+def button(signing_key, action, key, proposal, chat):
     sig = owner_decision.sign("settings_button", signing_key, button_token(action, key, proposal, chat))
-    return f"settings:{action}:{proposal['id']}:{sig}"
+    return cards.Action(LABELS[action], "settings", action, proposal["id"], sig)
 
 
 def propose(request):
@@ -117,68 +120,62 @@ def propose(request):
     except STORE_ERRORS:
         return finish("failed", "storage_unavailable", UNAVAILABLE)
 
-    text = preview(key, proposal)
+    card = cards.Card(chat, preview(key, proposal),
+                      (tuple(button(signing_key, action, key, proposal, chat) for action in LABELS),), cards.TITLED)
     try:
-        sent = h.telegram_answer("sendMessage", chat_id=chat, text=text, entities=title_entities(text),
-                                 reply_markup={"inline_keyboard": [[
-                                     {"text": label, "callback_data": callback_data(signing_key, action, key,
-                                                                                   proposal, chat)}
-                                     for action, label in LABELS.items()]]})
+        sent = cards.try_send(card).ok
     except Exception:  # noqa: BLE001 (an ambiguous send may have delivered a usable card)
-        sent = None
-    if not (sent or {}).get("ok"):
+        sent = False
+    if not sent:
         return finish("failed", "card_delivery_failed", "Could not post the settings card.")
     return finish("proposed")
 
 
-def valid_card(msg, data, action, key, proposal, chat, sig):
-    text = msg.get("text")
-    if not isinstance(text, str) or approval.normalize(text) != approval.normalize(preview(key, proposal)):
+def valid_card(tap, key, proposal):
+    text = tap.text
+    if text is None or approval.normalize(text) != approval.normalize(preview(key, proposal)):
         return False
-    labels = approval.tapped_labels(msg, data)
-    if labels != [LABELS[action]]:
-        return False
-    if any(entity not in title_entities(text) and entity.get("type") not in approval.AUTO_ENTITIES
-           for entity in msg.get("entities") or []):
+    if tap.labels != (LABELS[tap.action],) or tap.markup == cards.FORMATTED:
         return False
     signing_key = approval.approval_key()
     return signing_key and owner_decision.verify(
-        "settings_button", signing_key, dict(button_token(action, key, proposal, chat), sig=sig))
+        "settings_button", signing_key, dict(button_token(tap.action, key, proposal, tap.destination), sig=tap.token))
 
 
-def handle_callback(cq, headers):
-    user, msg, chat = h.callback_parts(cq)
-    data = cq.get("data") or ""
-    match = CALLBACK.fullmatch(data)
+def handle_callback(tap):
+    user, chat = tap.actor, tap.destination
+    match = (tap.kind == "settings" and tap.action in LABELS and bool(NONCE.fullmatch(tap.request_id))
+             and bool(SIGNATURE.fullmatch(tap.token)))
     key, proposal = None, {}
     owner = approval.is_owner(user)
-    action = "apply" if match and match[1] == "a" else "discard" if match else "tap"
+    action = "apply" if match and tap.action == "a" else "discard" if match else "tap"
 
     def finish(outcome, text, reason=None):
         trace_id = activity.new_trace_id()
-        record(action, outcome, h.who(user) if owner else "system", setting=key, request_id=match and match[2],
+        record(action, outcome, h.who(user) if owner else "system", setting=key,
+               request_id=tap.request_id if match else None,
                trace_id=trace_id, origin=proposal.get("trace_id"), reason=reason)
         if outcome not in ("approved", "discarded"):
-            return h.answer_ok(cq, text)
-        h.answer_callback(cq, text)
-        return h.append_result(chat, msg, text)
+            return cards.ack(tap, text)
+        cards.toast(tap, text)
+        return cards.finish(tap, text)
 
     if not owner or str(chat) != str(approval.owner_chat()):
         return finish("refused", "Not allowed.", "not_owner")
     if not match:
         return finish("refused", "This settings card is no longer valid.", "invalid_card")
-    if not verified_webhook(headers):
+    if not cards.authentic(tap):
         return finish("refused", "Not allowed.", "unauthenticated")
     try:
         store = settings_runtime.store()
         state, etag = store.read()
         for name, pending in state.get("pending", {}).items():
-            if name in REGISTRY and pending["id"] == match[2]:
+            if name in REGISTRY and pending["id"] == tap.request_id:
                 key, proposal = name, pending
                 break
         if (key is None or proposal["expires"] <= time.time()
                 or store.snapshot(state)[key][0] != proposal["current"]
-                or not valid_card(msg, data, match[1], key, proposal, chat, match[3])):
+                or not valid_card(tap, key, proposal)):
             return finish("refused", "This settings card is no longer valid.", "invalid_card")
         store.decide(state, etag, key, action == "apply", int(time.time()))
     except user_settings.Conflict:

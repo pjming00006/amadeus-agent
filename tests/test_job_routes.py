@@ -212,7 +212,8 @@ class RaRoutesBase(unittest.TestCase):
         import email_approval
         import handler
         import routes as lambda_routes
-        self.ea, self.h, self.lr = email_approval, handler, lambda_routes
+        import telegram_cards
+        self.ea, self.h, self.lr, self.cards = email_approval, handler, lambda_routes, telegram_cards
         self.patch_tool()
 
     def point(self, rt):
@@ -438,12 +439,12 @@ class ProposalTest(RaRoutesBase):
         queued = []
         h = self.h
         with mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs/q"), \
-                mock.patch.object(self.ea, "webhook_secret_now", lambda: "s"), \
+                mock.patch.object(self.cards, "webhook_secret_now", lambda: "s"), \
                 mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)), \
                 mock.patch.object(h, "answer_callback", lambda *a, **k: None), \
                 mock.patch.object(h, "webhook_call", lambda *a, **k: {"ok": True}), \
                 redirect_stdout(io.StringIO()):
-            self.ea.handle_routes_callback(cq, {"x-telegram-bot-api-secret-token": "s"})
+            self.ea.handle_routes_callback(self.cards.parse(cq, {"x-telegram-bot-api-secret-token": "s"}))
         return queued
 
     def test_approve_applies_exactly_the_shown_proposal_once(self):

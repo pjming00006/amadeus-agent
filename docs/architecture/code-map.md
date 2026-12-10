@@ -77,6 +77,8 @@ host/bin/ra-settings             Show runtime settings or propose an owner-appro
 host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host
 wake-bot/src/settings_runtime.py  Load a fresh settings snapshot per Lambda invocation
 wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
+wake-bot/src/cards.py           Owner cards: the neutral card and tap model and the send port
+wake-bot/src/telegram_cards.py  Telegram adapter for owner cards: buttons, taps, group check, moved notice
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
 host/lib/chat/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
@@ -449,7 +451,8 @@ scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the h
                             pins.py (laptop: model manifests in models/, vllm-requirements.txt + FlashInfer kernels);
                             docs/architecture/gpu-model-server.md
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
-                            callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
+                            callback_parts, webhook_call); owner cards go through cards.py (telegram_cards.py
+                            renders them and parses taps); the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             owner_decision.py: signing registry and signature checks for decisions and root-signed requests;
                             restarts.py: the /deploy overview's restart forecast from the changed files;

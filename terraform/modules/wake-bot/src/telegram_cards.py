@@ -1,0 +1,200 @@
+"""Telegram adapter for owner cards (cards.py): the only wake-bot module that renders cards to Telegram.
+
+Rendering: a Card's Actions become an inline keyboard; each button's callback data is
+"<kind>:<action>[:<request_id>[:<token>]]" (Telegram allows 64 bytes; the deploy card's is the longest at 62).
+PLAIN cards go without any entities (taps on them accept only Telegram's automatic ones), TITLED cards with a bold
+first line, HTML cards with parse_mode HTML. Every card is sent without link previews.
+
+Taps: parse() turns a callback query into a cards.Tap. Its labels are those of every button in the tapped message
+that carries the same callback data (the agent holds the bot token, so it could relabel buttons or copy them under
+a message of its own: producers check labels and text). Its markup is PLAIN when the message has only Telegram's
+automatic entities, TITLED when it also has exactly the bold title, else FORMATTED (spoilers, hidden links and
+the like can disguise text). authentic() re-reads the webhook secret from SSM and compares it with the request's
+header (a rotated secret takes effect at once, unlike the per-environment cache the webhook entry uses).
+
+Routing: route() is the owner-only group check for approvals (getChatMember, getChatMemberCount): a group is used
+only when the owner is in it and it has no one else but the bot; otherwise the owner's private chat (a private
+chat's id is the user's id), and a group with other people in it gets MOVED_NOTICE.
+"""
+
+import re
+
+import handler as h
+from cards import FORMATTED, HTML, PLAIN, TITLED, Sent, Tap
+from chat.telegram_failures import chat_failure_reason
+from tgfmt import kept_bold, notice, title_entities
+
+DATA = re.compile(r"([a-z]{1,16}):([A-Za-z0-9_-]{1,40})(?::([A-Za-z0-9_-]{1,64}))?(?::([A-Za-z0-9_-]{1,64}))?")
+# Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
+# expandable blockquote, ...) can hide or disguise text, and the cards never have it.
+AUTO_ENTITIES = {"url", "email", "phone_number", "mention", "hashtag", "cashtag", "bot_command"}
+TEXT_MAX = 4096
+MEMBER_STATUSES = {"creator", "administrator", "member"}
+OWNER_ONLY_GROUP = 2  # the owner and the bot
+MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "this group has other members."))
+
+
+# --- rendering and sending ---------------------------------------------------------------------------
+
+def callback_data(action):
+    return ":".join(part for part in (action.kind, action.action, action.request_id, action.token) if part)
+
+
+def keyboard(card):
+    return {"inline_keyboard": [[{"text": a.label, "callback_data": callback_data(a)} for a in row]
+                                for row in card.actions]}
+
+
+def extra(card):
+    """sendMessage options for h.telegram_send / telegram_reply (which add the bold title unless title=False)."""
+    out = {"parse_mode": "HTML"} if card.style == HTML else {} if card.style == TITLED else {"title": False}
+    if card.actions:
+        out["reply_markup"] = keyboard(card)
+    return out
+
+
+def sent(answer):
+    if not isinstance(answer, dict):
+        return Sent(False)
+    ok = bool(answer.get("ok"))
+    code = answer.get("error_code", 400)
+    return Sent(ok, (answer.get("result") or {}).get("message_id") if ok else None, answer.get("description"),
+                answer.get("ok") is False and type(code) is int and 400 <= code < 500)
+
+
+def send(card):
+    return sent(h.telegram_send(card.destination, card.text, **extra(card)))
+
+
+def try_send(card):
+    options = extra(card)
+    return sent(h.telegram_answer("sendMessage", chat_id=card.destination, text=card.text,
+                                  disable_web_page_preview=True, **h.titled(card.text, options)))
+
+
+def reply(card):
+    return h.telegram_reply(card.destination, card.text, **extra(card))
+
+
+def clear_sent(destination, message):
+    return h.telegram_api("editMessageReplyMarkup", chat_id=destination, message_id=message,
+                          reply_markup={"inline_keyboard": []})
+
+
+def edit_sent(destination, message, text):
+    return h.telegram_api("editMessageText", chat_id=destination, message_id=message, text=text,
+                          disable_web_page_preview=True)
+
+
+# --- routing -----------------------------------------------------------------------------------------
+
+def route(asked, owner):
+    if type(asked) is not int or asked >= 0 or owner is None:
+        return owner, None, None
+    answer = h.telegram_answer("getChatMember", chat_id=asked, user_id=owner)
+    member = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
+    status = member.get("status") if isinstance(member, dict) else None
+    allowed = status in MEMBER_STATUSES or (status == "restricted" and member.get("is_member") is True)
+    if not allowed:
+        absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
+        return owner, None, "owner_absent" if absent else chat_failure_reason(answer)
+    answer = h.telegram_answer("getChatMemberCount", chat_id=asked)
+    count = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
+    if type(count) is int:
+        if 0 < count <= OWNER_ONLY_GROUP:
+            return asked, None, None
+        return owner, asked, "cannot_post"
+    return owner, None, chat_failure_reason(answer)
+
+
+def tell_moved(group):
+    if not group:
+        return
+    try:
+        h.telegram_send(group, MOVED_NOTICE)
+    except Exception as e:  # noqa: BLE001 (the request itself is shown already)
+        print(f"moved notice to {group} failed: {e.__class__.__name__}")
+
+
+# --- taps --------------------------------------------------------------------------------------------
+
+def tapped_labels(msg, data):
+    """Labels of the buttons carrying `data` in the message the owner tapped (as Telegram reports it)."""
+    rows = ((msg.get("reply_markup") or {}).get("inline_keyboard") or []) if isinstance(msg, dict) else []
+    return [b.get("text") for row in rows if isinstance(row, list) for b in row
+            if isinstance(b, dict) and b.get("callback_data") == data]
+
+
+def markup(text, entities):
+    if not isinstance(entities, list):
+        return FORMATTED
+    if all(isinstance(e, dict) and e.get("type") in AUTO_ENTITIES for e in entities):
+        return PLAIN
+    title = title_entities(text)
+    if all(isinstance(e, dict) and (e in title or e.get("type") in AUTO_ENTITIES) for e in entities):
+        return TITLED
+    return FORMATTED
+
+
+def parse(cq, headers=None):
+    cq = cq if isinstance(cq, dict) else {}
+    data = cq.get("data") if isinstance(cq.get("data"), str) else ""
+    msg = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+    chat = (msg.get("chat") or {}).get("id") if isinstance(msg.get("chat"), dict) else None
+    m = DATA.fullmatch(data)
+    kind, action, request_id, token = (m[1], m[2], m[3] or "", m[4] or "") if m else (data.split(":", 1)[0], "", "", "")
+    text = msg.get("text") if isinstance(msg.get("text"), str) else None
+    date = msg.get("date")
+    return Tap(kind=kind, action=action, request_id=request_id, token=token,
+               actor=str((cq.get("from") or {}).get("id", "")), destination="" if chat is None else str(chat),
+               message=msg.get("message_id"), text=text, shown_at=date if type(date) is int else None,
+               labels=tuple(tapped_labels(msg, data)), markup=markup(text, msg.get("entities") or []),
+               raw=(cq, headers or {}))
+
+
+def webhook_secret_now():
+    """The webhook secret straight from SSM, not the per-environment cache: after a rotation a warm
+    environment could otherwise still accept the old one, which the host could read before the IAM Deny."""
+    return h.ssm_value(f"{h.SECRETS_PREFIX}/telegram-webhook-secret")
+
+
+def authentic_request(headers):
+    """The webhook request carries the current secret (also for commands that change something)."""
+    return h.same((headers or {}).get("x-telegram-bot-api-secret-token"), webhook_secret_now())
+
+
+def authentic(tap):
+    return authentic_request(tap.raw[1])
+
+
+def _query(tap):
+    cq, _ = tap.raw
+    msg = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+    return cq, msg, (msg.get("chat") or {}).get("id") if isinstance(msg.get("chat"), dict) else None
+
+
+def toast(tap, text):
+    return h.answer_callback(_query(tap)[0], text)
+
+
+def ack(tap, text):
+    return h.answer_ok(_query(tap)[0], text)
+
+
+def finish(tap, line):
+    _, msg, chat = _query(tap)
+    return h.webhook_call("editMessageText", chat_id=chat, message_id=msg.get("message_id"), entities=kept_bold(msg),
+                          text=f"{msg.get('text') or ''}\n\n{line}"[:TEXT_MAX], disable_web_page_preview=True)
+
+
+def clear(tap):
+    _, msg, chat = _query(tap)
+    return h.webhook_call("editMessageReplyMarkup", chat_id=chat, message_id=msg.get("message_id"),
+                          reply_markup={"inline_keyboard": []})
+
+
+def bridge_body(tap, *, about_card=True, **extra_fields):
+    _, msg, chat = _query(tap)
+    if not about_card:
+        return {"chat_id": chat, "user_id": tap.actor, "text": "", **extra_fields}
+    return h.chat_body(chat, tap.actor, msg, "", **extra_fields)

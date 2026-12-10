@@ -379,8 +379,7 @@ class LambdaBase(unittest.TestCase):
     def setUp(self):
         global h
         import handler as h
-        import email_approval
-        import repo_create
+        import telegram_cards
         self.tg, self.pushed = [], []
         support.LAMBDA_ACTIVITY.clear()
         patches = [(h, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or {"ok": True}),
@@ -388,7 +387,7 @@ class LambdaBase(unittest.TestCase):
                    (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),
                    (h, "wake_for_bridge", lambda origin=None: None),
-                   (email_approval, "webhook_secret_now", lambda: "s"), (repo_create, "webhook_secret_now", lambda: "s")]
+                   (telegram_cards, "webhook_secret_now", lambda: "s")]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
             p.start()

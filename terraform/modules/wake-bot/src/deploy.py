@@ -5,13 +5,14 @@ which reports the result in this chat.
                         deploy restarts and whether "now" is worth it (restarts.py), with
                         "🚀 Deploy <short>" / "… now" buttons bound to that exact SHA
   /deploy <sha> [now]   deploys that commit directly
-  button tap            callback_data "deploy:<40-hex sha>[:now]:<mac>" (64-byte limit: exactly fits)
+  button tap            card action "deploy", action d (when idle) or n (now), request id the 40-hex sha,
+                        token the MAC (cards.py; Telegram's callback data limit of 64 bytes fits it)
 
 Only allowlisted Telegram users get here (handler checks messages; handle_callback
 checks taps). The host can invoke this Lambda, but not with the webhook secret.
 
 The agent holds the bot token, so it could put a deploy button for any SHA under any bot message
-(editMessageReplyMarkup), labelled anything. So the Lambda binds its buttons to itself: <mac> is
+(by editing a card's buttons), labelled anything. So the Lambda binds its buttons to itself: <mac> is
 an HMAC-SHA256 of "<sha>[:now]" under the webhook secret (Lambda-only: the host role is denied it,
 chat.tf), base64url, cut to 12 characters (72 bits; every guess costs the owner a tap). A tap is
 accepted only with a valid MAC, a label that is exactly that button's ("Deploy <short>" / "… Now")
@@ -45,10 +46,10 @@ import urllib.request
 import boto3
 
 import activity
+import cards
 import handler as h
 import owner_decision
 import restarts
-from email_approval import tapped_labels
 from tgfmt import notice
 
 DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
@@ -63,7 +64,9 @@ USAGE = (
     "/deploy <commit>  apply it; if the agent must restart, that waits until it's idle\n"
     "/deploy <commit> now  restart right away if the change needs it"
 )
-CALLBACK_RE = re.compile(rf"deploy:([0-9a-f]{{40}})(:now)?:({owner_decision.DEPLOY_SIGNATURE})")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+MAC_RE = re.compile(owner_decision.DEPLOY_SIGNATURE)
+NOW_ACTIONS = {"d": False, "n": True}  # card action -> deploy now
 OVERVIEW_TITLE = "🚀 Deploy main"
 
 _token = {}
@@ -126,15 +129,14 @@ def label(sha, now):
 
 
 def buttons(sha, key):
-    row = []
-    for now in (False, True):
-        sig = owner_decision.sign("deploy", key.encode(), {"sha": sha, "now": now})
-        row.append({"text": label(sha, now), "callback_data": f"deploy:{sha}{':now' if now else ''}:{sig}"})
-    return {"inline_keyboard": [row]}
+    """The card's one row: Deploy and Deploy Now for sha, each bound to it by its MAC."""
+    return (tuple(cards.Action(label(sha, now), "deploy", action, sha,
+                               owner_decision.sign("deploy", key.encode(), {"sha": sha, "now": now}))
+                  for action, now in NOW_ACTIONS.items()),)
 
 
 def main_reply(last, token, key):
-    """(html_text, reply_markup) for main's head, buttons signed with key (None when main was rewritten:
+    """(html_text, card action rows) for main's head, buttons signed with key (() when main was rewritten:
     the deployer would refuse them). Raises on any other GitHub error."""
     sha, subj = main_head(token)
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -161,7 +163,7 @@ def main_reply(last, token, key):
                       "/deploy will refuse it. Review main, then deploy from the laptop (make deploy) "
                       "and run make deploy-mark SHA=&lt;sha&gt;.",
                       f"Review: {e(review_link(None, sha))}"]
-            return "\n".join(lines), None
+            return "\n".join(lines), ()
         commits = cmp.get("commits") or []
         n = cmp.get("ahead_by", len(commits))
         lines.append(f"{n} commit{'' if n == 1 else 's'} since the last deploy:")
@@ -204,7 +206,7 @@ def do_deploy(text, chat_id):
         return h.telegram_reply(chat_id, notice("⚠️ Telegram deploys are off", "Turn on telegram_deploy in terraform.tfvars."))
     args = text.split()[1:]
     if not args:
-        return h.telegram_reply(chat_id, **deploy_overview())
+        return cards.reply(deploy_overview(chat_id))
     sha = args[0].lower()
     now = args[1:] == ["now"]
     if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
@@ -246,11 +248,15 @@ def full_sha(sha):
     return None, True
 
 
-def deploy_overview():
-    """kwargs for telegram_reply: the main-head reply with buttons, or the plain fallback."""
+def deploy_overview(chat_id):
+    """The /deploy reply card: main's head with buttons, or the plain fallback."""
     last = last_deployed()
+
+    def plain(reason):
+        return cards.Card(chat_id, plain_reply(last, reason), style=cards.TITLED)
+
     if not DEPLOY_REPO:
-        return {"text": plain_reply(last, "github_repo isn't set")}
+        return plain("github_repo isn't set")
     try:
         token = github_token()
     except Exception as e:  # noqa: BLE001
@@ -259,16 +265,16 @@ def deploy_overview():
     else:
         reason = "no GitHub token (make github-pr-token)"
     if not token:
-        return {"text": plain_reply(last, reason)}
+        return plain(reason)
     key = h.secret("telegram-webhook-secret")
     if not key:
-        return {"text": plain_reply(last, "no webhook secret to sign the buttons (make telegram-setup)")}
+        return plain("no webhook secret to sign the buttons (make telegram-setup)")
     try:
-        text, markup = main_reply(last, token, key)
+        text, rows = main_reply(last, token, key)
     except Exception as e:  # noqa: BLE001
         print(f"github lookup: {e!r}")
-        return {"text": plain_reply(last, f"GitHub lookup failed ({type(e).__name__})")}
-    return {"text": text, "parse_mode": "HTML", **({"reply_markup": markup} if markup else {})}
+        return plain(f"GitHub lookup failed ({type(e).__name__})")
+    return cards.Card(chat_id, text, rows, cards.HTML)
 
 
 def record(sha, now, outcome, via, **details):
@@ -298,42 +304,40 @@ def start_build(sha, now, chat_id, via="button", rollback=None, **details):
 
 # --- Button tap --------------------------------------------------------------
 
-def handle_callback(cq):
+def handle_callback(tap):
     """🚀 Deploy buttons: deploy exactly the SHA the button was made for."""
-    user_id, msg, chat_id = h.callback_parts(cq)
-    data = cq.get("data") or ""
-    m = CALLBACK_RE.fullmatch(data)
-    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id:
+    user_id, chat_id = tap.actor, tap.destination
+    ok = (tap.kind == "deploy" and tap.action in NOW_ACTIONS and bool(SHA_RE.fullmatch(tap.request_id))
+          and bool(MAC_RE.fullmatch(tap.token)))
+    if user_id not in h.ALLOWED_USER_IDS or not ok or not chat_id:
         print(f"rejected deploy callback from {user_id}")
-        activity.record("deploy", "deploy", "refused", m[1] if m else None, h.who(user_id), "Not allowed")
-        return h.answer_ok(cq, "Not allowed.")
-    sha, now = m[1], bool(m[2])
+        activity.record("deploy", "deploy", "refused", tap.request_id if ok else None, h.who(user_id), "Not allowed")
+        return cards.ack(tap, "Not allowed.")
+    sha, now = tap.request_id, NOW_ACTIONS[tap.action]
     if not DEPLOY_PROJECT:
         record(sha, now, "refused", "button", reason="Telegram deploys are off")
-        return h.answer_ok(cq, "⚠️ Telegram deploys are off")
-    if not is_own_button(msg, data, sha, now, m[3]):
+        return cards.ack(tap, "⚠️ Telegram deploys are off")
+    if not is_own_button(tap, sha, now):
         print(f"deploy callback for {sha[:7]} on a message that isn't a /deploy overview")
         record(sha, now, "refused", "button", reason="not a /deploy overview button")
-        return h.answer_ok(cq, "This message can't deploy. Send /deploy.")
+        return cards.ack(tap, "This message can't deploy. Send /deploy.")
     older = not is_main_head(sha)
     started, result = start_build(sha, now, chat_id, rollback=older or None)
     if started and older:
         result = f"{result}\n⚠️ {sha[:7]} is older than main's head: this rolls back to it."
-    h.answer_callback(cq, result.split("\n")[0])
+    cards.toast(tap, result.split("\n")[0])
     if not started:
         return h.http(200, "ok")  # keep the buttons for a retry
-    # Editing without reply_markup removes the buttons, so the message can't be tapped twice.
-    return h.append_result(chat_id, msg, result, disable_web_page_preview=True)
+    return cards.finish(tap, result)  # the buttons go, so the card can't be tapped twice
 
 
-def is_own_button(msg, data, sha, now, mac):
+def is_own_button(tap, sha, now):
     """The tapped button is one main_reply made: its MAC, its exact label, under an overview for that SHA."""
     key = h.secret("telegram-webhook-secret")
-    if not key or not owner_decision.verify("deploy", key.encode(), {"sha": sha, "now": now, "sig": mac}):
+    if not key or not owner_decision.verify("deploy", key.encode(), {"sha": sha, "now": now, "sig": tap.token}):
         return False
-    labels = tapped_labels(msg, data)
-    text = msg.get("text")
-    return (bool(labels) and all(x == label(sha, now) for x in labels) and isinstance(text, str)
+    text = tap.text
+    return (tap.label_is(label(sha, now)) and text is not None
             and text.startswith(OVERVIEW_TITLE + "\n") and f"\nCommit: {sha}\n" in text)
 
 
