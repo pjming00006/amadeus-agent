@@ -141,7 +141,39 @@ Only these files under `host/lib/chat/` may call the Telegram Bot API directly o
 - `telegram_notices.py`
 - `telegram_reply.py`
 
-Root-tool approval cards still go through the wake bot.
+Root-tool approval cards still go through the wake bot (next section).
+
+## Wake-bot owner cards
+
+Every wake-bot card that asks the owner to tap something goes through one send port,
+`terraform/modules/wake-bot/src/cards.py`. That covers approvals (email, Drive, app, calendar,
+home line, routes, repo), `/sendas`, task confirm/cancel/move cards, task and runtime settings
+cards, and `/deploy` buttons. Delivery is synchronous: no queue and no retry.
+
+- **Model.** A `Card` has a destination (an opaque id the adapter gave), text, a style
+  (`plain`, `titled` or `html`) and rows of `Action`s. An action has a label, kind, action,
+  request id and token (request hash, nonce or signature). Producers never use platform field names.
+- **Port.** `cards.py` exposes send, try_send (never raises, tells a refusal from no answer),
+  reply to a command, edit or clear a sent card, route an approval, parse and authenticate a tap,
+  and answer it (toast, finish with a result line, clear the buttons).
+- **Tap.** A `Tap` has kind, action, request id, token, actor, destination and message.
+  It also has the card's text exactly as shown, the platform's send time, and the labels shown
+  on the tapped action. `markup` says whether the shown text has formatting beyond the title and
+  automatic links. Producers keep their checks on these fields: owner, preview binding, label,
+  expiry, signature.
+- **Telegram adapter.** `telegram_cards.py` renders actions to an inline keyboard
+  (`<kind>:<action>[:<id>[:<token>]]`, at most 64 bytes) and sends, edits and answers taps.
+  It reads the tapped message's entities and buttons. It re-checks the webhook secret against
+  SSM. It runs the owner-only group check for approvals and posts the "moved to your private
+  chat" notice. `handler.py` hands every owner card's tap to its producer as a `Tap`.
+- **A Slack adapter would provide** an authenticated tap: who tapped, in which conversation, the
+  card's text as shown, and the tapped action with its label. It would also provide send,
+  update and button removal, and a check that a channel holds only the owner and the bot.
+
+The host bridge still draws its own buttons (peer mail, PR sync, idle and conversation cards,
+job release). Only their wake-bot label checks use the adapter's `tapped_labels`.
+The host model in `chat/owner_notice.py` is not in the Lambda bundle, so the wake bot has its own
+card model with the same meaning.
 
 ## Telegram feature inventory and Slack v1
 

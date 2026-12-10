@@ -27,6 +27,14 @@ BOT_API = re.compile(
     r"""['"](?:sendMessage|sendDocument|sendPhoto|sendChatAction|editMessage\w+|"""
     r"""getChat\w*|getMe|getFile|pinChatMessage|unpinChatMessage|deleteMessage|answerCallbackQuery)['"]"""
 )
+WAKE_BOT = ROOT / "terraform/modules/wake-bot/src"
+# Wake-bot files that may call the Bot API by method name: the webhook entry, the owner card adapter, and tasks.py's
+# chat lookups (titles, membership, supergroup moves; its cards go through the port).
+WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "tasks.py"}
+# Owner card producers: they use the neutral port (cards.py), never Telegram's card fields or methods.
+WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "task_settings.py",
+                           "tasks.py", "telegram_settings.py"}
+CARD_FIELDS = re.compile(r"inline_keyboard|callback_data|reply_markup|\bentities\b")
 CLIENT_METHODS = {"send", "call", "edit", "edit_text", "edit_buttons", "upload", "download", "typing_while", "_message"}
 
 
@@ -59,6 +67,16 @@ class RepoTidyTest(unittest.TestCase):
                 if path.suffix == ".py" or (shebang.startswith("#!") and "python" in shebang):
                     self.assertEqual(list(telegram_client_uses(source)), [],
                                      "use chat.owner_notice for host chat delivery")
+
+    def test_wake_bot_telegram_calls_stay_in_the_adapter(self):
+        for path in sorted(WAKE_BOT.glob("*.py")):
+            source = path.read_text()
+            with self.subTest(file=path.name):
+                if path.name not in WAKE_BOT_TELEGRAM:
+                    self.assertNotRegex(source, BOT_API, "send owner cards through cards.py")
+                if path.name in WAKE_BOT_CARD_PRODUCERS:
+                    self.assertNotRegex(source, CARD_FIELDS, "card producers use cards.Card and cards.Tap")
+        self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
 
     def test_rejects_client_imports_and_aliases_from_adapters(self):
         for source in (

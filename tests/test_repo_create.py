@@ -202,7 +202,7 @@ class NameTest(Base):
 
 class ProposalTest(Base):
     def test_shown_in_the_owners_group_or_moved_to_the_private_chat(self):
-        import email_approval
+        import telegram_cards
         self.api.groups = {-100: [42], -200: [42, 7]}
         for name, chat in (("notes", -100), ("notes2", -200), ("notes3", -300)):
             r = h.handler({"repo_proposal": {"name": name, "description": "x", "pubkey": pubkey(), "chat": chat}}, None)
@@ -213,7 +213,7 @@ class ProposalTest(Base):
         self.assertNotIn("↪️ Sent here:", sends[0][1])
         for i in (1, 3):
             self.assertEqual(sends[i][1].count("↪️ Sent here: repo approval chat"), 1)
-        self.assertEqual(sends[2][1], email_approval.MOVED_NOTICE)
+        self.assertEqual(sends[2][1], telegram_cards.MOVED_NOTICE)
         self.assertEqual({p["chat_id"] for p in proposals(self.ssm).values()}, {-100, 42})
         self.assertIn("Discarded", self.tap("d")["text"])
 

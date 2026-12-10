@@ -8,12 +8,13 @@ import time
 from botocore.exceptions import ClientError
 
 import activity
+import cards
 from activity_event import valid_trace_id
 from destinations import legacy_task_pin, task_profile_id, task_profile_label, task_profile_name
 import email_approval
 import handler as h
 import task_preferences
-from tgfmt import BUTTON, notice, title_entities
+from tgfmt import BUTTON, notice
 
 PREFIX = "task-settings/"
 TTL = 86400
@@ -109,21 +110,18 @@ def propose(schedule, task, req):
     if not staged_etag:
         raise ValueError("Task settings changed. Ask again for a new confirmation.")
     task_id, nonce = task["id"], proposal["id"]
-    text = preview(task, proposal)
-    sent = h.telegram_answer("sendMessage", chat_id=owner, text=text, disable_web_page_preview=True,
-                             entities=title_entities(text), reply_markup={"inline_keyboard": [[
-                                 {"text": BUTTON["confirm"], "callback_data": f"task:ec:{task_id}:{nonce}"},
-                                 {"text": BUTTON["cancel"], "callback_data": f"task:ex:{task_id}:{nonce}"}]]})
-    if not sent or not sent.get("ok"):
+    sent = cards.try_send(cards.Card(owner, preview(task, proposal), cards.actions(
+        "task", [[("ec", BUTTON["confirm"]), ("ex", BUTTON["cancel"])]], task_id, nonce), cards.TITLED))
+    if not sent.ok:
         # A timeout or server error can leave a delivered card. Restore only after a definite rejection.
-        if sent and sent.get("ok") is False and 400 <= sent.get("error_code", 400) < 500:
+        if sent.refused:
             try:
                 write(task_id, state, staged_etag)
             except ClientError:
                 raise ValueError("Task settings storage is unavailable.") from None
         raise ValueError("Telegram could not post the confirmation card.")
     out = {"ok": True, "id": task_id, "state": "waiting for the owner to confirm in Telegram",
-           "preferences": prefs, "card_id": f"{owner}:{sent.get('result', {}).get('message_id')}"}
+           "preferences": prefs, "card_id": f"{owner}:{sent.message}"}
     if pin_change:
         out["profile"] = new_pin or "default"
         if pin_change["profile_name"]:
@@ -131,18 +129,19 @@ def propose(schedule, task, req):
     return out
 
 
-def decide(cq, verb, task_id, nonce, get_task):
-    user, msg, chat = h.callback_parts(cq)
+def decide(tap, get_task):
+    """Confirm / Cancel on a settings card (tap.action ec / ex, request_id the task, token the proposal nonce)."""
+    user, chat, verb, task_id, nonce = tap.actor, tap.destination, tap.action, tap.request_id, tap.token
     proposal = {}
 
     def finish(outcome, text, reason=None):
         activity.record("task", "edit", outcome, task_id, h.who(user), details={
             "reason": reason, "origin_trace_id": proposal.get("trace_id"),
-            "card_id": f"{chat}:{msg.get('message_id')}"})
+            "card_id": f"{chat}:{tap.message}"})
         if outcome not in ("confirmed", "discarded"):
-            return h.answer_ok(cq, text)
-        h.answer_callback(cq, text)
-        return h.append_result(chat, msg, text)
+            return cards.ack(tap, text)
+        cards.toast(tap, text)
+        return cards.finish(tap, text)
 
     if not email_approval.is_owner(user):
         return finish("refused", "Not allowed.", "not_owner")
@@ -150,14 +149,11 @@ def decide(cq, verb, task_id, nonce, get_task):
         schedule, task = get_task(task_id)
         state, etag = read(schedule, task)
         proposal = state.get("proposal") or {}
-        text = msg.get("text")
+        text = tap.text
         label = BUTTON["confirm" if verb == "ec" else "cancel"]
-        labels = email_approval.tapped_labels(msg, cq.get("data"))
         if (proposal.get("id") != nonce or proposal.get("expires", 0) <= time.time()
-                or str(chat) != proposal.get("chat") or not isinstance(text, str)
-                or not labels or any(item != label for item in labels)
-                or any(item not in title_entities(text) and item.get("type") not in email_approval.AUTO_ENTITIES
-                       for item in msg.get("entities") or [])
+                or chat != proposal.get("chat") or text is None
+                or not tap.label_is(label) or tap.markup == cards.FORMATTED
                 or email_approval.normalize(text) != email_approval.normalize(preview(task, proposal))):
             return finish("refused", "This confirmation is no longer valid.", "invalid_card")
         state.pop("proposal")
