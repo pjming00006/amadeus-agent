@@ -10,6 +10,7 @@ guessing from `git fetch` (one plain command each, no pipes, `&&`/`;` or `$(...)
   jobs with their failed steps, a failed check's summary and annotations (file:line: message)
 - `logs REPO SHA|NUMBER [--job ID] [--lines N]`: the last lines (default 150, at most 500) of the failed jobs' logs
   in the newest CI runs for that commit (a PR number or the full SHA); `--job ID` (from `checks`) for one job
+- `validate-result REPO RUN_ID ATTEMPT HEAD_SHA` reads one validate attempt's jobs and test artifact as JSON.
 - `compare REPO BASE HEAD`: ahead/behind, commits and files between two branches or SHAs
 - `issues REPO [--state open|closed|all] [--label NAME] [--limit N]`: the repo's issues (pull requests left
   out), most recently updated first: number, state, title, labels, author, comment count
@@ -28,7 +29,12 @@ Rules:
 - If it says the credential can't read issues (or that the PR token may lack Issues: Read), tell the owner to
   grant "Issues: Read" on the GitHub App (or the PR token).
 - "Mergeable: unknown" means GitHub is still computing it: run it again a bit later.
-- To see why CI failed: `checks` first (which job and step), then `logs` for the error lines.
+- Use `checks` for job and step names when available. Unreadable check runs or annotations are expected
+  with a fine-grained PAT. It has no Checks permission, so do not ask the owner to add one. For Actions
+  CI, use `logs` for error lines and `validate-result` for the test artifact of a known attempt. Both use
+  Actions: Read.
+- This repo's `validate` workflow runs only on pushes to `main` that pass the path filters and on manual
+  runs (`workflow_dispatch`). It is normal for a PR head to have no Actions runs.
 - At most 10 runs a minute: don't poll in a loop. If it says no credential or no owner is set up, tell the owner
   (README: GitHub PR status). If a repo isn't on its list, or the GitHub App isn't installed on it, tell the
   owner (`make repo-add REPO=OWNER/NAME`, or install the App on it); don't try to work around it.
