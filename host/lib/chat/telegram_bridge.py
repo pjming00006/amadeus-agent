@@ -113,7 +113,7 @@ from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import task_execution, unattended_turn
 from chat.telegram_format import BUTTON, continue_button, notice
-from chat.bridge_controls import Controls
+from chat.bridge_controls import COMMANDS, Controls, command_name  # noqa: F401
 from chat.bridge_workers import DRAIN_SECONDS, MAX_TURNS, TASK_TURNS, Workers, exclusive, lane  # noqa: F401
 from chat.telegram_reply import send_turn_reply
 from chat.text_turn import InboundText
@@ -606,31 +606,6 @@ def save_chat(state, key, chat, *, change=None):
 
 def agent_report(chat, agents, checker=None):
     return chat_selection.agent_report(chat, agents, default_agent(), checker)
-
-
-# Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
-# of them as soon as they arrive (Bridge.command), even while an agent turn runs, so none
-# waits behind one. Anything else starting with "/" gets UNKNOWN at once. Only chat text,
-# "Continue with" taps and scheduled tasks go to the worker. Which commands reach the bridge
-# at all is the Lambda's table (COMMANDS in terraform/modules/wake-bot/src/handler.py).
-#   new     resets the chat now (and picks its agent/account): stops its running turn, drops
-#           its waiting messages
-#   agent   copies the chat state (under the lock, so it's right straight after /new), then
-#           checks logins (seconds) on its own short-lived thread
-#   report  local reads, well under a second: answered inline
-#   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
-#   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
-#   chats   the recent conversations (lib/chat/conversations.py), or switches to one: inline; devchat: lib/chat/dev_chat.py
-#   overview  /overview [on|off]: the pinned overview in the owner's private chat (lib/chat/overview.py), own thread
-# (Their handlers and the conversation buttons: lib/chat/bridge_controls.py.)
-COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
-            "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
-            "chats": "chats", "devchat": "devchat", "mailchat": "mailchat", "overview": "overview"}
-
-
-def command_name(text):
-    """'/Usage@my_bot now' -> 'usage'."""
-    return text.split()[0].split("@")[0].lstrip("/").lower()
 
 
 def fast_reply(text, bridge_note=None, chat=None):

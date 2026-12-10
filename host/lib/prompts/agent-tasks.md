@@ -91,7 +91,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - Sending email, `sudo ra-email` (drafts to anyone off the allowlist wait for the owner): email.md
 - Email the owner forwards or sends to the bot, `~/mail/archive/` and `sudo ra-mail`: mail.md
 - The bot's Google Drive, `sudo ra-drive` (shares and links wait for the owner): drive.md
-- `sudo ra-settings`: view user settings or propose a change for the owner to approve (settings.md).
+- View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
 - The owner's Google Calendar, `sudo ra-calendar` (add, move, delete wait for the owner): calendar.md
 - The owner's apps with secrets, `sudo ra-app`: ra-app.md
 - A new private GitHub repo, `sudo ra-repo`: ra-repo.md
