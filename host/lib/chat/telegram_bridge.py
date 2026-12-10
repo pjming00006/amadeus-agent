@@ -25,8 +25,8 @@ Pinned overview (lib/chat/overview.py): one silent, pinned message in the owner'
 their tap, dev jobs, tasks due), edited on change from the main loop's tick; /overview on|off.
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task queued/finished, the owner
 active), so `agentctl idle-check` can stop the host after task_idle_stop_minutes when a task was the last thing.
-Keep-awake hold: while turns are queued or running the bridge keeps one hold (awake_tick, lib/awake_holds.py), which
-`agentctl idle-check` counts as activity.
+Keep-awake hold: while turns are queued or running the bridge keeps one hold (Workers.awake_tick,
+lib/awake_holds.py), which `agentctl idle-check` counts as activity.
 
 Chat fallback starts a new conversation on another profile after a verified rejection. A quota
 refusal offers a Continue button bound to the stalled turn and the target ID. Context is carried
@@ -102,7 +102,6 @@ from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
-import awake_holds  # same directory
 import host_config  # same directory
 import idle_stop
 import job_routes
@@ -745,19 +744,6 @@ class Bridge(Controls, Workers):
             except Exception as e:  # noqa: BLE001
                 log(f"poll error (retrying in {backoff} s): {e!r}")
                 time.sleep(backoff)
-
-    def awake_tick(self):
-        """Keeps one keep-awake hold (source "bridge", awake_holds) while chat turns, tasks included, are queued or
-        running: refreshed every awake_holds.EVERY s, released once nothing waits. agentctl idle-check counts it."""
-        if not self.keep_awake:
-            return
-        with self.cond:
-            busy = bool(self.pending or self.running)
-        now = time.monotonic()
-        if busy == self.awake_busy and now - self.awake_at < awake_holds.EVERY:
-            return
-        if awake_holds.sync("bridge", {"turns": "chat turns queued or running"} if busy else {}):
-            self.awake_busy, self.awake_at = busy, now
 
     def dispatch(self, m):
         mid, receipt = m["MessageId"], m["ReceiptHandle"]
