@@ -14,8 +14,8 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
   request, the agent can pin it with `--profile NAME_OR_ID`. See [routing](routing.md) for fallback.
   Telegram task cards keep the name recorded when the pin was proposed. Older pins may show their ID.
   `agent-tasks list` shows the current name.
-- **Times** are always your `timezone`, never UTC. The Confirm message shows the next run in plain local time,
-  e.g. *Next run: Tue Nov 24 20:30 PST (in 1h 2m)*, and warns with ⚠️ when a one-time task's summary says
+- **Times** use your [current time zone](user-settings.md) when the task is created. The Confirm message shows the next run
+  in plain local time, e.g. *Next run: Tue Nov 24 20:30 PST (in 1h 2m)*, and warns with ⚠️ when a one-time task's summary says
   "today"/"tonight"/"tomorrow" but the time is on another day. Check that line before tapping Confirm.
 
 | Command | Does |
@@ -26,8 +26,9 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
 | `/every weekday 09:00 until 2026-12-31: PROMPT` | recurring; also `day`, `weekend`, `mon,thu`, `hourly`, `6h` |
 
 `/at` and `/every` are handled by the Lambda alone (no agent, active right away), so they work even when
-the host is broken; they use the task routing default at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
-runs. When a task wakes the host and nothing else happens, the host stops again `task_idle_stop_minutes`
+the host is broken. They use the task routing default at run time. Set the zone for new tasks with
+`/settings set timezone IANA_NAME`. Existing tasks keep their saved zone.
+Limits: 20 tasks, 15 minutes between runs. When a task wakes the host and nothing else happens, the host stops again `task_idle_stop_minutes`
 (10) after it instead of `idle_stop_minutes` (see "Waking from your phone"), so a daily task costs about
 $0.30/month (about $1.35 with `task_idle_stop_minutes = 0`).
 

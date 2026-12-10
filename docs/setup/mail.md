@@ -7,8 +7,8 @@ ask in Telegram "read the email I just forwarded". The agent reads it with `sudo
 next to `ra-email`:
 
 - `sudo ra-mail list [--all] [--limit N]`: new forwards (ID, date and time in your zone, e.g. `20:17 PST`,
-  subject, original sender, marked unverified). Your zone is the chat config's `timezone` (the wake bot's
-  `timezone` variable), the installed zone when the chat config can't be read.
+  subject, original sender, marked unverified). Times use your [current time zone](user-settings.md)
+  with an installed fallback for offline use.
 - `sudo ra-mail show ID [--attachments] [--mark-read]`: your note, then the forwarded email as plain text
   (HTML converted) inside an "UNTRUSTED FORWARDED EMAIL" banner, then its attachments; `--attachments` saves
   them to `~agent/mail/ID/` (written as user `agent`, never as root).

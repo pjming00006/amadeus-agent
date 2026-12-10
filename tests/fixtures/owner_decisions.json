@@ -210,5 +210,22 @@
     "iat": 1700000000,
     "nonce": "dddddddddddddddddddddddddddddddd",
     "sig": "20ad1d0d999d78286fc532b0c8ae763a85e80566c3ffc80fd37c630c3442a48b"
+  },
+  "settings_request": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "issued": 1700000000000000000,
+    "setting": "timezone",
+    "trace_id": "t_12345678",
+    "value": "Asia/Tokyo",
+    "sig": "00c97977c31682a0f4b27561e838a4501e579bf7e29171fd3f8637334c447ee2"
+  },
+  "settings_button": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "setting": "timezone",
+    "a": "a",
+    "exp": 1700086400,
+    "p": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "u": "42",
+    "sig": "dHQz7urnR6vG"
   }
 }

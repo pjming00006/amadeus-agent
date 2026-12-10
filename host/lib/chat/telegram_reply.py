@@ -54,7 +54,7 @@ def route_reply(tb, state, key, msg, turn, agents, *, preserve_route=False, inbo
     if inbound is None and isinstance(reply, dict):
         reply_id = reply.get("message_id")
     sw, note = conversations.switch_for_reply(chat, msg.get("message_id"), reply_id, msg.get("here"), turn.sent,
-                                              agents, tb.TIMEZONE, chat_selection.check_resume,
+                                              agents, tb.timezone_name(), chat_selection.check_resume,
                                               defer_preflight=preserve_route)
     tb.save_state(state)  # a switch, or a bare /new or /here's carried quote this message took
     if sw:

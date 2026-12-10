@@ -40,6 +40,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
     - [Dev jobs (background dev ⇄ review loop)](docs/setup/dev-jobs.md#dev-jobs-background-dev--review-loop)
     - [Dependabot (dependency updates)](docs/setup/dependabot.md#dependabot-dependency-updates)
     - [iOS Shortcut / Siri (optional)](docs/setup/ios-shortcut.md#ios-shortcut--siri-optional)
+  - [User settings](docs/setup/user-settings.md)
   - [Instance switches](docs/architecture/instance-switches.md)
   - [Slack mention pilot](docs/setup/slack-pilot.md)
   - [Main and alt accounts](docs/setup/accounts.md#personal-and-alt-accounts)
