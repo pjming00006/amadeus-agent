@@ -23,6 +23,7 @@ Bridge functions (handle, turn_kind) are reached through self.tb, so tests that 
 import threading
 import time
 
+import awake_holds  # same directory
 import idle_stop
 from chat import chat_album, chat_decisions, mail_turns
 from chat.bridge_controls import record_queued_here
@@ -56,6 +57,19 @@ class Workers:
     def start(self):
         for i in range(MAX_TURNS):
             threading.Thread(target=self.work, name=f"agent-worker-{i + 1}", daemon=True).start()
+
+    def awake_tick(self):
+        """Keeps one keep-awake hold (source "bridge", awake_holds) while chat turns, tasks included, are queued or
+        running: refreshed every awake_holds.EVERY s, released once nothing waits. agentctl idle-check counts it."""
+        if not self.keep_awake:
+            return
+        with self.cond:
+            busy = bool(self.pending or self.running)
+        now = time.monotonic()
+        if busy == self.awake_busy and now - self.awake_at < awake_holds.EVERY:
+            return
+        if awake_holds.sync("bridge", {"turns": "chat turns queued or running"} if busy else {}):
+            self.awake_busy, self.awake_at = busy, now
 
     def enqueue(self, mid, item):
         """Hand a pending item ({"handle", "sent", "body", ...}) to the workers. Call with self.cond held."""

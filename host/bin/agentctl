@@ -271,7 +271,8 @@ EOF
 #   credential, the agent never sees it), /usr/local/bin/ra-gpu (status/start/stop of the GPU model box: root signs
 #   the request the wake-bot Lambda needs), /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
 #   change it; ra_common/turn.py) and /usr/local/bin/ra-routes (job routing rules: the agent may list them and
-#   propose a change; only the owner's signed /routes or Approve tap changes them) as root, and nothing else. Those are
+#   propose a change; only the owner's signed /routes or Approve tap changes them) and /usr/local/bin/ra-idle (the
+#   bridge passes the owner's signed /idle change; ra_common/awake.py) as root, and nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
 # - for exactly those tools, sudo keeps RA_TRACE_ID (env_keep; sudo resets everything else): the
@@ -289,6 +290,9 @@ SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
 ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-github ra-homeline ra-gpu ra-turn ra-routes)
+# Root tools only the host's own services run (never the agent's commands, so not in codex's rule): ra-idle (the
+# chat bridge hands it the owner's signed /idle change). Installed and allowed in sudoers like ROOT_TOOLS.
+SERVICE_TOOLS=(ra-idle)
 # ra-email's, ra-mail's, ra-drive's and ra-calendar's OAuth tokens (separate files), allowlist, rate-limit and seen
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
@@ -331,7 +335,7 @@ EOF
 ensure_sudoers() {
   local t paths=()
   ensure_rootlib
-  for t in "${ROOT_TOOLS[@]}"; do
+  for t in "${ROOT_TOOLS[@]}" "${SERVICE_TOOLS[@]}"; do
     install -m 755 -o root -g root "$RA_ROOT/bin/$t" "/usr/local/bin/$t"
     paths+=("/usr/local/bin/$t")
   done
@@ -350,7 +354,7 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-gpu/ra-turn/ra-routes won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-gpu/ra-turn/ra-routes/ra-idle won't work)"
   fi
 }
 
@@ -1000,7 +1004,7 @@ pending_restart_check() {
 install_tool_links() {
   local tool
   for tool in "$RA_ROOT"/bin/*; do
-    case " agentctl ${ROOT_TOOLS[*]} " in *" ${tool##*/} "*) continue ;; esac
+    case " agentctl ${ROOT_TOOLS[*]} ${SERVICE_TOOLS[*]} " in *" ${tool##*/} "*) continue ;; esac
     case "${tool##*/}" in
       agent-tasks|tg-send)
         if [ "$TELEGRAM_CONFIGURED" = false ]; then
@@ -1309,6 +1313,7 @@ login_mcp_sync() {
 cmd_status() {
   echo "provider: $(provider_name)"
   echo "idle auto-stop: $(idle_minutes) min, $(task_idle_minutes) min after a scheduled task (0 = off)"
+  awake show 2>/dev/null | sed 's/^/  /' || true
   if [ -f "$RESTART_FLAG" ]; then echo "restart pending since $(cat "$RESTART_FLAG")"; fi
   systemctl --no-pager --lines=0 status "$UNIT" || true
   echo "Remote Control account: $(service_account)"
@@ -1392,7 +1397,9 @@ cmd_serve() {
 # provider_last_activity of the main provider and of every chat_fallback provider
 # (all_agents_last_activity), the owner's last activity in the bridge's last-turn marker
 # (Telegram chat or commands, any agent: idle_stop.py owner-at), an open SSM session,
-# a running dev job, a running chat-bridge turn (any chat), and CPU load.
+# a running chat-bridge turn (any chat), CPU load, and any active keep-awake hold (ra_common/awake.py: a dev
+# job running, chat turns queued or running, and whatever flow registers one; capped by awake_hold_max_minutes).
+# New flows register a hold; they never add their own check here (docs/architecture/power.md).
 #
 # Task clock (task_idle_stop_minutes, lib/idle_stop.py): when the bridge's marker says the
 # last turn was a scheduled task and nothing has happened since (no newer agent activity,
@@ -1400,8 +1407,18 @@ cmd_serve() {
 # after the task instead, as long as the owner's last activity is idle_stop_minutes old too.
 # It can only stop earlier than the normal rule, never later, and is off when either is 0.
 
-idle_minutes() { jq -r '.idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
-task_idle_minutes() { jq -r '.task_idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
+# Idle settings and holds: ra_common/awake.py, the one reader (Terraform defaults in $CONFIG, the owner's /idle
+# override in /srv/agent/idle/settings.json). Root's copy of the shared library, as the other inline imports here.
+awake() {
+  python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/remote-agent"); from ra_common import awake; sys.exit(awake.main(sys.argv[1:]))' "$@"
+}
+idle_setting() {
+  local v; v=$(awake get "$1" 2>/dev/null) || v=0
+  [[ "$v" =~ ^[0-9]+$ ]] || v=0
+  echo "$v"
+}
+idle_minutes() { idle_setting idle_stop_minutes; }
+task_idle_minutes() { idle_setting task_idle_stop_minutes; }
 
 idle_stop_event() {
   python3 -I - "$@" <<'PY' || true
@@ -1460,8 +1477,12 @@ cmd_idle_check() {
 
   # Someone is on the box (make shell / login / attach).
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
-  # A dev job is running (it can sit in a long build without writing transcripts).
-  if running_jobs >/dev/null; then last=$now; busy=1; fi
+  # Keep-awake holds (ra_common/awake.py): a running dev job (the jobs worker), chat turns queued or running
+  # (the bridge), any other flow's. Root enforces each hold's until and the awake_hold_max_minutes cap.
+  local holds
+  holds=$(awake holds-check --boot "$boot" 2>/dev/null) || holds=0
+  [[ "${holds%% *}" =~ ^[0-9]+$ ]] || holds=0
+  if [ "${holds%% *}" -gt 0 ]; then last=$now; busy=1; log "kept awake by ${holds#* }"; fi
   # A detached eval can wait on a provider without writing transcripts.
   if systemctl is-active --quiet "$EVAL_UNIT"; then last=$now; busy=1; fi
   # A chat-bridge turn is running, in any chat (a long tool call can go minutes without transcript writes).

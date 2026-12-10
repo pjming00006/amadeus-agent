@@ -37,6 +37,7 @@ MENU = [
     ("homeline", "Browser home line: /homeline on | off | status"),
     ("laptop", "Laptop browser for agents: /laptop on | off | status"),
     ("routes", "Job routing: /routes, /routes set | reset"),
+    ("idle", "Idle stop: /idle stop | task | hold MINUTES, /idle reset"),
 ]
 
 HELP = (
@@ -79,7 +80,8 @@ HELP = (
     "(off by default)\n"
     "/routes  show background routing and profile order\n"
     "/routes set KIND PROFILE | reset KIND  choose where that work starts\n"
-    "/routes set chain PROFILE …|empty | reset chain  set or clear the global order"
+    "/routes set chain PROFILE …|empty | reset chain  set or clear the global order\n"
+    "/idle stop|task|hold MINUTES | reset [stop|task|hold|all]  change when the host stops itself (current values: /host)"
 )
 
 

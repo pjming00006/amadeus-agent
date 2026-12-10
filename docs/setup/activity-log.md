@@ -5,7 +5,7 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 Everything you approve, tap or trigger ends up in one read-only record, so the agent can check what actually
 happened before it tells you: every Telegram button (Send / Discard, Share, Approve, Create, Confirm / Cancel,
 Deploy, Continue / Wait, Bot / Me), the commands that change something (`/wake`, `/sleep`, `/deploy`, `/sendas`,
-`/cancel`, `/at`, `/every`, `/homeline`, `/laptop`; the chat's `/new`, `/stopjob`, `/here`, `/chats <n>` and `/agent`), the
+`/cancel`, `/at`, `/every`, `/homeline`, `/laptop`, `/idle`; the chat's `/new`, `/stopjob`, `/here`, `/chats <n>` and `/agent`), the
 outcome on the host (email sent, share made, event changed, repo cloned, request expired, power-off, forwarded mail
 marked read, labeled, archived or refused, a mail turn queued, a home-line use as the browser reported it), and each
 Telegram deploy's result, including an automatic rollback on the host. A deploy's lines (your `/deploy`, the
