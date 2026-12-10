@@ -69,7 +69,7 @@ Read `report.md` and `results.jsonl` in the same directory, or `run.log` for std
 #### The test set
 
 `scripts/llm-eval/cases.json` (`"version": 1`; change the version when a change makes old results incomparable).
-A fixed clock (Friday 2026-12-04 10:15, America/Los_Angeles) makes expected dates exact. 21 cases:
+A fixed clock (Friday 2026-12-04 10:15, `Etc/GMT+8`) makes expected dates exact. 21 cases:
 
 - email to an allowlisted address (plain send, owner not added as Cc) and to an outside one (`--propose`, reply says
   it waits and who it's From);

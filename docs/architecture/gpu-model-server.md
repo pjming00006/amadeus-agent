@@ -126,7 +126,8 @@ each setup). Overrides go in `/etc/gpu-model/settings.local.env` on the box, whi
   `MAX_MODEL_LEN` (45056; change it together with `context_window` in `host/gateway/models.json`), `FALLBACK_MAX_MODEL_LEN` (28672: the length for the `auto` fallback, see "KV cache
   plan" above).
 - `IDLE_STOP_MINUTES` (10), `DAILY_CAP_HOURS` (4), `STARTUP_GRACE_MINUTES` (10) and
-  `LOAD_MAX_MINUTES` (30) control self-shutdown. `CAP_TIMEZONE` sets the benchmark report's time zone.
+  `LOAD_MAX_MINUTES` (30) control self-shutdown. Set `CAP_TIMEZONE` in
+  `/etc/gpu-model/settings.local.env` on the GPU box to use a local time zone in benchmark reports.
 - `NVIDIA_DRIVER_BRANCH` (`580-server-open`), `NVIDIA_DRIVER_MIN_MAJOR` (580).
 
 The defaults fit the L4 with the numbers from the first live start: 32,768 tokens with a 16-bit cache needed

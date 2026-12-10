@@ -97,7 +97,7 @@ def dev_entry(test):
     (tmp / "jobs_dir").mkdir()
     runner = dev_jobs.Runner(job, None, None)
     test.addCleanup(runner.logf.close)
-    runner.base_dev_rules = "rules"
+    runner.dev_rules = "rules"
     calls = []
 
     def provider(agent, account, session, extra, root):

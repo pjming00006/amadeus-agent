@@ -329,7 +329,7 @@ flowchart LR
   run -->|"schedule, next run"| list["agent-tasks list<br/>(Lambda; else tasks-seen.json)"]
   run -->|"≤1/task/h, ≤5/24 h"| mail["sudo ra-email → owner"]
   run --> st["task-alerts.json<br/>failures (emailed / suppressed)"]
-  timer["remote-agent-task-report.timer<br/>Mon 08:00 America/Los_Angeles, Persistent"] --> rep["lib/tracing/task_report.py"]
+  timer["remote-agent-task-report.timer<br/>Mon 08:00 local, Persistent"] --> rep["lib/tracing/task_report.py"]
   list --> rep
   tr["traces/turns/*.jsonl<br/>entry scheduled"] --> rep
   st --> rep
@@ -358,7 +358,8 @@ flowchart LR
   Lambda's `tasks.py` lives in a different zip (the host bundle is `host/` only), so the host can't import it;
   `tests/test_task_report.py` checks both give the same next run.
 - **Weekly report** (`lib/tracing/task_report.py`, `systemd/remote-agent-task-report.{service,timer}`, agent user):
-  Mondays 08:00 America/Los_Angeles, `Persistent=true`; right after a boot it first waits until 10 minutes of
+  Mondays at 08:00 in the owner's time zone, `Persistent=true`. Host install renders the zone into the timer.
+  Right after a boot the report waits until 10 minutes of
   uptime so tasks queued while the host was off run before it counts. Week = last Monday 00:00 to Sunday 24:00
   in the owner's time zone. Expected runs per task: firings between `active_since` (the Lambda's
   `LastModificationDate` of an enabled schedule, i.e. the Confirm tap, else creation; without it, the first

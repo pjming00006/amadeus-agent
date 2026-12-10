@@ -22,7 +22,7 @@ Telegram.
   sudo ra-calendar --setup             one-time OAuth setup with the owner's own Google account (SSM shell)
   ra-calendar --approval < TOKEN       apply a signed Telegram approval (the chat bridge runs this)
 
-WHEN is local time (America/Los_Angeles): "YYYY-MM-DD HH:MM", "YYYY-MM-DD" (a whole day), "today" or
+WHEN is in the owner's local time zone: "YYYY-MM-DD HH:MM", "YYYY-MM-DD" (a whole day), "today" or
 "tomorrow"; no Z or offset. Output shows local times only. --calendar is an ID from `calendars` (default:
 primary, the account's own calendar). --to with a date means the end of that day.
 
@@ -136,7 +136,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, google, history, signed  # noqa: E402
+from ra_common import activity, approval, files, google, history, owner_tz, signed  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import block_lines, hidden_char, one_line, untrusted_block  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_reason, trace_write  # noqa: E402
@@ -153,7 +153,6 @@ CLIENT_FILES = ("gmail.json", "gmail-modify.json", "drive.json")  # ra-email's c
 API = "https://www.googleapis.com/calendar/v3"
 ENV_FILE = "/etc/remote-agent/env"    # AWS_REGION, RA_NAME (written by cloud-init)
 AGENT_USER = "agent"
-TZ_NAME = "America/Los_Angeles"       # the owner's zone (the chat config's "timezone"); output never shows UTC
 
 MAX_JSON = 8 * 1024 * 1024            # bytes read from one API response
 MAX_LIST = 1000                       # events agenda/find print at most
@@ -187,7 +186,7 @@ def path(name):
 
 
 def zone():
-    return zoneinfo.ZoneInfo(TZ_NAME)
+    return owner_tz.zone(owner_tz.installed())
 
 
 # ---- files ---------------------------------------------------------------------------------------
@@ -288,8 +287,8 @@ def parse_when(text, what):
     return ("date", day) if at is None else ("time", at)
 
 
-def day_start(d):
-    return datetime.datetime(d.year, d.month, d.day, tzinfo=zone())
+def day_start(d, local_zone=None):
+    return datetime.datetime(d.year, d.month, d.day, tzinfo=local_zone if local_zone is not None else zone())
 
 
 def window(frm, to, default_days, max_days, back_days=0):
@@ -315,19 +314,20 @@ def gtime(kind, v):
     """Google's start/end object for local input."""
     if kind == "date":
         return {"date": v.isoformat()}
-    return {"dateTime": v.replace(tzinfo=None).isoformat(timespec="seconds"), "timeZone": TZ_NAME}
+    return {"dateTime": v.replace(tzinfo=None).isoformat(timespec="seconds"), "timeZone": owner_tz.installed()}
 
 
-def parse_gtime(g, what="time"):
+def parse_gtime(g, what="time", *, local_zone=None):
     """(aware datetime in the owner's zone, all_day) for an event's start/end object."""
     g = g if isinstance(g, dict) else {}
+    local_zone = local_zone if local_zone is not None else zone()
     try:
         if isinstance(g.get("date"), str):
-            return day_start(datetime.date.fromisoformat(g["date"])), True
+            return day_start(datetime.date.fromisoformat(g["date"]), local_zone), True
         dt = datetime.datetime.fromisoformat(str(g.get("dateTime")))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=zoneinfo.ZoneInfo(g.get("timeZone") or TZ_NAME))
-        return dt.astimezone(zone()), False
+            dt = dt.replace(tzinfo=zoneinfo.ZoneInfo(g["timeZone"]) if g.get("timeZone") else local_zone)
+        return dt.astimezone(local_zone), False
     except (ValueError, TypeError, zoneinfo.ZoneInfoNotFoundError):
         raise Failed(f"the event's {what} isn't a time Google normally sends") from None
 
@@ -543,7 +543,7 @@ class Calendar:
             page = self.call("GET", events_url(cid) + "?" + qs(
                 fields=LIST_FIELDS, timeMin=rfc3339(start), timeMax=rfc3339(end), singleEvents="true",
                 orderBy="startTime", q=query, maxResults=min(250, max(1, limit - len(out))), pageToken=token,
-                timeZone=TZ_NAME))
+                timeZone=owner_tz.installed()))
             out += [e for e in page.get("items") or [] if isinstance(e, dict) and isinstance(e.get("id"), str)]
             token = page.get("nextPageToken")
             if not token:
@@ -551,7 +551,7 @@ class Calendar:
         return out[:limit], bool(token)
 
     def event(self, cid, eid):
-        return self.call("GET", events_url(cid, eid) + "?" + qs(fields=EVENT_FIELDS, timeZone=TZ_NAME))
+        return self.call("GET", events_url(cid, eid) + "?" + qs(fields=EVENT_FIELDS, timeZone=owner_tz.installed()))
 
 
 def check_calendar(cid):
@@ -636,7 +636,7 @@ def cmd_agenda(cal, frm=None, to=None, cid="primary", limit=250):
     cid = check_calendar(cid)
     start, end = window(frm, to, 7, MAX_WINDOW_DAYS)
     events, more = cal.events(cid, start, end, limit)
-    lines = [f"Agenda of {cid}, {window_text(start, end)} (times {TZ_NAME}): {len(events)} event(s)"]
+    lines = [f"Agenda of {cid}, {window_text(start, end)} (times {owner_tz.installed()}): {len(events)} event(s)"]
     if events:
         lines += untrusted(by_day(events))
     if more:
@@ -651,7 +651,7 @@ def cmd_find(cal, query, frm=None, to=None, cid="primary", limit=50):
     cid = check_calendar(cid)
     start, end = window(frm, to, 365, MAX_WINDOW_DAYS + 90, back_days=0 if frm else 90)
     events, more = cal.events(cid, start, end, limit, query)
-    lines = [f"{len(events)} event(s) matching {query!r} in {cid}, {window_text(start, end)} (times {TZ_NAME})"]
+    lines = [f"{len(events)} event(s) matching {query!r} in {cid}, {window_text(start, end)} (times {owner_tz.installed()})"]
     if events:
         lines += untrusted(by_day(events))
     if more:
@@ -739,7 +739,7 @@ def cmd_free(cal, frm, to, cids=None, min_minutes=30, hours="8-20"):
         day += datetime.timedelta(days=1)
     gaps = [(s, e) for s, e in gaps if e - s >= datetime.timedelta(minutes=min_minutes)]
     lines = [f"Free in {', '.join(dict.fromkeys(cids))}, {window_text(start, end)} (between {h0:02d}:00 and "
-             f"{h1:02d}:00, at least {min_minutes} min; times {TZ_NAME}): {len(gaps)} gap(s)"]
+             f"{h1:02d}:00, at least {min_minutes} min; times {owner_tz.installed()}): {len(gaps)} gap(s)"]
     current = None
     for s, e in gaps:
         if s.date() != current:
@@ -787,7 +787,7 @@ def request_fields(meta):
     """What the log keeps about a request for --history: action, calendar, event id, title, time (local)."""
     title = (meta.get("body") or {}).get("summary") or (meta.get("event") or {}).get("summary") or "(no title)"
     try:
-        when = when_of(meta["body"] if meta.get("action") != "delete" else meta["event"])
+        when = when_of(meta["body"] if meta.get("action") != "delete" else meta["event"], preview_zone(meta))
     except (KeyError, TypeError, ValueError, Refused):
         when = ""
     return {"action": meta.get("action"), "calendar": meta.get("calendar"),
@@ -808,10 +808,10 @@ def pending_requests():
     return sorted(out, key=lambda m: m.get("created", 0))
 
 
-def when_of(times):
+def when_of(times, local_zone):
     """span() for a request's frozen {"start", "end"} (Google objects)."""
-    start, all_day = parse_gtime(times["start"])
-    end, _ = parse_gtime(times["end"])
+    start, all_day = parse_gtime(times["start"], local_zone=local_zone)
+    end, _ = parse_gtime(times["end"], local_zone=local_zone)
     return span(start, end, all_day)
 
 
@@ -819,14 +819,20 @@ VERB = {"add": "ADD a new event", "move": "MOVE an event", "delete": "DELETE (ca
 DONE = {"add": "✅ Event added", "move": "✅ Event moved", "delete": "✅ Event deleted"}
 
 
+def preview_zone(meta):
+    # Requests created before the zone was saved always used the legacy default.
+    return owner_tz.zone(meta.get("preview_timezone", owner_tz.DEFAULT_TZ))
+
+
 def render_preview(meta, h):
     """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
+    tz = preview_zone(meta)
     lines = [f"📅 Approve this calendar change? (request {meta['id']})",
              f"Action: {VERB[meta['action']]}",
              f"Calendar: {meta['calendar']}" + (f" ({meta['account']})" if meta.get("account") else "")]
     if meta["action"] == "add":
         b = meta["body"]
-        lines += [f"Title: {clean(b['summary'], MAX_TITLE)}", f"When: {when_of(b)}"]
+        lines += [f"Title: {clean(b['summary'], MAX_TITLE)}", f"When: {when_of(b, tz)}"]
         if b.get("location"):
             lines.append(f"Where: {clean(b['location'], MAX_LOCATION)}")
         if b.get("description"):
@@ -838,13 +844,13 @@ def render_preview(meta, h):
         if ev.get("location"):
             lines.append(f"Where: {clean(ev['location'], MAX_LOCATION)}")
         if meta["action"] == "move":
-            lines += [f"Now: {when_of(ev)}", f"New time: {when_of(meta['body'])}"]
+            lines += [f"Now: {when_of(ev, tz)}", f"New time: {when_of(meta['body'], tz)}"]
         else:
-            lines.append(f"When: {when_of(ev)}")
+            lines.append(f"When: {when_of(ev, tz)}")
             if ev.get("recurring"):
                 lines.append("⚠ Only this occurrence of a recurring event.")
     lines += ["Guests: none; Google emails nobody.",
-              f"Expires: {moment(datetime.datetime.fromtimestamp(meta['expires'], zone()))}  ·  hash {h}",
+              f"Expires: {moment(datetime.datetime.fromtimestamp(meta['expires'], tz))}  ·  hash {h}",
               "Nothing changes in your calendar until you tap Approve."]
     text = "\n".join(lines)
     if len(text.encode("utf-16-le")) // 2 > PREVIEW_LIMIT:
@@ -930,7 +936,7 @@ def propose(cfg, action, cid, body=None, event=None):
                 break
         meta = {"v": 1, "id": rid, "created": now, "expires": now + REQUEST_TTL, "action": action,
                 "calendar": cid, "account": cfg.get("account") if cid == "primary" else None,
-                "event": event, "body": body}
+                "event": event, "body": body, "preview_timezone": owner_tz.installed()}
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
@@ -953,10 +959,11 @@ def propose(cfg, action, cid, body=None, event=None):
         raise kind(f"couldn't show the request to the owner ({e}); nothing proposed or changed") from None
     what = {"add": "add", "move": "move", "delete": "delete"}[action]
     label = clean((body or {}).get("summary") or (event or {}).get("summary") or "(no title)", 100)
-    when = when_of(body if action != "delete" else event)
+    tz = preview_zone(meta)
+    when = when_of(body if action != "delete" else event, tz)
     text = (f"NOT {ACTION_DONE[action]} yet: request {rid} to {what} \"{label}\" ({when}) is waiting for the "
             f"owner's approval in Telegram (Approve / Discard; expires "
-            f"{moment(datetime.datetime.fromtimestamp(meta['expires'], zone()))}). Tell the owner to check Telegram; "
+            f"{moment(datetime.datetime.fromtimestamp(meta['expires'], tz))}). Tell the owner to check Telegram; "
             "you can't approve it yourself.")
     trace(outcome="pending_approval", request_id=rid)
     return text, {"request": rid, "hash": h, "calendar": cid, "action": action}
@@ -1078,10 +1085,11 @@ def apply_approval(token, now=None, cfg=None):
     outcome("changed", request=rid, action=action, calendar=meta["calendar"], event_id=out.get("id") or
             (meta.get("event") or {}).get("id"))
     lines = [DONE[action], f"Request: {rid}", f"Event: {title}"]
+    tz = preview_zone(meta)
     if action == "delete":
-        lines.append(f"Was: {when_of(meta['event'])}")
+        lines.append(f"Was: {when_of(meta['event'], tz)}")
     else:
-        lines.append(f"When: {when_of(meta['body'])}")
+        lines.append(f"When: {when_of(meta['body'], tz)}")
     if out.get("htmlLink"):
         lines.append(f"Link: {clean(out['htmlLink'], 500)}")
     return "\n".join(lines)
@@ -1148,8 +1156,9 @@ def cmd_list_pending():
     for m in reqs:
         title = (m.get("body") or {}).get("summary") or (m.get("event") or {}).get("summary") or "(no title)"
         times = m["body"] if m["action"] != "delete" else m["event"]
-        lines.append(f"{m['id']}  {m['action']} \"{clean(title, 80)}\" ({when_of(times)}) in {m['calendar']}  "
-                     f"expires {moment(datetime.datetime.fromtimestamp(m['expires'], zone()))}")
+        tz = preview_zone(m)
+        lines.append(f"{m['id']}  {m['action']} \"{clean(title, 80)}\" ({when_of(times, tz)}) in {m['calendar']}  "
+                     f"expires {moment(datetime.datetime.fromtimestamp(m['expires'], tz))}")
     return "\n".join(lines), {"count": len(reqs)}
 
 
@@ -1291,7 +1300,7 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
 def parser():
     p = argparse.ArgumentParser(prog="ra-calendar", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog=f"WHEN: YYYY-MM-DD HH:MM or YYYY-MM-DD (or today, tomorrow), {TZ_NAME}.")
+                                epilog=f"WHEN: YYYY-MM-DD HH:MM or YYYY-MM-DD (or today, tomorrow), {owner_tz.installed()}.")
     top = p.add_mutually_exclusive_group()
     top.add_argument("--setup", action="store_true", help="one-time OAuth setup (owner, interactive)")
     top.add_argument("--list-pending", action="store_true", help="requests waiting for the owner")

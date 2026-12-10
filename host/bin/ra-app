@@ -540,9 +540,9 @@ def validate_manifest(m, name):
     for var, spec in env.items():
         if (not ENV_NAME.fullmatch(var) or var in RESERVED_ENV or var.startswith(RESERVED_ENV_PREFIXES)):
             raise ManifestError(f"env {var!r}: not an allowed variable name")
-        check_keys(spec, ("secret", "secret_file", "data", "value"), (), f"env {var}")
+        check_keys(spec, ("secret", "secret_file", "data", "value", "owner_timezone"), (), f"env {var}")
         if len(spec) != 1:
-            raise ManifestError(f"env {var}: exactly one of secret, secret_file, data, value")
+            raise ManifestError(f"env {var}: exactly one of secret, secret_file, data, value, owner_timezone")
         (kind, val), = spec.items()
         if kind in ("secret", "secret_file"):
             secret_ref(val, f"env {var}")
@@ -550,6 +550,9 @@ def validate_manifest(m, name):
                 raise ManifestError(f"env {var}: a JSON secret can't be an env value (use secret_file)")
         elif kind == "data":
             check_rel_path(val, f"env {var} data", allow_empty=True)
+        elif kind == "owner_timezone":
+            if val is not True:
+                raise ManifestError(f"env {var}: owner_timezone must be true")
         elif not isinstance(val, str) or len(val) > 500 or any(hidden_char(c) for c in val):
             raise ManifestError(f"env {var}: value must be a plain one-line string")
         out["env"][var] = {kind: val}
@@ -1573,6 +1576,8 @@ def app_env(m, run, secret_bytes, python):
             env[var] = os.path.join(run, "secrets", val)
         elif kind == "data":
             env[var] = os.path.join(data_dir(m["app"]), val) if val else data_dir(m["app"])
+        elif kind == "owner_timezone":
+            env[var] = owner_tz.installed()
         else:
             env[var] = val
     return env

@@ -273,13 +273,13 @@ class ReportTest(unittest.TestCase):
 class TimerUnitTest(unittest.TestCase):
     def test_timer_and_agentctl_install(self):
         timer = (support.ROOT / "host/systemd/remote-agent-task-report.timer").read_text()
-        self.assertIn("OnCalendar=Mon *-*-* 08:00:00 America/Los_Angeles", timer)
+        self.assertIn("OnCalendar=Mon *-*-* 08:00:00 @OWNER_TIMEZONE@", timer)
         self.assertIn("Persistent=true", timer)
         service = (support.ROOT / "host/systemd/remote-agent-task-report.service").read_text()
         self.assertIn("User=@AGENT_USER@", service)
         self.assertIn("lib/tracing/task_report.py", service)
         agentctl = (support.ROOT / "host/bin/agentctl").read_text()
-        self.assertIn("systemctl enable --now remote-agent-task-report.timer", agentctl)
+        self.assertIn("systemctl enable remote-agent-task-report.timer", agentctl)
 
 
 if __name__ == "__main__":

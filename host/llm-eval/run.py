@@ -153,8 +153,7 @@ def self_hosted(a):
 def gateway_usage(trace_ids, base=None, days=None):
     """model_call events of these trace ids -> {trace_id: {calls, input_tokens, output_tokens, cost_usd, errors}}."""
     base = pathlib.Path(base or tracing.base_dir()) / "models"
-    tz = zoneinfo.ZoneInfo(tracing.TZ)
-    today = datetime.datetime.now(tz).date()
+    today = tracing.now().date()
     days = days or [today - datetime.timedelta(days=1), today]
     want, out = set(trace_ids), {}
     for day in days:
@@ -606,12 +605,13 @@ def cmd_run(args, run_dir=None, *, allow_gpu_wake=True):
 
 def run_coding_case(a, case, run_dir, runtime, minutes, run_turn=coding.run_turn, run_tests=subprocess.run):
     """One coding turn: a fresh jailed sandbox with the repo before the PR, the dev turn, then the PR's tests."""
-    tz = zoneinfo.ZoneInfo(tracing.TZ)
+    timezone = host_config.owner_tz.installed()
+    now = datetime.datetime.now(host_config.zone(timezone))
     root = run_dir / "sandbox" / a.dirname / case["id"]
     base = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"], "calls": [], "reply": "",
             "checks": [], "wall_ms": 0}
     venv = coding.venv_dir()
-    box = coding.CodingSandbox(root, a, case, datetime.datetime.now(tz), tracing.TZ, runtime, CLAUDE_DIR,
+    box = coding.CodingSandbox(root, a, case, now, timezone, runtime, CLAUDE_DIR,
                                repo=coding.REPO, venv=venv, minutes=minutes).build()
     problems = coding.leaks(coding.REPO, case, box.copy, runtime)
     if problems:

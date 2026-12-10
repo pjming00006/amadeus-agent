@@ -7,10 +7,14 @@
 """
 
 import importlib.util
+import io
 import json
 import pathlib
+import runpy
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 import support
@@ -31,6 +35,30 @@ def load_script():
 
 
 class ProfileTest(unittest.TestCase):
+    def test_owner_name_memory_by_provider(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {"RA_MEMORY_DIR": d}), \
+                mock.patch.object(prompt_profile.host_config, "settings", return_value={}):
+            pathlib.Path(d, "MEMORY.md").write_text("- [Agent name](agent-name-example.md) — Example\n")
+            for agent in ("codex", "deepseek"):
+                self.assertIn("agent-name-example.md", tb.instructions(agent))
+            local = tb.instructions("local")
+            self.assertIn(f"{d}/MEMORY.md", local)
+            self.assertIn("Read the agent-name entry", local)
+            self.assertNotIn("agent-name-example.md", local)
+            self.assertTrue(agent_memory.native_memory("claude"))
+            self.assertIn("recorded in agent memory", tb.instructions("claude"))
+            self.assertEqual(agent_memory.memory_section("claude"), "")
+            for agent in ("codex", "deepseek", "local"):
+                script = str(ROOT / "host/lib/agent_memory.py")
+                with (mock.patch("sys.argv", [script, "instructions", agent]),
+                      mock.patch("sys.path", sys.path.copy()),
+                      redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exited):
+                    runpy.run_path(script, run_name="__main__")
+                self.assertEqual(exited.exception.code, 0)
+                memory = output.getvalue()
+                self.assertIn(f"{d}/MEMORY.md", memory)
+                self.assertEqual("agent-name-example.md" in memory, agent != "local")
+
     def test_declared_and_overridden(self):
         self.assertEqual(prompt_profile.profile("local", {}), "lean")
         self.assertEqual(prompt_profile.profile("claude", {}), "full")

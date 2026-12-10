@@ -136,6 +136,10 @@ refresh_config() {
   chmod 644 "$CONFIG"
 }
 
+refresh_owner_timezone() {
+  OWNER_TIMEZONE=$(python3 -I "$RA_ROOT/lib/host_config.py" install-owner-timezone)
+}
+
 provider_name() {
   local p
   p=$(jq -r '.provider // empty' "$CONFIG" 2>/dev/null)
@@ -543,12 +547,18 @@ cmd_mcp() {
 
 install_unit() {
   local u tz=${MEMORY_TIMEZONE:+ $MEMORY_TIMEZONE}
+  # Compare with the installed unit because update has already swapped the bundle.
+  local provider_sha
+  provider_sha=$(sha256sum <"$RA_ROOT/providers/$(provider_name)/provider.sh") || return 1
+  if [ "${MEMORY_CONFIGURED:-false}" = false ] && [ -n "${OWNER_TIMEZONE:-}" ]; then
+    tz=" $OWNER_TIMEZONE"
+  fi
   local units=("$UNIT" "${IDLE_UNITS[@]}" "$CHANNEL_CHECK_UNIT" "$JOBS_UNIT" "$EVAL_UNIT" "$EVAL_PATH")
   [ "$MEMORY_BACKUP" = false ] || units+=("${BACKUP_UNITS[@]}")
   [ "$TELEGRAM_CONFIGURED" = false ] || units+=("$CHAT_UNIT")
   [ "$SLACK_SWITCH" = false ] || units+=("$SLACK_UNIT")
   for u in "${units[@]}"; do
-    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g; s#@MEMORY_TIMEZONE@#$tz#g" \
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g; s#@MEMORY_TIMEZONE@#$tz#g; s#@PROVIDER_SHA@#${provider_sha%% *}#g" \
       "$RA_ROOT/systemd/$u" >"$SYSTEMD_DIR/$u"
   done
   systemctl daemon-reload
@@ -599,6 +609,7 @@ load_channel_switches() {
   MEMORY_BACKUP=$(jq -r '.memory.backup' <<<"$policy")
   MEMORY_REPO=$(jq -r '.memory.repo // empty' <<<"$policy")
   MEMORY_BACKUP_SUBDIR=$(jq -r '.memory_backup_subdir // empty' <<<"$policy")
+  LEGACY_MEMORY_BACKUP_PATH=$(jq -r '.legacy_memory_backup_path // empty' <<<"$policy")
   MEMORY_TIMEZONE=$(jq -r '.memory.timezone // empty' <<<"$policy")
 }
 
@@ -707,14 +718,16 @@ install_mail_archive_timer() {
   systemctl enable --now remote-agent-mail-archive.timer >/dev/null
 }
 
-# Mondays 08:00 America/Los_Angeles, Persistent (a missed run happens at the next boot).
+# Mondays 08:00 in the installed owner zone. A missed run happens at the next boot.
 install_report_timer() {
   local u
   for u in "${REPORT_UNITS[@]}"; do
-    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g" "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@OWNER_TIMEZONE@#$OWNER_TIMEZONE#g" \
+      "$RA_ROOT/systemd/$u" >"$SYSTEMD_DIR/$u"
   done
   systemctl daemon-reload
-  systemctl enable --now remote-agent-task-report.timer >/dev/null
+  systemctl enable remote-agent-task-report.timer >/dev/null
+  systemctl restart remote-agent-task-report.timer
 }
 
 # The browser's home line (docs/MCP.md "Home line"): a page a site blocked may be retried once through the
@@ -944,7 +957,7 @@ refresh_work_accounts() {
   done
 }
 
-fingerprint() { { hostname; cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null; } | sha256sum; }
+fingerprint() { { hostname; cat "$CONFIG" "$SYSTEMD_DIR/$UNIT" 2>/dev/null; } | sha256sum; }
 
 # Epoch seconds of a provider's last activity over all its accounts with a dir (0 if unknown).
 provider_activity() {
@@ -1036,6 +1049,7 @@ cmd_install() {
   # python3-jwt + python3-cryptography: dev jobs sign GitHub App JWTs (lib/devjobs/dev_jobs.py).
   dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
     apt_get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
+  refresh_owner_timezone || return 1
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   local packages=(make python3-venv)
   if [ "${MEMORY_BACKUP:-true}" = true ]; then packages+=(rsync); fi
@@ -1658,10 +1672,9 @@ cmd_clone() {
 }
 
 # The pre-push guard (lib/git-hooks/pre-push: refuses pushes to main/master, so code goes on agent/* branches
-# and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh
-# (which holds the list of other exempt repos that push their main on purpose).
+# and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh.
 install_pre_push() {
-  local repo=$1 dest=$2 name=${1#*/} mode='' vault_repo=${VAULT_REPO:-}
+  local repo=$1 dest=$2 mode='' vault_repo=${VAULT_REPO:-}
   if [ "${repo,,}" = "${vault_repo,,}" ]; then
     mode=disabled
     if [ "${VAULT_ENABLED:-false}" = true ] && [ "$dest" = "$VAULT_PATH" ]; then
@@ -1670,9 +1683,11 @@ install_pre_push() {
   elif [ "${MEMORY_CONFIGURED:-false}" = true ]; then
     if [ "${repo,,}" = "${MEMORY_REPO,,}" ] && [ "$dest" = "$AGENT_HOME/${MEMORY_BACKUP_SUBDIR:-}" ]; then
       mode=memory
-    elif [ "${name,,}" = remote-agent-memory ]; then
+    elif [ "$dest" = "${LEGACY_MEMORY_BACKUP_PATH:-}" ]; then
       mode=guarded
     fi
+  elif [ "$dest" = "${LEGACY_MEMORY_BACKUP_PATH:-}" ]; then
+    mode=memory
   fi
   if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/git-hooks/install-pre-push.sh" "$dest" "$repo" "$mode" </dev/null; then
     log "warning: pre-push guard not installed in $dest"

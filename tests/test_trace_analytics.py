@@ -393,6 +393,19 @@ class DbtModelsTest(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
 class DbtMissingDirsTest(unittest.TestCase):
+    def test_configured_zone_decides_metric_date(self):
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base}), \
+                mock.patch.object(ta.owner_tz, "installed", return_value="Asia/Tokyo"):
+            turns = pathlib.Path(base) / "turns"
+            turns.mkdir()
+            event = {"v": 1, "type": "turn", "ts": "2026-12-10T20:00:00+00:00", "entry": "telegram",
+                     "trace_id": "t_00000000000000a1", "provider": "codex", "outcome": "ok"}
+            (turns / "2026-12-10.jsonl").write_text(json.dumps(event) + "\n")
+            ok, _, tail = ta.build()
+            self.assertTrue(ok, tail)
+            self.assertEqual(query(base, "select metric_date from marts.mart_daily_agent_metrics"),
+                             [{"metric_date": "2026-12-11"}])
+
     def test_missing_tools_and_actions_dirs(self):
         with tempfile.TemporaryDirectory() as d:
             write_fixture(d, skip=("tools", "actions"))

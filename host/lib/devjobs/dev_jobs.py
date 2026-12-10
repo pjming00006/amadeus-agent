@@ -307,12 +307,11 @@ def remove_checkouts(job, note=log):
 # both agents to read.
 DEV_RULES_FILE = RA_ROOT / "lib/prompts/dev-job-rules.md"
 REVIEW_RULES_FILE = RA_ROOT / "lib/prompts/review-rules.md"
-# Prompts of the sync steps (lib/devjobs/dev_job_sync.py): the sync turn, the fix turns after a failed repo check (after
-# a sync turn; after a dev or fix turn) and the review of a merge resolution; and the re-ask for a review turn that
-# ended without its verdict.
+# Prompts for sync, check fixes, and reviews, including the re-ask when the reviewer gives no verdict.
 PROMPT_FILES = {"sync": RA_ROOT / "lib/prompts/dev-job-sync.md", "check_fix": RA_ROOT / "lib/prompts/dev-job-check-fix.md",
                 "turn_check_fix": RA_ROOT / "lib/prompts/dev-job-turn-check-fix.md",
-                "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md"}
+                "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md",
+                "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md"}
 
 
 def load_rules(path, **values):
@@ -442,7 +441,9 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
-        extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
+        # A dev turn can write the shared index. Keep its contents out of the reviewer's instructions.
+        instructions = rules if readonly else self.with_dev_memory(rules)
+        extra = dict(RA_INSTRUCTIONS=instructions, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
                      RA_READONLY="1" if accounts.read_only(readonly) else "", RA_REPLY_TEXTS="1" if readonly else "",
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
@@ -520,8 +521,7 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
         self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
                   ("Continues", continues_label(cont) if cont else None))
 
-        self.base_dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
-        self.dev_rules = self.base_dev_rules if self.route_pending else self.with_dev_memory(self.base_dev_rules)
+        self.dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
         if cont:
             return self.begin_continuation(pr)
         self.phase = ("dev", 0)
@@ -620,9 +620,6 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
 
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
-
-    def review_rules(self, base_ref):
-        return load_rules(REVIEW_RULES_FILE, branch=self.branch, repo=self.gh_repo(), base_ref=base_ref)
 
     def defer_for_pr(self, holder, *, saved_head=None):
         """Publish the branch, returning the continuation ID and the lease the PR keeps."""

@@ -49,9 +49,8 @@ handling outcome or the `/new` that dropped it. The provider's result is in the 
 run trace. A mail archive action with a queued turn records `meta.turn_id`, which matches the mail turn's
 `task_id`. These links contain IDs only.
 
-**Files.** One file per day, named by the America/Los_Angeles date (a root tool that already looked up the
-owner's zone, `ra_common.owner_tz`, uses that one); `ts` is local time in that zone with its
-offset, to the millisecond. All of them are on the persistent EBS volume, created by `agentctl install`:
+**Files.** One file per day, named by the owner's local date. The `ts` field records local time
+with its offset, to the millisecond. All of them are on the persistent EBS volume, created by `agentctl install`:
 
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
@@ -363,7 +362,8 @@ flowchart LR
 - **Staging** (`staging.*`): `read_json(…, union_by_name = true)` with an explicit column list per directory
   (`macros/read_traces.sql`), so a key no event has yet is NULL and a new one is ignored; malformed lines
   are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
-  `event_date` is the local (America/Los_Angeles) date from `ts`. `stg_turns` keeps the reported input
+  `event_date` is the date from `ts` in the configured `owner_timezone` dbt variable. `stg_turns`
+  keeps the reported input
   alongside the CLI's input after removing known cache reads. `stg_model_calls` keeps one row per
   gateway call from `models/`, including refusals and calls whose trace ID is missing or unmatched.
   Gateway egress actions remain in the raw files. `stg_actions` is `actions/` plus the

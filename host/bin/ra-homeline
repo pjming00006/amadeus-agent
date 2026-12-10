@@ -66,7 +66,6 @@ import subprocess
 import sys
 import time
 import urllib.parse
-import zoneinfo
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -132,7 +131,7 @@ load_rootlib()
 
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, instance_switches, sealed, signed  # noqa: E402
+from ra_common import activity, approval, files, instance_switches, owner_tz, sealed, signed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
@@ -149,7 +148,6 @@ BROWSER_UNIT = "ra-mcp@browser.service"
 DROPIN = "/etc/systemd/system/ra-mcp@browser.service.d/60-home-line.conf"
 ENV_FILE = "/etc/remote-agent/env"
 AGENT_USER = "agent"
-TZ_NAME = "America/Los_Angeles"
 TAILSCALE = "/usr/bin/tailscale"
 
 SWITCH_DOMAIN = "ra-homeline-switch/v1"
@@ -215,7 +213,7 @@ def public(name):
 
 
 def zone():
-    return zoneinfo.ZoneInfo(TZ_NAME)
+    return owner_tz.zone(owner_tz.installed())
 
 
 def moment(ts):
@@ -1042,7 +1040,7 @@ def install_browser_credential(cfg, unit, dropin, credential, source, *, enabled
                 changed = True
     else:
         creds = {k: cfg[k] for k in ("address", "port", "token")}
-        changed = write_if_changed(path(source), json.dumps(dict(creds, tz=TZ_NAME)), 0o600, private=True)
+        changed = write_if_changed(path(source), json.dumps(dict(creds, tz=owner_tz.installed())), 0o600, private=True)
         changed = write_if_changed(dropin, dropin_text(cfg, credential, source), 0o644) or changed
     if changed:
         systemctl("daemon-reload")

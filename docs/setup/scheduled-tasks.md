@@ -77,7 +77,7 @@ Trace ID and Host. No prompt or reply text. At most one email per task per hour 
 counted in the weekly report); the Telegram message always goes out, even when email fails. Needs
 [Email (Gmail)](email.md#email-gmail) set up; it goes to the first allowlisted address.
 
-**Weekly report.** Mondays at 08:00 America/Los_Angeles (or at the next boot, after 10 minutes of uptime,
+**Weekly report.** Mondays at 08:00 in the owner's time zone (or at the next boot, after 10 minutes of uptime,
 if the host was stopped) `remote-agent-task-report.timer` emails *Scheduled tasks weekly: all OK* or
 *⚠️ N issue(s)*: for last Monday–Sunday, one block per task (issues first) with its schedule, profile,
 `expected 7 · ok 6 · failed 1 · missing 0` and the date and reason of each run that failed or never happened.

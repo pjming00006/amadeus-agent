@@ -154,7 +154,7 @@ def measure_all(settings, live=True, home=None, tool_chars=ps.tool_schema_chars)
 def instructions_text(profile, agent="claude"):
     """The host instructions of a profile, filled in as the bridge does (the agent only picks the profile here)."""
     s = {f"{agent}_prompt_profile": profile}
-    return prompt_profile.instructions(agent, "America/Los_Angeles", "Sat 2026-12-05 14:00", "/srv/agent/home/files", s)
+    return prompt_profile.instructions(agent, host_config.owner_tz.installed(), "Sat 2026-12-05 14:00", "/srv/agent/home/files", s)
 
 
 def host_tools_item(tools_dir=None):
@@ -171,7 +171,7 @@ def static_lean(agent="local"):
     """Tokens of a lean chat turn's parts that come from repo files only (lean instructions + lean memory rules +
     Codex's built-in tools estimate): a floor the validate-time test keeps under the lean budget."""
     s = {f"{agent}_prompt_profile": "lean"}
-    text = prompt_profile.instructions(agent, "America/Los_Angeles", "Sat 2026-12-05 14:00", "/srv/agent/home/files", s)
+    text = prompt_profile.instructions(agent, host_config.owner_tz.installed(), "Sat 2026-12-05 14:00", "/srv/agent/home/files", s)
     return ps.tokens(len(text)) + ps.tokens(len(agent_memory.memory_section(agent, "lean"))) + ps.CODEX_TOOLS_TOKENS
 
 

@@ -81,6 +81,7 @@ class MemoryBackup(unittest.TestCase):
         )
         common = bundle / "rootlib/ra_common"
         common.mkdir(parents=True)
+        shutil.copyfile(ROOTLIB / "ra_common/owner_tz.py", common / "owner_tz.py")
         source = (ROOTLIB / "ra_common/instance_switches.py").read_text()
         self.policy = self.home / "instance.json"
         (common / "instance_switches.py").write_text(
@@ -490,6 +491,7 @@ for fn in install_chat_units deploy_note install_report_timer install_mail_archi
   eval "$fn() { :; }"
 done
 running_jobs() { return 1; }
+provider_name() { echo claude; }
 trace_memory_action() { printf 'trace %s\n' "$*" >&2; }
 """ + functions + r"""
 install_unit
