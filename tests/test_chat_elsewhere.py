@@ -78,7 +78,7 @@ class DigestTest(unittest.TestCase):
         chat_titles.STATE.write_text(json.dumps({GROUP: {"title": 'Remi"nders]', "checked": T0, "seen": T0}}))
         self.addCleanup(chat_titles.STATE.unlink)
         tg = mock.Mock()
-        chat_titles.set_client(notice_sender(tg))
+        chat_titles.set_client(notice_sender(tg).groups)
         self.addCleanup(chat_titles.set_client, None)
         self.assertEqual(ce.where({"chat": GROUP}, OWNER), ' in group (untrusted title) "Reminders"')
         self.assertEqual(ce.where({"chat": "-100555"}, OWNER), " in a group")

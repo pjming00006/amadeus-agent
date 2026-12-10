@@ -14,11 +14,12 @@ MAX_LIB_LINES = 800
 # Drop the entry once the file is split below MAX_LIB_LINES.
 GRANDFATHERED = {"chat/telegram_bridge.py": 904}
 TELEGRAM_ADAPTERS = {
-    "owner_notice.py",
     "telegram_api.py",
     "telegram_bridge.py",
     "telegram_files.py",
     "telegram_format.py",
+    "telegram_groups.py",
+    "telegram_notices.py",
     "telegram_reply.py",
 }
 BOT_API = re.compile(

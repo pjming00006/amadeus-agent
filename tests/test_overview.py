@@ -51,6 +51,7 @@ class FakeBridge:
     def __init__(self, tg):
         self.tg = tg
         self.notices = support.notice_sender(tg)
+        self.groups = self.notices.groups
 
 
 class Paths(unittest.TestCase):
