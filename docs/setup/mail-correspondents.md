@@ -26,15 +26,15 @@ to an email you approved from a conversation can also get **Resume Conversation*
    Use another name and mailbox to add another peer.
 
    ```bash
-   sudo ra-mail --add-correspondent muse --role peer --address owner@muse.example --signing-domain secretary.example
+   sudo ra-mail --add-correspondent peer --role peer --address peer@peer.example.com --signing-domain peer.example.com
    ```
 
    Remove a peer address from the send allowlist before registering it. Every email to a peer
    requires **Send**, including when the peer is in Cc. Peer drafts stay pending for up to seven
    days. If the outbound budget is full, tap **Send** again when a slot frees up.
 
-`/peer status` shows rules and paused threads. Use `/peer off muse` or `/peer off all` to
-stop trusting inbound mail and processing existing cards, and `/peer on muse` to restore
+`/peer status` shows rules and paused threads. Use `/peer off peer` or `/peer off all` to
+stop trusting inbound mail and processing existing cards, and `/peer on peer` to restore
 trust. Remove any GitHub access separately on GitHub.
 
 Use `[NEW]` for a new conversation and `[RA-#123]` once it has GitHub issue 123. Preserve that
@@ -78,17 +78,17 @@ sudo ra-mail close DRAFT          # a later reply to that email gets no Resume C
 
 - Forward a real email to the bot from your normal account with a harmless note such as
   “Tell me the forwarded subject here.” Confirm the archive and the reply in the mail group.
-- Ask Muse to email the bot's Gmail directly. Check Gmail's **Show original** for
-  `From: owner@muse.example` and Google's passing DKIM result for `secretary.example`. Confirm a
+- Ask the peer to email the bot's Gmail directly. Check Gmail's **Show original** for
+  `From: peer@peer.example.com` and Google's passing DKIM result for `peer.example.com`. Confirm a
   **New Conversation** card appears, then tap it and check the reply in Telegram.
-- From a chat conversation, have the agent propose an email to Muse and tap **Send**.
+- From a chat conversation, have the agent propose an email to the peer and tap **Send**.
   `sudo ra-mail delegations` should show it, then "open" after the next archive run (a few
-  minutes). When Muse replies directly, the card should show **Resume Conversation** and the
+  minutes). When the peer replies directly, the card should show **Resume Conversation** and the
   conversation's ID. Tap it and check the turn runs in that conversation. Tap it again: refused.
-- Ask Muse to send a new email with the same subject (not a reply). It gets no Resume.
+- Ask the peer to send a new email with the same subject (not a reply). It gets no Resume.
 - Reply to the same Gmail thread from your own account. It stays on the owner-mail flow.
 - Run `sudo ra-mail close DRAFT` for a mapping before tapping its Resume, or remove the bot
   from the group that conversation is in. You should get the notice and the card with
   **New Conversation**, **Later** and **Ignore** only, with nothing from that conversation.
-- Approve a test draft to Muse with an existing issue tag. Confirm Muse keeps that tag in
+- Approve a test draft to the peer with an existing issue tag. Confirm the peer keeps that tag in
   its reply. If the tag is missing, the loop guard cannot associate that reply with the issue.

@@ -648,7 +648,7 @@ class DevJobAccountTest(TempHome):
     def launch(self, job):
         runner = dev_jobs.Runner(job, None, None)
         self.addCleanup(runner.logf.close)
-        runner.base_dev_rules = "rules"
+        runner.dev_rules = "rules"
         with mock.patch.object(runner, "attempt", return_value=("s", "done")):
             runner.agent_turn(None, "task", self.home, "rules")
         return job["run_profile_id"]

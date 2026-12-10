@@ -48,7 +48,7 @@ Change the user agent to a normal Chrome one, `--disable-blink-features=Automati
   stealth packages are code we'd have to pin and trust inside the browser's sandbox.
 - **Cost:** none.
 
-Honest consistency (timezone `America/Los_Angeles` to match the home line, `Accept-Language` matching the
+Honest consistency (a time zone that matches the home line, `Accept-Language` matching the
 `en-US` locale) is not disguise, but alone it won't change the outcome for these five sites. Not
 implemented in this PR: the gain is too small to justify touching the browser's fingerprint policy.
 

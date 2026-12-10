@@ -26,7 +26,7 @@ absent and refreshes its generated notes guidance when the vault setting changes
 
 ### Nightly backup to GitHub
 
-With the default policy, every day at 23:30 America/Los_Angeles (or at the next boot, if the host was stopped then) the
+With the default policy, every day at 23:30 in the owner's time zone (or at the next boot, if the host was stopped then) the
 `remote-agent-memory-backup.timer` runs `host/lib/memory-backup.sh` as the agent user: plain bash, git and
 rsync, no agent turn, no credits. It mirrors `~/agent-memory/` into the clone
 `~/workspace/remote-agent-memory`, commits `sync YYYY-MM-DD: N changed` only when something changed, and
@@ -35,10 +35,10 @@ AWS, Anthropic, OpenAI, Slack, Google or Telegram token formats) are held back a
 `.migration/` and editor/tmp files are ignored. It doesn't keep the host up: it writes no agent
 transcripts and is done in seconds.
 
-For the legacy policy, provision `remote-agent-memory` using the
-[repo setup](repos.md#giving-the-agent-repos). Until then each run logs "remote not set up" and exits 0.
-For an explicit backup policy, follow the
-[checkout and credential setup](../architecture/instance-switches.md#shared-memory-and-backup).
+For new backups, set `memory.repo` to your private GitHub repo, for example `OWNER/memory-backup`, and follow
+the [checkout and credential setup](../architecture/instance-switches.md#shared-memory-and-backup).
+The legacy policy still uses the existing checkout above and its configured Git origin.
+If that checkout is missing, the legacy run logs "remote not set up" and exits 0.
 
 - `sudo agentctl status` shows `memory backup: <time> <ok|skipped|warning|error>: …` and the next run.
 - `sudo agentctl memory-backup` runs it now. Logs: `journalctl -u remote-agent-memory-backup`.

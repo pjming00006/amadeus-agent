@@ -12,6 +12,8 @@ an approved job failed with "couldn't read the reviewer's verdict".
 
 import time
 
+import agent_memory
+import host_config
 from devjobs import review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
@@ -23,8 +25,16 @@ VERDICT_SOURCES = {FINAL: "final", EARLIER: "earlier", REASK: "reask"}
 
 
 class ReviewSteps:
-    """Needs from the Runner: job, gh, pr_number, review_dir, review_rules, review_session, phase, result,
-    last_texts, agent_turn(), note(), update(), load(), _git(), fail() (raises the Runner's JobError)."""
+    """Needs from the Runner: job, gh, pr_number, branch, review_dir, review_session, phase, result,
+    last_texts, gh_repo(), agent_turn(), note(), update(), load(), _git(), fail() (raises the Runner's JobError)."""
+
+    def review_rules(self, base_ref):
+        rules = self.load("review_rules", branch=self.branch, repo=self.gh_repo(), base_ref=base_ref)
+        switches = host_config.instance_policy()
+        if switches.memory(switches.load())["enabled"]:
+            lookup = self.load("review_memory", memory_index=str(agent_memory.memory_dir() / "MEMORY.md"))
+            rules += "\n" + lookup
+        return rules
 
     def load_review_policy(self, base, changed_paths):
         """Read the base policy so a proposed edit cannot change its own review rules."""

@@ -9,6 +9,9 @@ import tempfile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+from ra_common import owner_tz
+
+
 PATH = Path("/etc/remote-agent/instance.json")
 VAULT_IDENTITY = Path("/srv/agent/vault-identity.json")
 MEMORY_BACKUP_PATH = Path("/srv/agent/home/workspace/remote-agent-memory")
@@ -20,7 +23,6 @@ SCHEMA = {
     "vault": {"enabled": bool, "repo": str, "clone_path": str},
     "memory": {"enabled": bool, "backup": bool, "repo": str, "timezone": str},
 }
-LEGACY_MEMORY_TIMEZONE = "America/Los_Angeles"
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 HOST_ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "mcp/servers").is_dir() else Path("/opt/remote-agent")
 
@@ -151,7 +153,7 @@ def memory(policy):
     """Omitted memory keeps the legacy backup and schedule. Explicit memory opts into backup."""
     configured = (policy or {}).get("memory")
     if configured is None:
-        return {"enabled": True, "backup": True, "timezone": LEGACY_MEMORY_TIMEZONE}
+        return {"enabled": True, "backup": True, "timezone": owner_tz.installed()}
     effective = {"backup": False, **configured}
     if not effective["backup"]:
         effective.pop("repo", None)

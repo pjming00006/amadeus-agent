@@ -2,9 +2,9 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 ### Shared memory and instructions
 
-Claude Remote Control, Telegram chat agents, and dev-job agents use one memory folder, `~/agent-memory/` on the EBS volume,
-and one owner-written instructions file in it. Codex Telegram chats and dev jobs get the memory rules/index and writable access;
-the interactive Codex tmux session currently gets only the shared instructions symlink, without injected memory rules/index or writable access.
+Claude Remote Control, interactive Codex-based sessions, Telegram turns and dev jobs share the
+`~/agent-memory/` folder and its owner-written instructions file. The owner's chosen agent name
+is an entry in the memory index.
 
 ```mermaid
 flowchart LR
@@ -15,11 +15,11 @@ flowchart LR
   end
   claude["claude<br/>(native auto-memory)"] -->|"autoMemoryDirectory in ~/.claude/settings.json"| mem
   claude -.->|"~/.claude/CLAUDE.md (symlink)"| instr
-  codex["codex & other providers<br/>(provider_chat)"] -->|"RA_INSTRUCTIONS + lib/prompts/agent-memory.md<br/>+ current MEMORY.md; --add-dir"| mem
+  codex["Codex-based providers"] -->|"Shared memory rules and index<br/>(lean reads the index on demand)"| mem
   codex -.->|"~/.codex/AGENTS.md (symlink)"| instr
-  timer["remote-agent-memory-backup.timer<br/>23:30 America/Los_Angeles, Persistent"] -->|"lib/memory-backup.sh: rsync"| clone["~/workspace/remote-agent-memory<br/>(clone, write deploy key)"]
+  timer["remote-agent-memory-backup.timer<br/>23:30 local, Persistent"] -->|"lib/memory-backup.sh: rsync"| clone["~/workspace/remote-agent-memory<br/>(clone, write deploy key)"]
   mem -.-> timer
-  clone -->|"git push main (ff only)"| gh["GitHub: private remote-agent-memory"]
+  clone -->|"git push main (ff only)"| gh["GitHub: private backup repository"]
 ```
 
 - `agentctl install` runs `lib/shared-memory.sh` as the agent user (idempotent): creates the folder, sets
@@ -32,17 +32,17 @@ flowchart LR
 - A regular `~/.claude/CLAUDE.md` is moved to `~/agent-memory/INSTRUCTIONS.md`; `~/.claude/CLAUDE.md` and
   `~/.codex/AGENTS.md` become symlinks to it. agentctl only moves and links it, never writes its contents. A
   differing file already at a link path is left alone and logged.
-- Providers without native memory get `lib/prompts/agent-memory.md` (folder, file format, rules) plus the current
-  `MEMORY.md`, read fresh each turn, appended to `RA_INSTRUCTIONS` by the bridge (`instructions(agent)`) and
-  for the dev agent of a job (`lib/agent_memory.py`). A provider opts out by defining
-  `provider_native_memory` in its `provider.sh` (claude does). A sandboxed CLI must make `$(memory_dir)`
-  writable: codex adds `--add-dir ~/agent-memory` in `workspace-write`; read-only reviewers can only read it.
+- When shared memory is enabled, full Codex and DeepSeek prompts include `lib/prompts/agent-memory.md`
+  and the current `MEMORY.md` on interactive startup and in chat, scheduled, and writable dev turns.
+  Read-only reviews and the lean profile point to `MEMORY.md` on disk for the name entry. Claude uses
+  its native memory.
+  Codex adds `--add-dir ~/agent-memory` for headless turns using `workspace-write`.
 - **Boundary:** memory is the owner's preferences and working context (how they like agents to work,
   corrections, standing decisions, ongoing projects with agents, pointers). Diaries, learning and reading
   notes and reflections belong where the owner specifies. Memory holds only pointers to them. If the
   [personal vault](instance-switches.md#personal-knowledge-vault) is enabled, the memory prompt names it.
 - **Nightly backup** (`lib/memory-backup.sh`, `systemd/remote-agent-memory-backup.{service,timer}`, as the
-  agent user, no LLM): at 23:30 America/Los_Angeles (`Persistent=true`: a run missed while the host was
+  agent user, no LLM): at 23:30 local (`Persistent=true`: a run missed while the host was
   stopped runs at the next boot) it checks that the destination is separate from the configured vault,
   creates `README.md` if absent and refreshes its generated notes guidance, then fast-forwards the clone
   `~/workspace/remote-agent-memory` (made by `ra-repo`, write deploy key in `core.sshCommand`), rsyncs the folder

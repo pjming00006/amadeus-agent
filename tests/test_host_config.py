@@ -1,5 +1,6 @@
 """host/lib/host_config.py: the shared config.json / env-file / state-file helpers, and the tools that use them."""
 
+import datetime
 import json
 import os
 import pathlib
@@ -20,6 +21,8 @@ from devjobs import dev_jobs  # noqa: E402
 import host_config  # noqa: E402
 import host_status  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
+from ra_common import trace  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 
 class HostConfigTest(unittest.TestCase):
@@ -165,6 +168,56 @@ class HostConfigTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"boto3": fake}), mock.patch.dict(os.environ, {"AWS_REGION": ""}):
             host_config.aws_client("logs")
         self.assertEqual(seen[-1], ("logs", None))  # boto3's own region lookup
+
+    def test_install_publishes_zone_for_offline_trace_writers(self):
+        tz = host_config.owner_tz
+        path = self.dir / "public/timezone.json"
+        with (mock.patch.object(tz, "INSTALLED_TZ", path),
+              mock.patch.object(host_config, "env_file_defaults"),
+              mock.patch.object(host_config, "chat_config", return_value={"timezone": "Asia/Tokyo"}) as chat,
+              mock.patch.object(trace, "trace_write") as record,
+              mock.patch.dict(os.environ, {"RA_TRACES": str(self.dir / "traces")})):
+            self.assertEqual(host_config.main(["install-owner-timezone"]), 0)
+            record.assert_called_once_with("agentctl", action="timezone.install")
+            self.assertEqual(json.loads(path.read_text()), "Asia/Tokyo")
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
+            class Clock(datetime.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls(2026, 12, 10, 20, tzinfo=datetime.timezone.utc).astimezone(tz)
+
+            with mock.patch.object(tracing.datetime, "datetime", Clock):
+                event = {"ts": tracing.stamp()}
+                self.assertTrue(tracing.append("turns", event))
+            trace_file = self.dir / "traces/turns/2026-12-11.jsonl"
+            self.assertEqual(json.loads(trace_file.read_text())["ts"], "2026-12-11T05:00:00.000+09:00")
+            chat.assert_called_once()
+            chat.side_effect = OSError("offline")
+            self.assertEqual(host_config.main(["install-owner-timezone"]), 0)
+            self.assertEqual(tz.installed(), "Asia/Tokyo")
+            with mock.patch.object(host_config, "write_json", side_effect=OSError("unwritable")):
+                self.assertEqual(host_config.main(["install-owner-timezone"]), 1)
+            record.assert_called_with("agentctl", 1, action="timezone.install", reason="write_failed")
+
+    def test_install_renders_and_restarts_report_timer(self):
+        ctl = support.ROOT / "host/bin/agentctl"
+        source = ctl.read_text().split("install_report_timer() {", 1)[1].split("\n}\n", 1)[0]
+        shell = "set -eu\n" + """
+RA_ROOT=$1 SYSTEMD_DIR=$2 AGENT_USER=agent OWNER_TIMEZONE=Asia/Tokyo
+REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
+systemctl() { printf '%s\\n' "$*" >&2; }
+install_report_timer() {""" + source + """
+}
+install_report_timer
+"""
+        result = subprocess.run(["bash", "-c", shell, "bash", str(ctl.parents[1]), str(self.dir)],
+                                check=True, text=True, capture_output=True)
+        timer = (self.dir / "remote-agent-task-report.timer").read_text()
+        self.assertIn("OnCalendar=Mon *-*-* 08:00:00 Asia/Tokyo", timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertIn("restart remote-agent-task-report.timer", result.stderr)
 
     def test_one_log_helper(self):
         from chat import email_relay

@@ -31,10 +31,14 @@ flowchart LR
 | `remote-agent-chat` (Telegram bridge) | every deploy while Telegram is enabled; running replies (up to 2) get up to 90 s to finish first (the deploy waits for them), and a chat whose reply is still running then gets "⚠️ Reply interrupted" |
 | `remote-agent-slack` (Slack pilot) | every deploy when opted in through the [instance switches](instance-switches.md) or enabled in systemd on a legacy install. Shutdown gives the current operation up to 60 s to finish. Queued turns, interrupted model work and saved replies resume from disk |
 | `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
+| `remote-agent-task-report.timer` (weekly task report) | host install renders the configured time zone into the timer, reloads systemd and restarts the timer |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker starts no new job and exits by itself once no job runs, if its code changed |
 | `remote-agent-home-line.path` (browser home line outbox) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-homeline`. `ra-homeline --install` restarts `ra-mcp@browser` only when the home line's drop-in or credential changed |
 | `ra-mcp@<name>` (shared MCP servers, [MCP.md](../MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
+
+The installed agent unit records the active provider script's checksum. This lets install detect changes
+after the bundle is swapped. The first deploy that adds the checksum also triggers the normal restart decision.
 
 `agentctl install` also prints what it did as `RA_DEPLOY <what> <unit>` lines on stdout (`restarted`,
 `deferred`, `later` for the job worker after its job, `unchanged`, `not-logged-in`, `stopped`;

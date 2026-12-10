@@ -159,7 +159,7 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
 
 ## 5. Times, IDs, links, labels
 
-- **Time zone:** the owner's local zone (`America/Los_Angeles`, host setting `timezone`). Never show UTC to
+- **Time zone:** the owner's local zone (host setting `timezone`). Never show UTC to
   the owner; logs, traces and machine state stay UTC (ISO 8601 with `Z`).
 - **Formats** (24-hour clock):
   - a moment with context: `Tue Dec 2 09:00 PST`, plus relative time when it's in the future:
@@ -177,8 +177,7 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
 
 ## 6. Agent replies (chat and scheduled runs)
 
-- The agent's name is Kurisu (it signs notes to Muse, the owner's external AI secretary, with it); a
-  name only, the voice stays as below.
+- Use the name the owner recorded in agent memory, keeping the reply style below.
 - Language and basics as in sections 1-2. Markdown is rendered to Telegram HTML (bold, italic, code,
   links, quotes, bullets); keep it light.
 - Confirm actions in **one line**: what was done, with names and IDs ("Task t1a2b waits for your Confirm;

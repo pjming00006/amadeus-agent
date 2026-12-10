@@ -12,12 +12,6 @@ set -euo pipefail
 
 HOOK="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/pre-push"
 
-# Repos whose workflow pushes their main on purpose: no guard. The one list (agentctl clone/install).
-#   remote-agent-memory  the legacy nightly memory backup. Explicit policy supplies its own target.
-#   notes-repo    the owner's reading log (no code): its AGENTS.md has the agent commit and push
-#                        main after every reading check-in.
-EXEMPT=(remote-agent-memory notes-repo)
-
 dir=${1:?usage: install-pre-push.sh DIR REPO}
 repo=${2:?usage: install-pre-push.sh DIR REPO}
 name=${repo#*/}
@@ -39,13 +33,11 @@ fi
 ours() { grep -qF -e "remote-agent pre-push guard" -e "Push an agent/* branch and open a PR." -- "$1" 2>/dev/null; }
 
 exempt() {
-  local e
   case "$mode" in
     enabled|memory) return 0 ;;
     disabled|guarded) return 1 ;;
   esac
-  for e in "${EXEMPT[@]}"; do [ "${name,,}" = "$e" ] && return 0; done
-  return 1
+  [ "$(git -C "$dir" config --local --bool --get remote-agent.allowMainPush)" = true ]
 }
 
 common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||

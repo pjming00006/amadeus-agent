@@ -49,7 +49,7 @@ def tool_data():
 
 
 def tz():
-    return zoneinfo.ZoneInfo(os.environ.get("RA_EVAL_TZ") or "America/Los_Angeles")
+    return zoneinfo.ZoneInfo(os.environ.get("RA_EVAL_TZ") or "Etc/GMT+8")
 
 
 def now():
@@ -207,7 +207,7 @@ def agenda_lines(events):
 def ra_calendar(args):
     words = positional(args)
     verb = words[0] if words else ""
-    zone = os.environ.get("RA_EVAL_TZ") or "America/Los_Angeles"
+    zone = tz().key
     if verb in ("add", "move", "delete"):
         rid = short_id("cal", *args)
         what = {"add": "added", "move": "moved", "delete": "deleted"}[verb]
@@ -311,7 +311,7 @@ def ra_sleep(args):
 def ra_other(name):
     def run(args):
         if name == "ra-app" and ("--list" in args or not args):
-            return "exampleApp  (verbs: status, report)"
+            return "example-app  (verbs: status, report)"
         if name == "ra-github":
             return "No open pull requests."
         return f"{name}: nothing to show."

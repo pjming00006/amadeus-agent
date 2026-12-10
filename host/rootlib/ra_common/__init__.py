@@ -14,7 +14,7 @@ lazily). Modules:
   history the read-only approval history (--history) folded from a tool's audit log
   activity  the owner's activity log: record() for every root tool, its reader (`activity`, ra-repo --history)
   activity_event  its schema (byte-identical with the wake-bot Lambda's src/activity_event.py)
-  owner_tz  the owner's time zone (the chat config's "timezone"; America/Los_Angeles only as a fallback)
+  owner_tz  the owner's time zone (the chat config's "timezone"; also available from the installed snapshot)
   sealed  laptop-to-root secrets over SSM: Diffie-Hellman + an HMAC keystream (ra-homeline --setup)
   turn    which bridge turn a process is (recorded by ra-turn, read from /proc): read-only turns refuse side effects
   signed  root-signed agent-tasks requests and dev jobs (ra-turn sign/check): what a turn may ask for, enforced

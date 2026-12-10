@@ -2,7 +2,7 @@
 """Weekly scheduled-task health report by email (deterministic: no agent turn, no LLM).
 
 systemd/remote-agent-task-report.timer runs it as the agent user on Mondays at 08:00
-America/Los_Angeles (Persistent: a run missed while the host was stopped happens at the next boot,
+in the owner's time zone (Persistent: a run missed while the host was stopped happens at the next boot,
 after SETTLE_SECONDS of uptime so tasks queued while it was off run first). It reports on the last
 full week, Monday 00:00 to Sunday 24:00 in the owner's time zone:
 
@@ -40,7 +40,6 @@ import task_alerts  # noqa: E402
 import task_schedule  # noqa: E402
 from tracing import tracing  # noqa: E402
 
-DEFAULT_TZ = host_config.DEFAULT_TZ
 SETTLE_SECONDS = 600
 EARLY = datetime.timedelta(minutes=10)  # a run this much before its expected time still matches it
 GRACE = datetime.timedelta(hours=24)  # ... and at most this much after
@@ -278,11 +277,7 @@ def settle(seconds, uptime_path="/proc/uptime", sleep=time.sleep):
 
 
 def owner_tz():
-    try:
-        name = host_config.chat_config().get("timezone") or DEFAULT_TZ
-    except Exception as e:  # noqa: BLE001
-        log(f"chat config unavailable ({e!r}); using {DEFAULT_TZ}")
-        name = DEFAULT_TZ
+    name = host_config.owner_tz.installed()
     return name, host_config.zone(name)
 
 

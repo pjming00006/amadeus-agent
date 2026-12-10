@@ -105,7 +105,7 @@ flowchart LR
 - Chat turns get `RA_CONV_ID` (the conversation they run in) next to `RA_CHAT_ID`: `agent-dev` stores it as
   the job's origin.
 - Every message to an agent (chat turns, handoffs, task prompts) starts with a fresh
-  `[Now: Tuesday 2026-11-24 18:29 America/Los_Angeles]` line. `RA_INSTRUCTIONS` has the time too, but
+  `[Now: Tuesday 2026-11-24 18:29 Europe/Paris]` line. `RA_INSTRUCTIONS` has the time too, but
   Codex applies its `developer_instructions` only when a conversation starts, so a resumed Codex chat
   would otherwise see the time the conversation began. The line isn't stored in the fallback history,
   and a reply that echoes it has it stripped.

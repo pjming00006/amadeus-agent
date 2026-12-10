@@ -161,9 +161,19 @@ provider_check() {
   fi
 }
 
+codex_interactive() {
+  local agent=$1 instructions
+  shift
+  instructions=$(python3 -I "$RA_ROOT/lib/agent_memory.py" instructions "$agent") || return 1
+  if [ -n "$instructions" ]; then
+    set -- -c "developer_instructions=$(jq -Rs . <<<"$instructions")" "$@"
+  fi
+  codex "$@"
+}
+
 provider_serve() {
   cd "$(workdir)" || return
-  codex
+  codex_interactive codex
 }
 
 # What this provider supports (vocabulary: host/lib/chat/telegram_files.py FEATURES). Images: the

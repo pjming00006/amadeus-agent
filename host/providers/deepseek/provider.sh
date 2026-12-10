@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # DeepSeek provider: Codex CLI on the model gateway with a DeepSeek alias (docs/architecture/deepseek-provider.md).
-# It is the local provider (providers/local/provider.sh, sourced below) under another name: same pinned codex,
-# sandbox, gateway config, readiness checks, "unavailable" fallback, tool traces and session resume. What
+# It uses the local provider (providers/local/provider.sh, sourced below) for the pinned Codex CLI,
+# shared memory, sandbox, gateway config, readiness checks, fallback, tool traces and session resume. What
 # differs is set here: its own CODEX_HOME, its settings (deepseek_*), the aliases it may use, and the full
 # prompt profile (no PROMPT_PROFILE line: DeepSeek's window is big, so the full instructions, memory index and
 # every MCP server meant for it). The aliases are hosted (backend deepseek), so there is never a GPU wake and

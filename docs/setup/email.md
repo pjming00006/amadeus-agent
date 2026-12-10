@@ -140,7 +140,7 @@ address. To be able to send it from your main address instead:
    …). The current setting under the buttons is reported by the host (only while it runs). "Me" without a
    registered alias is refused. Telegram can only switch between the two; the agent can't switch at all.
    `/sendas` is the **default** for new drafts. The agent can also pick the sender for one draft
-   (`sudo ra-email --propose --from bot|me …`): Bot when it writes as itself (e.g. to Muse), Me only when
+   (`sudo ra-email --propose --from bot|me …`): Bot when it writes as itself (e.g. to a registered peer), Me only when
    you asked it to write in your name. `--from` works only with `--propose`, so it never changes mail
    that goes out without your tap.
    Every draft freezes its From when proposed and goes out exactly as shown, even if you switch `/sendas`
