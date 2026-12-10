@@ -28,9 +28,12 @@ BOT_API = re.compile(
     r"""getChat\w*|getMe|getFile|pinChatMessage|unpinChatMessage|deleteMessage|answerCallbackQuery)['"]"""
 )
 WAKE_BOT = ROOT / "terraform/modules/wake-bot/src"
-# Wake-bot files that may call the Bot API by method name: the webhook entry, the owner card adapter, and tasks.py's
-# chat lookups (titles, membership, supergroup moves; its cards go through the port).
-WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "tasks.py"}
+# Wake-bot files that may call the Bot API by method name: the webhook entry and the adapters for owner cards and for
+# chat lookups.
+WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "telegram_chats.py"}
+# Task rules use the neutral chat port (chats.py), never the Bot API client or Telegram's group-migration fields.
+WAKE_BOT_CHAT_RULES = {"chats.py", "tasks.py"}
+CHAT_FIELDS = re.compile(r"telegram_(?:answer|api|send)\b|migrate_(?:to|from)_chat_id")
 # Owner card producers: they use the neutral port (cards.py), never Telegram's card fields or methods.
 WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "task_settings.py",
                            "tasks.py", "telegram_settings.py"}
@@ -100,9 +103,11 @@ class RepoTidyTest(unittest.TestCase):
             source = path.read_text()
             with self.subTest(file=path.name):
                 if path.name not in WAKE_BOT_TELEGRAM:
-                    self.assertNotRegex(source, BOT_API, "send owner cards through cards.py")
+                    self.assertNotRegex(source, BOT_API, "use the ports: cards.py for owner cards, chats.py for chat lookups")
                 if path.name in WAKE_BOT_CARD_PRODUCERS:
                     self.assertNotRegex(source, CARD_FIELDS, "card producers use cards.Card and cards.Tap")
+                if path.name in WAKE_BOT_CHAT_RULES:
+                    self.assertNotRegex(code_only(source), CHAT_FIELDS, "ask about chats through chats.py")
         self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
 
     def test_wake_bot_boto3_stays_in_known_files(self):

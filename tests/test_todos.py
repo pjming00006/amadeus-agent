@@ -26,9 +26,9 @@ def todo_body(task_id="t1a2b", due="2026-12-07T17:00:00Z", chat=FIRST, text="Cal
 def wake_bot_tests():
     """test_wake_bot_tasks, imported when a test runs: importing the wake-bot's handler at discovery time, before
     test_wake_bot_deploy installs its own fake boto3 and environment, would break that module's tests."""
-    global h, tasks, LA
+    global chats, chat, h, tasks, LA
     import test_wake_bot_tasks as wt
-    h, tasks, LA = wt.h, wt.tasks, wt.LA
+    chats, chat, h, tasks, LA = wt.chats, wt.chat, wt.h, wt.tasks, wt.LA
     return wt
 
 
@@ -76,8 +76,8 @@ class TodoLambdaTest(unittest.TestCase):
 
     def test_one_time_fire_queues_a_card_not_a_prompt_and_deletes_the_schedule(self):
         sent = self.fire_setup()
-        with mock.patch.object(tasks, "chat_title", return_value="Trips"):
-            tid = tasks.create("-1009", "42", "Call the dentist", "Tonight", "at(2026-11-24T20:30:00)",
+        with mock.patch.object(chats, "title", return_value="Trips"):
+            tid = tasks.create(chat("-1009"), "42", "Call the dentist", "Tonight", "at(2026-11-24T20:30:00)",
                                enabled=True, kind="todo")
         self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
         h.handle_scheduled(self.stored(tid))
@@ -94,7 +94,7 @@ class TodoLambdaTest(unittest.TestCase):
 
     def test_recurring_occurrence_time_survives_a_retry(self):
         sent = self.fire_setup()
-        tid = tasks.create("7", "42", "Water the plants", "Daily 09:00", "cron(0 9 * * ? *)",
+        tid = tasks.create(chat("7"), "42", "Water the plants", "Daily 09:00", "cron(0 9 * * ? *)",
                            enabled=True, kind="todo")
         for minute in (0, 40):  # first try, then a Scheduler retry 40 min later
             self.now = datetime(2026, 11, 25, 9, minute, 3, tzinfo=LA)

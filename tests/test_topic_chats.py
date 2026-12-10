@@ -29,17 +29,18 @@ from chat import chat_titles  # noqa: E402
 from chat import dev_chat  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 
-eventbridge_schedules = h = tasks = twt = None
+chats = eventbridge_schedules = h = tasks = twt = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3 (test_commands).
-    global eventbridge_schedules, h, tasks, twt
+    global chats, eventbridge_schedules, h, tasks, twt
+    import chats as chats_module
     import eventbridge_schedules as schedules_module
     import handler
     import tasks as tasks_module
     import test_wake_bot_tasks
-    eventbridge_schedules, h, tasks, twt = schedules_module, handler, tasks_module, test_wake_bot_tasks
+    chats, eventbridge_schedules, h, tasks, twt = chats_module, schedules_module, handler, tasks_module, test_wake_bot_tasks
 
 OWNER = "42"
 DEV = {"ok": True, "result": {"id": -1001, "type": "supergroup", "title": "Dev"}}
@@ -299,8 +300,9 @@ class ChatsTest(LambdaBase):
         self.assertNotIn("-5405", groups)
         self.assertEqual((groups["-1006"]["task_ids"], groups["-1006"]["was"], groups["-1006"]["reachable"]),
                          ([tid], ["-5405"], True))
-        self.assertEqual(tasks.chat_state("-5405"), ("Reminders", False, "-1006"), "an old id is never reachable")
-        self.assertEqual(tasks.chat_state("-1003"), ("Reminders", True, None), "a live basic group")
+        self.assertEqual(chats.state(twt.chat("-5405")), chats.State("Reminders", False, twt.chat("-1006")),
+                         "an old id is never reachable")
+        self.assertEqual(chats.state(twt.chat("-1003")), chats.State("Reminders", True, None), "a live basic group")
         self.assertFalse([kw for m, kw in self.sent if m == "getChatMember" and kw["chat_id"] in (-1001, -1002)],
                          "supergroups need no getChatMember")
         out = tasks.handle_request({"action": "chat_gone", "kind": "task", "id": tid, "chat_id": "-5405",
