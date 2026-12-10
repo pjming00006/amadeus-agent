@@ -305,14 +305,16 @@ class ReaderTest(unittest.TestCase):
         s3.put(ev("deploy", "deploy", "started", "f" * 40, "owner", "fffffff", "2026-12-02T16:59:00Z", now=False))
         self.write("2026-12-02", ev("power", "sleep", "started", None, "agent", "power off", "2026-12-02T17:00:00Z"))
         out = io.StringIO()
-        with mock.patch.object(activity, "ACTIVITY_DIR", self.base), \
-                mock.patch.object(tool.host_config, "aws_client", lambda name: s3), redirect_stdout(out):
+        with (mock.patch.object(activity, "ACTIVITY_DIR", self.base),
+              mock.patch.object(tool.host_config, "aws_client", return_value=s3),
+              mock.patch.object(tool.host_config, "owner_tz_name", return_value="Asia/Tokyo"),
+              redirect_stdout(out)):
             code = tool.main(["--since", "1d"], cfg={"activity_bucket": "b", "timezone": "America/Los_Angeles"},
                              now=NOW)
         self.assertEqual(code, 0)
         lines = out.getvalue().splitlines()
-        self.assertEqual(lines[0], "12/02 09:00 PST · power sleep · started · agent · power off")
-        self.assertTrue(lines[1].startswith("12/02 08:59 PST · deploy deploy · started · owner · " + "f" * 40))
+        self.assertEqual(lines[0], "12/03 02:00 JST · power sleep · started · agent · power off")
+        self.assertTrue(lines[1].startswith("12/03 01:59 JST · deploy deploy · started · owner · " + "f" * 40))
         with redirect_stderr(io.StringIO()):
             self.assertEqual(tool.main(["--since", "soon"], cfg={}, now=NOW), 2)
             with self.assertRaises(SystemExit):
