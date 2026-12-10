@@ -26,7 +26,8 @@ variable "agent_settings" {
     Unknown keys are ignored. Provider-neutral: workdir (sessions' start dir under the agent home),
     chat_fallback (extra chat-only providers), chat_idle_notice_minutes (Telegram idle notice, default 30, 0 = off),
     chat_context_nudge_tokens (Telegram context-size nudge, default 120000, 0 = off),
-    dev_jobs_parallel (dev jobs at once, default 2), dev_jobs_min_free_mb (memory for a second job, default 1200). claude: spawn, capacity, name, permission_mode,
+    dev_jobs_parallel (dev jobs at once, default 2), dev_jobs_min_free_mb (memory for a second job, default 1200),
+    dev_jobs_auto_release_minutes (release a held PR lease nobody decided on, default 120, 0 = never). claude: spawn, capacity, name, permission_mode,
     chat_permission_mode, review_model. codex: codex_model, codex_review_model.
     The codex_chat_sandbox, deepseek_chat_sandbox and local_chat_sandbox keys are deprecated defaults
     for profiles without a sandbox override.

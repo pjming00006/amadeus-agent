@@ -8,6 +8,7 @@
 - per-job running markers: dev_jobs, /host, agentctl (idle check, deploy) and ra-sleep see any running job
 - the worker: two jobs at once, and the restart after a deploy waits until no job runs
 - agent-dev --scope is stored in the signed record; /jobs shows leases and why a queued job waits
+- held leases nobody decided on are auto-released (and keep the host awake while a job waits for them)
 """
 
 import json
@@ -349,7 +350,7 @@ class Stop(Exception):
 class WorkerTest(JobsDirTest):
     """dev_jobs.main() with fake threads: each job runs until the test lets it end."""
 
-    def run_main(self, steps, parallel=2, mem=4000, hashes=None):
+    def run_main(self, steps, parallel=2, mem=4000, hashes=None, tg=None):
         """steps(n, threads): called at every worker sleep; raise Stop to end."""
         threads = {}
         hashes = iter(hashes or [])
@@ -379,13 +380,14 @@ class WorkerTest(JobsDirTest):
 
         self.finish = finish
         code = mock.Mock(side_effect=lambda: next(hashes, "same"))
-        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram", lambda: (None, None)), \
+        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram", lambda: (tg, 42 if tg else None)), \
                 mock.patch.object(dev_jobs, "code_hash", code), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
                 mock.patch("devjobs.dev_job_worker.turn_record.migrate_job", return_value=None), \
                 mock.patch.object(leases, "max_parallel", lambda cfg=None: parallel), \
                 mock.patch.object(leases, "mem_available_mb", lambda path=None: mem), \
                 mock.patch.object(leases, "START_GAP", 0), \
+                mock.patch("devjobs.dev_job_worker.keep_awake"), \
                 mock.patch.object(dev_jobs.time, "sleep", sleep):
             try:
                 return dev_jobs.main(), threads
@@ -808,6 +810,174 @@ class SyncJobScopeTest(JobsDirTest):
             j = pr_sync.queue_sync(card, pr, None)
         self.assertEqual(j["scope"], ["a.py", "b.py", "w/[[]id].js"])  # glob characters escaped
         self.assertEqual(cf.call_args[0][1:], ("origin/main", "refs/remotes/origin/agent/x-abcdef"))
+
+
+class AutoReleaseTest(JobsDirTest):
+    """A held lease with no owner decision for dev_jobs_auto_release_minutes is released like a Release tap."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = dev_job_cards.parse_time("2026-12-05T03:00:00Z").timestamp()
+
+    def hold(self, finished="2026-12-05T00:48:00Z", **kw):
+        kw.setdefault("trace_id", "t_0000000000000229")
+        holder = job("hold01", "done", verdict="changes", pr_number=229, lease=["src/**"], finished=finished,
+                     chat_id=77, **kw)
+        dev_jobs.save_job(holder)
+        return holder
+
+    def release(self, minutes=120, now=None):
+        return dev_job_gates.auto_release(dev_jobs.list_jobs(), minutes, self.now if now is None else now)
+
+    def startable(self):
+        return dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000, limit=3)
+
+    def release_events(self):
+        out = []
+        for p in sorted((pathlib.Path(support.TRACES) / "turns").glob("*.jsonl")):
+            out += [e for e in map(json.loads, p.read_text().splitlines()) if e.get("action") == "dev_job.release"]
+        return out
+
+    def test_no_decision_releases_after_n_and_the_waiting_job_starts(self):
+        self.hold(trace_id="t_000000000000a229")
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        self.assertEqual(self.release(now=self.now - 3 * 3600), [])  # 00:00: still inside the window
+        sent, seen = [], {}
+
+        def steps(n, threads):
+            seen["running"] = sorted(threads)
+            raise Stop
+
+        with mock.patch.object(dev_jobs.dev_chat, "send", lambda tg, chat, text, *a, **k: sent.append((chat, text))), \
+                mock.patch.object(dev_job_gates.time, "time", lambda: self.now), \
+                mock.patch.object(leases, "auto_release_minutes", lambda cfg=None: 120):
+            WorkerTest.run_main(self, steps, tg=support.FakeTelegram())
+        self.assertEqual(seen["running"], ["next01"])
+        self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "auto"})
+        ((chat, text),) = sent
+        self.assertEqual(chat, 77)
+        self.assertEqual(text, "🛠 Job hold01 lease released\nPR #229 had no decision for 2h, so overlapping jobs "
+                               "may start now. The PR may need a Sync later.")
+        (event,) = [e for e in lease_events() if e["reason"] == "release" and e["trace_id"] == "t_000000000000a229"]
+        self.assertEqual(event["meta"]["trigger"], "auto")
+        (tap,) = [e for e in self.release_events() if e["trace_id"] == "t_000000000000a229"]
+        self.assertEqual(tap["meta"], {"job_id": "hold01", "kind": "lease", "actor": "auto"})
+        self.assertEqual(self.release(), [])  # once
+
+    def test_keep_awake_hold_only_while_a_job_waits(self):
+        self.hold()
+        wanted = lambda: dev_job_gates.awake_wanted(dev_jobs.list_jobs(), 120, now=self.now - 3600)  # noqa: E731
+        self.assertEqual(wanted(), ({}, {}))  # nothing waits
+        dev_jobs.save_job(job("free01", scope=["docs/**"]))
+        self.assertEqual(wanted(), ({}, {}))  # a job that doesn't overlap
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        release_at = dev_job_cards.parse_time("2026-12-05T02:48:00Z").timestamp()
+        self.assertEqual(wanted(), ({"pr-229-ra": "lease auto-release for #229"},
+                                    {"pr-229-ra": int(release_at) + dev_job_gates.AWAKE_GRACE}))
+        # The worker's keep_awake thread writes it through the central API, and drops it after the release.
+        holds = self.tmp / "holds"
+        import awake_holds
+        real_sync, calls = awake_holds.sync, []
+
+        def sync(source, wanted, **kw):
+            calls.append(source)
+            return real_sync(source, wanted, d=holds, **kw)
+
+        def one_pass():
+            stop = mock.Mock(is_set=mock.Mock(side_effect=[False, True]))
+            with mock.patch.object(awake_holds, "sync", sync), \
+                    mock.patch("devjobs.dev_job_worker.AWAKE"), \
+                    mock.patch.object(dev_job_gates.time, "time", lambda: self.now - 3600), \
+                    mock.patch.object(leases, "auto_release_minutes", lambda cfg=None: 120), \
+                    mock.patch.object(dev_jobs, "active_ids", lambda: []):
+                from devjobs import dev_job_worker
+                dev_job_worker.keep_awake(stop)
+            import host_config
+            return [(h["source"], h["key"], h["until"]) for h in host_config.awake().holds(str(holds))]
+
+        with mock.patch("time.time", lambda: self.now - 3600):
+            self.assertEqual(one_pass(), [("dev-jobs", "pr-229-ra", int(release_at) + dev_job_gates.AWAKE_GRACE)])
+            self.assertEqual(self.release(), [dev_jobs.load_job("hold01")])
+            self.assertEqual(one_pass(), [])
+        self.assertEqual(wanted(), ({}, {}))
+
+    def test_keep_hold_is_never_released_and_holds_nothing(self):
+        self.hold(keep_hold=True)
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        self.assertEqual(self.release(now=self.now + 30 * 86400), [])
+        self.assertEqual(dev_job_gates.awake_wanted(dev_jobs.list_jobs(), 120, now=self.now - 3600), ({}, {}))
+        self.assertEqual(self.startable()[1]["next01"], "#229 not merged (held lease)")
+        state, jobs = dev_job_gates.load(), dev_jobs.list_jobs()
+        self.assertEqual(dev_job_gates.auto_release_line(dev_jobs.load_job("hold01"), jobs, state),
+                         "Auto-release: off for this job (--keep-hold)")
+        self.assertIn("Keep hold: yes", dev_jobs.describe(dev_jobs.load_job("hold01"), verbose=True))
+
+    def test_owner_action_in_the_window_supersedes_the_timer(self):
+        self.hold()
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        # A continuation or Sync of the PR queued (or running): no auto-release, no keep-awake hold.
+        dev_jobs.save_job(job("cont01", continues={"pr": 229, "branch": "agent/x"}, created="2026-12-05T01:00:00Z"))
+        self.assertEqual(self.release(), [])
+        self.assertEqual(dev_job_gates.awake_wanted(dev_jobs.list_jobs(), 120, now=self.now - 3600), ({}, {}))
+        # Cancelled at 02:30: the old hold stays and a new window starts then.
+        cont = dev_jobs.load_job("cont01")
+        dev_jobs.save_job(dict(cont, status="cancelled", finished="2026-12-05T02:30:00Z"))
+        self.assertEqual(self.release(), [])
+        self.assertEqual(ids(self.release(now=self.now + 90 * 60)), ["hold01"])
+        # The owner's Release tap within the window: no auto-release or notice afterwards.
+        dev_job_gates._path().unlink()
+        dev_jobs.job_path("cont01").unlink()
+        dev_job_gates.request_release("hold01", "lease", "t_12345678")
+        self.assertEqual(self.release(now=self.now + 86400), [])
+        self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "owner"})
+        self.assertEqual([e["meta"].get("actor") for e in self.release_events() if e["trace_id"] == "t_12345678"],
+                         [None])
+
+    def test_merge_or_close_in_the_window_needs_no_auto_release(self):
+        self.hold()
+        dev_job_gates.record_pr_states("ra", {229: "closed"}, self.now - 3600, "t_12345678")
+        self.assertEqual(self.release(), [])
+
+    def test_after_dependents_still_wait_for_the_merge(self):
+        self.hold()
+        dev_jobs.save_job(job("dep001", after=["hold01"], scope=["docs/**"]))
+        dev_jobs.save_job(job("cont02", after=["hold01"], continuation_of="other1", scope=["docs/**"]))
+        self.assertEqual(ids(self.release()), ["hold01"])
+        _, waits = self.startable()
+        self.assertEqual(waits, {"dep001": "after hold01 (#229 not merged)", "cont02": "after hold01 (#229 not merged)"})
+
+    def test_zero_disables(self):
+        self.hold()
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        self.assertEqual(self.release(minutes=0, now=self.now + 30 * 86400), [])
+        self.assertEqual(dev_job_gates.awake_wanted(dev_jobs.list_jobs(), 0, now=self.now), ({}, {}))
+        with mock.patch.object(host_config_mod(), "settings", lambda cfg=None: {"dev_jobs_auto_release_minutes": "0"}):
+            self.assertEqual(leases.auto_release_minutes(), 0)
+        with mock.patch.object(host_config_mod(), "settings", lambda cfg=None: {}):
+            self.assertEqual(leases.auto_release_minutes(), 120)
+
+    def test_keep_hold_flag_is_signed_and_inherited_by_continuations(self):
+        def start(*extra):
+            before = set(ids(dev_jobs.list_jobs()))
+            line, _ = AgentDevScopeTest.start(self, *extra)
+            (new,) = [j for j in dev_jobs.list_jobs() if j["id"] not in before]
+            return line, new
+        _, first = start("--keep-hold")
+        self.assertTrue(first["keep_hold"])
+        self.assertTrue(turn_record.check_job(dict(first))[0])
+        self.assertFalse(turn_record.check_job(dict(first, keep_hold=False))[0])
+        dev_jobs.save_job(dict(first, status="done", verdict="changes", pr_number=229, finished="2026-12-05T00:48:00Z"))
+        _, cont = start("--continue", "229")
+        self.assertTrue(cont["keep_hold"])
+        _, cont2 = start("--continue", "229", "--no-keep-hold")
+        self.assertNotIn("keep_hold", cont2)
+        _, plain = start()
+        self.assertNotIn("keep_hold", plain)
+
+
+def host_config_mod():
+    import host_config
+    return host_config
 
 
 class SettingsTest(unittest.TestCase):

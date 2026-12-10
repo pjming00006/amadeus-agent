@@ -111,6 +111,7 @@ class QueueTest(unittest.TestCase):
                                                                                  lambda: (None, None)), \
                 mock.patch.object(dev_jobs, "code_hash", lambda: "same"), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
+                mock.patch("devjobs.dev_job_worker.keep_awake"), \
                 mock.patch.object(dev_jobs.time, "sleep", sleep), self.assertRaises(Stop):
             dev_jobs.main()
         self.assertEqual(events, [("start", "norm01"), ("end", "norm01"), ("start", "sync01"), ("end", "sync01"),
@@ -251,6 +252,7 @@ class QueueTraceTest(unittest.TestCase):
             mock.patch.object(dev_jobs.time, "sleep", side_effect=[None, Stop]),
             mock.patch.object(dev_jobs, "root_checked", side_effect=check),
             mock.patch.object(dev_jobs, "spawn") as spawn,
+            mock.patch("devjobs.dev_job_worker.keep_awake"),
             self.assertRaises(Stop),
         ):
             dev_jobs.main()
@@ -336,6 +338,7 @@ class QueueTraceTest(unittest.TestCase):
             mock.patch.object(dev_jobs.time, "sleep", side_effect=Stop),
             mock.patch.object(dev_jobs, "remove_checkouts") as cleanup,
             mock.patch.object(dev_jobs.job_failures, "report"),
+            mock.patch("devjobs.dev_job_worker.keep_awake"),
         ):
             for _ in range(2):
                 with self.assertRaises(Stop):

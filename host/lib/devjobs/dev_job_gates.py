@@ -1,6 +1,9 @@
-"""Persistent PR status and owner releases for the dev-job scheduler."""
+"""Persistent PR status and owner releases for the dev-job scheduler, and the auto-release of held leases nobody
+decided on (auto_release_due / auto_release, run by the worker loop; docs/architecture/dev-jobs.md "Hold")."""
 
 import json
+import re
+import time
 
 from chat.telegram_format import BUTTON, notice
 from devjobs import dev_job_leases as leases
@@ -160,8 +163,112 @@ def remember_closed_dependencies(jobs, state, repo, cutoffs):
                 state.setdefault("closed_dependencies", {}).setdefault(job["id"], {})[jid] = key[1]
 
 
+# --- Auto-release ----------------------------------------------------------------------------------------
+
+AWAKE_SOURCE = "dev-jobs"  # keep-awake holds while an auto-release is pending and a queued job waits for it
+AWAKE_GRACE = 5 * 60      # such a hold lasts this long past the release time
+
+
+def hold_started(holder, jobs):
+    """Epoch seconds when the hold's auto-release window began: the holder's finish, or the end of a later job on
+    the same PR (an owner continuation or Sync that was cancelled leaves the hold but restarts the window)."""
+    times = [parse_time(j.get("finished")) for j in jobs
+             if j["id"] == holder["id"] or (j.get("status") in ("done", "failed", "cancelled") and leases.same_pr(j, holder))]
+    times = [t.timestamp() for t in times if t]
+    return max(times) if times else None
+
+
+def auto_release_due(jobs, state, minutes):
+    """[(holder, release time in epoch seconds)] for held leases the auto-release applies to: not --keep-hold, and
+    no continuation or Sync of that PR queued or running (the owner acted). minutes <= 0: none."""
+    if minutes <= 0:
+        return []
+    out = []
+    for holder in held_leases(jobs, state):
+        if holder.get("keep_hold") or any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)
+                                          for j in jobs):
+            continue
+        started = hold_started(holder, jobs)
+        if started is not None:
+            out.append((holder, started + minutes * 60))
+    return out
+
+
+def lease_waiters(holder, jobs, state, held=None):
+    """Queued jobs that wait only on `holder`'s lease or would after its release: same repo, overlapping scope,
+    no unmet --after dependency."""
+    held = held_leases(jobs, state) if held is None else held
+    by_id = {j["id"]: j for j in jobs}
+    return [job for job in queue_order(jobs)
+            if job.get("repo") == holder.get("repo") and not leases.same_pr(job, holder)
+            and not dependency_wait(job, by_id, state)
+            and leases.leases_overlap(leases.lease_of(holder), inherited_scope(job, held))]
+
+
+def awake_key(holder):
+    """The keep-awake hold key for a held PR: `pr-<number>-<repo>` in the hold-name alphabet, at most 40."""
+    repo = re.sub(r"[^a-z0-9_.-]+", "-", str(holder.get("repo") or "").lower()).strip("-")
+    return f"pr-{holder['pr_number']}-{repo}"[:40].rstrip("-")
+
+
+def awake_wanted(jobs, minutes, now=None):
+    """({key: reason}, {key: until}) for the keep-awake holds of pending auto-releases a queued job waits for."""
+    now = time.time() if now is None else now
+    state = load()
+    held = held_leases(jobs, state)
+    reasons, until = {}, {}
+    for holder, release_at in auto_release_due(jobs, state, minutes):
+        if release_at + AWAKE_GRACE > now and lease_waiters(holder, jobs, state, held):
+            key = awake_key(holder)
+            reasons[key] = f"lease auto-release for #{holder['pr_number']}"
+            until[key] = int(release_at + AWAKE_GRACE)
+    return reasons, until
+
+
+def auto_release(jobs, minutes, now=None):
+    """Release every held lease whose window passed, like an owner Release (same record, lease only: --after
+    dependencies stay). The caller holds job_claim_lock and calls announce_auto_release for each after it.
+    -> the released holders."""
+    now = time.time() if now is None else now
+    state = load()
+    due = [holder for holder, release_at in auto_release_due(jobs, state, minutes) if release_at <= now]
+    if due:
+        for holder in due:
+            state.setdefault("released_leases", {})[holder["id"]] = "auto"
+        host_config.write_json(_path(), state)
+    return due
+
+
+def announce_auto_release(job, minutes, send=None):
+    """The trace events of a Release tap with actor auto, and one notice. send(text): to where the job's result
+    notice went (None: no chat)."""
+    tid = tracing.valid_trace_id(job.get("trace_id")) or tracing.new_trace_id()
+    tracing.write_action("dev_job", "dev_job.release", "ok", None, tid, job_id=job["id"], kind="lease", actor="auto")
+    job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger="auto")
+    if send:
+        span = f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes}m"
+        send(notice(f"🛠 Job {job['id']} lease released",
+                    f"PR #{job['pr_number']} had no decision for {span}, so overlapping jobs may start now. "
+                    "The PR may need a Sync later."))
+
+
 def hold_notice(job):
     return f"Lease: held by PR #{job['pr_number']}"
+
+
+def auto_release_line(job, jobs, state, minutes=None):
+    """The held lease's auto-release, for /job ID and agent-dev show: kept (--keep-hold), off, or when."""
+    if job.get("keep_hold"):
+        return "Auto-release: off for this job (--keep-hold)"
+    minutes = leases.auto_release_minutes() if minutes is None else minutes
+    if minutes <= 0:
+        return "Auto-release: off"
+    due = next((at for holder, at in auto_release_due(jobs, state, minutes) if holder["id"] == job["id"]), None)
+    if due is None:
+        return "Auto-release: paused while a continuation or Sync of this PR is queued or running"
+    left = max(0, int(due - time.time()) // 60)
+    return f"Auto-release: in {left // 60}h{left % 60:02d}m with no decision" if left >= 60 else \
+        f"Auto-release: in {left}m with no decision"
 
 
 def release_buttons(job, kind):

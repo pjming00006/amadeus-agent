@@ -652,7 +652,8 @@ def queue_sync(card, pr, chat_id, trace_id=None):
     files = changed_files(dj.WORKSPACE / card["repo"], f"origin/{card['base']}", f"refs/remotes/origin/{pr['branch']}")
     job = dj.new_job(card["repo"], task, f"Sync #{pr['number']} with {card['base']}", agent, account, chat_id,
                      continues=cont, sync=True, scope=sorted(literal(f) for f in files) or None,
-                     route_id=profile_id, route_mode="none" if profile_id else None)
+                     route_id=profile_id, route_mode="none" if profile_id else None,
+                     keep_hold=earlier.get("keep_hold"))
     dj.queue_job(job, trace_id=trace_id)
     log(f"sync job {job['id']} queued for {card['repo']} #{pr['number']}")
     return job

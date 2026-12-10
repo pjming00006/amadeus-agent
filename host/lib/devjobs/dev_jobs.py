@@ -179,9 +179,11 @@ def describe(job, verbose=False, tz_name=None, now=None):
     """One job's card (lib/devjobs/dev_job_cards.py); verbose (/job <id>, agent-dev show): details + the log's tail."""
     jobs = list_jobs()
     _, waits = startable(jobs, leases.mem_available_mb()) if job.get("status") == "queued" else ([], {})
-    held = job in dev_job_gates.held_leases(jobs, dev_job_gates.load())
+    state = dev_job_gates.load()
+    held = job in dev_job_gates.held_leases(jobs, state)
+    auto = dev_job_gates.auto_release_line(job, jobs, state) if held and verbose else None
     return dev_job_cards.describe(job, verbose, tz_name, now, JOBS_DIR / f"{job.get('id')}.log",
-                                  waits=waits.get(job["id"]), held=held)
+                                  waits=waits.get(job["id"]), held=held, auto_release=auto)
 
 
 def telegram_command(text, tz_name=None, *, on_outcome=None):
@@ -645,7 +647,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
                         selection=job.get("selection"), **route_fields(job), after=[holder["id"]], continuation_of=jid,
-                        sync=job.get("sync"), merge_review=sync)
+                        sync=job.get("sync"), merge_review=sync, keep_hold=job.get("keep_hold"))
 
         def publish():
             self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
