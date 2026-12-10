@@ -13,14 +13,15 @@ from unittest import mock
 import support
 from test_ra_calendar import D, OWNER_TG, RequestBase, rc
 
-ea = h = None
+ea = h = tg_cards = None
 
 
 def lambda_modules():
-    global ea, h
+    global ea, h, tg_cards
     import email_approval
     import handler
-    ea, h = email_approval, handler
+    import telegram_cards
+    ea, h, tg_cards = email_approval, handler, telegram_cards
 
 
 OWNER = int(OWNER_TG)
@@ -231,7 +232,7 @@ class CalendarRoutingTest(RequestBase):
         self.assertEqual(shown, preview + "\n↪️ Sent here: calendar approval chat is not usable (cannot post); "
                          "Make your next request in the group with just you and the bot.")
         self.assertEqual(c2, SHARED)
-        self.assertEqual(note, ea.MOVED_NOTICE)
+        self.assertEqual(note, tg_cards.MOVED_NOTICE)
         for secret in ("Haircut", rid, rh, "calendar"):
             self.assertNotIn(secret, note)
         self.tap_in(OWNER, rid, rh)

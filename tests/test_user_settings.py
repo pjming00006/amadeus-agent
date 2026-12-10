@@ -20,6 +20,7 @@ from chat import telegram_bridge  # noqa: E402
 from ra_common import approval, owner_tz, user_settings  # noqa: E402
 import settings_runtime  # noqa: E402
 import tasks  # noqa: E402
+import telegram_cards  # noqa: E402
 import telegram_settings  # noqa: E402
 
 
@@ -67,7 +68,7 @@ class SettingsTest(unittest.TestCase):
             mock.patch.object(handler, "ALLOWED_USER_IDS", {"42", "99"}),
             mock.patch.object(handler, "telegram_api", side_effect=self.telegram),
             mock.patch.object(telegram_settings.approval, "approval_key", return_value=support.SIGN_KEY),
-            mock.patch.object(telegram_settings.approval, "webhook_secret_now", return_value="test-secret"),
+            mock.patch.object(telegram_cards, "webhook_secret_now", return_value="test-secret"),
             mock.patch.dict("os.environ", {"TIMEZONE": "America/Los_Angeles"}),
             mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"),
         ]
@@ -174,7 +175,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(self.store().snapshot()["timezone"], ("America/Los_Angeles", "default"))
         self.assertEqual(self.tap(card, secret="forged")["statusCode"], 401)
         self.tap(card, user=99)
-        with mock.patch.object(telegram_settings.approval, "webhook_secret_now", return_value="rotated"):
+        with mock.patch.object(telegram_cards, "webhook_secret_now", return_value="rotated"):
             self.tap(card)
         self.tap(card, text=card["text"].replace("Asia/Tokyo", "Europe/Paris"))
         self.assertEqual(self.store().snapshot()["timezone"][1], "default")

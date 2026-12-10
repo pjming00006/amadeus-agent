@@ -22,6 +22,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
+import telegram_cards  # noqa: E402
 from chat import email_relay  # noqa: E402
 from ra_common.agent_profiles import Profile  # noqa: E402
 
@@ -210,8 +211,9 @@ class TasksTest(unittest.TestCase):
         card = self.confirmation(out)
         self.assertEqual((out["profile"], out["profile_name"]), (pin, "pro"))
         self.assertIn(f"Profile: pro · {pin}", card["text"])
-        self.assertFalse(tasks.is_confirm_message(dict(card, text=card["text"].replace("Profile: pro", "Profile: new")),
-                                                  f"task:on:{out['id']}", out["id"]))
+        changed = dict(card, text=card["text"].replace("Profile: pro", "Profile: new"))
+        self.assertFalse(tasks.is_confirm_message(telegram_cards.parse(
+            {"from": {"id": 42}, "data": f"task:on:{out['id']}", "message": changed})))
         self.confirm(out["id"], card)
         self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
 
@@ -494,7 +496,7 @@ class TasksTest(unittest.TestCase):
                 "entities": p.get("entities", []), "reply_markup": p["reply_markup"]}
 
     def confirm(self, task_id, msg):
-        return tasks.handle_callback({"id": "cq", "from": {"id": 42}, "data": f"task:on:{task_id}", "message": msg})
+        return tasks.handle_callback(telegram_cards.parse({"id": "cq", "from": {"id": 42}, "data": f"task:on:{task_id}", "message": msg}))
 
     def test_confirm_tap_enables_the_task(self):
         out = self.create(at="2026-11-24 20:30", summary="Tonight 20:30")
@@ -539,7 +541,7 @@ class TasksTest(unittest.TestCase):
             support.LAMBDA_ACTIVITY.clear()
             for data in (f"task:on:{out['id']}", f"task:del:{out['id']}"):
                 self.sent.clear()
-                r = tasks.handle_callback({"id": "cq", "from": {"id": 43}, "data": data, "message": msg})
+                r = tasks.handle_callback(telegram_cards.parse({"id": "cq", "from": {"id": 43}, "data": data, "message": msg}))
                 self.assertEqual(r["body"], "ok")
                 self.assertEqual(self.sent[-1][1]["text"], "Not allowed.")
             self.assertEqual([(e["outcome"], e["details"]["reason"]) for e in support.LAMBDA_ACTIVITY],
@@ -676,7 +678,7 @@ class TasksTest(unittest.TestCase):
         cq = {"id": "cq", "from": {"id": 42}, "data": data,
               "message": {"chat": {"id": 42}, "message_id": 5, "text": "⏰ Follow-up set",
                           "entities": [{"type": "bold", "offset": 0, "length": 15}]}}
-        return tasks.handle_callback(cq)
+        return tasks.handle_callback(telegram_cards.parse(cq))
 
     def test_followup_cancel_button(self):
         fid = self.followup()["id"]
@@ -893,7 +895,7 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(failed, {"ok": False, "error": "Telegram could not post the confirmation card."})
         restored, _ = tasks.task_settings.read(s, t)
         self.assertEqual(restored["proposal"], pending["proposal"])
-        tasks.handle_callback(first)
+        tasks.handle_callback(telegram_cards.parse(first))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "confirmed")
         first = propose({"reasoning_effort": "low"})
 
@@ -913,22 +915,22 @@ class TasksTest(unittest.TestCase):
         second, = newer
         self.assertIn("Current profile: work-long · claude-alt", second["message"]["text"])
         self.assertIn("Proposed profile: quick · codex-main", second["message"]["text"])
-        tasks.handle_callback(first)
+        tasks.handle_callback(telegram_cards.parse(first))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
-        tasks.handle_callback(dict(second, **{"from": {"id": 7}}))
+        tasks.handle_callback(telegram_cards.parse(dict(second, **{"from": {"id": 7}})))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
-        tasks.handle_callback(dict(second, message=dict(second["message"], text="Altered card")))
+        tasks.handle_callback(telegram_cards.parse(dict(second, message=dict(second["message"], text="Altered card"))))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
 
         staged, stale_etag = tasks.task_settings.read(s, t)
         tasks.retarget(tid, t, "-1009")  # a delivery change while the approval is waiting
-        tasks.handle_callback(second)
+        tasks.handle_callback(telegram_cards.parse(second))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "confirmed")
         self.assertFalse(tasks.task_settings.write(tid, staged, stale_etag))
         conflict = ClientError({"Error": {"Code": "ConditionalRequestConflict"}}, "PutObject")
         with mock.patch.object(s3, "put_object", side_effect=conflict):
             self.assertIsNone(tasks.task_settings.write(tid, staged, stale_etag))
-        tasks.handle_callback(second)
+        tasks.handle_callback(telegram_cards.parse(second))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
         self.assertEqual({k: v for k, v in self.stored(tid).items() if k not in ("chat_id", "chat_title")},
                          {k: v for k, v in persisted.items() if k not in ("chat_id", "chat_title")})
@@ -942,7 +944,7 @@ class TasksTest(unittest.TestCase):
         message["chat"]["id"] = 42
         data = message["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.assertIn("Proposed profile: default", message["text"])
-        tasks.handle_callback({"id": "cq", "from": {"id": 42}, "data": data, "message": message})
+        tasks.handle_callback(telegram_cards.parse({"id": "cq", "from": {"id": 42}, "data": data, "message": message}))
         listed = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((listed["preferences"], listed["profile"]), (approved, "default"))
         self.assertNotIn("profile_name", listed)
