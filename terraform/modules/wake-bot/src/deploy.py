@@ -63,7 +63,7 @@ USAGE = (
     "/deploy <commit>  apply it; if the agent must restart, that waits until it's idle\n"
     "/deploy <commit> now  restart right away if the change needs it"
 )
-CALLBACK_RE = re.compile(r"deploy:([0-9a-f]{40})(:now)?:([A-Za-z0-9_-]{12})")
+CALLBACK_RE = re.compile(rf"deploy:([0-9a-f]{{40}})(:now)?:({owner_decision.DEPLOY_SIGNATURE})")
 OVERVIEW_TITLE = "🚀 Deploy main"
 
 _token = {}

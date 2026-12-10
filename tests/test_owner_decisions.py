@@ -42,6 +42,19 @@ class WireTest(unittest.TestCase):
         self.assertFalse(owner_decision.verify("deploy", DEPLOY_KEY, dict(GOLDEN["deploy"], now=True)))
         self.assertFalse(owner_decision.verify("deploy", DEPLOY_KEY, dict(GOLDEN["deploy_now"], now=False)))
 
+    def test_malformed_signatures_are_refused_before_utf8_encoding(self):
+        for kind, signatures in (
+            ("task_request", ("a" * 63, "A" * 64, "g" * 64)),
+            ("gpu_request", ("a" * 63, "A" * 64, "g" * 64)),
+            ("deploy", ("a" * 11, "a" * 11 + "=")),
+        ):
+            for sig in signatures:
+                with self.subTest(kind=kind, sig=sig):
+                    token = dict(GOLDEN[kind], sig=sig, bad="\ud800")
+                    if kind == "deploy":
+                        token["sha"] = "\ud800"
+                    self.assertFalse(owner_decision.verify(kind, KEY, token))
+
     def test_host_accepts_original_card_signatures(self):
         cards = {
             "email": ("ra-email", "SIGNING_DOMAIN", "ACTIONS"),
@@ -123,9 +136,14 @@ class SigningTidyTest(unittest.TestCase):
         root = support.ROOT
         modules = [path for area in ("host", "terraform/modules/wake-bot/src", "laptop")
                    for path in (root / area).rglob("*.py")]
-        modules.extend(path for path in (root / "host/bin").iterdir()
-                       if path.is_file() and not path.suffix and path.read_bytes().splitlines()[:1]
-                       in ([b"#!/usr/bin/python3"], [b"#!/usr/bin/env python3"]))
+        for path in (root / "host/bin").iterdir():
+            if path.is_file() and path.suffix != ".py":
+                with path.open("rb") as script:
+                    shebang = script.readline()
+                if shebang.startswith(b"#!") and b"python" in shebang:
+                    modules.append(path)
+        self.assertIn(root / "host/bin/ra-email", modules)
+        self.assertIn(root / "host/bin/ra-turn", modules)
         violations = []
         for path in modules:
             name = path.relative_to(root).as_posix()

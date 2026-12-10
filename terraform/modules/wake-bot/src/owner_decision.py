@@ -8,6 +8,12 @@ import base64
 import hashlib
 import hmac
 import json
+import re
+
+from destinations import PROFILE_COMMAND_DOMAIN, profile_command_payload
+
+DEPLOY_SIGNATURE = r"[A-Za-z0-9_-]{12}"
+HEX_SIGNATURE = r"[0-9a-f]{64}"
 
 
 def _fields(*names):
@@ -54,7 +60,7 @@ KINDS = {
     "peer_command": ("ra-mail-peer-switch/v2", _fields("act", "op", "arg", "n", "order", "iat", "exp", "u")),
     "idle_command": ("ra-idle-command/v1", _fields("act", "op", "name", "value", "n", "iat", "exp", "u")),
     "routes_command": ("ra-routes-command/v1", _route_command),
-    "profiles_command": ("ra-profile-command/v1", _fields("act", "op", "source", "name", "n", "iat", "exp", "u")),
+    "profiles_command": (PROFILE_COMMAND_DOMAIN, profile_command_payload),
     "task_request": ("ra-tasks-request/v1", _request),
     "gpu_request": ("ra-gpu-request/v1", _request),
     "deploy": ("ra-deploy-button/v1", _deploy),
@@ -75,7 +81,8 @@ def sign(kind, key, token):
 def verify(kind, key, token):
     """Check only the signature for the caller's expected kind."""
     sig = token.get("sig") if isinstance(token, dict) else None
-    if not isinstance(sig, str) or not sig.isascii():
+    pattern = DEPLOY_SIGNATURE if kind == "deploy" else HEX_SIGNATURE
+    if not isinstance(sig, str) or not re.fullmatch(pattern, sig):
         return False
     try:
         expected = sign(kind, key, token)
