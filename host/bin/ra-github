@@ -674,7 +674,10 @@ def run_bucket(run):
     return "passed" if c in PASSED else "failed" if c in FAILED else "skipped" if c in SKIPPED else "other"
 
 
-NO_CHECKS = "not readable (the credential lacks Checks / Commit statuses: Read; README: GitHub PR status)"
+NO_CHECKS = (
+    "not readable. The Checks API needs a GitHub App when using fine-grained credentials "
+    "(PATs have no Checks permission). For Actions CI, use ra-github logs or ra-github validate-result."
+)
 
 
 def commit_checks(c, ref):

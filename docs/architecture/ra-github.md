@@ -52,6 +52,7 @@ flowchart LR
   App with Checks: Read; a fine-grained token can't read them) `checks` also shows a failed run's output
   title/summary and up to 10 annotations each for 3 runs. `logs` prints the tail (150 lines, at most 500) of up to
   3 failed jobs' logs, or one job of those runs (`--job`), timestamps and ANSI codes stripped.
+  `validate-result` reads a known validate attempt's jobs and test artifact with Actions: Read.
 - **Issues.** `issues` lists the repo's issues, most recently updated first (`--state`, one `--label`, `--limit`
   up to 100). GitHub's issues list has pull requests in it too: they are left out, and `issues` reads up to 3
   pages of 100 to fill the limit, whatever `--limit` is. When those 300 items end before the limit is filled, the
@@ -68,9 +69,13 @@ flowchart LR
   logins go inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced,
   `ra_common.text`). The same block encloses the single JSON line from `validate-result`, with controls
   escaped by JSON. Outside a block are only numbers, fixed words, validated SHAs and times in the owner's zone.
-- **Missing check permissions** (the App or token without Checks / Commit statuses / Actions read): the checks
-  or failed-jobs line says so and names the permission; the rest of the answer still comes. `logs` without
-  Actions read fails with the same note. Without **Issues: Read** `issues` and `issue` fail with one plain line
+- **Unreadable checks.** A 403 or 404 on check runs, annotations or commit statuses leaves that data out.
+  The message points to `ra-github logs` and `ra-github validate-result` for Actions CI. Unreadable check
+  runs and annotations are expected with a fine-grained PAT, which has no Checks permission. With
+  fine-grained credentials, the Checks API needs a GitHub App with Checks: Read.
+- **Unreadable Actions runs.** The failed-jobs line names Actions: Read when the workflow runs are
+  unreadable. `logs` without Actions: Read fails with the same note.
+- **Unreadable issues.** Without **Issues: Read** `issues` and `issue` fail with one plain line
   naming the permission the owner must grant (traced `issues_unreadable`). For the App this is checked before any
   issues request, from the permissions its installation reports: GitHub also lets Pull requests: Read list a repo's
   issues, so the list could answer with PRs only. For the PR token, whose permissions can't be read, a 403 (or a

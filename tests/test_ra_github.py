@@ -52,6 +52,10 @@ LOG_BODY = ("\ufeff2026-12-05T10:00:00.1234567Z ##[group]Run make validate\n"
             "2026-12-05T10:00:04.0000000Z " + EVIL.replace("\n", "\n2026-12-05T10:00:04.0000000Z ") + "\n"
             "2026-12-05T10:00:05.0000000Z ##[error]Process completed with exit code 2.\n")
 FIXTURES = ROOT / "tests" / "fixtures" / "ra_github"
+UNREADABLE_CHECKS_NOTE = (
+    "not readable. The Checks API needs a GitHub App when using fine-grained credentials "
+    "(PATs have no Checks permission). For Actions CI, use ra-github logs or ra-github validate-result."
+)
 
 
 def fixture(name):
@@ -86,7 +90,7 @@ class FakeGitHubAPI:
         self.app_installed = app_installed
         self.mergeable = [True]  # answers for successive GET /pulls/7
         self.fail = None  # (status, message) for repo calls
-        self.no_checks = False  # the credential lacks Checks / Commit statuses: Read (403)
+        self.no_checks = False  # GitHub refuses both check runs and commit statuses (403)
         self.no_actions = False  # the credential lacks Actions: Read (403)
         self.no_annotations = False
         self.log_location = LOG_URL  # where /actions/jobs/<id>/logs redirects
@@ -598,12 +602,14 @@ class VerbsTest(Base):
         self.assertIn("Mergeable: no (conflicts)", self.ok("pr", "repo", "7"))
 
     def test_checks_not_readable_is_said_not_fatal(self):
+        del self.ssm[rg.APP_ID_PARAM]
         self.api.no_checks = True
         out = self.ok("pr", "repo", "7")
-        self.assertIn("Checks: check runs and commit statuses not readable (the credential lacks Checks / Commit "
-                      "statuses: Read; README: GitHub PR status)", out)
+        note = f"check runs and commit statuses {UNREADABLE_CHECKS_NOTE}"
+        self.assertIn(f"Checks: {note}", out.splitlines())
         self.assertIn("Reviews: 1 approved", out)
-        self.assertIn("not readable", self.ok("checks", "repo", HEAD))
+        out = self.ok("checks", "repo", HEAD)
+        self.assertIn(f"Checks for {HEAD} in owner/repo: {note}", out.splitlines())
         self.api.fail = (500, "oops")  # anything else still fails the run
         code, out, err = self.main("checks", "repo", HEAD)
         self.assertEqual(code, 1)
@@ -648,7 +654,7 @@ class VerbsTest(Base):
     def test_annotations_not_readable_is_said(self):
         self.api.no_annotations = True
         out = self.ok("checks", "repo", HEAD)
-        self.assertIn("    annotations not readable (the credential lacks Checks", out)
+        self.assertIn(f"    annotations {UNREADABLE_CHECKS_NOTE}", out.splitlines())
 
     def test_short_sha_has_no_job_details(self):
         out = self.ok("checks", "repo", HEAD[:12])
