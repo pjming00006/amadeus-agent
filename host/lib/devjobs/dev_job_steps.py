@@ -2,6 +2,7 @@
 
 from chat.telegram_format import shorten
 from devjobs.dev_job_cards import MAX_ROUNDS
+from devjobs.dev_job_decision import ACCEPTED
 from devjobs.dev_job_pr import blocking_findings, extract_pr_body, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.job_queue import job_action
@@ -100,6 +101,15 @@ class JobSteps:
             if rnd == MAX_ROUNDS:
                 self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
                 break
+            if self.needs_decision(rnd):  # the owner decides scope vs completeness (lib/devjobs/dev_job_decision.py)
+                choice = self.await_decision(rnd, result)
+                if choice == "accept":
+                    verdict = ACCEPTED
+                    self.update(verdict=verdict)
+                    self.accept_findings(rnd, result)
+                    break
+                if choice != "continue":  # stop or timeout: findings left, as after the last round
+                    break
             self.tell(f"review {rnd} has findings", ("Findings", len(blocking_findings(result))), "The dev agent is fixing them.",
                       emoji="🔁")
             head = self._git(dev_dir, "rev-parse", "HEAD")
@@ -112,7 +122,7 @@ class JobSteps:
             self.turn_check("fix", rnd, head)  # before the push, like after the dev turn
             self.publish_fix(dev_dir, branch, head, gh, self.pr_number, summary)
             self.summary = summary
-        if verdict == "approve":
+        if verdict in ("approve", ACCEPTED):
             self.final_check()
         self.phase = None
         return verdict, result

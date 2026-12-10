@@ -6,6 +6,7 @@
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
+  agent-dev decide ID continue|accept|stop
 
 NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
@@ -30,6 +31,12 @@ defaults to the task of the earlier job on that PR/branch (required when there's
 --keep-hold: if the job ends unresolved, its PR's lease is never auto-released (agent_settings
 dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approval or the owner's Release.
 A continuation of the PR keeps the earlier job's choice unless it passes --keep-hold or --no-keep-hold.
+
+decide answers a job that waits for the owner after review round 2 ("needs decision";
+lib/devjobs/dev_job_decision.py): continue runs fix round 2 and review round 3, accept ends it "done" (accepted
+with follow-ups: the findings go to the PR as follow-ups), stop ends it with findings left. Run it only because the
+owner said so in chat. Root signs the decision (`sudo ra-turn sign decision`, refused where queuing a job is) and the
+job has root check it before it acts on it.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
@@ -57,8 +64,8 @@ import route_dispatch  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
 
-NO_JOBFAIL = ("error: this turn investigates a failed job: it can't start or cancel jobs. Suggest it to the "
-              "owner instead; the message has a Retry button.")
+NO_JOBFAIL = ("error: this turn investigates a failed job or explains a paused one: it can't start, cancel or "
+              "decide jobs. Suggest it to the owner instead.")
 
 
 def refuse_start(reason, message):
@@ -134,6 +141,36 @@ def cmd_start(a):
     print(f"Queued job {job_id}{what} ({where}). First profile: {sel.label()}. Progress comes on Telegram. "
           f"/jobs lists jobs, /stopjob {job_id} cancels.")
 
+def cmd_decide(a):
+    """The owner's decision for a job waiting after review round 2 (module docstring)."""
+    def refuse(reason, message, job=None):
+        dj.job_action(job or {"id": a.id}, "decide", "refused", reason, choice=a.choice)
+        sys.exit(f"error: {message}")
+
+    if not dj.ID_RE.fullmatch(a.id or ""):
+        refuse("invalid_id", "not a job ID", {})
+    try:
+        job = dj.load_job(a.id)
+    except FileNotFoundError:
+        refuse("not_found", "no such job")
+    if not leases.needs_decision(job):
+        refuse("not_waiting", f"job {a.id} isn't waiting for a decision (it is {job.get('status')}); "
+               "agent-dev show it for its state", job)
+    stamp, problem, refused = turn_record.sign("decision", {"job": a.id, "choice": a.choice},
+                                               trace_id=dj.tracing.valid_trace_id(job.get("trace_id")))
+    if problem:
+        dj.job_action(job, "decide", "refused" if refused else "error", "root_refused" if refused else
+                      "root_unavailable", choice=a.choice)
+        sys.exit(f"error: the decision wasn't recorded: root didn't sign it ({problem})")
+    try:
+        host_config.write_json(dj.decision_path(a.id), stamp)
+    except OSError:
+        dj.job_action(job, "decide", "error", "write_failed", choice=a.choice)
+        raise
+    dj.job_action(job, "decide", "ok", choice=a.choice)
+    print(f"Decision for job {a.id}: {a.choice}. The job takes it within a minute; progress comes in chat.")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="agent-dev", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -155,12 +192,19 @@ def main():
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")
+    d = sub.add_parser("decide", help="the owner's decision for a job that needs one")
+    d.add_argument("id")
+    d.add_argument("choice", choices=dj.DECISIONS)
     a = ap.parse_args()
     if getattr(a, "old_route", None) is not None:
         s.error("--agent and --account were removed. Use --profile NAME_OR_ID.")
-    if a.cmd in ("start", "cancel") and (turn_record.read_only() or os.environ.get("RA_TASK_KIND") == "jobfail"):
+    if a.cmd in ("start", "cancel", "decide") and (turn_record.read_only()
+                                                  or os.environ.get("RA_TASK_KIND") == "jobfail"):
         if a.cmd == "cancel":
             dj.trace_cancel_refusal(a.id)
+        elif a.cmd == "decide":
+            dj.job_action({"id": a.id} if dj.ID_RE.fullmatch(a.id) else {}, "decide", "refused", "read_only",
+                          choice=a.choice)
         else:
             dj.job_action({}, "start", "refused", "read_only")
         if turn_record.current() == "unknown" and turn_record.sandboxed():
@@ -175,6 +219,8 @@ def main():
             print(dj.describe(dj.load_job(a.id), verbose=True, tz_name=dj.local_tz_name()))
         elif a.cmd == "cancel":
             print(dj.request_cancel(a.id))
+        elif a.cmd == "decide":
+            cmd_decide(a)
     except (ValueError, FileNotFoundError) as e:
         sys.exit(f"error: {e if isinstance(e, ValueError) else 'no such job'}")
 

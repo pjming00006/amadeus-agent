@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from chat import chat_selection
 import accounts  # same directory
 import host_config  # same directory
-from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
+from devjobs.dev_job_leases import WHOLE_REPO, lease_of, needs_decision, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
 from chat.telegram_format import compact_duration, shorten
 
@@ -21,7 +21,8 @@ MAX_ROUNDS = 3  # review rounds per job (dev_jobs.MAX_ROUNDS is this)
 # m1lke7 in remote-agent", "Waits: memory (…)") and its declared scope when it has one.
 
 JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
-VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly"}
+VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly",
+                 "accepted": "accepted with follow-ups"}  # accepted: lib/devjobs/dev_job_decision.py
 RECENT_FINISHED = 5
 
 
@@ -50,7 +51,7 @@ def job_state(job, now, position=None):
     ran = compact_duration((finished - started).total_seconds()) if started and finished else None
     if status == "running":
         so_far = compact_duration((now - started).total_seconds()) if started else None
-        word = "paused" if job.get("waiting") else "running"
+        word = "needs decision" if needs_decision(job) else "paused" if job.get("waiting") else "running"
         state = f"{word} {so_far}" if so_far else word
         if job.get("round"):
             state += f" · review {job['round']}/{MAX_ROUNDS}"
@@ -97,8 +98,10 @@ def job_times(job, now, zone):
 
 
 def job_emoji(job):
-    if job.get("status") == "done" and job.get("verdict") not in (None, "approve", "clean"):
+    if job.get("status") == "done" and job.get("verdict") not in (None, "approve", "clean", "accepted"):
         return "⚠️"  # done, but with findings left or needing the owner
+    if needs_decision(job):
+        return "⚠️"  # waits for the owner (agent-dev decide)
     if job.get("status") == "running" and job.get("waiting"):
         return "⏸️"  # paused until another job ends (lib/devjobs/dev_job_leases.py)
     return JOB_EMOJI.get(job.get("status"), "❓")
@@ -135,6 +138,8 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
         lines.append(f"  Lease: {short_lease(lease_of(job))}")
         if job.get("waiting"):
             lines.append(f"  Paused: waits for {job['waiting'].get('for')}: {job['waiting'].get('reason')}")
+        if needs_decision(job):
+            lines.append(f"  Needs decision: continue, accept or stop (agent-dev decide {job.get('id')})")
     elif job.get("status") == "queued":
         if WHOLE_REPO not in scope_of(job):
             lines.append(f"  Scope: {short_lease(scope_of(job))}")
