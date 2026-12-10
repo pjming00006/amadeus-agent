@@ -354,7 +354,7 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             (the owner's zone: chat config "timezone", ra-mail), delegations.py (peer reply
                             mappings: ra-email, ra-mail), routes.py (job routing rules: ra-routes writes,
                             lib/job_routes.py reads); + sandbox_net.py/sandbox_relay.py,
-                            copied from host/lib by agentctl install (ra-app egress), signed.py (root-signed agent-tasks
+                            copied from host/lib by agentctl install (ra-app egress), signed.py (host signature verification and root-signed agent-tasks
                             requests and dev jobs: ra-turn sign/check), awake.py (keep-awake holds and the idle
                             settings: agentctl idle-check, /host, ra-idle, lib/awake_holds.py), sent_ids.py
                             (Gmail ids of ra-email's sends: ra-mail skips the bot's own copy by id), turn.py (root's turn records:
@@ -445,6 +445,7 @@ scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the h
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
+                            owner_decision.py: signing registry and signature checks for decisions and root-signed requests;
                             restarts.py: the /deploy overview's restart forecast from the changed files;
                             task_settings.py: owner-approved preference edits in the bot-only task-settings S3 prefix;
                             routes.py: /routes (status from the bridge; set|reset signed for `ra-routes --approval`);

@@ -54,8 +54,6 @@ root-owned copy in /usr/local/lib/remote-agent.
 """
 
 import datetime
-import hashlib
-import hmac
 import ipaddress
 import json
 import os
@@ -134,7 +132,7 @@ load_rootlib()
 
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, instance_switches, sealed  # noqa: E402
+from ra_common import activity, approval, files, instance_switches, sealed, signed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
@@ -463,11 +461,11 @@ def take_request(token, now):
             raise Refused(f"request {rid} isn't pending (expired or discarded)")
         meta = json.loads(read_private(request_file(rid)))
         h = approval.request_hash(meta)
-        if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
+        if meta.get("id") != rid or not signed.matches(h, token["h"]):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -499,7 +497,7 @@ def apply_open(token, now):
 # ---- the switch ----------------------------------------------------------------------------------
 
 def switch_signing_input(t):
-    """Same as switch_signing_input() in the wake bot's homeline.py (the domain follows the act)."""
+    """Same as the wake bot's owner_decision.py (the domain follows the act)."""
     domain = SWITCHES[t["act"]][0]
     return "\n".join([domain, t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]), t["u"]]).encode()
 
@@ -511,8 +509,7 @@ def check_switch_token(token, key, now):
     if not (isinstance(token, dict) and set(token) == set(shape) and all(
             (isinstance(token[k], str) or k in ("v", "iat", "exp")) and ok(token[k]) for k, ok in shape.items())):
         raise Refused("not a well-formed /homeline or /laptop command")
-    want = hmac.new(key, switch_signing_input(token), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, token["sig"]):
+    if not signed.verify(key, switch_signing_input(token), token["sig"]):
         raise Refused("the command's signature is wrong (not from the owner's Telegram)")
     if token["exp"] <= now:
         raise Refused(f"the command expired; send {SWITCHES[token['act']][4]} again")

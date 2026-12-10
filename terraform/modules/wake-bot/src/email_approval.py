@@ -77,7 +77,6 @@ new dev jobs elsewhere; the owner's own /routes is in routes.py) the same way, i
 """
 
 import hashlib
-import hmac
 import json
 import re
 import secrets
@@ -86,6 +85,7 @@ import unicodedata
 
 import activity
 import handler as h
+import owner_decision
 from activity_event import valid_trace_id
 from chat.chat_delivery import REASONS, note as delivery_note, with_note
 from chat.telegram_failures import chat_failure_reason
@@ -128,76 +128,6 @@ def normalize(text):
 
 def preview_sha(text):
     return hashlib.sha256(normalize(text).encode("utf-8")).hexdigest()
-
-
-def signing_input(t):
-    """Same as ra_common.approval.signing_input() in ra-email's domain ("ra-email-approval/v1")."""
-    return "\n".join(["ra-email-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def sign(key, token):
-    return hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
-
-
-def drive_signing_input(t):
-    """Same as ra_common.approval.signing_input() in ra-drive's domain: its own first line (domain separation)."""
-    return "\n".join(["ra-drive-share/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def sign_drive(key, token):
-    return hmac.new(key, drive_signing_input(token), hashlib.sha256).hexdigest()
-
-
-def app_signing_input(t):
-    """Same as ra_common.approval.signing_input() in ra-app's domain: its own first line (domain separation)."""
-    return "\n".join(["ra-app-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def sign_app(key, token):
-    return hmac.new(key, app_signing_input(token), hashlib.sha256).hexdigest()
-
-
-def calendar_signing_input(t):
-    """Same as signing_input() in host/bin/ra-calendar (ra_common.approval, domain "ra-calendar-event/v1")."""
-    return "\n".join(["ra-calendar-event/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def sign_calendar(key, token):
-    return hmac.new(key, calendar_signing_input(token), hashlib.sha256).hexdigest()
-
-
-def homeline_signing_input(t):
-    """Same as the open approvals' signing_input() in host/bin/ra-homeline (domain "ra-homeline-open/v1")."""
-    return "\n".join(["ra-homeline-open/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def sign_homeline(key, token):
-    return hmac.new(key, homeline_signing_input(token), hashlib.sha256).hexdigest()
-
-
-def routes_signing_input(t):
-    """Same as ra_common.approval.signing_input() in host/bin/ra-routes' proposal domain ("ra-routes-proposal/v1")."""
-    return "\n".join(["ra-routes-proposal/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def sign_routes(key, token):
-    return hmac.new(key, routes_signing_input(token), hashlib.sha256).hexdigest()
-
-
-def sign_peer(key, token):
-    signed = "\n".join(["ra-mail-peer/v1", token["id"], token["h"], token["a"], str(token["exp"]),
-                        token["p"], token["u"]]).encode()
-    return hmac.new(key, signed, hashlib.sha256).hexdigest()
-
-
-def sendas_signing_input(t):
-    """Same as sendas_signing_input() in host/bin/ra-email: its own first line (domain separation)."""
-    return "\n".join(["ra-email-sendas/v1", t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]),
-                      t["u"]]).encode()
-
-
-def sign_sendas(key, token):
-    return hmac.new(key, sendas_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def approval_key():
@@ -444,7 +374,7 @@ def handle_callback(cq, headers, kind="email"):
             text = preview  # Root compares the signed hash with its complete original preview.
     token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
-    token["sig"] = k["sign"](key, token)
+    token["sig"] = owner_decision.sign(kind, key, token)
     print(f"{kind} request {m[2]}: {action} approved by {user_id}")
     # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
     keep = kind == "peer" or (kind == "email" and "Correspondent: Owner approval required" in text.splitlines())
@@ -477,9 +407,7 @@ def cmd_peer(text, chat_id, user_id, date, update_id):
         now = int(time.time())
         token = {"v": 2, "act": "peer", "op": op, "arg": words[1], "n": secrets.token_hex(16),
                  "order": f"{date}:{update_id}", "iat": now, "exp": now + APPROVAL_TTL, "u": user_id}
-        signed = "\n".join(["ra-mail-peer-switch/v2", "peer", op, words[1], token["n"], token["order"],
-                            str(now), str(token["exp"]), user_id]).encode()
-        token["sig"] = hmac.new(key, signed, hashlib.sha256).hexdigest()
+        token["sig"] = owner_decision.sign("peer_command", key, token)
         body = {"peer_approval": token}
     else:
         return h.telegram_reply(chat_id, notice("❓ Unknown /peer option",
@@ -516,12 +444,12 @@ def handle_routes_callback(cq, headers):
 KINDS = {
     # Peer cards are drawn by the bridge (lib/chat/mail_turns.py); every letter's label is listed for the check.
     "peer": {"re": re.compile(r"peer:([prhi]):([0-9a-f]{12}):([0-9a-f]{32})"),
-             "actions": {"p": "process", "r": "resume", "h": "hold", "i": "ignore"}, "sign": sign_peer,
+             "actions": {"p": "process", "r": "resume", "h": "hold", "i": "ignore"},
              "queue": "peer_approval", "buttons": RESUME_BUTTONS, "old_labels": PEER_OLD_LABELS,
              "results": {"process": "Starting a new conversation…", "resume": "Sending it back to its conversation…",
                          "hold": "Keeping for later…", "ignore": "Ignoring…"},
              "not_preview": "This message can't approve processing an email."},
-    "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
+    "email": {"re": CALLBACK_RE, "actions": ACTIONS, "queue": "email_approval",
               # "a" allows the To addresses only, the ones the preview lists (ra-email; never Cc).
               "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow To 7 Days")]],
               # Cards shown before the rename: same action, and the host allows To only for them too.
@@ -529,25 +457,25 @@ KINDS = {
               "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing To for 7 days…",
                           "discard": "Discarding…"},
               "not_preview": "This message can't approve an email."},
-    "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "sign": sign_drive, "queue": "drive_approval",
+    "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "queue": "drive_approval",
               "buttons": [[("s", BUTTON["share"]), ("d", BUTTON["discard"])]],
               "results": {"share": "Approved: sharing…", "discard": "Discarding…"},
               "not_preview": "This message can't approve a Drive share."},
-    "app": {"re": APP_CALLBACK_RE, "actions": APP_ACTIONS, "sign": sign_app, "queue": "app_approval",
+    "app": {"re": APP_CALLBACK_RE, "actions": APP_ACTIONS, "queue": "app_approval",
             "buttons": [[("a", "✅ Approve"), ("d", "🗑 Discard")]],
             "results": {"approve": "Approved: running…", "discard": "Discarding…"},
             "not_preview": "This message can't approve an app request."},
-    "calendar": {"re": CALENDAR_CALLBACK_RE, "actions": CALENDAR_ACTIONS, "sign": sign_calendar,
+    "calendar": {"re": CALENDAR_CALLBACK_RE, "actions": CALENDAR_ACTIONS,
                  "queue": "calendar_approval",
                  "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                  "results": {"approve": "Approved: changing the calendar…", "discard": "Discarding…"},
                  "not_preview": "This message can't approve a calendar change."},
-    "homeline": {"re": HOMELINE_CALLBACK_RE, "actions": HOMELINE_ACTIONS, "sign": sign_homeline,
+    "homeline": {"re": HOMELINE_CALLBACK_RE, "actions": HOMELINE_ACTIONS,
                  "queue": "homeline_approval",
                  "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                  "results": {"approve": "Approved: the agent may open it once…", "discard": "Discarding…"},
                  "not_preview": "This message can't approve a home-line page."},
-    "routes": {"re": ROUTES_CALLBACK_RE, "actions": ROUTES_ACTIONS, "sign": sign_routes, "queue": "routes_approval",
+    "routes": {"re": ROUTES_CALLBACK_RE, "actions": ROUTES_ACTIONS, "queue": "routes_approval",
                "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                "results": {"approve": "Approved: applying the change…", "discard": "Discarding…"},
                "not_preview": "This message can't approve a route or profile change."},
@@ -636,6 +564,6 @@ def handle_sendas_callback(cq, headers):
     now = int(time.time())
     token = {"v": 1, "act": "set_from", "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": user_id}
-    token["sig"] = sign_sendas(key, token)
+    token["sig"] = owner_decision.sign("sendas", key, token)
     print(f"sendas {mode} approved by {user_id}")
     return queue_signed(cq, chat_id, user_id, msg, "email_approval", token, f"Switching to {SENDAS_LABELS[mode]}…")
