@@ -25,6 +25,8 @@ Pinned overview (lib/chat/overview.py): one silent, pinned message in the owner'
 their tap, dev jobs, tasks due), edited on change from the main loop's tick; /overview on|off.
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task queued/finished, the owner
 active), so `agentctl idle-check` can stop the host after task_idle_stop_minutes when a task was the last thing.
+Keep-awake hold: while turns are queued or running the bridge keeps one hold (Workers.awake_tick,
+lib/awake_holds.py), which `agentctl idle-check` counts as activity.
 
 Chat fallback starts a new conversation on another profile after a verified rejection. A quota
 refusal offers a Continue button bound to the stalled turn and the target ID. Context is carried
@@ -684,7 +686,8 @@ def queue_timestamp(message):
 class Bridge(Controls, Workers):
     tb = sys.modules[__name__]  # bridge_controls reaches this module's functions through it
 
-    def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None):
+    def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
+                 keep_awake=False):
         self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
         self.tb.TG = tg  # run_agent's side notices (gpu_wake)
         self.owner = owner              # the owner's chat (= user) id for forwarded-email turns; None: off
@@ -692,6 +695,8 @@ class Bridge(Controls, Workers):
         # agent's last transcript write (epoch), snapshotted when a task is queued.
         self.marker_path, self.activity = marker_path, activity or (lambda: 0)
         self.marker = idle_stop.read_marker(marker_path) if marker_path else {}
+        # A keep-awake hold while turns are queued or running (awake_tick; off in tests).
+        self.keep_awake, self.awake_busy, self.awake_at = keep_awake, None, 0.0
         self.allowed = allowed          # replaced (not mutated) by main() on refresh
         self.state = state              # chat state: only under self.lock
         self.lock = threading.RLock()   # guards state (main thread: /new, /agent; workers: turns)
@@ -735,6 +740,7 @@ class Bridge(Controls, Workers):
                                 gpu_idle_notice, gateway_budget_notice):
                     feature.tick(self)
                 self.idle_tick()
+                self.awake_tick()
             except Exception as e:  # noqa: BLE001
                 log(f"poll error (retrying in {backoff} s): {e!r}")
                 time.sleep(backoff)
@@ -867,7 +873,7 @@ def main():
     bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
                     set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
-                    owner=next(iter(host_config.chat_users(cfg)), None))
+                    owner=next(iter(host_config.chat_users(cfg)), None), keep_awake=True)
     chat_titles.set_client(bridge.tg)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)

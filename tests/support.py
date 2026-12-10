@@ -20,6 +20,7 @@
 - lib/mcp_host/mcp_runtime.py: download progress stays out of unattended stderr and is available to test captures
 - lib/chat/dev_chat.py (the /devchat setting), lib/chat/chat_titles.py (group titles seen) and lib/chat/overview.py
   (the pinned overview's message id and on/off) -> a temporary dir
+- ra_common.awake (keep-awake holds, root's first-seen record, the idle override and config) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
   `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job() and
   verify_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
@@ -121,6 +122,18 @@ import ra_common.correspondents  # noqa: E402
 RULES = tempfile.mkdtemp(prefix="ra-rules-")
 atexit.register(shutil.rmtree, RULES, True)
 ra_common.correspondents.RULES_DIR = os.path.join(RULES, "none")
+
+# Keep-awake holds and idle settings (ra_common.awake): throwaway paths, never the host's own holds dir (a test's
+# hold would keep the real host up), root's first-seen record, override or config.
+import ra_common.awake  # noqa: E402
+
+AWAKE = tempfile.mkdtemp(prefix="ra-awake-")
+atexit.register(shutil.rmtree, AWAKE, True)
+ra_common.awake.HOLDS_DIR = os.path.join(AWAKE, "holds")
+ra_common.awake.SEEN_FILE = os.path.join(AWAKE, "run/awake-seen.json")
+ra_common.awake.OVERRIDE_DIR = os.path.join(AWAKE, "idle")
+ra_common.awake.OVERRIDE_FILE = os.path.join(AWAKE, "idle/settings.json")
+ra_common.awake.CONFIG_FILE = os.path.join(AWAKE, "config.json")
 
 # Root's turn records (ra_common.turn): a throwaway dir that doesn't exist yet, so no test sees a live record of
 # the host (e.g. `make validate` from inside a read-only turn). The bridge's `sudo ra-turn begin` is recorded here.

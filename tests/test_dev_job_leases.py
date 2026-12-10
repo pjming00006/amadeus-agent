@@ -328,10 +328,13 @@ class MarkerTest(JobsDirTest):
         self.assertEqual(self.shell_fn("host/bin/agentctl", "running_jobs", "running_jobs").stdout.strip(),
                          "aaaaaa bbbbbb")
 
-    def test_idle_check_deploy_and_ra_sleep_use_the_markers(self):
+    def test_idle_check_uses_holds_deploy_and_ra_sleep_use_the_markers(self):
         agentctl = (support.ROOT / "host/bin/agentctl").read_text()
         idle = agentctl[agentctl.index("cmd_idle_check() {"):]
-        self.assertIn("if running_jobs >/dev/null; then last=$now; busy=1; fi", idle[:idle.index("\n}\n")])
+        idle = idle[:idle.index("\n}\n")]
+        # a running job keeps the host up through its keep-awake hold (lib/devjobs/dev_job_worker.py keep_awake)
+        self.assertNotIn("running_jobs", idle)
+        self.assertIn('holds=$(awake holds-check --boot "$boot"', idle)
         self.assertIn('if jobs=$(running_jobs) && systemctl is-active --quiet "$JOBS_UNIT"; then', agentctl)
         self.assertNotIn("JOBS_ACTIVE", agentctl)
         sleep = (support.ROOT / "host/bin/ra-sleep").read_text()

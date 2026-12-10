@@ -21,6 +21,7 @@ with "laptop": true (/laptop status) to `--laptop-status`.
 Job routing ({"routes_approval": {...}}: the owner's /routes set|reset, signed by the Lambda, or an Approve / Discard
 tap under an agent's proposal) goes to `sudo -n ra-routes --approval`; {"routes_status": true} (/routes, host
 running) is answered here from root's rules file (lib/job_routes.py), display only.
+The owner's idle settings ({"idle_approval": {...}}: /idle, signed by the Lambda) go to `sudo -n ra-idle --approval`.
 Scheduled task lists with pins ({"task_list": {...}}) use the host's current profile catalog.
 """
 
@@ -41,8 +42,9 @@ RA_APP = "/usr/local/bin/ra-app"
 RA_CALENDAR = "/usr/local/bin/ra-calendar"
 RA_HOMELINE = "/usr/local/bin/ra-homeline"
 RA_ROUTES = "/usr/local/bin/ra-routes"
+RA_IDLE = "/usr/local/bin/ra-idle"
 TRACED_APPROVALS = ("email_approval", "drive_approval", "calendar_approval", "app_approval", "repo_created",
-                    "routes_approval")
+                    "routes_approval", "idle_approval")
 
 
 def stderr_tail(p, chars):
@@ -244,6 +246,11 @@ def run_repo_created(tg, body, runner=subprocess.run):
     run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
 
 
+def run_idle_approval(tg, body, runner=subprocess.run):
+    """Pass the owner's signed /idle change to root-run ra-idle."""
+    run_email_approval(tg, body, runner, RA_IDLE, "idle_approval", "❌ Idle settings not changed")
+
+
 def changes_routing(body):
     token = body.get("routes_approval")
     return isinstance(token, dict) and (token.get("act") == "routes" or token.get("a") == "approve")
@@ -255,6 +262,7 @@ def wanted(body):
                                        or "app_approval" in body or "calendar_approval" in body
                                        or "repo_created" in body or "homeline_approval" in body
                                        or "routes_approval" in body or bool(body.get("routes_status"))
+                                       or "idle_approval" in body
                                        or bool(body.get("profiles_status")) or bool(body.get("task_list"))
                                        or "peer_approval" in body or bool(body.get("peer_status"))
                                        or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
@@ -288,6 +296,8 @@ def relay(tg, body):
         run_homeline_status(tg, body)
     elif "routes_approval" in body:
         run_routes_approval(tg, body)
+    elif "idle_approval" in body:
+        run_idle_approval(tg, body)
     elif body.get("profiles_status"):
         run_profiles_status(tg, body)
     elif body.get("routes_status"):

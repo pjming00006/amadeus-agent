@@ -166,6 +166,11 @@ runner, PR sync/validate, the pre-push guard):
   own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.
   `power.idle_stop` records the host's idle shutdown request and whether systemd accepted it.
+  `power.idle_set` / `power.idle_reset` (ra_common/awake.py change(), tool `ra-idle`: meta `setting`, `value`,
+  `previous`, `source`, `via`) record an owner's /idle change; ra-idle's own run is `idle.command` (refusals:
+  `approval` for a bad signature, expiry or replay) or `idle.status`. The bridge and the jobs worker write the
+  agent actions `awake.hold` / `awake.release` (tool `awake`: meta `source`, `holds`; refreshes aren't traced) and
+  `awake.sync` (error `write_failed`) for their keep-awake holds.
   `power.sleep` and `power.cancel` use the ra-sleep caller's trace ID.
   The wake-bot records automatic host wakes as system activity, including failures. The asynchronous wait
   and EC2 start share a trace ID. Accepted requests do not assert that the host reached its target state.
