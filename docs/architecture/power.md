@@ -73,6 +73,8 @@ Who writes them today:
 
 - The dev-job worker (`source devjob`, key = job id): one hold per running job (the `jobs/active/` markers),
   refreshed every minute (ttl 15 min) and at once when a job starts or ends.
+- The dev-job worker (`source dev-jobs`, key `pr-<number>-<repo>`): while a held PR lease's auto-release is
+  pending and a queued job waits for it, until the release time + 5 min ([dev jobs](dev-jobs.md), "Auto-release").
 - The chat bridge (`source bridge`, key `turns`): while chat turns, tasks included, are queued or running;
   refreshed every minute (ttl 15 min), released once nothing waits.
 
