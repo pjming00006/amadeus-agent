@@ -519,6 +519,7 @@ class SudoersTest(unittest.TestCase):
             body = agentctl[agentctl.index(f"{name}() {{"):]
             fns += body[:body.index("\n}\n") + 3]
         roots = re.search(r"^ROOT_TOOLS=\(.*\)$", agentctl, re.M).group(0)
+        roots += "\n" + re.search(r"^SERVICE_TOOLS=\(.*\)$", agentctl, re.M).group(0)
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         for d in ("sudoers.d", "secrets", "traces/actions", "traces/turns", "lib", "activity"):  # what the stubbed install would make
@@ -539,7 +540,7 @@ class SudoersTest(unittest.TestCase):
         tools = ("/usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, "
                  "/usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-github, "
                  "/usr/local/bin/ra-homeline, /usr/local/bin/ra-gpu, "
-                 "/usr/local/bin/ra-turn, /usr/local/bin/ra-routes")
+                 "/usr/local/bin/ra-turn, /usr/local/bin/ra-routes, /usr/local/bin/ra-idle")
         self.assertIn(f"Cmnd_Alias REMOTE_AGENT_TOOLS = {tools}\n", text)
         self.assertIn('Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"\n', text)
         self.assertIn("agent ALL=(root) NOPASSWD: REMOTE_AGENT_TOOLS\n", text)

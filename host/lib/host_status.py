@@ -3,7 +3,8 @@
 Reads /proc, shutil.disk_usage and os.getloadavg only (no extra dependencies) and
 never prints secrets. Provider-neutral: the agents' last activity (for the idle
 auto-stop estimate) comes from the optional provider_last_activity of the main and
-chat_fallback providers, plus the bridge's owner-activity marker (lib/idle_stop.py).
+chat_fallback providers, plus the bridge's owner-activity marker (lib/idle_stop.py). Idle settings and keep-awake
+holds come from ra_common/awake.py, the reader agentctl idle-check uses too.
 """
 
 import os
@@ -104,27 +105,41 @@ def owner_activity():
         return 0
 
 
-def idle_line(cfg, jobs_active):
-    """Auto-stop status, mirroring `agentctl idle-check` (which runs on a timer, so it's approximate)."""
-    minutes = int(cfg.get("idle_stop_minutes") or 0)
+def minutes_text(v):
+    return "off" if v == 0 else f"{v} min"
+
+
+def idle_lines(cfg, now=None):
+    """Auto-stop status, mirroring `agentctl idle-check` (which runs on a timer, so it's approximate): the idle
+    settings and where each comes from, the active keep-awake holds (ra_common/awake.py, the same reader), then
+    when the host would stop."""
+    now = time.time() if now is None else now
+    settings, holds = host_config.awake().status(int(now))
+    minutes = settings["idle_stop_minutes"][0]
+    lines = ["Idle settings: " + " · ".join(
+        f"{label} {minutes_text(settings[name][0])} ({settings[name][1]})"
+        for label, name in (("stop", "idle_stop_minutes"), ("after a task", "task_idle_stop_minutes"),
+                            ("hold max", "awake_hold_max_minutes")))]
+    if holds:
+        lines.append(f"Keep-awake holds: {len(holds)}")
+        for h in holds:
+            lines.append(f"  {h['source']} {h['key']} · {h['reason'] or 'no reason given'} · "
+                         f"ends in {duration(max(0, h['ends'] - now))}")
     if minutes <= 0:
-        return "Auto-stop: off"
+        return lines + ["Auto-stop: off"]
     head = f"Auto-stop: after {minutes} min idle"
-    busy = []
-    if jobs_active:
-        busy.append("dev job")
+    busy = ["hold"] if holds else []
     if ssm_session_open():
         busy.append("SSM session")
     if os.getloadavg()[1] >= 0.5:  # agentctl uses the 5-minute load
         busy.append("load")
     if busy:
-        return f"{head} · busy ({', '.join(busy)})"
-    now = time.time()
+        return lines + [f"{head} · busy ({', '.join(busy)})"]
     boot = now - uptime_seconds()
     last = max(boot, owner_activity(), *map(provider_last_activity, activity_providers(cfg)))
     idle = max(0, now - last)
     left = minutes * 60 - idle
-    return f"{head} · idle {duration(idle)}, stops in ~{duration(max(0, left))}"
+    return lines + [f"{head} · idle {duration(idle)}, stops in ~{duration(max(0, left))}"]
 
 
 def jobs_line():
@@ -204,7 +219,7 @@ def report(bridge_note=None):
     l1, l5, l15 = os.getloadavg()
     lines.append(f"Load {l1:.2f} {l5:.2f} {l15:.2f} · {os.cpu_count() or '?'} CPUs")
 
-    jobs, jobs_active = jobs_line()
+    jobs, _ = jobs_line()
     lines.append(jobs)
     if bridge_note:
         lines.append(bridge_note)
@@ -218,7 +233,7 @@ def report(bridge_note=None):
     if RESTART_FLAG.exists():
         lines.append("Agent restart pending (runs once the agent is quiet)")
     try:
-        lines.append(idle_line(config(), jobs_active))
+        lines.extend(idle_lines(config()))
     except Exception as e:  # noqa: BLE001
         lines.append(f"Auto-stop: unknown ({type(e).__name__})")
     return "\n".join(lines)

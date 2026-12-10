@@ -3,7 +3,8 @@
 Every 5 s: reap finished job threads; pick the first queued job dev_jobs.startable() lets start (file-scope
 leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), have root check it
 (job_queue.root_checked), claim it (status running, lease, running marker) and run it in its own thread (spawn).
-One start per pass, so the next pass sees its lease and, a minute later, its memory. After a deploy it starts
+One start per pass, so the next pass sees its lease and, a minute later, its memory. A keep_awake thread keeps one
+keep-awake hold per running job (lib/awake_holds.py) for agentctl idle-check. After a deploy it starts
 no new job and exits once no job runs, so systemd restarts it with the new code.
 
 Everything goes through the dev_jobs module (dj.*), so tests patch one place.
@@ -15,8 +16,11 @@ import sys
 import threading
 import time
 
+import awake_holds
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
+
+AWAKE = threading.Event()  # set: refresh the running jobs' keep-awake holds now (keep_awake)
 
 
 def _dj():
@@ -95,6 +99,19 @@ def spawn(job, tg, default_chat):
     return t
 
 
+def keep_awake(stop=None):
+    """One keep-awake hold per running job (source "devjob", key = job id, from the jobs/active markers), refreshed
+    every awake_holds.EVERY s or when AWAKE is set; agentctl idle-check counts them. A thread of main()."""
+    dj = _dj()
+    while not (stop and stop.is_set()):
+        AWAKE.clear()
+        try:
+            awake_holds.sync("devjob", {jid: "dev job running" for jid in dj.active_ids()})
+        except Exception as e:  # noqa: BLE001 (never end the thread: the next pass retries)
+            dj.log(f"keep-awake holds: {e!r}")
+        AWAKE.wait(awake_holds.EVERY)
+
+
 def recover_jobs(jobs, tg, default_chat):
     """Convert authenticated legacy PR waits before starting any queued jobs."""
     dj = _dj()
@@ -143,8 +160,10 @@ def main():
     started_with = dj.code_hash()
     tg, default_chat = dj.telegram()
     rejected = set()
+    threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
     recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
+    AWAKE.set()
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
     threads, restart = {}, False
     last_start = time.monotonic() - dj.leases.START_GAP
@@ -152,6 +171,7 @@ def main():
         for jid, t in list(threads.items()):
             if not t.is_alive():
                 del threads[jid]
+                AWAKE.set()
                 # A deploy doesn't restart this worker mid-job; pick up new code once NO job runs.
                 restart = restart or dj.code_hash() != started_with
         if restart and not threads:
@@ -168,6 +188,7 @@ def main():
             claimed = job and dj.claim(job, locked=True)
         if claimed:
             threads[job["id"]] = dj.spawn(job, tg, default_chat)
+            AWAKE.set()
             last_start = time.monotonic()
             continue
         time.sleep(5)

@@ -172,6 +172,8 @@ host/analytics/             dbt project over the trace JSONL: staging (stg_turns
                             fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
+host/lib/awake_holds.py     keep-awake holds of the host's own services (bridge: turns queued/running; jobs worker:
+                            running jobs): ra_common/awake.py sync() + a trace event per hold start/end
 host/lib/task_preferences.py  scheduled task settings schema and display, shared with the wake-bot zip
 host/lib/execution_settings.py  pure per-attempt resolver and versioned execution configuration fingerprint
 host/lib/chat/task_execution.py  scheduled launch policy, capability identity and result notes
@@ -347,7 +349,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             mappings: ra-email, ra-mail), routes.py (job routing rules: ra-routes writes,
                             lib/job_routes.py reads); + sandbox_net.py/sandbox_relay.py,
                             copied from host/lib by agentctl install (ra-app egress), signed.py (root-signed agent-tasks
-                            requests and dev jobs: ra-turn sign/check), sent_ids.py
+                            requests and dev jobs: ra-turn sign/check), awake.py (keep-awake holds and the idle
+                            settings: agentctl idle-check, /host, ra-idle, lib/awake_holds.py), sent_ids.py
                             (Gmail ids of ra-email's sends: ra-mail skips the bot's own copy by id), turn.py (root's turn records:
                             ra-turn writes, kind_of()/refuse_side_effect() read). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
@@ -381,6 +384,8 @@ host/bin/ra-routes          root-owned copy in /usr/local/bin: agent may sudo it
                             Discard card, refused from email, scheduled, follow-up and jobfail turns (turn.py records
                             "mail" and "task" too); changed only by the owner's Lambda-signed /routes set|reset
                             (wake-bot routes.py) or Approve tap (email_approval KINDS "routes"))
+host/bin/ra-idle            root-owned copy in /usr/local/bin, sudo for the bridge only (agentctl SERVICE_TOOLS): the
+                            owner's Lambda-signed /idle (wake-bot idle.py) -> ra_common/awake.py change(); --status
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
@@ -437,6 +442,7 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
                             restarts.py: the /deploy overview's restart forecast from the changed files;
                             task_settings.py: owner-approved preference edits in the bot-only task-settings S3 prefix;
                             routes.py: /routes (status from the bridge; set|reset signed for `ra-routes --approval`);
+                            idle.py: /idle stop|task|hold|reset signed for `ra-idle --approval`;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             github_webhook.py: POST /github (HMAC with a Lambda-only secret, allowlisted repos)
                             -> one coalesced, delayed "pr_rescan" on the chat queue (no wake), lib/devjobs/pr_sync.py;

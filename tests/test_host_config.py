@@ -202,7 +202,7 @@ class AgentctlFallbackTest(unittest.TestCase):
 
     def test_root_tools_list_is_the_one_install_skips(self):
         agentctl = (support.ROOT / "host/bin/agentctl").read_text()
-        self.assertIn('case " agentctl ${ROOT_TOOLS[*]} " in', agentctl)
+        self.assertIn('case " agentctl ${ROOT_TOOLS[*]} ${SERVICE_TOOLS[*]} " in', agentctl)
         self.assertEqual(agentctl.count("ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app"), 1)
 
 

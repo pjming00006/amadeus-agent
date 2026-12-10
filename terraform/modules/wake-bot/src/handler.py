@@ -67,7 +67,7 @@ Direct invocations (no URL):
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
-/sleep, /deploy, /sendas, /homeline, /laptop, /routes, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
+/sleep, /deploy, /sendas, /homeline, /laptop, /routes, /idle, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
 /stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued: forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
@@ -191,7 +191,8 @@ def do_status():
     state = i["State"]["Name"]
     if state == "running":
         return notice("🟢 Host running", ("Host", HOST_LABEL), ("Up", ago(i["LaunchTime"])),
-                      ("Idle stop", f"after {IDLE_STOP_MINUTES} min without activity" if IDLE_STOP_MINUTES else None),
+                      ("Idle stop", f"after {IDLE_STOP_MINUTES} min without activity (deploy default; /host shows "
+                                    "the current setting)" if IDLE_STOP_MINUTES else None),
                       ("Open", OPEN_URL))
     return notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL))
 
@@ -683,6 +684,11 @@ def cmd_laptop(text, chat_id, user_id):
     return homeline.cmd_laptop(text, chat_id, user_id)
 
 
+def cmd_idle(text, chat_id, user_id):
+    import idle
+    return idle.cmd_idle(text, chat_id, user_id)
+
+
 def cmd_profiles(text, chat_id, user_id):
     import routes
     return routes.cmd_profiles(text, chat_id, user_id)
@@ -719,6 +725,7 @@ COMMANDS = {
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
     "routes": (LAMBDA, cmd_routes),
+    "idle": (LAMBDA, cmd_idle),
     "profiles": (LAMBDA, cmd_profiles),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),

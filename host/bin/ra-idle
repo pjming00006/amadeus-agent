@@ -1,0 +1,235 @@
+#!/usr/bin/python3 -I
+"""ra-idle: the owner's idle-stop settings, root side (docs/architecture/power.md "Keep-awake holds and idle settings").
+
+  ra-idle --approval < TOKEN   a signed Telegram /idle stop|task|hold MINUTES or /idle reset [stop|task|hold|all]
+                               (the chat bridge runs this); prints {"text", "ok", "notified": false}
+  sudo ra-idle --status        the current settings and where each comes from (default = Terraform, override)
+
+Who may change them: only the owner. The wake-bot Lambda (src/idle.py) signs the owner's /idle in its own domain
+(COMMAND_DOMAIN) with the approval key; this checks the signature, expiry, that its nonce is new and that it is
+newer than the last change, then calls ra_common.awake.change(): the one function that checks the bounds, writes
+/srv/agent/idle/settings.json (root 0755 dir, 0644 file: every reader reads it, only root writes it) and records
+the activity and trace events. The agent, with the bot token, can't make the signature.
+Files: /srv/agent/secrets/idle/ (root 0700): nonces.json (the last 200 used), lock.
+
+`agentctl install` copies this file to /usr/local/bin/ra-idle (root:root, 755) and lets the agent user run exactly
+that path as root (sudoers; agentctl SERVICE_TOOLS). Runs as root: stdlib only, isolated mode (-I). Shared code
+(ra_common: host/rootlib) comes only from agentctl's root-owned copy in /usr/local/lib/remote-agent.
+"""
+
+import json
+import os
+import re
+import stat
+import sys
+import time
+
+
+# ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
+# The same block is in every root tool (tests/test_rootlib.py checks). `agentctl install` copies the package
+# to RA_LIB/ra_common (root:root, dirs 0755, files 0644) before the tools. It is imported only after RA_LIB,
+# every directory above it and everything in the package pass rootlib_problem(): owned by root, not a
+# symlink, not group/other-writable (check_private's rules), so only root could have put that code there.
+# Nothing in the environment can move it (-I stays); tests import host/rootlib's copy first, and a module
+# already imported is used as it is.
+RA_LIB = "/usr/local/lib/remote-agent"
+
+
+def rootlib_problem(lib=RA_LIB, uid=0):
+    """Why root mustn't import ra_common from lib (one line), or None when it may."""
+    def bad(p, kinds):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return f"{p} is a symlink"
+        if not any(k(st.st_mode) for k in kinds):
+            return f"{p} isn't a regular file or directory"
+        if st.st_uid != uid:
+            return f"{p} isn't owned by root"
+        if st.st_mode & 0o022:
+            return f"{p} is writable by group or others"
+        return None
+
+    def walk_error(e):
+        raise e
+
+    try:
+        chain, p = [], os.path.join(lib, "ra_common")
+        while p not in chain:
+            chain.append(p)
+            p = os.path.dirname(p)
+        for p in reversed(chain):  # / first
+            problem = bad(p, (stat.S_ISDIR,))
+            if problem:
+                return problem
+        for top, dirs, names in os.walk(chain[0], onerror=walk_error):
+            for name in dirs + names:
+                problem = bad(os.path.join(top, name), (stat.S_ISDIR, stat.S_ISREG))
+                if problem:
+                    return problem
+    except OSError as e:
+        return f"{e.filename or lib}: {e.strerror or e}"
+    return None
+
+
+def load_rootlib():
+    if "ra_common" in sys.modules:
+        return
+    problem = rootlib_problem()
+    if problem:
+        tool = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "ra-*"
+        print(f"{tool}: can't use the shared root library ({problem}); the owner runs `sudo agentctl install`",
+              file=sys.stderr)
+        sys.exit(1)
+    sys.dont_write_bytecode = True  # the installed copy stays exactly what agentctl put there
+    sys.path.insert(0, RA_LIB)
+
+
+load_rootlib()
+
+
+from ra_common import Failed, Refused  # noqa: E402
+from ra_common import approval, awake, files  # noqa: E402
+from ra_common.trace import TRACE, current_trace_id, trace, trace_reason, trace_write  # noqa: E402
+
+SECRETS_DIR = "/srv/agent/secrets"
+STATE_DIR = os.path.join(SECRETS_DIR, "idle")
+KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
+COMMAND_DOMAIN = "ra-idle-command/v1"  # the wake bot's idle.py signs /idle in it
+OPS = ("set", "reset")
+TARGETS = (*awake.WORDS, "all")
+NONCE = re.compile(r"[0-9a-f]{32}")
+VALUE = re.compile(r"[0-9]{1,6}")
+USAGE = "usage: ra-idle --approval < TOKEN | --status"
+LABELS = {"stop": "Stop", "task": "After a task", "hold": "Hold max"}
+
+
+def path(*names):
+    return os.path.join(STATE_DIR, *names)
+
+
+def lock():
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(STATE_DIR)
+    return approval.Lock(path("lock"))
+
+
+def command_signing_input(t):
+    """Same as signing_input() in the wake bot's idle.py."""
+    return "\n".join([COMMAND_DOMAIN, t["act"], t["op"], t["name"], t["value"], t["n"], str(t["iat"]), str(t["exp"]),
+                      t["u"]]).encode()
+
+
+SHAPE = {"v": lambda v: v == 1, "act": "idle".__eq__, "op": OPS.__contains__, "name": TARGETS.__contains__,
+         "value": lambda v: v == "" or bool(VALUE.fullmatch(v)), "n": NONCE.fullmatch,
+         "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
+         "sig": approval.HEX64}
+
+
+def consume(token):
+    """Use the command's nonce once (with the lock held)."""
+    try:
+        used = json.loads(files.read_private(path("nonces.json"), STATE_DIR, text=True))
+    except FileNotFoundError:
+        used = []
+    except ValueError:
+        used = []
+    used = used if isinstance(used, list) else []
+    if token["n"] in used:
+        raise Refused("This command was used already.")
+    files.write_private(path("nonces.json"), json.dumps((used + [token["n"]])[-200:]))
+
+
+def minutes(value):
+    return "off" if value == 0 else f"{value} min"
+
+
+def status_lines():
+    out = []
+    for name, (value, source) in awake.settings().items():
+        out.append(f"{LABELS[awake.SETTINGS[name][1]]}: {minutes(value)} ({source})")
+    return out
+
+
+def apply_command(token, now):
+    token = approval.check_signed_command(token, approval.load_approval_key(KEY_FILE, SECRETS_DIR), now, SHAPE,
+                                          command_signing_input, "/idle", "/idle command")
+    op, target = token["op"], token["name"]
+    if (op == "set") != bool(token["value"]) or op == "set" and target == "all":
+        raise Refused("/idle needs stop, task or hold and minutes, or reset")
+    names = list(awake.SETTINGS) if target == "all" else [awake.WORDS[target]]
+    new = int(token["value"]) if op == "set" else None
+    if new is not None:
+        try:
+            awake.check(names[0], new)
+        except ValueError as e:
+            raise Refused(str(e)) from None
+    with lock():
+        if token["iat"] < awake.load_override()["changed"]:
+            raise Refused("a newer idle change was made since this command; send /idle again")
+        consume(token)
+        lines = []
+        for name in names:
+            old, value, source = awake.change(name, new, by=f"telegram:{token['u']}", via="telegram",
+                                              at=token["iat"], trace_id=current_trace_id())
+            lines.append(f"{LABELS[awake.SETTINGS[name][1]]}: {minutes(old)} → {minutes(value)} ({source})")
+    trace(f"idle.{op}", settings=len(names))
+    return "\n".join(["⏱ Idle settings changed", *lines])
+
+
+def cmd_approval(stdin):
+    """--approval: token JSON on stdin. Prints {"text", "ok", "notified": false}: the bridge sends the text."""
+    code = 0
+    now = int(time.time())
+    trace("idle.command", via="telegram")
+    try:
+        try:
+            token = json.loads(stdin.read(4096))
+        except ValueError:
+            raise Refused("not a well-formed /idle command") from None
+        text = apply_command(token, now)
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        code, text = 1, f"❌ Idle settings not changed\nReason: internal error ({e.__class__.__name__})"
+        trace(reason="internal")
+    except Refused as e:
+        code, text = 3, f"❌ Idle settings not changed\nReason: {e}"
+        trace(reason=trace_reason(e))
+    except Failed as e:
+        code, text = 1, f"❌ Idle settings not changed\nReason: {e}"
+        trace(reason=trace_reason(e))
+    print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+    return code
+
+
+def run(argv, stdin=None):
+    trace("idle.usage")  # every run leaves an event; the verbs below name their own
+    if not files.is_root():
+        raise Failed("needs root; run: sudo ra-idle " + " ".join(argv))
+    if argv == ["--approval"]:
+        return cmd_approval(sys.stdin if stdin is None else stdin)
+    if argv == ["--status"]:
+        trace("idle.status")
+        print("\n".join(["⏱ Idle settings", *status_lines()]))
+        return 0
+    raise Refused(USAGE)
+
+
+def main(argv=None):
+    TRACE.clear()
+    code, error = 1, None
+    try:
+        code = run(sys.argv[1:] if argv is None else argv) or 0
+    except Refused as e:
+        print(f"ra-idle: refused: {e}", file=sys.stderr)
+        code, error = 3, e
+    except Failed as e:
+        print(f"ra-idle: {e}", file=sys.stderr)
+        code, error = 1, e
+    except BaseException as e:  # a crash still gets its event
+        trace_write("ra-idle", e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else 1, e)
+        raise
+    trace_write("ra-idle", code, error)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

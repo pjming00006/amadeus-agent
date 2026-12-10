@@ -61,7 +61,8 @@ flowchart LR
   uses. A use comes from the browser's outbox, so it's logged as `reported_by: browser`, and its "approved" only
   stands when root's used-request record shows the owner's Approve for that request and site (else
   `approved-unverified`). ra-sleep records its power-off / cancel / refusal / failure; agentctl's idle stop its
-  request, acceptance or failure; `agentctl update` the host update
+  request, acceptance or failure; ra-idle the owner's idle setting changes (`power` `idle-set` / `idle-reset`,
+  outcome done; the wake bot records the signed `/idle` as approved, or refused / failed); `agentctl update` the host update
   and any automatic rollback. One file per UTC day under `/srv/agent/activity` (root-owned, 0644, append-only;
   the directory is `root:agent 0750`), pruned after 400 days. The per-tool audit logs stay the source of each
   tool's `--history` (they hold more, e.g. hashes, and older requests); the activity log is the cross-tool index.
