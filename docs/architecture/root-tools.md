@@ -26,12 +26,9 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   ra-calendar; ra-repo folds activity events with it): reads the newest 8 MB of the tool's root-only log, folds
   its lines into one entry per request and keeps the outcome rules (a final outcome sticks; a refused tap only
   marks a waiting request). Each tool picks the fields. Times are the owner's zone, never UTC.
-- `owner_tz.py`: the owner's time zone for root tools' output: the chat config's `timezone` (SSM `/<name>/chat`,
-  read once per run with the instance role and short timeouts, like `approval.invoke_bot`). Host install also
-  writes the zone alone to `/var/lib/remote-agent/timezone.json`. Trace writers, calendar, the home line,
-  app runs and reports can use this file without AWS access. The gateway units can read this public
-  file through their sandbox. The browser receives its zone in the home-line credential.
-  `DEFAULT_TZ` applies when the configured and installed values are unavailable.
+- `owner_tz.py`: root tools read the [runtime time zone](user-settings.md) once per run with the
+  instance role and short timeouts. Offline callers use `/var/lib/remote-agent/timezone.json` or
+  `DEFAULT_TZ`. The browser receives its offline zone in the home-line credential.
 - `turn.py`: root's turn records ([Read-only turns](dev-jobs.md#read-only-turns)): `ra-turn begin` writes them (only from
   the chat bridge's main process), `kind_of()` / `refuse_side_effect()` read them (the root tools as root;
   `agent-dev`, `agent-tasks` and the bridge through `lib/tracing/turn_record.py`, as the agent).

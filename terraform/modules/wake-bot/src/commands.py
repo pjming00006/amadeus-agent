@@ -36,6 +36,7 @@ MENU = [
     ("sendas", "External email From: Bot or Me"),
     ("homeline", "Browser home line: /homeline on | off | status"),
     ("laptop", "Laptop browser for agents: /laptop on | off | status"),
+    ("settings", "View or change user settings"),
     ("routes", "Job routing: /routes, /routes set | reset"),
     ("idle", "Idle stop: /idle stop | task | hold MINUTES, /idle reset"),
 ]
@@ -78,6 +79,8 @@ HELP = (
     "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)\n"
     "/laptop on | off | status  let agents use the agent Chrome on your Mac for sites that block the host "
     "(off by default)\n"
+    "/settings  show settings and their sources\n"
+    "/settings set timezone IANA_NAME  set your time zone\n"
     "/routes  show background routing and profile order\n"
     "/routes set KIND PROFILE | reset KIND  choose where that work starts\n"
     "/routes set chain PROFILE …|empty | reset chain  set or clear the global order\n"

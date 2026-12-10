@@ -11,7 +11,7 @@
   secure_parameter(), bot_token(), chat_users(): an SSM SecureString, the bot token and the
   allowlisted Telegram user IDs from that config (bridge, dev jobs, tg-send, agent-tasks)
 - write_json(): atomic JSON state-file write (temp file + rename)
-- owner_tz_name(): the owner's zone name (chat config "timezone", DEFAULT_TZ when unreadable);
+- owner_tz_name(): the owner's runtime zone name (installed fallback);
   zone(): tzinfo for a zone name, UTC when unknown
 - log(): one flushed line on stdout (the journal, for the systemd services)
 
@@ -308,20 +308,29 @@ def chat_users(cfg):
     return [str(u) for u in (cfg or {}).get("telegram_user_ids") or []]
 
 
+def owner_settings_store():
+    import boto3
+    from ra_common import user_settings
+
+    env = dict(os.environ)
+    env_file_defaults(environ=env)
+    return user_settings.host_store(boto3, env.get("AWS_REGION"), ra_name(env))
+
+
 def owner_tz_name(cfg=None):
-    """The owner's IANA time zone: the chat config's "timezone" (read from SSM when cfg is None), else
-    the installed zone. Never raises."""
-    try:
-        name = (cfg if cfg is not None else chat_config()).get("timezone")
-        if owner_tz.valid(name):
-            return name
-    except Exception:  # noqa: BLE001
-        pass
-    return owner_tz.installed()
+    """Read the runtime zone once per turn, with the installed zone as the offline fallback."""
+    def read():
+        fallback = (cfg or {}).get("timezone")
+        try:
+            return owner_settings_store().snapshot()["timezone"][0]
+        except Exception:  # noqa: BLE001 (offline callers can still format local times)
+            return fallback if owner_tz.valid(fallback) else owner_tz.installed()
+
+    return turn_value("owner_timezone", read)
 
 
 def zone(tz_name):
-    """tzinfo for an IANA name (the chat config's "timezone"); UTC when it's empty or unknown."""
+    """tzinfo for an IANA name; UTC when it's empty or unknown."""
     from datetime import timezone
     try:
         from zoneinfo import ZoneInfo
@@ -358,7 +367,21 @@ def main(argv=None):
         from ra_common import trace
 
         env_file_defaults()
-        name = owner_tz_name()
+        try:
+            store = owner_settings_store()
+            seed = store.default("timezone")
+        except Exception:  # noqa: BLE001 (an older wake bot can supply the install-time seed)
+            try:
+                seed = chat_config().get("timezone")
+            except Exception:  # noqa: BLE001 (there may be no wake bot)
+                seed = None
+            seed = seed if owner_tz.valid(seed) else owner_tz.installed()
+            name = seed
+        else:
+            try:
+                name = store.snapshot()["timezone"][0]
+            except Exception:  # noqa: BLE001 (keep the previous snapshot if runtime storage is offline)
+                name = owner_tz.installed()
         path = owner_tz.INSTALLED_TZ
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -369,7 +392,8 @@ def main(argv=None):
             print(f"agentctl: could not install the owner time zone ({exc})", file=sys.stderr)
             return 1
         trace.trace_write("agentctl", action="timezone.install")
-        print(name)
+        # The installer uses stdout for fixed maintenance timers.
+        print(seed)
         return 0
     if argv in (["instance-switches"], ["channel-policy"], ["apply-vault-policy"]) or (
         len(argv) == 2 and (argv[0] in ("mcp-start", "repo-policy")

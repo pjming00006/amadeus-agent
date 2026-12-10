@@ -127,7 +127,7 @@ DELETE = object()
 class ManifestTest(unittest.TestCase):
     def test_owner_timezone_in_app_environment(self):
         manifest = {"app": "example", "env": {"TZ": {"owner_timezone": True}}}
-        with mock.patch.object(ra.owner_tz, "installed", return_value="Asia/Tokyo"):
+        with mock.patch.object(ra.owner_tz, "name", return_value="Asia/Tokyo"):
             self.assertEqual(ra.app_env(manifest, "/run/example", {}, "/usr/bin/python3")["TZ"], "Asia/Tokyo")
 
     def test_shipped_manifests_validate(self):

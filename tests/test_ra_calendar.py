@@ -263,8 +263,8 @@ class GateTest(unittest.TestCase):
 
 
 class TimeTest(unittest.TestCase):
-    def test_installation_zone_drives_api_time(self):
-        with mock.patch.object(rc.owner_tz, "installed", return_value="Asia/Tokyo"):
+    def test_runtime_zone_drives_api_time(self):
+        with mock.patch.object(rc.owner_tz, "name", return_value="Asia/Tokyo"):
             _, start = rc.parse_when("2027-01-05 09:30", "--start")
             self.assertEqual(start.isoformat(), "2027-01-05T09:30:00+09:00")
             got, all_day = rc.parse_gtime({"dateTime": "2027-01-05T00:30:00Z"})
@@ -426,13 +426,13 @@ class RequestBase(Base):
 
 
 class AddTest(RequestBase):
-    def test_tap_uses_proposed_zone_after_install_changes_it(self):
+    def test_tap_uses_proposed_zone_after_runtime_change(self):
         self.wire_lambda()
-        with mock.patch.object(rc.owner_tz, "installed", return_value="Asia/Tokyo"):
+        with mock.patch.object(rc.owner_tz, "name", return_value="Asia/Tokyo"):
             rid, rh, preview = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00",
                                           "--end", f"{D} 11:30")
         self.assertIn("11:00 – 11:30 JST", preview)
-        with mock.patch.object(rc.owner_tz, "installed", return_value="Europe/Paris"):
+        with mock.patch.object(rc.owner_tz, "name", return_value="Europe/Paris"):
             self.tap(f"calendar:a:{rid}:{rh}", preview)
             code, result, err = self.approve(self.queued[-1]["calendar_approval"])
         self.assertEqual(code, 0, err)
@@ -449,7 +449,7 @@ class AddTest(RequestBase):
         legacy_preview = rc.render_preview(meta, rh)
         self.assertIn("11:00 – 11:30 P", legacy_preview)
         rc.write_private(pending, json.dumps(meta))
-        with mock.patch.object(rc.owner_tz, "installed", return_value="Europe/Paris"):
+        with mock.patch.object(rc.owner_tz, "name", return_value="Europe/Paris"):
             code, _, err = self.approve(self.token(rid, rh, legacy_preview))
         self.assertEqual(code, 0, err)
 

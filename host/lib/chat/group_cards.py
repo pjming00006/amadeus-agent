@@ -317,7 +317,7 @@ class GroupCards:
         default = self.bridge.tb.default_agent()
         agent = chat_selection.chat_agent(chat, default)
         account = chat_selection.chat_account(chat, default)
-        zone = self.bridge.tb.TIMEZONE
+        zone = self.bridge.tb.timezone_name()
         context = menu_context(chat)
         items = self.todos.open_in(key) if key is not None else []
         if view == "todo" and st.get("todo") not in [oid for oid, _ in items]:
@@ -627,7 +627,7 @@ class GroupCards:
     def send_todo_card(self, oid, trace, fire=False):
         """The occurrence's own card (delivery or the menu's Resend) with its Clear button. -> sent or not."""
         item = self.todos.items[oid]
-        sent = chat_delivery.send(self.bridge.notices, int(item["chat"]), todos.card_text(item, self.bridge.tb.TIMEZONE),
+        sent = chat_delivery.send(self.bridge.notices, int(item["chat"]), todos.card_text(item, self.bridge.tb.timezone_name()),
                                   self.bridge.owner, ("todo", item["task"]), report_what=("task", item["task"]),
                                   group_title=item.get("chat_title"), trace_id=trace, buttons=todos.clear_button(oid))
         if sent.ids:
@@ -668,7 +668,7 @@ class GroupCards:
             return "ok", "already_cleared"
         item.update(state="cleared", cleared_at=int(time.time()))
         self.todos.save()
-        text = todos.cleared_text(item, self.bridge.tb.TIMEZONE)
+        text = todos.cleared_text(item, self.bridge.tb.timezone_name())
         for mid in item.get("mids") or []:
             self.edit(item["chat"], mid, text)
         st = self.cards.get(item["chat"])

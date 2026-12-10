@@ -539,13 +539,14 @@ def apply(bridge, st, events, now):
                                      source=ev["source"], request_id=ev["request_id"], card_id=card_id,
                                      origin_trace_id=origin)
         for key, req, wake in ingest(st, ev):
+            line = line_of(req, bridge.tb.timezone_name(), now)
             with bridge.lock:
                 where = target(bridge, req)
                 if not where:
                     log(f"decisions: {key}: no chat for it, dropped")
                     continue
                 chat_reactions.add_line(bridge.state[where[0]], where[1], f"{KIND}:{key}",
-                                        line_of(req, bridge.tb.TIMEZONE, now), now)
+                                        line, now)
                 bridge.tb.save_state(bridge.state)
             kept += 1
             shown.append(where[1])
@@ -603,6 +604,7 @@ def run(tb, notices, agents, msg, state, lock):
     lines. Not resumable (gone, no session, agent unavailable): the lines stay for its next turn."""
     d = msg.get(KIND) if isinstance(msg.get(KIND), dict) else {}
     chat_id, cid, key = msg["chat_id"], d.get("conv_id"), str(msg["chat_id"])
+    tz_name = tb.timezone_name()
     with lock:
         chat = state.get(key) or {}
         conv = conversations.get(chat, cid) if cid else None
@@ -614,7 +616,7 @@ def run(tb, notices, agents, msg, state, lock):
             options = named_profiles.launch_options(conv.get("profile_id"), agent)
         except ValueError:
             return log(f"decisions: conversation {cid}'s profile is unavailable; its lines wait")
-        lines = chat_reactions.take(chat, cid, tb.TIMEZONE)
+        lines = chat_reactions.take(chat, cid, tz_name)
         if not lines:
             return log(f"decisions: conversation {cid} already got its lines")
         tb.save_state(state)

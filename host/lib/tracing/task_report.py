@@ -179,9 +179,10 @@ def build(now, tz, tz_name, listed_tasks, registry, runs, suppressed, list_error
         info = dict(registry.get(tid) or {}, **listed.get(tid, {}))
         in_list = None if listed_tasks is None else tid in listed
         task_runs = runs.get(tid, [])
-        times, count = expected(info, start, end, tz, in_list, task_runs[0]["ts"] if task_runs else None)
+        task_zone = host_config.zone(info["timezone"]) if info.get("timezone") else tz
+        times, count = expected(info, start, end, task_zone, in_list, task_runs[0]["ts"] if task_runs else None)
         if times:
-            task_runs, missing = match(times, task_runs, info["schedule"], tz, start, end)
+            task_runs, missing = match(times, task_runs, info["schedule"], task_zone, start, end)
         else:
             task_runs = [r for r in task_runs if start <= r["ts"] < end]
             missing = [None] * max(0, count - len(task_runs))

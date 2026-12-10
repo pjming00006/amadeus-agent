@@ -94,22 +94,22 @@ data "aws_iam_policy_document" "bot" {
     resources = local.repo_proposals_arns
   }
 
-  # Task preferences use compare-and-swap in a separate prefix of the existing bucket.
+  # Task and user settings use compare-and-swap in a separate prefix of the existing bucket.
   statement {
-    sid       = "TaskSettings"
+    sid       = "Settings"
     actions   = ["s3:GetObject", "s3:PutObject"]
-    resources = ["${aws_s3_bucket.activity.arn}/task-settings/*"]
+    resources = ["${aws_s3_bucket.activity.arn}/task-settings/*", "${aws_s3_bucket.activity.arn}/user-settings/*"]
   }
 
   statement {
-    sid       = "FindTaskSettings"
+    sid       = "FindSettings"
     actions   = ["s3:ListBucket"]
     resources = [aws_s3_bucket.activity.arn]
 
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["task-settings/*"]
+      values   = ["task-settings/*", "user-settings/*"]
     }
   }
 

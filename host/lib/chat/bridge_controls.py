@@ -280,7 +280,7 @@ class Controls:
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
 
     def cmd_where(self, chat_id, text):
-        report = conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE, self.tb.default_agent())
+        report = conversations.where_report(self.chat_copy(chat_id), self.tb.timezone_name(), self.tb.default_agent())
         sent = self.notices.send_text(owner_notice.Origin(chat_id), report).ids
         return ("ok", None) if sent else ("error", "send_failed")
 
@@ -288,9 +288,10 @@ class Controls:
         """/chats: the recent list; /chats <n>: switch to number n of it."""
         arg = text.split()[1] if len(text.split()) > 1 else ""
         if not arg:
+            tz_name = self.tb.timezone_name()
             with self.lock:
                 chat = self.state.get(str(chat_id))
-                text, buttons = conversations.chats_report(chat if chat is not None else {}, self.tb.TIMEZONE,
+                text, buttons = conversations.chats_report(chat if chat is not None else {}, tz_name,
                                                            self.tb.default_agent())
                 if chat is not None:
                     self.tb.save_state(self.state)
@@ -346,7 +347,7 @@ class Controls:
                 conversations.title(target)))), "noop", "already_current")
             return "noop", "already_current"
         log(f"chat {key}: /chats switched to conversation {cid}")
-        self.setting_reply(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
+        self.setting_reply(chat_id, conversations.went_notice(target, prev, tb.timezone_name()))
         return "ok", None
 
     def cmd_here(self, body, text, mid, receipt, sent):

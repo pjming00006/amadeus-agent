@@ -32,7 +32,7 @@ import task_schedule  # noqa: E402  (host/lib: the host's one schedule expander)
 
 # Keep in step with ROOT_TOOLS in host/bin/agentctl (the codex exec-policy rule lists the same names).
 ROOT_TOOLS = ("ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline",
-              "ra-gpu", "ra-sleep", "ra-turn", "ra-routes")
+              "ra-gpu", "ra-sleep", "ra-turn", "ra-routes", "ra-settings")
 AGENT_TOOLS = ("agent-tasks", "agent-dev", "tg-send", "activity", "deploy-logs", "agentctl")
 STUBS = ROOT_TOOLS + AGENT_TOOLS + ("sudo",)
 

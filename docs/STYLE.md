@@ -136,6 +136,7 @@ Features:
 - 🤖 agents (`/agent`) and the bot as email sender (`🤖 BOT <address>`); 👤 the owner as sender (`👤 ME`)
 - 🔀 switched agent (`/new` with another agent, usage-limit fallback)
 - 🧭 job routing (`/routes`, `ra-routes` proposals and results)
+- ⚙️ user settings (time zone and owner-approved changes)
 - ⏱ idle-stop settings (`/idle`, `ra-idle` results)
 - 🆕 new conversation, 💬 current conversation, 💤 idle conversation
 - 📌 the pinned overview (`/overview`)

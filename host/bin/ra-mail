@@ -69,7 +69,7 @@ exactly ra/archived or ra/refused, and users.messages.modify with exactly {"remo
 as Gmail's labels.list/create returned them this run). gmail.modify (which covers labels.list/create too)
 could technically send, trash or relabel mail; this script can't.
 
-Times (list, refused, the archive) are in the owner's zone: the chat config's "timezone" (ra_common.owner_tz). The token never leaves root: not printed, not in errors, not in any child process.
+Times (list, refused, the archive) are in the owner's runtime zone (ra_common.owner_tz). The token never leaves root: not printed, not in errors, not in any child process.
 
 Attachments (--attachments) are never written as root: before the token is loaded, root forks a child that
 drops to the sudo caller (SUDO_UID/SUDO_GID + groups) and writes the files the parent streams to it into

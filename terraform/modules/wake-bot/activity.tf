@@ -79,14 +79,18 @@ data "aws_iam_policy_document" "host_activity" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["events/*", "ci-completions/*"]
+      values   = ["events/*", "ci-completions/*", "user-settings/*"]
     }
   }
 
   statement {
-    sid       = "ReadActivity"
-    actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.activity.arn}/events/*", "${aws_s3_bucket.activity.arn}/ci-completions/*"]
+    sid     = "ReadActivity"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${aws_s3_bucket.activity.arn}/events/*",
+      "${aws_s3_bucket.activity.arn}/ci-completions/*",
+      "${aws_s3_bucket.activity.arn}/user-settings/*",
+    ]
   }
 
   statement {
@@ -105,4 +109,14 @@ resource "aws_iam_role_policy" "host_activity" {
   name   = "${var.name}-activity"
   role   = var.host_role_name
   policy = data.aws_iam_policy_document.host_activity.json
+}
+
+# The host reads the same owner settings as the wake bot, regardless of its chat adapter.
+resource "aws_ssm_parameter" "user_settings" {
+  name = "${var.host_parameter_prefix}/user-settings"
+  type = "String"
+  value = jsonencode({
+    bucket   = aws_s3_bucket.activity.id
+    timezone = var.timezone
+  })
 }

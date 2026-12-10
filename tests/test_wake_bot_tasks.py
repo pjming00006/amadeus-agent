@@ -79,6 +79,7 @@ class TasksTest(unittest.TestCase):
         self.sent = []
         patches = [(tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                    (tasks, "now_local", lambda: self.now),
+                   (tasks, "now_utc", lambda: tasks.utc(self.now)),
                    (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
                    # root's signatures (ra_common.signed) check with the test key; the owner is in these chats
                    (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
@@ -270,7 +271,7 @@ class TasksTest(unittest.TestCase):
         f = self.followup()
         reply = tasks.handle_command("tasks", "/tasks", 7, "42")
         cards = reply.split("\n\n")
-        self.assertEqual(cards[0], "⏰ Tasks\nTime zone: America/Los_Angeles")
+        self.assertEqual(cards[0], "⏰ Tasks\nTime zone for new tasks: America/Los_Angeles")
         # Active (soonest first), then pending: line 1 time · id · state, the full summary, the next run.
         self.assertEqual(cards[1].split("\n")[0], f"⏰ 11/24 18:28 · {f['id']} · follow-up")
         self.assertEqual(cards[1].split("\n")[2], "  Next run: Wed 11/25 18:28 (in 1d)")

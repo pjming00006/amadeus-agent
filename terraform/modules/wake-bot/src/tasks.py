@@ -4,7 +4,7 @@ Each task is one schedule in TASK_GROUP. Its target is this Lambda, and the
 target input carries the task's ID, delivery chat, prompt, summary and optional profile ID.
 When it fires, handler.handle_scheduled() queues the prompt for the host and wakes it if needed.
 
-Times are always local (TZ_NAME, the schedule's ScheduleExpressionTimezone). An
+New schedules use the owner's runtime time zone. An
 at() or --at value with a trailing Z or a UTC offset is rejected rather than
 guessed at: that's how a reminder once ended up 8 hours late.
 
@@ -84,6 +84,7 @@ import os
 import re
 import secrets as pysecrets
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -94,6 +95,7 @@ import handler as h
 import email_approval
 import owner_decision
 import task_preferences
+import settings_runtime
 import task_settings
 from destinations import (legacy_task_account_unverified, legacy_task_pin, task_profile_id, task_profile_label,
                           task_list_text, task_profile_name)
@@ -132,22 +134,34 @@ sched = boto3.client("scheduler")
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
-def tz():
+def tz_name():
+    return settings_runtime.timezone_name(TZ_NAME)
+
+
+def tz(name=None):
+    name = name or tz_name()
     try:
-        from zoneinfo import ZoneInfo
-        return ZoneInfo(TZ_NAME)
+        return ZoneInfo(name)
     except Exception:  # noqa: BLE001  (no tz database: fall back to UTC)
         return timezone.utc
 
 
+def schedule_zone(schedule):
+    return tz(schedule.get("ScheduleExpressionTimezone") or "UTC")
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
 def now_local():
-    return datetime.now(tz())
+    return now_utc().astimezone(tz())
 
 
 # --- Validation --------------------------------------------------------------
 
 def not_utc_error():
-    return ValueError(f"Times are local {TZ_NAME}, not UTC: give the owner's local time "
+    return ValueError(f"Times are local {tz_name()}, not UTC: give the owner's local time "
                       "without a trailing 'Z' or a UTC offset (no time-zone conversion needed).")
 
 
@@ -162,7 +176,7 @@ def at_expression(value):
         raise not_utc_error()
     m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})(?::00)?", v)
     if not m:
-        raise ValueError(f"--at must be 'YYYY-MM-DD HH:MM' in {TZ_NAME}, e.g. '2026-12-01 20:30'.")
+        raise ValueError(f"--at must be 'YYYY-MM-DD HH:MM' in {tz_name()}, e.g. '2026-12-01 20:30'.")
     when = datetime.strptime(f"{m[1]} {int(m[2]):02d}:{m[3]}", "%Y-%m-%d %H:%M")
     return f"at({when:%Y-%m-%dT%H:%M:00})"
 
@@ -174,7 +188,7 @@ def validate_expression(expr):
     if re.fullmatch(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)", expr):
         when = datetime.strptime(expr[3:-1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=tz())
         if when <= now_local():
-            raise ValueError(f"{expr} is in the past ({TZ_NAME}).")
+            raise ValueError(f"{expr} is in the past ({tz_name()}).")
         return
     m = re.fullmatch(r"rate\((\d+) (minute|minutes|hour|hours|day|days)\)", expr)
     if m:
@@ -241,19 +255,20 @@ def next_cron(fields, now):
             continue
         for hh in sorted(hours if hours is not None else range(24)):
             for mm in sorted(mins if mins is not None else range(60)):
-                when = datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz())
+                when = datetime(day.year, day.month, day.day, hh, mm, tzinfo=now.tzinfo)
                 if when > now:
                     return when
     return None
 
 
-def next_run(expr, now=None):
+def next_run(expr, now=None, *, zone=None):
     """Next time a schedule fires (local datetime), or None when it can't be worked out
     here (rate(): counted from when it's switched on; unusual cron syntax)."""
-    now = now or now_local()
+    zone = zone or tz()
+    now = (now or now_local()).astimezone(zone)
     try:
         if expr.startswith("at("):
-            return datetime.strptime(expr[3:-1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=tz())
+            return datetime.strptime(expr[3:-1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=zone)
         m = re.fullmatch(r"cron\((.+)\)", expr)
         if m and len(m[1].split()) == 6:
             return next_cron(m[1].split(), now)
@@ -273,28 +288,28 @@ def relative(when, now):
     return "in " + " ".join(parts)
 
 
-def next_run_text(expr, now=None, end=None):
+def next_run_text(expr, now=None, end=None, *, zone=None):
     """'Tue Nov 24 20:30 PST (in 1h 2m)', or a plain explanation for rate(). end: the
     schedule's EndDate (--until), after which it never runs."""
     now = now or now_local()
-    when = next_run(expr, now)
+    when = next_run(expr, now, zone=zone)
     if when is None:
         if expr.startswith("rate("):
             return f"{expr[5:-1]} after it's switched on, then every {expr[5:-1]}"
         return None
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()}"
     if end is not None and when > end:
-        return f"none: the next time ({shown}) is after the until date {end.astimezone(tz()):%Y-%m-%d}"
+        return f"none: the next time ({shown}) is after the until date {end.astimezone(zone or tz()):%Y-%m-%d}"
     return f"{shown} ({relative(when, now)})"
 
 
-def mismatch_warning(summary, expr, now=None):
+def mismatch_warning(summary, expr, now=None, *, zone=None):
     """One-time task whose summary says today/tonight/tomorrow but runs on another day."""
     m = re.search(r"\b(today|tonight|tomorrow)\b", summary or "", re.I)
     if not m or not expr.startswith("at("):
         return None
     now = now or now_local()
-    when = next_run(expr, now)
+    when = next_run(expr, now, zone=zone)
     if when is None:
         return None
     word = m[1].lower()
@@ -383,7 +398,7 @@ def create(chat_id, user_id, prompt, summary, expression, until=None, *, enabled
         "Name": task_id,
         "GroupName": GROUP,
         "ScheduleExpression": expression,
-        "ScheduleExpressionTimezone": TZ_NAME,
+        "ScheduleExpressionTimezone": tz_name(),
         "FlexibleTimeWindow": {"Mode": "OFF"},
         "State": "ENABLED" if enabled else "DISABLED",
         "Description": summary[:512],
@@ -539,7 +554,7 @@ def is_todo(t):
 
 def pending_followup(s, now=None):
     """Enabled and not run yet."""
-    when = next_run(s["ScheduleExpression"])
+    when = next_run(s["ScheduleExpression"], now, zone=schedule_zone(s))
     return s.get("State") == "ENABLED" and when is not None and when > (now or now_local())
 
 
@@ -573,7 +588,7 @@ def created_today(s, now):
 def finished_followup(s, now):
     """Cancelled, or its time is more than FOLLOWUP_RETRY_WINDOW past (Scheduler may still be
     delivering it until then)."""
-    when = next_run(s["ScheduleExpression"])
+    when = next_run(s["ScheduleExpression"], now, zone=schedule_zone(s))
     return s.get("State") != "ENABLED" or when is None or \
         when.astimezone(timezone.utc) < now.astimezone(timezone.utc) - FOLLOWUP_RETRY_WINDOW
 
@@ -622,15 +637,16 @@ def not_due(s, now):
     FIRE_LATE after its time. cron(): a firing time in that window. rate() and cron syntax next_run can't
     work out: not checked (the schedule still has to exist and be active)."""
     expr = s.get("ScheduleExpression", "")
+    zone = schedule_zone(s)
     end = s.get("EndDate")
     if end is not None and utc(end) < utc(now) - FIRE_LATE:
         return "ended"
     if expr.startswith("at("):
-        when = next_run(expr, now)
+        when = next_run(expr, now, zone=zone)
         if when is None or not utc(when) - FIRE_EARLY <= utc(now) <= utc(when) + FIRE_LATE:
             return "not due"
     elif expr.startswith("cron("):
-        when = next_run(expr, now - FIRE_LATE)
+        when = next_run(expr, now - FIRE_LATE, zone=zone)
         if when is not None and utc(when) > utc(now) + FIRE_EARLY:
             return "not due"
     return None
@@ -652,7 +668,7 @@ def fired(event_task, now=None):
         return None, "id mismatch"
     if s.get("State") != "ENABLED":
         return None, "not active"
-    reason = not_due(s, now or now_local())
+    reason = not_due(s, now or now_utc())
     return (None, reason) if reason else ((s, t), None)
 
 
@@ -671,17 +687,18 @@ def occurrence_time(s, now=None):
     """The scheduled time (aware, local) of the firing happening now: at()'s own time, or the latest cron firing
     from FIRE_LATE ago to FIRE_EARLY ahead (a retry keeps the time of the firing it retries), else now to the
     minute. The host keys a to-do's occurrence by it, so a retried or re-queued firing is never a second one."""
-    now = now or now_local()
+    zone = schedule_zone(s)
+    now = (now or now_utc()).astimezone(zone)
     expr = s.get("ScheduleExpression", "")
     if expr.startswith("at("):
-        when = next_run(expr, now)
+        when = next_run(expr, now, zone=zone)
         if when is not None:
             return when
-    last, when = None, next_run(expr, now - FIRE_LATE) if expr.startswith("cron(") else None
+    last, when = None, next_run(expr, now - FIRE_LATE, zone=zone) if expr.startswith("cron(") else None
     for _ in range(200):
         if when is None or utc(when) > utc(now) + FIRE_EARLY:
             break
-        last, when = when, next_run(expr, when)
+        last, when = when, next_run(expr, when, zone=zone)
     return last or now.replace(second=0, microsecond=0)
 
 
@@ -827,7 +844,7 @@ def create_followup(req):
         raise ValueError("Couldn't tell the owner about this follow-up in Telegram, so it was not set. "
                          "Try again later, or tell the owner directly.") from e
     return {"ok": True, "id": task_id, "kind": FOLLOWUP, "state": "active (the owner was told and can cancel it)",
-            "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
+            "schedule": d["schedule"], "timezone": d["timezone"], "next_run": d["next_run"],
             "profile": d["profile"], **({"profile_name": d["profile_name"]} if "profile_name" in d else {})}
 
 
@@ -836,6 +853,7 @@ def utf16_len(text):
 
 
 def as_dict(s, t, now=None, inspect_settings=False):
+    zone = schedule_zone(s)
     followup = is_followup(s, t)
     prompt = t.get("prompt") or ""
     prefs = t.get("preferences", {})
@@ -857,12 +875,12 @@ def as_dict(s, t, now=None, inspect_settings=False):
         "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
         "state": "active" if s["State"] == "ENABLED" else "cancelled" if followup else "pending",
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
-        "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
+        "until": s["EndDate"].astimezone(zone).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "profile": profile or "default",
         **({"profile_name": name} if name else {}),
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
         "chat": chat_label(t),
-        "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
+        "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate"), zone=zone),
         "active_since": active_since(s),
     }
 
@@ -872,7 +890,7 @@ def active_since(s):
     agent-tasks task: only Confirm changes it), else its creation (/at, /every, follow-ups). The host's
     weekly report (lib/tracing/task_report.py) counts expected runs from here. None while pending/cancelled."""
     when = s.get("LastModificationDate") or s.get("CreationDate")
-    return when.astimezone(tz()).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
+    return when.astimezone(schedule_zone(s)).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
 
 
 def legacy_confirm_label(task):
@@ -901,12 +919,12 @@ def describe(d, next_line=True, legacy_label=None):
             f"   {d['prompt'][:100]}{preferences}")
 
 
-def next_run_short(expr, now=None, end=None):
+def next_run_short(expr, now=None, end=None, *, zone=None):
     """The /tasks card's next run: 'Mon 12/28 10:00 (in 26d)' (next_run_text's words when there's no time)."""
     now = now or now_local()
-    when = next_run(expr, now)
+    when = next_run(expr, now, zone=zone)
     if when is None or (end is not None and when > end):
-        return next_run_text(expr, now, end)
+        return next_run_text(expr, now, end, zone=zone)
     return f"{when:%a %m/%d %H:%M} ({relative(when, now)})"
 
 
@@ -925,9 +943,11 @@ def card(s, t, now=None):
         emoji, state = "🗑", d["state"]
     head = " · ".join(x for x in (since and f"{since:%m/%d %H:%M}", d["id"], state) if x)
     lines = [f"{emoji} {head}", f"  {shorten(d['summary'] or d['schedule'])}"]
-    nxt = next_run_short(s["ScheduleExpression"], now, end=s.get("EndDate"))
+    nxt = next_run_short(s["ScheduleExpression"], now, end=s.get("EndDate"), zone=schedule_zone(s))
     if nxt:
         lines.append(f"  Next run: {nxt}")
+    if d["timezone"] != tz_name():
+        lines.append(f"  Time zone: {d['timezone']}")
     lines.append(f"  Chat: {d['chat']}")
     extra = [d["until"] and f"until {d['until']}"]
     if d.get("preferences"):
@@ -943,10 +963,11 @@ def list_cards():
         return notice("⏰ Tasks", "No scheduled tasks. Ask the agent in plain words, or use /at and /every."), []
     now = now_local()
     # Active first (soonest next run first), then pending.
+    latest = datetime.max.replace(tzinfo=timezone.utc)
     items.sort(key=lambda st: (st[0].get("State") != "ENABLED",
-                               (next_run(st[0]["ScheduleExpression"], now) or now.max.replace(tzinfo=tz())),
+                               next_run(st[0]["ScheduleExpression"], now, zone=schedule_zone(st[0])) or latest,
                                st[1].get("id") or ""))
-    return notice("⏰ Tasks", ("Time zone", TZ_NAME)), [card(s, t, now) for s, t in items]
+    return notice("⏰ Tasks", ("Time zone for new tasks", tz_name())), [card(s, t, now) for s, t in items]
 
 
 def list_for_chat(chat_id, user_id):
@@ -1087,7 +1108,7 @@ def run_request(req):
             s, t = get_active_settings_task(task_id)
             return task_settings.propose(s, t, req)
         if action == "list":
-            return {"ok": True, "timezone": TZ_NAME,
+            return {"ok": True, "timezone": tz_name(),
                     "tasks": [as_dict(s, t, inspect_settings=True) for s, t in with_titles(live(prune(list_all())))]}
         if action == "profile_references":
             id_ = req.get("profile_id")
@@ -1469,7 +1490,7 @@ def create_request(req):
         raise ValueError(f"Couldn't post the Confirm card in {where} ({chat_label(t)}): Telegram said {problem}. "
                          "Nothing was created.")
     out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
-           "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
+           "schedule": d["schedule"], "timezone": d["timezone"], "next_run": d["next_run"],
            "profile": d["profile"], **({"profile_name": d["profile_name"]} if "profile_name" in d else {})}
     if d.get("preferences"):
         out["preferences"] = d["preferences"]
@@ -1520,11 +1541,13 @@ def is_confirm_message(msg, data, task_id):
     s, t = get(task_id)
     if s.get("State") != "DISABLED":
         return False
+    zone = schedule_zone(s)
     for delta in (1, 0, -30):
-        now = datetime.fromtimestamp(date + delta, tz())
+        now = datetime.fromtimestamp(date + delta, zone)
         d = as_dict(s, t, now)
         legacy = legacy_confirm_label(t) if d.get("legacy_routing") else None
-        if normalize(text) == normalize(confirm_text(d, mismatch_warning(d["summary"], d["schedule"], now), legacy)):
+        warning = mismatch_warning(d["summary"], d["schedule"], now, zone=zone)
+        if normalize(text) == normalize(confirm_text(d, warning, legacy)):
             return True
     return False
 
@@ -1686,7 +1709,7 @@ def handle_command(cmd, text, chat_id, user_id):
             raise
         nxt = next_run_text(expr, end=end_of_day_utc(until) if until else None)
         activity.record("task", cmd, "done", task_id, h.who(user_id), summary, {"next_run": nxt, "via": f"/{cmd}"})
-        return notice("⏰ Task scheduled", ("Task", task_id), ("Schedule", f"{summary} ({TZ_NAME})"),
+        return notice("⏰ Task scheduled", ("Task", task_id), ("Schedule", f"{summary} ({tz_name()})"),
                       ("Next run", nxt), f"/cancel {task_id} stops it.")
     except ValueError as e:
         return notice("❌ Not scheduled", ("Reason", str(e)))

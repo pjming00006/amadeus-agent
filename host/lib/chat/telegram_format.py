@@ -372,7 +372,7 @@ def to_html(text):
 # code: terraform/modules/wake-bot/src/tgfmt.py mirrors this section (keep the two in step).
 
 BUTTON = {
-    "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
+    "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
     "approve": "Approve",
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
