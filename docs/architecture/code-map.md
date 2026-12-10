@@ -143,7 +143,6 @@ host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (
 host/lib/chat/overview.py        the pinned overview in the owner's private chat (/overview on|off): waiting approvals
                             (activity log, no sudo), PR cards, dev jobs, tasks due; edited on change (tick), debounced
 host/lib/chat/group_cards.py     owner-authorized group conversation pins: lifecycle, menus and scoped quota cache
-host/lib/chat/pinned_card.py     result checks for the overview and group cards
 host/lib/chat/todos.py           the owner's fired to-dos (agent-tasks create --todo): one occurrence per (task, due) in
                             todos.json until cleared, card text, Clear button; written only by group_cards' worker
 host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last

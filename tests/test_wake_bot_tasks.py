@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from botocore.exceptions import ClientError
 from zoneinfo import ZoneInfo
 
+from support import notice_sender
 import support
 
 support.add_wake_bot_src()
@@ -233,7 +234,7 @@ class TasksTest(unittest.TestCase):
             self.assertEqual(tasks.activity.RECORDED[-1]["details"]["trace_id"], body["trace_id"])
             tg = mock.Mock()
             with mock.patch.object(email_relay.tracing, "write_action") as trace:
-                email_relay.relay(tg, body)
+                email_relay.relay(notice_sender(tg), body)
             chat_id, reply = tg.send.call_args.args
             self.assertEqual(chat_id, 7)
             self.assertIn(f"Profile: long · {pin}", reply)

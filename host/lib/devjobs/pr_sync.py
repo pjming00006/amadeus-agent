@@ -291,13 +291,13 @@ def refresh_dependencies(ids, trace_id):
             tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "refresh_failed", trace_id, repo=repo)
 
 
-def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None, note=None):
+def scan(repo, notices, chat_id, gh=None, trigger="start", trace_id=None, owner=None, note=None):
     """Check `repo`'s open agent/* PRs and keep its one card right (module docstring). chat_id, note: dev_chat.route()'s
     answer; owner: the owner's chat (the fallback when the dev chat is gone). -> the PR number on a card sent now,
     else None. Never raises for a missing clone or GitHub identity (git/GitHub errors do)."""
     dj = dev_jobs()
     repo_dir = dj.WORKSPACE / repo
-    if not (repo_dir / ".git").exists() or not (tg and chat_id):
+    if not (repo_dir / ".git").exists() or not (notices and chat_id):
         return None
     trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
     if vault_git_disabled(repo_dir):
@@ -314,7 +314,7 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     with _scan_lock:
         try:
             refresh_job_prs(repo, gh, trace_id, recover_open_closures=trigger == "start")
-            sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh, owner, note, trace_id)
+            sent, meta, snap = _scan(dj, repo, repo_dir, notices, chat_id, gh, owner, note, trace_id)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
             raise
@@ -322,13 +322,13 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     if was_dev:  # the card's send may have followed a migrated dev chat
         chat_id = dev_chat.get() or chat_id
     try:  # pre-merge checks of the clean PRs (own thread; lib/devjobs/pr_validate.py)
-        pr_validate.request(snap, tg, chat_id, trace_id, owner, note)
+        pr_validate.request(snap, notices, chat_id, trace_id, owner, note)
     except Exception as e:  # noqa: BLE001  (never fails the scan)
         log(f"pre-merge check request for {repo}: {e!r}")
     return sent
 
 
-def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=None):
+def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace_id=None):
     dj.git(repo_dir, "fetch", "--quiet", "origin")
     base = dj.default_branch(repo_dir)
     base_ref = f"origin/{base}"
@@ -363,14 +363,14 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=N
             return None, meta, snap
         if live and live.get("status") == "open":
             why = out_of_date_reason(live, by_number, conflicts, busy, base, base_sha, target)
-            mark_out_of_date(tg, live, why)
+            mark_out_of_date(notices, live, why)
             meta["outdated"] = True
         rs["live"] = None
         if not target:
             return None, meta, snap
         card = secrets.token_hex(4)
         text, buttons = card_message(repo, base, base_sha, dict(target, **extra), card, len(waiting))
-        sent = dev_chat.deliver(tg, chat_id, text, owner, ("devchat", f"pr{target['number']}"), note,
+        sent = notices.send_dev(chat_id, text, owner, ("devchat", f"pr{target['number']}"), note,
                                 buttons=buttons, trace_id=trace_id)
         ids = sent.ids
         if ids == []:  # Telegram refused it: try again on the next event
@@ -378,13 +378,14 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=N
             return None, meta, snap
         if sent.reason or note:
             meta["delivered"] = "moved" if sent.moved_to else "fallback"
-        landed = sent.chat_id if sent.moved_to or sent.fell_back else chat_id  # taps and edits go there
+        message = next(iter(sent.messages), None)
+        landed = message.destination.chat_id if message else chat_id
         if sent.fallback:
             text = chat_delivery.with_note(text, chat_delivery.fallback_note(
                 ("devchat", f"pr{target['number']}"), sent.fallback))
         state["cards"][card] = {"repo": repo, "chat_id": landed, "base": base, "base_sha": base_sha,
                                 "created": int(time.time()), "status": "open", "text": text,
-                                "message_id": (ids or [None])[0],
+                                "message_id": message.message_id if message else None,
                                 "prs": [{k: target[k] for k in ("number", "title", "branch")}]}
         rs["live"] = card
         for old in sorted(state["cards"], key=lambda c: state["cards"][c].get("created", 0))[:-CARDS_KEPT]:
@@ -394,13 +395,13 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None, trace_id=N
     return target["number"], meta, snap
 
 
-def mark_out_of_date(tg, card, why):
+def mark_out_of_date(notices, card, why):
     """Edit an open card to say why it's out of date, without buttons (state: the caller's, locked)."""
     card["status"], card["outdated"] = "outdated", why
     if card.get("message_id") and card.get("text"):
         try:
-            owner_notice.edit_notice(tg, owner_notice.Origin(card["chat_id"]), card["message_id"],
-                                     f"{card['text']}\n\n🗑 Out of date: {why}.")
+            message = notices.message_ref(owner_notice.Origin(card["chat_id"]), card["message_id"])
+            notices.edit_notice(message, f"{card['text']}\n\n🗑 Out of date: {why}.")
         except Exception as e:  # noqa: BLE001  (a tap on it is still refused: the card isn't live)
             log(f"PR conflicts card: couldn't mark it out of date: {e!r}")
 
@@ -424,17 +425,17 @@ def card_message(repo, base, base_sha, pr, card, waiting=0):
                    (BUTTON["ignore"], f"chat:syncignore:{card}")]]
 
 
-def scan_all(tg, chat_id):
+def scan_all(notices, chat_id):
     """Bridge start: scan every repo a dev job ran on (cards to the dev chat when one is set). Never raises."""
     try:
-        chat, note = dev_chat.route(tg, chat_id, chat_id)
+        chat, note = notices.dev_route(chat_id, chat_id) if notices else (chat_id, None)
         repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")})
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")
         return
     for repo in repos:
         try:
-            scan(repo, tg, chat, owner=chat_id, note=note)
+            scan(repo, notices, chat, owner=chat_id, note=note)
         except Exception as e:  # noqa: BLE001  (GitHub or git down: the next event tries again)
             log(f"PR conflict check of {repo}: {e!r}")
 
@@ -462,7 +463,7 @@ def record_webhook_close(full_name, closure, trace_id):
         dev_job_gates.record_unmerged_close(repo, closure["number"], closure["at"], trace_id)
 
 
-def request_rescan(full_name, tg, chat_id, trace_id=None):
+def request_rescan(full_name, notices, chat_id, trace_id=None):
     """The webhook's {"command": "pr_rescan"}: scan that repo on the rescan thread, coalescing requests that
     arrive while it waits. -> True when queued (or already waiting)."""
     repo = local_repo(full_name)
@@ -471,10 +472,10 @@ def request_rescan(full_name, tg, chat_id, trace_id=None):
         tracing.write_action("pr_sync", "pr_sync.rescan", "refused", "unknown_repo", trace_id)
         log("PR rescan for a repo that isn't cloned here: ignored")
         return False
-    return queue_rescan(repo, tg, chat_id, trace_id, "webhook")
+    return queue_rescan(repo, notices, chat_id, trace_id, "webhook")
 
 
-def queue_rescan(repo, tg, chat_id, trace_id=None, trigger="webhook"):
+def queue_rescan(repo, notices, chat_id, trace_id=None, trigger="webhook"):
     with _rescans_lock:
         coalesced = repo in _rescans["pending"]
         if not coalesced:
@@ -483,13 +484,13 @@ def queue_rescan(repo, tg, chat_id, trace_id=None, trigger="webhook"):
             tracing.write_action("pr_sync", "pr_sync.rescan", "ok", "coalesced", trace_id, repo=repo, trigger=trigger)
         worker = _rescans["worker"]
         if worker is None or not worker.is_alive():
-            worker = threading.Thread(target=_drain, args=(tg, chat_id), name="pr-rescan", daemon=True)
+            worker = threading.Thread(target=_drain, args=(notices, chat_id), name="pr-rescan", daemon=True)
             _rescans["worker"] = worker
             worker.start()
     return True
 
 
-def _drain(tg, chat_id):
+def _drain(notices, chat_id):
     while True:
         with _rescans_lock:
             if not _rescans["pending"]:
@@ -498,8 +499,8 @@ def _drain(tg, chat_id):
             repo = next(iter(_rescans["pending"]))
             trace_id, trigger = _rescans["pending"].pop(repo)
         try:
-            chat, note = dev_chat.route(tg, chat_id, chat_id)
-            scan(repo, tg, chat, trigger=trigger, trace_id=trace_id, owner=chat_id, note=note)
+            chat, note = notices.dev_route(chat_id, chat_id) if notices else (chat_id, None)
+            scan(repo, notices, chat, trigger=trigger, trace_id=trace_id, owner=chat_id, note=note)
         except Exception as e:  # noqa: BLE001  (GitHub or git down: the next event tries again)
             log(f"PR conflict rescan of {repo}: {e!r}")
 
@@ -585,7 +586,7 @@ def set_status(card_id, status, done=False):
         return card
 
 
-def ignore(token, tg=None, chat_id=None):
+def ignore(token, notices=None, chat_id=None):
     """The owner tapped Ignore on card `token` (the Lambda already marked the message): skip its PR at this main
     commit and rescan, so the next conflicting PR gets its card. -> the repo rescanned, or None."""
     card_id = str(token or "")
@@ -600,8 +601,8 @@ def ignore(token, tg=None, chat_id=None):
             return None
         set_status(card_id, "ignored", done=True)
     tracing.write_action("pr_sync", "pr_sync.ignore", "ok", None, trace_id, repo=card["repo"])
-    if tg and (chat_id or card.get("chat_id")):
-        queue_rescan(card["repo"], tg, chat_id or card.get("chat_id"), trace_id, "ignore")
+    if notices and (chat_id or card.get("chat_id")):
+        queue_rescan(card["repo"], notices, chat_id or card.get("chat_id"), trace_id, "ignore")
     return card["repo"]
 
 

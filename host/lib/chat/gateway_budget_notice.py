@@ -41,7 +41,7 @@ def send(bridge, marker):
         trace_id = tracing.valid_trace_id(marker.get("trace_id")) or tracing.new_trace_id()
         text = notice("❌ Hosted requests paused", ("Model", alias), ("Date", day),
                       ("Reason", "daily model budget reached"))
-        sent = owner_notice.send_text(bridge.tg, owner_notice.Private(bridge.owner), text)
+        sent = bridge.notices.send_text(owner_notice.Private(bridge.owner), text).ids
         tracing.write_action("bridge", "bridge.gateway_budget_notice", "ok" if sent else "error",
                              None if sent else "send_failed", trace_id, alias=alias)
         if sent:

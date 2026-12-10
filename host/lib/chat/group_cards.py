@@ -16,7 +16,7 @@ import job_routes
 import idle_stop
 import usage_limits
 from chat import owner_notice
-from chat import chat_delivery, chat_selection, conversations, pinned_card, todos
+from chat import chat_delivery, chat_selection, conversations, todos
 from chat.telegram_format import notice
 from tracing import tracing
 
@@ -162,7 +162,7 @@ class GroupCards:
         if kind == "usage":
             if str(body.get("user_id")) not in self.bridge.allowed:
                 return "refused", "not_allowed"
-            owner_notice.send_text(self.bridge.tg, owner_notice.Origin(cid), self.usage_report(key))
+            self.bridge.notices.send_text(owner_notice.Origin(cid), self.usage_report(key))
             return "ok", None
 
         st = self.cards.get(key, {})
@@ -291,23 +291,17 @@ class GroupCards:
         if checked is not None and time.monotonic() - checked < VERIFY_EVERY:
             return self.permissions[key]
         if self.bot is None:
-            self.bot = ((owner_notice.bot_info(self.bridge.tg) or {}).get("result") or {}).get("id")
+            self.bot = self.bridge.notices.bot_id()
             if not self.bot:
                 return None
-        answer = owner_notice.member_info(self.bridge.tg, owner_notice.Origin(key), self.bot)
-        moved = (answer or {}).get("parameters", {}).get("migrate_to_chat_id")
+        answer = self.bridge.notices.member_info(owner_notice.Origin(key), self.bot, bot=True)
+        moved = answer.moved_to
         if group_id(moved) and str(moved) != key:
             self.migrate(key, str(moved))
             return None
-        if pinned_card.ok(answer):
-            member = answer.get("result") or {}
-            status = member.get("status")
-            absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
-            allowed = status == "administrator" and member.get("can_pin_messages") is True
-        elif owner_notice.chat_gone(answer):
-            absent, allowed = True, False
-        else:
+        if not answer.checked and answer.present is None:
             return None
+        absent, allowed = answer.present is False, answer.can_pin
         if absent:
             st = self.cards[key]
             st.pop("owner", None)
@@ -392,7 +386,7 @@ class GroupCards:
         return self.render({"view": "usage"}, chat)[0]
 
     def edit(self, key, mid, text, buttons=None):
-        return owner_notice.edit_card(self.bridge.tg, owner_notice.Origin(key), mid, text, buttons=buttons)
+        return self.bridge.notices.edit_card(owner_notice.Origin(key), mid, text, buttons=buttons)
 
     def refresh_safely(self, key, st, trace=None, force=False):
         trace = trace or tracing.new_trace_id()
@@ -423,21 +417,21 @@ class GroupCards:
                 return "refused", "send_unconfirmed"
             st["sending"] = True
             self.save()
-            answer = owner_notice.send_card(self.bridge.tg, owner_notice.Origin(key), PLACEHOLDER)
-            mid = pinned_card.message_id(answer)
-            if mid or (answer and 400 <= (answer.get("error_code") or 0) < 500):
+            answer = self.bridge.notices.send_card(owner_notice.Origin(key), PLACEHOLDER)
+            mid = int(answer.message.message_id) if answer.message else None
+            if mid or answer.definitively_refused:
                 st.update(mid=mid, pinned=False, sending=False, digest=None, paused_as=None)
                 self.save()
             if not mid:
-                moved = (answer or {}).get("parameters", {}).get("migrate_to_chat_id")
+                moved = answer.moved_to
                 if group_id(moved):
                     self.migrate(key, str(moved))
                 return "error", "send_failed"
         if not st.get("pinned") or st.get("repin"):
             if st.pop("unpin_confirmed", False):
                 self.save()
-            answer = owner_notice.pin(self.bridge.tg, owner_notice.Origin(key), mid)
-            if not pinned_card.ok(answer):
+            answer = self.bridge.notices.pin(owner_notice.Origin(key), mid)
+            if not answer.ok:
                 return self.api_failure(key, st, answer, "pin_failed")
             st.update(pinned=True, settled=False, repin=False)
             self.save()
@@ -451,34 +445,34 @@ class GroupCards:
         if not force and not verify and digest == st.get("digest"):
             return "ok", "unchanged"
         answer = self.edit(key, mid, text, buttons)
-        if not pinned_card.edit_ok(answer):
+        if not answer.ok:
             return self.api_failure(key, st, answer, "edit_failed")
         changed = digest != st.get("digest")
         if changed:
             st.update(draft, digest=digest, paused_as=None)
             self.save()
         if verify and was_pinned and not force:
-            answer = owner_notice.chat_info(self.bridge.tg, owner_notice.Origin(key))
-            if not pinned_card.ok(answer):
+            answer = self.bridge.notices.chat_info(owner_notice.Origin(key))
+            if not answer.info:
                 return self.api_failure(key, st, answer, "pin_check_failed")
             # An empty list can be inferred, but a different latest pin tells
             # us nothing about whether this message is still pinned.
-            if not (answer.get("result") or {}).get("pinned_message"):
-                answer = owner_notice.pin(self.bridge.tg, owner_notice.Origin(key), mid)
-                if not pinned_card.ok(answer):
+            if not answer.info.has_pin:
+                answer = self.bridge.notices.pin(owner_notice.Origin(key), mid)
+                if not answer.ok:
                     return self.api_failure(key, st, answer, "repin_failed")
                 changed = True
         self.edited_check[key] = self.checked[key]
         return "ok", "updated" if changed else "unchanged"
 
     def api_failure(self, key, st, answer, reason):
-        moved = (answer or {}).get("parameters", {}).get("migrate_to_chat_id")
+        moved = answer.moved_to
         if group_id(moved):
             self.migrate(key, str(moved))
-        elif pinned_card.gone(answer):
+        elif answer.missing:
             st.update(mid=None, pinned=False, digest=None)
             self.save()
-        elif answer and answer.get("error_code") in (400, 403):
+        elif answer.recheck_permission:
             self.checked.pop(key, None)
         return "error", reason
 
@@ -489,16 +483,13 @@ class GroupCards:
         # A lost pin response can leave the tracked message pinned in Telegram.
         unpinned = st.get("unpin_confirmed", False)
         if not unpinned:
-            answer = owner_notice.unpin(self.bridge.tg, owner_notice.Origin(key), mid)
-            desc = pinned_card.description(answer)
-            unpinned = (pinned_card.ok(answer) or pinned_card.gone(answer)
-                        or "message to unpin not found" in desc or "message is not pinned" in desc)
+            unpinned = self.bridge.notices.unpin(owner_notice.Origin(key), mid, missing_ok=True).ok
             if unpinned:
                 st.update(pinned=False, unpin_confirmed=True)
                 self.save()
         if st.get("paused_as") != text:
             answer = self.edit(key, mid, text)
-            if not pinned_card.edit_ok(answer):
+            if not answer.ok:
                 return self.api_failure(key, st, answer, "pause_failed")
         st.update(settled=unpinned, paused_as=text, view="main", page=0, revision=None, digest=None)
         self.save()
@@ -509,7 +500,7 @@ class GroupCards:
         if args not in ([], ["on"], ["off"]):
             if not migrated:
                 text = notice("❓ Unknown /overview option", "Use /overview, /overview on or /overview off.")
-                owner_notice.send_text(self.bridge.tg, owner_notice.Origin(int(key)), text)
+                self.bridge.notices.send_text(owner_notice.Origin(int(key)), text)
             return "refused", "bad_option"
         if args:
             incoming = order(body)
@@ -544,7 +535,7 @@ class GroupCards:
             status = "waiting for permission"
             hint = "Grant the bot permission to pin messages in this group."
         text = notice("📌 Conversation card", ("Status", status), hint)
-        owner_notice.send_text(self.bridge.tg, owner_notice.Origin(int(key)), text)
+        self.bridge.notices.send_text(owner_notice.Origin(int(key)), text)
         return outcome, reason if outcome != "ok" else status.replace(" ", "_")
 
     def tap(self, key, st, body, trace, *, change=None):
@@ -636,7 +627,7 @@ class GroupCards:
     def send_todo_card(self, oid, trace, fire=False):
         """The occurrence's own card (delivery or the menu's Resend) with its Clear button. -> sent or not."""
         item = self.todos.items[oid]
-        sent = chat_delivery.send(self.bridge.tg, int(item["chat"]), todos.card_text(item, self.bridge.tb.TIMEZONE),
+        sent = chat_delivery.send(self.bridge.notices, int(item["chat"]), todos.card_text(item, self.bridge.tb.TIMEZONE),
                                   self.bridge.owner, ("todo", item["task"]), report_what=("task", item["task"]),
                                   group_title=item.get("chat_title"), trace_id=trace, buttons=todos.clear_button(oid))
         if sent.ids:

@@ -29,6 +29,22 @@ BOT_API = re.compile(
 CLIENT_METHODS = {"send", "call", "edit", "edit_text", "edit_buttons", "upload", "download", "typing_while", "_message"}
 
 
+def telegram_client_uses(source):
+    """Find raw client imports and calls, including access through adapter modules."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.name for alias in node.names]
+            if isinstance(node, ast.ImportFrom):
+                names.append(node.module or "")
+            if any(part.lstrip("_") in ("telegram_api", "Telegram") for name in names for part in name.split(".")):
+                yield node.lineno
+        if isinstance(node, ast.Attribute):
+            receiver = getattr(node.value, "id", None) or getattr(node.value, "attr", None)
+            if (node.attr.lstrip("_") in ("Telegram", "telegram_api")
+                    or (receiver in ("tg", "TG", "Telegram", "telegram_client") and node.attr in CLIENT_METHODS)):
+                yield node.lineno
+
+
 class RepoTidyTest(unittest.TestCase):
     def test_host_telegram_calls_stay_in_the_adapter(self):
         allowed = {LIB / "chat" / name for name in TELEGRAM_ADAPTERS}
@@ -40,20 +56,18 @@ class RepoTidyTest(unittest.TestCase):
                 self.assertNotRegex(source, BOT_API, "use chat.owner_notice for host chat delivery")
                 shebang = source.partition("\n")[0]
                 if path.suffix == ".py" or (shebang.startswith("#!") and "python" in shebang):
-                    imports = set()
-                    for node in ast.walk(ast.parse(source, filename=str(path))):
-                        if isinstance(node, (ast.Import, ast.ImportFrom)):
-                            imports.update(alias.name for alias in node.names)
-                        if isinstance(node, ast.ImportFrom) and node.module:
-                            imports.add(node.module)
-                        if isinstance(node, ast.Attribute):
-                            receiver = getattr(node.value, "id", None) or getattr(node.value, "attr", None)
-                            self.assertFalse(node.attr == "Telegram" or
-                                             (receiver in ("tg", "TG", "Telegram", "telegram_client")
-                                              and node.attr in CLIENT_METHODS),
-                                             f"line {node.lineno}: use chat.owner_notice for host chat delivery")
-                    self.assertFalse(any("telegram_api" in name.split(".") for name in imports),
-                                     "import chat.owner_notice instead of the Telegram client")
+                    self.assertEqual(list(telegram_client_uses(source)), [],
+                                     "use chat.owner_notice for host chat delivery")
+
+    def test_rejects_client_imports_and_aliases_from_adapters(self):
+        for source in (
+            "from chat.telegram_bridge import Telegram\nTelegram(token).send(chat, text)",
+            "from chat.telegram_bridge import Telegram as Client\nClient(token).send(chat, text)",
+            "from chat.telegram_bridge import _telegram_api as api\napi.Telegram(token).send(chat, text)",
+            "from chat import telegram_bridge as bridge\nbridge.Telegram(token).send(chat, text)",
+        ):
+            with self.subTest(source=source):
+                self.assertTrue(list(telegram_client_uses(source)))
 
     def test_provider_settings_are_documented(self):
         example = (ROOT / "terraform/envs/prod/terraform.tfvars.example").read_text()

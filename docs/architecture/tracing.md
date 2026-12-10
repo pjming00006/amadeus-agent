@@ -131,7 +131,8 @@ runner, PR sync/validate, the pre-push guard):
   `occurrence`, `fire` (the firing's own card, counted as the task's run by the weekly report), `recurring`;
   reason `send_failed`, `fell_back`, `moved`);
   `owner_notice.named_group` records delivery to a group selected by title. It records fixed reasons
-  `unknown_or_ambiguous_group`, `membership_unverified` and `delivery_failed` without message text or group titles.
+  `unknown_or_ambiguous_group`, `title_unverified`, `membership_unverified`, `lookup_failed` and
+  `delivery_failed` without message text or group titles.
   It contributes to action analytics and does not count as a standalone request.
   `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent

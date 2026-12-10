@@ -778,6 +778,7 @@ class Budget(unittest.IsolatedAsyncioTestCase):
 
     async def test_owner_notice_is_once_per_day_and_traced(self):
         bridge = mock.Mock(owner="owner")
+        bridge.notices = support.notice_sender(bridge.tg)
         bridge.tg.send.return_value = [42]
         with mock.patch.object(tracing, "write_action") as action:
             gateway_budget.flag_notice("2026-12-05", "luna", "t_123456789abcdef0")
@@ -793,6 +794,7 @@ class Budget(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_notice_retries_after_midnight_even_with_a_new_refusal(self):
         bridge = mock.Mock(owner="owner")
+        bridge.notices = support.notice_sender(bridge.tg)
         bridge.tg.send.side_effect = [[], [42], [43]]
         trace_id = "t_123456789abcdef0"
         with mock.patch.object(tracing, "write_action") as action:

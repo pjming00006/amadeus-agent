@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import support
+from support import notice_sender
 from support import ROOT, FakeTelegram
 
 support.stub_boto3()
@@ -702,6 +703,7 @@ class ImagesPerModelTest(BridgeBase):
         tf.FILES_DIR = self.tmp / "files"
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg"}, ids=True)
         self.bridge.tg = self.tg
+        self.bridge.notices = notice_sender(self.bridge.tg)
 
     def photo(self, chat=1, **extra):
         self.dispatch("what is this?", chat=chat, file={"kind": "photo", "file_id": "p", "mime": "image/jpeg",
