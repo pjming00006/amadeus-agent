@@ -442,7 +442,9 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
-        extra = dict(RA_INSTRUCTIONS=self.with_dev_memory(rules), RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
+        # A dev turn can write the shared index. Keep its contents out of the reviewer's instructions.
+        instructions = rules if readonly else self.with_dev_memory(rules)
+        extra = dict(RA_INSTRUCTIONS=instructions, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
                      RA_READONLY="1" if accounts.read_only(readonly) else "", RA_REPLY_TEXTS="1" if readonly else "",
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`

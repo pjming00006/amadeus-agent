@@ -491,6 +491,7 @@ for fn in install_chat_units deploy_note install_report_timer install_mail_archi
   eval "$fn() { :; }"
 done
 running_jobs() { return 1; }
+provider_name() { echo claude; }
 trace_memory_action() { printf 'trace %s\n' "$*" >&2; }
 """ + functions + r"""
 install_unit

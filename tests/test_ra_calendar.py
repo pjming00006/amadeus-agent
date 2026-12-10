@@ -425,6 +425,33 @@ class RequestBase(Base):
 
 
 class AddTest(RequestBase):
+    def test_tap_uses_proposed_zone_after_install_changes_it(self):
+        self.wire_lambda()
+        with mock.patch.object(rc.owner_tz, "installed", return_value="Asia/Tokyo"):
+            rid, rh, preview = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00",
+                                          "--end", f"{D} 11:30")
+        self.assertIn("11:00 – 11:30 JST", preview)
+        with mock.patch.object(rc.owner_tz, "installed", return_value="Europe/Paris"):
+            self.tap(f"calendar:a:{rid}:{rh}", preview)
+            code, result, err = self.approve(self.queued[-1]["calendar_approval"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("11:00 – 11:30 JST", result["text"])
+        (_, _, data), = self.cal.writes()
+        self.assertEqual(json.loads(data)["start"], {"dateTime": f"{D}T11:00:00", "timeZone": "Asia/Tokyo"})
+
+    def test_legacy_proposal_uses_original_default_after_install(self):
+        rid, _, _ = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30")
+        pending = rc.request_file(rid)
+        meta = json.loads(rc.read_private(pending))
+        del meta["preview_timezone"]
+        rh = rc.approval.request_hash(meta)
+        legacy_preview = rc.render_preview(meta, rh)
+        self.assertIn("11:00 – 11:30 P", legacy_preview)
+        rc.write_private(pending, json.dumps(meta))
+        with mock.patch.object(rc.owner_tz, "installed", return_value="Europe/Paris"):
+            code, _, err = self.approve(self.token(rid, rh, legacy_preview))
+        self.assertEqual(code, 0, err)
+
     def test_add_is_only_a_request(self):
         rid, rh, text = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30",
                                      "--location", "Salon", "--description", "Ask for Sam")

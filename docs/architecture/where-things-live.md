@@ -7,7 +7,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 | Terraform state | S3 `remote-agent-tfstate-<account>` | `make bootstrap` |
 | Instance, VPC, IAM, EBS, S3 bundle, SSM config | `terraform/modules/agent-host` | `make apply` |
 | Daily data volume snapshots (DLM policy + role) | `terraform/modules/agent-host/snapshots.tf` | `make apply` (laptop) |
-| Memory backup clone / repo | `~/workspace/remote-agent-memory` → GitHub private `remote-agent-memory` | `ra-repo` + Create tap; pushed by `remote-agent-memory-backup.timer` |
+| Memory backup clone / repo | Configured checkout → private GitHub repo (for example, `OWNER/memory-backup`) | [Memory backup setup](instance-switches.md#shared-memory-and-backup); pushed by `remote-agent-memory-backup.timer` |
 | Lambda, Function URL, SQS, Scheduler group + role | `terraform/modules/wake-bot` | `make apply` |
 | Bot token, webhook secret, Shortcut token | SSM `/remote-agent-wake/secrets/*` (SecureString) | `make telegram-setup`, `make wake-shortcut` |
 | Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |

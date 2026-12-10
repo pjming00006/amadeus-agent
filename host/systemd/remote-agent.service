@@ -5,6 +5,7 @@ After=network-online.target srv-agent.mount
 RequiresMountsFor=/srv/agent
 
 [Service]
+# Active provider SHA256: @PROVIDER_SHA@
 Type=forking
 User=@AGENT_USER@
 # tmux gives the agent a real TTY, which interactive agent CLIs expect.

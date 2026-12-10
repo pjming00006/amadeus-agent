@@ -101,6 +101,10 @@ sealed blob travel through SSM. Run it again after a new key (`/etc/gpu-model/ap
 
 ### Update an existing GPU box
 
+To keep the current benchmark report time zone, copy the effective `CAP_TIMEZONE` to
+`/etc/gpu-model/settings.local.env` on the GPU box before running setup. Use the existing local override if
+present, or copy the value from `/etc/gpu-model/settings.env`. The new default is UTC.
+
 Deploy the host first so `ra-gpu` can authenticate its health probe. Start the box and run
 `scripts/gpu-model/push.sh <instance id> setup` from the updated laptop checkout. Setup installs the proxy and
 restarts vLLM. The installed key is reused. Run `make gpu-key` if the host has yet to receive that key.
