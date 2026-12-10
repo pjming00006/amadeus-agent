@@ -31,12 +31,12 @@ import re
 import secrets
 import threading
 import time
+from typing import TYPE_CHECKING
 
 import accounts  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 import job_routes  # same directory
-from chat import owner_notice
 from chat import chat_selection
 import named_profiles
 import route_dispatch
@@ -46,6 +46,9 @@ from chat.chat_reply import model_refusal
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
 from chat.telegram_format import notice
+
+if TYPE_CHECKING:
+    from chat.telegram_notices import TelegramNotices
 
 SPOOL = pathlib.Path("/srv/agent/mail-turns")
 CHAT = pathlib.Path.home() / ".local/state/remote-agent/mail-chat.json"
@@ -83,14 +86,14 @@ def group():
     return value if re.fullmatch(r"-[0-9]+", value) else None
 
 
-def private_group(notices, chat, owner):
-    return notices.private_group_failure(owner_notice.Origin(chat), owner) is None
+def private_group(notices: "TelegramNotices", chat, owner):
+    return notices.groups.private_group_failure(chat, owner) is None
 
 
-def route(notices, chat, owner):
+def route(notices: "TelegramNotices", chat, owner):
     if not chat or str(chat) == str(owner):
         return owner, None
-    reason = notices.private_group_failure(owner_notice.Origin(chat), owner)
+    reason = notices.groups.private_group_failure(chat, owner)
     return (owner, chat_delivery.Fallback(str(chat), reason)) if reason else (chat, None)
 
 
@@ -234,7 +237,7 @@ def card_buttons(card, letters):
     return [(label, f"peer:{verb}:{card['id']}:{card['hash']}") for row in letters for verb, label in row]
 
 
-def resume_problem(notices, state, lock, owner, resume, agents):
+def resume_problem(notices: "TelegramNotices", state, lock, owner, resume, agents):
     """None when the conversation a matched reply would go back to can take it now, else a fixed reason code:
     its chat must be the owner's private chat or a group the owner is still in, and the conversation must still
     be there with a session on the same agent and account. -> (reason, conversation)."""
@@ -242,7 +245,7 @@ def resume_problem(notices, state, lock, owner, resume, agents):
     if not chat.startswith("-"):
         if chat != str(owner):
             return "not_owner_chat", None
-    elif dev_chat.owner_in(notices, chat, owner, follow_migration=False, cached=False) is not True:
+    elif dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False, cached=False) is not True:
         return "owner_not_in_chat", None
     if state is None or lock is None:
         return "no_state", None

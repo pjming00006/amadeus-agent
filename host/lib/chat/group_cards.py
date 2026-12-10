@@ -291,10 +291,10 @@ class GroupCards:
         if checked is not None and time.monotonic() - checked < VERIFY_EVERY:
             return self.permissions[key]
         if self.bot is None:
-            self.bot = self.bridge.notices.bot_id()
+            self.bot = self.bridge.groups.bot_id()
             if not self.bot:
                 return None
-        answer = self.bridge.notices.member_info(owner_notice.Origin(key), self.bot, bot=True)
+        answer = self.bridge.groups.member_info(key, self.bot, bot=True)
         moved = answer.moved_to
         if group_id(moved) and str(moved) != key:
             self.migrate(key, str(moved))
@@ -386,7 +386,7 @@ class GroupCards:
         return self.render({"view": "usage"}, chat)[0]
 
     def edit(self, key, mid, text, buttons=None):
-        return self.bridge.notices.edit_card(owner_notice.Origin(key), mid, text, buttons=buttons)
+        return self.bridge.groups.edit_card(key, mid, text, buttons=buttons)
 
     def refresh_safely(self, key, st, trace=None, force=False):
         trace = trace or tracing.new_trace_id()
@@ -417,7 +417,7 @@ class GroupCards:
                 return "refused", "send_unconfirmed"
             st["sending"] = True
             self.save()
-            answer = self.bridge.notices.send_card(owner_notice.Origin(key), PLACEHOLDER)
+            answer = self.bridge.groups.send_card(key, PLACEHOLDER)
             mid = int(answer.message.message_id) if answer.message else None
             if mid or answer.definitively_refused:
                 st.update(mid=mid, pinned=False, sending=False, digest=None, paused_as=None)
@@ -430,7 +430,7 @@ class GroupCards:
         if not st.get("pinned") or st.get("repin"):
             if st.pop("unpin_confirmed", False):
                 self.save()
-            answer = self.bridge.notices.pin(owner_notice.Origin(key), mid)
+            answer = self.bridge.groups.pin(key, mid)
             if not answer.ok:
                 return self.api_failure(key, st, answer, "pin_failed")
             st.update(pinned=True, settled=False, repin=False)
@@ -452,13 +452,13 @@ class GroupCards:
             st.update(draft, digest=digest, paused_as=None)
             self.save()
         if verify and was_pinned and not force:
-            answer = self.bridge.notices.chat_info(owner_notice.Origin(key))
+            answer = self.bridge.groups.chat_info(key)
             if not answer.info:
                 return self.api_failure(key, st, answer, "pin_check_failed")
             # An empty list can be inferred, but a different latest pin tells
             # us nothing about whether this message is still pinned.
             if not answer.info.has_pin:
-                answer = self.bridge.notices.pin(owner_notice.Origin(key), mid)
+                answer = self.bridge.groups.pin(key, mid)
                 if not answer.ok:
                     return self.api_failure(key, st, answer, "repin_failed")
                 changed = True
@@ -483,7 +483,7 @@ class GroupCards:
         # A lost pin response can leave the tracked message pinned in Telegram.
         unpinned = st.get("unpin_confirmed", False)
         if not unpinned:
-            unpinned = self.bridge.notices.unpin(owner_notice.Origin(key), mid, missing_ok=True).ok
+            unpinned = self.bridge.groups.unpin(key, mid, missing_ok=True).ok
             if unpinned:
                 st.update(pinned=False, unpin_confirmed=True)
                 self.save()

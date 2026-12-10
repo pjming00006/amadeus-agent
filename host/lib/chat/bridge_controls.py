@@ -235,7 +235,7 @@ class Controls:
 
     def cmd_devchat(self, chat_id, text):  # the owner's (Bridge.command checked the user); getChat: own thread
         def run():
-            name = chat_titles.title_of(chat_id, notices=self.notices) if str(chat_id).startswith("-") else None
+            name = chat_titles.title_of(chat_id, groups=self.groups) if str(chat_id).startswith("-") else None
             return dev_chat.command(chat_id, text, name)
         threading.Thread(target=self.answer, args=(chat_id, "/devchat", run), daemon=True).start()
 

@@ -516,7 +516,7 @@ def write_provider(ra_root, name, body=""):
 
 
 def notice_sender(client):
-    from chat.owner_notice import TelegramNotices
+    from chat.telegram_notices import TelegramNotices
 
     return TelegramNotices(client) if client is not None else None
 
