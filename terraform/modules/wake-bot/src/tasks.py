@@ -79,8 +79,6 @@ it, so a one-time to-do outlives its deleted schedule. at() and cron() only: a r
 function can work out, and the host dedupes occurrences by (task, scheduled time).
 """
 
-import hashlib
-import hmac
 import json
 import os
 import re
@@ -94,6 +92,7 @@ import activity
 from activity_event import valid_trace_id
 import handler as h
 import email_approval
+import owner_decision
 import task_preferences
 import task_settings
 from destinations import (legacy_task_account_unverified, legacy_task_pin, task_profile_id, task_profile_label,
@@ -1044,21 +1043,11 @@ def request_origin(req):
 # investigation) and no followup/move for a follow-up's run, and sets origin_kind from its own record of the
 # turn. Shared approval key (email_approval.approval_key), own signing domain. list, chats, cancel and chat_gone
 # stay unsigned.
-SIGN_DOMAIN = "ra-tasks-request/v1"
 SIGNED_ACTIONS = ("create", FOLLOWUP, "move", "edit")
 REQUEST_TTL = 300  # ra_common.signed.TASK_TTL
 UNSIGNED = ("Not signed by the host's root, so not done: run it with agent-tasks (which asks `sudo ra-turn sign`). "
             "A failed job's investigation turn can't ask for this, and a follow-up's run can't set follow-ups "
             "or move tasks.")
-
-
-def canonical(obj):
-    """Same as ra_common.signed.canonical() on the host (tests/test_wake_bot_signed_requests.py)."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def request_mac(key, body):
-    return hmac.new(key, f"{SIGN_DOMAIN}\n{canonical(body)}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def verify_signed(req, now=None):
@@ -1068,10 +1057,8 @@ def verify_signed(req, now=None):
     if key is None:
         raise ValueError("The approval key isn't set up (make email-approval-key), so signed requests can't be "
                          "checked.")
-    sig = req.get("sig")
     body = {k: v for k, v in req.items() if k != "sig"}
-    if not (isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{64}", sig)
-            and hmac.compare_digest(sig, request_mac(key, body))):
+    if not owner_decision.verify("task_request", key, req):
         raise ValueError(UNSIGNED)
     now = int(now_local().timestamp()) if now is None else now
     if not (body.get("v") == 1 and type(body.get("exp")) is int and now < body["exp"] <= now + REQUEST_TTL + 60):

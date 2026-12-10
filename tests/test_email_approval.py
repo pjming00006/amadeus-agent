@@ -7,7 +7,6 @@ directly, the fake Telegram records the proposal text, a tap on it is signed by 
 queued approval goes back into `ra-email --approval`.
 """
 
-import hmac
 import io
 import json
 import os
@@ -26,6 +25,7 @@ from test_ra_email import FRIEND, OWNER, Base, ra
 REAL_INVOKE_BOT = ra.invoke_bot  # Base replaces it with FakeBot
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -95,7 +95,7 @@ class EmailBase(Base):
     def token(self, did, dh, text, action="send", exp=None, key=KEY, user=OWNER_TG):
         t = {"v": 1, "id": did, "h": dh, "a": action, "exp": int(time.time()) + 600 if exp is None else exp,
              "p": ra.approval.preview_sha(text), "u": user}
-        t["sig"] = ea.sign(bytes.fromhex(key), t)
+        t["sig"] = owner_decision.sign("email", bytes.fromhex(key), t)
         return t
 
     def approve(self, token):
@@ -1006,7 +1006,7 @@ class SendAsTapTest(EmailBase):
         iat = int(time.time()) if iat is None else iat
         t = {"v": 1, "act": "set_from", "mode": mode, "n": n or os.urandom(16).hex(), "iat": iat,
              "exp": iat + ra.approval.APPROVAL_TTL, "u": user}
-        t["sig"] = ea.sign_sendas(bytes.fromhex(key), t)
+        t["sig"] = owner_decision.sign("sendas", bytes.fromhex(key), t)
         return t
 
     def register_alias(self, mode="bot"):
@@ -1081,11 +1081,10 @@ class SendAsTapTest(EmailBase):
         self.assertEqual(code, 3)
         self.assertIn("signature is wrong", result["text"])
         # A sendas signature computed over the draft-approval input doesn't verify either.
-        forged = dict(sendas, sig=hmac.new(bytes.fromhex(KEY), ea.signing_input(
-            {"id": did, "h": dh, "a": "send", "exp": sendas["exp"], "p": "0" * 64, "u": OWNER_TG}),
-            "sha256").hexdigest())
+        draft = {"id": did, "h": dh, "a": "send", "exp": sendas["exp"], "p": "0" * 64, "u": OWNER_TG}
+        forged = dict(sendas, sig=owner_decision.sign("email", bytes.fromhex(KEY), draft))
         self.refused(forged, "signature is wrong")
-        self.assertFalse(ea.sendas_signing_input(sendas).startswith(b"ra-email-approval/"))
+        self.assertFalse(owner_decision.signing_input("sendas", sendas).startswith(b"ra-email-approval/"))
         # A sendas token with an extra or missing field is no approval either.
         code, result, _ = self.approve({k: v for k, v in sendas.items() if k != "act"})
         self.assertIn("not a well-formed", result["text"])
@@ -1211,7 +1210,7 @@ class SendAsLambdaTest(EmailBase):
 
     def test_same_signing_input_as_the_host(self):
         t = {"act": "set_from", "mode": "me", "n": "a" * 32, "iat": 5, "exp": 3605, "u": "42"}
-        self.assertEqual(ea.sendas_signing_input(t), ra.sendas_signing_input(t))
+        self.assertEqual(owner_decision.signing_input("sendas", t), ra.sendas_signing_input(t))
         self.assertIn(("sendas", "External email From: Bot or Me"), commands.MENU)
 
 
@@ -1410,7 +1409,7 @@ class LambdaTest(EmailBase):
         for text in ("a\r\n b\t\tc ", "é", " x\n\ny "):
             self.assertEqual(ea.preview_sha(text), ra.approval.preview_sha(text))
         t = {"id": "a" * 12, "h": "b" * 32, "a": "allow", "exp": 5, "p": "c" * 64, "u": "42"}
-        self.assertEqual(ea.signing_input(t), ra.approval.signing_input(ra.SIGNING_DOMAIN, t))
+        self.assertEqual(owner_decision.signing_input("email", t), ra.approval.signing_input(ra.SIGNING_DOMAIN, t))
         self.assertEqual(ea.APPROVAL_TTL, ra.approval.APPROVAL_TTL)
 
 

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import support
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -755,7 +756,7 @@ class TasksTest(unittest.TestCase):
     def resigned(self, req, **fields):
         """req with fields changed and signed again with root's key (what only root could make)."""
         body = {k: v for k, v in dict(req, **fields).items() if k != "sig"}
-        return dict(body, sig=tasks.request_mac(support.SIGN_KEY, body))
+        return dict(body, sig=owner_decision.sign("task_request", support.SIGN_KEY, body))
 
     def test_no_followup_chains(self):
         base = self.sign({"action": "followup", "chat_id": "42", "user_id": "42", "in": "1d",

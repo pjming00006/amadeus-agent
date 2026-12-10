@@ -29,6 +29,7 @@ from support import FakeSSM, ROOT, load_tool
 rd = load_tool("ra-drive")
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -650,10 +651,10 @@ class ShareBase(Base):
         return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                  {"x-telegram-bot-api-secret-token": secret})
 
-    def token(self, rid, rh, text, action="share", exp=None, sign=None):
+    def token(self, rid, rh, text, action="share", exp=None, signing_kind="drive"):
         t = {"v": 1, "id": rid, "h": rh, "a": action, "exp": int(time.time()) + 600 if exp is None else exp,
              "p": rd.approval.preview_sha(text), "u": OWNER_TG}
-        t["sig"] = (sign or ea.sign_drive)(bytes.fromhex(KEY), t)
+        t["sig"] = owner_decision.sign(signing_kind, bytes.fromhex(KEY), t)
         return t
 
     def approve(self, token):
@@ -722,7 +723,7 @@ class ShareTest(ShareBase):
         for token, why in [(self.token(rid, rh, "some other text"), "preview"),
                            (self.token(rid, "0" * 32, text), "match"),
                            (self.token(rid, rh, text, exp=int(time.time()) - 1), "expired"),
-                           (self.token(rid, rh, text, sign=ea.sign), "signature"),  # an email approval's domain
+                           (self.token(rid, rh, text, signing_kind="email"), "signature"),  # an email approval's domain
                            (dict(self.token(rid, rh, text), a="send"), "well-formed")]:
             code, result, _ = self.approve(token)
             self.assertEqual(code, 3, why)
@@ -834,8 +835,8 @@ class LambdaTest(ShareBase):
         tok = body["drive_approval"]
         self.assertEqual((tok["a"], tok["p"]), ("share", rd.approval.preview_sha("the preview")))
         rd.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), rd.SIGNING_DOMAIN, rd.ACTIONS)
-        self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))  # not an email approval
-        self.assertEqual(ea.drive_signing_input(tok), rd.approval.signing_input(rd.SIGNING_DOMAIN, tok))
+        self.assertNotEqual(tok["sig"], owner_decision.sign("email", bytes.fromhex(KEY), tok))  # not an email approval
+        self.assertEqual(owner_decision.signing_input("drive", tok), rd.approval.signing_input(rd.SIGNING_DOMAIN, tok))
 
     def test_relabelled_or_foreign_button_refused(self):
         data = f"drive:s:{'a' * 12}:{'b' * 32}"

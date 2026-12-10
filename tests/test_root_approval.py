@@ -30,22 +30,17 @@ from support import ROOT, load_tool
 from ra_common import Failed, Refused, approval, google  # noqa: E402  (host/rootlib, put on sys.path by support)
 
 support.add_wake_bot_src()
-# The Lambda's signers, imported with a stub boto3 and then dropped from sys.modules again, so a later test
-# module that imports the Lambda's handler with its own fake boto3 gets a fresh one.
-LAMBDA_ENV = {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}
-with mock.patch.dict(sys.modules), mock.patch.dict(os.environ, LAMBDA_ENV):
-    sys.modules["boto3"] = types.SimpleNamespace(client=lambda *a, **k: None)
-    import email_approval as ea  # noqa: E402
+import owner_decision  # noqa: E402
 
 KEY = bytes.fromhex("ab" * 32)
 TOOLS = {name: load_tool(name) for name in ("ra-email", "ra-drive", "ra-app", "ra-calendar", "ra-homeline", "ra-repo")}
-# tool -> (attribute holding its draft/request signing domain, the pinned value, the Lambda's signer)
+# tool -> (attribute holding its draft/request signing domain, the pinned value, the Lambda's kind)
 DOMAINS = {
-    "ra-email": ("SIGNING_DOMAIN", "ra-email-approval/v1", ea.sign),
-    "ra-drive": ("SIGNING_DOMAIN", "ra-drive-share/v1", ea.sign_drive),
-    "ra-app": ("SIGNING_DOMAIN", "ra-app-approval/v1", ea.sign_app),
-    "ra-calendar": ("SIGNING_DOMAIN", "ra-calendar-event/v1", ea.sign_calendar),
-    "ra-homeline": ("OPEN_DOMAIN", "ra-homeline-open/v1", ea.sign_homeline),
+    "ra-email": ("SIGNING_DOMAIN", "ra-email-approval/v1", "email"),
+    "ra-drive": ("SIGNING_DOMAIN", "ra-drive-share/v1", "drive"),
+    "ra-app": ("SIGNING_DOMAIN", "ra-app-approval/v1", "app"),
+    "ra-calendar": ("SIGNING_DOMAIN", "ra-calendar-event/v1", "calendar"),
+    "ra-homeline": ("OPEN_DOMAIN", "ra-homeline-open/v1", "homeline"),
 }
 COPIES = ("check_token", "signing_input", "normalize_preview", "preview_sha", "request_hash", "draft_hash",
           "read_env_file", "root_aws_environment", "pkce_pair", "redirect_uri", "consent_url", "parse_redirect",
@@ -81,10 +76,10 @@ class NoCopiesTest(unittest.TestCase):
 
 
 class SigningDomainTest(unittest.TestCase):
-    def token(self, sign, action, now):
+    def token(self, kind, action, now):
         t = {"v": 1, "id": "a" * 12, "h": "b" * 32, "a": action, "exp": now + 600,
              "p": approval.preview_sha("the preview"), "u": "42"}
-        t["sig"] = sign(KEY, t)
+        t["sig"] = owner_decision.sign(kind, KEY, t)
         return t
 
     def test_domains_are_pinned_and_separate(self):
@@ -92,9 +87,9 @@ class SigningDomainTest(unittest.TestCase):
         domains = {name: getattr(TOOLS[name], attr) for name, (attr, _, _) in DOMAINS.items()}
         self.assertEqual(domains, {name: d for name, (_, d, _) in DOMAINS.items()})
         self.assertEqual(len(set(domains.values())), len(domains))
-        for name, (_, domain, sign) in DOMAINS.items():
+        for name, (_, domain, kind) in DOMAINS.items():
             tool = TOOLS[name]
-            tok = self.token(sign, tool.ACTIONS[0], now)
+            tok = self.token(kind, tool.ACTIONS[0], now)
             self.assertEqual(approval.check_token(dict(tok), KEY, now, domain, tool.ACTIONS), tok, name)
             for other, (_, other_domain, _) in DOMAINS.items():
                 if other != name:
@@ -113,16 +108,22 @@ class SigningDomainTest(unittest.TestCase):
         now = int(time.time())
         t = {"v": 1, "act": "set_from", "mode": "me", "n": "c" * 32, "iat": now, "exp": now + approval.APPROVAL_TTL,
              "u": "42"}
-        t["sig"] = ea.sign_sendas(KEY, t)
+        t["sig"] = owner_decision.sign("sendas", KEY, t)
         re_ = TOOLS["ra-email"]
         self.assertEqual(re_.check_sendas_token(dict(t), KEY, now), t)
-        draft = self.token(ea.sign, "send", now)
+        draft = self.token("email", "send", now)
         with self.assertRaisesRegex(Refused, "well-formed /sendas tap"):
             re_.check_sendas_token(draft, KEY, now)
         with self.assertRaisesRegex(Refused, "signature is wrong"):
-            re_.check_sendas_token(dict(t, sig=ea.sign(KEY, draft)), KEY, now)
+            re_.check_sendas_token(dict(t, sig=owner_decision.sign("email", KEY, draft)), KEY, now)
 
     def test_preview_hash_and_request_hash_match_the_lambda(self):
+        # Keep the Lambda handler out of sys.modules for tests with their own boto3 clients.
+        with mock.patch.dict(sys.modules), mock.patch.dict(os.environ, {
+            "INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42",
+        }):
+            sys.modules["boto3"] = types.SimpleNamespace(client=lambda *a, **k: None)
+            import email_approval as ea
         text = " Héllo\r\n  world \n"
         self.assertEqual(approval.preview_sha(text), ea.preview_sha(text))
         meta = {"id": "a" * 12, "to": ["x@example.org"], "subject": "ü"}

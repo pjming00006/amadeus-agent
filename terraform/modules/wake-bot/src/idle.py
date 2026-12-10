@@ -13,33 +13,21 @@ Bare /idle shows the usage; the current values are in /host.
 Activity: source "power", actions "idle-set" / "idle-reset" (approved here; the host records the change itself).
 """
 
-import hashlib
-import hmac
 import re
 import secrets
 import time
 
 import activity
 import handler as h
+import owner_decision
 from email_approval import APPROVAL_TTL, approval_key, is_owner
 from tgfmt import notice
 
-COMMAND_DOMAIN = "ra-idle-command/v1"
 WORDS = ("stop", "task", "hold")
 VALUE = re.compile(r"[0-9]{1,6}")
 USAGE = "/idle stop|task|hold MINUTES, /idle reset [stop|task|hold|all]"
 EXPLAIN = ("stop: minutes without activity before the host stops (0 = off). task: minutes after a scheduled task "
            "(0 = off). hold: the most one keep-awake hold can keep the host up. Current values: /host.")
-
-
-def signing_input(t):
-    """Same as command_signing_input() in host/bin/ra-idle."""
-    return "\n".join([COMMAND_DOMAIN, t["act"], t["op"], t["name"], t["value"], t["n"], str(t["iat"]),
-                      str(t["exp"]), t["u"]]).encode()
-
-
-def sign(key, token):
-    return hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
 
 
 def parse(text):
@@ -77,7 +65,7 @@ def cmd_idle(text, chat_id, user_id):
     now = int(time.time())
     token = {"v": 1, "act": "idle", "op": op, "name": name, "value": value, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": str(user_id)}
-    token["sig"] = sign(key, token)
+    token["sig"] = owner_decision.sign("idle_command", key, token)
     activity.record("power", action, "approved", None, h.who(user_id), said, details)
     print(f"idle {op} {name} by {user_id}")
     note = h.queue_for_bridge({"idle_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})

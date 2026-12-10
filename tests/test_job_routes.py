@@ -23,6 +23,7 @@ import support
 from support import ROOT, load_tool
 
 support.add_wake_bot_src()
+import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
@@ -378,7 +379,7 @@ class OwnerCommandTest(RaRoutesBase):
         (new,), _ = self.command("/routes set email claude-main")
         new["routes_approval"]["iat"] += 1  # a later command (re-signed below)
         new["routes_approval"]["exp"] += 1
-        new["routes_approval"]["sig"] = self.lr.sign(KEY, new["routes_approval"])
+        new["routes_approval"]["sig"] = owner_decision.sign("routes_command", KEY, new["routes_approval"])
         self.assertEqual(self.apply(new["routes_approval"])[0], 0)
         code, res = self.apply(old["routes_approval"])
         self.assertEqual(code, 3)
@@ -390,7 +391,7 @@ class OwnerCommandTest(RaRoutesBase):
         (dev,), _ = self.command("/routes set dev deepseek-flash")
         dev["routes_approval"]["iat"] += 5
         dev["routes_approval"]["exp"] += 5
-        dev["routes_approval"]["sig"] = self.lr.sign(KEY, dev["routes_approval"])
+        dev["routes_approval"]["sig"] = owner_decision.sign("routes_command", KEY, dev["routes_approval"])
         code, res = self.apply(dev["routes_approval"])
         self.assertEqual(code, 3)
         self.assertIn("Model aliases aren't supported for dev jobs", res["text"])
