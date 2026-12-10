@@ -117,6 +117,8 @@ notices. Card and pin operations return delivery status for the caller to track.
 - `Dev` uses the saved dev chat and its existing membership, migration and fallback rules.
 - `NamedGroup` uses the known-chat cache for candidate IDs. The sender checks their live,
   full titles and verifies the owner's membership before posting to a unique match.
+  It follows confirmed migrations and skips chats Telegram confirms are unavailable.
+  An inconclusive lookup prevents delivery.
 
 `chat_delivery` and `dev_chat` keep the routing decisions for stored chats, including delivery
 reports and private fallback. They send through `owner_notice`, while task alerts still handle email.

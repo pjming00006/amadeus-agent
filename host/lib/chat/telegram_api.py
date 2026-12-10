@@ -11,10 +11,17 @@ from chat.telegram_failures import chat_failure_reason
 from host_config import log  # noqa: F401  (same directory)
 
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
-# Refusals that mean the chat itself can't be used any more (not a message problem): lib/chat/chat_delivery.py.
-GONE_TEXT = ("chat not found", "bot was kicked", "bot is not a member", "chat was deleted", "bot was blocked",
-             "user is deactivated", "have no rights to send", "not enough rights to send", "chat_write_forbidden",
-             "upgraded to a supergroup")
+UNAVAILABLE_TEXT = ("chat not found", "bot was kicked", "bot is not a member", "chat was deleted", "bot was blocked",
+                    "user is deactivated")
+# A send can also fail while the chat still exists.
+GONE_TEXT = UNAVAILABLE_TEXT + ("have no rights to send", "not enough rights to send", "chat_write_forbidden",
+                                "upgraded to a supergroup")
+
+
+def chat_unavailable(answer):
+    """Whether Telegram explicitly says a chat can't be reached by the bot."""
+    return (isinstance(answer, dict) and not answer.get("ok") and answer.get("error_code") in (400, 403)
+            and any(text in str(answer.get("description") or "").lower() for text in UNAVAILABLE_TEXT))
 
 
 def chat_gone(answer):

@@ -56,6 +56,62 @@ class OwnerNoticeTest(unittest.TestCase):
         ])
         trace.assert_called_once_with("owner_notice", "owner_notice.named_group", "ok", None, TRACE)
 
+    def test_named_group_skips_unrelated_gone_chat(self):
+        state = {"-102": {"title": "Old group"}, "-101": {"title": "Updates"}}
+        for error_code, description in ((400, "Bad Request: chat not found"),
+                                        (403, "Forbidden: bot was kicked from the group chat")):
+            with (self.subTest(error_code=error_code),
+                  mock.patch.object(chat_titles, "_load", return_value=state),
+                  mock.patch.object(owner_notice.tracing, "write_action") as trace):
+                self.client.call.reset_mock()
+                self.client.call.side_effect = [
+                    {"ok": False, "error_code": error_code, "description": description},
+                    self.group(-101, "Updates"),
+                    {"ok": True, "result": {"status": "member"}},
+                    {"ok": True, "result": {"message_id": 7}},
+                ]
+                sent = self.channel.send_text(owner_notice.NamedGroup("Updates", 42), "Update", trace_id=TRACE)
+                self.assertEqual(sent.chat_id, "-101")
+                self.assertEqual(self.client.call.call_args.kwargs["chat_id"], "-101")
+                trace.assert_called_once_with("owner_notice", "owner_notice.named_group", "ok", None, TRACE)
+
+    def test_named_group_follows_live_migration_and_checks_new_chat_once(self):
+        moved = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -101}}
+        for state in ({"-90": {}}, {"-90": {}, "-101": {}}, {"-101": {}, "-90": {}}):
+            with (self.subTest(state=state),
+                  mock.patch.object(chat_titles, "_load", return_value=state),
+                  mock.patch.object(owner_notice.tracing, "write_action")):
+                self.client.call.reset_mock()
+                answers = {"-90": moved, "-101": self.group(-101, "Updates")}
+                lookup_order = list(state) if "-101" in state else ["-90", "-101"]
+                self.client.call.side_effect = [
+                    *(answers[chat] for chat in lookup_order),
+                    {"ok": True, "result": {"status": "member"}},
+                    {"ok": True, "result": {"message_id": 7}},
+                ]
+                sent = self.channel.send_text(owner_notice.NamedGroup("Updates", 42), "Update", trace_id=TRACE)
+                self.assertEqual(sent.chat_id, "-101")
+                self.assertEqual(self.client.call.call_args_list[:3], [
+                    *(mock.call("getChat", chat_id=int(chat)) for chat in lookup_order),
+                    mock.call("getChatMember", chat_id=-101, user_id=42),
+                ])
+
+    def test_named_group_refuses_when_another_candidate_cannot_be_verified(self):
+        state = {"-101": {"title": "Updates"}, "-102": {"title": "Old group"}}
+        for response in (None, {"ok": False, "error_code": 429, "description": "Too Many Requests"},
+                         {"ok": False, "error_code": 403, "description": "Forbidden"}):
+            with (self.subTest(response=response),
+                  mock.patch.object(chat_titles, "_load", return_value=state),
+                  mock.patch.object(owner_notice.tracing, "write_action") as trace):
+                self.client.call.reset_mock()
+                self.client.call.side_effect = [self.group(-101, "Updates"), response]
+                sent = self.channel.send_text(owner_notice.NamedGroup("Updates", 42), "Update", trace_id=TRACE)
+                self.assertFalse(sent.messages)
+                self.assertEqual(self.client.call.call_args_list, [
+                    mock.call("getChat", chat_id=-101), mock.call("getChat", chat_id=-102)])
+                trace.assert_called_once_with("owner_notice", "owner_notice.named_group",
+                                              "refused", "title_unverified", TRACE)
+
     def test_named_group_refuses_stale_or_unverified_title(self):
         target = owner_notice.NamedGroup("Updates", 42)
         for response, reason in ((self.group(-101, "Renamed"), "unknown_or_ambiguous_group"),
