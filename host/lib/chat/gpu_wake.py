@@ -91,13 +91,13 @@ def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
         "ra-gpu refused to start it (sudo ra-gpu status)" if code == 3 else "ra-gpu couldn't start it")
 
 
-def before_turn(ra_root, agent, tg, chat_id, trace_id, extra):
+def before_turn(ra_root, agent, notices, chat_id, trace_id, extra):
     """The bridge's hook before each provider_chat call: for an agent with FEATURE, ensure_ready() (the notice
-    goes to chat_id through tg) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
+    goes to chat_id through notices) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
     extra["RA_GPU_READY"] = None
     if not needs_gpu(ra_root, agent, extra.get("RA_MODEL")):
         return None
-    send = partial(owner_notice.send_text, tg, owner_notice.Origin(chat_id)) if tg is not None and chat_id else None
+    send = partial(notices.send_text, owner_notice.Origin(chat_id)) if notices is not None and chat_id else None
     ready, why = ensure_ready(send, trace_id)
     if why:
         return unavailable(why)

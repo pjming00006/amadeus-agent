@@ -598,7 +598,7 @@ def task_of(body):
     return {"id": task_id(d.get("conv_id"))} if isinstance(d, dict) else {}
 
 
-def run(tb, tg, agents, msg, state, lock):
+def run(tb, notices, agents, msg, state, lock):
     """The worker runs one decision turn (telegram_bridge.handle): resume the conversation with its pending
     lines. Not resumable (gone, no session, agent unavailable): the lines stay for its next turn."""
     d = msg.get(KIND) if isinstance(msg.get(KIND), dict) else {}
@@ -631,7 +631,7 @@ def run(tb, tg, agents, msg, state, lock):
         return log(f"decisions: turn in conversation {cid} didn't run ({'usage limit' if limit else 'error'})")
     if tb.no_update(reply):
         return log(f"decisions: conversation {cid}: {tb.NO_UPDATE}, nothing sent")
-    sent = unattended_turn.send(tb, tg, chat_id, "🔔 After your decision", None, agent, reply, account,
+    sent = unattended_turn.send(tb, notices, chat_id, "🔔 After your decision", None, agent, reply, account,
                                 owner=msg.get("user_id"), what=(KIND, cid), profile=dest.label, trace_id=trace["trace_id"],
                                 fallback=msg.get("delivery_fallback"))
     unattended_turn.park_resumed(tb, state, lock, key, cid, sent, {"id": task_id(cid), "summary": "After your decision",

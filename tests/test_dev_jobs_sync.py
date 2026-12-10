@@ -28,6 +28,7 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401  (sys.path, env scrub)
+from support import notice_sender
 from support import FakeGitHub
 
 support.stub_boto3()
@@ -170,7 +171,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
         fake = self.popen()
         with mock.patch.object(dev_jobs.accounts, "start_chat",
                                lambda agent, account, session, extra, root: fake([], env=extra)):
-            dev_jobs.run_job(child, self.tg, None)
+            dev_jobs.run_job(child, notice_sender(self.tg), None)
         self.assertEqual(self.roles(), ["dev", "review"])
         self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")
 
@@ -568,7 +569,7 @@ class SyncContinueTest(MainMoves, GitJobTest):
                 fake = self.popen()
                 with mock.patch.object(dev_jobs.accounts, "start_chat",
                                        lambda agent, account, session, extra, root, fake=fake: fake([], env=extra)):
-                    dev_jobs.run_job(child, self.tg, None)
+                    dev_jobs.run_job(child, notice_sender(self.tg), None)
                 self.assertEqual(self.roles(), ["dev", "review"] * (2 if prepared else 1))
                 self.assertIn("Review of a merge resolution only", self.calls[-1][0])
                 self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")

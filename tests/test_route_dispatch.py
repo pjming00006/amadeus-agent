@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import ROOT, FakeTelegram
 
@@ -71,7 +72,7 @@ def email_entry(tg):
     batch = mail_turns.parse(json.dumps({"v": 1, "id": "1795000000-0a1b2c3d", "forwards": [
         {"id": "m1", "received": "2026-11-23T10:00:00-08:00", "note": "Add this flight",
          "path": "/srv/agent/home/mail/archive/2026-11/m1"}]}))
-    mail_turns.run(tb, tg, AGENTS, {"chat_id": OWNER, "user_id": OWNER, "mail": batch})
+    mail_turns.run(tb, notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "mail": batch})
 
 
 def jobfail_entry(tg):
@@ -80,7 +81,7 @@ def jobfail_entry(tg):
            "finished": dev_jobs.now_iso(), "error": "usage limit", "route_id": CHAIN[0], "route_mode": "down",
            "route_remaining": CHAIN[1:]}
     dev_jobs.save_job(job)
-    job_failures.run(tb, tg, AGENTS, {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"]}})
+    job_failures.run(tb, notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"]}})
 
 
 def dev_entry(test):

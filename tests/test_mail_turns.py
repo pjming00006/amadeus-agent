@@ -13,6 +13,7 @@ import types
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 
 support.stub_boto3()
@@ -171,7 +172,7 @@ class BridgeTest(Base):
         preview = "📨 Process this email?\nSubject: Example"
         with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \
                 mock.patch.object(mail_turns.tracing, "write_action") as traces:
-            self.assertIn("Mail chat set", mail_turns.command(self.tg, OWNER, -123, "/mailchat here"))
+            self.assertIn("Mail chat set", mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat here"))
             mail_turns.SPOOL.mkdir()
             (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
                 {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": preview}}))
@@ -201,7 +202,7 @@ class BridgeTest(Base):
             self.assertEqual(event.args[2:4], ("ok", "bot_removed"))
             self.assertEqual(event.kwargs, {"kind": "mail"})
             self.assertNotIn("ignored", self.tg.sent[-1]["text"])
-            self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off"))
+            self.assertIn("Mail chat off", mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat off"))
             self.assertEqual([c.args[1] for c in traces.call_args_list if c.args[1] != "route.resolve"],
                              ["mailchat.set", "mailchat.fallback", "mailchat.off"])
 
@@ -237,21 +238,21 @@ class BridgeTest(Base):
                 mock.patch.dict(mail_turns._routing, {"gen": 0, "order": None}), \
                 mock.patch.object(mail_turns.tracing, "write_action") as traces:
             here = threading.Thread(target=lambda: out.setdefault(
-                "here", mail_turns.command(self.tg, OWNER, -123, "/mailchat here", (NOW, 10))))
+                "here", mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat here", (NOW, 10))))
             here.start()
             self.assertTrue(checking.wait(5))
-            self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off", (NOW + 1, 11)))
+            self.assertIn("Mail chat off", mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat off", (NOW + 1, 11)))
             release.set()
             here.join(5)
             self.assertIn("Mail chat not changed", out["here"])
             self.assertFalse(chat_file.exists(), "the later off stays in force")
             # An older command that arrives late (the queue doesn't keep order) is refused before any check.
             self.assertIn("Mail chat not changed",
-                          mail_turns.command(self.tg, OWNER, -123, "/mailchat here", (NOW, 9)))
+                          mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat here", (NOW, 9)))
             self.assertFalse(chat_file.exists())
             # Telegram restarted its update ids: the later date still wins.
             release.set()
-            self.assertIn("Mail chat set", mail_turns.command(self.tg, OWNER, -123, "/mailchat here", (NOW + 2, 1)))
+            self.assertIn("Mail chat set", mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat here", (NOW + 2, 1)))
             self.assertTrue(chat_file.exists())
         self.assertEqual([(c.args[1], c.args[2], c.args[3]) for c in traces.call_args_list],
                          [("mailchat.off", "ok", None), ("mailchat.set", "refused", "superseded"),
@@ -272,7 +273,7 @@ class BridgeTest(Base):
         preview = "📨 Process this email?\nSubject: Private example"
         with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \
                 mock.patch.object(mail_turns.chat_delivery, "report"):
-            mail_turns.command(self.tg, OWNER, old, "/mailchat here")
+            mail_turns.command(notice_sender(self.tg), OWNER, old, "/mailchat here")
             mail_turns.SPOOL.mkdir()
             (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
                 {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": preview}}))

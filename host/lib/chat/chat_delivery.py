@@ -4,9 +4,9 @@ import datetime
 import fcntl
 import json
 import pathlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 
-from chat import owner_notice
+from chat.owner_notice import Origin
 from peer_keyboard import FALLBACK_PREFIX
 
 REASONS = {
@@ -36,17 +36,6 @@ class Fallback:
     chat_id: str
     reason: str
     title: str = None
-
-
-@dataclass
-class Delivery:
-    ids: list = field(default_factory=list)  # the sent message ids ([] when nothing got through)
-    chat_id: str = ""         # the chat that got it (or was tried last)
-    reason: str = None        # why the stored chat couldn't be used (Telegram's words); None: it could
-    moved_to: str = None      # a migrated group's new id, when it went there
-    fell_back: bool = False   # sent to the owner's private chat instead
-    asked: str = ""           # the stored chat id it was meant for
-    fallback: Fallback = None  # kept with later messages for a delivery already routed elsewhere
 
 
 def fallback_reason(fallback):
@@ -122,7 +111,7 @@ def claim_report(chat_id):
         return True
 
 
-def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None, report_what=None,
+def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=None, report_what=None,
                   raw_reason=None, **kw):
     """Send to the already selected alternate chat and record the fallback."""
     import host_config
@@ -132,7 +121,8 @@ def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None,
     line = fallback_note(what, fallback, reason=reason)
     # Peer approvals hash the original preview. The adapter removes only this footer before signing.
     text = f"{text}\n{line}" if exact else with_note(text, line, kw.get("markdown"))
-    ids = owner_notice.send_text(tg, owner_notice.Origin(chat), text, **kw) or []
+    sent = notices.send_text(Origin(chat), text, **kw)
+    ids = sent.ids or []
     action = "mailchat.fallback" if what[0] in ("mail", "peer_mail") else "chat_delivery.fallback"
     tracing.write_action("chat_delivery", action, "ok" if ids else "error", reason,
                          tracing.valid_trace_id(trace_id) or tracing.current_trace_id() or tracing.new_trace_id(),
@@ -147,39 +137,35 @@ def send_fallback(tg, chat, text, what, fallback, *, exact=False, trace_id=None,
     if claimed or (raw_reason is not None and fallback.reason == "migrated"):
         report(report_what or what, str(fallback.chat_id), raw_reason or reason,
                sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True)
-    return Delivery(ids, str(chat), raw_reason or reason, fell_back=True, asked=str(fallback.chat_id),
+    return replace(sent, ids=ids, reason=raw_reason or reason, fell_back=True, asked=str(fallback.chat_id),
                     fallback=fallback)
 
 
-def send(tg, chat_id, text, owner, what, *, exact=False, check_migration=None, fallback=None,
+def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=None, fallback=None,
          group_title=None, trace_id=None, report_what=None, **kw):
     """Send to the selected chat, or use the existing migration and private fallback routes."""
     import host_config
     from chat import chat_titles
-    from chat.telegram_failures import chat_failure_reason
 
     if fallback:
-        return send_fallback(tg, chat_id, text, what, fallback, exact=exact, trace_id=trace_id,
+        return send_fallback(notices, chat_id, text, what, fallback, exact=exact, trace_id=trace_id,
                              report_what=report_what, **kw)
-    errors = []
-    ids = owner_notice.send_text(tg, owner_notice.Origin(chat_id), text, errors=errors, **kw) or []
-    gone = owner_notice.chat_gone(errors[-1]) if errors and not ids else None
+    sent = notices.send_text(Origin(chat_id), text, **kw)
+    gone = sent.failure
     if not gone:
-        return Delivery(ids, str(chat_id), asked=str(chat_id))
-    reason, new = gone
-    code = chat_failure_reason(errors[-1])
-    if new and (check_migration is None or check_migration(tg, new, owner)):
+        return replace(sent, ids=sent.ids or [], asked=str(chat_id))
+    reason, new = gone.reason, gone.moved_to
+    if new and (check_migration is None or check_migration(notices, new, owner)):
         chat_titles.record_migration(chat_id, new)
-        errors = []
-        ids = owner_notice.send_text(tg, owner_notice.Origin(new), text, errors=errors, **kw) or []
-        if ids:
+        moved = notices.send_text(Origin(new), text, **kw)
+        if moved.ids:
             host_config.log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
             report(report_what or what, str(chat_id), reason, sent_to=new)
-            return Delivery(ids, new, reason, moved_to=new, asked=str(chat_id))
-        again = owner_notice.chat_gone(errors[-1]) if errors else None
-        reason = again[0] if again else reason
+            return replace(moved, reason=reason, moved_to=new, asked=str(chat_id))
+        if moved.failure:
+            reason = moved.failure.reason
     if not owner or str(owner) == str(chat_id):
         report(report_what or what, str(chat_id), reason)
-        return Delivery([], str(chat_id), reason, asked=str(chat_id))
-    return send_fallback(tg, owner, text, what, Fallback(str(chat_id), code, group_title), exact=exact,
+        return replace(sent, ids=[], reason=reason, asked=str(chat_id))
+    return send_fallback(notices, owner, text, what, Fallback(str(chat_id), gone.code, group_title), exact=exact,
                          trace_id=trace_id, report_what=report_what, raw_reason=reason, **kw)

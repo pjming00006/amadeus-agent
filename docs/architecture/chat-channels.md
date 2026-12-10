@@ -103,18 +103,20 @@ a separate capability tied to an enrolled issuer. Support for buttons alone gran
 
 ## Host owner notices
 
-Use `chat.owner_notice` for host chat delivery. `send_text` sends a system notice with the usual
-bold title or renders light Markdown with `markdown=True`. It returns the IDs of the parts delivered.
-`send_file` takes file bytes after the caller validates them. For edits and pins, use the
-`Private` or `Origin` destination of the delivered message so its ID stays tied to that chat.
+Use `chat.owner_notice` for host chat delivery. The bridge and worker bind a sender at startup.
+`send_text` sends a system notice with the usual bold title or renders light Markdown with
+`markdown=True`. It returns message references scoped to the chat that actually received each
+part, including after migration or private fallback. Use those references to edit delivered
+notices. Card and pin operations return delivery status for the caller to track.
+`send_file` takes file bytes after the caller validates them.
 
 - `Private` addresses the owner. The file CLI uses the chat config's allowlist and prefers the
   private chat of the current turn when it belongs to an allowed user.
 - `Origin` addresses the chat saved on the turn or record. An authenticated text turn can pass
   its channel destination directly.
 - `Dev` uses the saved dev chat and its existing membership, migration and fallback rules.
-- `NamedGroup` resolves a unique title in the known-chat cache and verifies the owner's membership
-  before posting. Unknown, ambiguous and unverified groups receive no message.
+- `NamedGroup` uses the known-chat cache for candidate IDs. The sender checks their live,
+  full titles and verifies the owner's membership before posting to a unique match.
 
 `chat_delivery` and `dev_chat` keep the routing decisions for stored chats, including delivery
 reports and private fallback. They send through `owner_notice`, while task alerts still handle email.
@@ -165,7 +167,7 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
 - **Later** → Private `/overview` and group pins, live conversation and quota menus,
   to-do lists with paging, Clear and Resend. App Home could later host the private view.
   A bookmark could point to a shared overview limited to that audience
-  (`overview.py`, `group_cards.py`, `pinned_card.py`, `todos.py`).
+  (`overview.py`, `group_cards.py`, `todos.py`).
 
 ### Approvals and operations
 

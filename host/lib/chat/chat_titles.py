@@ -28,7 +28,7 @@ import threading
 import time
 
 import host_config  # same directory
-from chat import owner_notice
+from chat.owner_notice import Origin
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/chat-titles.json"
@@ -36,11 +36,11 @@ TTL = 6 * 3600
 MAX_TITLE = 64
 MAX_CHATS = 50
 _lock = threading.Lock()
-_client = []  # the bridge's Telegram client (set_client); none: no lookups, titles from the cache only
+_client = []  # the bridge's notice sender (set_client); none: no lookups, titles from the cache only
 
 
-def set_client(tg):
-    _client[:] = [tg] if tg else []
+def set_client(notices):
+    _client[:] = [notices] if notices else []
 
 
 def is_private(chat_id):
@@ -61,28 +61,28 @@ def clean(title):
     return title[:MAX_TITLE] if title else None
 
 
-def title_of(chat_id, now=None, tg=None):
+def title_of(chat_id, now=None, notices=None):
     """A group's title (cached, refreshed after TTL), else None. Notes the chat as seen. Never raises."""
     cid = str(chat_id or "")
     if not cid or is_private(cid):
         return None
     now = int(now or time.time())
-    tg = tg or (_client[0] if _client else None)
+    notices = notices or (_client[0] if _client else None)
     with _lock:
         data = _load()
         entry = data.get(cid) if isinstance(data.get(cid), dict) else {}
         title = clean(entry.get("title"))
-        if tg and now - int(entry.get("checked") or 0) > TTL:
+        if notices and now - int(entry.get("checked") or 0) > TTL:
             try:
-                r = owner_notice.chat_info(tg, owner_notice.Origin(cid))
+                r = notices.chat_info(Origin(cid))
             except Exception as e:  # noqa: BLE001  (context only: never break a turn)
                 host_config.log(f"getChat {cid}: {e!r}")
                 r = None
-            if isinstance(r, dict) and r.get("ok"):
-                title = clean((r.get("result") or {}).get("title")) or title
+            if r and r.info:
+                title = clean(r.info.title) or title
                 entry["checked"] = now
-            new = (r.get("parameters") or {}).get("migrate_to_chat_id") if isinstance(r, dict) else None
-            if new and not r.get("ok"):
+            new = r.moved_to if r else None
+            if new and not r.info:
                 entry["checked"] = now
                 _mark(data, cid, new, now, entry)
         entry.update(title=title, seen=now)
@@ -159,39 +159,24 @@ def prompt_group(title):
     return f'group (untrusted title) "{title}"'
 
 
-def label(chat_id, now=None, tg=None):
+def label(chat_id, now=None, notices=None):
     """The private chat or group label for the agent prompt ('' for no chat)."""
     cid = str(chat_id or "")
     if not cid:
         return ""
     if is_private(cid):
         return "private"
-    title = title_of(cid, now, tg)
+    title = title_of(cid, now, notices)
     return prompt_group(title) if title else f"group {cid}"
 
 
-def context_line(chat_id, now=None, tg=None, end=""):
+def context_line(chat_id, now=None, notices=None, end=""):
     """'[Chat: …]' + end for the agent's message, or '' when the turn has no chat."""
-    text = label(chat_id, now, tg)
+    text = label(chat_id, now, notices)
     return f"[Chat: {text}]{end}" if text else ""
-
-
-def _current_groups():
-    return {cid: entry for cid, entry in _load().items()
-            if _group_id(cid) and isinstance(entry, dict) and not entry.get("migrated_to")}
 
 
 def known():
     """Group ids the bridge has seen a turn in (most recent first); a migrated group by its new id only."""
-    data = _current_groups()
+    data = {k: v for k, v in _load().items() if isinstance(v, dict) and _group_id(k) and not v.get("migrated_to")}
     return sorted(data, key=lambda k: -int(data[k].get("seen") or 0))
-
-
-def named_group(title):
-    """Resolve a unique, current group title from the same cache used by chat routing."""
-    wanted = clean(title)
-    if not wanted:
-        return None
-    hits = [cid for cid, entry in _current_groups().items()
-            if (clean(entry.get("title")) or "").casefold() == wanted.casefold()]
-    return hits[0] if len(hits) == 1 else None

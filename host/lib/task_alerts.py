@@ -214,12 +214,12 @@ class Run:
         self.fallback = (agent, account, dict(trace, fallback=True))
         return self.fallback[2]
 
-    def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
+    def not_run(self, notices, chat_id, label, reason, *extra, trace=None):
         """The "❌ Not run" Telegram notice (lib/chat/chat_delivery.py: a gone chat's goes to the owner's), then the
         failure email."""
         from chat import chat_delivery  # lazy: the report doesn't need it
         from chat.telegram_format import notice
-        sent = chat_delivery.send(tg, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
+        sent = chat_delivery.send(notices, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
                                   (self.kind, self.task_id), group_title=self.task.get("chat_title"),
                                   trace_id=(trace or {}).get("trace_id"))
         detail = " ".join((reason, *(line for line in extra if isinstance(line, str))))

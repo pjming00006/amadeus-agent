@@ -19,6 +19,7 @@ from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import ROOT, load_tool
 
@@ -365,7 +366,7 @@ class OwnerCommandTest(RaRoutesBase):
                 mock.patch.object(bridge, "collect", return_value=('{"text":"NO_UPDATE","error":null}', "", False)), \
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            mail_turns.run(bridge, support.FakeTelegram(), ["local", "claude"],
+            mail_turns.run(bridge, notice_sender(support.FakeTelegram()), ["local", "claude"],
                            {"chat_id": 42, "user_id": 42, "mail": batch})
         start.assert_called_once()
         agent, binding, _, env, _ = start.call_args.args
@@ -607,7 +608,7 @@ class RelayTest(unittest.TestCase):
                              stderr=b"")
 
         tg = support.FakeTelegram()
-        email_relay.run_routes_approval(tg, {"routes_approval": {"act": "routes"}, "chat_id": 42}, runner)
+        email_relay.run_routes_approval(notice_sender(tg), {"routes_approval": {"act": "routes"}, "chat_id": 42}, runner)
         self.assertEqual(calls[0][0], ["sudo", "-n", "/usr/local/bin/ra-routes", "--approval"])
         self.assertEqual(tg.texts()[-1], "🧭 Routing set")
         self.assertEqual(support.agent_actions("bridge.approval_relay")[-1]["meta"]["kind"], "routes_approval")
@@ -617,7 +618,7 @@ class RelayTest(unittest.TestCase):
         self.addCleanup(support.write_routes, {})
         tg = support.FakeTelegram()
         with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, *args, **kwargs: agent == "deepseek"):
-            email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
+            email_relay.run_routes_status(notice_sender(tg), {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         lines = tg.texts()[-1].splitlines()
         self.assertEqual(lines[:5], ["🧭 Job routing",
                                      "Fresh email turns: deepseek-flash · Sandbox: workspace-write · Fallback: down · ready",
@@ -625,7 +626,7 @@ class RelayTest(unittest.TestCase):
                                      "New dev jobs: codex-alt · Sandbox: workspace-write · Fallback: down · "
                                      "⚠️ codex isn't available on this host"])
         pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")
-        email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=[])
+        email_relay.run_routes_status(notice_sender(tg), {"routes_status": True, "chat_id": 42}, agents=[])
         self.assertTrue(tg.texts()[-1].startswith("❌ Routing rules unreadable"))
         self.assertEqual(support.agent_actions("route.status")[-1]["reason"], "unreadable")
 
@@ -641,7 +642,7 @@ class RelayTest(unittest.TestCase):
         with mock.patch.object(job_routes, "load", return_value=state), \
                 mock.patch.object(named_profiles, "load", return_value=profiles) as load, \
                 mock.patch.object(job_routes.accounts, "logged_in", return_value=True):
-            email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "local"])
+            email_relay.run_routes_status(notice_sender(tg), {"routes_status": True, "chat_id": 42}, agents=["claude", "local"])
         load.assert_called_once()
         lines = tg.texts()[-1].splitlines()
         self.assertIn("Fresh email turns: Research · rank 1 · Fallback: down · ready", lines)
@@ -659,7 +660,7 @@ class RelayTest(unittest.TestCase):
                 mock.patch.object(job_routes.accounts, "sandbox_settings",
                                   return_value={"deepseek_chat_sandbox": "danger-full-access"}), \
                 mock.patch.object(job_routes.accounts, "logged_in", return_value=True):
-            email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
+            email_relay.run_routes_status(notice_sender(tg), {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         self.assertIn("deepseek-pro · Sandbox: danger-full-access", tg.texts()[-1].splitlines())
 
 

@@ -22,6 +22,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 from test_ci_results import CASE, summary
 from support import FakeGitHub, FakeTelegram
@@ -115,7 +116,7 @@ class ValidateCase(unittest.TestCase):
         return self.sh(self.clone, "rev-parse", "origin/main")
 
     def scan(self):
-        pr_sync.scan("r", self.tg, 1, gh=self.gh)
+        pr_sync.scan("r", notice_sender(self.tg), 1, gh=self.gh)
         self.assertTrue(pr_validate.wait_idle())
 
     def runs(self):
@@ -142,7 +143,7 @@ class CacheTest(ValidateCase):
         self.assertTrue(msg["silent"])
         self.assertEqual(self.status()["text"], "\n".join([
             "🛠 Pre-merge checks", "Repo: r", f"Base: main {base[:7]}", "", f"#76 ✅ validate passed on main {base[:7]}"]))
-        self.assertEqual(self.status()["message_id"], msg["ids"][0])
+        self.assertEqual(self.status()["message_id"], str(msg["ids"][0]))
         (run,) = self.runs()
         self.assertEqual((run["outcome"], run["meta"]["result"], run["meta"]["pr"]), ("ok", "passed", 76))
         self.assertEqual(run["meta"]["base"], base[:12])
@@ -163,7 +164,7 @@ class CacheTest(ValidateCase):
         self.assertEqual(len(self.runs()), 2)
         self.assertEqual(len(self.statuses()), 1)  # edited, never a second message
         chat, message_id, text = self.tg.edits[-1]
-        self.assertEqual((chat, message_id), (1, mid))
+        self.assertEqual((chat, str(message_id)), (1, mid))
         self.assertIn(f"#76 ✅ validate passed on main {base[:7]}", text)
         self.assertTrue(any("#76 ⏳ running" in e[2] for e in self.tg.edits))
 
@@ -274,7 +275,7 @@ class StatesTest(ValidateCase):
     def test_a_dev_chat_change_sends_a_new_message_there(self):
         self.open_pr(76, "agent/a-aaaaaa", {"a.txt": "a\n"})
         self.scan()
-        pr_sync.scan("r", self.tg, -100, gh=self.gh)
+        pr_sync.scan("r", notice_sender(self.tg), -100, gh=self.gh)
         self.assertTrue(pr_validate.wait_idle())
         self.assertEqual([s["chat_id"] for s in self.statuses()], [1, -100])
 
@@ -291,11 +292,12 @@ class RenderTest(unittest.TestCase):
                 mock.patch.object(chat_delivery, "report"), \
                 mock.patch.object(chat_titles, "migrations", return_value={}), \
                 mock.patch.object(pr_validate, "save_state"):
-            self.assertEqual(pr_validate.show(tg, where, snap, state, {}, None, owner=1), "sent")
-            self.assertEqual(pr_validate.show(tg, where, dict(snap, base_sha="c" * 40), state, {}, None, owner=1),
+            self.assertEqual(pr_validate.show(notice_sender(tg), where, snap, state, {}, None, owner=1), "sent")
+            self.assertEqual(pr_validate.show(notice_sender(tg), where, dict(snap, base_sha="c" * 40), state, {}, None, owner=1),
                              "edited")
-            pr_validate.notify_failed(tg, where, snap, {"number": 5}, "check", None, owner=1)
+            pr_validate.notify_failed(notice_sender(tg), where, snap, {"number": 5}, "check", None, owner=1)
         self.assertEqual([str(item["chat_id"]) for item in tg.sent], ["-1007", "1", "1"])
+        self.assertEqual((tg.edits[0][0], tg.edits[0][1]), (1, tg.sent[1]["ids"][0]))
         line = '↪️ Sent here: dev chat "Dev" is not usable (bot removed); Run /devchat here in the group.'
         for text in (tg.texts()[1], tg.texts()[2], tg.edits[0][2]):
             self.assertEqual(text.count(line), 1)
@@ -321,8 +323,8 @@ class RenderTest(unittest.TestCase):
         state = {"repos": {"r": {"results": {}, "status": {"chat_id": 1, "message_id": 5, "text": "old"}}}}
         with tempfile.TemporaryDirectory() as d, mock.patch.object(pr_validate, "STATE", pathlib.Path(d) / "s.json"), \
                 mock.patch.dict(os.environ, {"RA_TRACES": d}):
-            self.assertEqual(pr_validate.show(tg, 1, snap, state, {}, None), "sent")
-        self.assertEqual(state["repos"]["r"]["status"]["message_id"], tg.sent[0]["ids"][0])
+            self.assertEqual(pr_validate.show(notice_sender(tg), 1, snap, state, {}, None), "sent")
+        self.assertEqual(state["repos"]["r"]["status"]["message_id"], str(tg.sent[0]["ids"][0]))
 
 
 class WhenTest(unittest.TestCase):

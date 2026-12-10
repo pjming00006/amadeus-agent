@@ -18,6 +18,7 @@ import types
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import FakeSSM
 from test_ra_email import FRIEND, OWNER, Base, ra
@@ -1217,13 +1218,13 @@ class SendAsLambdaTest(EmailBase):
 class SendAsBridgeTest(unittest.TestCase):
     def test_status_runs_ra_email_and_reports(self):
         sent, calls = [], []
-        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append((chat_id, text)))
+        tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append((chat_id, text)))
 
         def runner(argv, input, capture_output, timeout):
             calls.append(argv)
             return types.SimpleNamespace(returncode=0, stdout="External mail goes out as: 🤖 BOT".encode(),
                                          stderr=b"")
-        email_relay.run_sendas_status(tg, {"chat_id": 7, "sendas_status": True}, runner)
+        email_relay.run_sendas_status(notice_sender(tg), {"chat_id": 7, "sendas_status": True}, runner)
         self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-email", "--sendas-status"]])
         self.assertTrue(sent[-1][1].startswith("✉️ Sender setting\n"), sent[-1][1])
 
@@ -1464,7 +1465,7 @@ class EndToEndTest(EmailBase):
                         code, out, err = self.main("--approval", stdin=input)
                     return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
 
-                email_relay.run_email_approval(bridge_tg, body, run)
+                email_relay.run_email_approval(notice_sender(bridge_tg), body, run)
                 self.assertEqual(self.bot.calls[-1]["email_notice"]["trace_id"], body["trace_id"])
                 events = [call.args[0] for call in activity.call_args_list]
                 request = next(e for e in events if e["outcome"] == "proposed")
@@ -1514,23 +1515,23 @@ class EndToEndTest(EmailBase):
 class BridgeTest(unittest.TestCase):
     def test_runs_ra_email_and_sends_only_if_not_notified(self):
         sent = []
-        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append((chat_id, text)))
+        tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append((chat_id, text)))
         calls = []
 
         def runner(argv, input, capture_output, timeout, env, out=b'{"text": "done", "notified": true}'):
             calls.append((argv, json.loads(input)))
             return types.SimpleNamespace(returncode=0, stdout=out, stderr=b"")
 
-        email_relay.run_email_approval(tg, {"chat_id": 7, "email_approval": {"id": "x"}}, runner)
+        email_relay.run_email_approval(notice_sender(tg), {"chat_id": 7, "email_approval": {"id": "x"}}, runner)
         self.assertEqual(calls, [(["sudo", "-n", "/usr/local/bin/ra-email", "--approval"], {"id": "x"})])
         self.assertEqual(sent, [])
-        email_relay.run_email_approval(tg, {"chat_id": 7, "email_approval": {}},
+        email_relay.run_email_approval(notice_sender(tg), {"chat_id": 7, "email_approval": {}},
                               lambda *a, **k: runner(*a, **k, out=b'{"text": "not sent: x", "notified": false}'))
         self.assertEqual(sent, [(7, "not sent: x")])
 
         def broken(*a, **k):
             return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"sudo: a password is required")
-        email_relay.run_email_approval(tg, {"chat_id": 7, "email_approval": {}}, broken)
+        email_relay.run_email_approval(notice_sender(tg), {"chat_id": 7, "email_approval": {}}, broken)
         self.assertIn("password is required", sent[-1][1])
 
     def test_dispatch_hands_approvals_over_not_to_the_agent(self):

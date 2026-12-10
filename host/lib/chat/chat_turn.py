@@ -165,11 +165,11 @@ def provider_result(agent, p, out, err, timed_out, timeout):
     return (result, *tracing.reply_outcome(out, result[2] is not None), out)
 
 
-def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
+def run_with_typing(run_agent, notices, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
                     model=None, **options):
     """Run the provider turn while showing a typing indicator."""
     stop = threading.Event()
-    threading.Thread(target=owner_notice.typing_while, args=(tg, owner_notice.Origin(msg["chat_id"]), stop),
+    threading.Thread(target=notices.typing_while, args=(owner_notice.Origin(msg["chat_id"]), stop),
                      daemon=True).start()
     try:
         extra = dict(options)
@@ -186,7 +186,7 @@ def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=
         stop.set()
 
 
-def keep_for_stay(tb, tg, state, key, msg, turn, sw, text, brief, images, need, message=None, *,
+def keep_for_stay(tb, notices, state, key, msg, turn, sw, text, brief, images, need, message=None, *,
                   preserve_route=False, saved_files=()):
     """Save the switched turn for Stay in Previous. If the owner already tapped while the files
     were downloading, go back now and return the restored (agent, session, account)."""
@@ -204,8 +204,8 @@ def keep_for_stay(tb, tg, state, key, msg, turn, sw, text, brief, images, need, 
     if back:
         if stay_trace_id:
             msg["trace_id"] = stay_trace_id
-        owner_notice.send_text(tg, owner_notice.Origin(msg["chat_id"]),
-                               conversations.stay_notice(back[1], rerun=text is not None and not images))
+        text_notice = conversations.stay_notice(back[1], rerun=text is not None and not images)
+        notices.send_text(owner_notice.Origin(msg["chat_id"]), text_notice)
     return sel
 
 
@@ -284,7 +284,7 @@ def attempt_of(turn, reply, trace):
     return route_dispatch.Attempt(reply, trace.get("outcome") or ("error" if limit else "ok"), trace.get("reason"))
 
 
-def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=None, *,
+def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=None, *, notices,
                  inbound: InboundText | None = None):
     """Consume one stalled turn's offer, keeping the offered profile ID stable."""
     turn = turn or Turn(key)
@@ -306,7 +306,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         if not offer or offer != route.get("offer") or id_ != route.get("target"):
             record("refused", "nothing_waiting")
             if change is None:
-                owner_notice.send_text(tg, owner_notice.Origin(chat_id), notice("⚠️ Button out of date"))
+                notices.send_text(owner_notice.Origin(chat_id), notice("⚠️ Button out of date"))
             return "refused", "nothing_waiting"
         route = dict(route, remaining=list(route["remaining"]))
         trace_id = tracing.valid_trace_id(stalled.get("trace_id")) or trace_id
@@ -361,7 +361,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
             tb.save_state(state)
         route["reason"] = why
         return continue_route(tb, tg, state, key, msg, agents, turn, route, chat_selection.name(old_profile),
-                              limit, note, trace_id, inbound=inbound)
+                              limit, note, trace_id, inbound=inbound, notices=notices)
 
     target = selected.destination
     agent, account, model, label = target.agent, target.account, target.alias, target.label
@@ -395,7 +395,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     moved = "Earlier context stays with its original login." if not same else None
     text = notice("🔀 Switched profile", ("Profile", label), ("Reason", why or route["reason"]), moved,
                   f"{back_cmd} switches back.")
-    owner_notice.send_text(tg, owner_notice.Origin(chat_id), text)
+    notices.send_text(owner_notice.Origin(chat_id), text)
     images = stalled.get("images") or []
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": 1 if needs or images else 0}
@@ -403,7 +403,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
 
     def attempt(sel, step):
         step.started()
-        reply = run_with_typing(tb.run_agent, tg, agent, None, prompt, msg, turn, images, account,
+        reply = run_with_typing(tb.run_agent, notices, agent, None, prompt, msg, turn, images, account,
                                 trace, model=model, ordered=True, **options)
         if turn.aborted:  # thrown away: nothing recorded, nothing offered
             return route_dispatch.Attempt(reply, None, stop=True)
@@ -436,19 +436,20 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
         return
     if limit is not None:
-        return continue_route(tb, tg, state, key, msg, agents, turn, route, label, limit, note, trace_id, inbound=inbound)
+        return continue_route(tb, tg, state, key, msg, agents, turn, route, label, limit, note, trace_id,
+                              inbound=inbound, notices=notices)
     display = reply if failed else tb.labeled(label, reply)
     ids, parts = tb.send_turn_reply(tg, msg, display, inbound, in_reply_to=False)
     conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts if limit is None else None)
     if limit is None and trace.get("outcome") != "error":
-        chat_idle.nudge(tg, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
+        chat_idle.nudge(notices, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
 
 
-def continue_route(tb, tg, state, key, msg, agents, turn, route, profile, limit, note, trace_id, *,
+def continue_route(tb, tg, state, key, msg, agents, turn, route, profile, limit, note, trace_id, *, notices,
                    inbound: InboundText | None = None):
     if limit.get("unavailable") and route.get("target"):
         return switch_agent(tb, tg, state, key, dict(msg, agent=route["target"], route_offer=route["offer"]),
-                            agents, turn, route["reason"], trace_id, inbound=inbound)
+                            agents, turn, route["reason"], trace_id, inbound=inbound, notices=notices)
     tb.offer_fallback(tg, msg, profile, limit, routed=route, note=note)
     if limit.get("unavailable"):
         return "refused", "profile_unavailable"

@@ -22,6 +22,7 @@ import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+from support import notice_sender
 import support
 from support import FakeSSM, ROOT, load_tool
 
@@ -511,14 +512,14 @@ class HostTest(Base):
         self.assertEqual(dispatch["details"]["trace_id"], body["trace_id"])
         self.assertEqual(dispatch["details"]["decision_trace_id"], created["details"]["trace_id"])
         sent = []
-        tg = types.SimpleNamespace(send=lambda chat, text: sent.append((chat, text)))
+        tg = types.SimpleNamespace(send=lambda chat, text, **_options: sent.append((chat, text)))
 
         def runner(argv, input, **kw):
             self.assertEqual(argv, ["sudo", "-n", "/usr/local/bin/ra-repo", "--created"])
             with mock.patch.dict(os.environ, {"RA_TRACE_ID": kw["env"]["RA_TRACE_ID"]}):
                 code, out, err = self.main("--created", stdin=input)
             return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
-        email_relay.run_repo_created(tg, body, runner)
+        email_relay.run_repo_created(notice_sender(tg), body, runner)
         self.assertEqual(self.agentctl_calls[-1], ("clone", f"{OWNER}/notes"))
         self.assertEqual(len(sent), 1)
         self.assertIn(f"{OWNER}/notes: cloned into ~/workspace/notes", sent[0][1])

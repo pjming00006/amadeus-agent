@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 import support  # (sys.path, env scrub)
+from support import notice_sender
 from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
@@ -146,7 +147,7 @@ class GitJobTest(unittest.TestCase):
         # Only the agent turn is faked (accounts.start_chat); git runs for real.
         with mock.patch.object(dev_jobs.accounts, "start_chat",
                                lambda agent, account, session, extra, root: fake([], env=extra)):
-            dev_jobs.run_job(job, self.tg, None)
+            dev_jobs.run_job(job, notice_sender(self.tg), None)
         self.gh = FakeGitHub.last
         return json.loads((self.tmp / f"jobs/{job['id']}.json").read_text())
 

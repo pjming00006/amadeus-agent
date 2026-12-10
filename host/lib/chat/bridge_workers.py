@@ -258,7 +258,7 @@ class Workers:
                 chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
                 text = notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
                               "while this was running.", INTERRUPTED[turn.kind])
-                owner_notice.send_text(self.tg, owner_notice.Origin(chat), text,
+                self.notices.send_text(owner_notice.Origin(chat), text,
                                        reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
             except Exception as e:  # noqa: BLE001
                 log(f"couldn't send the interrupted notice to chat {turn.key}: {e!r}")

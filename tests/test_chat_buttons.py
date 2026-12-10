@@ -7,6 +7,7 @@ import os
 import unittest
 from unittest import mock
 
+from support import notice_sender
 import support
 
 support.add_wake_bot_src()
@@ -94,7 +95,7 @@ class RealCardsTest(unittest.TestCase):
         label = "🛠 Job ab12cd failed · Fix the bot"
         run = job_failures.Run({"id": "ab12cd"})
         tg = support.FakeTelegram()
-        run.not_run(tg, 42, label, "usage limit")
+        run.not_run(notice_sender(tg), 42, label, "usage limit")
         sent = tg.sent[-1]
         self.ok(sent["text"], [sent["buttons"]])
         other = msg(sent["text"].replace("ab12cd", "ffffff"), [sent["buttons"]])

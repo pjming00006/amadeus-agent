@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 from datetime import datetime, timezone
 
+from support import notice_sender
 import support
 from support import ROOT, FakeTelegram
 
@@ -544,7 +545,7 @@ class TgSendTest(unittest.TestCase):
         adapter = tg_send.owner_notice
         self.enterContext(mock.patch.object(adapter.host_config, "aws_client"))
         self.enterContext(mock.patch.object(adapter.host_config, "chat_config", return_value=cfg))
-        self.enterContext(mock.patch.object(adapter, "telegram_channel", return_value=self.up))
+        self.enterContext(mock.patch.object(adapter, "telegram_channel", return_value=notice_sender(self.up)))
 
     def file(self, name, data=b"hello", mode=0o600):
         p = self.tmp / name
