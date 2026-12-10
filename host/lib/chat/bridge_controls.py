@@ -72,6 +72,30 @@ SUMMARY_PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "chat-summary
 SUMMARY_MAX_CHARS, SUMMARY_MAX_WORDS = 2400, 300
 
 
+# Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
+# of them as soon as they arrive (Bridge.command), even while an agent turn runs, so none
+# waits behind one. Anything else starting with "/" gets UNKNOWN at once. Only chat text,
+# "Continue with" taps and scheduled tasks go to the worker. Which commands reach the bridge
+# at all is the Lambda's table (COMMANDS in terraform/modules/wake-bot/src/handler.py).
+#   new     resets the chat now (and picks its agent/account): stops its running turn, drops
+#           its waiting messages
+#   agent   copies the chat state (under the lock, so it's right straight after /new), then
+#           checks logins (seconds) on its own short-lived thread
+#   report  local reads, well under a second: answered inline
+#   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
+#   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
+#   chats   the recent conversations (lib/chat/conversations.py), or switches to one: inline; devchat: lib/chat/dev_chat.py
+#   overview  /overview [on|off]: the pinned overview in the owner's private chat (lib/chat/overview.py), own thread
+COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
+            "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
+            "chats": "chats", "devchat": "devchat", "mailchat": "mailchat", "overview": "overview"}
+
+
+def command_name(text):
+    """'/Usage@my_bot now' -> 'usage'."""
+    return text.split()[0].split("@")[0].lstrip("/").lower()
+
+
 def record_queued_here(body, outcome, reason):
     if body.get("queued_here") is True:
         tracing.write_action("bridge", "bridge.here", outcome, reason, tracing.valid_trace_id(body.get("trace_id")))
@@ -280,7 +304,7 @@ class Controls:
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
 
     def cmd_where(self, chat_id, text):
-        report = conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE, self.tb.default_agent())
+        report = conversations.where_report(self.chat_copy(chat_id), self.tb.timezone_name(), self.tb.default_agent())
         sent = self.notices.send_text(owner_notice.Origin(chat_id), report).ids
         return ("ok", None) if sent else ("error", "send_failed")
 
@@ -288,9 +312,10 @@ class Controls:
         """/chats: the recent list; /chats <n>: switch to number n of it."""
         arg = text.split()[1] if len(text.split()) > 1 else ""
         if not arg:
+            tz_name = self.tb.timezone_name()
             with self.lock:
                 chat = self.state.get(str(chat_id))
-                text, buttons = conversations.chats_report(chat if chat is not None else {}, self.tb.TIMEZONE,
+                text, buttons = conversations.chats_report(chat if chat is not None else {}, tz_name,
                                                            self.tb.default_agent())
                 if chat is not None:
                     self.tb.save_state(self.state)
@@ -346,7 +371,7 @@ class Controls:
                 conversations.title(target)))), "noop", "already_current")
             return "noop", "already_current"
         log(f"chat {key}: /chats switched to conversation {cid}")
-        self.setting_reply(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
+        self.setting_reply(chat_id, conversations.went_notice(target, prev, tb.timezone_name()))
         return "ok", None
 
     def cmd_here(self, body, text, mid, receipt, sent):

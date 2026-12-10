@@ -56,7 +56,7 @@ variable "wake_open_url" {
 }
 
 variable "timezone" {
-  description = "IANA time zone for scheduled tasks (Telegram /at, /every and plain-language requests)."
+  description = "Default IANA time zone before the owner sets a runtime preference."
   type        = string
   default     = "America/Los_Angeles"
 }

@@ -125,7 +125,7 @@ flowchart LR
   as not verified, so each message is fetched and archived once; a message is marked read only after its
   directory is complete.
 - **Times in the owner's zone.** `list`, `refused`, the index's `received`, the month directory and the
-  `Archived by ra-mail on …` line use the chat config's `timezone` (`ra_common.owner_tz`), with the zone
+  `Archived by ra-mail on …` line use the [runtime time zone](user-settings.md) (`ra_common.owner_tz`), with the zone
   abbreviation in `list` and `refused` (`2026-12-01 20:17 PST`); the host's own clock is UTC.
 - **Gmail labels** (for the owner's view of the bot's Gmail). Each run looks up `ra/archived` and `ra/refused`
   (`labels.list`, created with `labels.create` when missing; ids kept for the run only) and labels every message

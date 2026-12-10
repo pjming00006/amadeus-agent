@@ -213,7 +213,7 @@ def public(name):
 
 
 def zone():
-    return owner_tz.zone(owner_tz.installed())
+    return owner_tz.zone()
 
 
 def moment(ts):

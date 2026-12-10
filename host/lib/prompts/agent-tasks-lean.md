@@ -26,6 +26,7 @@ one of these, read its file first:
   tasks.md and then todos.md. The owner confirms with a tap. A to-do gives the owner a card with Clear
   and runs no agent. For a check-back for yourself, read followups.md.
 - `agent-dev`: background coding jobs that open a PR: dev-jobs.md
+- View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,
   the owner's calendar (anything that leaves the host waits for the owner's tap): email.md, mail.md, drive.md,
   calendar.md

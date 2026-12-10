@@ -78,7 +78,7 @@ wake_open_url = "https://claude.ai/code"
 # concurrency unreserved; on an account with a lower limit (`aws lambda get-account-settings`) set null.
 # wake_bot_reserved_concurrency = 10
 
-# Time zone for scheduled tasks.
+# Default time zone. The owner can change it at runtime with /settings.
 timezone = "America/Los_Angeles"
 
 # Telegram /deploy <commit>. First apply envs/deployer (README: "Deploying from Telegram").

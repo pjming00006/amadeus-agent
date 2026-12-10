@@ -339,12 +339,12 @@ def notice_text(text, tz="UTC"):
 
 def send_notices(bridge, now):
     """Deliver pending notices and exact approval previews, retrying failed deliveries."""
-    tz = getattr(getattr(bridge, "tb", None), "TIMEZONE", "UTC")
     notices = spooled(NOTICE_NAME, now, None, None)
     cards = spooled(CARD_NAME, now, None, None)
     if not notices and not cards:
         return
     owner = bridge.owner
+    tz = host_config.owner_tz_name() if notices else None
     for name, text in notices:
         body = notice_text(text, tz)
         if body and json.loads(text).get("group_only") and not group():

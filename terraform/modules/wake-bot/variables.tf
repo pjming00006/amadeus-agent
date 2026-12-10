@@ -72,7 +72,7 @@ variable "host_parameter_prefix" {
 }
 
 variable "timezone" {
-  description = "IANA time zone for scheduled tasks, e.g. America/Los_Angeles."
+  description = "Default IANA time zone for user settings, e.g. America/Los_Angeles."
   type        = string
   default     = "UTC"
 }

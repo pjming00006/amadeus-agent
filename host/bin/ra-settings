@@ -1,0 +1,129 @@
+#!/usr/bin/python3 -I
+"""Show runtime user settings or ask the owner to approve a change."""
+
+import os
+import secrets
+import stat
+import sys
+import time
+
+
+# ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
+# The same block is in every root tool (tests/test_rootlib.py checks). `agentctl install` copies the package
+# to RA_LIB/ra_common (root:root, dirs 0755, files 0644) before the tools. It is imported only after RA_LIB,
+# every directory above it and everything in the package pass rootlib_problem(): owned by root, not a
+# symlink, not group/other-writable (check_private's rules), so only root could have put that code there.
+# Nothing in the environment can move it (-I stays); tests import host/rootlib's copy first, and a module
+# already imported is used as it is.
+RA_LIB = "/usr/local/lib/remote-agent"
+
+
+def rootlib_problem(lib=RA_LIB, uid=0):
+    """Why root mustn't import ra_common from lib (one line), or None when it may."""
+    def bad(p, kinds):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return f"{p} is a symlink"
+        if not any(k(st.st_mode) for k in kinds):
+            return f"{p} isn't a regular file or directory"
+        if st.st_uid != uid:
+            return f"{p} isn't owned by root"
+        if st.st_mode & 0o022:
+            return f"{p} is writable by group or others"
+        return None
+
+    def walk_error(e):
+        raise e
+
+    try:
+        chain, p = [], os.path.join(lib, "ra_common")
+        while p not in chain:
+            chain.append(p)
+            p = os.path.dirname(p)
+        for p in reversed(chain):  # / first
+            problem = bad(p, (stat.S_ISDIR,))
+            if problem:
+                return problem
+        for top, dirs, names in os.walk(chain[0], onerror=walk_error):
+            for name in dirs + names:
+                problem = bad(os.path.join(top, name), (stat.S_ISDIR, stat.S_ISREG))
+                if problem:
+                    return problem
+    except OSError as e:
+        return f"{e.filename or lib}: {e.strerror or e}"
+    return None
+
+
+def load_rootlib():
+    if "ra_common" in sys.modules:
+        return
+    problem = rootlib_problem()
+    if problem:
+        tool = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "ra-*"
+        print(f"{tool}: can't use the shared root library ({problem}); the owner runs `sudo agentctl install`",
+              file=sys.stderr)
+        sys.exit(1)
+    sys.dont_write_bytecode = True  # the installed copy stays exactly what agentctl put there
+    sys.path.insert(0, RA_LIB)
+
+
+load_rootlib()
+
+
+from ra_common import Failed, Refused, approval, signed, trace, turn, user_settings  # noqa: E402
+
+ENV_FILE = "/etc/remote-agent/env"
+SECRETS_DIR = "/srv/agent/secrets"
+USAGE = "Usage: sudo ra-settings show | sudo ra-settings propose SETTING VALUE"
+
+
+def run(argv):
+    if os.geteuid() != 0:
+        raise Refused("Run this tool with sudo.")
+    if argv == ["show"]:
+        trace.trace("settings.show")
+        try:
+            settings = user_settings.host_store(*approval.aws(ENV_FILE)).snapshot()
+        except Exception:  # noqa: BLE001 (present one fixed storage error)
+            raise Failed("Settings storage is unavailable.") from None
+        print(" · ".join(f"{user_settings.REGISTRY[key].label}: {value} ({source})"
+                         for key, (value, source) in settings.items()))
+        return
+    if len(argv) != 3 or argv[0] != "propose":
+        raise Refused(USAGE)
+    _, key, raw = argv
+    trace.trace("settings.propose", setting=key if key in user_settings.REGISTRY else None)
+    turn.refuse_side_effect("ra-settings propose")
+    try:
+        value = user_settings.validate(key, raw)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    secret = approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"), SECRETS_DIR)
+    request = {"setting": key, "value": value, "id": secrets.token_hex(16), "issued": time.time_ns(),
+               "trace_id": trace.current_trace_id()}
+    trace.trace(request_id=request["id"])
+    request["sig"] = signed.mac(secret, user_settings.PROPOSAL_DOMAIN, signed.canonical(request))
+    approval.invoke_bot({"settings_proposal": request}, ENV_FILE)
+    print(f"⏳ Waiting for your approval to set {user_settings.REGISTRY[key].label.lower()} to {value}.")
+
+
+def main(argv=None):
+    trace.TRACE.clear()
+    trace.trace("settings.usage")
+    code, reason = 1, "interrupted"
+    try:
+        run(sys.argv[1:] if argv is None else argv)
+        code, reason = 0, None
+    except Refused as e:
+        code, reason = 3, "refused"
+        print(f"ra-settings: refused: {e}", file=sys.stderr)
+    except (Failed, OSError) as e:
+        code, reason = 1, "request_failed"
+        print(f"ra-settings: {e}", file=sys.stderr)
+    finally:
+        trace.trace_write("ra-settings", code, reason=reason)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

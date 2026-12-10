@@ -1,11 +1,4 @@
-"""The owner's time zone for the root tools' output: the chat config's "timezone" (SSM /<name>/chat, the wake
-bot's var.timezone), the same source host/lib uses (host_config.owner_tz_name()). DEFAULT_TZ is only the last
-resort, when the config can't be read (no region in /etc/remote-agent/env, no SSM access, no wake bot).
-
-name() asks SSM at most once per run (python3-boto3, imported lazily, the instance role only, short timeouts),
-then remembers the answer. agentctl install publishes the zone alone for offline and sandboxed callers.
-cached() uses the remembered or installed zone without calling SSM.
-"""
+"""The owner's runtime time zone, with an installed fallback for offline tools."""
 
 import json
 from pathlib import Path
@@ -29,21 +22,11 @@ def valid(tz_name):
 
 
 def fetch(env_file=ENV_FILE):
-    """The chat config's "timezone" from SSM; raises on any trouble."""
-    from ra_common.approval import read_env_file, root_aws_environment
-    from ra_common import instance_switches
+    """Read runtime settings as a root tool; raises on trouble."""
+    from ra_common import user_settings
+    from ra_common.approval import aws
 
-    instance_switches.require_telegram()
-    env = read_env_file(env_file)
-    if not env.get("AWS_REGION"):
-        raise LookupError(f"no AWS_REGION in {env_file}")
-    root_aws_environment()
-    import boto3
-    from botocore.config import Config
-    ssm = boto3.client("ssm", region_name=env["AWS_REGION"],
-                       config=Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2}))
-    cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
-    return cfg.get("timezone")
+    return user_settings.host_store(*aws(env_file)).snapshot()["timezone"][0]
 
 
 def installed():
@@ -63,7 +46,7 @@ def remember(tz_name):
 
 
 def name(env_file=ENV_FILE):
-    """The owner's IANA zone name: the chat config's, else DEFAULT_TZ. Never raises."""
+    """The owner's IANA zone name: the runtime setting, else the installed zone. Never raises."""
     if "name" not in _known:
         try:
             got = fetch(env_file)

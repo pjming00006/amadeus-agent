@@ -11,6 +11,7 @@ import json
 import re
 
 from destinations import PROFILE_COMMAND_DOMAIN, profile_command_payload
+from ra_common.user_settings import PROPOSAL_DOMAIN
 
 DEPLOY_SIGNATURE = r"[A-Za-z0-9_-]{12}"
 HEX_SIGNATURE = r"[0-9a-f]{64}"
@@ -63,6 +64,8 @@ KINDS = {
     "profiles_command": (PROFILE_COMMAND_DOMAIN, profile_command_payload),
     "task_request": ("ra-tasks-request/v1", _request),
     "gpu_request": ("ra-gpu-request/v1", _request),
+    "settings_request": (PROPOSAL_DOMAIN, _request),
+    "settings_button": ("ra-settings-button/v1", _fields("id", "setting", "a", "exp", "p", "u")),
     "deploy": ("ra-deploy-button/v1", _deploy),
 }
 
@@ -73,15 +76,15 @@ def signing_input(kind, token):
 
 
 def sign(kind, key, token):
-    """Return the wire signature. Deploy uses the webhook secret and a short URL-safe MAC."""
+    """Return the wire signature. Callback buttons use a short URL-safe MAC."""
     digest = hmac.new(key, signing_input(kind, token), hashlib.sha256)
-    return base64.urlsafe_b64encode(digest.digest()).decode()[:12] if kind == "deploy" else digest.hexdigest()
+    return base64.urlsafe_b64encode(digest.digest()).decode()[:12] if kind in ("deploy", "settings_button") else digest.hexdigest()
 
 
 def verify(kind, key, token):
     """Check only the signature for the caller's expected kind."""
     sig = token.get("sig") if isinstance(token, dict) else None
-    pattern = DEPLOY_SIGNATURE if kind == "deploy" else HEX_SIGNATURE
+    pattern = DEPLOY_SIGNATURE if kind in ("deploy", "settings_button") else HEX_SIGNATURE
     if not isinstance(sig, str) or not re.fullmatch(pattern, sig):
         return False
     try:

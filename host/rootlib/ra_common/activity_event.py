@@ -26,7 +26,7 @@ import unicodedata
 
 VERSION = 1
 SOURCES = ("email", "drive", "app", "calendar", "repo", "task", "followup", "deploy", "power", "sendas", "chat",
-           "job", "homeline", "mail", "github", "gateway", "gpu", "peer", "routes")
+           "job", "homeline", "mail", "github", "gateway", "gpu", "peer", "routes", "settings")
 OUTCOMES = ("proposed", "approved", "confirmed", "discarded", "cancelled", "expired", "started", "sent", "done",
             "failed", "refused", "noop")
 ACTORS = ("owner", "agent", "system")

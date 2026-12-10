@@ -98,7 +98,7 @@ task it moves, or `move_chat refused` (reason `not confirmed`) per task on the o
   host write access, and the deployer can't put a bucket policy on it. The deployer role may put objects (its
   deploy results) and manage the bucket's settings, never delete events.
 - **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [-n N]` merges both halves, newest first, one
-  line each in the owner's zone (the chat config's `timezone`): `12/02 09:05 PST · email send · approved · owner ·
+  line each in the owner's [current time zone](user-settings.md): `12/02 09:05 PST · email send · approved · owner ·
   <id> · to x@example.org: Hi`. A tap carries only the request id; its subject is filled from the request's
   earlier event. Host files that aren't root-owned and closed to writers are skipped with a warning. It reads with
   the instance role, so it needs no sudo.

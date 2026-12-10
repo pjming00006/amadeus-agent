@@ -6,7 +6,6 @@ import html
 import json
 import os
 import re
-import sys
 import types
 import unittest
 import urllib.error
@@ -38,14 +37,10 @@ def fake_client(name, *a, **k):
     return {"ssm": SSM, "codebuild": CODEBUILD}.get(name)
 
 
-os.environ.update({
-    "INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42",
-    "DEPLOY_PROJECT": "agent-deploy", "DEPLOY_PARAMETERS": "/agent-deploy", "DEPLOY_REPO": "o/r",
-    "GITHUB_TOKEN_PARAMETER": "/agent/secrets/github-pr-token",
-})
-sys.modules["boto3"] = types.SimpleNamespace(client=fake_client)
-import handler  # noqa: E402
-import deploy  # noqa: E402
+support.stub_boto3()
+with mock.patch.dict(os.environ, {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}):
+    import handler
+    import deploy
 
 HEAD = "a" * 40
 LAST = "b" * 40
@@ -86,19 +81,26 @@ class DeployTest(unittest.TestCase):
     def setUp(self):
         SSM.params = {"/agent-deploy/last-sha": LAST, "/agent/secrets/github-pr-token": "tok"}
         CODEBUILD.builds, CODEBUILD.error = [], None
-        deploy._token.clear()
         # The Lambda's secret cache re-reads SSM after SECRET_TTL (300 s) of the real monotonic clock, and
         # earlier test files already filled it. On a slow suite run that TTL ran out before this file, so the
         # webhook secret was re-read from this file's SSM (where it isn't) and /deploy lost its buttons.
         # A frozen clock and this test's own cache keep the secret fixed whatever the wall time.
-        for target, name, value in ((handler, "_clock", lambda: 1000.0),
+        # Other test modules can import the Lambda before this one. Stub the modules' live bindings.
+        self.enterContext(mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "42"}))
+        for target, name, value in ((handler, "ssm", SSM),
+                                    (handler, "ALLOWED_USER_IDS", {"42"}),
+                                    (deploy, "boto3", types.SimpleNamespace(client=fake_client)),
+                                    (deploy, "DEPLOY_PROJECT", "agent-deploy"),
+                                    (deploy, "DEPLOY_PARAMETERS", "/agent-deploy"),
+                                    (deploy, "DEPLOY_REPO", "o/r"),
+                                    (deploy, "GITHUB_TOKEN_PARAMETER", "/agent/secrets/github-pr-token"),
+                                    (deploy, "_token", {}),
+                                    (handler, "_clock", lambda: 1000.0),
                                     (handler, "_secrets", {"telegram-webhook-secret": "s"}),
                                     (handler, "_secret_read_at", {"telegram-webhook-secret": 1000.0}),
                                     (handler, "_secret_rechecked", {}),
                                     (urllib.request, "urlopen", self.no_network)):
-            patcher = mock.patch.object(target, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            self.enterContext(mock.patch.object(target, name, value))
         self.gh = FakeGitHub()
         self.tg = []
         self._orig = (deploy.github_get, handler.telegram_api)

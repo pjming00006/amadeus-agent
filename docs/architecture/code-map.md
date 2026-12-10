@@ -73,6 +73,10 @@ host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one car
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
 host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
+host/bin/ra-settings             Show runtime settings or propose an owner-approved change
+host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host
+wake-bot/src/settings_runtime.py  Load a fresh settings snapshot per Lambda invocation
+wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
 host/lib/chat/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),

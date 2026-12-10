@@ -186,7 +186,7 @@ def path(name):
 
 
 def zone():
-    return owner_tz.zone(owner_tz.installed())
+    return owner_tz.zone()
 
 
 # ---- files ---------------------------------------------------------------------------------------
@@ -314,7 +314,7 @@ def gtime(kind, v):
     """Google's start/end object for local input."""
     if kind == "date":
         return {"date": v.isoformat()}
-    return {"dateTime": v.replace(tzinfo=None).isoformat(timespec="seconds"), "timeZone": owner_tz.installed()}
+    return {"dateTime": v.replace(tzinfo=None).isoformat(timespec="seconds"), "timeZone": owner_tz.name()}
 
 
 def parse_gtime(g, what="time", *, local_zone=None):
@@ -543,7 +543,7 @@ class Calendar:
             page = self.call("GET", events_url(cid) + "?" + qs(
                 fields=LIST_FIELDS, timeMin=rfc3339(start), timeMax=rfc3339(end), singleEvents="true",
                 orderBy="startTime", q=query, maxResults=min(250, max(1, limit - len(out))), pageToken=token,
-                timeZone=owner_tz.installed()))
+                timeZone=owner_tz.name()))
             out += [e for e in page.get("items") or [] if isinstance(e, dict) and isinstance(e.get("id"), str)]
             token = page.get("nextPageToken")
             if not token:
@@ -551,7 +551,7 @@ class Calendar:
         return out[:limit], bool(token)
 
     def event(self, cid, eid):
-        return self.call("GET", events_url(cid, eid) + "?" + qs(fields=EVENT_FIELDS, timeZone=owner_tz.installed()))
+        return self.call("GET", events_url(cid, eid) + "?" + qs(fields=EVENT_FIELDS, timeZone=owner_tz.name()))
 
 
 def check_calendar(cid):
@@ -636,7 +636,7 @@ def cmd_agenda(cal, frm=None, to=None, cid="primary", limit=250):
     cid = check_calendar(cid)
     start, end = window(frm, to, 7, MAX_WINDOW_DAYS)
     events, more = cal.events(cid, start, end, limit)
-    lines = [f"Agenda of {cid}, {window_text(start, end)} (times {owner_tz.installed()}): {len(events)} event(s)"]
+    lines = [f"Agenda of {cid}, {window_text(start, end)} (times {owner_tz.name()}): {len(events)} event(s)"]
     if events:
         lines += untrusted(by_day(events))
     if more:
@@ -651,7 +651,7 @@ def cmd_find(cal, query, frm=None, to=None, cid="primary", limit=50):
     cid = check_calendar(cid)
     start, end = window(frm, to, 365, MAX_WINDOW_DAYS + 90, back_days=0 if frm else 90)
     events, more = cal.events(cid, start, end, limit, query)
-    lines = [f"{len(events)} event(s) matching {query!r} in {cid}, {window_text(start, end)} (times {owner_tz.installed()})"]
+    lines = [f"{len(events)} event(s) matching {query!r} in {cid}, {window_text(start, end)} (times {owner_tz.name()})"]
     if events:
         lines += untrusted(by_day(events))
     if more:
@@ -739,7 +739,7 @@ def cmd_free(cal, frm, to, cids=None, min_minutes=30, hours="8-20"):
         day += datetime.timedelta(days=1)
     gaps = [(s, e) for s, e in gaps if e - s >= datetime.timedelta(minutes=min_minutes)]
     lines = [f"Free in {', '.join(dict.fromkeys(cids))}, {window_text(start, end)} (between {h0:02d}:00 and "
-             f"{h1:02d}:00, at least {min_minutes} min; times {owner_tz.installed()}): {len(gaps)} gap(s)"]
+             f"{h1:02d}:00, at least {min_minutes} min; times {owner_tz.name()}): {len(gaps)} gap(s)"]
     current = None
     for s, e in gaps:
         if s.date() != current:
@@ -936,7 +936,7 @@ def propose(cfg, action, cid, body=None, event=None):
                 break
         meta = {"v": 1, "id": rid, "created": now, "expires": now + REQUEST_TTL, "action": action,
                 "calendar": cid, "account": cfg.get("account") if cid == "primary" else None,
-                "event": event, "body": body, "preview_timezone": owner_tz.installed()}
+                "event": event, "body": body, "preview_timezone": owner_tz.name()}
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
@@ -1300,7 +1300,7 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
 def parser():
     p = argparse.ArgumentParser(prog="ra-calendar", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog=f"WHEN: YYYY-MM-DD HH:MM or YYYY-MM-DD (or today, tomorrow), {owner_tz.installed()}.")
+                                epilog="WHEN: YYYY-MM-DD HH:MM, YYYY-MM-DD, today or tomorrow in your current time zone.")
     top = p.add_mutually_exclusive_group()
     top.add_argument("--setup", action="store_true", help="one-time OAuth setup (owner, interactive)")
     top.add_argument("--list-pending", action="store_true", help="requests waiting for the owner")

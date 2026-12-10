@@ -1,0 +1,251 @@
+"""Offline owner commands, root-signed proposals, and shared timezone readers."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+import unittest
+from unittest import mock
+
+from botocore.exceptions import ClientError
+
+import support
+
+from test_wake_bot_tasks import FakeScheduler
+
+import activity  # noqa: E402
+import handler  # noqa: E402
+import host_config  # noqa: E402
+from chat import telegram_bridge  # noqa: E402
+from ra_common import approval, owner_tz, user_settings  # noqa: E402
+import settings_runtime  # noqa: E402
+import tasks  # noqa: E402
+import telegram_settings  # noqa: E402
+
+
+class SettingsObjects:
+    def __init__(self):
+        self.body, self.etag = None, None
+        self.gets = 0
+        self.before_put = None
+
+    def get_object(self, Bucket, Key):
+        assert Bucket == "test-settings" and Key == user_settings.STATE_KEY
+        self.gets += 1
+        if self.body is None:
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+        return {"Body": io.BytesIO(self.body), "ETag": self.etag}
+
+    def list_objects_v2(self, Bucket, Prefix, MaxKeys):
+        assert Bucket == "test-settings" and Prefix == user_settings.STATE_KEY and MaxKeys == 1
+        return {"Contents": [{"Key": Prefix}] if self.body is not None else []}
+
+    def put_object(self, Bucket, Key, Body, ContentType, **condition):
+        assert Bucket == "test-settings" and Key == user_settings.STATE_KEY
+        if self.before_put:
+            hook, self.before_put = self.before_put, None
+            hook()
+        expected = {"IfMatch": self.etag} if self.body is not None else {"IfNoneMatch": "*"}
+        if condition != expected:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        self.body, self.etag = Body, json.loads(Body)["revision"]
+        return {"ETag": self.etag}
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.objects = SettingsObjects()
+        self.sent = []
+        self.update_id = 0
+        self.patches = [
+            mock.patch.object(activity, "BUCKET", "test-settings"),
+            mock.patch.object(activity, "s3", return_value=self.objects),
+            mock.patch.object(activity, "write", side_effect=support.LAMBDA_ACTIVITY.append),
+            mock.patch.object(handler, "matches_secret", side_effect=lambda value, name: value == "test-secret"),
+            mock.patch.object(handler, "check_webhook_once"),
+            mock.patch.object(handler, "allowed_user_ids", return_value=["42", "99"]),
+            mock.patch.object(handler, "ALLOWED_USER_IDS", {"42", "99"}),
+            mock.patch.object(handler, "telegram_api", side_effect=self.telegram),
+            mock.patch.object(telegram_settings.approval, "approval_key", return_value=support.SIGN_KEY),
+            mock.patch.object(telegram_settings.approval, "webhook_secret_now", return_value="test-secret"),
+            mock.patch.dict("os.environ", {"TIMEZONE": "America/Los_Angeles"}),
+            mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"),
+        ]
+        for patch in self.patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        support.LAMBDA_ACTIVITY.clear()
+
+    def telegram(self, method, **kwargs):
+        self.sent.append((method, kwargs))
+        return {"ok": True, "result": {"message_id": len(self.sent)}}
+
+    def webhook(self, secret="test-secret", **update):
+        self.update_id += 1
+        update.setdefault("update_id", self.update_id)
+        return handler.handler({"rawPath": "/telegram", "body": json.dumps(update),
+                                "headers": {"x-telegram-bot-api-secret-token": secret}}, None)
+
+    def command(self, text, user=42, **fields):
+        result = self.webhook(message={"from": {"id": user}, "chat": {"id": user}, "text": text, "date": 100},
+                              **fields)
+        self.assertEqual(result["statusCode"], 200)
+        return json.loads(result["body"])["text"]
+
+    def store(self):
+        return settings_runtime.store()
+
+    def test_default_validation_owner_and_command_replay(self):
+        self.assertIn("America/Los_Angeles (default)", self.command("/settings"))
+        self.assertIn("Not authorized", self.command("/settings set timezone Asia/Tokyo", user=99))
+        for invalid in ("Europe/Nowhere", "../etc/passwd", "UTC+10"):
+            self.assertIn("IANA time zone", self.command(f"/settings set timezone {invalid}"))
+        self.assertIsNone(self.objects.body)
+        self.assertEqual(self.command("/settings set timezone Asia/Tokyo", update_id=100), "✅ Time zone set to Asia/Tokyo")
+        self.assertIn("out of date", self.command("/settings set timezone Europe/Paris", update_id=99))
+        self.assertIn("Asia/Tokyo (stored)", self.command("/settings"))
+        ev = next(e for e in support.LAMBDA_ACTIVITY if (e["action"], e["outcome"]) == ("set", "done"))
+        self.assertEqual(ev["actor"], "owner")
+        self.assertEqual(ev["details"]["setting"], "timezone")
+        self.assertRegex(ev["details"]["trace_id"], r"^t_[0-9a-f]+$")
+        self.assertNotIn("Asia/Tokyo", json.dumps(ev))
+
+    def tool(self, *argv):
+        root = support.load_tool("ra-settings")
+
+        def invoke(event, _):
+            result = handler.handler(event, None)
+            if not result.get("ok"):
+                raise root.Refused(result["error"])
+            return result
+
+        with (mock.patch.object(root.os, "geteuid", return_value=0),
+              mock.patch.object(root.approval, "load_approval_key", return_value=support.SIGN_KEY),
+              mock.patch.object(root.approval, "invoke_bot", side_effect=invoke),
+              mock.patch.object(root.approval, "aws", return_value=(None, None, None)),
+              mock.patch.object(user_settings, "host_store", side_effect=lambda *args: self.store()),
+              mock.patch.object(root.trace, "trace_write") as traced,
+              mock.patch.object(root.trace, "current_trace_id", return_value="t_12345678"),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            code = root.main(list(argv))
+        traced.assert_called_once()
+        self.assertEqual(traced.call_args.args, ("ra-settings", code))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_read_only_turn_can_show_but_cannot_propose(self):
+        root = support.load_tool("ra-settings")
+        with (mock.patch.object(root.turn, "kind_of", return_value="jobfail"),
+              mock.patch.object(root.os, "geteuid", return_value=0),
+              mock.patch.object(root.approval, "load_approval_key") as load_key,
+              mock.patch.object(root.signed, "mac") as sign,
+              mock.patch.object(root.approval, "invoke_bot") as invoke,
+              mock.patch.object(root.trace, "trace_write") as traced,
+              redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(root.main(["propose", "timezone", "Asia/Tokyo"]), 3)
+            traced.assert_called_once_with("ra-settings", 3, reason="refused")
+            load_key.assert_not_called()
+            sign.assert_not_called()
+            invoke.assert_not_called()
+            self.assertIn("ra-settings propose is not allowed here", err.getvalue())
+            code, out, err = self.tool("show")
+            self.assertEqual(code, 0, err)
+            self.assertIn("America/Los_Angeles (default)", out)
+
+    def proposal(self, value):
+        code, out, err = self.tool("propose", "timezone", value)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Waiting", out)
+        cmd, card = self.sent[-1]
+        self.assertEqual(cmd, "sendMessage")
+        return card
+
+    def tap(self, card, button=0, user=42, secret="test-secret", **fields):
+        buttons = card["reply_markup"]["inline_keyboard"][0]
+        data = buttons[button]["callback_data"]
+        msg = {"chat": {"id": 42}, "message_id": 9, **card, **fields}
+        return self.webhook(callback_query={"from": {"id": user}, "data": data, "message": msg, "id": "tap"},
+                            secret=secret)
+
+    def test_signed_proposal_requires_the_owner_and_matching_card(self):
+        self.assertFalse(handler.handler({"settings_proposal": {"setting": "timezone", "value": "Asia/Tokyo"}}, None)["ok"])
+        self.assertEqual(self.tool("show")[1].strip(), "Time zone: America/Los_Angeles (default)")
+        card = self.proposal("Asia/Tokyo")
+        self.assertIn("Current: America/Los_Angeles\nProposed: Asia/Tokyo", card["text"])
+        self.assertEqual(self.store().snapshot()["timezone"], ("America/Los_Angeles", "default"))
+        self.assertEqual(self.tap(card, secret="forged")["statusCode"], 401)
+        self.tap(card, user=99)
+        with mock.patch.object(telegram_settings.approval, "webhook_secret_now", return_value="rotated"):
+            self.tap(card)
+        self.tap(card, text=card["text"].replace("Asia/Tokyo", "Europe/Paris"))
+        self.assertEqual(self.store().snapshot()["timezone"][1], "default")
+        self.tap(card)
+        self.assertEqual(self.tool("show")[1].strip(), "Time zone: Asia/Tokyo (stored)")
+        self.assertIn("out of date", self.command("/settings set timezone Europe/Paris"))
+        self.tap(card)
+        outcomes = [(e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
+        self.assertEqual(outcomes.count(("apply", "approved")), 1)
+        approved = next(e for e in support.LAMBDA_ACTIVITY if e["outcome"] == "approved")
+        self.assertEqual(approved["details"]["origin_trace_id"], "t_12345678")
+        self.assertNotIn("Asia/Tokyo", json.dumps(support.LAMBDA_ACTIVITY))
+
+    def test_discard_and_stale_proposal(self):
+        card = self.proposal("Asia/Tokyo")
+        self.tap(card, button=1)
+        self.tap(card)
+        self.assertEqual(self.store().snapshot()["timezone"][1], "default")
+        card = self.proposal("Asia/Tokyo")
+        self.command("/settings set timezone Europe/Paris")
+        self.tap(card)
+        self.assertEqual(self.store().snapshot()["timezone"], ("Europe/Paris", "stored"))
+
+    def test_expired_card_and_relabelled_button_are_refused(self):
+        card = self.proposal("Asia/Tokyo")
+        buttons = card["reply_markup"]["inline_keyboard"][0]
+        swapped = {"inline_keyboard": [[dict(buttons[0], text="Discard")]]}
+        self.tap(card, reply_markup=swapped)
+        expires = self.store().read()[0]["pending"]["timezone"]["expires"]
+        with mock.patch.object(telegram_settings.time, "time", return_value=expires + 1):
+            self.tap(card)
+        self.assertEqual(self.store().snapshot()["timezone"][1], "default")
+        self.assertTrue(all(e["outcome"] == "refused" for e in support.LAMBDA_ACTIVITY if e["action"] == "apply"))
+
+    def test_conflicting_writes_keep_the_winner(self):
+        self.objects.before_put = lambda: self.store().set("timezone", "Europe/Paris", (100, 0))
+        self.assertIn("Settings changed", self.command("/settings set timezone Asia/Tokyo"))
+        self.assertEqual(self.store().snapshot()["timezone"], ("Europe/Paris", "stored"))
+        card = self.proposal("Asia/Tokyo")
+        self.objects.before_put = lambda: self.store().set("timezone", "Pacific/Auckland", (100, 3))
+        self.tap(card)
+        self.assertEqual(self.store().snapshot()["timezone"], ("Pacific/Auckland", "stored"))
+        self.assertFalse(any(e["outcome"] == "approved" for e in support.LAMBDA_ACTIVITY))
+
+    def test_next_host_turn_and_new_schedules_use_the_runtime_zone(self):
+        instant = datetime(2026, 12, 10, 20, tzinfo=timezone.utc)
+        sched = FakeScheduler(lambda: instant)
+        with (mock.patch.object(tasks, "sched", sched),
+              mock.patch.object(tasks, "now_utc", return_value=instant),
+              mock.patch.object(host_config, "owner_settings_store", side_effect=self.store),
+              mock.patch.object(telegram_bridge, "_runtime_settings", True),
+              host_config.turn_settings()):
+            self.command("/every day 09:00: maintenance")
+            self.assertIn("America/Los_Angeles]", telegram_bridge.with_now("Hello"))
+            self.tap(self.proposal("Asia/Tokyo"))
+            self.assertIn("America/Los_Angeles]", telegram_bridge.with_now("Still in this turn"))
+            reads = self.objects.gets
+            self.command("/at tomorrow 09:00: reminder")
+            self.assertEqual(self.objects.gets - reads, 1)
+            self.command("/every day 10:00: recurring reminder")
+            schedules = list(sched.schedules.values())
+            old, new, recurring = schedules
+            self.assertEqual(old["ScheduleExpressionTimezone"], "America/Los_Angeles")
+            self.assertEqual(new["ScheduleExpressionTimezone"], "Asia/Tokyo")
+            self.assertEqual(new["ScheduleExpression"], "at(2026-12-12T09:00:00)")
+            self.assertEqual(recurring["ScheduleExpressionTimezone"], "Asia/Tokyo")
+            self.assertIsNone(tasks.not_due(old, datetime(2026, 12, 11, 17, tzinfo=timezone.utc)))
+        with (mock.patch.object(host_config, "owner_settings_store", side_effect=self.store),
+              mock.patch.object(telegram_bridge, "_runtime_settings", True), host_config.turn_settings()):
+            self.assertIn("Asia/Tokyo]", telegram_bridge.with_now("Next turn"))
+        with (mock.patch.object(owner_tz, "_known", {}),
+              mock.patch.object(user_settings, "host_store", side_effect=lambda *args: self.store()),
+              mock.patch.object(approval, "aws", return_value=(None, None, None))):
+            self.assertEqual(owner_tz.name(), "Asia/Tokyo")

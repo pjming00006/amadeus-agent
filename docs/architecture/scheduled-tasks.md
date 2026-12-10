@@ -8,7 +8,8 @@ and permissions; the schedules themselves are runtime data created by the bot.
 
 - **Profile:** `--profile NAME_OR_ID` pins a task or follow-up. With no pin, the bridge follows the
   kind default or the global chain. [Routing design](routing.md#design)
-- **Times are local** (`timezone`, the schedule's `ScheduleExpressionTimezone`), never UTC. The agent
+- **Times are local.** Each new task saves the [current time zone](user-settings.md) in its
+  `ScheduleExpressionTimezone`. The agent
   passes `--at "YYYY-MM-DD HH:MM"` for one-time tasks (or `--schedule` with `cron(…)`/`rate(…)`; raw
   `at(…)` still works). Values with a trailing `Z` or a UTC offset are rejected with "Times are local
   <zone>, not UTC". This exists because on 2026-11-24 a reminder for "8:30pm PT" was created as
