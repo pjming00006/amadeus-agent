@@ -110,6 +110,7 @@ class ChatLookup:
     moved_to: int | None
     missing: bool
     recheck_permission: bool
+    unavailable: bool
 
 
 @dataclass(frozen=True)
@@ -209,18 +210,37 @@ class TelegramNotices:
 
         outcome, reason = "refused", "unknown_or_ambiguous_group"
         try:
-            matches = []
-            for chat in chat_titles.known():
-                info = self.chat_info(Origin(chat)).info
-                if (not info or info.chat_id != int(chat) or not isinstance(info.title, str)
+            matches = set()
+            checked = {}
+            for cached_chat in chat_titles.known():
+                chat = int(cached_chat)
+                if chat in checked:
+                    continue
+                lookup = self.chat_info(Origin(chat))
+                checked[chat] = lookup
+                if lookup.moved_to is not None:
+                    moved_to = lookup.moved_to
+                    if type(moved_to) is not int or moved_to >= 0 or moved_to == chat:
+                        reason = "title_unverified"
+                        return Delivery([])
+                    # Telegram upgrades a basic group once. Check the live supergroup under its new ID.
+                    chat = moved_to
+                    if chat not in checked:
+                        checked[chat] = self.chat_info(Origin(chat))
+                    lookup = checked[chat]
+                if lookup.unavailable and lookup.moved_to is None:
+                    continue
+                info = lookup.info
+                if (lookup.moved_to is not None or not info or info.chat_id != chat or not isinstance(info.title, str)
                         or info.kind not in ("group", "supergroup", "channel")):
                     reason = "title_unverified"
                     return Delivery([])
                 if info.kind in ("group", "supergroup") and info.title == destination.title:
-                    matches.append(chat)
+                    matches.add(str(chat))
             if len(matches) != 1:
                 return Delivery([])
-            target = Origin(matches[0])
+            chat, = matches
+            target = Origin(chat)
             member = self.member_info(target, destination.owner, strict=True)
             if member.present is not True:
                 reason = "membership_unverified"
@@ -293,7 +313,8 @@ class TelegramNotices:
             info = ChatInfo(result.get("title"), bool(result.get("pinned_message")),
                             result.get("id"), result.get("type"))
         status = _card_result(answer, chat)
-        return ChatLookup(info, status.moved_to, status.missing, status.recheck_permission)
+        return ChatLookup(info, status.moved_to, status.missing, status.recheck_permission,
+                          telegram_api.chat_unavailable(answer))
 
     def bot_id(self):
         return (_result(self._client.call("getMe")) or {}).get("id")
