@@ -65,7 +65,6 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
-import agent_memory
 import cli_guard
 from chat import dev_chat
 from chat.chat_reply import parse_reply
@@ -308,13 +307,11 @@ def remove_checkouts(job, note=log):
 # both agents to read.
 DEV_RULES_FILE = RA_ROOT / "lib/prompts/dev-job-rules.md"
 REVIEW_RULES_FILE = RA_ROOT / "lib/prompts/review-rules.md"
-REVIEW_MEMORY_FILE = REVIEW_RULES_FILE.with_name("review-memory.md")
-# Prompts of the sync steps (lib/devjobs/dev_job_sync.py): the sync turn, the fix turns after a failed repo check (after
-# a sync turn; after a dev or fix turn) and the review of a merge resolution; and the re-ask for a review turn that
-# ended without its verdict.
+# Prompts for sync, check fixes, and reviews, including the re-ask when the reviewer gives no verdict.
 PROMPT_FILES = {"sync": RA_ROOT / "lib/prompts/dev-job-sync.md", "check_fix": RA_ROOT / "lib/prompts/dev-job-check-fix.md",
                 "turn_check_fix": RA_ROOT / "lib/prompts/dev-job-turn-check-fix.md",
-                "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md"}
+                "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md",
+                "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md"}
 
 
 def load_rules(path, **values):
@@ -623,14 +620,6 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
 
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
-
-    def review_rules(self, base_ref):
-        rules = load_rules(REVIEW_RULES_FILE, branch=self.branch, repo=self.gh_repo(), base_ref=base_ref)
-        switches = host_config.instance_policy()
-        if switches.memory(switches.load())["enabled"]:
-            lookup = load_rules(REVIEW_MEMORY_FILE, memory_index=str(agent_memory.memory_dir() / "MEMORY.md"))
-            rules += "\n" + lookup
-        return rules
 
     def defer_for_pr(self, holder, *, saved_head=None):
         """Publish the branch, returning the continuation ID and the lease the PR keeps."""
