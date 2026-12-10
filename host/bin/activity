@@ -63,7 +63,7 @@ def main(argv=None, cfg=None, now=None):
         except Exception as e:  # noqa: BLE001 (no SSM access, wake bot not deployed)
             cfg = {}
             problems.append(f"couldn't read the chat config ({e.__class__.__name__}); showing this host's half only")
-    tz_name = cfg.get("timezone") or activity.TRACE_TZ
+    tz_name = host_config.owner_tz_name()
     try:
         n = activity.count(args.n)
         since = activity.parse_since(args.since, now, tz_name)
