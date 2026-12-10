@@ -113,12 +113,12 @@ def main(argv=None):
     try:
         run(sys.argv[1:] if argv is None else argv)
         code, reason = 0, None
-    except Refused as exc:
+    except Refused as e:
         code, reason = 3, "refused"
-        print(f"ra-settings: refused: {exc}", file=sys.stderr)
-    except (Failed, OSError) as exc:
-        reason = "request_failed"
-        print(f"ra-settings: {exc}", file=sys.stderr)
+        print(f"ra-settings: refused: {e}", file=sys.stderr)
+    except (Failed, OSError) as e:
+        code, reason = 1, "request_failed"
+        print(f"ra-settings: {e}", file=sys.stderr)
     finally:
         trace.trace_write("ra-settings", code, reason=reason)
     return code
