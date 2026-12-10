@@ -6,6 +6,13 @@ Tasks are EventBridge Scheduler schedules in the `remote-agent-wake-tasks` group
 the Lambda, and its input carries the task (chat, optional profile ID, prompt, summary). Terraform owns the group, role
 and permissions; the schedules themselves are runtime data created by the bot.
 
+- **Rules and storage are separate:** `tasks.py` holds the rules and `task_settings.py` the approved settings. Both
+  reach schedules only through the port `schedule_store.py`: a neutral record (id, expression, time zone, enabled,
+  end, created, modified, task), list / get / create / update / delete, and the errors `NotFound` and `Rejected`.
+  `eventbridge_schedules.py` is the only adapter. It owns the Scheduler client, the group, role, target and retry
+  policy, and `ActionAfterCompletion`.
+- **Schedule format:** `at(…)`, `cron(…)` and `rate(…)` are the project's own format, so another scheduler's adapter
+  would have to accept them.
 - **Profile:** `--profile NAME_OR_ID` pins a task or follow-up. With no pin, the bridge follows the
   kind default or the global chain. [Routing design](routing.md#design)
 - **Times are local.** Each new task saves the [current time zone](user-settings.md) in its
@@ -149,7 +156,7 @@ and `DenyChangingTaskSchedules` (wake-bot `chat.tf`) denies it create/update/del
 So the schedule must still exist when the Lambda runs: one-time tasks use `ActionAfterCompletion: NONE`
 (not DELETE, which may remove the schedule before the async invoke is handled), and the Lambda deletes a
 one-time task itself right after queuing it (`after_fire`; `prune` and `live` drop any left over an hour
-past its time). One-time tasks created before this used DELETE; `migrate_one_time` switches them to NONE
+past its time). One-time tasks created before this used DELETE; `eventbridge_schedules.migrate_one_time` switches them to NONE
 once per Lambda execution environment, on the first firing or webhook check (any Telegram message) after a
 deploy.
 

@@ -14,6 +14,7 @@ import support
 from test_wake_bot_tasks import FakeScheduler
 
 import activity  # noqa: E402
+import eventbridge_schedules  # noqa: E402
 import handler  # noqa: E402
 import host_config  # noqa: E402
 from chat import telegram_bridge  # noqa: E402
@@ -223,7 +224,7 @@ class SettingsTest(unittest.TestCase):
     def test_next_host_turn_and_new_schedules_use_the_runtime_zone(self):
         instant = datetime(2026, 12, 10, 20, tzinfo=timezone.utc)
         sched = FakeScheduler(lambda: instant)
-        with (mock.patch.object(tasks, "sched", sched),
+        with (mock.patch.object(eventbridge_schedules, "sched", sched),
               mock.patch.object(tasks, "now_utc", return_value=instant),
               mock.patch.object(host_config, "owner_settings_store", side_effect=self.store),
               mock.patch.object(telegram_bridge, "_runtime_settings", True),
@@ -242,7 +243,7 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(new["ScheduleExpressionTimezone"], "Asia/Tokyo")
             self.assertEqual(new["ScheduleExpression"], "at(2026-12-12T09:00:00)")
             self.assertEqual(recurring["ScheduleExpressionTimezone"], "Asia/Tokyo")
-            self.assertIsNone(tasks.not_due(old, datetime(2026, 12, 11, 17, tzinfo=timezone.utc)))
+            self.assertIsNone(tasks.not_due(eventbridge_schedules.record(old), datetime(2026, 12, 11, 17, tzinfo=timezone.utc)))
         with (mock.patch.object(host_config, "owner_settings_store", side_effect=self.store),
               mock.patch.object(telegram_bridge, "_runtime_settings", True), host_config.turn_settings()):
             self.assertIn("Asia/Tokyo]", telegram_bridge.with_now("Next turn"))

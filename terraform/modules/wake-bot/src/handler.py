@@ -52,7 +52,7 @@ Direct invocations (no URL):
   {"ensure_running": true, "wake_trace_id": ..., "origin_trace_id": ...}  async: start the host once it has
                             finished stopping
   {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES (and
-                            tasks.migrate_one_time: older one-time tasks kept until they fire)
+                            eventbridge_schedules.migrate_one_time: older one-time tasks kept until they fire)
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
   {"drive_proposal": ...}   host's ra-drive: show a share request for approval (email_approval.py)
@@ -1316,12 +1316,13 @@ def handle_scheduled(event_task):
     The host's role may invoke this function too, so event_task is not trusted: only its id is used, and the
     task that runs is the stored schedule's (tasks.fired: in the task group, active, due now). Anything else
     is refused: logged and recorded (id + reason code), nothing queued."""
+    import eventbridge_schedules
     import tasks
     found, reason = tasks.fired(event_task)
     if found is None:
         print(f"refused scheduled task: {reason}")
         tasks.refused_fire(event_task, reason)
-        tasks.migrate_one_time()
+        eventbridge_schedules.migrate_one_time()
         return
     s, task = found
     trace_id = activity.new_trace_id()
@@ -1340,7 +1341,7 @@ def handle_scheduled(event_task):
         print(f"queued to-do {task['id']}")
         tasks.after_fire(s, task)
         ensure_running()
-        tasks.migrate_one_time()
+        eventbridge_schedules.migrate_one_time()
         return
     try:
         state, _ = tasks.task_settings.read(s, task) if kind == "task" else ({}, None)
@@ -1360,7 +1361,7 @@ def handle_scheduled(event_task):
     print(f"queued task {task['id']}")
     tasks.after_fire(s, task)
     ensure_running(origin=trace_id)
-    tasks.migrate_one_time()
+    eventbridge_schedules.migrate_one_time()
 
 
 def follow_up(chat_id):
@@ -1430,8 +1431,8 @@ def dispatch(event, context):
         return None
     if "webhook_check" in event:
         ensure_webhook()
-        import tasks
-        tasks.migrate_one_time()
+        import eventbridge_schedules
+        eventbridge_schedules.migrate_one_time()
         return None
     if "scheduled_task" in event:
         handle_scheduled(event["scheduled_task"])

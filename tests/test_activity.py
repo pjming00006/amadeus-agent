@@ -447,11 +447,12 @@ class QueuedWakeTest(unittest.TestCase):
         self.assertNotIn("origin_trace_id", event["details"])
 
     def test_scheduled_task_wake_links_the_fire(self):
+        import eventbridge_schedules
         import tasks
         task = {"id": "t1a2b", "chat_id": 42, "prompt": "p"}
         with mock.patch.object(tasks, "fired", return_value=((object(), task), None)), \
                 mock.patch.object(tasks.task_settings, "effective", return_value={}), \
-                mock.patch.object(tasks, "after_fire"), mock.patch.object(tasks, "migrate_one_time"), \
+                mock.patch.object(tasks, "after_fire"), mock.patch.object(eventbridge_schedules, "migrate_one_time"), \
                 mock.patch.object(self.h, "instance", return_value={"State": {"Name": "stopped"}}):
             self.h.handle_scheduled({"id": "t1a2b"})
         fire, wake = self.events
@@ -618,10 +619,11 @@ class CommandTest(LambdaBase):
                                ("sleep", "started", "telegram"), ("sleep", "noop", "shortcut")])
 
     def test_task_commands(self):
+        import eventbridge_schedules
         import tasks
         import test_wake_bot_tasks as twt
         sched = twt.FakeScheduler()
-        with mock.patch.object(tasks, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
+        with mock.patch.object(eventbridge_schedules, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
                 mock.patch.object(tasks, "now_local", lambda: twt.NOW):
             tasks.handle_command("at", "/at in 2h: check the hotel", 42, OWNER)
             tid = next(iter(sched.schedules))
@@ -634,10 +636,11 @@ class CommandTest(LambdaBase):
         self.assertEqual([e["request_id"] for e in self.events("task")[1:3]], [tid, tid])
 
     def test_task_taps_and_agent_requests(self):
+        import eventbridge_schedules
         import tasks
         import test_wake_bot_tasks as twt
         sched = twt.FakeScheduler()
-        with mock.patch.object(tasks, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
+        with mock.patch.object(eventbridge_schedules, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
                 mock.patch.object(tasks, "now_local", lambda: twt.NOW), \
                 mock.patch.object(tasks.email_approval, "approval_key", lambda: support.SIGN_KEY):
             r = tasks.handle_request(support.signed_task({"action": "create", "chat_id": 42, "user_id": OWNER,
