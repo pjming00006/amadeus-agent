@@ -9,7 +9,7 @@ CLI has its own memory feature declare it in provider.sh:
 and get nothing extra. Every other provider gets memory_section(): the rules and
 file format (lib/prompts/agent-memory.md) plus the current MEMORY.md index, read fresh on
 each turn by the Telegram bridge and writable dev turns, and at startup by interactive Codex-based sessions.
-Read-only reviews and the lean prompt guide point to the memory index on disk.
+When shared memory is enabled, read-only reviews and the lean prompt guide point to the index on disk.
 """
 
 from datetime import datetime
