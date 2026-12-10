@@ -38,7 +38,7 @@ message's conversation) without waking the host or answering. Groups are allowed
 there. Anyone else's, anonymous ones and channels' are dropped. Not in the activity log: a reaction changes nothing.
 
 A group that became a supergroup (Telegram's service message with migrate_to_chat_id / migrate_from_chat_id, from
-anyone): tasks.chat_migrated moves its tasks to the new id once getChat on the old id confirms it (activity log).
+anyone): tasks.chat_migrated moves its tasks to the new id once Telegram confirms it for the old id (activity log).
 Owner decisions (task/followup/repo/deploy/job events) are also pushed to the bridge by activity.push().
 ALLOWED_UPDATES is the update list Telegram sends us; ensure_webhook() re-registers it once per cold start when
 the webhook has an older list, so a new update type needs no manual `make telegram-setup`.
@@ -396,8 +396,10 @@ def handle_telegram(event, headers):
     if msg.get("migrate_to_chat_id") or msg.get("migrate_from_chat_id"):
         if not forward_group_migration(msg, update.get("update_id")):
             return http(503, "try again")
-        import tasks  # a group became a supergroup: its tasks follow (getChat confirms it first)
-        tasks.chat_migrated(msg)
+        import chats
+        import tasks  # a group became a supergroup: its tasks follow (tasks.py confirms it first)
+        if moved := chats.parse_move(msg):
+            tasks.chat_migrated(*moved)
         return http(200, "ok")
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = str((msg.get("from") or {}).get("id", ""))

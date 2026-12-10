@@ -16,6 +16,7 @@ import support
 import test_wake_bot_tasks as twt
 
 import activity  # noqa: E402
+import chats  # noqa: E402
 import eventbridge_schedules  # noqa: E402
 import handler as h  # noqa: E402
 import schedule_store  # noqa: E402
@@ -76,7 +77,7 @@ class ScheduleStoreTest(unittest.TestCase):
                 (eventbridge_schedules, "sched", self.sched), (eventbridge_schedules, "GROUP", GROUP),
                 (eventbridge_schedules, "SCHEDULER_ROLE", ROLE), (h, "FUNCTION_ARN", LAMBDA),
                 (tasks, "TZ_NAME", "America/Los_Angeles"), (tasks, "now_utc", lambda: tasks.utc(self.now)),
-                (tasks, "owner_in", lambda chat_id: True), (tasks.pysecrets, "token_hex", lambda n: "ab" * n),
+                (chats, "owner_in", lambda chat: True), (tasks.pysecrets, "token_hex", lambda n: "ab" * n),
                 (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
                 (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
                 (h, "send_to_bridge", self.queued.append), (h, "ensure_running", lambda *a, **kw: None)):
@@ -107,8 +108,8 @@ class ScheduleStoreTest(unittest.TestCase):
 
     def test_one_time_task_parameters(self):
         nonce = self.request(action="create", prompt="Call mom", summary="Tomorrow 09:00", at="2026-11-25 09:00")
-        task = {"id": "tabab", "chat_id": 42, "user_id": "42", "profile_id": None, "prompt": "Call mom",
-                "summary": "Tomorrow 09:00", "nonce": nonce}
+        task = {"id": "tabab", "platform": "telegram", "chat_id": 42, "user_id": "42", "profile_id": None,
+                "prompt": "Call mom", "summary": "Tomorrow 09:00", "nonce": nonce}
         params = self.expected(task, "at(2026-11-25T09:00:00)", "DISABLED", "Tomorrow 09:00",
                                ActionAfterCompletion="NONE")
         self.assertEqual(self.created(), params)
@@ -124,10 +125,11 @@ class ScheduleStoreTest(unittest.TestCase):
 
     def test_cron_task_with_an_end_date_parameters(self):
         long_summary = "Weekdays " + "x" * 600
-        tasks.create(42, "42", "Summarize", long_summary, "cron(0 9 ? * MON-FRI *)", "2026-12-31", enabled=True)
+        tasks.create(twt.chat(42), "42", "Summarize", long_summary, "cron(0 9 ? * MON-FRI *)", "2026-12-31",
+                     enabled=True)
         params = self.created()
-        task = {"id": "tabab", "chat_id": 42, "user_id": "42", "profile_id": None, "prompt": "Summarize",
-                "summary": tasks.shorten(long_summary), "instance_id": "ab" * 16}
+        task = {"id": "tabab", "platform": "telegram", "chat_id": 42, "user_id": "42", "profile_id": None,
+                "prompt": "Summarize", "summary": tasks.shorten(long_summary), "instance_id": "ab" * 16}
         end = datetime(2027, 1, 1, 7, 59, 59, tzinfo=timezone.utc)
         self.assertEqual(params, self.expected(task, "cron(0 9 ? * MON-FRI *)", "ENABLED", long_summary[:512],
                                                EndDate=end))
@@ -138,13 +140,13 @@ class ScheduleStoreTest(unittest.TestCase):
     def test_todo_parameters(self):
         nonce = self.request(action="create", kind="todo", prompt="Water the plants", summary="Daily",
                              schedule="cron(0 9 * * ? *)")
-        task = {"id": "tabab", "chat_id": 42, "user_id": "42", "profile_id": None, "prompt": "Water the plants",
-                "summary": "Daily", "kind": "todo", "nonce": nonce}
+        task = {"id": "tabab", "platform": "telegram", "chat_id": 42, "user_id": "42", "profile_id": None,
+                "prompt": "Water the plants", "summary": "Daily", "kind": "todo", "nonce": nonce}
         self.assertEqual(self.created(), self.expected(task, "cron(0 9 * * ? *)", "DISABLED", "Daily"))
 
     def test_followup_parameters(self):
         nonce = self.request(action="followup", prompt="Check mail", reason="Hotel reply", **{"in": "1d"})
-        task = {"id": "fabab", "chat_id": 42, "user_id": "42", "profile_id": None,
+        task = {"id": "fabab", "platform": "telegram", "chat_id": 42, "user_id": "42", "profile_id": None,
                 "prompt": tasks.FOLLOWUP_PREAMBLE + "Check mail", "summary": "Follow-up: Hotel reply",
                 "kind": "followup", "nonce": nonce}
         params = self.expected(task, "at(2026-11-25T18:28:00)", "ENABLED", "Follow-up: Hotel reply",
@@ -227,6 +229,73 @@ class ScheduleStoreTest(unittest.TestCase):
         self.assertIs(schedule.created, CREATED)
         # sha256("2026-11-20T17:00:00.123000+00:00/n"): the value saved settings carry.
         self.assertEqual(tasks.task_settings.instance(schedule, task), SAVED_INSTANCE)
+
+    # --- tasks stored before "platform" ---
+
+    def store_without_platform(self):
+        """One live private task, group task, group to-do and follow-up, as stored before "platform" existed."""
+        base = {"user_id": "42", "profile_id": None}
+        stored = [dict(base, id="t0001", chat_id=42, prompt="Digest", summary="Daily"),
+                  dict(base, id="t0002", chat_id=-5405, prompt="News", summary="Daily", chat_title="Trips"),
+                  dict(base, id="t0003", chat_id=-5405, prompt="Plants", summary="Daily", chat_title="Trips",
+                       kind="todo")]
+        for task in stored:
+            self.store(task, "cron(30 20 * * ? *)")
+        stored.append(dict(base, id="f0004", chat_id=42, prompt=tasks.FOLLOWUP_PREAMBLE + "look",
+                           summary="Follow-up: x", kind="followup"))
+        self.store(stored[-1], "at(2026-11-24T20:30:00)", ActionAfterCompletion="NONE")
+        return stored
+
+    def test_tasks_without_a_platform_fire_to_the_same_chat(self):
+        private, group, todo, followup = self.store_without_platform()
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        with mock.patch.object(activity, "new_trace_id", lambda: "trace"):
+            for task in (private, group, todo, followup):
+                h.handle_scheduled(task)
+        self.assertEqual(self.queued, [
+            {"chat_id": 42, "user_id": "42", "text": "Digest", "trace_id": "trace",
+             "task": {"id": "t0001", "profile_id": None, "summary": "Daily", "kind": "task"}},
+            {"chat_id": -5405, "user_id": "42", "text": "News", "trace_id": "trace",
+             "task": {"id": "t0002", "profile_id": None, "chat_title": "Trips", "summary": "Daily", "kind": "task"}},
+            {"group_card_event": "todo_fire", "chat_id": -5405, "user_id": "42", "trace_id": "trace",
+             "todo": {"id": "t0003", "text": "Plants", "summary": "Daily", "chat_title": "Trips",
+                      "due": "2026-11-25T04:30:00Z", "recurring": True}},
+            {"chat_id": 42, "user_id": "42", "text": tasks.FOLLOWUP_PREAMBLE + "look", "trace_id": "trace",
+             "task": {"id": "f0004", "profile_id": None, "summary": "Follow-up: x", "kind": "followup"}}])
+        self.assertEqual([type(m["chat_id"]) for m in self.queued], [int] * 4)
+        self.assertEqual(self.sched.writes, [], "nothing is rewritten")
+
+    def migrated_api(self, method, **kw):
+        """Group -5405 became -1006."""
+        self.sent.append((method, kw))
+        if method == "getChat" and kw["chat_id"] == -5405:
+            return {"ok": False, "error_code": 400, "description": "Bad Request: upgraded",
+                    "parameters": {"migrate_to_chat_id": -1006}}
+        return {"ok": True, "result": {"id": kw.get("chat_id"), "type": "supergroup", "title": "Trips 2"}}
+
+    def test_a_group_migration_moves_tasks_without_a_platform(self):
+        def by_message():
+            msg = {"message_id": 1, "date": 0, "chat": {"id": -5405, "type": "group"}, "migrate_to_chat_id": -1006}
+            h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+
+        def by_report():
+            out = tasks.handle_request({"action": "chat_gone", "kind": "task", "id": "t0002", "chat_id": "-5405",
+                                        "reason": "x", "sent_to": "-1006"})
+            self.assertEqual((out["moved_to"], out["moved"]), ("-1006", ["t0002", "t0003"]))
+
+        for migrate in (by_message, by_report):
+            with self.subTest(migrate.__name__), mock.patch.object(h, "telegram_api", self.migrated_api), \
+                    mock.patch.object(h, "matches_secret", lambda *a: True), \
+                    mock.patch.object(h, "check_webhook_once", lambda: None):
+                _, group, todo, _ = self.store_without_platform()
+                stored = dict(self.sched.schedules)
+                self.sched.writes.clear()
+                migrate()
+                self.assertEqual([kind for kind, _ in self.sched.writes], ["update", "update"])
+                for (_, params), task in zip(self.sched.writes, (group, todo)):
+                    moved = json.loads(params["Target"]["Input"])["scheduled_task"]
+                    self.assertEqual(moved, dict(task, platform="telegram", chat_id=-1006, chat_title="Trips 2"))
+                    self.assertEqual(params, written(stored[task["id"]], Target=params["Target"]))
 
     # --- errors ---
 
