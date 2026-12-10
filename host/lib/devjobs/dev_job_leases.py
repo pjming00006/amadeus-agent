@@ -240,9 +240,16 @@ def same_pr(job, other):
     return bool(branch and branch == other_branch)
 
 
+def needs_decision(job):
+    """Running, but waiting for the owner's continue / accept / stop (lib/devjobs/dev_job_decision.py)."""
+    d = job.get("decision")
+    return job.get("status") == "running" and isinstance(d, dict) and d.get("state") == "waiting"
+
+
 def blocked(job, running, limit, mem_mb, min_mb):
-    """Why queued `job` can't start next to `running` now (a "waits: …" text), or None."""
-    count = len(running)
+    """Why queued `job` can't start next to `running` now (a "waits: …" text), or None. A job waiting for the
+    owner's decision runs no agent, so it doesn't count toward the limit (its lease still does)."""
+    count = sum(1 for other in running if not needs_decision(other))
     if count >= limit:
         return "a job is running" if limit == 1 else f"{count} jobs running (limit {limit})"
     for other in running:

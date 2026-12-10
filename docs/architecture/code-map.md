@@ -66,6 +66,9 @@ host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[
                             (getChat, cached); known() groups for `agent-tasks chats`
 host/lib/chat/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,
                             failed-job turns; owner checked with getChatMember; fallback via chat_delivery.py)
+host/lib/devjobs/dev_job_decision.py pauses a job whose review round 2 still has blocking findings until the owner's
+                            agent-dev decide continue|accept|stop (root-signed, `ra-turn sign/check decision`) or 24 h
+host/lib/prompts/job-decision.md    the paused job's read-only decision turn (findings in an untrusted block)
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
 host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
@@ -189,7 +192,8 @@ host/lib/peer_keyboard.py   correspondent card labels and callback letters, incl
 host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
-                            per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py
+                            per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
+                            also a paused job's decision turn (report_decision, same routing, no Retry)
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND)
@@ -254,7 +258,7 @@ host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, cr
 host/lib/sandbox_net.py     egress proxy shared by sandboxed tools
 host/lib/sandbox_relay.py   relays sandbox TCP connections to the proxy's Unix socket
 host/lib/sandbox_review.py  builds the static review checklist for fetched code
-host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch);
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch; decide a paused job);
                             lib/devjobs/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
                             session per fix round; generic job rules in lib/prompts/dev-job-rules.md + lib/prompts/review-rules.md,
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client

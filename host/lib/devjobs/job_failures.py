@@ -29,6 +29,15 @@ conversation is current never changes. With a dev chat set (/devchat, lib/chat/d
 there instead (route_of): the origin conversation is resumed only when it is in that chat. A dev chat the owner isn't
 in is skipped with a "↪️ Sent here" line under the label.
 
+Decision turns (lib/devjobs/dev_job_decision.py): a job whose review round 2 still has blocking findings pauses
+for the owner, and report_decision(job) spools SPOOL/<epoch>-<id>.decide.json = {"v": 1, "job": "<id>",
+"decide": true}. The bridge runs it like an investigation (same checks, routing, resume-or-fresh, read-only
+"jobfail" record, so the turn can't run agent-dev decide/start/cancel: no chains), with its own prompt
+(lib/prompts/job-decision.md: the open findings from job["decision"]["findings"], in the untrusted block),
+label "🛠 Job <id> needs a decision", no Retry button, task id "jobdecide-<id>", done key "<id>.decide". It is
+taken only while the job still waits (status "running", decision "waiting") and isn't held back by PER_DAY
+(at most one per job).
+
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
 the job again, once, as a new job with the same task, title, repo, agent, account, chat and origin:
 `--continue` its branch when that branch is on origin, else a fresh job. Never automatic. The job file is the
@@ -50,7 +59,7 @@ from datetime import datetime, timezone
 import accounts  # same directory
 import job_routes
 from chat import chat_selection
-from devjobs import dev_job_cards
+from devjobs import dev_job_cards, dev_job_leases
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
@@ -67,13 +76,16 @@ STATE = pathlib.Path.home() / ".local/state/remote-agent"
 SPOOL = STATE / "job-failures"
 DONE = STATE / "job-failures.json"
 PROMPT = pathlib.Path(__file__).resolve().parent.parent / "prompts/job-failure.md"
-NAME = re.compile(r"([0-9]{1,12})-([a-z0-9]{6})\.json")
+DECISION_PROMPT = pathlib.Path(__file__).resolve().parent.parent / "prompts/job-decision.md"
+NAME = re.compile(r"([0-9]{1,12})-([a-z0-9]{6})(\.decide)?\.json")
+DECIDE = ".decide"        # spool name and done-key suffix of a decision turn
 KIND = "jobfail"          # RA_TASK_KIND, trace entry, pending-message prefix
 MAX_AGE = 3 * 86400       # an older failure (the bridge was down that long) isn't investigated any more
 PER_DAY = 5               # investigation turns in any 24 h
 DONE_KEEP = 30 * 86400
 MAX_FILE = 4096
 LOG_LINES, LOG_CHARS, TASK_CHARS, ERROR_CHARS = 40, 3000, 3000, 1500
+FINDINGS_CHARS = 6000
 log = host_config.log
 _retry_lock = threading.Lock()  # two taps on Retry at once queue one job
 
@@ -103,6 +115,20 @@ def report(job, note=log, now=None):
         return None
 
 
+def report_decision(job, note=log, now=None):
+    """The job just paused for the owner's decision: spool its decision turn. Never raises."""
+    try:
+        if (job.get("origin") or {}).get("kind") == KIND:
+            return None
+        path = SPOOL / f"{int(now or time.time())}-{job['id']}{DECIDE}.json"
+        host_config.write_json(path, {"v": 1, "job": job["id"], "decide": True})
+        note("spooled for a decision turn")
+        return path
+    except Exception as e:  # noqa: BLE001  (the worker goes on)
+        note(f"couldn't spool the decision turn: {e!r}")
+        return None
+
+
 # --- Bridge side: which failures to investigate --------------------------------------------------------
 
 def load_done(path=None):
@@ -124,7 +150,8 @@ def mark_done(job_id, ran, now=None, path=None):
 
 
 def ran_since(done, since):
-    return sum(1 for e in done.values() if e.get("ran") and e["at"] > since)
+    """Investigations run since `since` (decision turns don't count toward PER_DAY)."""
+    return sum(1 for k, e in done.items() if e.get("ran") and e["at"] > since and not k.endswith(DECIDE))
 
 
 def load(job_id):
@@ -144,13 +171,16 @@ def finished_at(job):
         return 0
 
 
-def why_not(job, now):
-    """Why this job gets no investigation, or None."""
+def why_not(job, now, decide=False):
+    """Why this job gets no investigation (decide: no decision turn), or None."""
     if not job:
         return "no such job"
-    if job.get("status") != "failed":
+    if decide:
+        if not dev_job_leases.needs_decision(job):
+            return f"it doesn't wait for a decision (it is {job.get('status')})"
+    elif job.get("status") != "failed":
         return f"it is {job.get('status')}"
-    if finished_at(job) < now - MAX_AGE:
+    if not decide and finished_at(job) < now - MAX_AGE:
         return "it failed too long ago"
     if (job.get("origin") or {}).get("kind") == KIND:
         return "an investigation turn queued it"
@@ -158,8 +188,9 @@ def why_not(job, now):
 
 
 def waiting(now=None):
-    """[(job id, job)] of spooled failures to investigate, oldest first. A bad entry is recorded as done
-    (skipped) and its file removed, like an entry already done or too old."""
+    """[(done key, job, decide)] of spooled failures to investigate and decisions to ask for, oldest first (done
+    key: the job id, or "<id>.decide"). A bad entry is recorded as done (skipped) and its file removed, like an
+    entry already done or too old."""
     now = int(now or time.time())
     try:
         names = sorted(p.name for p in SPOOL.iterdir())
@@ -170,22 +201,24 @@ def waiting(now=None):
         m = NAME.fullmatch(name)
         if not m:
             continue
-        job_id = m.group(2)
-        if job_id in done or int(m.group(1)) < now - MAX_AGE or any(j == job_id for j, _ in out):
+        job_id, decide = m.group(2), bool(m.group(3))
+        key = job_id + (DECIDE if decide else "")
+        if key in done or int(m.group(1)) < now - MAX_AGE or any(k == key for k, _, _ in out):
             (SPOOL / name).unlink(missing_ok=True)
             continue
         try:
             entry = json.loads((SPOOL / name).read_text(encoding="utf-8")[:MAX_FILE])
         except (OSError, ValueError, UnicodeDecodeError):
             entry = None
-        ok = isinstance(entry, dict) and entry.get("v") == 1 and entry.get("job") == job_id
+        ok = (isinstance(entry, dict) and entry.get("v") == 1 and entry.get("job") == job_id
+              and bool(entry.get("decide")) == decide)
         job = load(job_id) if ok else None
-        why = why_not(job, now) if ok else "not a valid spool entry"
+        why = why_not(job, now, decide) if ok else "not a valid spool entry"
         if why:
-            log(f"job failure {name}: {why}; not investigated")
-            mark_done(job_id, False, now)
+            log(f"job {'decision' if decide else 'failure'} {name}: {why}; not run")
+            mark_done(key, False, now)
             continue
-        out.append((job_id, job))
+        out.append((key, job, decide))
     return out
 
 
@@ -217,14 +250,16 @@ def tick(bridge, now=None):
 
 
 def _tick(bridge, now):
-    for job_id, job in waiting(now):
-        mid = f"{KIND}:{job_id}"
+    for key, job, decide in waiting(now):
+        job_id = job["id"]
+        mid = f"{KIND}:{key}"
         with bridge.cond:
             if mid in bridge.pending or mid in bridge.done:
                 continue
-            queued = sum(1 for i in bridge.pending.values() if i["body"].get(KIND))
+            queued = sum(1 for i in bridge.pending.values()
+                         if i["body"].get(KIND) and not i["body"][KIND].get("decide"))
         chat_id, chat_note = route_of(bridge, job)
-        if ran_since(load_done(), now - 86400) + queued >= PER_DAY:
+        if not decide and ran_since(load_done(), now - 86400) + queued >= PER_DAY:
             mark_done(job_id, False, now)
             log(f"job {job_id} failed: {PER_DAY} investigations in 24 h already, not investigated")
             dev_chat.deliver(bridge.tg, chat_id, notice(f"🛠 Job {job_id} not investigated", ("Reason", f"{PER_DAY} "
@@ -235,11 +270,12 @@ def _tick(bridge, now):
             continue
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
-            bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": job_id,
-                                 "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: {"job": job_id},
+            turn = {"job": job_id, "decide": True} if decide else {"job": job_id}
+            bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": key,
+                                 "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: turn,
                                           "delivery_fallback": chat_note}})
-            bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id), activity, now))
-        log(f"investigation of failed job {job_id} queued")
+            bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id, decide), activity, now))
+        log(f"{'decision turn for paused' if decide else 'investigation of failed'} job {job_id} queued")
 
 
 def taken(item):
@@ -251,19 +287,20 @@ def taken(item):
             log(f"couldn't record the investigation of job {item['jobfail_id']} as done: {e!r}")
 
 
-def task_id(job_id):
-    return f"{KIND}-{job_id}"
+def task_id(job_id, decide=False):
+    return f"{'jobdecide' if decide else KIND}-{job_id}"
 
 
 def task_of(body):
-    """{"id"} of a queued investigation's body for the idle marker, or {}."""
+    """{"id"} of a queued investigation's (or decision turn's) body for the idle marker, or {}."""
     j = body.get(KIND)
-    return {"id": task_id(j.get("job"))} if isinstance(j, dict) else {}
+    return {"id": task_id(j.get("job"), bool(j.get("decide")))} if isinstance(j, dict) else {}
 
 
-def task(job):
+def task(job, decide=False):
     """The task-like dict for the idle marker, the trace and the conversation title."""
-    return {"id": task_id(job["id"]), "summary": f"Job {job['id']} failed", "icon": "🛠"}
+    what = "needs a decision" if decide else "failed"
+    return {"id": task_id(job["id"], decide), "summary": f"Job {job['id']} {what}", "icon": "🛠"}
 
 
 # --- Bridge side: the turn -----------------------------------------------------------------------------
@@ -302,22 +339,44 @@ def prompt(job, resumed=False, tag=None):
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), PROMPT.read_text())
 
 
+def decision_prompt(job, resumed=False, tag=None):
+    """The decision turn's prompt (lib/prompts/job-decision.md) from the job record; title and findings in the
+    untrusted block, like prompt()'s."""
+    tag = tag or secrets.token_hex(4)
+    d = job.get("decision") if isinstance(job.get("decision"), dict) else {}
+    findings = "\n".join(f"{n}. {line}" for n, line in enumerate(d.get("findings") or [], 1)
+                         if isinstance(line, str))
+    values = {"CONTEXT": "You queued this job earlier in this conversation.\n\n" if resumed else "",
+              "JOB": job["id"], "TITLE": untrusted(job.get("title") or "-"), "REPO": job.get("repo") or "-",
+              "LINK": job.get("pr_url") or job.get("compare_url") or "-", "ROUND": str(d.get("round") or 2),
+              "MAX": str(dev_job_cards.MAX_ROUNDS), "SINCE": d.get("since") or "-",
+              "FINDINGS": untrusted(findings[:FINDINGS_CHARS] or "-"), "TAG": tag}
+    return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), DECISION_PROMPT.read_text())
+
+
 class Run:
     """unattended_turn's bookkeeping: a "❌ Not run" notice with the Retry button, no emails. owner: the owner's
     private chat, for a chat that's gone (lib/chat/chat_delivery.py)."""
 
-    def __init__(self, job, owner=None, fallback=None, chat=None):
-        self.job, self.fallback_note, self.owner = job, None, owner
+    def __init__(self, job, owner=None, fallback=None, chat=None, decide=False):
+        self.job, self.fallback_note, self.owner, self.decide = job, None, owner, decide
+        self.buttons = None if decide else retry_buttons(job["id"])
         self.delivery_fallback = fallback
         is_dev = fallback.reason == "owner_absent" if fallback else str(chat) == dev_chat.get()
         self.what = ("devchat" if is_dev else KIND, job["id"])
         self.group_title = dev_chat.title() if is_dev else None
 
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
-        chat_delivery.send(tg, chat_id, notice(label, "❌ Not investigated", ("Reason", reason), *extra,
-                                               "Ask about it in chat (/job for its log), or tap Retry."),
+        if self.decide:
+            jid = self.job["id"]
+            text = notice(label, "❌ Not explained", ("Reason", reason), *extra,
+                          f"Ask about it in chat (/job {jid} for its log), then say continue, accept or stop.")
+        else:
+            text = notice(label, "❌ Not investigated", ("Reason", reason), *extra,
+                          "Ask about it in chat (/job for its log), or tap Retry.")
+        chat_delivery.send(tg, chat_id, text,
                            self.owner, self.what, fallback=self.delivery_fallback, trace_id=(trace or {}).get("trace_id"),
-                           group_title=self.group_title, report_what=(KIND, self.job["id"]), buttons=retry_buttons(self.job["id"]))
+                           group_title=self.group_title, report_what=(KIND, self.job["id"]), buttons=self.buttons)
 
     def use_fallback(self, agent, account, trace):
         return dict(trace, fallback=True)
@@ -352,7 +411,8 @@ def resume(tb, tg, msg, job, origin, label, trace, state, lock, run):
         return False
     if options:
         account = options["destination"].account
-    chat_id, text = msg["chat_id"], prompt(job, resumed=True)
+    chat_id = msg["chat_id"]
+    text = (decision_prompt if run.decide else prompt)(job, resumed=True)
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=KIND, conv_id=cid, model=model, **options)
     if limit is not None or trace.get("outcome") == "error" or not new_session:
@@ -362,25 +422,26 @@ def resume(tb, tg, msg, job, origin, label, trace, state, lock, run):
     if tb.no_update(reply):
         log(f"job {job['id']}: {tb.NO_UPDATE}, nothing sent")
         return True
-    sent = unattended_turn.send(tb, tg, chat_id, label, None, agent, reply, account, retry_buttons(job["id"]),
+    sent = unattended_turn.send(tb, tg, chat_id, label, None, agent, reply, account, run.buttons,
                                 msg.get("user_id"), run.what, fallback=run.delivery_fallback,
                                 trace_id=trace["trace_id"], group_title=run.group_title, report_what=(KIND, job["id"]))
-    unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, dict(task(job), run_profile_id=profile_id),
+    unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, dict(task(job, run.decide), run_profile_id=profile_id),
                                  agent, account, new_session, text,
                                  reply)
     return True
 
 
 def run(tb, tg, agents, msg, state=None, lock=None):
-    """The worker runs one investigation (telegram_bridge.handle)."""
+    """The worker runs one investigation or decision turn (telegram_bridge.handle)."""
     job_id = str((msg.get(KIND) or {}).get("job") or "")
+    decide = bool((msg.get(KIND) or {}).get("decide"))
     job = load(job_id)
-    why = why_not(job, int(time.time()))
+    why = why_not(job, int(time.time()), decide)
     if why:
-        return log(f"investigation of job {job_id} skipped: {why}")
-    chat_id, t = msg["chat_id"], task(job)
-    r = Run(job, msg.get("user_id"), msg.get("delivery_fallback"), chat_id)
-    label = f"🛠 Job {job_id} failed" + (f" · {job['title']}" if job.get("title") else "")
+        return log(f"{'decision turn' if decide else 'investigation'} of job {job_id} skipped: {why}")
+    chat_id, t = msg["chat_id"], task(job, decide)
+    r = Run(job, msg.get("user_id"), msg.get("delivery_fallback"), chat_id, decide)
+    label = f"🛠 Job {job_id} {'needs a decision' if decide else 'failed'}" + (f" · {job['title']}" if job.get("title") else "")
     trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": t["id"], "attachments": 0}
     origin = resumable(state, lock, chat_id, job, agents)
     if origin and resume(tb, tg, msg, job, origin, label, trace, state, lock, r):
@@ -390,9 +451,10 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         return r.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
-    log(f"investigating failed job {job_id} on {candidates[0].label()} in a fresh conversation")
-    unattended_turn.run(tb, tg, agents, msg, r, label, prompt(job), trace, t, KIND, state, lock,
-                        buttons=retry_buttons(job_id), candidates=candidates)
+    log(f"{'decision turn for' if decide else 'investigating failed'} job {job_id} on {candidates[0].label()} "
+        "in a fresh conversation")
+    unattended_turn.run(tb, tg, agents, msg, r, label, (decision_prompt if decide else prompt)(job), trace, t, KIND,
+                        state, lock, buttons=r.buttons, candidates=candidates)
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------

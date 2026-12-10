@@ -21,8 +21,9 @@ A job (queued with bin/agent-dev):
   5. on "changes", a NEW dev session (fix round N) gets a self-contained prompt: the task, the
      reviewer's findings, the commits and diffstat so far and the previous PR description; it reads
      the branch with git, commits fixes, and the branch is pushed again with an updated PR
-     description; back to 4. At most MAX_ROUNDS reviews. A fresh session, not a resumed one: a
-     resumed dev session re-reads its whole first-round context (~170k tokens) on every step, which
+     description; back to 4. At most MAX_ROUNDS reviews. When review round 2 still has blocking
+     findings, the job first waits for the owner's continue / accept / stop (lib/devjobs/dev_job_decision.py).
+     A fresh session, not a resumed one: a resumed dev session re-reads its whole first-round context (~170k tokens) on every step, which
      made fix rounds cost more than the first round. The reviewer keeps resuming its own session
      (small context, and it remembers its earlier findings).
 Dev and reviewer sessions get RA_CLI_GUARD (lib/cli_guard.py): a directory of stubs named after the
@@ -95,6 +96,7 @@ from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
 from devjobs.dev_job_git import JobError, git, github_repo_from_url
 from devjobs.dev_job_steps import JobSteps
+from devjobs.dev_job_decision import ACCEPTED, CHOICES as DECISIONS, DecisionSteps, decision_path  # noqa: F401 (agent-dev)
 from devjobs.dev_job_routing import RouteSteps, SafeStartFailure, route_fields
 from devjobs import dev_job_worker
 from ra_common.signed import job_branch
@@ -321,7 +323,7 @@ def load_rules(path, **values):
     return text
 
 
-class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
+class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
@@ -669,6 +671,12 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
 # --- Worker ------------------------------------------------------------------
 
+def review_words(job):
+    if job.get("verdict") == ACCEPTED:
+        return f"accepted with follow-ups after {job['round']} round(s)"
+    return f"approved after {job['round']} round(s)"
+
+
 def run_job(job, tg, default_chat, *, legacy_holder=None):
     if not claim(job):
         return
@@ -692,7 +700,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
                 holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
         if not continuation_id:
             target = job.get("pr_url") or job.get("compare_url")
-            published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
+            published_approval = (verdict in ("approve", ACCEPTED) and job.get("pr_number") and job.get("pr_url")
                                   and job.get("review_published"))
             pr_details = runner.verify_pr("final") if published_approval else None
             followups = runner.publish_followups(pr_details)
@@ -760,13 +768,13 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             runner.tell(None, ("Job", job["id"]), ("Link", target), followups_detail, detail,
                         emoji="✅", head=f"{pr} merges cleanly" if clean else f"{pr} synced")
         elif published_approval:
-            runner.tell("done", ("Review", f"approved after {job['round']} round(s)"), ("Link", target),
+            runner.tell("done", ("Review", review_words(job)), ("Link", target),
                         followups_detail, "Merge, then /deploy.", emoji="✅")
-        elif verdict == "approve":
-            runner.tell("review complete", ("Review", f"approved after {job['round']} round(s)"), ("Link", target),
+        elif verdict in ("approve", ACCEPTED):
+            runner.tell("review complete", ("Review", review_words(job)), ("Link", target),
                         followups_detail, review_note, emoji="⚠️")
         else:
-            runner.tell("done with findings", ("Review", f"still has findings after {MAX_ROUNDS} rounds"),
+            runner.tell("done with findings", ("Review", f"still has findings after {job.get('round') or MAX_ROUNDS} rounds"),
                         ("Link", target), followups_detail, None if job.get("review_published") else review_note,
                         format_findings(result, blocking_only=True)[:2500], emoji="⚠️", terminal=True)
     finally:

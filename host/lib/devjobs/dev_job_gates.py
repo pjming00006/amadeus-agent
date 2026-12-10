@@ -47,7 +47,9 @@ def unresolved(job):
 
 
 def full_approval(job):
-    return not job.get("sync") and job.get("status") == "done" and job.get("verdict") == "approve"
+    """An approved job, or one the owner accepted with follow-ups (lib/devjobs/dev_job_decision.py): its PR's
+    lease is released like an approval's."""
+    return not job.get("sync") and job.get("status") == "done" and job.get("verdict") in ("approve", "accepted")
 
 
 def held_leases(jobs, state):

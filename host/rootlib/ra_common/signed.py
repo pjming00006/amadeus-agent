@@ -15,6 +15,11 @@ can't read either), each in its own signing domain:
         the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn. Root also
         keeps its own copy of what it signed (kept_copy()); the bridge's Retry tap rebuilds a failed job from
         that copy (`sudo ra-turn verify job`, check_retry()), never from the agent-owned job file alone.
+  decision  agent-dev decide (the owner's continue / accept / stop for a dev job paused after review round 2,
+        lib/devjobs/dev_job_decision.py) -> a signed {"v", "job", "choice", "iat", "nonce", "sig"} the CLI leaves
+        next to the job; the paused job's worker has root check it (`sudo ra-turn check decision`, only from
+        remote-agent-jobs.service): signed after the pause began, for that job, each nonce once. Refused in the
+        same turns as a job (read-only, correspondent mail, detached).
   gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
         a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
         signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
@@ -35,6 +40,9 @@ TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
 DURABLE_JOB_DOMAIN = "ra-dev-job/v2"
 GPU_DOMAIN = "ra-gpu-request/v1"
+DECISION_DOMAIN = "ra-dev-decision/v1"
+DECISIONS = ("continue", "accept", "stop")
+DECISION_MAX_AGE = 25 * 3600  # the job waits 24 h (dev_job_decision.TIMEOUT); a stamp never outlives that
 GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
 TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
@@ -209,6 +217,43 @@ def check_retry(kept, job):
     if changed:
         raise Refused(f"the job record changed after it was queued ({', '.join(changed)}), so it isn't retried")
     return body
+
+
+# ---- owner decisions on a paused dev job (agent-dev decide -> the job runner) -----------------------------
+
+def sign_decision(key, req, kind, now, nonce=None):
+    """The signed decision for a paused job. Refused where queuing a job is (refuse_for "job"), and for anything
+    but {"job": <job id>, "choice": one of DECISIONS}."""
+    refuse_for(kind, "job", "deciding on a dev job")
+    jid, choice = req.get("job"), req.get("choice")
+    if not (isinstance(jid, str) and JOB_ID(jid)) or choice not in DECISIONS or req.keys() - {"job", "choice"}:
+        raise Refused(f"a decision is a job id and one of {', '.join(DECISIONS)}")
+    out = {"v": 1, "job": jid, "choice": choice, "iat": int(now), "nonce": nonce or secrets.token_hex(16)}
+    out["sig"] = mac(key, DECISION_DOMAIN, canonical(out))
+    return out
+
+
+def check_decision(key, req, now, seen):
+    """The runner's check of decision req["decision"] for paused job req["job"], which began waiting at
+    req["since"] (epoch s). -> (job id, choice, nonce). Refused for a bad or reused signature, another job's
+    decision, or one signed before the pause began or too long ago."""
+    stamp, jid, since = req.get("decision"), req.get("job"), req.get("since")
+    if not (isinstance(jid, str) and JOB_ID(jid)) or type(since) is not int:
+        raise Refused("the check needs the paused job's id and when it began waiting")
+    if not isinstance(stamp, dict) or stamp.keys() != {"v", "job", "choice", "iat", "nonce", "sig"}:
+        raise Refused("the decision has no root signature (not made with agent-dev decide)")
+    sig, body = stamp["sig"], {k: v for k, v in stamp.items() if k != "sig"}
+    if not (isinstance(sig, str) and HEX64(sig) and hmac.compare_digest(sig, mac(key, DECISION_DOMAIN, canonical(body)))):
+        raise Refused("the decision's signature doesn't match")
+    if stamp["v"] != 1 or stamp["job"] != jid or stamp["choice"] not in DECISIONS:
+        raise Refused("the decision is for another job")
+    if not (isinstance(stamp["nonce"], str) and NONCE(stamp["nonce"])) or type(stamp["iat"]) is not int:
+        raise Refused("the decision's stamp is malformed")
+    if stamp["iat"] < since - 60 or stamp["iat"] > now + 60 or stamp["iat"] <= now - DECISION_MAX_AGE:
+        raise Refused("the decision was signed before this pause began, or has expired")
+    if stamp["nonce"] in seen:
+        raise Refused("this decision was already used (a decision counts once)")
+    return jid, stamp["choice"], stamp["nonce"]
 
 
 # ---- GPU box power (ra-gpu -> Lambda) ------------------------------------------------------------------------
