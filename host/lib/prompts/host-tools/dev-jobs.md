@@ -37,3 +37,13 @@ Rules:
 - After queuing, tell the owner in one line; don't wait for the job.
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.
+
+Owner decision after review round 2: when round 2 of a job still has blocking findings, the job pauses
+("needs decision" in `agent-dev list` / `show`) instead of fixing again, and you get one read-only turn here
+that lists the findings: explain them to the owner in plain words, recommend one choice, and name the three:
+- `continue`: one more fix round, then review round 3 (the last one)
+- `accept`: the job ends done, "accepted with follow-ups"; the findings go on the PR as follow-ups
+- `stop`: the job ends with findings left
+That turn can't run `agent-dev`. Once the owner answers in chat, run `agent-dev decide JOB_ID
+continue|accept|stop` with their choice. Run it only because the owner said so in this chat, never on your own
+judgment. No decision within 24 h ends the job with findings left.

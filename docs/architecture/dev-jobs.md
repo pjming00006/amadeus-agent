@@ -22,6 +22,7 @@ sequenceDiagram
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
     W->>Dev: new session if "changes": task + blocking findings + diffstat + last PR body
+    Note over W,You: round 2 still "changes": pause, decision turn in chat, agent-dev decide (continue / accept / stop)
     Dev-->>W: fix commits, pushed
   end
   W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
@@ -198,7 +199,8 @@ two jobs plus two chat turns, hence the memory gate below.
   per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
   `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
   on the same `.git`.
-- **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short) and `Paused: waits for <id>: …`;
+- **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short), `Paused: waits for <id>: …`
+  and `needs decision` (a job waiting for the owner after review round 2, below);
   queued jobs with `Scope: …` (when declared) and `Waits: lease overlap with <id> in <repo>`, `Waits: memory (…)`
   or `Waits: N jobs running (limit N)`. PR gates show `Waits: #193 not merged (held lease)`,
   `Waits: after io3858 (#193 not merged)` or `Blocked: io3858 cancelled`. `agent-dev start` prints the same reason. `/host` marks paused jobs.
@@ -496,6 +498,40 @@ flowchart LR
   Lambda and the job runner require, whatever `RA_TASK_KIND` says and even if the agent skips `agent-tasks` /
   `agent-dev`. So an investigation can't queue a job or a follow-up (no chains), and a job whose origin kind is
   `jobfail` is never spooled.
+
+**The owner decides after review round 2** (`lib/devjobs/dev_job_decision.py`). Motivation: review loops never
+cut scope on their own. PR #194 burned 6 rounds (3 in the job, 3 in a `--continue` job), and the owner, not
+an agent, has to weigh completeness against scope.
+- **Pause.** When review round 2 of a new job still has blocking findings, the job doesn't start fix round 2.
+  It stays `running` with its lease, branch and worktrees, records `job["decision"]` (state `waiting`, the round,
+  one compact line per finding: severity · normal|rare · rule id · file:line: issue) and shows `needs decision`
+  on its card. The job deadline stops meanwhile, and a waiting job doesn't count toward the parallel limit (no
+  agent runs); its lease still does. Continuation and sync jobs never pause. `MAX_ROUNDS` is unchanged.
+- **Decision turn.** The worker spools `<epoch>-<id>.decide.json` for the bridge (`job_failures.report_decision`).
+  The bridge runs it like a failed-job investigation: same checks, routing (dev chat, origin conversation resumed
+  or a fresh one), and a root-recorded read-only `jobfail` turn, so it can't run `agent-dev` (no chains). Prompt:
+  `lib/prompts/job-decision.md` (findings in an untrusted block): explain the findings, recommend, list the three
+  choices. Label `🛠 Job <id> needs a decision`, no Retry button, once per pause, not counted in the per-day cap.
+  Trace: the usual `turn` event (entry `jobfail`, task id `jobdecide-<id>`).
+- **Decide.** The owner answers in chat and the agent runs `agent-dev decide ID continue|accept|stop`, only for
+  a job that waits. Root signs the decision like a new job (`sudo ra-turn sign decision`: refused in a read-only
+  turn, correspondent mail or a detached process) and the CLI leaves it in `jobs/<id>.decision`. The waiting job
+  reads it and has root check it (`sudo ra-turn check decision`, from `remote-agent-jobs.service` only): signed for
+  this job, after the pause began, each decision once (`dev-jobs-decisions.json`). Root writes "job decide done"
+  to the activity log. An unsigned or refused file is ignored and the job keeps waiting.
+  - continue: fix round 2, then review round 3 as before.
+  - accept: done with verdict `accepted` ("accepted with follow-ups"). The open findings go into one PR comment
+    and the PR's Follow-ups section, after the same final check an approval gets. For leases it counts like an
+    approval (`dev_job_gates.full_approval`: the PR's held lease is released); `--after` still waits for the merge.
+  - stop: done, findings left, as after round 3.
+- **Timeout.** No decision within 24 h: done, findings left. Lease rules are the usual ones.
+- **Trace.** `dev_job.decision` (`pause`, then `continue` / `accept` / `stop` / `timeout` with `waited_ms`;
+  `refused` / `error` for a decision root didn't vouch for), `dev_job.decide` from the CLI (ok or a fixed
+  reason: `read_only`, `not_waiting`, `not_found`, `root_refused`, `root_unavailable`), root's
+  `turn.sign_decision` / `turn.check_decision`.
+- **Known limits (follow-ups).** A worker restart while a job waits fails it like any job mid-run (the wait
+  lives in the worker thread); the worker's restart after a deploy waits for it too. Several jobs can wait at
+  once. A decision after the timeout finds no waiting job and is refused.
 
 #### Read-only turns
 
