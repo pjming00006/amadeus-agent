@@ -4,6 +4,7 @@ import pathlib
 import threading
 
 import host_config
+from chat import owner_notice
 from chat.telegram_format import notice
 from gateway import gateway_budget
 from tracing import tracing
@@ -38,8 +39,9 @@ def send(bridge, marker):
         if day in delivered:
             return
         trace_id = tracing.valid_trace_id(marker.get("trace_id")) or tracing.new_trace_id()
-        sent = bridge.tg.send(bridge.owner, notice("❌ Hosted requests paused", ("Model", alias), ("Date", day),
-                                                  ("Reason", "daily model budget reached")))
+        text = notice("❌ Hosted requests paused", ("Model", alias), ("Date", day),
+                      ("Reason", "daily model budget reached"))
+        sent = owner_notice.send_text(bridge.tg, owner_notice.Private(bridge.owner), text)
         tracing.write_action("bridge", "bridge.gateway_budget_notice", "ok" if sent else "error",
                              None if sent else "send_failed", trace_id, alias=alias)
         if sent:

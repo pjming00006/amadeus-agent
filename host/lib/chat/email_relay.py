@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 
+from chat import owner_notice
 from chat.telegram_format import notice
 from tracing import tracing
 from host_config import log  # noqa: F401  (same directory)
@@ -89,7 +90,7 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         send_result = not complete or complete(outcome, None if outcome == "ok" else "tool_exit")
         if result.get("ok") and body.get("keep_approval") and chat_id and body.get("message_id"):
             try:
-                tg.edit_buttons(chat_id, body["message_id"])
+                owner_notice.edit_buttons(tg, owner_notice.Origin(chat_id), body["message_id"])
             except Exception as e:  # noqa: BLE001
                 log(f"{key}: could not remove approval buttons ({e.__class__.__name__})")
         if not send_result:
@@ -112,7 +113,7 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
         try:
-            ids = tg.send(chat_id, text)
+            ids = owner_notice.send_text(tg, owner_notice.Origin(chat_id), text)
         except Exception:
             record("bridge.approval_notice", "error", "send_failed", via="bridge")
             raise
@@ -132,7 +133,7 @@ def run_sendas_status(tg, body, runner=subprocess.run):
     except Exception as e:  # noqa: BLE001
         text = f"❌ Couldn't read the sender setting\nReason: {e}"
     if chat_id:
-        tg.send(chat_id, text)
+        owner_notice.send_text(tg, owner_notice.Origin(chat_id), text)
 
 
 def run_drive_approval(tg, body, runner=subprocess.run):
@@ -168,7 +169,7 @@ def run_homeline_status(tg, body, runner=subprocess.run):
     except Exception as e:  # noqa: BLE001
         text = f"❌ Couldn't read {name}\nReason: {e}"
     if chat_id:
-        tg.send(chat_id, text)
+        owner_notice.send_text(tg, owner_notice.Origin(chat_id), text)
 
 
 def run_routes_approval(tg, body, runner=subprocess.run, *, complete=None):
@@ -208,7 +209,7 @@ def run_routes_status(tg, body, agents=None):
         text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)
     if body.get("chat_id"):
-        tg.send(body["chat_id"], text)
+        owner_notice.send_text(tg, owner_notice.Origin(body["chat_id"]), text)
 
 
 def run_profiles_status(tg, body):
@@ -224,7 +225,7 @@ def run_profiles_status(tg, body):
     except Failed:
         text = notice("⚠️ Profile catalog unavailable")
         outcome, reason = "error", "catalog_unreadable"
-    sent = tg.send(body["chat_id"], text)
+    sent = owner_notice.send_text(tg, owner_notice.Origin(body["chat_id"]), text)
     tracing.write_action("bridge", "route.profiles_status", outcome if sent else "error",
                          reason if sent else "send_failed", trace_id)
 
@@ -236,7 +237,8 @@ def run_task_list(tg, body):
     trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
     task_list = body["task_list"]
     catalog = task_list_catalog()
-    sent = tg.send(body["chat_id"], task_list_text(task_list["heading"], task_list["cards"], catalog))
+    text = task_list_text(task_list["heading"], task_list["cards"], catalog)
+    sent = owner_notice.send_text(tg, owner_notice.Origin(body["chat_id"]), text)
     tracing.write_action("bridge", "bridge.tasks_list", "ok" if sent else "error",
                          None if sent else "send_failed", trace_id, catalog_available=catalog is not None)
 
@@ -279,7 +281,7 @@ def relay(tg, body):
                 else notice("❌ Mail status unavailable")
         except (OSError, subprocess.TimeoutExpired):
             text = notice("❌ Mail status unavailable")
-        tg.send(body["chat_id"], text)
+        owner_notice.send_text(tg, owner_notice.Origin(body["chat_id"]), text)
     elif "email_approval" in body:
         run_email_approval(tg, body)
     elif "drive_approval" in body:

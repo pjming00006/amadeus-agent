@@ -3,6 +3,7 @@
 Pure file reads, no host code runs.
 """
 
+import ast
 import re
 import unittest
 
@@ -12,9 +13,48 @@ MAX_LIB_LINES = 800
 # Already over the limit when the check was added: capped at that size, so they can only shrink.
 # Drop the entry once the file is split below MAX_LIB_LINES.
 GRANDFATHERED = {"chat/telegram_bridge.py": 904}
+TELEGRAM_ADAPTERS = {
+    "owner_notice.py",
+    "telegram_api.py",
+    "telegram_bridge.py",
+    "telegram_files.py",
+    "telegram_format.py",
+    "telegram_reply.py",
+}
+BOT_API = re.compile(
+    r"api\.telegram\.org|"
+    r"""['"](?:sendMessage|sendDocument|sendPhoto|sendChatAction|editMessage\w+|"""
+    r"""getChat\w*|getMe|getFile|pinChatMessage|unpinChatMessage|deleteMessage|answerCallbackQuery)['"]"""
+)
+CLIENT_METHODS = {"send", "call", "edit", "edit_text", "edit_buttons", "upload", "download", "typing_while", "_message"}
 
 
 class RepoTidyTest(unittest.TestCase):
+    def test_host_telegram_calls_stay_in_the_adapter(self):
+        allowed = {LIB / "chat" / name for name in TELEGRAM_ADAPTERS}
+        for path in sorted((ROOT / "host").rglob("*")):
+            if path in allowed or not path.is_file() or path.suffix not in ("", ".py", ".sh", ".js", ".mjs", ".cjs"):
+                continue
+            source = path.read_text()
+            with self.subTest(file=path.relative_to(ROOT)):
+                self.assertNotRegex(source, BOT_API, "use chat.owner_notice for host chat delivery")
+                shebang = source.partition("\n")[0]
+                if path.suffix == ".py" or (shebang.startswith("#!") and "python" in shebang):
+                    imports = set()
+                    for node in ast.walk(ast.parse(source, filename=str(path))):
+                        if isinstance(node, (ast.Import, ast.ImportFrom)):
+                            imports.update(alias.name for alias in node.names)
+                        if isinstance(node, ast.ImportFrom) and node.module:
+                            imports.add(node.module)
+                        if isinstance(node, ast.Attribute):
+                            receiver = getattr(node.value, "id", None) or getattr(node.value, "attr", None)
+                            self.assertFalse(node.attr == "Telegram" or
+                                             (receiver in ("tg", "TG", "Telegram", "telegram_client")
+                                              and node.attr in CLIENT_METHODS),
+                                             f"line {node.lineno}: use chat.owner_notice for host chat delivery")
+                    self.assertFalse(any("telegram_api" in name.split(".") for name in imports),
+                                     "import chat.owner_notice instead of the Telegram client")
+
     def test_provider_settings_are_documented(self):
         example = (ROOT / "terraform/envs/prod/terraform.tfvars.example").read_text()
         scripts = sorted(ROOT.glob("host/providers/*/provider.sh")) + [LIB / "common.sh"]

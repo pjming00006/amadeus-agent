@@ -55,7 +55,7 @@ import signal
 import threading
 import time
 
-from chat import chat_delivery, dev_chat
+from chat import chat_delivery, dev_chat, owner_notice
 from devjobs import ci_results
 import host_config  # same directory
 from tracing import tracing
@@ -464,9 +464,10 @@ def show(tg, where, snap, state, running, trace_id, owner=None):
     if st.get("text") == shown and str(st.get("chat_id")) == str(chat_id):
         return "kept"
     how = None
-    if st.get("message_id") and str(st.get("chat_id")) == str(chat_id) and hasattr(tg, "edit"):
+    if st.get("message_id") and str(st.get("chat_id")) == str(chat_id):
         try:
-            how = "edited" if tg.edit(chat_id, st["message_id"], shown) else None
+            if owner_notice.edit_notice(tg, owner_notice.Origin(chat_id), st["message_id"], shown):
+                how = "edited"
         except Exception as e:  # noqa: BLE001
             log(f"pre-merge status edit: {e!r}")
     if how is None:

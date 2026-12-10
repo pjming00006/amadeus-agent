@@ -36,6 +36,7 @@ import accounts  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 import job_routes  # same directory
+from chat import owner_notice
 from chat import chat_selection
 import named_profiles
 import route_dispatch
@@ -44,7 +45,6 @@ from chat import chat_delivery, conversations, dev_chat, unattended_turn
 from chat.chat_reply import model_refusal
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
-from chat.telegram_api import private_group_failure
 from chat.telegram_format import notice
 
 SPOOL = pathlib.Path("/srv/agent/mail-turns")
@@ -84,13 +84,13 @@ def group():
 
 
 def private_group(tg, chat, owner):
-    return private_group_failure(tg, chat, owner) is None
+    return owner_notice.private_group_failure(tg, owner_notice.Origin(chat), owner) is None
 
 
 def route(tg, chat, owner):
     if not chat or str(chat) == str(owner):
         return owner, None
-    reason = private_group_failure(tg, chat, owner)
+    reason = owner_notice.private_group_failure(tg, owner_notice.Origin(chat), owner)
     return (owner, chat_delivery.Fallback(str(chat), reason)) if reason else (chat, None)
 
 

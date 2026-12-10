@@ -15,6 +15,7 @@ from dataclasses import replace
 import job_routes
 import named_profiles
 import route_dispatch
+from chat import owner_notice
 from chat import chat_idle, chat_selection, conversations
 from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
@@ -168,7 +169,8 @@ def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=
                     model=None, **options):
     """Run the provider turn while showing a typing indicator."""
     stop = threading.Event()
-    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
+    threading.Thread(target=owner_notice.typing_while, args=(tg, owner_notice.Origin(msg["chat_id"]), stop),
+                     daemon=True).start()
     try:
         extra = dict(options)
         if images:
@@ -202,7 +204,8 @@ def keep_for_stay(tb, tg, state, key, msg, turn, sw, text, brief, images, need, 
     if back:
         if stay_trace_id:
             msg["trace_id"] = stay_trace_id
-        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None and not images))
+        owner_notice.send_text(tg, owner_notice.Origin(msg["chat_id"]),
+                               conversations.stay_notice(back[1], rerun=text is not None and not images))
     return sel
 
 
@@ -303,7 +306,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         if not offer or offer != route.get("offer") or id_ != route.get("target"):
             record("refused", "nothing_waiting")
             if change is None:
-                tg.send(chat_id, notice("⚠️ Button out of date"))
+                owner_notice.send_text(tg, owner_notice.Origin(chat_id), notice("⚠️ Button out of date"))
             return "refused", "nothing_waiting"
         route = dict(route, remaining=list(route["remaining"]))
         trace_id = tracing.valid_trace_id(stalled.get("trace_id")) or trace_id
@@ -390,8 +393,9 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     record("ok")
     back_cmd = chat_selection.new_text(route.get("start") or old_profile, registry)
     moved = "Earlier context stays with its original login." if not same else None
-    tg.send(chat_id, notice("🔀 Switched profile", ("Profile", label), ("Reason", why or route["reason"]), moved,
-                            f"{back_cmd} switches back."))
+    text = notice("🔀 Switched profile", ("Profile", label), ("Reason", why or route["reason"]), moved,
+                  f"{back_cmd} switches back.")
+    owner_notice.send_text(tg, owner_notice.Origin(chat_id), text)
     images = stalled.get("images") or []
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": 1 if needs or images else 0}

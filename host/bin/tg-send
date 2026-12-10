@@ -27,12 +27,11 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import file_policy  # noqa: E402
 import host_config  # noqa: E402
+from chat import owner_notice  # noqa: E402
 from tracing import tracing  # noqa: E402
 
-MAX_BYTES = 50 * 1024 * 1024        # Bot API upload limit for bots
-MAX_PHOTO_BYTES = 10 * 1024 * 1024  # sendPhoto limit; bigger images go as documents
-MAX_CAPTION = 1024                  # Telegram's caption limit
-PHOTO_EXTENSIONS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+MAX_BYTES = owner_notice.MAX_BYTES
+MAX_CAPTION = owner_notice.MAX_CAPTION
 
 # The refusal list (executables, scripts, secrets by name and location) lives in lib/file_policy.py,
 # shared with ra-drive's uploads.
@@ -40,10 +39,7 @@ BLOCKED_EXTENSIONS = file_policy.BLOCKED_EXTENSIONS
 HOME = pathlib.Path.home()
 SECRET_PATHS = file_policy.secret_paths(HOME)
 Refused = file_policy.Refused  # policy refusal: exit 3, nothing sent
-
-
-class Failed(Exception):
-    """Setup, network or Telegram trouble: exit 1."""
+Failed = owner_notice.DeliveryError
 
 
 def check_name(path):
@@ -75,44 +71,6 @@ def read_file(path):
     return data
 
 
-def method_for(name, size):
-    """-> (Bot API method, form field, MIME type): photos for small common images, else documents."""
-    ext = os.path.splitext(name)[1].lower()
-    if ext in PHOTO_EXTENSIONS and size <= MAX_PHOTO_BYTES:
-        return "sendPhoto", "photo", PHOTO_EXTENSIONS[ext]
-    import mimetypes
-    return "sendDocument", "document", mimetypes.guess_type(name)[0] or "application/octet-stream"
-
-
-def owner_chat(cfg, environ=None):
-    """The owner's chat id: RA_CHAT_ID only if it's an allowlisted user (private chat id == user
-    id), else the first allowlisted user. Never anything else."""
-    environ = os.environ if environ is None else environ
-    users = host_config.chat_users(cfg)
-    if not users:
-        raise Failed("no Telegram owner configured (telegram_user_ids is empty)")
-    asked = str(environ.get("RA_CHAT_ID") or "")
-    return asked if asked in users else users[0]
-
-
-def load_config():
-    """(chat config, bot token) from SSM, as the chat bridge reads them."""
-    host_config.env_file_defaults()
-    try:
-        ssm = host_config.aws_client("ssm")
-        cfg = host_config.chat_config(ssm)
-        token = host_config.bot_token(cfg, ssm)
-    except Exception as e:  # noqa: BLE001
-        raise Failed(f"Telegram isn't set up or not reachable ({e.__class__.__name__}); "
-                     "is the wake bot deployed (make telegram-setup)?") from None
-    return cfg, token
-
-
-def telegram(token):
-    from chat.telegram_api import Telegram  # host/lib
-    return Telegram(token)
-
-
 def size_text(n):
     return f"{n / (1024 * 1024):.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
 
@@ -133,14 +91,10 @@ def send(path_arg, caption=None, environ=None, meta=None):
     path = pathlib.Path(os.path.expanduser(path_arg))
     real = check_name(path)
     data = read_file(real)
-    method, field, mime = method_for(path.name, len(data))
-    meta.update(bytes=len(data), kind="photo" if field == "photo" else "document")
-    cfg, token = load_config()
-    chat = owner_chat(cfg, environ)
-    r = telegram(token).upload(method, chat, field, path.name, data, mime, caption or None)
-    if not (r or {}).get("ok"):
-        raise Failed(f"Telegram refused it: {(r or {}).get('description') or 'no answer'}")
-    kind = "photo" if field == "photo" else "document"
+    host_config.env_file_defaults()
+    environ = os.environ if environ is None else environ
+    destination = owner_notice.Private(str(environ.get("RA_CHAT_ID") or ""))
+    kind = owner_notice.send_file(destination, path.name, data, caption=caption, meta=meta)
     return f"sent {path.name} ({size_text(len(data))}) to the owner's Telegram chat as a {kind}"
 
 

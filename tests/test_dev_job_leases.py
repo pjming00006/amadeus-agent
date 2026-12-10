@@ -380,7 +380,8 @@ class WorkerTest(JobsDirTest):
 
         self.finish = finish
         code = mock.Mock(side_effect=lambda: next(hashes, "same"))
-        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram", lambda: (tg, 42 if tg else None)), \
+        with mock.patch.object(dev_jobs, "spawn", spawn), \
+                mock.patch.object(dev_jobs, "notice_channel", lambda: (tg, 42 if tg else None)), \
                 mock.patch.object(dev_jobs, "code_hash", code), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
                 mock.patch("devjobs.dev_job_worker.turn_record.migrate_job", return_value=None), \

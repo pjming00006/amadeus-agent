@@ -36,6 +36,7 @@ import secrets
 import time
 
 import host_config
+from chat import owner_notice
 from chat.telegram_format import BUTTON as BUTTONS, notice, size
 from tracing import tracing
 
@@ -203,12 +204,12 @@ def show(tg, state, key, lock, save, chat_id, info, target, token, trace_id, thr
     action = "chat.context_nudge" if threshold is not None else "chat.idle_notice"
     meta = {"tokens": info["tokens"], "threshold": threshold} if threshold is not None else {}
     keyboard = buttons(token)
-    if mid and tg.edit_text(chat_id, mid, text, html=how, buttons=keyboard):
+    if mid and owner_notice.edit_text(tg, owner_notice.Origin(chat_id), mid, text, html=how, buttons=keyboard):
         if threshold is not None:  # /new can run while Telegram handles a worker's edit
             with lock:
                 current = tap_current(state.get(key) or {}, token, False)
             if not current:
-                tg.edit_buttons(chat_id, mid)
+                owner_notice.edit_buttons(tg, owner_notice.Origin(chat_id), mid)
         tracing.write_action("bridge", action, "ok", None, trace_id, mode="edit", **meta)
         return True
     if mid:
@@ -217,7 +218,7 @@ def show(tg, state, key, lock, save, chat_id, info, target, token, trace_id, thr
             if str(sent.get("token", sent.get("at"))) == token and sent.get("msg") == mid:
                 sent.pop("msg")
                 save(state)
-    ids = tg.send(chat_id, card(info), buttons=keyboard, silent=True)
+    ids = owner_notice.send_text(tg, owner_notice.Origin(chat_id), card(info), buttons=keyboard, silent=True)
     ok = ids is None or bool(ids)
     tracing.write_action("bridge", action, "ok" if ok else "error", "edit_failed" if mid else how,
                          trace_id, mode="send", **meta)
@@ -243,7 +244,7 @@ def nudge(tg, state, key, turn, save, chat_id, conv, trace_id):
         chat["context_nudge"] = threshold
         save(state)
     if stale:
-        tg.edit_buttons(chat_id, stale)
+        owner_notice.edit_buttons(tg, owner_notice.Origin(chat_id), stale)
     if not show(tg, state, key, turn.lock, save, chat_id, info, target, token, trace_id, threshold):
         with turn.lock:
             conv_state = chat if chat.get("conv_id") == conv else (chat.get("convs") or {}).get(conv)
