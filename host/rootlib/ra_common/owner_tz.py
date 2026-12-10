@@ -3,20 +3,25 @@ bot's var.timezone), the same source host/lib uses (host_config.owner_tz_name())
 resort, when the config can't be read (no region in /etc/remote-agent/env, no SSM access, no wake bot).
 
 name() asks SSM at most once per run (python3-boto3, imported lazily, the instance role only, short timeouts),
-then remembers the answer; cached() never asks (trace.py uses it for its day files: no SSM call per action
-event). Tests set the answer with remember().
+then remembers the answer. agentctl install publishes the zone alone for offline and sandboxed callers.
+cached() uses the remembered or installed zone without calling SSM.
 """
 
 import json
+from pathlib import Path
+import re
 import zoneinfo
 
-DEFAULT_TZ = "America/Los_Angeles"  # host_config.DEFAULT_TZ is the same (a test keeps them in step)
+DEFAULT_TZ = "America/Los_Angeles"
+INSTALLED_TZ = Path("/var/lib/remote-agent/timezone.json")
 ENV_FILE = "/etc/remote-agent/env"
 _known = {}  # {"name": the resolved zone name} once name() ran (or a test called remember())
 
 
 def valid(tz_name):
     try:
+        if not re.fullmatch(r"[A-Za-z0-9_+/-]+", tz_name):
+            return False
         zoneinfo.ZoneInfo(tz_name)
         return True
     except Exception:  # noqa: BLE001  (ValueError, ZoneInfoNotFoundError, TypeError for None)
@@ -41,8 +46,19 @@ def fetch(env_file=ENV_FILE):
     return cfg.get("timezone")
 
 
+def installed():
+    """The public zone snapshot written by agentctl install, or the fallback."""
+    try:
+        name = json.loads(INSTALLED_TZ.read_text())
+        if valid(name):
+            return name
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_TZ
+
+
 def remember(tz_name):
-    _known["name"] = tz_name if valid(tz_name) else DEFAULT_TZ
+    _known["name"] = tz_name if valid(tz_name) else installed()
     return _known["name"]
 
 
@@ -58,8 +74,8 @@ def name(env_file=ENV_FILE):
 
 
 def cached():
-    """name() if it already ran in this process, else DEFAULT_TZ (no lookup)."""
-    return _known.get("name") or DEFAULT_TZ
+    """name() if it already ran in this process, else the installed zone (no SSM lookup)."""
+    return _known.get("name") or installed()
 
 
 def zone(tz_name=None):

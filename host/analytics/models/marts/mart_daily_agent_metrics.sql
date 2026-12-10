@@ -1,4 +1,4 @@
--- One row per local (America/Los_Angeles) day with any event. Rates are NULL on a day with nothing
+-- One row per day in {{ var('owner_timezone') }} with any event. Rates are NULL on a day with nothing
 -- to divide by; for a longer window, re-divide the summed counts (lib/tracing/trace_analytics.py does).
 --   latency: wall time of each provider_chat call (turn), all entries and Telegram only
 --   tool numbers: every tool call that day, Remote Control sessions included

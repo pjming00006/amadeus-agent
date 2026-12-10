@@ -8,7 +8,7 @@ The owner's own Google Calendar (their account, not this host's bot account) is 
 - `free --from WHEN --to WHEN [--min 30] [--hours 8-20]`: free gaps on those days
 - `add --title TEXT --start WHEN --end WHEN [--location TEXT] [--description TEXT]` (a date-only `--start`
   makes an all-day event), `move EVENT_ID --start WHEN --end WHEN`, `delete EVENT_ID`
-WHEN is the owner's local time (America/Los_Angeles): `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, `today` or `tomorrow`;
+WHEN is the owner's local time: `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, `today` or `tomorrow`;
 never UTC, no `Z` or offset. Output is in local time too: use it as is.
 
 Changes always wait for the owner: `add`, `move` and `delete` print `NOT added yet: request <id> ...` (or moved /

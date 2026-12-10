@@ -122,7 +122,7 @@ host instructions core (both profiles) stays under its green budget, and
 #### Snapshots (for the nightly review)
 
 `/srv/agent/home/reports/context-budget/YYYY-MM-DD.json`, one per day (the owner's local date, from the chat
-config's `timezone` via `host_config.owner_tz_name()`, `America/Los_Angeles` by default); a second run the
+config's `timezone` via `host_config.owner_tz_name()`); a second run the
 same day overwrites it. Metadata only: names and sizes, never file contents.
 
 Top-level keys: `version`, `date`, `timezone`, `generated_at` (UTC), `budgets_version`, `growth_warn`,

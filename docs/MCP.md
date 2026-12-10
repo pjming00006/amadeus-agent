@@ -831,7 +831,7 @@ a small proxy on the owner's Mac, reached over Tailscale, so the site sees the o
   redirected to another host`). The Mac refuses the home's own addresses either way (below).
 - **Budget** (`home_line.py`, in the unit's state dir, kept across restarts; the agent can't write it): at
   most **2** automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
-  session) and **5** per day (America/Los_Angeles) for all sessions together. Tabs run side by side, so
+  session) and **5** per day in the owner's time zone for all sessions together. Tabs run side by side, so
   `decide()` reads, charges and saves the budget under one lock: concurrent sessions can't overspend the
   day or use one approval twice. Charged before the load. Over budget: the result says
   `needs approval`, and the owner gets `🏠 Open this page via the home line?` with Approve / Discard (1 hour);

@@ -1297,7 +1297,7 @@ class PeerBudget(Refused):
 
 
 # Per-correspondent state files: send counters and budget-notice marks live under distinct prefixes, so no
-# peer name (correspondents.NAME) can make one's file another's (e.g. peers "muse" and "notice-muse").
+# peer name (correspondents.NAME) can make one's file another's (e.g. peers "peer" and "notice-peer").
 PEER_SEND_STATE, PEER_NOTICE_STATE = "email-peer-send-", "email-peer-notice-"
 
 

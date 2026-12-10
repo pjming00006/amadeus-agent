@@ -33,12 +33,12 @@ import sys
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(RA_ROOT / "lib"))
+from host_config import owner_tz  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 PROJECT = RA_ROOT / "analytics"
 REQUIREMENTS = PROJECT / "requirements.txt"
 STAMP = ".ra-requirements.sha256"
-TZ = "America/Los_Angeles"
 SYSTEM_PYTHON = "/usr/bin/python3"
 REEXEC = "RA_ANALYTICS_REEXEC"
 MEMORY_LIMIT = "256MB"
@@ -169,7 +169,8 @@ def build(venv=None, *, select=None):
     if not installed(venv):
         return False, 0, NOT_INSTALLED
     warehouse_dir().mkdir(parents=True, exist_ok=True)
-    cmd = [str(venv / "bin/dbt"), "build", "--project-dir", str(PROJECT)]
+    cmd = [str(venv / "bin/dbt"), "build", "--project-dir", str(PROJECT),
+           "--vars", json.dumps({"owner_timezone": owner_tz.installed()})]
     if select:
         cmd += ["--select", select]
     with locked(warehouse_dir() / ".lock"):
@@ -183,11 +184,7 @@ def build(venv=None, *, select=None):
 # ---- metrics (needs duckdb: the venv's python) ---------------------------------------------------
 
 def today_local():
-    try:
-        import zoneinfo
-        return datetime.datetime.now(zoneinfo.ZoneInfo(TZ)).date()
-    except Exception:  # noqa: BLE001
-        return datetime.date.today()
+    return tracing.now().date()
 
 
 def connect():

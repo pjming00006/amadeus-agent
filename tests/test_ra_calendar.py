@@ -49,7 +49,7 @@ def at(day, hm):
 
 def g(day, hm):
     """An event time as Google sends it: RFC 3339 with the offset."""
-    return {"dateTime": at(day, hm).isoformat(), "timeZone": rc.TZ_NAME}
+    return {"dateTime": at(day, hm).isoformat(), "timeZone": TZ.key}
 
 
 class Resp(io.BytesIO):
@@ -262,6 +262,13 @@ class GateTest(unittest.TestCase):
 
 
 class TimeTest(unittest.TestCase):
+    def test_installation_zone_drives_api_time(self):
+        with mock.patch.object(rc.owner_tz, "installed", return_value="Asia/Tokyo"):
+            _, start = rc.parse_when("2027-01-05 09:30", "--start")
+            self.assertEqual(start.isoformat(), "2027-01-05T09:30:00+09:00")
+            got, all_day = rc.parse_gtime({"dateTime": "2027-01-05T00:30:00Z"})
+            self.assertEqual((got, all_day), (start, False))
+
     def test_local_input_only(self):
         self.assertEqual(rc.parse_when("2027-03-02 09:30", "--start"), ("time", at(datetime.date(2027, 3, 2), "09:30")))
         self.assertEqual(rc.parse_when("2027-03-02", "--start"), ("date", datetime.date(2027, 3, 2)))
@@ -282,7 +289,7 @@ class TimeTest(unittest.TestCase):
 class ReadTest(Base):
     def test_agenda_local_times_and_untrusted_block(self):
         out = self.ok("agenda", "--from", D, "--to", D1)
-        self.assertIn(f"(times {rc.TZ_NAME})", out)
+        self.assertIn(f"(times {TZ.key})", out)
         self.assertNotIn("UTC", out)
         self.assertIn("09:00-10:00  Dentist  @ 123 Main St  [id dentist01]", out)
         self.assertIn("all day      Holiday  (free)  [id holiday01]", out)
@@ -303,7 +310,7 @@ class ReadTest(Base):
         lo, hi = (datetime.datetime.fromisoformat(q[k][0]) for k in ("timeMin", "timeMax"))
         self.assertEqual((hi - lo).days, 7)
         self.assertEqual(lo.time(), datetime.time())
-        self.assertEqual(q["timeZone"], [rc.TZ_NAME])
+        self.assertEqual(q["timeZone"], [TZ.key])
         self.assertIn("0 event(s)", out)
 
     def test_show_find_and_calendars(self):
@@ -443,8 +450,8 @@ class AddTest(RequestBase):
         self.assertEqual(types[(method, url)], "application/json; charset=UTF-8")
         self.assertEqual((method, url), ("POST", rc.events_url("primary") + "?sendUpdates=none"))
         self.assertEqual(json.loads(data), {"summary": "Haircut",
-                                            "start": {"dateTime": f"{D}T11:00:00", "timeZone": rc.TZ_NAME},
-                                            "end": {"dateTime": f"{D}T11:30:00", "timeZone": rc.TZ_NAME}})
+                                            "start": {"dateTime": f"{D}T11:00:00", "timeZone": TZ.key},
+                                            "end": {"dateTime": f"{D}T11:30:00", "timeZone": TZ.key}})
         notice = [c["calendar_notice"]["text"] for c in self.bot.calls if "calendar_notice" in c][-1]
         self.assertTrue(notice.startswith(f"✅ Event added\nRequest: {rid}\nEvent: Haircut\nWhen: "), notice)
         self.assertIn("Link: https://www.google.com/calendar/event?eid=", notice)

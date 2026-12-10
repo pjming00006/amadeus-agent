@@ -35,7 +35,7 @@ buttons. It prints `NOT sent yet: draft <id> ... waiting for the owner's approva
   its `[RA-#123]` tag in the subject. Use `[NEW]` for a first message without an issue number.
   For other external mail, write it in the owner's name, as their assistant would, unless they say otherwise.
 - Pick who a draft is From with `--from bot|me` on `--propose`: `--from bot` (the bot's Gmail) when you
-  write as yourself, e.g. to Muse (the owner's external AI secretary) or anyone you talk to as the owner's
+  write as yourself, e.g. to a registered peer or anyone you talk to as the owner's
   assistant; `--from me` (the owner's own address, an alias they registered) only when the owner asked you to
   write in their name. Without `--from` the draft uses the owner's `/sendas` default
   (`sudo ra-email --sendas-status` shows it); you can't change that default. `--from` works only with

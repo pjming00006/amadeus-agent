@@ -81,6 +81,7 @@ class MemoryBackup(unittest.TestCase):
         )
         common = bundle / "rootlib/ra_common"
         common.mkdir(parents=True)
+        shutil.copyfile(ROOTLIB / "ra_common/owner_tz.py", common / "owner_tz.py")
         source = (ROOTLIB / "ra_common/instance_switches.py").read_text()
         self.policy = self.home / "instance.json"
         (common / "instance_switches.py").write_text(

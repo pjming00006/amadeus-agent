@@ -5,7 +5,7 @@ Every request (a Telegram chat turn, a scheduled task run, a dev job) gets a tra
 The bridge / dev-job runner export it to provider_chat as RA_TRACE_ID, so whatever the agent runs
 inherits it; sudoers keeps it for the root ra-* tools (env_keep), which write their own action events.
 
-Files (one JSON object per line, file name = the America/Los_Angeles date):
+Files (one JSON object per line, file name = the owner's local date):
   /srv/agent/traces/turns/YYYY-MM-DD.jsonl    written as the agent user (this module): turn events,
                                               tg-send's action events. The agent could edit these.
   /srv/agent/traces/actions/YYYY-MM-DD.jsonl  written by root only (ra-email, ra-mail, ra-drive, ra-repo, ra-app carry
@@ -36,14 +36,15 @@ import secrets
 import stat
 import sys
 import time
+import zoneinfo
 
 if __name__ == "__main__":
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # python3 -I leaves it out
+from host_config import owner_tz  # noqa: E402
 from trace_id import valid_trace_id  # noqa: E402
 
 V = 1
 BASE = pathlib.Path("/srv/agent/traces")
-TZ = "America/Los_Angeles"
 KEEP_DAYS = 90
 DAY_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})\.jsonl")
 OUTCOMES = ("ok", "error", "limited", "aborted")
@@ -67,11 +68,10 @@ def base_dir():
 
 
 def now():
-    """Local time in TZ (with its offset); the system's local time if the zone data is missing."""
+    """Local time in the installed owner zone, with its offset."""
     try:
-        import zoneinfo
-        return datetime.datetime.now(zoneinfo.ZoneInfo(TZ))
-    except Exception:  # noqa: BLE001
+        return datetime.datetime.now(zoneinfo.ZoneInfo(owner_tz.installed()))
+    except zoneinfo.ZoneInfoNotFoundError:
         return datetime.datetime.now().astimezone()
 
 

@@ -8,7 +8,7 @@ next to `ra-email`:
 
 - `sudo ra-mail list [--all] [--limit N]`: new forwards (ID, date and time in your zone, e.g. `20:17 PST`,
   subject, original sender, marked unverified). Your zone is the chat config's `timezone` (the wake bot's
-  `timezone` variable), America/Los_Angeles only when that can't be read.
+  `timezone` variable), the installed zone when the chat config can't be read.
 - `sudo ra-mail show ID [--attachments] [--mark-read]`: your note, then the forwarded email as plain text
   (HTML converted) inside an "UNTRUSTED FORWARDED EMAIL" banner, then its attachments; `--attachments` saves
   them to `~agent/mail/ID/` (written as user `agent`, never as root).

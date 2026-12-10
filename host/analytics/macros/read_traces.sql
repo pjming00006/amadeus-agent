@@ -37,9 +37,9 @@
   {{ return({'v': 'INTEGER', 'ts': 'VARCHAR', 'trace_id': 'VARCHAR', 'type': 'VARCHAR'}) }}
 {% endmacro %}
 
-{# ts is local America/Los_Angeles time with its offset: the instant, and the local day (= the file's date). #}
+{# ts includes its offset. Convert the instant to the installation's reporting day. #}
 {% macro event_at(col='ts') %}try_cast({{ col }} as timestamptz){% endmacro %}
-{% macro event_date(col='ts') %}try_cast(left({{ col }}, 10) as date){% endmacro %}
+{% macro event_date(col='ts') %}cast(timezone('{{ var("owner_timezone") }}', {{ event_at(col) }}) as date){% endmacro %}
 
 {# a / b as a double, NULL when there is nothing to divide by. #}
 {% macro safe_ratio(a, b) %}case when coalesce({{ b }}, 0) = 0 then null else ({{ a }})::double / ({{ b }}) end{% endmacro %}

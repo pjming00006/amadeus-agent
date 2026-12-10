@@ -18,7 +18,7 @@ sudo ra-calendar --list-pending | --discard ID   sudo ra-calendar --setup (you, 
 sudo ra-calendar --history [N] | --status ID     what became of change requests (done, discarded, expired...)
 ```
 
-WHEN is local time (`America/Los_Angeles`): `YYYY-MM-DD HH:MM`, `YYYY-MM-DD` (a whole day; `add` with a date
+Use the owner's local time for WHEN: `YYYY-MM-DD HH:MM`, `YYYY-MM-DD` (a whole day; `add` with a date
 makes an all-day event) or `today` / `tomorrow`. Output shows local times only, never UTC. `--calendar` takes an
 ID from `calendars` (default: `primary`).
 

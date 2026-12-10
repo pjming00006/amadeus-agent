@@ -123,6 +123,7 @@ class FirstRouteTest(JobHarness):
         ]
 
         def start(_, __, session, extra, root):
+            self.assertIn("agent-name-example.md", extra["RA_INSTRUCTIONS"])
             stream = "\n".join([*base_events, '{"type":"turn.completed"}'])
             parsed = subprocess.run(["bash", "-c", script], input=stream, capture_output=True, text=True,
                                     env={**os.environ, "RA_CLI_GUARD": extra["RA_CLI_GUARD"]},
@@ -132,8 +133,9 @@ class FirstRouteTest(JobHarness):
             return proc
 
         trace_dir = self.tmp / "traces"
+        (self.tmp / "MEMORY.md").write_text("- [Agent name](agent-name-example.md) — Example\n")
         with mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=start), \
-                mock.patch.dict(os.environ, {"RA_TRACES": str(trace_dir)}):
+                mock.patch.dict(os.environ, {"RA_TRACES": str(trace_dir), "RA_MEMORY_DIR": str(self.tmp)}):
             runner.agent_turn(None, "Change", self.tmp, "rules")
             runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
             base_events.insert(1, '{"type":"item.completed","item":{"type":"error",'
@@ -153,7 +155,7 @@ class FirstRouteTest(JobHarness):
                "trace_id": "t_0123456789abcdef"}
         runner = dev_jobs.Runner(job, None, None)
         self.addCleanup(runner.logf.close)
-        runner.base_dev_rules = "rules"
+        runner.dev_rules = "rules"
         proc = mock.Mock(returncode=0)
         proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
         catalog = {profile.id: profile}
@@ -188,7 +190,7 @@ class FirstRouteTest(JobHarness):
                "trace_id": "t_0123456789abcdef"}
         runner = dev_jobs.Runner(job, None, None)
         self.addCleanup(runner.logf.close)
-        runner.base_dev_rules = "rules"
+        runner.dev_rules = "rules"
         proc = mock.Mock(returncode=0)
         proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
         with mock.patch.dict(os.environ, {"RA_READONLY": "1"}), \
@@ -231,7 +233,7 @@ class FirstRouteTest(JobHarness):
                        "route_remaining": ["codex-alt"], "task": "Change", "repo": "r"}
                 runner = dev_jobs.Runner(job, None, None)
                 self.addCleanup(runner.logf.close)
-                runner.base_dev_rules = "rules"
+                runner.dev_rules = "rules"
                 failure = {"error": "quota", "limited": True}
                 if safe:
                     failure["safe_retry"] = "quota"
