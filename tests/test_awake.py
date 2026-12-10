@@ -159,7 +159,7 @@ class MigratedSourcesTest(TempDir):
         stop = threading.Event()
         real_sync = awake_holds.sync
         with mock.patch.object(dev_job_worker, "_dj", lambda: dj), \
-                mock.patch.object(awake_holds, "sync", lambda s, w: real_sync(s, w, d=self.holds)):
+                mock.patch.object(awake_holds, "sync", lambda s, w, **kw: real_sync(s, w, d=self.holds, **kw)):
             t = threading.Thread(target=dev_job_worker.keep_awake, args=(stop,), daemon=True)
             t.start()
             self.wait_for(lambda: [h["key"] for h in awake.holds(self.holds)] == ["abc123"])

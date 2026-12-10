@@ -100,8 +100,10 @@ def spawn(job, tg, default_chat):
 
 
 def keep_awake(stop=None):
-    """One keep-awake hold per running job (source "devjob", key = job id, from the jobs/active markers), refreshed
-    every awake_holds.EVERY s or when AWAKE is set; agentctl idle-check counts them. A thread of main()."""
+    """One keep-awake hold per running job (source "devjob", key = job id, from the jobs/active markers), and one
+    per pending lease auto-release a queued job waits for (source "dev-jobs", key = the PR, until the release time
+    plus a few minutes: dev_job_gates.awake_wanted), refreshed every awake_holds.EVERY s or when AWAKE is set;
+    agentctl idle-check counts them. A thread of main()."""
     dj = _dj()
     while not (stop and stop.is_set()):
         AWAKE.clear()
@@ -109,7 +111,39 @@ def keep_awake(stop=None):
             awake_holds.sync("devjob", {jid: "dev job running" for jid in dj.active_ids()})
         except Exception as e:  # noqa: BLE001 (never end the thread: the next pass retries)
             dj.log(f"keep-awake holds: {e!r}")
+        try:
+            reasons, until = dj.dev_job_gates.awake_wanted(dj.list_jobs(), dj.leases.auto_release_minutes())
+            awake_holds.sync(dj.dev_job_gates.AWAKE_SOURCE, reasons, until=until)
+        except Exception as e:  # noqa: BLE001
+            dj.log(f"keep-awake holds for lease auto-release: {e!r}")
         AWAKE.wait(awake_holds.EVERY)
+
+
+def auto_release(jobs):
+    """Release held leases nobody decided on within agent_settings.dev_jobs_auto_release_minutes (main() holds
+    job_claim_lock). -> [(job, minutes)] to announce once the lock is let go."""
+    dj = _dj()
+    minutes = dj.leases.auto_release_minutes()
+    try:
+        released = dj.dev_job_gates.auto_release(jobs, minutes)
+    except (OSError, ValueError) as e:
+        dj.log(f"lease auto-release: {e!r}")
+        dj.tracing.write_action("dev_job", "dev_job.release", "error", "state_write_failed", dj.tracing.new_trace_id(),
+                                kind="lease", actor="auto")
+        return []
+    return [(job, minutes) for job in released]
+
+
+def announce(released, tg, default_chat):
+    dj = _dj()
+    for job, minutes in released:
+        def send(text, job=job):
+            tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, text, default_chat, job["id"],
+                                    trace_id=job.get("trace_id"))
+        dj.log(f"job {job['id']}: lease of PR #{job['pr_number']} auto-released after {minutes} min")
+        dj.dev_job_gates.announce_auto_release(job, minutes, send)
+    if released:
+        AWAKE.set()  # drop the keep-awake hold now
 
 
 def recover_jobs(jobs, tg, default_chat):
@@ -181,11 +215,14 @@ def main():
         mem_mb = dj.leases.mem_available_mb() if settled else None
         with dj.leases.LOCK, job_claim_lock():
             jobs = dj.list_jobs(rejected=rejected)
+            released = auto_release(jobs)
             start, _ = dj.startable(jobs, mem_mb) if not restart else ([], {})
             job = start[0] if start else None
-            if job and not dj.root_checked(job, tg, default_chat, True):
-                continue
-            claimed = job and dj.claim(job, locked=True)
+            refused = job and not dj.root_checked(job, tg, default_chat, True)
+            claimed = job and not refused and dj.claim(job, locked=True)
+        announce(released, tg, default_chat)  # after the lock: a chat send mustn't hold up the queue
+        if refused:
+            continue
         if claimed:
             threads[job["id"]] = dj.spawn(job, tg, default_chat)
             AWAKE.set()

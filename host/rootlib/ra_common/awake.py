@@ -210,12 +210,14 @@ def release(source, key, *, d=None):
         return False
 
 
-def sync(source, wanted, ttl, *, now=None, d=None):
-    """Make `source`'s holds exactly `wanted` ({key: reason}), each until now + ttl seconds.
-    -> (keys added, keys released)."""
+def sync(source, wanted, ttl, *, until=None, now=None, d=None):
+    """Make `source`'s holds exactly `wanted` ({key: reason}), each until now + ttl seconds, or until[key] (epoch
+    seconds) for a key that has a fixed end. -> (keys added, keys released)."""
     d = d or HOLDS_DIR
     now = int(time.time()) if now is None else now
-    added = [key for key, reason in sorted(wanted.items()) if register(source, key, reason, now + ttl, now=now, d=d)]
+    until = until or {}
+    added = [key for key, reason in sorted(wanted.items())
+             if register(source, key, reason, until.get(key, now + ttl), now=now, d=d)]
     released = [h["key"] for h in holds(d) if h["source"] == source and h["key"] not in wanted
                 and release(source, h["key"], d=d)]
     return added, released

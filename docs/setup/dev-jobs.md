@@ -148,6 +148,16 @@ continuation ID. Use `/stopjob ID` or `agent-dev cancel ID` to cancel the contin
 the holder's PR closes unmerged or you release its lease. You can waive the continuation's dependency with
 **Release** under `/job ID`.
 
+**Auto-release.** If you don't decide on an unresolved PR (Release, a continuation or Sync, merge, close)
+within `dev_jobs_auto_release_minutes` (default `120`, `0` = never) after its hold began, the worker releases
+its lease as if you had tapped **Release**, also on its first pass after the host was off past that time. You
+get one line where the result notice went: the job, the PR, that overlapping jobs may start now and that the PR
+may need a Sync later. `--after` dependencies on that PR still wait for its merge. While a release is pending
+and a queued job waits for that lease, the host stays awake until a few minutes past the release time (a
+`dev-jobs` keep-awake hold in `/host`). `agent-dev start --keep-hold` opts a job out: its PR's lease waits for
+you as before, with no keep-awake hold. Continuations keep the earlier job's choice (`--no-keep-hold` turns it
+off). `/job ID` and `agent-dev show ID` show `Keep hold` and when a held lease is auto-released.
+
 **Wait for another job.** Add `--after io3858` to `agent-dev start`. Repeat it for each prerequisite job.
 The new job waits until each PR merges, even if the review is already approved. `/jobs` and `agent-dev show ID`
 tell you why it is waiting. If a prerequisite is cancelled or its PR closes without merging, the job shows
@@ -155,7 +165,8 @@ tell you why it is waiting. If a prerequisite is cancelled or its PR closes with
 waive the dependencies.
 
 Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
-job at a time, as before) and `dev_jobs_min_free_mb` (default `1200`). The 1.2 GB default isn't measured yet on
+job at a time, as before), `dev_jobs_min_free_mb` (default `1200`) and `dev_jobs_auto_release_minutes` (default
+`120`, `0` = never; see "Auto-release" above). The 1.2 GB default isn't measured yet on
 the host: two jobs plus two chat turns is the worst case on a t4g.medium. Jobs run at lower CPU priority than
 chat, and `agentctl install` adds a 2 GB swapfile on top of the 4 GB RAM for peaks.
 A deploy doesn't interrupt running jobs: the worker restarts once none runs

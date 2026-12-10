@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-dev: hand a code change to a background dev job (lib/devjobs/dev_jobs.py).
 
-  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--title TEXT] [--profile NAME_OR_ID]
+  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT] [--title TEXT] [...]
   agent-dev list
   agent-dev show ID
@@ -26,6 +26,10 @@ timed out: the job works on that branch and PR and starts with a review of the b
 defaults to the task of the earlier job on that PR/branch (required when there's none).
 
 --after JOB_ID (repeatable) waits for each named job's PR to merge.
+
+--keep-hold: if the job ends unresolved, its PR's lease is never auto-released (agent_settings
+dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approval or the owner's Release.
+A continuation of the PR keeps the earlier job's choice unless it passes --keep-hold or --no-keep-hold.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
@@ -82,7 +86,7 @@ def cmd_start(a):
         job_routes.record(None, "error", "rules_unreadable", tool="agent-dev")
         refuse_start("rules_unreadable", f"the routing rules can't be read ({e}); nothing queued")
     sel, *remaining = candidates
-    task, title, cont = (a.task or "").strip(), (a.title or "").strip(), None
+    task, title, cont, keep_hold = (a.task or "").strip(), (a.title or "").strip(), None, a.keep_hold
     if a.continue_ref:
         try:
             cont = dj.parse_continue_ref(a.continue_ref)
@@ -94,6 +98,8 @@ def cmd_start(a):
             if cont.get("pr") and earlier.get("branch"):
                 cont["branch"] = earlier["branch"]
             task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
+            if keep_hold is None:
+                keep_hold = earlier.get("keep_hold")
         if not task:
             refuse_start("missing_task", f"no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
     elif not task:
@@ -105,7 +111,7 @@ def cmd_start(a):
     if scope and leases.WHOLE_REPO in scope:
         scope = [leases.WHOLE_REPO]
     job = dj.new_job(a.repo, task, title, sel.agent, sel.account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
-                     continues=cont, scope=scope, after=after,  # signed with the rest of the record
+                     continues=cont, scope=scope, after=after, keep_hold=bool(keep_hold),  # signed with the rest
                      profile_id=pin, route_id=sel.candidate.id, route_mode=sel.mode,
                      route_remaining=[candidate.candidate.id for candidate in remaining])
     job_id = job["id"]
@@ -141,6 +147,8 @@ def main():
                    help="files the job expects to change (repeatable; default: held lease or whole repo)")
     s.add_argument("--after", action="append", metavar="JOB_ID",
                    help="wait for this job's PR to merge (repeatable)")
+    s.add_argument("--keep-hold", action=argparse.BooleanOptionalAction, default=None,
+                   help="never auto-release this PR's held lease (default: off; a continuation inherits it)")
     s.add_argument("--title", help="short PR title")
     s.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
     s.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)

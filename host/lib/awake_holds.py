@@ -12,13 +12,14 @@ TTL = 15 * 60  # a hold lasts this long after its last refresh, so a crashed wri
 EVERY = 60     # how often the services refresh their holds (idle-check runs every 5 min)
 
 
-def sync(source, wanted, ttl=TTL, d=None):
+def sync(source, wanted, ttl=TTL, d=None, until=None):
     """Make `source`'s holds exactly `wanted` ({key: reason}). Keys that aren't valid hold names are skipped.
-    -> True when the holds were written."""
+    until: {key: epoch seconds} for holds with a fixed end instead of now + ttl. -> True when the holds were
+    written."""
     awake = host_config.awake()
     keys = {k: v for k, v in wanted.items() if isinstance(k, str) and awake.NAME.fullmatch(k)}
     try:
-        added, released = awake.sync(source, keys, ttl, d=d)
+        added, released = awake.sync(source, keys, ttl, until=until, d=d)
     except (OSError, ValueError) as e:
         host_config.log(f"keep-awake hold {source}: {e!r}")
         tracing.write_action("awake", "awake.sync", "error", "write_failed", tracing.new_trace_id(), source=source)
