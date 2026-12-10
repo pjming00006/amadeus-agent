@@ -11,6 +11,8 @@ and permissions; the schedules themselves are runtime data created by the bot.
   end, created, modified, task), list / get / create / update / delete, and the errors `NotFound` and `Rejected`.
   `eventbridge_schedules.py` is the only adapter. It owns the Scheduler client, the group, role, target and retry
   policy, and `ActionAfterCompletion`.
+- **Destination:** a task delivers to a platform plus an opaque chat id, and chat lookups go through the port
+  `chats.py`. [Task destinations](chat-channels.md#task-destinations)
 - **Schedule format:** `at(…)`, `cron(…)` and `rate(…)` are the project's own format, so another scheduler's adapter
   would have to accept them.
 - **Profile:** `--profile NAME_OR_ID` pins a task or follow-up. With no pin, the bridge follows the
@@ -237,13 +239,13 @@ flowchart LR
 - **Migrated group, before any run.** When a group becomes a supergroup Telegram posts a service message
   (`migrate_to_chat_id` in the old group, `migrate_from_chat_id` in the new one; whether a bot's webhook gets
   both is unverified). The Lambda (`handler.handle_telegram` -> `tasks.chat_migrated`) checks it with Telegram
-  (`tasks.migrated_to`, below), which must name the same new id for the old one, then moves every live task of the
+  (`telegram_chats.migrated_to`, below), which must name the same new id for the old one, then moves every live task of the
   old id there (`move_chat_tasks`), one `move_chat done` activity event each (actor `system`). Not confirmed: one
   `move_chat refused` event per task on the old id (reason `not confirmed`), nothing moves. No Confirm: Telegram itself says it's the same group, as
   on delivery. If that service message never reached this code (the 2026-12-03/04 migrations happened before
   `chat_migrated` was deployed on 2026-12-04), the first refused delivery to the old id moves all of that group's
   tasks at once (above); until 2026-12-05 it moved only the reporting task.
-- **How a migration is detected.** `tasks.migrated_to`: `migrate_to_chat_id` on a `getChat` refusal, or, when
+- **How a migration is detected.** `telegram_chats.migrated_to`: `migrate_to_chat_id` on a `getChat` refusal, or, when
   `getChat` still answers for a basic group (type `group`), on a `getChatMember` refusal for the owner. The only
   shape seen live (2026-12-04, the dev chat, #131) is the `getChatMember` one; whether `getChat` refuses an old
   group is unverified. `chats`, `chat_migrated` and `chat_gone_request` all use it.
@@ -277,7 +279,7 @@ The owner may use several groups (each only the owner and the bot) besides the p
 - **Which chats exist.** `agent-tasks chats` (read-only, also in read-only turns) asks the Lambda
   (`tasks.chats_request`): the owner's private chat, every chat a task delivers to, and the groups the host has seen
   (the bridge's state and the title cache, sent as `known`; listed only when `getChat` still answers), each with its
-  title and task count. Every group gets one `getChat` per call (`chat_state`): `reachable` is true only when
+  title and task count. Every group gets one `getChat` per call (`chats.state`): `reachable` is true only when
   Telegram answers with the chat (false on a refusal, null when Telegram couldn't be reached); the title comes from
   that answer, else from the tasks' kept title. A group that became a supergroup (`migrated_to` above; its old id is
   never `reachable`) is one entry under the new id: the old id under `was`, the old id's tasks counted and
