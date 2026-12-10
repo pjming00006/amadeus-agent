@@ -77,7 +77,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [Apps with secrets (ra-app)](docs/setup/ra-app.md#apps-with-secrets-ra-app)
     - [Repo trust tiers](docs/setup/ra-app.md#repo-trust-tiers)
     - [Add a new app](docs/setup/ra-app.md#add-a-new-app)
-    - [exampleApp](docs/setup/ra-app.md#exampleapp)
+    - [Bookkeeping example](docs/setup/ra-app.md#bookkeeping-example)
   - [Activity log](docs/setup/activity-log.md#activity-log)
   - [Reading traces](docs/setup/traces.md#reading-traces)
     - [Metrics with DuckDB + dbt](docs/setup/traces.md#metrics-with-duckdb--dbt)

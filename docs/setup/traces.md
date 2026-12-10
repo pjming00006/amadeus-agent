@@ -14,9 +14,10 @@ rule: [docs/ARCHITECTURE.md, "Tracing"](../architecture/tracing.md#tracing).
 From `make shell` (or ask the agent, which can read the trace directories):
 
 ```bash
+today=$(TZ="$(jq -r . /var/lib/remote-agent/timezone.json)" date +%F)
 # today's turns: entry, agent, outcome, cost
 jq -c '{ts, entry, provider, outcome, total_cost_usd, out: .usage.output_tokens}' \
-  /srv/agent/traces/turns/$(TZ=America/Los_Angeles date +%F).jsonl
+  "/srv/agent/traces/turns/$today.jsonl"
 # everything one request did (turns + root actions), by trace id
 grep -h '"trace_id":"t_0123456789abcdef"' /srv/agent/traces/*/*.jsonl | jq -c '{ts, type, action, outcome}'
 # refused or failed root actions this week
@@ -27,7 +28,7 @@ jq -c 'select(.trace_id == "t_0123456789abcdef") | {ts, session_id, tool_name, p
 # today's slowest and failing shell programs
 jq -s -c 'map(select(.kind == "shell")) | group_by(.meta.program) | map({program: .[0].meta.program,
   calls: length, errors: map(select(.outcome == "error")) | length, max_ms: (map(.duration_ms // 0) | max)})
-  | sort_by(-.max_ms)' /srv/agent/traces/tools/$(TZ=America/Los_Angeles date +%F).jsonl
+  | sort_by(-.max_ms)' "/srv/agent/traces/tools/$today.jsonl"
 ```
 
 ### Metrics with DuckDB + dbt

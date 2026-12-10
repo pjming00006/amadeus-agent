@@ -303,7 +303,8 @@ provider_serve() {
   local_write_config || return 1
   local window_args; mapfile -t window_args < <(local_context_args "$alias")
   cd "$(workdir)" || return
-  RA_GATEWAY_API_KEY=$(local_client api_key) codex -c "model_provider=\"$LOCAL_PROVIDER_ID\"" "${window_args[@]}" -m "$alias"
+  RA_GATEWAY_API_KEY=$(local_client api_key) codex_interactive "$LOCAL_AGENT" \
+    -c "model_provider=\"$LOCAL_PROVIDER_ID\"" "${window_args[@]}" -m "$alias"
 }
 
 # Images: attached with --image like codex's, advertised unless the alias's model is text-only (the client

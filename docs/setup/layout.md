@@ -49,7 +49,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
   bin/ra-calendar       lets the agent read your Google Calendar; event changes need your Telegram tap (sudo rule)
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
-  apps/<app>.json       ra-app manifests (first: exampleApp)
+  apps/<app>.json       ra-app manifests
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
   bin/ra-github         lets the agent read PR status (state, conflicts, checks, what failed, CI logs, reviews) and issues of the repos you gave it; read-only,
                         root holds the GitHub credential (sudo rule)

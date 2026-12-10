@@ -35,8 +35,14 @@ HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 ENV_FILE = pathlib.Path("/etc/remote-agent/env")
 DEFAULT_PROVIDER = "claude"  # only when config.json is missing or has no provider
 DEFAULT_NAME = "remote-agent"  # RA_NAME when the environment has none
-DEFAULT_TZ = "America/Los_Angeles"  # only when the chat config is unreadable (= ra_common.owner_tz.DEFAULT_TZ)
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The laptop-browser MCP package copies this module for write_json only.
+_ROOTLIB = RA_ROOT / "rootlib"
+if _ROOTLIB.is_dir():
+    if str(_ROOTLIB) not in sys.path:
+        sys.path.insert(0, str(_ROOTLIB))
+    from ra_common import owner_tz
+    from ra_common.owner_tz import DEFAULT_TZ as DEFAULT_TZ
 # One Terraform provider cache for every init on the host (the Makefile defaults to the same path): providers
 # are symlinked into .terraform instead of copied (~740 MB per AWS provider per root module, per worktree).
 TF_PLUGIN_CACHE = pathlib.Path.home() / ".cache/remote-agent/terraform-plugins"
@@ -102,10 +108,7 @@ def load(path=None):
 
 
 def instance_policy():
-    """The shared policy loader. Import lazily for tools shipped outside the host bundle."""
-    rootlib = str(RA_ROOT / "rootlib")
-    if rootlib not in sys.path:
-        sys.path.insert(0, rootlib)
+    """The shared policy loader."""
     from ra_common import instance_switches
 
     return instance_switches
@@ -114,7 +117,6 @@ def instance_policy():
 def awake():
     """ra_common.awake (host/rootlib): keep-awake holds and the idle settings, the same code root's idle-check
     runs. Import lazily, like instance_policy()."""
-    instance_policy()  # puts host/rootlib on sys.path
     from ra_common import awake as module
 
     return module
@@ -307,11 +309,14 @@ def chat_users(cfg):
 
 def owner_tz_name(cfg=None):
     """The owner's IANA time zone: the chat config's "timezone" (read from SSM when cfg is None), else
-    DEFAULT_TZ (no SSM access, wake bot not deployed). Never raises."""
+    the installed zone. Never raises."""
     try:
-        return (cfg if cfg is not None else chat_config()).get("timezone") or DEFAULT_TZ
+        name = (cfg if cfg is not None else chat_config()).get("timezone")
+        if owner_tz.valid(name):
+            return name
     except Exception:  # noqa: BLE001
-        return DEFAULT_TZ
+        pass
+    return owner_tz.installed()
 
 
 def zone(tz_name):
@@ -348,6 +353,23 @@ def main(argv=None):
     """`host_config.py fallback-providers CONFIG ROOT MAIN`: agentctl's fallback_providers, one
     name per line; unknown providers are reported on stderr."""
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["install-owner-timezone"]:
+        from ra_common import trace
+
+        env_file_defaults()
+        name = owner_tz_name()
+        path = owner_tz.INSTALLED_TZ
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.chmod(0o755)
+            write_json(path, name, mode=0o644, unique_temp=True)
+        except OSError as exc:
+            trace.trace_write("agentctl", 1, action="timezone.install", reason="write_failed")
+            print(f"agentctl: could not install the owner time zone ({exc})", file=sys.stderr)
+            return 1
+        trace.trace_write("agentctl", action="timezone.install")
+        print(name)
+        return 0
     if argv in (["instance-switches"], ["channel-policy"], ["apply-vault-policy"]) or (
         len(argv) == 2 and (argv[0] in ("mcp-start", "repo-policy")
                             or (argv[0] == "channel-start" and argv[1] in ("telegram", "slack")))

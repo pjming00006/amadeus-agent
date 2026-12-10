@@ -24,10 +24,12 @@ that you merge. GitHub's free plan has no branch protection for private repos, s
 (`host/lib/git-hooks/pre-push`) refuses those pushes in each clone. `agentctl clone` installs it (new and existing
 clones), and every deploy puts it back into every clone on root's repo list, replacing older copies. A different
 pre-push hook already in a clone is kept as `.git/hooks/pre-push.local` and runs after the guard. Repos that push
-their main on purpose get no guard. This covers `remote-agent-memory` (the nightly memory backup),
-`notes-repo` (a reading log pushed after every check-in) and the clone configured by an enabled
+their main on purpose get no guard. This covers the nightly memory backup and the clone configured by an enabled
 [vault policy](../architecture/instance-switches.md#personal-knowledge-vault). It's a guardrail against habit and mistakes, **not a
 security boundary**: the agent owns the clone and could remove the hook or pass `--no-verify`.
+
+For another repo where you want direct pushes to main, run `git config --local remote-agent.allowMainPush true`
+inside its clone on the host as the agent user. The next host install removes the guard from that clone.
 
 ### New GitHub repos (ra-repo)
 

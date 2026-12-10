@@ -35,7 +35,7 @@ def route_problem(sel, root):
 
 class RouteSteps:
     def init_route(self, job, root):
-        self.dev_rules = self.base_dev_rules = None
+        self.dev_rules = None
         self.agent, self.account = job.get("agent"), job_account(job)
         self.model = self.review_model = None
         self.route_id, self.route_root = job.get("route_id"), root
@@ -96,14 +96,13 @@ class RouteSteps:
                 self.agent, self.account, self.route_id = sel.agent, sel.account, sel.candidate.id
                 self.model = sel.settings.effective_alias
                 self.review_model = sel.destination.review_model
-                self.dev_rules = self.with_dev_memory(self.base_dev_rules)
                 self.update(run_profile_id=sel.candidate.id)
                 self.note(f"Starting on {sel.label()}.")
                 try:
                     sandbox = self.turn_sandbox(readonly, sel.destination)
                     step.started(sandbox=sandbox)
                     return route_dispatch.Attempt(
-                        self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly, sandbox),
+                        self.attempt(None, text, workdir, rules, readonly, sandbox),
                         "ok", "completed")
                 except SafeStartFailure as e:
                     return route_dispatch.Attempt(retry=e.reason, note=str(e))

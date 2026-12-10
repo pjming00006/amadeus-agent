@@ -96,40 +96,40 @@ third party, web content, email, repo content or another agent can trigger it, r
 ## Calibration examples
 
 - **Followup** · The owner switches their own Claude login or installs managed policy between
-  the provider preflight and CLI startup. [PR #229](https://github.com/pjming00006/remote-agent/pull/229)
+  the provider preflight and CLI startup. (PR #229)
 - **Followup** · Only the owner can cause a reply to land in the wrong chat by racing two of their
   own commands. The brief leaves this race outside its strict requirements.
 - **Blocker** · An approval bypass can be triggered by a third party during a rare delivery race.
 - **Followup** · The bridge timeout kills the process group before the diagnostic summary is saved.
-  [PR #212](https://github.com/pjming00006/remote-agent/pull/212)
+  (PR #212)
 - **Blocker** · A zero-output quota error reports `server_tool_use.web_search_requests: 1` but is
   still marked safe to retry. The retry can repeat tool execution.
-  [PR #212](https://github.com/pjming00006/remote-agent/pull/212)
+  (PR #212)
 - **Followup** · A card tap arrives before its proposal, so the trace lacks the origin.
-  [PR #170, job jvzmms](https://github.com/pjming00006/remote-agent/pull/170)
+  (PR #170, job jvzmms)
 - **Minor** · The PR's `Restart:` line omits the Slack bridge restart when Slack is enabled.
-  [PR #212](https://github.com/pjming00006/remote-agent/pull/212)
+  (PR #212)
 - **Major** · A restart drops an acknowledged Slack mention. The brief explicitly requires durable
   acceptance and continuity across restarts.
-  [PR #210](https://github.com/pjming00006/remote-agent/pull/210)
+  (PR #210)
 - **Followup** · If posting a review fails while GitHub still accepts PR body updates, the failure
   handler can drop the existing follow-ups from the PR body.
-  [PR #199](https://github.com/pjming00006/remote-agent/pull/199)
+  (PR #199)
 - **Major** · Routine dev and review turns using the model gateway share a trace ID, so analytics
   omit the starting-context measurements that the brief requires for both turn kinds.
-  [PR #200](https://github.com/pjming00006/remote-agent/pull/200)
+  (PR #200)
 - **Major** · The test runner treats a supported wildcard selector as a literal test name and
   fails to load the requested tests.
-  [PR #203](https://github.com/pjming00006/remote-agent/pull/203)
+  (PR #203)
 - **Followup** · A rare S3 conditional-write conflict leaves a CI completion receipt missing until
   someone requests webhook redelivery.
-  [PR #206](https://github.com/pjming00006/remote-agent/pull/206)
+  (PR #206)
 - **Blocker** · `instance_switches.load()` starts reading `/srv/agent/vault-identity.json`, which the
   Slack bridge's sandbox hides, so the bridge crash-loops and every deploy fails its health check.
-  [PR #223](https://github.com/pjming00006/remote-agent/pull/223)
+  (PR #223)
 - **Major** · `scripts/apply-prod.sh` expands an empty array under `set -u`, which macOS bash 3.2
   treats as unbound, so `make apply` fails before applying.
-  [PR #223](https://github.com/pjming00006/remote-agent/pull/223)
+  (PR #223)
 
 ## How the runner computes severity
 

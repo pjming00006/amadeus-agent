@@ -6,7 +6,7 @@ RULES_FILE in RULES_DIR (root:root, dir 0755, file 0644): the agent can read it 
 root writes it, and only from the owner's SSM shell (`sudo ra-mail --add-correspondent ...`, refused for the
 agent user). {"v": 1, "correspondents": [entry, ...]}, each entry:
 
-  name            short id: lower-case letters, digits, '-' ("owner", "muse"); /peer off NAME uses it
+  name            short id: lower-case letters, digits, '-' ("owner", "peer"); /peer off NAME uses it
   role            "owner" (at most one) or "peer"
   address         the one From address it matches, exactly (lower-cased)
   activated_at    epoch milliseconds when a peer was registered (optional on existing entries)

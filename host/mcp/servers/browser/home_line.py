@@ -13,8 +13,8 @@ decide() checks, in order:
 3. The Mac answers: a TCP connect within HEALTH_TIMEOUT. Otherwise "home line offline", nothing charged.
 4. The budget, kept in this unit's state dir (STATE_DIR, survives restarts; the agent can't write it): at most
    PER_SESSION automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
-   session; the browser's tab key) and PER_DAY per local day (TZ_NAME) for all sessions together. The browser's
-   tabs run side by side and share this one HomeLine: decide() reads, charges and saves the state under one lock,
+   session; the browser's tab key) and PER_DAY per day in the credential's time zone across all sessions.
+   The browser's tabs share one HomeLine. decide() reads, charges and saves the state under one lock,
    so concurrent sessions can't double-spend the day's budget or a grant. Charged before the load, so a failed
    load still counts.
 5. An owner approval for exactly this URL (GRANTS_FILE, root-written by ra-homeline after the tap, single use,
@@ -55,7 +55,6 @@ GRANTS_FILE = "/var/lib/ra-homeline/grants.json"
 STATE_NAME = "home-line.json"
 OUTBOX_NAME = "home-line-outbox"
 REFUSAL_OUTBOX = "browser-refusal-outbox"
-TZ_NAME = "America/Los_Angeles"
 PER_SESSION = 2
 PER_DAY = 5
 REQUEST_EVERY = 3600  # seconds before the same URL may be asked about again
@@ -104,7 +103,7 @@ def read_trusted(p, owner=0):
 
 
 def load_config(p):
-    """The credential written by ra-homeline --install: {"address", "port", "token", "tz"?}; ValueError if bad."""
+    """The credential written by ra-homeline --install: {"address", "port", "token", "tz"}; ValueError if bad."""
     with open(p, encoding="utf-8") as f:
         cfg = json.loads(f.read(MAX_FILE))
     addr = ipaddress.ip_address(str(cfg.get("address")))
@@ -116,7 +115,11 @@ def load_config(p):
     token = cfg.get("token")
     if not isinstance(token, str) or len(token) < 32 or not token.isalnum():
         raise ValueError("bad token")
-    return {"address": str(addr), "port": port, "token": token, "tz": str(cfg.get("tz") or TZ_NAME)}
+    tz = cfg.get("tz")
+    if not isinstance(tz, str):
+        raise ValueError("missing time zone")
+    zoneinfo.ZoneInfo(tz)
+    return {"address": str(addr), "port": port, "token": token, "tz": tz}
 
 
 def write_atomic(p, data):
@@ -165,7 +168,7 @@ class HomeLine:
         self.state_dir = pathlib.Path(state_dir)
         self.switch_file, self.grants_file, self.owner = switch_file, grants_file, owner
         self.clock, self.connect = clock, connect
-        self.tz = zoneinfo.ZoneInfo(config.get("tz") or TZ_NAME)
+        self.tz = zoneinfo.ZoneInfo(config["tz"])
         self.lock = threading.Lock()
 
     @classmethod
@@ -180,7 +183,7 @@ class HomeLine:
             return None
         try:
             cfg = load_config(p)
-        except (OSError, ValueError, TypeError) as e:
+        except (OSError, ValueError, TypeError, zoneinfo.ZoneInfoNotFoundError) as e:
             log(f"home line config unusable: {e}")
             return None
         return cls(cfg, state_dir)

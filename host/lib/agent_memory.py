@@ -8,8 +8,8 @@ CLI has its own memory feature declare it in provider.sh:
 
 and get nothing extra. Every other provider gets memory_section(): the rules and
 file format (lib/prompts/agent-memory.md) plus the current MEMORY.md index, read fresh on
-each turn, appended to RA_INSTRUCTIONS by the Telegram bridge and dev jobs (the lean prompt profile:
-lib/prompts/agent-memory-lean.md, no index; lib/prompt_profile.py).
+each turn by the Telegram bridge and dev jobs, and at startup by interactive Codex-based sessions
+(the lean prompt profile: lib/prompts/agent-memory-lean.md, no inline index; lib/prompt_profile.py).
 """
 
 from datetime import datetime
@@ -250,6 +250,9 @@ def export_memory(destination):
 
 if __name__ == "__main__":
     sys.path.insert(0, str(TEMPLATE.parent.parent))
+    if sys.argv[1:2] == ["instructions"]:
+        print(memory_section(sys.argv[2]))
+        sys.exit(0)
     if sys.argv[1:2] == ["export"]:
         sys.exit(export_memory(pathlib.Path(sys.argv[2])))
     sys.exit(prepare_memory(*(pathlib.Path(arg) for arg in sys.argv[1:])))

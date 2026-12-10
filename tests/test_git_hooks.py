@@ -239,18 +239,24 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.hook(repo).read_text(), "#!/bin/sh\necho a\n")
         self.assertEqual(self.hook(repo, ".local").read_text(), "#!/bin/sh\necho b\n")
 
-    def test_exempt_repos_get_no_guard(self):
-        for name in ("remote-agent-memory", "notes-repo", "Notes-Repo"):
-            with self.subTest(name=name):
-                repo = self.clone(name)
-                r = self.install(repo)
-                self.assertEqual((r.returncode, r.stdout), (0, ""))
-                self.assertFalse(self.hook(repo).exists())
+    def test_legacy_backup_gets_no_guard(self):
+        repo = self.clone("remote-agent-memory")
+        result = self.install(repo)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertFalse(self.hook(repo).exists())
+
+    def test_personal_repo_name_no_longer_exempts_a_clone(self):
+        repo = self.clone("notes-repo")
+        self.assertEqual(self.install(repo).returncode, 0)
+        self.assertTrue(self.hook(repo).exists())
+        git(repo, "config", "--local", "remote-agent.allowMainPush", "true")
+        self.assertEqual(self.install(repo).returncode, 0)
+        self.assertFalse(self.hook(repo).exists())
 
     def test_exempt_repo_loses_an_earlier_guard_and_gets_its_own_hook_back(self):
-        repo = self.clone("notes-repo")
+        repo = self.clone("remote-agent-memory")
         self.hook(repo).write_text(LEGACY)
-        self.assertIn("removed from notes-repo", self.install(repo).stdout)
+        self.assertIn("removed from remote-agent-memory", self.install(repo).stdout)
         self.assertFalse(self.hook(repo).exists())
         shutil.copy(HOOK, self.hook(repo))
         self.hook(repo, ".local").write_text("#!/bin/sh\necho mine\n")
@@ -261,10 +267,7 @@ class InstallTest(unittest.TestCase):
         self.install(repo)
         self.assertEqual(self.hook(repo).read_text(), "#!/bin/sh\necho mine\n")
 
-    def test_exempt_list_covers_every_repo_that_pushes_main(self):
-        text = INSTALL.read_text()
-        exempt = re.search(r"^EXEMPT=\(([^)]*)\)", text, re.M).group(1).split()
-        self.assertEqual(sorted(exempt), ["notes-repo", "remote-agent-memory"])
+    def test_legacy_backup_pushes_main(self):
         # memory-backup.sh pushes the backup clone's main
         backup = (ROOT / "host/lib/memory-backup.sh").read_text()
         self.assertIn("workspace/remote-agent-memory", backup)

@@ -362,7 +362,7 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
                             ARCHITECTURE "Root tools' shared code"
-host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app); first: exampleApp
+host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app)
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)

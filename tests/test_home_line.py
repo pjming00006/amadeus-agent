@@ -308,7 +308,7 @@ class HomeLineBase(unittest.TestCase):
         self.public = self.dir / "public"
         self.public.mkdir()
         self.state = self.dir / "state"
-        self.now = [datetime.datetime(2026, 12, 2, 10, 0, tzinfo=hl.zoneinfo.ZoneInfo(hl.TZ_NAME)).timestamp()]
+        self.now = [datetime.datetime(2026, 12, 2, 10, 0, tzinfo=hl.zoneinfo.ZoneInfo("Asia/Tokyo")).timestamp()]
         self.up = [True]
         self.line = self.make()
 
@@ -317,7 +317,7 @@ class HomeLineBase(unittest.TestCase):
             if not self.up[0]:
                 raise OSError("timed out")
             return types.SimpleNamespace(close=lambda: None)
-        return hl.HomeLine({"address": "100.64.0.2", "port": 8787, "token": TOKEN}, self.state,
+        return hl.HomeLine({"address": "100.64.0.2", "port": 8787, "token": TOKEN, "tz": "Asia/Tokyo"}, self.state,
                            switch_file=str(self.public / "switch.json"), grants_file=str(self.public / "grants.json"),
                            owner=os.getuid(), clock=lambda: self.now[0], connect=connect)
 
@@ -476,7 +476,7 @@ class BudgetTest(HomeLineBase):
             with self.assertRaises(ValueError):
                 hl.load_config(p)
         self.assertIsNone(hl.HomeLine.from_environment(str(self.state), environ={}))
-        p.write_text(json.dumps({"address": "100.64.0.2", "port": 8787, "token": TOKEN}))
+        p.write_text(json.dumps({"address": "100.64.0.2", "port": 8787, "token": TOKEN, "tz": "Asia/Tokyo"}))
         os.rename(p, self.dir / hl.CREDENTIAL)
         line = hl.HomeLine.from_environment(str(self.state), environ={"CREDENTIALS_DIRECTORY": str(self.dir)})
         self.assertEqual(line.cfg["address"], "100.64.0.2")
@@ -501,7 +501,7 @@ class ChainTest(MacProxyBase):
                     return
                 threading.Thread(target=self.proxy.handle, args=(c, peer), daemon=True).start()
         threading.Thread(target=serve, daemon=True).start()
-        self.line = hl.HomeLine({"address": "127.0.0.1", "port": mac.getsockname()[1], "token": TOKEN},
+        self.line = hl.HomeLine({"address": "127.0.0.1", "port": mac.getsockname()[1], "token": TOKEN, "tz": "Asia/Tokyo"},
                                 tempfile.mkdtemp())
         self.refusals = []
         self.front, port, self.creds = core.start_home_proxy(self.refusals, self.line.connector(),
@@ -1083,12 +1083,13 @@ class SetupInstallTest(RootBase):
                 with (mock.patch.object(rh.instance_switches, "load", return_value={"mcp": {"enabled": [server]}}),
                       mock.patch.object(rh, "read_private", wraps=rh.read_private) as read,
                       mock.patch.object(rh, "join_tailnet", return_value=("100.64.0.7", "joined")),
+                      mock.patch.object(rh.owner_tz, "installed", return_value="Asia/Tokyo"),
                       mock.patch.object(rh, "systemctl") as systemctl):
                     code, out, err = self.main("--install")
                 self.assertEqual(code, 0, err)
                 self.assertIn("Mac 100.64.0.2:8790", out)
                 read.assert_called_once_with(pairing)
-                self.assertEqual(json.loads(rh.read_private(rh.path(f"{server}.json"))), dict(cfg, tz=rh.TZ_NAME))
+                self.assertEqual(json.loads(rh.read_private(rh.path(f"{server}.json"))), dict(cfg, tz="Asia/Tokyo"))
                 self.assertFalse(os.path.exists(stale))
                 systemctl.assert_any_call("try-restart", unit)
                 self.assertNotIn(mock.call("try-restart", other_unit), systemctl.call_args_list)

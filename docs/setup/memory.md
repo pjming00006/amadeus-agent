@@ -26,7 +26,7 @@ absent and refreshes its generated notes guidance when the vault setting changes
 
 ### Nightly backup to GitHub
 
-With the default policy, every day at 23:30 America/Los_Angeles (or at the next boot, if the host was stopped then) the
+With the default policy, every day at 23:30 in the owner's time zone (or at the next boot, if the host was stopped then) the
 `remote-agent-memory-backup.timer` runs `host/lib/memory-backup.sh` as the agent user: plain bash, git and
 rsync, no agent turn, no credits. It mirrors `~/agent-memory/` into the clone
 `~/workspace/remote-agent-memory`, commits `sync YYYY-MM-DD: N changed` only when something changed, and

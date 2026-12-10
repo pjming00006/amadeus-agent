@@ -33,6 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LIB = ROOT / "host/lib"
 sys.path.insert(0, str(LIB))
 import agent_memory  # noqa: E402
+import host_config  # noqa: E402
 import laptop_mcp_auth  # noqa: E402
 import prompt_profile  # noqa: E402
 from mcp_host import mcp_registry, mcp_sync  # noqa: E402
@@ -153,7 +154,7 @@ def measure(agent, profile, session, settings, live=True, tool_chars=tool_schema
         add("Codex base prompt", session.get("codex_base"), note="" if "codex_base" in session else "no session yet")
     else:
         add("CLI system prompt", None, note="not measured")
-    add("Host instructions", len(prompt_profile.instructions(agent, "America/Los_Angeles", "Sat 2026-12-05 14:00",
+    add("Host instructions", len(prompt_profile.instructions(agent, host_config.owner_tz.installed(), "Sat 2026-12-05 14:00",
                                                              "/srv/agent/home/files", s)))
     if agent_memory.native_memory(agent):
         index = agent_memory.memory_dir() / "MEMORY.md"
@@ -233,7 +234,6 @@ def main(argv=None):
     a.add_argument("--no-live", action="store_true", help="don't ask the MCP servers for their tools")
     args = a.parse_args(argv)
     import accounts
-    import host_config
     try:
         settings = host_config.settings()
     except (OSError, ValueError):

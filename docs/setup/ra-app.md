@@ -62,7 +62,7 @@ dev jobs a short version).
 ### Add a new app
 
 1. **Repo for the agent** (if it should develop it): `make repo-add REPO=owner/name`.
-2. **Manifest**: `host/apps/<app>.json` in this repo (copy `exampleApp.json`; the schema is
+2. **Manifest**: `host/apps/<app>.json` in this repo (the schema is
    `validate_manifest()` in `host/bin/ra-app`, explained in [ARCHITECTURE](../architecture/ra-app.md#apps-with-secrets-ra-app)):
    repo, python + requirements, every secret (one file each) and how it reaches the app (`env` value,
    `secret_file` path, or a file in the checkout), data dirs, input files, verbs. `make validate` checks it.
@@ -89,14 +89,15 @@ user (another app's recreated user, a new system user), `--install` refuses with
 app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent/apps/<app>/data
 /srv/agent/secrets/apps/<app>`, then deploy again.
 
-### exampleApp
+### Bookkeeping example
 
-[`host/apps/exampleApp.json`](../../host/apps/exampleApp.json) runs `pjming00006/exampleApp`:
+This example uses an app named `example-bookkeeping` and a repository named `OWNER/bookkeeping-repo`.
+Substitute the app and repository from your manifest.
 
 - env `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV` (the code `setdefault`s these after reading `.env`, so env
   vars work; an empty `.env` is created in the checkout), `GOOGLE_SERVICE_ACCOUNT_FILE` (path of the injected
-  `google-service-account.json`), `EXAMPLE_APP_USER_PATH=/srv/agent/apps/exampleApp/data`
-  (with `INPUT_bankStatements/`, `OUTPUT/`, `AUDIT/`, `LOGS/`), `TZ=America/Los_Angeles`
+  `google-service-account.json`), `EXAMPLE_APP_USER_PATH=/srv/agent/apps/example-bookkeeping/data`
+  (with `INPUT_bankStatements/`, `OUTPUT/`, `AUDIT/`, `LOGS/`), `TZ` from the owner zone with `"owner_timezone": true` in the manifest
 - files `.plaid/items.json` and `.plaid/accounts.json` in the checkout, from the secrets `plaid-items.json` and
   `plaid-accounts.json`, written back after each run if the app changed them (e.g. Plaid cursors)
   (`plaid-accounts.json` holds card labels, names and masks, no credentials: `redact: false`, so card names
@@ -106,7 +107,7 @@ app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent
   token), `sheets.googleapis.com` (Sheets API), `www.googleapis.com` (Drive files list: gspread's `open(name)`)
 - watch: `plaid_integration/`, `gsheets/`, `requirements.txt`, `requirements.in`
 - read verbs: `sync [--month YYYY-MM]`, `accounts`, `dry-run`, `review-pending`, `review-plan` (reads
-  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json --file plan.json`),
+  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app example-bookkeeping put-file review_plan.json --file plan.json`),
   `search` (`gsheets.search`, reads the sheet only: `--merchant`, `--category`, `--subcategory`, `--card` (each
   starts with a letter or digit, up to 40 chars), `--min`/`--max` (amount, up to 2 decimals), `--since`/`--until`
   (YYYY-MM-DD), `--group merchant`, `--limit 1-999` (the script caps it at 500))
@@ -121,16 +122,16 @@ Setup, in order (laptop):
 
 1. Merge and deploy this version (`make deploy`: it also updates the Lambda).
 2. `make email-approval-key` if you never ran it (approvals use that key).
-3. `make repo-add REPO=pjming00006/exampleApp` (the agent's dev clone).
-4. `make app-add APP=exampleApp`, then tap **Approve** in Telegram.
+3. `make repo-add REPO=OWNER/bookkeeping-repo` (the agent's dev clone).
+4. `make app-add APP=example-bookkeeping`, then tap **Approve** in Telegram.
 5. Secrets (from your laptop copy of the repo):
-   `make app-secret APP=exampleApp NAME=PLAID_CLIENT_ID FILE=<file with the value>`, same for
+   `make app-secret APP=example-bookkeeping NAME=PLAID_CLIENT_ID FILE=<file with the value>`, same for
    `PLAID_SECRET` and `PLAID_ENV`; `NAME=plaid-items.json FILE=.plaid/items.json`,
    `NAME=plaid-accounts.json FILE=.plaid/accounts.json`,
    `NAME=google-service-account.json FILE=<service-account key>.json`.
 6. Bank statements for `INPUT_bankStatements/`, if the monthly run needs them: copy them in from an SSM shell as
-   the app user (`sudo -u ra-app-exampleapp cp ... /srv/agent/apps/exampleApp/data/INPUT_bankStatements/`).
-7. `make app-status APP=exampleApp`, then ask the agent for `accounts` or `sync`.
+   the app user (`sudo -u ra-app-example-bookkeeping cp ... /srv/agent/apps/example-bookkeeping/data/INPUT_bankStatements/`).
+7. `make app-status APP=example-bookkeeping`, then ask the agent for `accounts` or `sync`.
 
 **Linking a bank (Plaid Link) stays a laptop task**: `python -m plaid_integration.link` opens an interactive
 Hosted Link URL. Run it in your laptop checkout, then upload the updated `.plaid/items.json` (and

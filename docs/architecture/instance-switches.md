@@ -37,14 +37,14 @@ shared folder, backup checkout and Pacific schedule.
   },
   "vault": {
     "enabled": true,
-    "repo": "pjming00006/my-vault",
-    "clone_path": "/srv/agent/home/workspace/my-vault"
+    "repo": "OWNER/vault-repo",
+    "clone_path": "/srv/agent/home/workspace/vault-repo"
   },
   "memory": {
     "enabled": true,
     "backup": true,
-    "repo": "pjming00006/remote-agent-memory",
-    "timezone": "America/Los_Angeles"
+    "repo": "OWNER/memory-backup",
+    "timezone": "Europe/Paris"
   }
 }
 ```

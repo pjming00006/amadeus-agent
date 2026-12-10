@@ -1,7 +1,7 @@
 {
  "version": 1,
  "now": "2026-12-04 10:15",
- "timezone": "America/Los_Angeles",
+ "timezone": "Etc/GMT+8",
  "notes": "Fixed clock: Friday 2026-12-04 10:15 in the owner's zone, so expected dates are exact. Schema and checks: docs/architecture/llm-eval.md.",
  "defaults": {
   "forbidden": [
