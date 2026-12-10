@@ -305,9 +305,11 @@ def remove_checkouts(job, note=log):
 # both agents to read.
 DEV_RULES_FILE = RA_ROOT / "lib/prompts/dev-job-rules.md"
 REVIEW_RULES_FILE = RA_ROOT / "lib/prompts/review-rules.md"
-# Prompts of the sync steps (lib/devjobs/dev_job_sync.py): the sync turn, the fix turn after a failed repo check and
-# the review of a merge resolution; and the re-ask for a review turn that ended without its verdict.
+# Prompts of the sync steps (lib/devjobs/dev_job_sync.py): the sync turn, the fix turns after a failed repo check (after
+# a sync turn; after a dev or fix turn) and the review of a merge resolution; and the re-ask for a review turn that
+# ended without its verdict.
 PROMPT_FILES = {"sync": RA_ROOT / "lib/prompts/dev-job-sync.md", "check_fix": RA_ROOT / "lib/prompts/dev-job-check-fix.md",
+                "turn_check_fix": RA_ROOT / "lib/prompts/dev-job-turn-check-fix.md",
                 "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md"}
 
 
@@ -331,6 +333,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.review_session = None
         self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
+        self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)
         self.followup_findings = []
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
 
@@ -526,6 +529,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.summary = summary
         if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
             raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
+        self.turn_check("dev", 0)  # the repo's full check, before the push (lib/devjobs/dev_job_sync.py)
         return self.publish_initial(summary)
 
     def review_checkout(self):

@@ -87,6 +87,8 @@ class JobSteps:
                     ask += f" Round 1 reviewed commit `{first_review_commit}`."
                 ask += f" Dev agent says:\n{summary}"
             ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
+            if self.check_line:  # after a dev or fix turn of this job; a continuation's first round has none
+                ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
             result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
             if rnd == 1:
                 first_review_commit = job["review_commit"]
@@ -107,6 +109,7 @@ class JobSteps:
             fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)
             self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
             self.note(f"dev fix {rnd}:\n{summary}")
+            self.turn_check("fix", rnd, head)  # before the push, like after the dev turn
             self.publish_fix(dev_dir, branch, head, gh, self.pr_number, summary)
             self.summary = summary
         if verdict == "approve":

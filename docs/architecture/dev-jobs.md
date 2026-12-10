@@ -231,13 +231,26 @@ each later call. In 154 Codex dev/review sessions (measured 2026-12-08), tool ou
 ~35% `git diff/show/log` and ~7% validate/tests; review round 1 found 168 major/blocker findings and rounds
 2-3 another 75, each fix round a new session that re-reads the context. So the dev rules ask for two
 things (no runner change; the reviewer still reviews the whole PR):
-- **Targeted reading:** locate first (`rg -n`, `git grep`, `git diff --stat`/`--name-only`), then read line
-  ranges and per-file diffs; whole files only when small or really needed; bounded output.
+- **Targeted reading:** locate first (`git grep -n`, `grep -rn`, `rg -n` only if available: Codex's job sandbox has
+  no `rg`; `git diff --stat`/`--name-only`), then read line ranges and per-file diffs; whole files only when small
+  or really needed; bounded output.
 - **Self-review before handoff:** before the final reply of the first dev turn and of each fix turn, the dev
   agent reviews its full diff against the default branch with the reviewer's rules and the repo's review
-  policy, fixes blocker/major issues, reruns the tests and the full check, and says so in one Validation
-  line. Fix turns also check nearby code and the same class of bug elsewhere in the diff. Sync and check fix
+  policy, fixes blocker/major issues, reruns the targeted tests (the full check is the runner's, below), and
+  says so in one Validation line. Fix turns also check nearby code and the same class of bug elsewhere in the diff. Sync and check fix
   turns skip it.
+
+**Repo check after each dev and fix turn** (`turn_check` in `lib/devjobs/dev_job_sync.py`). The dev agent runs only
+targeted tests; the runner runs the repo's full check (`make validate`, the same `repo_check`/`run_check` as after a
+sync turn, at most 15 min) once right after the first dev turn and after each fix turn, before the push and the next
+review. Fails (or leaves changes uncommitted): one fresh check fix turn with the dev rules and the end of the output
+(`lib/prompts/dev-job-turn-check-fix.md`), then one more run. Unlike after a sync, a check still failing doesn't stop
+the job: the review prompt gets "The runner's repo check after the last dev turn:" with the result (and the end of
+a failing output), and the reviewer grades it. A fix turn without new commits isn't checked again. No `validate`
+target: noted, nothing run. Each run is a `dev_job.check` action event (stage `dev` / `fix` / `sync`, round,
+attempt, exit code, duration; metadata only) plus a job log line. Motivation (measured 2026-12-09, n=3, after PR
+#225): one full run took ~11 min and dev agents ran it 1-3 times inside a turn, after self-review fixes too (job
+mx3cu3: 64.7 min in one turn); a continuation's first review has no dev turn, so no runner check line.
 
 **Deadline and salvage.** `JOB_TIMEOUT` (120 min) covers the whole job: the first dev turn and every
 review and fix round. A big change can need most of it (PR #49: dev 28 min, review/fix round 1 24 min,

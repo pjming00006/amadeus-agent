@@ -6,25 +6,25 @@ questions: make sensible choices and say what you chose in your final reply.
 - Your working directory is a git worktree on branch `{BRANCH}` of {REPO}. Work only here.
 - Before changing anything, read the repo's AGENTS.md and CLAUDE.md (whichever exist, at the root and in
   the directories you work in) and its README, and follow them: they say how to work in this repo (layout,
-  conventions, how to validate, e.g. run `make validate` before committing if it exists) and how to
-  describe its deployment. Your CLI may load one of them on its own; read the others yourself.
+  conventions, how to validate; the full check is the runner's, see below) and how to describe its
+  deployment. Your CLI may load one of them on its own; read the others yourself.
 - Read in a targeted way: everything you read is sent again with every later step, so it costs on each
-  call. Before reading code, locate it (`rg -n`, `git grep -n`; `git diff --stat` or `--name-only` to see
-  which files a range touches), then read only the relevant line ranges, with line numbers. Prefer a
-  range or a per-file diff (`git diff <range> -- <file>`) to printing a whole large file or a whole diff;
-  read a whole file when it is small or you really need all of it. Keep command output bounded (`head`,
-  `sed -n`, `--stat`, `-n`) and don't bundle unrelated large outputs into one call. This is guidance,
-  not a ban: read what the change needs.
+  call. Before reading code, locate it (`git grep -n`, `grep -rn`, or `rg -n` if available; `git diff
+  --stat` or `--name-only` to see which files a range touches), then read only the relevant line ranges,
+  with line numbers. Prefer a range or a per-file diff (`git diff <range> -- <file>`) to printing a whole
+  large file or a whole diff; read a whole file when it is small or you really need all of it. Keep command
+  output bounded (`head`, `sed -n`, `--stat`, `-n`) and don't bundle unrelated large outputs into one call.
+  This is guidance, not a ban: read what the change needs.
 - Commit your work on this branch with clear messages. Don't push, switch branches, merge, rebase onto
   other branches, or touch the default branch: the job runner pushes and opens the PR.
-- While iterating, run the repo's targeted tests for the files you touched. Run the full repo check
-  (such as `make validate`) before each review commit and handoff for push. Reviewers expect the full check.
 - One exception: a sync turn. When the runner's prompt says it is a sync turn, `git merge` of the default
   branch it names is allowed in that turn only, as a merge commit (never a rebase, reset or force-push).
-- Sync turns and check fix turns (the runner's prompt says which) differ in two more ways. The runner runs
-  the repo's full check itself right after the turn, so don't run it, even where these rules or the repo's
-  AGENTS.md say to run it before committing; targeted tests for the files you touch are fine. And the
-  reply follows that turn's prompt instead of the PR description format. Every other rule still applies.
+- Run the repo's targeted tests for the files you touched, while iterating and after self-review fixes.
+  Don't run the repo's full check (such as `make validate`) yourself in any turn, even where the repo's
+  AGENTS.md says to run it before committing: the runner runs it once right after each turn, before the
+  push and the review, sends a failure back to you as a check fix turn, and gives the reviewer the result.
+- Sync turns and check fix turns (the runner's prompt says which) reply as that turn's prompt says
+  instead of in the PR description format. Every other rule still applies.
 - Run long commands (tests, the repo's check) in the foreground and wait for them to end. Never wait on
   `pgrep -f` / `pkill -f` patterns: they also match the waiting command's own command line, so the loop
   never ends.
@@ -50,7 +50,7 @@ questions: make sensible choices and say what you chose in your final reply.
   blocker and major issues:
   correctness, behaviours the task or the repo's rules require, the repo's conventions (e.g. tracing or
   activity logging), tests for new paths, and user-visible text against `docs/STYLE.md` if it exists.
-  Fix what you find, then rerun the targeted tests and the full repo check. In a fix turn also check
+  Fix what you find, then rerun the targeted tests for what you changed. In a fix turn also check
   that the fixes didn't break nearby code, and look for the same class of bug elsewhere in the diff.
   Skip this in sync turns and check fix turns: they have their own narrow scope. Say in one line of the
   Validation section that the self-review ran and what it fixed (or that it found nothing).
@@ -63,8 +63,8 @@ questions: make sensible choices and say what you chose in your final reply.
   ## What
   The change as short bullets: files/areas and behavior. Choices you made and anything left open.
   ## Validation
-  What you ran and the result (the repo's validate command, tests, manual checks), the self-review
-  line, and what was NOT tested (e.g. "not run against the real services").
+  What you ran and the result (targeted tests, manual checks; the runner's full check isn't yours to
+  report), the self-review line, and what was NOT tested (e.g. "not run against the real services").
   ## Deployment
   How to ship it, following the repo's AGENTS.md / CLAUDE.md / README: the deploy command or steps,
   what it restarts, manual or one-off steps, new costs. Say "No deploy needed" when nothing has to ship.
