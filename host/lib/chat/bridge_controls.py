@@ -40,11 +40,13 @@ tests that patch them there patch them here too. Lock order as in the bridge: lo
 import re
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 
 import named_profiles
 import accounts  # same directory
 import host_config
+from chat.settings_barrier import current_change, unchanged
 from chat import capability_card
 from chat import chat_decisions
 from chat import chat_idle
@@ -78,6 +80,44 @@ class Controls:
     tb = None  # the bridge module (set by Bridge)
     BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities", "release_job")
 
+    def start_setting(self, body, sent, action, operation, receipt):
+        key = str(body["chat_id"])
+        body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+
+        def run():
+            change = current_change.get()
+            with self.cond:
+                self.cond.wait_for(lambda: self.stopping or change.done or not self.settings_predecessors(key, sent))
+            if self.stopping or change.expired:
+                self.delete(receipt)
+                return "refused", "stopping" if self.stopping else "timeout"
+            return operation()
+
+        return self.settings_barrier.submit(key, sent, body, action, lambda change: change.threaded(run),
+                                            skip=lambda: self.delete(receipt))
+
+    def setting_report(self, body, action, outcome, reason):
+        trace_id = body.get("trace_id") or tracing.new_trace_id()
+        tracing.write_action("bridge", "chat.settings", outcome, reason, trace_id, control=action)
+        if outcome in ("ok", "noop"):
+            return
+        chat = self.chat_copy(body["chat_id"])
+        dest = chat_selection.current(chat, self.tb.default_agent())
+        label = dest.label if dest else chat_selection.profile_id(chat, self.tb.default_agent())
+        try:
+            self.tg.send(body["chat_id"], notice(unchanged(label)),
+                         reply_to=body.get("message_id"))
+        except Exception as e:  # noqa: BLE001
+            log(f"couldn't send settings result: {type(e).__name__}")
+
+    def setting_result(self, outcome, reason=None):
+        change = current_change.get()
+        return change is None or change.finish(outcome, reason)
+
+    def setting_reply(self, chat_id, text, outcome="ok", reason=None):
+        if self.setting_result(outcome, reason):
+            self.tg.send(chat_id, text)
+
     def chat_copy(self, chat_id):
         with self.lock:
             return dict(self.state.get(str(chat_id)) or {})
@@ -92,14 +132,16 @@ class Controls:
             result = "error", "command_failed"
         if result is not None:  # a queued /here leaves its outcome to the worker or /new
             tracing.write_action("bridge", f"bridge.{action}", *result, trace_id)
+        return result
 
-    def cmd_agent(self, chat_id, body):  # login checks take seconds: own thread, like /usage
-        chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
-
+    def cmd_agent(self, chat_id, body, sent):  # login checks take seconds: own thread, like /usage
         def run():
-            sent = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()),
-                                buttons=[(BUTTON["capabilities"], "chat:capabilities")])
-            return ("ok", None) if sent else ("error", "send_failed")
+            with self.cond:
+                self.cond.wait_for(lambda: not self.settings_barrier.blocked(str(chat_id), sent))
+            chat = self.chat_copy(chat_id)
+            delivered = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()),
+                                     buttons=[(BUTTON["capabilities"], "chat:capabilities")])
+            return ("ok", None) if delivered else ("error", "send_failed")
 
         threading.Thread(target=self.control, args=(body, "agent", run), daemon=True).start()
 
@@ -158,8 +200,13 @@ class Controls:
             return self.tg.send(body["chat_id"], notice("⛔ Owner only"))
         if how in ("new", "here"):  # may queue a turn: keep the SQS message until it runs
             body = dict(body, trace_id=tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id())
-            self.control(body, name, getattr(self, f"cmd_{how}"), body, text, mid, receipt, sent)
-            return
+            result = self.control(body, name, getattr(self, f"cmd_{how}"), body, text, mid, receipt, sent)
+            if how == "new" and result == ("error", "command_failed"):
+                with self.cond:
+                    queued = mid in self.pending or mid in self.done
+                if not queued:
+                    self.delete(receipt)
+            return result
         self.delete(receipt)
         if how is None:
             self.tg.send(body["chat_id"], self.tb.UNKNOWN)
@@ -167,7 +214,7 @@ class Controls:
         if how == "mailchat":
             return self.cmd_mailchat(body["chat_id"], text, mail_order(body))
         if name == "agent":
-            return self.cmd_agent(body["chat_id"], body)
+            return self.cmd_agent(body["chat_id"], body, sent)
         if name == "stopjob":
             return self.control(body, name, self.cmd_stopjob, body["chat_id"], text)
         if traced:
@@ -218,8 +265,13 @@ class Controls:
 
     def add_pending(self, mid, receipt, sent, body):
         """Hand a message to the workers (Bridge.pick: oldest first, one turn per chat at a time)."""
+        item = {"handle": receipt, "sent": sent, "body": body}
+        change = current_change.get()
+        if change and change.action == "new":
+            # Inline /new text is part of this command, and can be superseded by a later /new.
+            item.update(at=change.arrived, settings_waited=False)
         with self.cond:
-            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
+            self.enqueue(mid, item)
 
     def answer_fast(self, chat_id, text, note, chat):
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
@@ -248,42 +300,50 @@ class Controls:
             except ValueError:
                 cid = None
         if not cid:
-            self.tg.send(chat_id, notice("❌ Not switched", ("Reason", f"no conversation number {arg}"),
-                                         "Send /chats for the list."))
+            self.setting_reply(chat_id, notice("❌ Not switched", ("Reason", f"no conversation number {arg}"),
+                                               "Send /chats for the list."), "refused", "not_found")
             return "refused", "not_found"
         return self.switch_to(chat_id, cid)
 
-    def switch_to(self, chat_id, cid, *, menu=None):
+    def switch_to(self, chat_id, cid, *, menu=None, change=None):
         """Make a conversation current. The pinned menu also checks the list the owner saw."""
         tb, key = self.tb, str(chat_id)
-        with self.lock:
-            chat = self.state.get(key) or {}
-            with self.cond:
-                busy = self.waiting(key)
-            prev = conversations.current(chat)
-            if menu is not None and tuple(menu) != group_cards.menu_context(chat):
-                target, why = None, "the conversation list changed; open it again"
-            elif busy and cid != chat.get("conv_id"):
-                target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
-            else:
-                agents = tb.chat_agents()
-                target, why = conversations.go_to(chat, cid, agents, chat_selection.check_resume)
-                if not why and cid != prev.get("conv_id"):
-                    tb.save_state(self.state)
+        change = change or current_change.get()
+        with self.lock, self.cond:
+            previous = deepcopy(self.state.get(key) or {})
+            busy = self.waiting(key, before=change.sent if change else None)
+        chat = deepcopy(previous)
+        prev = conversations.current(chat)
+        if menu is not None and tuple(menu) != group_cards.menu_context(chat):
+            target, why = None, "the conversation list changed; open it again"
+        elif busy and cid != chat.get("conv_id"):
+            target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
+        else:
+            agents = tb.chat_agents()
+            target, why = conversations.go_to(chat, cid, agents, chat_selection.check_resume)
+            if not why and cid != prev.get("conv_id"):
+                with self.lock, self.cond:
+                    if change and (change.expired or self.waiting(key, before=change.sent)
+                                   or (self.state.get(key) or {}) != previous):
+                        why = "the conversation changed"
+                    else:
+                        tb.save_chat(self.state, key, chat, change=change)
         if why:
-            self.tg.send(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
-                conversations.title(target))), ("Reason", why)))
+            if not (menu is not None and change):
+                self.setting_reply(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
+                    conversations.title(target))), ("Reason", why)), "refused",
+                    "busy" if busy and cid != prev.get("conv_id") else "unavailable")
             if menu is not None:
                 return False
             return "refused", "busy" if busy and cid != prev.get("conv_id") else "unavailable"
         if menu is not None:
             return True
         if cid == prev.get("conv_id"):
-            self.tg.send(chat_id, notice("💬 Already here", ("Conversation", conversations.quoted(
-                conversations.title(target)))))
+            self.setting_reply(chat_id, notice("💬 Already here", ("Conversation", conversations.quoted(
+                conversations.title(target)))), "noop", "already_current")
             return "noop", "already_current"
         log(f"chat {key}: /chats switched to conversation {cid}")
-        self.tg.send(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
+        self.setting_reply(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
         return "ok", None
 
     def cmd_here(self, body, text, mid, receipt, sent):
@@ -318,55 +378,81 @@ class Controls:
         key, agents, dropped, stopped = str(chat_id), tb.chat_agents(), [], False
         selector, rest = chat_selection.parse_new(text)
         carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
-        with self.lock:
-            new_at = (self.state.get(key) or {}).get("new_at") or 0
-            if sent and sent <= new_at:
-                # Older than the chat's latest /new (SQS reordering), or this very /new again
-                # after a bridge restart: never reset a conversation a newer message started.
-                # A repeated "/new <message>" whose message hasn't run yet still queues it.
-                # Checked before profile resolution: a replay was valid when it was applied.
-                rest = rest if sent == new_at else ""
-                if rest:
-                    self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
-                else:
-                    self.delete(receipt)
-                log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
-                return "noop", "already_applied" if sent == new_at else "superseded"
-            registry = {}
-            try:
-                if selector and str(body.get("user_id")) != str(self.owner):
-                    raise Refused("Only the owner can switch profiles.")
-                _, registry = chat_selection.catalog()
-                dest = chat_selection.pick_new(self.state.get(key), agents, selector, tb.default_agent(), registry)
-            except (Failed, Refused, ValueError) as e:
+
+        def replay(current):
+            if sent == current and rest:
+                self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
+            else:
                 self.delete(receipt)
-                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE,
-                                             *chat_selection.choices(registry)))
-                return "refused", "selection_unavailable"
+            return "noop", "already_applied" if sent == current else "superseded"
+
+        chat = self.chat_copy(chat_id)
+        current = chat.get("new_at") or 0
+        if sent and sent <= current:
+            return replay(current)
+        registry = {}
+        try:
+            if selector and str(body.get("user_id")) != str(self.owner):
+                raise Refused("Only the owner can switch profiles.")
+            _, registry = chat_selection.catalog()
+            dest = chat_selection.pick_new(chat, agents, selector, tb.default_agent(), registry)
+        except (Failed, Refused, ValueError) as e:
+            self.delete(receipt)
+            self.setting_reply(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE,
+                                              *chat_selection.choices(registry)), "refused", "selection_unavailable")
+            return "refused", "selection_unavailable"
+        change = current_change.get()
+        idle_new = body.get("command") == "idle_new"
+        allow_late = bool(change and change.expired and not idle_new)
+        if allow_late:
+            # If selection completed late, let the released turn finish before changing its destination.
             with self.cond:
-                cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
-                if cur and cur.kind == "chat" and not cur.committed:
-                    cur.abort()
-                    if cur.sent <= sent:
-                        stopped = True
-                    else:
-                        # Sent after this /new but received first (SQS doesn't keep order):
-                        # it belongs to the new conversation, so run it again there. Its SQS
-                        # message is already deleted, so this copy lives in memory only.
-                        self.enqueue(f"rerun-{mid}", {"handle": None, "sent": cur.sent, "body": cur.body})
-                for other, item in list(self.pending.items()):
-                    b = item["body"]
-                    if str(b.get("chat_id")) == key and tb.turn_kind(b) == "chat" and item["sent"] <= sent:
-                        del self.pending[other]
-                        self.done.append(other)
-                        dropped.append(item)
-            kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
-            tb.new_conversation(self.state, key, dest.ref.id, sent)
-            if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
-                conversations.carry(self.state[key], carry, sent)
-                tb.save_state(self.state)
+                self.cond.wait_for(lambda: self.stopping or key not in self.running)
+
+        def update_queue():
+            nonlocal stopped
+            cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
+            if cur and cur.kind == "chat" and not cur.committed:
+                cur.abort()
+                if cur.sent <= sent:
+                    stopped = True
+                else:
+                    # Sent after this /new but received first (SQS doesn't keep order):
+                    # it belongs to the new conversation, so run it again there. Its SQS
+                    # message is already deleted, so this copy lives in memory only.
+                    self.enqueue(f"rerun-{mid}", {"handle": None, "sent": cur.sent, "body": cur.body})
+            for other, item in list(self.pending.items()):
+                b = item["body"]
+                if str(b.get("chat_id")) == key and tb.turn_kind(b) == "chat" and item["sent"] < sent:
+                    del self.pending[other]
+                    self.done.append(other)
+                    dropped.append(item)
             if rest:  # the message after /new is the conversation's first turn; a quote stays context only
                 self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
+
+        try:
+            with self.lock, self.cond:
+                if idle_new and not self.idle_new_current(key, body.get("token"), change):
+                    return "refused", "out_of_date"
+                previous = self.state.get(key) or {}
+                current = previous.get("new_at") or 0
+                superseded = bool(sent and sent <= current)
+                expired = change and change.expired and not (
+                    allow_late and not self.stopping and key not in self.running)
+                if not superseded and not expired:
+                    chat = tb.fresh_conversation(previous, dest.ref.id, sent, carry=carry)
+                    tb.save_chat(self.state, key, chat, change=change)
+                    update_queue()
+        except OSError:
+            self.delete(receipt)
+            raise
+        if superseded:
+            return replay(current)
+        if expired:
+            self.delete(receipt)
+            return "refused", "superseded"
+        kept = conversations.nonempty(previous)
+        confirm = self.setting_result("ok")
         for item in dropped:
             record_queued_here(item["body"], "refused", "superseded")
             if item["body"].get("command") == "idle_summary":
@@ -385,7 +471,8 @@ class Controls:
         log(f"chat {key}: /new with profile {dest.ref.id}"
             f"{', stopped a turn' if stopped else ''}"
             f"{f', dropped {len(dropped)}' if dropped else ''}")
-        self.tg.send(chat_id, reply)
+        if confirm:
+            self.tg.send(chat_id, reply)
         return "ok", None
 
     def init_ci(self, bucket=None, path=None):
@@ -435,34 +522,34 @@ class Controls:
 
     # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----
 
-    def waiting(self, key, after=None, *, notice_token=None):
+    def waiting(self, key, after=None, *, before=None, notice_token=None):
         """A chat turn is running or waiting, optionally after a timestamp. With cond held."""
+        def in_range(sent):
+            return (after is None or sent > after) and (before is None or sent < before)
+
         cur = self.running.get(key)
-        if cur and cur.kind == "chat" and (after is None or (cur.sent or 0) > after) and not (
+        if cur and cur.kind == "chat" and in_range(cur.sent or 0) and not (
             notice_token and cur.committed and cur.nudge_token == notice_token
         ):
             return True
         return any(str(i["body"].get("chat_id")) == key and self.tb.turn_kind(i["body"]) == "chat"
-                   and (after is None or (i["sent"] or 0) > after) for i in self.pending.values())
+                   and in_range(i["sent"] or 0) for i in self.pending.values())
 
     def button(self, body, mid, receipt, sent):
         action = body.get("command")
-        if action != "idle_summary":  # a queued summary keeps its receipt until the worker takes it
-            self.delete(receipt)
+        self.delete(receipt)
         trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         body = dict(body, trace_id=trace_id)
         if str(body.get("user_id")) not in self.allowed:
-            if action == "idle_summary":
-                self.delete(receipt)
             tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
             log(f"ignored a button from user {body.get('user_id')}")
             return
         if action == "capabilities":
             self.control(body, action, self.show_capabilities, body)
         elif action == "stay":
-            self.control(body, action, self.tap_stay, body, mid, sent)
+            return self.control(body, action, self.tap_stay, body, mid, sent)
         elif action == "go":
-            self.control(body, action, self.switch_to, body["chat_id"], str(body.get("token") or ""))
+            return self.control(body, action, self.switch_to, body["chat_id"], str(body.get("token") or ""))
         elif action == "retry_job":
             def retry(job):
                 try:
@@ -484,100 +571,108 @@ class Controls:
             threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.tg, getattr(self, "owner", None)),
                              daemon=True).start()
         else:
-            self.control(body, action, self.tap_idle_new, body, mid, receipt, sent)
+            return self.control(body, action, self.tap_idle_new, body, mid, sent)
 
     def tap_stay(self, body, mid, sent):
         """Back to the conversation a reply-switch left; the switched turn is stopped (unless it's
         already answered) and the same text runs in the previous conversation."""
         chat_id, key, back, later, rerun = body["chat_id"], str(body["chat_id"]), None, None, None
-        with self.lock:
-            chat = self.state.get(key) or {}
-            with self.cond:
-                sw = conversations.stay_check(chat, body.get("token"),
-                                              self.waiting(key, (chat.get("switch") or {}).get("sent") or 0))
-                if sw and sw.get("prompt") is None and not sw.get("no_turn"):
-                    # Its file is still downloading: handle() goes back once the prompt is ready.
-                    later = conversations.request_stay(chat, sw)
-                    sw["stay_trace_id"] = body["trace_id"]
-                elif sw:
-                    cur = self.running.get(key)
-                    if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
-                        cur.abort()  # what /new does to a running turn: nothing from it is sent or saved
-                    rerun = None if sw.get("no_turn") else {
-                        k: sw.get(k) for k in (
-                            "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
-                    back = conversations.go_back(chat, sw["id"])
-                    if rerun:
-                        self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "body": {
-                            "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
-                            "message_id": sw.get("message_id"), "rerun": rerun, "trace_id": body["trace_id"]}})
+        change = current_change.get()
+        with self.lock, self.cond:
+            chat = deepcopy(self.state.get(key) or {})
+            after = (chat.get("switch") or {}).get("sent") or 0
+            before = sent if change else None
+            busy = self.waiting(key, after, before=before)
+            sw = None if change and change.expired else conversations.stay_check(chat, body.get("token"), busy)
+            if sw and sw.get("prompt") is None and not sw.get("no_turn"):
+                # The running turn goes back once its attachment prompt is ready.
+                later = conversations.request_stay(chat, sw)
+                sw["stay_trace_id"] = body["trace_id"]
+            elif sw:
+                rerun = None if sw.get("no_turn") else {
+                    k: sw.get(k) for k in (
+                        "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
+                back = conversations.go_back(chat, sw["id"])
+
             if back or later is not None:
-                self.tb.save_state(self.state)
+                self.tb.save_chat(self.state, key, chat, change=change)
+            if back:
+                cur = self.running.get(key)
+                if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
+                    cur.abort()
+                if rerun:
+                    self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "settings_waited": False, "body": {
+                        "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
+                        "message_id": sw.get("message_id"), "rerun": rerun, "trace_id": body["trace_id"]}})
         if back:
             log(f"chat {key}: stay tapped, back to {back[1]!r}")
-            self.tg.send(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun and not rerun.get("images"))))
+            self.setting_reply(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun and not rerun.get("images"))))
             return "ok", None
         if later is not None:
             log(f"chat {key}: stay tapped while the message was being prepared")
-            self.tg.send(chat_id, conversations.stay_notice(later, later=True))
+            self.setting_reply(chat_id, conversations.stay_notice(later, later=True), reason="deferred")
             return "ok", "deferred"
-        self.tg.send(chat_id, OUT_OF_DATE)
+        self.setting_reply(chat_id, OUT_OF_DATE, "refused", "out_of_date")
         return "refused", "out_of_date"
 
-    def tap_idle_new(self, body, mid, receipt, sent):
-        """Start fresh or queue a summary turn, if the conversation notice is still current."""
+    def idle_new_current(self, key, token, change):
+        """Check the notice under the state lock and queue condition."""
+        # The buttons can display before the publishing worker frees its lane.
+        before = change.sent if change and not change.expired else None
+        busy = self.waiting(key, before=before, notice_token=token)
+        return chat_idle.tap_current(self.state.get(key) or {}, token, busy)
+
+    def tap_idle_new(self, body, mid, sent):
+        """Start fresh if the conversation notice is still current."""
         key = str(body["chat_id"])
-        with_summary = body["command"] == "idle_summary"
         token = body.get("token")
-        with self.lock:
-            chat = self.state.get(key) or {}
-            with self.cond:
-                # Telegram can display the buttons before the publishing worker frees its lane.
-                busy = self.waiting(key, notice_token=token)
-                ok = chat_idle.tap_current(chat, token, busy)
-            ok = ok and chat_selection.chat_agent(chat, self.tb.default_agent()) in self.tb.chat_agents()
-            if ok and with_summary:
-                self.add_pending(mid, receipt, sent, body)
-                return "ok", "summary_queued"
+        change = current_change.get()
+        with self.lock, self.cond:
+            chat = dict(self.state.get(key) or {})
+            ok = self.idle_new_current(key, token, change)
+        ok = ok and chat_selection.chat_agent(chat, self.tb.default_agent()) in self.tb.chat_agents()
+        if change and change.expired:
+            return "error", "timeout"
         if not ok:
-            if with_summary:
-                self.delete(receipt)
-            self.tg.send(body["chat_id"], OUT_OF_DATE)
+            self.setting_reply(body["chat_id"], OUT_OF_DATE, "refused", "out_of_date")
             return "refused", "out_of_date"
         return self.cmd_new(body, "/new", mid, None, sent)
 
+    @host_config.turn_settings()
     def run_idle_summary(self, body, turn):
         """Run in the tapped session within the chat's worker lane, then switch atomically."""
         tb, key, chat_id = self.tb, turn.key, body["chat_id"]
+        change = current_change.get()
         trace = {"trace_id": body["trace_id"], "entry": "telegram"}
 
         def record(outcome, reason=None):
             tracing.write_action("bridge", "chat.handoff_summary", outcome, reason, trace["trace_id"])
 
         with self.lock:
-            chat = self.state.get(key) or {}
-            agents = tb.chat_agents()
-            agent, session = chat_selection.chat_agent(chat, tb.default_agent()), chat.get("session")
-            launch_account = tb.chat_account(chat)
-            model = chat_selection.chat_model(chat, agent)  # the new conversation keeps it
-            profile_id = chat_selection.profile_id(chat, tb.default_agent())
-            current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
-                       and chat_idle.tap_current(chat, body.get("token"), False) and session and agent in agents)
+            chat = dict(self.state.get(key) or {})
+            current = (not turn.aborted and not change.expired and not tb.older_than_new(self.state, key, turn)
+                       and chat_idle.tap_current(chat, body.get("token"), False))
             turn.conv_id = chat.get("conv_id")
+        agents = tb.chat_agents()
+        agent, session = chat_selection.chat_agent(chat, tb.default_agent()), chat.get("session")
+        launch_account = tb.chat_account(chat)
+        model = chat_selection.chat_model(chat, agent)
+        profile_id = chat_selection.profile_id(chat, tb.default_agent())
+        current = current and session and agent in agents and not change.expired
         if not current:
             record("refused", "out_of_date")
-            if not turn.aborted:
-                self.tg.send(chat_id, OUT_OF_DATE)
-            return
+            return "refused", "out_of_date"
 
         try:
             options = named_profiles.launch_options(profile_id, agent)
             if accounts.saved_gateway_work(agent, launch_account, session):
                 options.pop("destination", None)
-        except ValueError as e:
+        except ValueError:
             record("refused", "profile_unavailable")
-            self.tg.send(chat_id, notice("❌ Profile unavailable", ("Profile", profile_id), ("Reason", str(e))))
-            return
+            return "refused", "profile_unavailable"
+        if change.expired:
+            record("error", "timeout")
+            return "error", "timeout"
         summary, reason = "", "provider_error"
         try:
             resumed, reply, limit = run_with_typing(tb.run_agent, self.tg, agent, session, SUMMARY_PROMPT.read_text(),
@@ -594,16 +689,18 @@ class Controls:
         end = min(SUMMARY_MAX_CHARS, words[SUMMARY_MAX_WORDS].start() if len(words) > SUMMARY_MAX_WORDS else len(summary))
         if end < len(summary):
             summary = summary[:end].rstrip() + "…"
-        with self.lock:
-            if turn.aborted or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
-                record("refused", "superseded")
-                return
+        with self.lock, self.cond:
+            if turn.aborted or change.expired or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
+                reason = "timeout" if change.expired else "superseded"
+                record("refused", reason)
+                return "refused", reason
+            previous = self.state[key]
+            parked = dict(previous, session=resumed) if summary and resumed else previous
+            fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
+            tb.save_chat(self.state, key, fresh, change=change)
             turn.committed = True
-            if summary and resumed:
-                chat["session"] = resumed
-            tb.new_conversation(self.state, key, profile_id, turn.sent, previous_summary=summary)
         record("ok" if summary else "error", None if summary else reason)
-        self.tg.send(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
+        self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
                                     ("Your next message gets the previous conversation's summary." if summary else
                                      "The summary failed. This conversation starts fresh."),
                                     "Reply to an old message to go back to it."))

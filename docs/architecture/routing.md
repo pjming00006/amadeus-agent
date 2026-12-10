@@ -16,6 +16,20 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 - Background work takes no profile or login from its creating chat. Each chat keeps its own current profile,
   which the owner switches with `/new NAME_OR_ID`. A bare `/new` keeps it. Chats use their own fallback setting.
 
+#### Settings changes and launches
+
+A chat holds later turns while a settings change is pending in that chat. The hold ends
+when the change succeeds, fails, or reaches 10 seconds. Waiting turns start in order
+using the settings in effect when they start. A late change can affect later turns.
+Both bridges use the same dispatch rule. The Slack mention pilot uses its startup model
+and has no in-chat settings controls.
+
+Each turn uses one snapshot of its host settings, profile catalog, routing rules and
+provider metadata.
+The provider launch receives the same settings used for preflight. The Claude model
+probe checks the login directory it will use. Claude can still reread its credential
+files and discover managed policy at startup.
+
 [Routing commands](../setup/routing.md)
 
 ```mermaid

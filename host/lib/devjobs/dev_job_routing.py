@@ -1,6 +1,7 @@
 """Profile selection and sandbox resolution for dev job turns."""
 
 import accounts
+import host_config
 import job_routes
 import named_profiles
 import route_dispatch
@@ -41,6 +42,7 @@ class RouteSteps:
         self.ordered_start = False
         self.route_pending = bool(self.route_id)
 
+    @host_config.turn_settings()
     def agent_turn(self, session, text, workdir, rules, readonly=False):
         if self.route_pending and session is None:
             self.route_pending = False
@@ -48,15 +50,17 @@ class RouteSteps:
         sandbox = self.turn_sandbox(readonly)
         return self.attempt(session, text, workdir, rules, readonly, sandbox)
 
-    def turn_sandbox(self, readonly):
+    def turn_sandbox(self, readonly, destination=None):
         if accounts.read_only(readonly) or not self.route_id or self.agent not in agent_profiles.CODEX_AGENTS:
             return accounts.codex_sandbox(self.agent, readonly=readonly)
         # Keep the chosen login and models. Read the approved sandbox again for each launch.
-        try:
-            registry = named_profiles.registry(named_profiles.load())
-        except Failed as e:
-            self.fail(str(e))
-        dest = registry.get(destinations.Ref(self.route_id))
+        dest = destination
+        if dest is None:
+            try:
+                registry = named_profiles.registry(named_profiles.load())
+            except Failed as e:
+                self.fail(str(e))
+            dest = registry.get(destinations.Ref(self.route_id))
         if dest is None or (dest.agent, dest.binding) != (self.agent, self.account):
             self.fail("The selected profile is unavailable or its login changed.")
         return accounts.codex_sandbox(self.agent, dest.sandbox)
@@ -96,7 +100,7 @@ class RouteSteps:
                 self.update(run_profile_id=sel.candidate.id)
                 self.note(f"Starting on {sel.label()}.")
                 try:
-                    sandbox = self.turn_sandbox(readonly)
+                    sandbox = self.turn_sandbox(readonly, sel.destination)
                     step.started(sandbox=sandbox)
                     return route_dispatch.Attempt(
                         self.attempt(None, text, workdir, rules if readonly else self.dev_rules, readonly, sandbox),

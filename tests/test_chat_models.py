@@ -14,7 +14,10 @@ import pathlib
 import re
 import shutil
 import tempfile
+import threading
+import subprocess
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support
@@ -23,7 +26,7 @@ from support import ROOT, FakeTelegram
 support.stub_boto3()
 import accounts  # noqa: E402
 import host_config  # noqa: E402
-from chat import chat_idle  # noqa: E402
+from chat import chat_idle, settings_barrier  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 from chat import telegram_files as tf  # noqa: E402
@@ -34,6 +37,7 @@ from test_local_provider import HAVE_SHELL  # noqa: E402
 USER = "42"
 AGENTS = ["claude", "codex", "deepseek"]
 FLASH, PRO = "deepseek-flash", "deepseek-pro"
+REAL_RUN_AGENT = tb.run_agent
 
 
 class ConfigMixin:
@@ -83,6 +87,7 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
     """The Bridge with fake turns (no threads: the worker's handle() runs here). No tests of its own."""
 
     def setUp(self):
+        self.enterContext(mock.patch.object(settings_barrier.Change, "threaded", settings_barrier.Change.run))
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.addCleanup(os.environ.__setitem__, "RA_TRACES", os.environ["RA_TRACES"])
@@ -109,12 +114,15 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
         return session or f"{agent}-{len(self.calls)}", f"{agent} answer {len(self.calls)}", None
 
     def dispatch(self, text, chat=1, **extra):
+        self.ingest(text, chat, **extra)
+        self.run_pending()
+
+    def ingest(self, text, chat=1, **extra):
         self.seq += 1
         self.bridge.dispatch({"MessageId": f"m{self.seq}", "ReceiptHandle": f"h{self.seq}",
                               "Body": json.dumps({"chat_id": chat, "user_id": USER, "text": text,
                                                   "message_id": 1000 + self.seq, **extra}),
                               "Attributes": {"SentTimestamp": str(10 ** 6 + self.seq)}})
-        self.run_pending()
 
     def run_pending(self):
         while self.bridge.pending:
@@ -124,6 +132,291 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
 
     def notices(self):
         return [t for t in self.tg.texts() if t.startswith("🆕 New conversation")]
+
+
+class SettingsBarrierTest(BridgeBase):
+    def setUp(self):
+        super().setUp()
+        self.threads = []
+        self.release = threading.Event()
+        self.enterContext(mock.patch.object(settings_barrier.Change, "threaded", self.run_in_thread()))
+        self.addCleanup(self.join_threads)
+
+    def run_in_thread(self):
+        def start(change, operation):
+            thread = threading.Thread(target=change.run, args=(operation,), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+        return start
+
+    def join_threads(self):
+        self.release.set()
+        for thread in self.threads:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+
+    def test_waits_in_order_and_other_chat_runs(self):
+        self.check_new_settings(PRO)
+
+    def test_refusal_sends_one_notice_and_keeps_profile(self):
+        self.check_new_settings(FLASH, fail=True)
+
+    def check_new_settings(self, model, *, fail=False):
+        entered = threading.Event()
+        pick = cs.pick_new
+
+        def select(*args):
+            entered.set()
+            if not self.release.wait(2):
+                raise AssertionError("test did not release the setting change")
+            if fail:
+                raise ValueError("profile login unavailable")
+            return pick(*args)
+
+        self.state["1"] = {"profile_id": FLASH}
+        with mock.patch.object(cs, "pick_new", side_effect=select):
+            self.ingest("/new deepseek-pro")
+            self.assertTrue(entered.wait(1))
+            self.ingest("first")
+            self.ingest("second")
+            self.ingest("independent", chat=2)
+            with self.bridge.cond:
+                self.assertEqual(self.bridge.pick(), "m4")
+            item, turn = self.bridge.next_message()
+            self.bridge.handle_message(item["body"], turn)
+            self.bridge.finished(turn, item["body"])
+            with self.bridge.cond:
+                self.assertIsNone(self.bridge.pick())
+            self.join_threads()
+        self.run_pending()
+        self.assertEqual([(c["text"], c["model"]) for c in self.calls],
+                         [("independent", None), ("first", model), ("second", model)])
+        failures = [msg for msg in self.tg.sent if "Not changed" in msg["text"]]
+        if fail:
+            self.assertEqual([msg["text"] for msg in failures], ["❌ Not changed, still using deepseek-flash"])
+            self.assertEqual(failures[0]["reply_to"], 1001)
+        else:
+            self.assertEqual(failures, [])
+            self.assertEqual(self.notices(), ["🆕 New conversation\nProfile: deepseek-pro"])
+
+    def test_failed_state_write_leaves_old_profile_in_effect(self):
+        self.state["1"] = {"profile_id": FLASH}
+        tb.save_state(self.state)
+        with mock.patch.object(host_config, "write_json", side_effect=OSError("disk write failed")):
+            self.ingest("/new deepseek-pro")
+            self.join_threads()
+        self.assertEqual(self.state, {"1": {"profile_id": FLASH}})
+        self.assertEqual(json.loads(tb.STATE_FILE.read_text()), self.state)
+        self.dispatch("use the active profile")
+        self.assertEqual(self.calls[-1]["model"], FLASH)
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+
+    def test_slow_new_conversation_button_validation_releases_both_chats(self):
+        entered = threading.Event()
+        agents = tb.chat_agents
+        self.state["1"] = {"profile_id": FLASH, "session": "kept", "conv_id": "current",
+                           "idle": {"token": "notice", "conv": "current", "at": 1000}}
+
+        def validate():
+            if settings_barrier.current_change.get():
+                entered.set()
+                if not self.release.wait(2):
+                    raise AssertionError("test did not release button validation")
+            return agents()
+
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.3),
+              mock.patch.object(tb, "chat_agents", side_effect=validate)):
+            self.ingest("", command="idle_new", token="notice")
+            self.assertTrue(entered.wait(1))
+            self.ingest("waiting")
+            self.ingest("other chat", chat=2)
+            with self.bridge.cond:
+                self.assertEqual(self.bridge.pick(), "m3")
+                timer = self.bridge.settings_barrier.lanes["1"][0].timer
+            self.run_pending()
+            self.join_threads()
+            timer.join(1)
+        self.assertEqual([(call["text"], call["session"]) for call in self.calls],
+                         [("other chat", None), ("waiting", "kept")])
+        self.assertEqual(self.state["1"]["conv_id"], "current")
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+
+    def test_continue_releases_chat_while_attachment_preflight_is_stalled(self):
+        checking = threading.Event()
+        checked = threading.Event()
+        self.state["1"] = {"profile_id": FLASH, "stalled": {
+            "needs": ["images"], "route": {"offer": "test", "target": "codex-main",
+                                          "remaining": [], "mode": "down", "label": "codex-main"},
+        }}
+        target = tb.job_routes.problem
+        budgets = []
+
+        def readiness(selection, *args, **kwargs):
+            if selection.agent == "codex":
+                budgets.append(kwargs["login_timeout"])
+                return None
+            return target(selection, *args, **kwargs)
+
+        def features(agent, model, *, timeout):
+            budgets.append(timeout)
+            checking.set()
+            if not self.release.wait(2):
+                raise AssertionError("test did not release preflight")
+            return {"images"}
+
+        run_change = settings_barrier.Change.run
+
+        def run(change, operation):
+            try:
+                run_change(change, operation)
+            finally:
+                checked.set()
+
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.2),
+              mock.patch.object(settings_barrier.Change, "run", run),
+              mock.patch.object(tb.job_routes, "problem", side_effect=readiness),
+              mock.patch.object(tb, "agent_features", side_effect=features)):
+            self.ingest("", command="fallback", agent="codex-main", route_offer="test")
+            self.ingest("while checking")
+            item, turn = self.bridge.next_message()
+            timer = turn.change.timer
+            worker = threading.Thread(target=self.bridge.handle_message, args=(item["body"], turn), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(checking.wait(1))
+                self.assertTrue(worker.is_alive())
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+                self.bridge.finished(turn, item["body"])
+                self.run_pending()
+            finally:
+                self.release.set()
+                self.assertTrue(checked.wait(1))
+                timer.join(1)
+        self.assertEqual([(call["text"], call["model"]) for call in self.calls], [("while checking", FLASH)])
+        self.assertGreater(budgets[1], 0)
+        self.assertLessEqual(budgets[1], budgets[0])
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+
+    def test_second_change_keeps_the_message_between_changes(self):
+        entered = threading.Event()
+        pick = cs.pick_new
+
+        def select(*args):
+            entered.set()
+            if not self.release.wait(2):
+                raise AssertionError("test did not release the first change")
+            return pick(*args)
+
+        with mock.patch.object(cs, "pick_new", side_effect=select):
+            self.ingest("/new deepseek-pro")
+            self.assertTrue(entered.wait(1))
+            self.ingest("between")
+            self.ingest("/new deepseek-flash")
+            self.ingest("after")
+            self.release.set()
+            with self.bridge.cond:
+                self.assertTrue(self.bridge.cond.wait_for(lambda: self.bridge.pick() == "m2", timeout=1))
+            item, turn = self.bridge.next_message()
+            self.bridge.handle_message(item["body"], turn)
+            self.bridge.finished(turn, item["body"])
+            self.join_threads()
+        self.run_pending()
+        self.assertEqual([(c["text"], c["model"]) for c in self.calls], [("between", PRO), ("after", FLASH)])
+
+    def test_chat_reads_one_catalog_and_route_generation(self):
+        self.dispatch("/new deepseek-pro")
+        support.write_routes({"chat": {"mode": "none"}}, chain=[PRO])
+        self.addCleanup(support.write_routes, {})
+        provider_file = tb.RA_ROOT / "providers/deepseek/provider.sh"
+        read = pathlib.Path.read_text
+        generations = []
+        launch_metadata = []
+
+        def read_text(path, *args, **kwargs):
+            if path == provider_file:
+                generations.append(path)
+                if len(generations) > 1:
+                    return ""
+                return read(path, *args, **kwargs) + "\nPROMPT_PROFILE=lean\n"
+            return read(path, *args, **kwargs)
+
+        def launch(agent, account, session, extra, root, **kwargs):
+            launch_metadata.append((accounts.single_binding(agent, root), cs.models_of(agent), extra["RA_MODEL"]))
+            self.assertIn("The full rules:", extra["RA_INSTRUCTIONS"])
+            return SimpleNamespace(returncode=0)
+
+        reply = json.dumps({"session_id": "deepseek-1", "text": "Pro reply", "error": None})
+        with (mock.patch.object(agent_profiles, "load", wraps=agent_profiles.load) as profiles,
+              mock.patch.object(tb.job_routes.routes, "load", wraps=tb.job_routes.routes.load) as routes,
+              mock.patch.object(tb, "chat_agents", side_effect=lambda: tb.job_routes.chat_capable(tb.RA_ROOT)) as agents,
+              mock.patch.object(pathlib.Path, "read_text", read_text),
+              mock.patch.object(tb, "run_agent", REAL_RUN_AGENT),
+              mock.patch.object(accounts, "start_chat", side_effect=launch),
+              mock.patch.object(tb.gpu_wake, "before_turn", return_value=None),
+              mock.patch.object(tb.turn_record, "kill_strays"),
+              mock.patch.object(tb, "collect", return_value=(reply, "", False))):
+            self.dispatch("launch")
+        agents.assert_called_once()
+        self.assertEqual(generations, [provider_file])
+        self.assertEqual(launch_metadata, [(True, {"flash": FLASH, "pro": PRO}, PRO)])
+        profiles.assert_called_once()
+        routes.assert_called_once()
+        self.assertIn("Pro reply", self.tg.texts()[-1])
+
+    def test_signed_route_approval_uses_same_barrier(self):
+        entered = threading.Event()
+        apply = tb.email_relay.run_routes_approval
+
+        def runner(*_args, **_kwargs):
+            entered.set()
+            if not self.release.wait(2):
+                raise AssertionError("test did not release the approval")
+            support.write_routes({"chat": {"mode": "none"}}, chain=[PRO])
+            return subprocess.CompletedProcess([], 0, b'{"ok":true,"text":"Routing changed"}', b"")
+
+        self.addCleanup(support.write_routes, {})
+        with mock.patch.object(tb.email_relay, "run_routes_approval",
+                               side_effect=lambda *args, **kw: apply(*args, runner=runner, **kw)):
+            self.ingest("", routes_approval={"a": "approve"})
+            self.assertTrue(entered.wait(1))
+            self.ingest("after approval")
+            with self.bridge.cond:
+                self.assertIsNone(self.bridge.pick())
+            self.join_threads()
+        with mock.patch.object(tb, "plan_route", wraps=tb.plan_route) as plan:
+            self.run_pending()
+        self.assertEqual(plan.call_args.args[0]["chain"], [PRO])
+        self.assertIn("Routing changed", self.tg.texts())
+
+    def test_timeout_releases_old_profile_and_late_change_applies_to_next_turn(self):
+        pick = cs.pick_new
+        self.state["1"] = {"profile_id": FLASH}
+        self.assertEqual(settings_barrier.WAIT_SECONDS, 10)
+
+        def select(*args):
+            if not self.release.wait(2):
+                raise AssertionError("test did not release the setting change")
+            return pick(*args)
+
+        with mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.05), \
+                mock.patch.object(cs, "pick_new", side_effect=select), \
+                mock.patch.object(tb.tracing, "write_action", wraps=tb.tracing.write_action) as trace:
+            self.ingest("/new deepseek-pro", trace_id="t_0123456789abcdef")
+            self.ingest("during")
+            with self.bridge.cond:
+                timer = self.bridge.settings_barrier.lanes["1"][0].timer
+                self.assertTrue(self.bridge.cond.wait_for(lambda: self.bridge.pick() == "m2", timeout=1))
+            self.run_pending()
+            self.assertEqual(self.calls[-1]["model"], FLASH)
+            self.join_threads()
+            timer.join(1)
+            trace.assert_any_call("bridge", "chat.settings", "error", "timeout", "t_0123456789abcdef",
+                                  control="new")
+        self.dispatch("after")
+        self.assertEqual(self.calls[-1]["model"], PRO)
+        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+        self.assertEqual(self.notices(), [])
 
 
 class BridgeModelTest(BridgeBase):
@@ -162,14 +455,13 @@ class BridgeModelTest(BridgeBase):
         self.assertTrue(self.calls[-1]["text"].endswith("pro tips"))
 
 
-    def test_legacy_words_are_refused_and_choices_are_listed(self):
+    def test_invalid_profile_reports_the_current_profile(self):
         self.dispatch("/new deepseek-pro")
         self.dispatch("hello")
         before = deepcopy(self.state)
         self.dispatch("/new deepseek-pro work")
         self.assertEqual(self.state, before)
-        self.assertIn(cs.NEW_USAGE, self.tg.texts()[-1])
-        self.assertIn("deepseek-pro", self.tg.texts()[-1])
+        self.assertEqual(self.tg.texts()[-1], "❌ Not changed, still using deepseek-pro")
         self.assertEqual(len(self.calls), 1)
 
 

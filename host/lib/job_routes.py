@@ -5,6 +5,7 @@ import pathlib
 import sys
 
 import accounts  # same directory
+import host_config
 from tracing import tracing
 
 _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent / "rootlib")
@@ -65,29 +66,37 @@ class Selection:
 
 def load(path=None, owner=None):
     """The rules ({"changed", "rules"}); RouteError when they can't be read."""
-    try:
-        return routes.load(path or ROUTES_FILE, OWNER_UID if owner is None else owner)
-    except Failed as e:
-        raise RouteError(str(e)) from None
+    path, owner = path or ROUTES_FILE, OWNER_UID if owner is None else owner
+
+    def read():
+        try:
+            return routes.load(path, owner)
+        except Failed as e:
+            raise RouteError(str(e)) from None
+
+    return host_config.turn_value(("routes", pathlib.Path(path), owner), read)
 
 
 def provider_text(agent, root=None):
     if not routes.AGENT.fullmatch(str(agent)):
         return None
-    try:
-        return ((root or RA_ROOT) / "providers" / agent / "provider.sh").read_text(errors="replace")
-    except OSError:
-        return None
+    return accounts.provider_text(agent, root or RA_ROOT) or None
 
 
 def chat_capable(root=None):
     """Providers here that implement provider_chat (the bridge's chat_agents)."""
-    found = []
-    for p in sorted(((root or RA_ROOT) / "providers").glob("*/provider.sh")):
-        facts = routes.provider_facts(p.read_text(errors="replace"))
-        if facts and facts["chat"]:
-            found.append(p.parent.name)
-    return found
+    root = root or RA_ROOT
+
+    def read():
+        found = []
+        for path in sorted((root / "providers").glob("*/provider.sh")):
+            agent = path.parent.name
+            facts = routes.provider_facts(provider_text(agent, root))
+            if facts and facts["chat"]:
+                found.append(agent)
+        return found
+
+    return host_config.turn_value(("chat_capable", root), read)
 
 
 def dev_capable(agent, root=None):
@@ -199,7 +208,7 @@ def resolve(*args, **kwargs):
     return plan(*args, **kwargs)[0]
 
 
-def problem(sel, agents=None, check_login=True, root=None):
+def problem(sel, agents=None, check_login=True, root=None, *, login_timeout=None):
     """None when a strict selection can run now, else why not (one plain line). Unrouted ones: always None (their
     callers keep their own checks and fallback)."""
     if sel.blocked:
@@ -214,14 +223,15 @@ def problem(sel, agents=None, check_login=True, root=None):
     if agents is not None and sel.agent not in agents:
         return f"{sel.agent} isn't available on this host"
     model = sel.settings.effective_alias
+    timeout = {} if login_timeout is None else {"timeout": login_timeout}
     if sel.ordered and sel.kind == "dev":
         if model and sel.agent not in agent_profiles.NATIVE_MODEL_AGENTS:
             return "model aliases aren't supported for dev jobs"
-        if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, require_ready=True):
+        if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, require_ready=True, **timeout):
             return "login or gateway isn't ready"
         return None
     exact = {"model": model} if model and (sel.ordered or "ref" in (sel.rule or {})) else {}
-    if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, **exact):
+    if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, **exact, **timeout):
         return f"{sel.label()} isn't logged in or ready"
     return None
 

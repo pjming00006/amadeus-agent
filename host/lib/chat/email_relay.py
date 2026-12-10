@@ -53,7 +53,7 @@ def stderr_tail(p, chars):
 
 
 def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
-                       failed="❌ Email approval failed", flag="--approval", timeout=300):
+                       failed="❌ Email approval failed", flag="--approval", timeout=300, *, complete=None):
     """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
     owner if the tool couldn't, or what it reports when it doesn't notify them itself."""
     chat_id = body.get("chat_id")
@@ -86,11 +86,14 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         log(f"{key.replace('_', ' ')}: exit {p.returncode}, notified {result.get('notified')}")
         outcome = "ok" if p.returncode == 0 else "refused" if p.returncode == 3 else "error"
         record("bridge.approval_relay", outcome, None if outcome == "ok" else "tool_exit")
+        send_result = not complete or complete(outcome, None if outcome == "ok" else "tool_exit")
         if result.get("ok") and body.get("keep_approval") and chat_id and body.get("message_id"):
             try:
                 tg.edit_buttons(chat_id, body["message_id"])
             except Exception as e:  # noqa: BLE001
                 log(f"{key}: could not remove approval buttons ({e.__class__.__name__})")
+        if not send_result:
+            return
         if result.get("notified"):
             record("bridge.approval_notice", "ok", via="root")
             return
@@ -104,6 +107,8 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         log(f"{key.replace('_', ' ')} error: {e!r}")
         record("bridge.approval_relay", "error",
                "timeout" if isinstance(e, subprocess.TimeoutExpired) else "relay_failed")
+        if complete and not complete("error", "relay_failed"):
+            return
         text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
         try:
@@ -166,9 +171,9 @@ def run_homeline_status(tg, body, runner=subprocess.run):
         tg.send(chat_id, text)
 
 
-def run_routes_approval(tg, body, runner=subprocess.run):
+def run_routes_approval(tg, body, runner=subprocess.run, *, complete=None):
     """Pass a signed /routes set|reset or a routing proposal's tap to root-run ra-routes."""
-    run_email_approval(tg, body, runner, RA_ROUTES, "routes_approval", "❌ Routing not changed")
+    run_email_approval(tg, body, runner, RA_ROUTES, "routes_approval", "❌ Routing not changed", complete=complete)
 
 
 def run_routes_status(tg, body, agents=None):
@@ -244,6 +249,11 @@ def run_repo_created(tg, body, runner=subprocess.run):
 def run_idle_approval(tg, body, runner=subprocess.run):
     """Pass the owner's signed /idle change to root-run ra-idle."""
     run_email_approval(tg, body, runner, RA_IDLE, "idle_approval", "❌ Idle settings not changed")
+
+
+def changes_routing(body):
+    token = body.get("routes_approval")
+    return isinstance(token, dict) and (token.get("act") == "routes" or token.get("a") == "approve")
 
 
 def wanted(body):

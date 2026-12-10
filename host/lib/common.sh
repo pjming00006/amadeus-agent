@@ -3,10 +3,18 @@
 
 export PATH="$HOME/.local/bin:$PATH"
 
+# Provider launches pass a copy of the settings. Keep it in this shell and out of child environments.
+launch_settings_json=${RA_LAUNCH_SETTINGS-}
+unset RA_LAUNCH_SETTINGS
+
 # setting KEY DEFAULT -> value of agent_settings[KEY] from Terraform, or DEFAULT.
 setting() {
   local v
-  v=$(jq -r --arg k "$1" '.settings[$k] // empty' "${RA_CONFIG:-/etc/remote-agent/config.json}")
+  if [ -n "$launch_settings_json" ]; then
+    v=$(jq -r --arg k "$1" '.[$k] // empty' <<<"$launch_settings_json")
+  else
+    v=$(jq -r --arg k "$1" '.settings[$k] // empty' "${RA_CONFIG:-/etc/remote-agent/config.json}")
+  fi
   printf '%s' "${v:-$2}"
 }
 
