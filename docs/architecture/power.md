@@ -5,7 +5,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 ```mermaid
 stateDiagram-v2
   [*] --> running: make start / /wake / Siri / chat message / task fires
-  running --> running: activity (session transcript writes, SSM shell, CPU load >= 0.5, a keep-awake hold: a dev job running, chat turns queued or running)
+  running --> running: activity (session transcript writes, SSM shell, CPU load >= 0.5, a keep-awake hold: a dev job running and not waiting for a decision, chat turns queued or running)
   running --> stopping: idle-check finds idle >= idle_stop_minutes, or a task was the last activity >= task_idle_stop_minutes ago (poweroff), or /sleep, make stop, or sudo ra-sleep (agent, on request; +1 min)
   stopping --> stopped
   stopped --> pending: any wake path
@@ -72,7 +72,10 @@ Source and key are 1-40 of `a-z 0-9 _ . -`; the reason is one short line shown i
 Who writes them today:
 
 - The dev-job worker (`source devjob`, key = job id): one hold per running job (the `jobs/active/` markers),
-  refreshed every minute (ttl 15 min) and at once when a job starts or ends.
+  refreshed every minute (ttl 15 min) and at once when a job starts or ends or its decision state changes.
+  A job waiting for the owner's decision after review round 2 holds none, so the host stops on its normal idle
+  rules; the job waits again after the restart ([dev jobs](dev-jobs.md), "Worker restart"). Once the owner
+  decides (continue, including waiting for a free slot, accept or stop), it holds the host again until it ends.
 - The dev-job worker (`source dev-jobs`, key `pr-<number>-<repo>`): while a held PR lease's auto-release is
   pending and a queued job waits for it, until the release time + 5 min ([dev jobs](dev-jobs.md), "Auto-release").
 - The chat bridge (`source bridge`, key `turns`): while chat turns, tasks included, are queued or running;

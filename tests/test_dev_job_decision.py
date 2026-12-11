@@ -252,6 +252,32 @@ class PauseTest(JobHarness):
         self.assertEqual((verdict, len(self.calls), self.final_checks), ("changes", 4, []))
         self.assertEqual(job["decision"]["state"], "stop")
 
+    def check_keep_awake(self, choice, expected):
+        """Every decision state change wakes the worker's keep_awake thread; only "waiting" drops the hold."""
+        from devjobs import dev_job_worker
+        real_update, seen = dev_jobs.Runner.update, []
+
+        def update(runner, **kw):
+            dev_job_worker.AWAKE.clear()
+            real_update(runner, **kw)
+            if "decision" in kw:
+                seen.append((kw["decision"]["state"], dev_job_worker.AWAKE.is_set(),
+                             dev_job_worker.awake_job_ids([JOB], [runner.job])))
+        if choice == "continue":
+            self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
+        with self.decide(choice), mock.patch.object(dev_jobs.Runner, "update", update):
+            self.run_job()
+        self.assertEqual(seen, [("waiting", True, [])] + [(state, True, [JOB]) for state in expected])
+
+    def test_a_waiting_job_holds_the_host_again_after_continue(self):
+        self.check_keep_awake("continue", ["slot_wait", "continue"])
+
+    def test_a_waiting_job_holds_the_host_again_after_accept(self):
+        self.check_keep_awake("accept", ["accept"])
+
+    def test_a_waiting_job_holds_the_host_again_after_stop(self):
+        self.check_keep_awake("stop", ["stop"])
+
     def test_no_decision_in_time_ends_with_findings_left(self):
         with self.decide(None), mock.patch.object(dev_job_decision, "TIMEOUT", -1):
             job, verdict = self.run_job()

@@ -1412,7 +1412,8 @@ cmd_serve() {
 # (all_agents_last_activity), the owner's last activity in the bridge's last-turn marker
 # (Telegram chat or commands, any agent: idle_stop.py owner-at), an open SSM session,
 # a running chat-bridge turn (any chat), CPU load, and any active keep-awake hold (ra_common/awake.py: a dev
-# job running, chat turns queued or running, and whatever flow registers one; capped by awake_hold_max_minutes).
+# job running and not waiting for the owner's decision, chat turns queued or running, and whatever flow
+# registers one; capped by awake_hold_max_minutes).
 # New flows register a hold; they never add their own check here (docs/architecture/power.md).
 #
 # Task clock (task_idle_stop_minutes, lib/idle_stop.py): when the bridge's marker says the
@@ -1491,7 +1492,8 @@ cmd_idle_check() {
 
   # Someone is on the box (make shell / login / attach).
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
-  # Keep-awake holds (ra_common/awake.py): a running dev job (the jobs worker), chat turns queued or running
+  # Keep-awake holds (ra_common/awake.py): a running dev job (the jobs worker; none while it waits for the
+  # owner's decision), chat turns queued or running
   # (the bridge), any other flow's. Root enforces each hold's until and the awake_hold_max_minutes cap.
   local holds
   holds=$(awake holds-check --boot "$boot" 2>/dev/null) || holds=0

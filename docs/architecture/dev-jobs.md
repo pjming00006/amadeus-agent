@@ -193,11 +193,12 @@ two jobs plus two chat turns, hence the memory gate below.
   (`job["waiting"]`) is saved inside the same locked step as that cycle check, so two jobs that each hold the
   other's files can't both decide to wait.
 - **Plumbing.** One marker per running job, `jobs/active/<id>` (written by `claim`, removed when `run_job` ends;
-  the startup sweep clears stale markers). The agentctl idle check and deploy, `ra-sleep`
+  the startup sweep clears stale markers). The agentctl deploy, `ra-sleep`
   and `/host` count any of them, plus the single `jobs/ACTIVE` of a worker from before this change, so a deploy
   during such a worker's job doesn't restart it mid-job. After a deploy the worker starts no new job and exits
-  once no job runs (`code_hash`). Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already
-  per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
+  once no job runs (`code_hash`). The idle check counts the keep-awake holds the worker keeps from them: one per
+  running job except a job waiting for the owner's decision ([power](power.md#keep-awake-holds-and-idle-settings)).
+  Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
   `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
   on the same `.git`.
 - **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short), `Paused: waits for <id>: …`
@@ -212,7 +213,8 @@ two jobs plus two chat turns, hence the memory gate below.
   is traced with `trigger=auto` only.
 
 Queue order (`dev_jobs.queue_order`) is sync jobs, continuations, then new jobs, oldest first within each group.
-A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off and hold back the
+A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off (through the
+worker's keep-awake holds; not while a job waits for the owner's decision) and hold back the
 worker's restart on deploy ([what restarts](shipping.md#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
@@ -556,7 +558,12 @@ an agent, has to weigh completeness against scope.
   `refused` / `error` for a decision root didn't vouch for), `dev_job.decide` from the CLI (ok or a fixed
   reason: `read_only`, `not_waiting`, `not_found`, `already_submitted`, `root_refused`, `root_unavailable`),
   root's `turn.sign_decision` / `turn.check_decision`.
-- **Worker restart.** The host may stop while a job waits (the keep-awake hold ends after 4 h). At the next
+- **Host stop.** A job in state `waiting` holds no keep-awake hold and doesn't count as running for idle
+  auto-stop or the task idle clock, so the host stops on its normal idle rules. It still counts as running
+  everywhere else: its lease, `/jobs`, the worker's restart on deploy (the worker waits for it) and `ra-sleep`.
+  Once a decision is taken (continue, including `slot_wait`, accept or stop) the job holds the host awake again
+  until it ends.
+- **Worker restart.** The host may stop while a job waits (above). At the next
   worker start, before any queued job, a job in state `waiting` or `slot_wait` goes back to waiting in its own
   thread, with the same id, lease, branch, PR, round and 24 h window (root's pause start, wall clock: time while
   the host was off counts). First root checks it again (`sudo ra-turn resume job`, the worker's main process

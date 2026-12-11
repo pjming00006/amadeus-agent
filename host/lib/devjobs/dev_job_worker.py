@@ -6,8 +6,9 @@ leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), 
 One start per pass, so the next pass sees its lease and, a minute later, its memory. At start, before any queued job,
 recover_jobs() fails the jobs a restart interrupted, except a job waiting for the owner's decision: root checks it
 again and it waits again in its own thread (lib/devjobs/dev_job_decision.py "Worker restart"). A keep_awake thread keeps one
-keep-awake hold per running job (lib/awake_holds.py) for agentctl idle-check. After a deploy it starts
-no new job and exits once no job runs, so systemd restarts it with the new code.
+keep-awake hold per running job (lib/awake_holds.py) for agentctl idle-check, none for a job waiting for the
+owner's decision. After a deploy it starts no new job and exits once no job runs (a waiting one counts),
+so systemd restarts it with the new code.
 
 Everything goes through the dev_jobs module (dj.*), so tests patch one place.
 """
@@ -18,6 +19,7 @@ import threading
 import time
 
 import awake_holds
+from devjobs.dev_job_leases import needs_decision
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
 
@@ -83,23 +85,38 @@ def spawn(job, tg, default_chat, resume=None):
 
 
 def keep_awake(stop=None):
-    """One keep-awake hold per running job (source "devjob", key = job id, from the jobs/active markers), and one
-    per pending lease auto-release a queued job waits for (source "dev-jobs", key = the PR, until the release time
-    plus a few minutes: dev_job_gates.awake_wanted), refreshed every awake_holds.EVERY s or when AWAKE is set;
+    """One keep-awake hold per running job (source "devjob", key = job id, from the jobs/active markers), except a
+    job waiting for the owner's decision (dev_job_leases.needs_decision: it would hold the host up for nothing; a
+    worker restart resumes it), and one per pending lease auto-release a queued job waits for (source "dev-jobs",
+    key = the PR, until the release time plus a few minutes: dev_job_gates.awake_wanted), refreshed every
+    awake_holds.EVERY s or when AWAKE is set (also on every decision state change: Runner.update);
     agentctl idle-check counts them. A thread of main()."""
     dj = _dj()
     while not (stop and stop.is_set()):
         AWAKE.clear()
         try:
-            awake_holds.sync("devjob", {jid: "dev job running" for jid in dj.active_ids()})
+            jobs = dj.list_jobs()
+        except Exception as e:  # noqa: BLE001 (can't tell which jobs wait: every running job holds)
+            dj.log(f"keep-awake holds: job list: {e!r}")
+            jobs = None
+        try:
+            awake_holds.sync("devjob", {jid: "dev job running" for jid in awake_job_ids(dj.active_ids(), jobs)})
         except Exception as e:  # noqa: BLE001 (never end the thread: the next pass retries)
             dj.log(f"keep-awake holds: {e!r}")
         try:
-            reasons, until = dj.dev_job_gates.awake_wanted(dj.list_jobs(), dj.leases.auto_release_minutes())
-            awake_holds.sync(dj.dev_job_gates.AWAKE_SOURCE, reasons, until=until)
+            if jobs is not None:
+                reasons, until = dj.dev_job_gates.awake_wanted(jobs, dj.leases.auto_release_minutes())
+                awake_holds.sync(dj.dev_job_gates.AWAKE_SOURCE, reasons, until=until)
         except Exception as e:  # noqa: BLE001
             dj.log(f"keep-awake holds for lease auto-release: {e!r}")
         AWAKE.wait(awake_holds.EVERY)
+
+
+def awake_job_ids(active, jobs):
+    """The running jobs (marker ids) that hold the host awake: all but those waiting for the owner's decision.
+    jobs None (the list couldn't be read): all of them."""
+    waiting = {j.get("id") for j in jobs or () if needs_decision(j)}
+    return [jid for jid in active if jid not in waiting]
 
 
 def auto_release(jobs):
