@@ -3,7 +3,9 @@
 Every 5 s: reap finished job threads; pick the first queued job dev_jobs.startable() lets start (file-scope
 leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), have root check it
 (job_queue.root_checked), claim it (status running, lease, running marker) and run it in its own thread (spawn).
-One start per pass, so the next pass sees its lease and, a minute later, its memory. A keep_awake thread keeps one
+One start per pass, so the next pass sees its lease and, a minute later, its memory. At start, before any queued job,
+recover_jobs() fails the jobs a restart interrupted, except a job waiting for the owner's decision: root checks it
+again and it waits again in its own thread (lib/devjobs/dev_job_decision.py "Worker restart"). A keep_awake thread keeps one
 keep-awake hold per running job (lib/awake_holds.py) for agentctl idle-check. After a deploy it starts
 no new job and exits once no job runs, so systemd restarts it with the new code.
 
@@ -43,6 +45,7 @@ def recover_interrupted(job, tg, default_chat, reason, error):
     dj = _dj()
     job.pop("waiting", None)
     job.pop("checkpoint", None)
+    dj.pause_path(job["id"]).unlink(missing_ok=True)
     dj.finish_job(job, "failed", "error", reason, error=error)
     if reason == "worker_restart":
         dj.remove_checkouts(job)  # run_job's finally already cleans up when its thread unwinds
@@ -55,12 +58,12 @@ def recover_interrupted(job, tg, default_chat, reason, error):
                             trace_id=job.get("trace_id"), **buttons)
 
 
-def spawn(job, tg, default_chat):
-    """Run the job in its own thread. -> the thread."""
+def spawn(job, tg, default_chat, resume=None):
+    """Run the job in its own thread (resume: dev_jobs.run_job's). -> the thread."""
     dj = _dj()
     def target():
         try:
-            dj.run_job(job, tg, default_chat)
+            dj.run_job(job, tg, default_chat, **({"resume": resume} if resume is not None else {}))
         except BaseException as e:  # noqa: BLE001  (run_job catches the job's errors; this is a last resort)
             dj.log(f"job {job.get('id')}: worker thread died: {e!r}")
             try:
@@ -126,10 +129,36 @@ def announce(released, tg, default_chat):
         AWAKE.set()  # drop the keep-awake hold now
 
 
+def resume_problem(job):
+    """Root's check of a job that waited for a decision (`sudo ra-turn resume job`). -> (pause start, None) or
+    (None, problem). The job's task becomes root's copy."""
+    out, problem, refused = turn_record.resume_job(job, trace_id=job.get("trace_id"))
+    body = out.get("job") if out else None
+    since = out.get("since") if out else None
+    if problem or not isinstance(body, dict) or body.get("id") != job["id"] or type(since) is not int:
+        _dj().job_action(job, "decision", "refused" if refused else "error",
+                         "root_refused" if refused else "root_unavailable", stage="resume")
+        return None, problem or "root's answer was for another job"
+    job["task"] = body["task"]
+    return since, None
+
+
 def recover_jobs(jobs, tg, default_chat):
-    """Convert authenticated legacy PR waits before starting any queued jobs."""
+    """Fail the jobs a restart interrupted, convert authenticated legacy PR waits, and return [(job, pause start)]
+    for the jobs that wait for a decision again (main() starts them before any queued job)."""
     dj = _dj()
+    resumed = []
     for job in dj.running_jobs(jobs):
+        state = dj.leases.decision_state(job)
+        if state in ("waiting", "slot_wait") and "checkpoint" not in job and "waiting" not in job:
+            since, problem = resume_problem(job)
+            if since is not None:
+                resumed.append((job, since))
+                continue
+            recover_interrupted(job, tg, default_chat, "worker_restart",
+                                f"the job worker restarted while the job waited for a decision, and root refused "
+                                f"to let it wait again: {problem}")
+            continue
         checkpoint = job.get("checkpoint")
         waiting = job.get("waiting")
         target = waiting.get("pr") if isinstance(waiting, dict) else None
@@ -149,6 +178,7 @@ def recover_jobs(jobs, tg, default_chat):
         recover_interrupted(job, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
     if problem := turn_record.migrate_job({}):
         dj.log(f"could not remove the legacy job digests: {problem}")
+    return resumed
 
 
 def legacy_checkpoint_problem(job):
@@ -175,11 +205,13 @@ def main():
     tg, default_chat = dj.notice_channel()
     rejected = set()
     threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
-    recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
+    resumed = recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
+    threads, restart = {}, False
+    for job, since in resumed:  # run_job's claim marks it active again
+        threads[job["id"]] = dj.spawn(job, tg, default_chat, resume=since)
     AWAKE.set()
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
-    threads, restart = {}, False
     last_start = time.monotonic() - dj.leases.START_GAP
     while True:
         for jid, t in list(threads.items()):
