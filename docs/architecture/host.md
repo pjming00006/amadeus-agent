@@ -120,7 +120,10 @@ Dev jobs reuse `provider_chat` with four extra variables: `RA_CLI_GUARD` (stubs 
 [Background dev jobs](dev-jobs.md#background-dev-jobs)), `RA_WORKDIR` (the job's git worktree), `RA_REPLY_TEXTS=1` for
 reviews (the reply line gets `"texts"`, every assistant message of the turn: Claude switches to
 `--output-format stream-json --verbose` for it, subagents' messages left out; Codex lists its `agent_message`
-items) and `RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
+items) and `RA_READONLY=1` for the reviewer. For Claude, this limits tools to Read, Grep, Glob and Bash.
+`--permission-mode dontAsk` and the allowlist limit shell commands to `git diff/log/show/status` and
+`make validate`. Claude uses the profile's review pin, then `agent_settings.review_model`, then
+`claude-opus-5-5`.
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
 agent that has `provider_chat` (`/new PROFILE`), independently of `agent_provider`.

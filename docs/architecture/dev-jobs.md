@@ -69,7 +69,7 @@ file keeps `dev_session` (round 0), `dev_sessions` (every dev turn, in order) an
 
 The shared route dispatcher chooses the profile at the first agent turn. The worker keeps that provider,
 account and the profile's model pins for later turns. The dev pin applies to dev, fix, sync and check-fix
-turns. Claude review uses the review pin, then `review_model` (Sonnet by default). Codex review uses the
+turns. Claude review uses the review pin, then `review_model`, then `claude-opus-5-5`. Codex review uses the
 review pin, then `codex_review_model`, then the dev model. A refused review model goes through ordinary
 job failure, including when a continuation opens with a review. A replay-safe quota refusal at the first
 turn can advance the whole job through the saved chain. A later quota refusal stops the job.
