@@ -22,8 +22,8 @@
   (the pinned overview's message id and on/off) -> a temporary dir
 - ra_common.awake (keep-awake holds, root's first-seen record, the idle override and config) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
-  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job() and
-  verify_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
+  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job(),
+  verify_job(), check_decision(), pause_job() and resume_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
   read it; root's kept job copies in SIGNED_COPIES, keep_signed(); every call's trace id in ROOT_CALLS), and
   signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY); kill_strays() finds
   nothing (never asks systemd or kills a real process, e.g. `make validate` run from the bridge's own service by
@@ -178,9 +178,9 @@ ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under
 _real_sign, _real_check_job, _real_verify_job = turn_record.sign, turn_record.check_job, turn_record.verify_job
 
 
-def keep_signed(job):
+def keep_signed(job, iat=0):
     """Root's kept copy of `job`, as `ra-turn sign job` leaves it (for a job a test saves straight to the queue)."""
-    SIGNED_COPIES[job["id"]] = ra_common.signed.kept_copy(job, 0)
+    SIGNED_COPIES[job["id"]] = ra_common.signed.kept_copy(job, iat)
 
 
 def _sign(what, obj, run=None, trace_id=None):
@@ -195,7 +195,7 @@ def _sign(what, obj, run=None, trace_id=None):
         if what == "decision":
             return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
         stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time())
-        keep_signed(obj)
+        keep_signed(obj, stamp["iat"])
         return stamp, None, False
     except ra_common.Refused as e:
         return None, str(e), True
@@ -251,6 +251,32 @@ def _check_decision(req, run=None, trace_id=None):
 
 
 turn_record.check_decision = _check_decision
+PAUSED_JOBS = {}  # job id -> when root saw its decision pause begin (the root-only dev-jobs-paused.json)
+
+
+def _pause_job(job_id, run=None, trace_id=None):
+    import time
+    ROOT_CALLS.append(("pause_job", trace_id))
+    now = int(time.time())
+    try:
+        jid = ra_common.signed.check_pause({"job": job_id}, SIGNED_JOBS, PAUSED_JOBS)
+    except ra_common.Refused as e:
+        return None, str(e), True
+    PAUSED_JOBS[jid] = now
+    return {"job": jid, "since": now}, None, False
+
+
+def _resume_job(job, run=None, trace_id=None):
+    ROOT_CALLS.append(("resume_job", trace_id))
+    try:
+        body, since = ra_common.signed.check_resume(SIGN_KEY, SIGNED_COPIES.get(job.get("id")) or {}, job,
+                                                    SIGNED_JOBS, PAUSED_JOBS)
+    except ra_common.Refused as e:
+        return None, str(e), True
+    return {"job": body, "since": since}, None, False
+
+
+turn_record.pause_job, turn_record.resume_job = _pause_job, _resume_job
 
 
 def agent_actions(action):
