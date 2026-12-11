@@ -26,6 +26,11 @@ class InteractiveWithoutRaRoot(unittest.TestCase):
         fake = self.tmp / "bin/codex"
         fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$HOME/codex-args"\n')
         fake.chmod(0o755)
+        # The provider runs `python3 -I`, which ignores PYTHONDONTWRITEBYTECODE: add -B so the helper's
+        # imports leave no __pycache__ in host/lib (test_accounts greps every file there).
+        python = self.tmp / "bin/python3"
+        python.write_text(f'#!/bin/sh\nexec {shutil.which("python3")} -B "$@"\n')
+        python.chmod(0o755)
 
     def serve(self, provider):
         """codex_interactive as as_account runs it: absolute sources, strict mode, `cd ~`, no RA_ROOT."""
