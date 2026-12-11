@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from chat import chat_selection
 import accounts  # same directory
 import host_config  # same directory
-from devjobs.dev_job_leases import WHOLE_REPO, lease_of, needs_decision, scope_of, short_lease
+from devjobs.dev_job_leases import WHOLE_REPO, lease_of, needs_decision, scope_of, short_lease, waiting_for_slot
 from devjobs.dev_job_recovery import continues_label
 from chat.telegram_format import compact_duration, shorten
 
@@ -53,6 +53,8 @@ def job_state(job, now, position=None):
         so_far = compact_duration((now - started).total_seconds()) if started else None
         word = "needs decision" if needs_decision(job) else "paused" if job.get("waiting") else "running"
         state = f"{word} {so_far}" if so_far else word
+        if waiting_for_slot(job):
+            state = "waiting for a free slot"
         if job.get("round"):
             state += f" · review {job['round']}/{1 if job.get('review_only') else MAX_ROUNDS}"
         return state
@@ -102,6 +104,8 @@ def job_emoji(job):
         return "⚠️"  # done, but with findings left or needing the owner
     if needs_decision(job):
         return "⚠️"  # waits for the owner (agent-dev decide)
+    if waiting_for_slot(job):
+        return "⏳"
     if job.get("status") == "running" and job.get("waiting"):
         return "⏸️"  # paused until another job ends (lib/devjobs/dev_job_leases.py)
     return JOB_EMOJI.get(job.get("status"), "❓")

@@ -27,10 +27,13 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
    At most **3 review rounds** and **120 minutes** per job. If review round 2 still has blocking findings,
-   the job pauses (`needs decision`) and the agent explains the findings in the chat that queued it. Answer
+   the job pauses (`needs decision`). The agent explains the findings in the conversation that queued it
+   if it can still resume there. Otherwise it uses the dev chat or the usual chat fallback. Answer
    there with **continue** (one more fix and review round), **accept** (done, "accepted with follow-ups": the
    findings go on the PR as follow-ups) or **stop** (done, findings left); the agent runs
-   `agent-dev decide ID continue|accept|stop`. No answer within 24 h ends it with findings left
+   `agent-dev decide ID continue|accept|stop`. No answer within 24 h ends it with findings left.
+   After **continue**, the job takes the next free slot ahead of queued jobs. You can cancel it
+   while it shows `waiting for a free slot`
    ([details](../architecture/dev-jobs.md#background-dev-jobs)).
    If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
    agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
@@ -135,7 +138,7 @@ allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (defa
 | `/jobs` | queued, running and recent jobs |
 | `/job ID` | details and the log tail |
 | `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
-| `/devchat here` | (in a group) all dev-job messages go there: progress and results, PR sync cards, pre-merge checks, failed-job checks |
+| `/devchat here` | (in a group) send progress and results, PR sync cards, pre-merge checks and failed-job checks there |
 | `/devchat off` | back to the default: each job's messages go to the chat it was started from |
 | `/devchat` | shows the current dev chat |
 

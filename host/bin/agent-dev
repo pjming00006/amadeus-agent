@@ -40,10 +40,10 @@ dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approv
 A continuation of the PR keeps the earlier job's choice unless it passes --keep-hold or --no-keep-hold.
 
 decide answers a job that waits for the owner after review round 2 ("needs decision";
-lib/devjobs/dev_job_decision.py): continue runs fix round 2 and review round 3, accept ends it "done" (accepted
-with follow-ups: the findings go to the PR as follow-ups), stop ends it with findings left. Run it only because the
-owner said so in chat. Root signs the decision (`sudo ra-turn sign decision`, refused where queuing a job is) and the
-job has root check it before it acts on it.
+lib/devjobs/dev_job_decision.py). Continue waits for a free slot, then runs fix round 2 and review round 3.
+Accept ends the job with the findings recorded as PR follow-ups. Stop ends it with findings left. Run the
+command only when the owner asks in chat. Root signs the decision (`sudo ra-turn sign decision`, refused
+where queuing a job is) and the job has root check it before it acts on it.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
@@ -64,6 +64,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
+from devjobs.job_queue import job_claim_lock  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
@@ -159,15 +160,21 @@ def cmd_decide(a):
         dj.job_action(job or {"id": a.id}, "decide", "refused", reason, choice=a.choice)
         sys.exit(f"error: {message}")
 
+    def waiting_job():
+        try:
+            job = dj.load_job(a.id)
+        except FileNotFoundError:
+            refuse("not_found", "no such job")
+        if not leases.needs_decision(job):
+            refuse("not_waiting", f"job {a.id} isn't waiting for a decision (it is {job.get('status')}); "
+                   "agent-dev show it for its state", job)
+        if dj.decision_path(a.id).exists():
+            refuse("already_submitted", f"a decision for job {a.id} is already pending", job)
+        return job
+
     if not dj.ID_RE.fullmatch(a.id or ""):
         refuse("invalid_id", "not a job ID", {})
-    try:
-        job = dj.load_job(a.id)
-    except FileNotFoundError:
-        refuse("not_found", "no such job")
-    if not leases.needs_decision(job):
-        refuse("not_waiting", f"job {a.id} isn't waiting for a decision (it is {job.get('status')}); "
-               "agent-dev show it for its state", job)
+    job = waiting_job()
     stamp, problem, refused = turn_record.sign("decision", {"job": a.id, "choice": a.choice},
                                                trace_id=dj.tracing.valid_trace_id(job.get("trace_id")))
     if problem:
@@ -175,7 +182,9 @@ def cmd_decide(a):
                       "root_unavailable", choice=a.choice)
         sys.exit(f"error: the decision wasn't recorded: root didn't sign it ({problem})")
     try:
-        host_config.write_json(dj.decision_path(a.id), stamp)
+        with job_claim_lock():
+            waiting_job()  # the worker may have taken a decision while root was signing
+            host_config.write_json(dj.decision_path(a.id), stamp)
     except OSError:
         dj.job_action(job, "decide", "error", "write_failed", choice=a.choice)
         raise
