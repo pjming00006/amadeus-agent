@@ -1,4 +1,4 @@
-"""Owner cards: the wake bot's platform-neutral send port for cards that ask the owner to tap something.
+"""Owner cards, command answers and notices: the wake bot's platform-neutral send port.
 
 Model (no chat-platform field names):
   Card    destination (an opaque id the adapter gave: the owner's private chat or a checked group), text, style
@@ -13,10 +13,11 @@ Model (no chat-platform field names):
           platform's automatic links). Producers keep their own checks (owner, preview binding, label, expiry,
           signature) on these fields.
 
-Port (this module's functions; one adapter today, telegram_cards.py): send / try_send / reply a card, edit or
-clear a card already sent, route an approval to a checked group or the private chat (and tell a group its request
-moved), parse a tap, check it came through the authenticated channel, and answer it (toast, finish the card with a
-result line, clear its buttons). Delivery is synchronous: nothing here queues or retries.
+Port (this module's functions; one adapter today, telegram_cards.py): send / try_send / reply a card, answer a
+command with plain text (answer; answer_long when it may not fit one message), edit or clear a card already sent,
+route an approval to a checked group or the private chat (and tell a group its request moved), parse a tap, check it
+came through the authenticated channel, and answer it (toast, finish the card with a result line, clear its
+buttons). Delivery is synchronous: nothing here queues or retries.
 docs/architecture/chat-channels.md "Wake-bot owner cards" says what another chat adapter must provide.
 """
 
@@ -101,6 +102,16 @@ def try_send(card):
 def reply(card):
     """Answer the incoming command with a card, as the response to that request."""
     return _adapter().reply(card)
+
+
+def answer(destination, text):
+    """reply with a plain text, its first line shown as the title."""
+    return reply(Card(destination, text, style=TITLED))
+
+
+def answer_long(destination, text):
+    """answer, for a text that may be too long for one message (a list): the adapter splits it and keeps the order."""
+    return _adapter().answer_long(destination, text)
 
 
 def clear_sent(destination, message):

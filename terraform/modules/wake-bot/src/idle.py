@@ -18,6 +18,7 @@ import secrets
 import time
 
 import activity
+import cards
 import handler as h
 import owner_decision
 from email_approval import APPROVAL_TTL, approval_key, is_owner
@@ -45,23 +46,23 @@ def parse(text):
 def cmd_idle(text, chat_id, user_id):
     parsed = parse(text)
     if parsed is None:
-        return h.telegram_reply(chat_id, notice("⏱ Idle settings", ("Usage", USAGE), EXPLAIN))
+        return cards.answer(chat_id, notice("⏱ Idle settings", ("Usage", USAGE), EXPLAIN))
     op, name, value = parsed
     action, said = f"idle-{op}", " ".join(filter(None, ("/idle", "reset" if op == "reset" else "", name, value)))
     details = {"setting": name, "value": value or None}
     if not h.CHAT_QUEUE_URL:
         activity.record("power", action, "failed", None, h.who(user_id), said,
                         dict(details, reason="Telegram chat isn't set up"))
-        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
+        return cards.answer(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
     if not is_owner(user_id):  # the owner's alone, like every approval
         activity.record("power", action, "refused", None, h.who(user_id), said, dict(details, reason="not the owner"))
-        return h.telegram_reply(chat_id, notice("⛔ Not allowed", "Only the owner can change the idle settings."))
+        return cards.answer(chat_id, notice("⛔ Not allowed", "Only the owner can change the idle settings."))
     key = approval_key()
     if not key or not str(user_id).isdigit():
         activity.record("power", action, "failed", None, h.who(user_id), said,
                         dict(details, reason="approvals aren't set up"))
-        return h.telegram_reply(chat_id, notice("❌ Idle settings not changed", ("Reason", "approvals aren't set up"),
-                                                "Run make email-approval-key on the laptop."))
+        return cards.answer(chat_id, notice("❌ Idle settings not changed", ("Reason", "approvals aren't set up"),
+                                            "Run make email-approval-key on the laptop."))
     now = int(time.time())
     token = {"v": 1, "act": "idle", "op": op, "name": name, "value": value, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": str(user_id)}
@@ -69,4 +70,4 @@ def cmd_idle(text, chat_id, user_id):
     activity.record("power", action, "approved", None, h.who(user_id), said, details)
     print(f"idle {op} {name} by {user_id}")
     note = h.queue_for_bridge({"idle_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})
-    return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms
+    return cards.answer(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms

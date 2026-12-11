@@ -77,8 +77,8 @@ host/bin/ra-settings             Show runtime settings or propose an owner-appro
 host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host
 wake-bot/src/settings_runtime.py  Load a fresh settings snapshot per Lambda invocation
 wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
-wake-bot/src/cards.py           Owner cards: the neutral card and tap model and the send port
-wake-bot/src/telegram_cards.py  Telegram adapter for owner cards: buttons, taps, group check, moved notice
+wake-bot/src/cards.py           Send port for owner cards, command replies and notices: the neutral card and tap model
+wake-bot/src/telegram_cards.py  Telegram adapter for the send port: buttons, taps, replies, long-answer split, group check, moved notice
 wake-bot/src/chats.py           Task destinations: platform + opaque chat id, their stored form and the chat-lookup port
 wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, a replaced group's new id
 wake-bot/src/inbound.py         Incoming chat events: message, reaction, bot membership, group with a new id
@@ -459,8 +459,8 @@ scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the h
                             pins.py (laptop: model manifests in models/, vllm-requirements.txt + FlashInfer kernels);
                             docs/architecture/gpu-model-server.md
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
-                            callback_parts, webhook_call); owner cards go through cards.py (telegram_cards.py
-                            renders them and parses taps), task chat lookups through chats.py (telegram_chats.py);
+                            callback_parts, webhook_call); owner cards, command replies and notices go through cards.py
+                            (telegram_cards.py renders them and parses taps), task chat lookups through chats.py (telegram_chats.py);
                             incoming messages become inbound.py events (telegram_inbound.py) for inbound_rules.py;
                             the chat queue (send_to_bridge) and SSM (ssm_value, secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             owner_decision.py: signing registry and signature checks for decisions and root-signed requests;

@@ -3,12 +3,13 @@ what wakes the host, what is recorded and what is refused. No platform field nam
 request (telegram_inbound.py).
 
 Every message queued here carries body(): the same fields for every platform plus "platform", the destination's.
-Answers still go out through handler.telegram_reply, and the command table is handler.COMMANDS.
+Answers go out through the send port (cards.answer), and the command table is handler.COMMANDS.
 """
 
 import re
 
 import activity
+import cards
 import handler as h
 import inbound
 from commands import HELP
@@ -43,15 +44,15 @@ def handle_message(event, headers):
             telegram_settings.record("set" if len(text.split()) > 1 else "show", "refused", "system",
                                      reason="not_owner")
         print(f"rejected {event.destination.platform} user {user_id}")
-        return h.telegram_reply(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
+        return cards.answer(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
 
     group_order = {"update_id": event.order} if event.group else {}
     if file:
         if file.limit and (file.size or 0) > file.limit:
             mb = 1024 * 1024
-            return h.telegram_reply(chat_id, notice("❌ File too big", ("Size", f"{file.size / mb:.1f} MB"),
-                                                    ("Limit", f"{file.limit // mb} MB (bot downloads)"),
-                                                    "Nothing was sent to the agent."))
+            return cards.answer(chat_id, notice("❌ File too big", ("Size", f"{file.size / mb:.1f} MB"),
+                                                ("Limit", f"{file.limit // mb} MB (bot downloads)"),
+                                                "Nothing was sent to the agent."))
         return forward_to_chat(event, **group_order)  # a caption is never a command
     if not text.startswith("/"):
         return forward_to_chat(event, **group_order)  # chat: the agent answers, in order
@@ -68,7 +69,7 @@ def handle_message(event, headers):
         return forward_command(event)
     if where == h.BRIDGE_IF_UP:
         return host_report(event)
-    return h.telegram_reply(chat_id, h.UNKNOWN)
+    return cards.answer(chat_id, h.UNKNOWN)
 
 
 def body(event, **extra):
@@ -82,7 +83,7 @@ def body(event, **extra):
 def forward_to_chat(event, **extra):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not h.CHAT_QUEUE_URL:
-        return h.telegram_reply(event.destination.chat_id, HELP)
+        return cards.answer(event.destination.chat_id, HELP)
     file, quote = event.file, event.quote
     if file:
         extra["file"] = {"kind": file.kind, "file_id": file.file_id, "name": file.name, "mime": file.mime,
@@ -93,7 +94,7 @@ def forward_to_chat(event, **extra):
         extra["reply_to"] = {"from": quote.author, "name": quote.name, "text": quote.text, "partial": quote.partial,
                              "media": quote.media, "message_id": quote.message_id}
     note = h.queue_for_bridge(body(event, **extra))
-    return h.telegram_reply(event.destination.chat_id, note) if note else h.http(200, "ok")  # running: it replies
+    return cards.answer(event.destination.chat_id, note) if note else h.http(200, "ok")  # running: it replies
 
 
 # Bridge commands that change something (or that the owner's rule wants seen), recorded here when the queue
@@ -145,12 +146,12 @@ def forward_command(event):
     if name == "overview" and event.group:
         if not from_owner(event) or event.as_chat:
             activity.record("chat", "overview", "refused", actor=h.who(user_id), details={"reason": "not_owner"})
-            return h.telegram_reply(chat_id, notice("⛔ Owner only"))
+            return cards.answer(chat_id, notice("⛔ Owner only"))
         extra["update_id"] = event.order
     if name == "mailchat":
         if not from_owner(event):
             activity.record("chat", "mailchat", "refused", actor=h.who(user_id), details={"reason": "not_owner"})
-            return h.telegram_reply(chat_id, notice("⛔ Owner only"))
+            return cards.answer(chat_id, notice("⛔ Owner only"))
         if type(event.order) is int:
             extra["update_id"] = event.order
     if name in ("new", "here", "chats", "where", "agent", "stopjob"):
@@ -179,13 +180,13 @@ def host_report(event):
     to report on it."""
     chat_id = event.destination.chat_id
     if not h.CHAT_QUEUE_URL:
-        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't report. Try /status."))
+        return cards.answer(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't report. Try /status."))
     state = h.instance()["State"]["Name"]
     if state != "running":
         cmd = event.text.split()[0].split("@")[0]  # as typed (not command_name: keeps its case)
         hint = f"Try {cmd} in a minute." if state == "pending" else "Send /wake to start it."
-        return h.telegram_reply(chat_id, notice(f"{h.STATE_EMOJI.get(state, '⚪')} Host {state}",
-                                                ("Host", h.HOST_LABEL), hint))
+        return cards.answer(chat_id, notice(f"{h.STATE_EMOJI.get(state, '⚪')} Host {state}",
+                                            ("Host", h.HOST_LABEL), hint))
     h.send_to_bridge(body(event))
     return h.http(200, "ok")  # the bridge replies within seconds, even mid agent turn
 

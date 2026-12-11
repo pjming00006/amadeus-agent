@@ -73,7 +73,7 @@ def command(text, chat, user, date, update_id, headers):
             outcome, reason = "failed", "storage_unavailable"
             reply = notice("❌ Settings unavailable", ("Reason", UNAVAILABLE))
     record(action, outcome, h.who(user) if owner else "system", setting=key, reason=reason)
-    return h.telegram_reply(chat, reply)
+    return cards.answer(chat, reply)
 
 
 def preview(key, proposal):

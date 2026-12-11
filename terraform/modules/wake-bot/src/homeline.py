@@ -28,6 +28,7 @@ import secrets
 import time
 
 import activity
+import cards
 import handler as h
 import owner_decision
 from email_approval import APPROVAL_TTL, approval_key, is_owner
@@ -59,14 +60,14 @@ def cmd_switch(command, text, chat_id, user_id):
     parts = text.split()
     mode = parts[1].lower() if len(parts) > 1 else "status"
     if mode not in MODES or len(parts) > 2:
-        return h.telegram_reply(chat_id, notice(f"❓ Unknown /{command} option",
-                                                ("Usage", f"/{command} on | off | status")))
+        return cards.answer(chat_id, notice(f"❓ Unknown /{command} option",
+                                            ("Usage", f"/{command} on | off | status")))
     action, said = sw["action"] + mode, f"/{command} {mode}"
     if not h.CHAT_QUEUE_URL:
         if mode != "status":
             activity.record("homeline", action, "failed", None, h.who(user_id), said,
                             {"reason": "Telegram chat isn't set up"})
-        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
+        return cards.answer(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
     if mode == "status":
         state = h.instance()["State"]["Name"]
         if state == "running":
@@ -75,18 +76,18 @@ def cmd_switch(command, text, chat_id, user_id):
                 body["laptop"] = True
             h.send_to_bridge(body)
             return h.http(200, "ok")  # the bridge answers within seconds
-        return h.telegram_reply(chat_id, notice(sw["title"], ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
-                                                sw["stopped"]))
+        return cards.answer(chat_id, notice(sw["title"], ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
+                                            sw["stopped"]))
     if not is_owner(user_id):  # the switch is the owner's alone, like every approval
         activity.record("homeline", action, "refused", None, h.who(user_id), said, {"reason": "not the owner"})
-        return h.telegram_reply(chat_id, notice("⛔ Not allowed", f"Only the owner can switch {sw['name']}."))
+        return cards.answer(chat_id, notice("⛔ Not allowed", f"Only the owner can switch {sw['name']}."))
     key = approval_key()
     if not key or not str(user_id).isdigit():
         activity.record("homeline", action, "failed", None, h.who(user_id), said,
                         {"reason": "approvals aren't set up"})
-        return h.telegram_reply(chat_id, notice(f"❌ {sw['label']} not changed",
-                                                ("Reason", "approvals aren't set up"),
-                                                "Run make email-approval-key on the laptop."))
+        return cards.answer(chat_id, notice(f"❌ {sw['label']} not changed",
+                                            ("Reason", "approvals aren't set up"),
+                                            "Run make email-approval-key on the laptop."))
     now = int(time.time())
     token = {"v": 1, "act": sw["act"], "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": str(user_id)}
@@ -94,4 +95,4 @@ def cmd_switch(command, text, chat_id, user_id):
     activity.record("homeline", action, "approved", None, h.who(user_id), said)
     print(f"{command} {mode} by {user_id}")
     note = h.queue_for_bridge({"homeline_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})
-    return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms
+    return cards.answer(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms

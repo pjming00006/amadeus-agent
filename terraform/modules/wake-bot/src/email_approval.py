@@ -338,7 +338,7 @@ def cmd_peer(text, chat_id, user_id, date, update_id):
     """Queue a status request or sign a change from the owner."""
     if not is_owner(user_id):
         activity.record("peer", "command", "refused", actor=h.who(user_id), details={"reason": "not_owner"})
-        return h.telegram_reply(chat_id, notice("⛔ Owner only"))
+        return cards.answer(chat_id, notice("⛔ Owner only"))
     words = text.lower().split()[1:]
     op = words[0] if words else "status"
     if op == "status" and len(words) <= 1:
@@ -347,26 +347,26 @@ def cmd_peer(text, chat_id, user_id, date, update_id):
           and re.fullmatch(r"[a-z0-9#-]{1,24}", words[1])):
         if type(date) is not int or date < 0 or type(update_id) is not int or update_id < 0:
             activity.record("peer", op, "refused", actor=h.who(user_id), details={"reason": "missing_update"})
-            return h.telegram_reply(chat_id, notice("❌ Mail request failed", "Send the command again."))
+            return cards.answer(chat_id, notice("❌ Mail request failed", "Send the command again."))
         key = approval_key()
         if not key:
             activity.record("peer", op, "failed", actor=h.who(user_id), details={"reason": "no_key"})
-            return h.telegram_reply(chat_id, notice("❌ Approvals unavailable", "Run make email-approval-key."))
+            return cards.answer(chat_id, notice("❌ Approvals unavailable", "Run make email-approval-key."))
         now = int(time.time())
         token = {"v": 2, "act": "peer", "op": op, "arg": words[1], "n": secrets.token_hex(16),
                  "order": f"{date}:{update_id}", "iat": now, "exp": now + APPROVAL_TTL, "u": user_id}
         token["sig"] = owner_decision.sign("peer_command", key, token)
         body = {"peer_approval": token}
     else:
-        return h.telegram_reply(chat_id, notice("❓ Unknown /peer option",
-                                "Use /peer status, /peer off NAME|all, /peer on NAME or /peer resume RA-123."))
+        return cards.answer(chat_id, notice("❓ Unknown /peer option",
+                            "Use /peer status, /peer off NAME|all, /peer on NAME or /peer resume RA-123."))
     try:
         note = h.queue_for_bridge(h.chat_body(chat_id, user_id, {}, "", **body))
     except Exception as e:  # noqa: BLE001
         activity.record("peer", op, "failed", actor=h.who(user_id), details={"reason": e.__class__.__name__})
-        return h.telegram_reply(chat_id, notice("❌ Mail request failed"))
+        return cards.answer(chat_id, notice("❌ Mail request failed"))
     activity.record("peer", op, "started", actor=h.who(user_id))
-    return h.telegram_reply(chat_id, note or notice("⏳ Mail request queued"))
+    return cards.answer(chat_id, note or notice("⏳ Mail request queued"))
 
 
 def handle_drive_callback(tap):
@@ -456,7 +456,7 @@ def cmd_sendas(text, chat_id, user_id):
     """/sendas: the two buttons; the host's bridge reports the current setting below if the host runs."""
     activity.record("sendas", "menu", "done", None, h.who(user_id), "/sendas menu shown")
     if not h.CHAT_QUEUE_URL:
-        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get the choice."))
+        return cards.answer(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get the choice."))
     state = h.instance()["State"]["Name"]
     if state == "running":
         h.send_to_bridge({"sendas_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""})

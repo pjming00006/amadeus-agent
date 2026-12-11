@@ -110,8 +110,9 @@ class LambdaReplyTest(unittest.TestCase):
                                         "date": 1, "platform": "telegram"}])
 
     def test_long_quote_capped(self):
+        import telegram_inbound
         self.send(text="tl;dr?", reply_to_message={"message_id": 4, "from": BOT, "text": "x" * 5000})
-        self.assertEqual(len(self.queued[0]["reply_to"]["text"]), h.REPLY_TEXT_MAX)
+        self.assertEqual(len(self.queued[0]["reply_to"]["text"]), telegram_inbound.REPLY_TEXT_MAX)
 
     def test_command_with_reply_still_runs(self):
         reply = self.send(text="/status", reply_to_message={"message_id": 4, "from": BOT, "text": "hi"})
