@@ -68,7 +68,8 @@ host/lib/chat/dev_chat.py        /devchat here|off: group for job notices, PR sy
                             Decision turns use it as a fallback. Delivery checks owner membership.
 host/lib/devjobs/dev_job_decision.py pauses a job whose review round 2 still has blocking findings until the owner's
                             agent-dev decide continue|accept|stop (root-signed, `ra-turn sign/check decision`) or 24 h.
-                            After continue, the job reclaims a slot ahead of queued jobs.
+                            After continue, the job reclaims a slot ahead of queued jobs. After a worker restart a
+                            waiting job waits again (`ra-turn pause/resume job`, jobs/<id>.pause, Runner.resume).
 host/lib/prompts/job-decision.md    the paused job's read-only decision turn (findings in an untrusted block)
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
@@ -397,7 +398,8 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             signs agent-tasks create/followup/move/edit (the Lambda requires it, origin_kind from root)
                             and new dev jobs only for turns that may ask, never for a process detached from its
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
-                            rebuilds from it); the bridge kills a turn's detached leftovers at its end
+                            rebuilds from it); `pause job` / `resume job` keep a dev job's decision pause across a
+                            worker restart; the bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start
                             [--wait]/stop; root signs the request the wake-bot Lambda needs, src/gpu.py, signed.py

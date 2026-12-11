@@ -96,7 +96,8 @@ from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
 from devjobs.dev_job_git import JobError, git, github_repo_from_url
 from devjobs.dev_job_steps import JobSteps
-from devjobs.dev_job_decision import ACCEPTED, CHOICES as DECISIONS, DecisionSteps, decision_path  # noqa: F401 (agent-dev)
+from devjobs.dev_job_decision import (ACCEPTED, CHOICES as DECISIONS, DecisionSteps,  # noqa: F401 (agent-dev)
+                                     decision_path, pause_path)
 from devjobs.dev_job_routing import RouteSteps, SafeStartFailure, route_fields
 from devjobs import dev_job_worker
 from ra_common.signed import job_branch
@@ -339,6 +340,7 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
         self.pending_merge_review = None
         self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)
         self.followup_findings = []
+        self.first_review_commit = None  # the commit review round 1 read, for the later rounds' prompts
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
 
     def _git(self, cwd, *args, check=True):
@@ -679,7 +681,7 @@ def review_words(job):
     return f"approved after {job['round']} round(s)"
 
 
-def run_job(job, tg, default_chat, *, legacy_holder=None):
+def run_job(job, tg, default_chat, *, legacy_holder=None, resume=None):  # resume: DecisionSteps.resume's since
     if not claim(job):
         return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
@@ -694,7 +696,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
                 if job.get("sync") and (sync := checkpoint.get("pending_sync")):
                     runner.pending_merge_review = dict(sync, head=checkpoint["head"])
                 raise leases.PRHeld(legacy_holder)
-            verdict, result = runner.run()
+            verdict, result = runner.run() if resume is None else runner.resume(resume)
         except leases.PRHeld as e:
             holder = e.holder
             runner.note(str(e))
@@ -785,6 +787,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
         else:
             runner.cleanup()
         (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
+        pause_path(job["id"]).unlink(missing_ok=True)
         leases.unmark_active(JOBS_DIR, job["id"])
 
 

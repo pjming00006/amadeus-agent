@@ -138,51 +138,57 @@ class JobSteps:
         self.tell("in review", ("Link", self.job.get("pr_url") or self.job.get("compare_url")))
         return self.review_rounds(1, summary, last_comment)
 
-    def review_rounds(self, first, summary, last_comment=None):
+    def review_rounds(self, first, summary, last_comment=None, *, paused=None):
+        """paused: (round `first`'s saved review, when its decision pause began) after a worker restart
+        (Runner.resume): wait for the decision again instead of reviewing that round."""
         job, branch, base_ref, dev_dir, gh = self.job, self.branch, self.base_ref, self.dev_dir, self.gh
         cont = job.get("continues")
         verdict = None
-        first_review_commit = None
         for rnd in range(first, MAX_ROUNDS + 1):
-            self.update(round=rnd)
-            # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
-            sync = self.ensure_synced(rnd)
-            self.review_checkout()
-            if rnd == 1 and cont:
-                ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, MAX_ROUNDS)
-            elif rnd == 1:
-                ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
-                       f"PR description by the dev agent:\n{summary}")
+            if paused and rnd == first:
+                result, since = paused
+                verdict = result.get("verdict")
+                choice = self.resume_decision(rnd, since)
             else:
-                previous = job["review_commit"]
-                ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and code changed "
-                       f"since commit `{previous}` in the diff pieces.")
-                if first_review_commit and first_review_commit != previous:
-                    ask += f" Round 1 reviewed commit `{first_review_commit}`."
-                ask += f" Dev agent says:\n{summary}"
-            ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
-            if self.check_line:  # after a dev or fix turn of this job; a continuation's first round has none
-                ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
-            result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
-            if rnd == 1:
-                first_review_commit = job["review_commit"]
-            verdict = result["verdict"]
-            self.update(verdict=verdict)
-            if verdict == "approve":
-                self.tell(f"review {rnd} approved", emoji="✅")
-                break
-            if rnd == MAX_ROUNDS:
-                self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
-                break
-            if self.needs_decision(rnd):  # the owner decides scope vs completeness (lib/devjobs/dev_job_decision.py)
-                choice = self.await_decision(rnd, result)
-                if choice == "accept":
-                    verdict = ACCEPTED
-                    self.update(verdict=verdict)
-                    self.accept_findings(rnd, result)
+                self.update(round=rnd)
+                # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
+                sync = self.ensure_synced(rnd)
+                self.review_checkout()
+                if rnd == 1 and cont:
+                    ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, MAX_ROUNDS)
+                elif rnd == 1:
+                    ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
+                           f"PR description by the dev agent:\n{summary}")
+                else:
+                    previous = job["review_commit"]
+                    ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and code changed "
+                           f"since commit `{previous}` in the diff pieces.")
+                    if self.first_review_commit and self.first_review_commit != previous:
+                        ask += f" Round 1 reviewed commit `{self.first_review_commit}`."
+                    ask += f" Dev agent says:\n{summary}"
+                ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
+                if self.check_line:  # after a dev or fix turn of this job; a continuation's first round has none
+                    ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
+                result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
+                if rnd == 1:
+                    self.first_review_commit = job["review_commit"]
+                verdict = result["verdict"]
+                self.update(verdict=verdict)
+                if verdict == "approve":
+                    self.tell(f"review {rnd} approved", emoji="✅")
                     break
-                if choice != "continue":  # stop or timeout: findings left, as after the last round
+                if rnd == MAX_ROUNDS:
+                    self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
                     break
+                # The owner decides scope vs completeness (lib/devjobs/dev_job_decision.py).
+                choice = self.await_decision(rnd, result) if self.needs_decision(rnd) else "continue"
+            if choice == "accept":
+                verdict = ACCEPTED
+                self.update(verdict=verdict)
+                self.accept_findings(rnd, result)
+                break
+            if choice != "continue":  # stop or timeout: findings left, as after the last round
+                break
             self.tell(f"review {rnd} has findings", ("Findings", len(blocking_findings(result))), "The dev agent is fixing them.",
                       emoji="🔁")
             head = self._git(dev_dir, "rev-parse", "HEAD")

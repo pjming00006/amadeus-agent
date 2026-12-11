@@ -20,6 +20,12 @@ can't read either), each in its own signing domain:
         next to the job; the paused job's worker has root check it (`sudo ra-turn check decision`, only from
         remote-agent-jobs.service): signed after the pause began, for that job, each nonce once. Refused in the
         same turns as a job (read-only, correspondent mail, detached).
+  pause  the paused job's runner tells root when the pause begins (`sudo ra-turn pause job`, once per job that root
+        let run): root keeps that start, so the 24 h window can't be moved by the agent-owned record. After a worker
+        restart the worker has root check the job again (`sudo ra-turn resume job`, check_resume()) before it waits
+        again: the record's stamp matches root's kept copy, the fields root signed are unchanged, the branch is the
+        job's, and root saw the pause. Root answers with its copy and the pause start; a decision is still checked
+        as above.
   gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
         a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
         signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
@@ -272,6 +278,48 @@ def check_decision(key, req, now, seen):
     if stamp["nonce"] in seen:
         raise Refused("this decision was already used (a decision counts once)")
     return jid, stamp["choice"], stamp["nonce"]
+
+
+# ---- a paused dev job across a worker restart (ra-turn pause/resume job) ----------------------------------
+
+PAUSE_MAX_AGE = JOB_MAX_AGE  # how long root remembers when a job paused
+
+
+def check_pause(req, checked, paused):
+    """The runner's pause of job req["job"]: a job root let run, paused once. -> the job id."""
+    jid = req.get("job") if isinstance(req, dict) else None
+    if not (isinstance(jid, str) and JOB_ID(jid)) or req.keys() != {"job"}:
+        raise Refused("a pause names one job id")
+    if jid not in checked:
+        raise Refused("this job never ran")
+    if jid in paused:
+        raise Refused("this job already paused for a decision (a job pauses once)")
+    return jid
+
+
+def check_resume(key, kept, job, checked, paused):
+    """A job that waited for a decision when the worker restarted. -> (root's copy of the signed job, when the pause
+    began). Refused unless root let it run and saw it pause, its stamp is the one root kept, the fields root signed
+    are unchanged (check_retry) and its branch is the job's own. The decision itself is checked as before."""
+    jid = job.get("id") if isinstance(job, dict) else None
+    if not (isinstance(jid, str) and JOB_ID(jid)):
+        raise Refused("not a job id")
+    if jid not in checked:
+        raise Refused("this job never ran")
+    since = paused.get(jid)
+    if type(since) is not int:
+        raise Refused("root has no record of this job pausing for a decision")
+    body = check_retry(kept, job)
+    stamp = job.get("signed")
+    if not (isinstance(stamp, dict) and stamp.get("v") == 2 and type(stamp.get("iat")) is int
+            and stamp["iat"] == kept.get("iat") and isinstance(stamp.get("sig"), str) and HEX64(stamp["sig"])
+            and verify(key, _message(DURABLE_JOB_DOMAIN, job_text(body, stamp["iat"])), stamp["sig"])):
+        raise Refused("the job's signature doesn't match root's copy")
+    if body.get("continues") or body.get("sync"):
+        raise Refused("continuations and sync jobs never pause")
+    if job.get("branch") != job_branch(body):
+        raise Refused("the job's branch isn't the one root's copy names")
+    return body, since
 
 
 # ---- GPU box power (ra-gpu -> Lambda) ------------------------------------------------------------------------
