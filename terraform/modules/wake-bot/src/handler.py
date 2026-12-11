@@ -6,9 +6,10 @@ Three entry points on one Lambda Function URL:
                    COMMANDS table (answered here, or queued for the chat bridge on
                    the host, host/lib/chat/telegram_bridge.py); unknown ones are answered
                    here. Plain text is queued for the bridge, waking the host if
-                   it's stopped. So are photos and documents (file_of): only their
+                   it's stopped. So are photos and documents: only their
                    Telegram file_id and metadata, never the bytes; the bridge
-                   downloads them. /deploy and its 🚀 buttons are handled in deploy.py,
+                   downloads them. telegram_inbound.py turns an update into a
+                   neutral event (inbound.py), inbound_rules.py decides. /deploy and its 🚀 buttons are handled in deploy.py,
                    /bill (Cost Explorer) in bill.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
@@ -70,7 +71,8 @@ The host role may invoke this function, so nothing in a direct invocation is tru
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
 /sleep, /deploy, /sendas, /homeline, /laptop, /routes, /idle, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
-/stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued: forward_command) records one event in the activity bucket,
+/stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued:
+inbound_rules.forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
 
@@ -92,6 +94,7 @@ import activity
 from activity_event import valid_trace_id
 from commands import HELP
 from owner_decision import same
+from telegram_inbound import REPLY_TEXT_MAX, group_chat
 from tgfmt import BUTTON, kept_bold, notice, split_messages, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
@@ -225,7 +228,6 @@ def do_sleep(via="telegram"):
 
 UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 STATE_EMOJI = {"stopped": "💤", "stopping": "💤", "pending": "⏳", "running": "🟢"}
-TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile refuses bigger files
 
 
 def telegram_api(method, **params):
@@ -314,7 +316,8 @@ def append_result(chat_id, msg, result, **extra):
 
 
 def chat_body(chat_id, user_id, msg, text, **extra):
-    """An SQS body for the bridge about a Telegram message (or the message a button was under)."""
+    """An SQS body for the bridge about the message a button was under, or about none (msg {}: a signed command).
+    A chat message's is inbound_rules.body."""
     if group_chat(msg.get("chat")) and not msg.get("sender_chat"):
         extra["group_interaction"] = True
     return {"chat_id": chat_id, "user_id": user_id, "text": text,
@@ -373,7 +376,7 @@ def handle_callback_query(cq, headers):
                 and e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled", "discarded", "noop", "sent")
                 for e in activity.RECORDED):
             user_id, msg, _ = callback_parts(cq)
-            observe_group(msg, user_id, date=int(time.time()))
+            observe_group(msg, user_id, int(time.time()))
         return result
     finally:
         if not activity.RECORDED:
@@ -388,73 +391,9 @@ def handle_telegram(event, headers):
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
         return handle_callback_query(update["callback_query"], headers)
-    if update.get("message_reaction"):
-        return handle_reaction(update["message_reaction"])
-    if update.get("my_chat_member"):
-        return handle_bot_membership(update["my_chat_member"], update.get("update_id"))
-    msg = update.get("message") or {}
-    if msg.get("migrate_to_chat_id") or msg.get("migrate_from_chat_id"):
-        if not forward_group_migration(msg, update.get("update_id")):
-            return http(503, "try again")
-        import chats
-        import tasks  # a group became a supergroup: its tasks follow (tasks.py confirms it first)
-        if moved := chats.parse_move(msg):
-            tasks.chat_migrated(*moved)
-        return http(200, "ok")
-    chat_id = (msg.get("chat") or {}).get("id")
-    user_id = str((msg.get("from") or {}).get("id", ""))
-    text = (msg.get("text") or "").strip()
-    file = file_of(msg)
-    if file:
-        text = (msg.get("caption") or "").strip()
-    if not chat_id or not (text or file):
-        return http(200, "ok")  # voice, video, stickers, edits...: not handled (yet)
-
-    if user_id not in ALLOWED_USER_IDS:
-        if not file and command_name(text) == "settings":
-            import telegram_settings
-            telegram_settings.record("set" if len(text.split()) > 1 else "show", "refused", "system",
-                                     reason="not_owner")
-        print(f"rejected telegram user {user_id}")
-        return telegram_reply(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
-
-    update_id = update.get("update_id")
-    group_order = {"update_id": update_id} if group_chat(msg.get("chat")) else {}
-    if file:
-        if (file.get("size") or 0) > TG_DOWNLOAD_LIMIT:
-            mb = file["size"] / (1024 * 1024)
-            return telegram_reply(chat_id, notice("❌ File too big", ("Size", f"{mb:.1f} MB"),
-                                                  ("Limit", f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB (bot downloads)"),
-                                                  "Nothing was sent to the agent."))
-        return forward_to_chat(chat_id, user_id, msg, text, file, **group_order)  # a caption is never a command
-    if not text.startswith("/"):
-        return forward_to_chat(chat_id, user_id, msg, text, **group_order)  # chat: the agent answers, in order
-    where, run = COMMANDS.get(command_name(text), (None, None))
-    if where != BRIDGE:
-        observe_group(msg, user_id, update_id)
-    if where == LAMBDA:
-        if run is cmd_settings:
-            return run(text, chat_id, user_id, msg.get("date"), update_id, headers)
-        if run is cmd_peer:
-            return run(text, chat_id, user_id, msg.get("date"), update_id)
-        return run(text, chat_id, user_id)
-    if where == BRIDGE:
-        return forward_command(chat_id, user_id, msg, text, update_id)
-    if where == BRIDGE_IF_UP:
-        return host_report(chat_id, user_id, msg, text)
-    return telegram_reply(chat_id, UNKNOWN)
-
-
-GROUP_TYPES = ("group", "supergroup")
-REACTIONS_MAX = 5  # Telegram allows up to 3 per user (Premium); anything past this is dropped
-
-
-def group_id(cid):
-    return type(cid) is int and cid < 0
-
-
-def group_chat(chat):
-    return isinstance(chat, dict) and chat.get("type") in GROUP_TYPES and group_id(chat.get("id"))
+    import inbound_rules
+    import telegram_inbound
+    return inbound_rules.handle(telegram_inbound.parse(update), headers)
 
 
 def queue_group_event(kind, body, **details):
@@ -474,56 +413,20 @@ def queue_group_event(kind, body, **details):
     return True
 
 
-def observe_group(msg, user_id, update_id=None, date=None):
-    """Some commands and taps finish in the Lambda; pass their owner interaction on without waking."""
-    from email_approval import is_owner
-    chat = msg.get("chat")
-    if not CHAT_QUEUE_URL or not group_chat(chat) or msg.get("sender_chat") or not is_owner(user_id):
-        return
+def queue_observation(body):
+    """The owner did something in a group that the Lambda finished itself: tell the bridge, without waking."""
     try:
-        send_to_bridge({"group_card_event": "observe", "chat_id": chat["id"], "user_id": user_id,
-                        "date": date if date is not None else msg.get("date"), "update_id": update_id})
+        send_to_bridge({"group_card_event": "observe", **body})
     except Exception as e:  # noqa: BLE001 (an optional refresh must not break an existing route)
         print(f"group card: interaction not queued ({type(e).__name__})")
 
 
-def handle_bot_membership(change, update_id):
-    """Only my_chat_member from the secret-verified webhook can reach this route."""
+def observe_group(msg, user_id, date):
+    """queue_observation for a button tap (a command's is inbound_rules.observe)."""
     from email_approval import is_owner
-    chat, actor = change.get("chat"), change.get("from") or {}
-    after, before = change.get("new_chat_member") or {}, change.get("old_chat_member") or {}
-    bot, old_bot = after.get("user") or {}, before.get("user") or {}
-    if (not CHAT_QUEUE_URL or not group_chat(chat) or type(update_id) is not int
-            or type(change.get("date")) is not int or bot.get("is_bot") is not True
-            or type(bot.get("id")) is not int or old_bot.get("id") != bot["id"]):
-        return http(200, "ok")
-    user_id = str(actor.get("id", ""))
-    status = after.get("status")
-    if status not in ("administrator", "member", "restricted", "left", "kicked"):
-        return http(200, "ok")
-    present = status not in ("left", "kicked") and (status != "restricted" or after.get("is_member") is True)
-    can_pin = status == "administrator" and after.get("can_pin_messages") is True
-    was_admin = before.get("status") == "administrator"
-    had_pin = was_admin and before.get("can_pin_messages") is True
-    permission_changed = before.get("status") in ("administrator", "member", "restricted") and had_pin != can_pin
-    if not is_owner(user_id) and present and not permission_changed:
-        return http(200, "ok")
-    queued = queue_group_event("membership", {"chat_id": chat["id"], "user_id": user_id, "present": present,
-                                               "date": change["date"], "update_id": update_id},
-                               present=present, can_pin=can_pin)
-    return http(200, "ok") if queued else http(503, "try again")
-
-
-def forward_group_migration(msg, update_id):
-    chat = msg.get("chat") or {}
-    if not CHAT_QUEUE_URL or not group_chat(chat):
-        return True
-    old, new = ((chat["id"], msg.get("migrate_to_chat_id")) if chat["type"] == "group" else
-                (msg.get("migrate_from_chat_id"), chat["id"]))
-    if not (group_id(old) and group_id(new) and old != new):
-        return True
-    return queue_group_event("migration", {"old": old, "new": new, "date": msg.get("date"),
-                                           "update_id": update_id}, migrated=True)
+    chat = msg.get("chat")
+    if CHAT_QUEUE_URL and group_chat(chat) and not msg.get("sender_chat") and is_owner(user_id):
+        queue_observation({"chat_id": chat["id"], "user_id": user_id, "date": date, "update_id": None})
 
 
 def handle_group_card_callback(cq):
@@ -572,39 +475,6 @@ def handle_todo_callback(cq):
     if state == "stopped":
         ec2.start_instances(InstanceIds=[INSTANCE_ID])
     return answer_ok(cq, "Clears when the host is up.")
-
-
-def reaction_labels(reactions):
-    """A list of ReactionType -> short labels: the emoji itself, "[custom emoji]" (its picture isn't in the
-    update), "[paid ⭐]"."""
-    out = []
-    for r in reactions if isinstance(reactions, list) else []:
-        kind = r.get("type") if isinstance(r, dict) else None
-        label = (r.get("emoji") if kind == "emoji" else "[custom emoji]" if kind == "custom_emoji" else
-                 "[paid ⭐]" if kind == "paid" else None)
-        if isinstance(label, str) and label.strip():
-            out.append(label.strip()[:16])
-    return out[:REACTIONS_MAX]
-
-
-def handle_reaction(r):
-    """The owner reacted to (or un-reacted) a message in their private chat with the bot or in a group: queue
-    it for the bridge (lib/chat/chat_reactions.py), which keeps it for the next turn of that chat's conversation.
-    Groups count like messages do: an allowed user's (the bridge ignores a chat it doesn't know); Telegram only
-    sends them while the bot is an administrator there. Never wakes the host and never answers; while the host is
-    off it waits in the queue (retention: 1 day). Anyone else's reaction, an anonymous one (actor_chat, no user),
-    a channel's or a private chat that isn't the user's own is dropped silently."""
-    chat, user = r.get("chat") or {}, r.get("user") or {}
-    user_id, mid, kind = str(user.get("id", "")), r.get("message_id"), chat.get("type")
-    where_ok = (kind == "private" and str(chat.get("id")) == user_id) or (
-        kind in GROUP_TYPES and isinstance(chat.get("id"), int) and chat["id"] < 0)
-    if (not where_ok or user_id not in ALLOWED_USER_IDS or r.get("actor_chat")
-            or not isinstance(mid, int) or not CHAT_QUEUE_URL):
-        return http(200, "ok")
-    send_to_bridge({"chat_id": chat["id"], "user_id": user_id, "message_id": mid, "date": r.get("date"),
-                    "reaction": {"message_id": mid, "emoji": reaction_labels(r.get("new_reaction")),
-                                 "old": reaction_labels(r.get("old_reaction")), "date": r.get("date")}})
-    return http(200, "ok")
 
 
 def check_webhook_once():
@@ -748,170 +618,6 @@ COMMANDS = {
                     (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
-
-
-def file_of(msg):
-    """A photo or document in the message -> {"kind", "file_id", "name", "mime", "size"} (what the
-    bridge needs to download it; never the bytes), else None. A photo comes in several sizes:
-    take the largest. Voice, video, stickers etc. aren't handled yet."""
-    photos = [p for p in msg.get("photo") or [] if isinstance(p, dict) and p.get("file_id")]
-    if photos:
-        p = max(photos, key=lambda p: (p.get("file_size") or 0, (p.get("width") or 0) * (p.get("height") or 0)))
-        return {"kind": "photo", "file_id": p["file_id"], "name": None, "mime": "image/jpeg",
-                "size": p.get("file_size")}
-    doc = msg.get("document")
-    if isinstance(doc, dict) and doc.get("file_id"):
-        return {"kind": "document", "file_id": doc["file_id"], "name": doc.get("file_name"),
-                "mime": doc.get("mime_type"), "size": doc.get("file_size")}
-    return None
-
-
-REPLY_TEXT_MAX = 4000  # Telegram caps a message at 4096 chars; the bridge shortens it further for the agent
-MEDIA_KINDS = ("photo", "video", "animation", "audio", "voice", "video_note", "sticker", "location", "poll",
-               "contact")
-
-
-def reply_of(msg):
-    """The message the owner replied to (quoted), as context for the agent, or None:
-    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None,
-     "message_id": int|None}. message_id (a message in this chat only) lets the bridge continue the
-    conversation that message belongs to (host/lib/chat/conversations.py).
-    "text" is the quote when Telegram sends one (partial=True only if the owner picked it: is_manual),
-    else the replied-to message's text or caption. A forwarded message counts as its origin's ("other"). "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
-    external_reply (a message from another chat) carries no text: only a selected quote and its media.
-    Only ever context: commands are parsed from the owner's own text, never from this."""
-    inner = msg.get("reply_to_message")
-    external = msg.get("external_reply")
-    quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else {}
-    message_id = None
-    if isinstance(inner, dict) and not inner.get("forum_topic_created"):
-        source, message_id = inner, inner.get("message_id")
-        sender = inner.get("from") or {}
-        who = ("other" if inner.get("forward_origin") else "bot" if sender.get("is_bot") else
-               "owner" if str(sender.get("id", "")) == str((msg.get("from") or {}).get("id", "")) else "other")
-        name = None if who != "other" else (origin_name(inner.get("forward_origin"))
-                                            or sender.get("first_name") or sender.get("username"))
-    elif isinstance(external, dict):
-        source, who, name = external, "other", origin_name(external.get("origin"))
-    else:
-        return None
-    text = (quote.get("text") or "").strip()
-    partial = bool(text and quote.get("is_manual"))
-    if not text:
-        text = (source.get("text") or source.get("caption") or "").strip()
-    doc = source.get("document")
-    media = (f"[file: {doc.get('file_name') or 'unnamed'}]" if isinstance(doc, dict) else
-             next((f"[{k.replace('_', ' ')}]" for k in MEDIA_KINDS if source.get(k)), None))
-    if not text and not media:
-        return None
-    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media,
-            "message_id": message_id if isinstance(message_id, int) else None}
-
-
-def origin_name(origin):
-    """A MessageOrigin (forward_origin / external_reply.origin) -> who wrote it, or None."""
-    if not isinstance(origin, dict):
-        return None
-    user = origin.get("sender_user") or {}
-    return (user.get("first_name") or user.get("username") or origin.get("sender_user_name")
-            or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
-
-
-def forward_to_chat(chat_id, user_id, msg, text, file=None, **extra):
-    """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
-    if not CHAT_QUEUE_URL:
-        return telegram_reply(chat_id, HELP)
-    body = chat_body(chat_id, user_id, msg, text, **extra)
-    if file:
-        body["file"] = file
-        if msg.get("media_group_id"):  # one photo of an album: the bridge merges them into one turn
-            body["media_group_id"] = str(msg["media_group_id"])
-    reply = reply_of(msg)
-    if reply:
-        body["reply_to"] = reply
-    note = queue_for_bridge(body)
-    return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
-
-
-# Bridge commands that change something (or that the owner's rule wants seen), recorded here when the queue
-# has them: the bridge runs as the agent's user, which may never write the activity log, so the Lambda records
-# the command and the bridge carries it out ("started": it may still refuse, e.g. an account that can't be
-# used, or a /stopjob for a job that's done). Metadata only, never the message text: /new's account word,
-# /stopjob's job id, /chats' number, /devchat's word and chat id, /overview's word, whether text or a quote came
-# along. /where, /jobs, /job, /chats (the list), a bare /devchat or /overview, /host and /usage only report, like
-# /status, and aren't recorded.
-STOPJOB_ID = re.compile(r"[a-z0-9]{6}")
-
-
-def bridge_command_event(text, msg):
-    """(action, outcome, request_id, subject, details) for a recorded bridge command, else None."""
-    name, words = command_name(text), text.split()[1:]
-    reply = bool(msg.get("reply_to_message") or msg.get("external_reply") or msg.get("quote"))
-    if name == "new":
-        return "new", "started", None, "new conversation", {"args": bool(words), "reply": reply}
-    if name == "stopjob":
-        jid = words[0].lower() if words and STOPJOB_ID.fullmatch(words[0].lower()) else None
-        return "stopjob", "started", jid, "stop a dev job", {"args": bool(words)}
-    if name == "here":
-        return "here", "started", None, "answer in the current conversation", {"with_message": bool(words), "reply": reply}
-    if name == "chats" and words:
-        pick = words[0] if words[0].isdigit() and len(words[0]) <= 3 else None
-        return "go", "started", None, "switch conversation (/chats)", {"pick": pick}
-    if name == "agent":
-        return "agent", "noop", None, "agent report", {}
-    if name == "devchat" and words and words[0].lower() in ("here", "off"):
-        word = words[0].lower()
-        chat = (msg.get("chat") or {}).get("id")
-        return ("devchat", "started", None, "dev chat here" if word == "here" else "dev chat off",
-                {"set": word, "chat": str(chat) if chat is not None else None})
-    if name == "mailchat" and len(words) == 1 and words[0].lower() in ("here", "off"):
-        return "mailchat", "started", None, "", {"set": words[0].lower()}
-    if name == "overview" and words and words[0].lower() in ("on", "off"):
-        word = words[0].lower()
-        chat = msg.get("chat")
-        details = {"set": word}
-        if group_chat(chat):
-            details["chat"] = chat["id"]
-        return "overview", "started", None, f"pinned overview {word}", details
-    return None
-
-
-def forward_command(chat_id, user_id, msg, text, update_id=None):
-    """Queue a bridge command and record changes when queued. /mailchat carries Telegram's update id: the
-    bridge orders routing changes by (date, update id), as /peer does."""
-    extra = {}
-    name = command_name(text)
-    if name == "overview" and group_chat(msg.get("chat")):
-        from email_approval import is_owner
-        if not is_owner(user_id) or msg.get("sender_chat"):
-            activity.record("chat", "overview", "refused", actor=who(user_id), details={"reason": "not_owner"})
-            return telegram_reply(chat_id, notice("⛔ Owner only"))
-        extra["update_id"] = update_id
-    if name == "mailchat":
-        from email_approval import is_owner
-        if not is_owner(user_id):
-            activity.record("chat", "mailchat", "refused", actor=who(user_id), details={"reason": "not_owner"})
-            return telegram_reply(chat_id, notice("⛔ Owner only"))
-        if type(update_id) is int:
-            extra["update_id"] = update_id
-    if command_name(text) in ("new", "here", "chats", "where", "agent", "stopjob"):
-        extra["trace_id"] = activity.new_trace_id()
-    event = bridge_command_event(text, msg)
-    if not event or not CHAT_QUEUE_URL:
-        return forward_to_chat(chat_id, user_id, msg, text, **extra)
-    action, outcome, rid, subject, details = event
-    if name == "overview" and group_chat(msg.get("chat")):
-        extra["trace_id"] = activity.new_trace_id()
-    if extra.get("trace_id"):
-        details["trace_id"] = extra["trace_id"]
-    try:
-        reply = forward_to_chat(chat_id, user_id, msg, text, **extra)
-    except Exception as e:
-        activity.record("chat", action, "failed", rid, who(user_id), subject,
-                        dict(details, reason=e.__class__.__name__))
-        raise
-    activity.record("chat", action, outcome, rid, who(user_id), subject, details)
-    return reply
 
 
 def queue_for_bridge(body):
@@ -1266,21 +972,6 @@ def handle_sync_callback(cq):
 
 
 CARD_OUT_OF_DATE = "Card out of date. Nothing was queued; a new card comes if a PR still conflicts."
-
-
-def host_report(chat_id, user_id, msg, text):
-    """/host, /usage: the bridge on the host answers them (it reads /proc and the agents'
-    logins there), but only a running host can. Don't queue them or wake the host just
-    to report on it."""
-    if not CHAT_QUEUE_URL:
-        return telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't report. Try /status."))
-    state = instance()["State"]["Name"]
-    if state != "running":
-        cmd = text.split()[0].split("@")[0]  # as typed (not command_name: keeps its case)
-        hint = f"Try {cmd} in a minute." if state == "pending" else "Send /wake to start it."
-        return telegram_reply(chat_id, notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL), hint))
-    send_to_bridge(chat_body(chat_id, user_id, msg, text))
-    return http(200, "ok")  # the bridge replies within seconds, even mid agent turn
 
 
 def invoke_self(payload):

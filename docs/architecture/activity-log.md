@@ -73,7 +73,7 @@ flowchart LR
   `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel / move (actor `agent`; a move is
   `proposed`, then the owner's tap on its card `confirmed` or `discarded`, subject `Move here: <summary>`). The chat bridge runs
   as the agent's user, which may never write the log, so the Lambda records the bridge's commands that change
-  something when it queues them (`forward_command`, source `chat`, outcome `started`: the bridge may still
+  something when it queues them (`inbound_rules.forward_command`, source `chat`, outcome `started`: the bridge may still
   refuse): `/new` (an account word, whether a message or a quote came along), `/stopjob <id>`, `/here`,
   `/chats <n>` (action `go`, like the list's buttons), `/devchat here|off` (with the chat's id), `/overview on|off`
   (action `overview`, `set`) and `/agent`
