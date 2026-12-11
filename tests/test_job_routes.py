@@ -224,10 +224,10 @@ class RaRoutesBase(unittest.TestCase):
         return rt
 
     def patch_tool(self):
-        email_approval, handler, lambda_routes = self.ea, self.h, self.lr
+        email_approval, lambda_routes = self.ea, self.lr
 
         def invoke(payload):
-            with mock.patch.object(handler, "telegram_send", self.capture_send), redirect_stdout(io.StringIO()):
+            with mock.patch.object(self.cards, "telegram_send", self.capture_send), redirect_stdout(io.StringIO()):
                 r = email_approval.handle_proposal(payload["routes_proposal"], "routes")
             if not r.get("ok"):
                 raise self.rt.Refused(f"the Telegram bot didn't take it: {r.get('error')}")
@@ -267,7 +267,7 @@ class RaRoutesBase(unittest.TestCase):
         h = self.h
         with mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs/q"), \
                 mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)), \
-                mock.patch.object(h, "telegram_reply", lambda chat, text, **k: replies.append(text) or {"ok": 1}), \
+                mock.patch.object(self.cards, "telegram_reply", lambda chat, text, **k: replies.append(text) or {"ok": 1}), \
                 mock.patch.object(h, "send_to_bridge", lambda body: queued.append(body)), \
                 mock.patch.object(h, "instance", lambda: {"State": {"Name": "running"}}), \
                 redirect_stdout(io.StringIO()):
@@ -416,7 +416,7 @@ class OwnerCommandTest(RaRoutesBase):
             q, r = [], []
             with mock.patch.object(self.h, "CHAT_QUEUE_URL", "https://sqs/q"), \
                     mock.patch.object(self.h, "send_to_bridge", q.append), \
-                    mock.patch.object(self.h, "telegram_reply", lambda chat, text, **k: r.append(text)):
+                    mock.patch.object(self.cards, "telegram_reply", lambda chat, text, **k: r.append(text)):
                 self.lr.cmd_routes("/routes status", 42, OWNER)
         self.assertEqual(q, [], "a stopped host isn't woken for a look")
         self.assertIn("unknown", r[0])

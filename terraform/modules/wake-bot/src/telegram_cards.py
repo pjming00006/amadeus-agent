@@ -1,9 +1,13 @@
-"""Telegram adapter for owner cards (cards.py): the only wake-bot module that renders cards to Telegram.
+"""Telegram adapter for the send port (cards.py): the only wake-bot module that renders cards, command answers and
+notices to Telegram.
 
 Rendering: a Card's Actions become an inline keyboard; each button's callback data is
 "<kind>:<action>[:<request_id>[:<token>]]" (Telegram allows 64 bytes; the deploy card's is the longest at 62).
 PLAIN cards go without any entities (taps on them accept only Telegram's automatic ones), TITLED cards with a bold
 first line, HTML cards with parse_mode HTML. Every card is sent without link previews.
+
+Answers: a reply is the webhook's response body, so it needs no extra request and no bot token. answer_long() splits
+a text over REPLY_TEXT_MAX UTF-16 units between its blank-line blocks, sends the first parts and returns the last.
 
 Taps: parse() turns a callback query into a cards.Tap. Its labels are those of every button in the tapped message
 that carries the same callback data (the agent holds the bot token, so it could relabel buttons or copy them under
@@ -22,7 +26,8 @@ import re
 import handler as h
 from cards import FORMATTED, HTML, PLAIN, TITLED, Sent, Tap
 from chat.telegram_failures import chat_failure_reason
-from tgfmt import kept_bold, notice, title_entities
+from telegram_inbound import REPLY_TEXT_MAX
+from tgfmt import kept_bold, notice, split_messages, title_entities
 
 DATA = re.compile(r"([a-z]{1,16}):([A-Za-z0-9_-]{1,40})(?::([A-Za-z0-9_-]{1,64}))?(?::([A-Za-z0-9_-]{1,64}))?")
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
@@ -36,6 +41,19 @@ MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "t
 
 # --- rendering and sending ---------------------------------------------------------------------------
 
+def telegram_send(chat_id, text, **extra):
+    """sendMessage (no link previews, bold title) -> the Bot API's answer. extra: reply_markup, title=False, ..."""
+    return h.telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
+                          **h.titled(text, extra))
+
+
+def telegram_reply(chat_id, text, **extra):
+    # Telegram accepts a Bot API call as the webhook's response body, so a
+    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup, title=False.
+    return h.webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
+                          **h.titled(text, extra))
+
+
 def callback_data(action):
     return ":".join(part for part in (action.kind, action.action, action.request_id, action.token) if part)
 
@@ -46,7 +64,7 @@ def keyboard(card):
 
 
 def extra(card):
-    """sendMessage options for h.telegram_send / telegram_reply (which add the bold title unless title=False)."""
+    """sendMessage options for telegram_send / telegram_reply (which add the bold title unless title=False)."""
     out = {"parse_mode": "HTML"} if card.style == HTML else {} if card.style == TITLED else {"title": False}
     if card.actions:
         out["reply_markup"] = keyboard(card)
@@ -63,7 +81,7 @@ def sent(answer):
 
 
 def send(card):
-    return sent(h.telegram_send(card.destination, card.text, **extra(card)))
+    return sent(telegram_send(card.destination, card.text, **extra(card)))
 
 
 def try_send(card):
@@ -73,7 +91,16 @@ def try_send(card):
 
 
 def reply(card):
-    return h.telegram_reply(card.destination, card.text, **extra(card))
+    return telegram_reply(card.destination, card.text, **extra(card))
+
+
+def answer_long(destination, text):
+    """The first parts are sent now, the last is the webhook response (Telegram runs it after this invocation, so
+    the parts stay in order). Split between cards."""
+    parts = split_messages(text, REPLY_TEXT_MAX) or [text]
+    for n, part in enumerate(parts[:-1]):
+        telegram_send(destination, part, title=n == 0)
+    return telegram_reply(destination, parts[-1], **({} if len(parts) == 1 else {"title": False}))
 
 
 def clear_sent(destination, message):
@@ -111,7 +138,7 @@ def tell_moved(group):
     if not group:
         return
     try:
-        h.telegram_send(group, MOVED_NOTICE)
+        telegram_send(group, MOVED_NOTICE)
     except Exception as e:  # noqa: BLE001 (the request itself is shown already)
         print(f"moved notice to {group} failed: {e.__class__.__name__}")
 

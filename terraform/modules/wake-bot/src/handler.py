@@ -91,11 +91,12 @@ from datetime import datetime, timezone
 import boto3
 
 import activity
+import cards
 from activity_event import valid_trace_id
 from commands import HELP
 from owner_decision import same
-from telegram_inbound import REPLY_TEXT_MAX, group_chat
-from tgfmt import BUTTON, kept_bold, notice, split_messages, title_entities
+from telegram_inbound import group_chat
+from tgfmt import BUTTON, kept_bold, notice, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -270,19 +271,6 @@ def titled(text, extra):
         if bold:
             extra["entities"] = bold
     return extra
-
-
-def telegram_send(chat_id, text, **extra):
-    """sendMessage (no link previews, bold title) -> the Bot API's answer. extra: reply_markup, title=False, ..."""
-    return telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
-                        **titled(text, extra))
-
-
-def telegram_reply(chat_id, text, **extra):
-    # Telegram accepts a Bot API call as the webhook's response body, so a
-    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup, title=False.
-    return webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
-                        **titled(text, extra))
 
 
 def webhook_call(method, **params):
@@ -512,26 +500,17 @@ def cmd_wake(text, chat_id, user_id):
     reply, started = do_wake()
     if started:
         invoke_self({"follow_up_chat_id": chat_id})
-    return telegram_reply(chat_id, reply)
+    return cards.answer(chat_id, reply)
 
 
 def cmd_sleep(text, chat_id, user_id):
-    return telegram_reply(chat_id, do_sleep())
+    return cards.answer(chat_id, do_sleep())
 
 
 def cmd_task(text, chat_id, user_id):
     import tasks
     reply = tasks.handle_command(command_name(text), text, chat_id, user_id)
-    return telegram_reply_parts(chat_id, reply) if reply is not None else http(200, "ok")
-
-
-def telegram_reply_parts(chat_id, text):
-    """A reply too long for one message (a long /tasks list): the first parts sent now, the last as the webhook
-    response (Telegram runs it after this invocation, so the parts stay in order). Split between cards."""
-    parts = split_messages(text, REPLY_TEXT_MAX) or [text]
-    for n, part in enumerate(parts[:-1]):
-        telegram_send(chat_id, part, title=n == 0)
-    return telegram_reply(chat_id, parts[-1], **({} if len(parts) == 1 else {"title": False}))
+    return cards.answer_long(chat_id, reply) if reply is not None else http(200, "ok")
 
 
 def cmd_deploy(text, chat_id, user_id):
@@ -541,7 +520,7 @@ def cmd_deploy(text, chat_id, user_id):
 
 def cmd_bill(text, chat_id, user_id):
     import bill
-    return telegram_reply(chat_id, bill.report())
+    return cards.answer(chat_id, bill.report())
 
 
 def cmd_peer(text, chat_id, user_id, date, update_id):
@@ -585,7 +564,7 @@ def cmd_routes(text, chat_id, user_id):
 
 
 def cmd_reply(fn):
-    return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
+    return lambda text, chat_id, user_id: cards.answer(chat_id, fn())
 
 
 # Every slash command, in one place, and where it runs:
@@ -1063,12 +1042,13 @@ def follow_up(chat_id):
         ec2.get_waiter("instance_running").wait(
             InstanceIds=[INSTANCE_ID], WaiterConfig={"Delay": 5, "MaxAttempts": 36})
     except Exception as e:  # noqa: BLE001
-        telegram_send(chat_id, notice("❌ Host didn't start", ("Host", HOST_LABEL), ("Reason", e), "Try /status."))
+        cards.send(cards.Card(chat_id, notice("❌ Host didn't start", ("Host", HOST_LABEL), ("Reason", e), "Try /status."),
+                              style=cards.TITLED))
         return
     # The agent service needs a little longer to boot and reconnect.
     time.sleep(40)
-    telegram_send(chat_id, notice("🟢 Host is up", ("Host", HOST_LABEL), ("Open", OPEN_URL),
-                                  "Remote Control should be connected now."))
+    cards.send(cards.Card(chat_id, notice("🟢 Host is up", ("Host", HOST_LABEL), ("Open", OPEN_URL),
+                                          "Remote Control should be connected now."), style=cards.TITLED))
 
 
 # --- Shortcut --------------------------------------------------------------

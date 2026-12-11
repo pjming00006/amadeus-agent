@@ -344,13 +344,14 @@ class RaIdleTest(TempDir):
         self.over = over
 
     def token(self, text, now=None):
+        import telegram_cards
         queued, real_time = [], time.time
         h = self.li.h
         with mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs/q"), \
                 mock.patch.object(self.li, "approval_key", lambda: KEY), \
                 mock.patch.object(self.li, "is_owner", lambda u: True), \
                 mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)), \
-                mock.patch.object(h, "telegram_reply", lambda chat, text: ("reply", text)), \
+                mock.patch.object(telegram_cards, "telegram_reply", lambda chat, text: ("reply", text)), \
                 mock.patch.object(h, "http", lambda code, body: ("http", code)), \
                 mock.patch.object(self.li.time, "time", lambda: now or real_time()), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -404,10 +405,11 @@ class RaIdleTest(TempDir):
         self.assertEqual(self.current()["task_idle_stop_minutes"], (30, "override"))
 
     def test_lambda_refuses_others_and_shows_usage(self):
+        import telegram_cards
         h = self.li.h
         with mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs/q"), \
                 mock.patch.object(self.li, "is_owner", lambda u: False), \
-                mock.patch.object(h, "telegram_reply", lambda chat, text: text):
+                mock.patch.object(telegram_cards, "telegram_reply", lambda chat, text: text):
             n = len(support.LAMBDA_ACTIVITY)
             self.assertIn("Only the owner", self.li.cmd_idle("/idle stop 30", 7, 43))
             (ev,) = support.LAMBDA_ACTIVITY[n:]

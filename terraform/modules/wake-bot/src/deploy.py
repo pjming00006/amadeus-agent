@@ -203,23 +203,23 @@ def not_merged_on_github(commits, head):
 def do_deploy(text, chat_id):
     """/deploy [<sha> [now]]: returns a webhook response."""
     if not DEPLOY_PROJECT:
-        return h.telegram_reply(chat_id, notice("⚠️ Telegram deploys are off", "Turn on telegram_deploy in terraform.tfvars."))
+        return cards.answer(chat_id, notice("⚠️ Telegram deploys are off", "Turn on telegram_deploy in terraform.tfvars."))
     args = text.split()[1:]
     if not args:
         return cards.reply(deploy_overview(chat_id))
     sha = args[0].lower()
     now = args[1:] == ["now"]
     if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
-        return h.telegram_reply(chat_id, notice("ℹ️ /deploy", USAGE))
+        return cards.answer(chat_id, notice("ℹ️ /deploy", USAGE))
     full, missing = full_sha(sha)
     if missing:
         record(sha, now, "refused", "command", reason="commit not found on GitHub")
-        return h.telegram_reply(chat_id, notice("❌ Not deployed", ("Commit", sha),
-                                                ("Reason", "not found on GitHub (or the short SHA is ambiguous)"),
-                                                "Send /deploy for main's head."))
+        return cards.answer(chat_id, notice("❌ Not deployed", ("Commit", sha),
+                                            ("Reason", "not found on GitHub (or the short SHA is ambiguous)"),
+                                            "Send /deploy for main's head."))
     extra = {} if full else {"resolved": False}
     _, reply = start_build(full or sha, now, chat_id, via="command", **extra)
-    return h.telegram_reply(chat_id, reply)
+    return cards.answer(chat_id, reply)
 
 
 def full_sha(sha):

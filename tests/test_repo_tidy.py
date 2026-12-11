@@ -34,6 +34,10 @@ WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "telegram_chats.py"}
 # Task rules use the neutral chat port (chats.py), never the Bot API client or Telegram's group-migration fields.
 WAKE_BOT_CHAT_RULES = {"chats.py", "tasks.py"}
 CHAT_FIELDS = re.compile(r"telegram_(?:answer|api|send)\b|migrate_(?:to|from)_chat_id")
+# Command answers and notices go out through the send port (cards.py). handler.py keeps webhook_call: the host's own
+# button handlers (chat, gcard, todo, joblease, sync) still use it.
+WAKE_BOT_SENDS = re.compile(r"\b(?:telegram_(?:reply|reply_parts|send)|webhook_call)\b")
+WAKE_BOT_SENDS_HANDLER = re.compile(r"\btelegram_(?:reply|reply_parts|send)\b")
 # Incoming events and their rules: Telegram's update fields and chat types stay in telegram_inbound.py. The queue
 # message's own fields (update_id, media_group_id, ...) may be written, never read from an update.
 WAKE_BOT_EVENT_RULES = {"inbound.py", "inbound_rules.py"}
@@ -112,15 +116,20 @@ class RepoTidyTest(unittest.TestCase):
             source = path.read_text()
             with self.subTest(file=path.name):
                 if path.name not in WAKE_BOT_TELEGRAM:
-                    self.assertNotRegex(source, BOT_API, "use the ports: cards.py for owner cards, chats.py for chat lookups")
+                    self.assertNotRegex(source, BOT_API, "use the ports: cards.py to send, chats.py for chat lookups")
                 if path.name in WAKE_BOT_CARD_PRODUCERS:
                     self.assertNotRegex(source, CARD_FIELDS, "card producers use cards.Card and cards.Tap")
+                if path.name != "telegram_cards.py":
+                    sends = WAKE_BOT_SENDS_HANDLER if path.name == "handler.py" else WAKE_BOT_SENDS
+                    self.assertNotRegex(code_only(source), sends, "answer commands and send notices through cards.py")
                 if path.name in WAKE_BOT_CHAT_RULES:
                     self.assertNotRegex(code_only(source), CHAT_FIELDS, "ask about chats through chats.py")
                 if path.name in WAKE_BOT_EVENT_RULES:
                     self.assertNotRegex(code_only(source), UPDATE_FIELDS, "read updates in telegram_inbound.py")
         # The check itself works: the adapter, which must read these fields, trips it.
         self.assertRegex(code_only((WAKE_BOT / "telegram_inbound.py").read_text()), UPDATE_FIELDS)
+        for sends in (WAKE_BOT_SENDS, WAKE_BOT_SENDS_HANDLER):
+            self.assertRegex(code_only((WAKE_BOT / "telegram_cards.py").read_text()), sends)
         self.assertTrue(WAKE_BOT_EVENT_RULES <= {path.name for path in WAKE_BOT.glob("*.py")})
         self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
 

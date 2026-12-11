@@ -220,19 +220,20 @@ class WakeBotHelpersTest(unittest.TestCase):
         self.assertEqual(self.queued, [{"QueueUrl": "https://sqs/q", "MessageBody": '{"a": 1}'}])
 
     def test_webhook_edits(self):
+        import telegram_cards
         bold = {"type": "bold", "offset": 0, "length": 8}
         msg = {"message_id": 5, "text": "Question", "entities": [bold, {"type": "url", "offset": 0, "length": 1}]}
         r = h.append_result(7, msg, "Done.")
         self.assertEqual(r["headers"]["Content-Type"], "application/json")
         self.assertEqual(json.loads(r["body"]), {"method": "editMessageText", "chat_id": 7, "message_id": 5,
                                                  "entities": [bold], "text": "Question\n\nDone."})
-        self.assertEqual(json.loads(h.telegram_reply(7, "hi", parse_mode="HTML")["body"]),
+        self.assertEqual(json.loads(telegram_cards.telegram_reply(7, "hi", parse_mode="HTML")["body"]),
                          {"method": "sendMessage", "chat_id": 7, "text": "hi", "disable_web_page_preview": True,
                           "parse_mode": "HTML"})
-        self.assertEqual(h.telegram_send(7, "x", reply_markup={}, title=False), {"ok": True})
+        self.assertEqual(telegram_cards.telegram_send(7, "x", reply_markup={}, title=False), {"ok": True})
         self.assertEqual(self.api[-1], ("sendMessage", {"chat_id": 7, "text": "x", "disable_web_page_preview": True,
                                                         "reply_markup": {}}))
-        h.telegram_send(7, "✅ Done\nTask: t1")  # system messages get their bold title
+        telegram_cards.telegram_send(7, "✅ Done\nTask: t1")  # system messages get their bold title
         self.assertEqual(self.api[-1][1]["entities"], [{"type": "bold", "offset": 0, "length": 6}])
 
     def test_callbacks_use_the_shared_helpers(self):

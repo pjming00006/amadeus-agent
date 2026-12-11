@@ -148,7 +148,8 @@ Root-tool approval cards still go through the wake bot (next section).
 Every wake-bot card that asks the owner to tap something goes through one send port,
 `terraform/modules/wake-bot/src/cards.py`. That covers approvals (email, Drive, app, calendar,
 home line, routes, repo), `/sendas`, task confirm/cancel/move cards, task and runtime settings
-cards, and `/deploy` buttons. Delivery is synchronous: no queue and no retry.
+cards, and `/deploy` buttons. Command replies and plain notices (such as "Host is up" after
+`/wake`) use the same port. Delivery is synchronous: no queue and no retry.
 
 - **Model.** A `Card` has a destination (an opaque id the adapter gave), text, a style
   (`plain`, `titled` or `html`) and rows of `Action`s. An action has a label, kind, action,
@@ -156,6 +157,10 @@ cards, and `/deploy` buttons. Delivery is synchronous: no queue and no retry.
 - **Port.** `cards.py` exposes send, try_send (never raises, tells a refusal from no answer),
   reply to a command, edit or clear a sent card, route an approval, parse and authenticate a tap,
   and answer it (toast, finish with a result line, clear the buttons).
+- **Replies and notices.** A command calls `answer` with plain text, whose first line is shown as the
+  title. `answer_long` is for a list that may not fit one message (`/tasks`). A notice with no incoming
+  command is a `Card` without actions, passed to `send`. `tests/test_repo_tidy.py` keeps command,
+  notice and rule modules off the Telegram helpers.
 - **Tap.** A `Tap` has kind, action, request id, token, actor, destination and message.
   It also has the card's text exactly as shown, the platform's send time, and the labels shown
   on the tapped action. `markup` says whether the shown text has formatting beyond the title and
@@ -166,9 +171,15 @@ cards, and `/deploy` buttons. Delivery is synchronous: no queue and no retry.
   It reads the tapped message's entities and buttons. It re-checks the webhook secret against
   SSM. It runs the owner-only group check for approvals and posts the "moved to your private
   chat" notice. `handler.py` hands every owner card's tap to its producer as a `Tap`.
+  A reply is the webhook's response body, so it needs no extra request and no bot token. A long
+  answer is split between its blank-line blocks at 4000 UTF-16 units. The first parts are sent
+  as requests, and the last part is the webhook response, so the order holds.
 - **A Slack adapter would provide** an authenticated tap: who tapped, in which conversation, the
   card's text as shown, and the tapped action with its label. It would also provide send,
   update and button removal, and a check that a channel holds only the owner and the bot.
+- **For replies and notices it would also provide** a way to answer the incoming command, a title
+  style for the first line, and a plain send. It would split a long answer at the platform's
+  own limit, counted the platform's way, and deliver the parts in order.
 
 The host bridge still draws its own buttons (peer mail, PR sync, idle and conversation cards,
 job release). Only their wake-bot label checks use the adapter's `tapped_labels`.
@@ -200,7 +211,7 @@ sees it. `handler.py` checks the webhook secret, has the adapter parse the updat
   parsing. It would also provide an actor and destination for each event, a group flag, an order number that increases
   within the same second, file references the host can download, and the platform's download limit.
 - **Still Telegram only.** Taps on the host's own buttons and their queue messages, the signed commands' queue
-  messages (`/peer`, `/routes`, `/idle` and others), command replies and notices, and the webhook itself.
+  messages (`/peer`, `/routes`, `/idle` and others), and the webhook itself.
 
 ## Task destinations
 

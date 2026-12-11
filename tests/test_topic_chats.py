@@ -358,13 +358,14 @@ class DevChatCommandLambdaTest(unittest.TestCase):
             return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
 
     def test_devchat_is_queued_and_its_changes_recorded(self):
+        import telegram_cards
         support.LAMBDA_ACTIVITY.clear()
         queued = []
         with mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)), \
                 mock.patch.object(h, "CHAT_QUEUE_URL", "q"), mock.patch.object(h, "ALLOWED_USER_IDS", {OWNER}):
             for text in ("/devchat here", "/devchat", "/devchat off", "/devchat bogus"):
                 self.send(text)
-            with mock.patch.object(h, "telegram_reply", lambda *a, **kw: None):
+            with mock.patch.object(telegram_cards, "telegram_reply", lambda *a, **kw: None):
                 self.send("/devchat here", user=99)  # someone else isn't let through at all
         self.assertEqual(len(queued), 4)
         got = [(e["source"], e["action"], e["outcome"], e["actor"], e["details"]) for e in support.LAMBDA_ACTIVITY]

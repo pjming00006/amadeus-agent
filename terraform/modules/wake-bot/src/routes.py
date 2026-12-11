@@ -5,6 +5,7 @@ import shlex
 import time
 
 import activity
+import cards
 import destinations
 import handler as h
 import owner_decision
@@ -46,7 +47,7 @@ def parse(text):
 def cmd_routes(text, chat_id, user_id):
     parsed = parse(text)
     if parsed is None:
-        return h.telegram_reply(chat_id, notice("❓ Unknown /routes option", ("Usage", USAGE), KINDS_LINE, CHAIN_LINE))
+        return cards.answer(chat_id, notice("❓ Unknown /routes option", ("Usage", USAGE), KINDS_LINE, CHAIN_LINE))
     op, kind, agent, account, mode = parsed
     said = " ".join(filter(None, ("/routes", op, kind, agent, account, mode)))
     details = ({"kind": kind, "chain": agent.split(",") if agent else []} if kind == destinations.CHAIN
@@ -57,23 +58,23 @@ def cmd_routes(text, chat_id, user_id):
         if op != "status":
             activity.record("routes", op, "failed", None, h.who(user_id), said,
                             dict(details, reason="Telegram chat isn't set up"))
-        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
+        return cards.answer(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
     if op == "status":
         state = h.instance()["State"]["Name"]
         if state == "running":
             h.send_to_bridge({"routes_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""})
             return h.http(200, "ok")  # the bridge answers within seconds
-        return h.telegram_reply(chat_id, notice("🧭 Job routing", ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
-                                                "The rules are kept on the host; /wake, then /routes."))
+        return cards.answer(chat_id, notice("🧭 Job routing", ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
+                                            "The rules are kept on the host; /wake, then /routes."))
     if not is_owner(user_id):  # routing is the owner's alone, like every approval
         activity.record("routes", op, "refused", None, h.who(user_id), said, dict(details, reason="not the owner"))
-        return h.telegram_reply(chat_id, notice("⛔ Not allowed", "Only the owner can change job routing."))
+        return cards.answer(chat_id, notice("⛔ Not allowed", "Only the owner can change job routing."))
     key = approval_key()
     if not key or not str(user_id).isdigit():
         activity.record("routes", op, "failed", None, h.who(user_id), said,
                         dict(details, reason="approvals aren't set up"))
-        return h.telegram_reply(chat_id, notice("❌ Routing not changed", ("Reason", "approvals aren't set up"),
-                                                "Run make email-approval-key on the laptop."))
+        return cards.answer(chat_id, notice("❌ Routing not changed", ("Reason", "approvals aren't set up"),
+                                            "Run make email-approval-key on the laptop."))
     now = int(time.time())
     token = {"v": 1, "act": "routes", "op": op, "kind": kind, "agent": agent, "account": account if agent else "",
              "n": secrets.token_hex(16), "iat": now, "exp": now + APPROVAL_TTL, "u": str(user_id)}
@@ -83,7 +84,7 @@ def cmd_routes(text, chat_id, user_id):
     activity.record("routes", op, "approved", None, h.who(user_id), said, details)
     print(f"routes {op} {kind} by {user_id}")
     note = h.queue_for_bridge({"routes_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})
-    return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms
+    return cards.answer(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms
 
 
 def cmd_profiles(text, chat_id, user_id):
@@ -99,7 +100,7 @@ def cmd_profiles(text, chat_id, user_id):
         words = ["invalid"]
     if not is_owner(user_id):
         record("refused", "not_owner")
-        return h.telegram_reply(chat_id, notice("⛔ Owner only"))
+        return cards.answer(chat_id, notice("⛔ Owner only"))
     body = {"chat_id": chat_id, "user_id": user_id, "text": "", "trace_id": trace_id}
     if not words:
         body["profiles_status"] = True
@@ -108,7 +109,7 @@ def cmd_profiles(text, chat_id, user_id):
         key = approval_key()
         if not key or not str(user_id).isdigit():
             record("failed", "missing_approval_key")
-            return h.telegram_reply(chat_id, notice("❌ Profile request failed", "Approval is unavailable."))
+            return cards.answer(chat_id, notice("❌ Profile request failed", "Approval is unavailable."))
         now = int(time.time())
         token = {"v": 1, "act": "profiles", "op": words[0], "source": words[1], "name": words[2],
                  "n": secrets.token_hex(16), "iat": now, "exp": now + APPROVAL_TTL, "u": str(user_id)}
@@ -116,15 +117,15 @@ def cmd_profiles(text, chat_id, user_id):
         body["routes_approval"] = token
     else:
         record("refused", "invalid_command")
-        return h.telegram_reply(chat_id, notice("❓ Profile commands", "/profiles",
-                                                "/profiles create PROFILE NAME", "/profiles rename PROFILE NAME"))
+        return cards.answer(chat_id, notice("❓ Profile commands", "/profiles",
+                                            "/profiles create PROFILE NAME", "/profiles rename PROFILE NAME"))
     if not h.CHAT_QUEUE_URL:
         record("failed", "missing_chat_queue")
-        return h.telegram_reply(chat_id, notice("⚠️ Chat queue unavailable"))
+        return cards.answer(chat_id, notice("⚠️ Chat queue unavailable"))
     try:
         note = h.queue_for_bridge(body)
     except Exception:
         record("failed", "dispatch_failed")
         raise
     record("started")
-    return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")
+    return cards.answer(chat_id, note) if note else h.http(200, "ok")
