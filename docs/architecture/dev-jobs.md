@@ -18,7 +18,7 @@ sequenceDiagram
   W->>GH: push (deploy key), open PR (App bot token, else PR token)
   loop up to 3 rounds
     W->>GH: fetch; conflicts with the fresh base? sync turn first (merge commit)
-    W->>Rev: review git diff base...HEAD
+    W->>Rev: review numbered diff pieces
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
     W->>Dev: new session if "changes": task + blocking findings + diffstat + last PR body
@@ -285,7 +285,7 @@ and PR separately.
 used the stale base, so the reviewer approved a PR that already conflicted in 6 files.
 - **Fresh base.** Before every review round and before reporting done, the runner fetches `origin` and runs
   `git merge-tree` of the branch into `origin/<default>` as it is now (`job["base_sha"]`: the base it last
-  checked). Every review prompt ends with a `Merge check:` line.
+  checked). Every review prompt includes a `Merge check:` line.
 - **Git first.** Every job's dev worktree gets per-worktree `merge.conflictStyle=zdiff3` (markers show the merge
   base's lines in a `|||||||` section), `rerere.enabled` and `rerere.autoUpdate` (`dev_job_sync.MERGE_CONFIG`).
   rerere's cache is the clone's `.git/rr-cache`, shared by every job worktree of that repo. On a conflict the
@@ -312,8 +312,15 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   Motivation: job 13h31h (2026-12-03) resolved 3 conflicts in 3 minutes, then lost 20 to
   `while pgrep -f "make validate"`, which matches its own command line (twice up to the 10-minute tool timeout).
   The dev and review rules now say: long commands in the foreground, no `pgrep -f`/`pkill -f` waits.
-- **Reviewers** (`lib/prompts/review-rules.md`): the diff is against the fresh base; a conflict is a blocker, never
-  approved.
+- **Full reviews** (`lib/devjobs/dev_job_diff.py`): round 1 uses the diff from the fresh base's merge base
+  to the branch tip. Rounds 2 and 3 use the diff from the previously reviewed commit to the new tip.
+  The prompt lists unread pieces from previous rounds separately and gives them fresh receipt codes.
+  Renames are shown as additions and deletions so each path can be reviewed or sampled.
+  A conflict with the fresh base is a blocker. The runner writes numbered text files beside the review
+  checkout and removes them after reading the verdict. Each piece is at most 20,000 characters, including
+  a random receipt on the last line. Pieces break at file boundaries where possible, then at line ends.
+  A single line longer than a piece carries over to the next piece. The prompt names the pieces and lists
+  fixtures under `tests/fixtures/`, lock files and binaries with their sizes for sampling.
 - **Reading the verdict** (`lib/devjobs/dev_job_review.py`, `dev_job_pr.find_review`), every review incl. the merge-only
   one: the last valid ```` ```json ```` verdict block of the turn's final message, else of its earlier
   assistant messages (`"texts"`, `RA_REPLY_TEXTS=1`), else the same review session is asked once for only
@@ -321,6 +328,13 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   verdict"). The job log and a `dev_job.verdict` action event say where it was found (`final` / `earlier` /
   `reask`). Motivation: in job 13h31h the reviewer wrote its block, then waited on a backgrounded
   `make validate`, and its final message had none, so an approved job failed.
+- **Diff receipts.** Full-review verdicts include a `receipts` list. If any codes are missing, the runner
+  names the missing pieces and asks once in the same session for a complete verdict. The runner combines
+  receipts from both replies and uses the latest usable verdict for the summary and findings. An approval with
+  missing receipts ends as `needs attention`, including in a review-only job. A changes verdict follows
+  the usual fix or decision flow. The PR review lists the unread files and reports pieces read out of the
+  total. The `dev_job.verdict` trace carries the two counts. Merge-only reviews use their existing Git
+  commands and verdict format.
 - **Final check.** If the base moved again after the last review and conflicts: one more sync turn and a
   review of only the merge resolution (`lib/prompts/review-merge.md`: `git show --cc`, the diff against each parent,
   `make validate`). Still not clean, or findings on the merge: the job ends `done` with verdict

@@ -149,8 +149,8 @@ runner, PR sync/validate, the pre-push guard):
   `not_started`; meta `conflicts`, `rerere`, `left` counts), `dev_job.timing` (terminal status, job id and
   measured queue and execution milliseconds), `dev_job.lease` (parallel jobs' file-scope leases, reason
   `grant` / `widen` / `pause` / `resume` / `overlap` / `hold` / `release`; meta counts and job ids only, never globs or
-  file names: [dev-jobs](dev-jobs.md)) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
-  `error`/`no_verdict`) (tool `dev_job`).
+  file names: [dev-jobs](dev-jobs.md)) and `dev_job.verdict` (`ok` or `error` with reason
+  `no_verdict` or `missing_receipts`. Full reviews include `pieces_read` and `pieces_total`) (tool `dev_job`).
   More root actions (`actions/`): `calendar.calendars`, `calendar.agenda`, `calendar.show`, `calendar.find`,
   `calendar.free`, `calendar.add_request`, `calendar.move_request`, `calendar.delete_request`,
   `calendar.approval` (a refused tap), `calendar.add` / `calendar.move` / `calendar.delete` (an approved change

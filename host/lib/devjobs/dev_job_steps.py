@@ -8,15 +8,30 @@ review, ends the job "needs attention", never "ready to merge".
 """
 
 from chat.telegram_format import shorten
-from devjobs.dev_job_cards import MAX_ROUNDS
+from devjobs.dev_job_cards import MAX_ROUNDS, followups_line
 from devjobs.dev_job_decision import ACCEPTED
 from devjobs.dev_job_pr import blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
-from devjobs.dev_job_sync import NeedsAttention
-from devjobs.job_queue import job_action
+from devjobs.dev_job_sync import NeedsAttention, files_line
+from devjobs.job_queue import finish_job, job_action
 
 
 class JobSteps:
+    def finish_needs_attention(self, error):
+        job = self.job
+        followups = self.publish_followups()
+        coverage = {"unread_files": error.unread_files} if error.unread_files else {}
+        finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(error),
+                   conflicts=error.files, followups=followups, **coverage)
+        if error.unread_files:
+            files = ("Unread files", files_line(error.unread_files))
+            next_step = "Run the review again."
+        else:
+            files = ("Conflicts", files_line(error.files) if error.files else None)
+            next_step = "Not ready to merge: the branch must merge cleanly first."
+        self.tell("needs attention", ("Reason", str(error)), files, ("Link", job.get("pr_url") or job.get("compare_url")),
+                  followups_line(job), error.details, next_step, emoji="⚠️", terminal=True)
+
     def begin_continuation(self, pr):
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
         last_comment = None
@@ -80,7 +95,7 @@ class JobSteps:
         job = self.job
         self.update(round=1)
         self.review_checkout()
-        ask = continued_review_prompt(job, self.branch, self.base_ref, self.pr_number, summary, last_comment, 1)
+        ask = continued_review_prompt(job, self.branch, self.pr_number, summary, last_comment, 1)
         ask += (f"\n\nMerge check: {self.merge_check()}"
                 f"\n\nThe runner's repo check on the branch tip (no dev turn ran): {self.check_line}")
         result = self.review_turn(1, ask)
@@ -134,14 +149,14 @@ class JobSteps:
             sync = self.ensure_synced(rnd)
             self.review_checkout()
             if rnd == 1 and cont:
-                ask = continued_review_prompt(job, branch, base_ref, self.pr_number, summary, last_comment, MAX_ROUNDS)
+                ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, MAX_ROUNDS)
             elif rnd == 1:
                 ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
                        f"PR description by the dev agent:\n{summary}")
             else:
                 previous = job["review_commit"]
-                ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and changed code with "
-                       f"`git diff {previous} HEAD`. The task diff is `git diff {base_ref}...HEAD`.")
+                ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and code changed "
+                       f"since commit `{previous}` in the diff pieces.")
                 if first_review_commit and first_review_commit != previous:
                     ask += f" Round 1 reviewed commit `{first_review_commit}`."
                 ask += f" Dev agent says:\n{summary}"

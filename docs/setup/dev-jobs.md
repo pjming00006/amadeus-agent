@@ -15,7 +15,13 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    final reply in four sections, **Why / What / Validation / Deployment** (the last says `/deploy <sha>` vs
    `/deploy <sha> now`, what restarts, and any laptop-only steps). A reply without them is wrapped under What.
 3. A reviewer agent, in its own conversation and with read-only tools (reading files, `git diff/log/show/status`,
-   `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
+   `make validate`; every other command is refused), reads the diff in numbered pieces. Round 1 covers the
+   whole change. Later rounds cover changes since the previous review and include any pieces still unread
+   from earlier rounds. The reviewer samples recorded test
+   fixtures, lock files and binaries. The PR review shows how many pieces the reviewer read.
+   If any receipts are missing, the runner asks the reviewer once to finish reading. If any are still
+   missing, an approval ends as **needs attention** with the unread files. A review asking for changes
+   lists the unread files on the PR and follows the usual fix process. The same rule applies to review-only jobs.
 4. On "changes", a **new** dev session gets the task, the blocking findings and a summary of the branch so far.
    It fixes and pushes, then the reviewer checks the fixes and changed code. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.

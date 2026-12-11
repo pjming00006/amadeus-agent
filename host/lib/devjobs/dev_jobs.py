@@ -90,7 +90,7 @@ from devjobs.dev_job_recovery import (JOB_BRANCH_PREFIX, ContinueSteps, SalvageS
                               continues_label, find_earlier_job, merge_conflicts, new_job,
                               origin_from_env, parse_continue_ref, salvage_comment, uncommitted_files)
 # Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
-from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line, set_worktree_config
+from devjobs.dev_job_sync import NeedsAttention, SyncSteps, set_worktree_config
 from devjobs import job_failures
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
@@ -311,7 +311,9 @@ REVIEW_RULES_FILE = RA_ROOT / "lib/prompts/review-rules.md"
 PROMPT_FILES = {"sync": RA_ROOT / "lib/prompts/dev-job-sync.md", "check_fix": RA_ROOT / "lib/prompts/dev-job-check-fix.md",
                 "turn_check_fix": RA_ROOT / "lib/prompts/dev-job-turn-check-fix.md",
                 "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md",
-                "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md"}
+                "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md",
+                "review_diff": RA_ROOT / "lib/prompts/review-diff.md",
+                "review_receipts": RA_ROOT / "lib/prompts/review-receipts.md"}
 
 
 def load_rules(path, **values):
@@ -332,6 +334,7 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
         self.review_session = None
+        self.unread_patches = []
         self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
         self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)
@@ -704,13 +707,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             pr_details = runner.verify_pr("final") if published_approval else None
             followups = runner.publish_followups(pr_details)
     except NeedsAttention as e:
-        # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
-        followups = runner.publish_followups()
-        finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(e),
-                   conflicts=e.files, followups=followups)
-        runner.tell("needs attention", ("Reason", str(e)), ("Conflicts", files_line(e.files) if e.files else None),
-                    ("Link", job.get("pr_url") or job.get("compare_url")), dev_job_cards.followups_line(job),
-                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️", terminal=True)
+        runner.finish_needs_attention(e)
     except Cancelled:
         finish_job(job, "cancelled", "ok", "cancelled")
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
