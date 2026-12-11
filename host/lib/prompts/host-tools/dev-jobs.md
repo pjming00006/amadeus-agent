@@ -16,6 +16,11 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   closed, or released by the owner. A continuation uses the held scope by default. A held lease with no owner
   decision is auto-released after a set time (default 2 h); add `--keep-hold` only when the owner wants a PR
   to keep its files until they decide.
+- Add `--review-only` to a `--continue` only when the owner wants a review and no fixes, e.g. for a PR someone
+  else wrote: the job runs `make validate` once, reviews once, posts the review on the PR and ends. It never runs a
+  dev, fix or sync turn and never pushes; the PR's author pushes the fixes, then the owner asks for another review.
+  It needs an open PR. A conflict with the default branch is reported, never merged. A later `--continue` without
+  the flag is a normal continuation.
 - Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise use the dev route.
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a

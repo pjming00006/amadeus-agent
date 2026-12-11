@@ -72,6 +72,18 @@ target the repository's default branch. If the branch conflicts with the default
 merges it in before the first review. The merge prompt requires a published approval for the current head
 of an open PR that still targets the default branch. `/jobs` shows a job continued by PR number as `continues #49`.
 
+**Review only.** For a PR whose author makes the fixes (someone outside the dev loop), ask for a review-only
+job: `agent-dev start --repo NAME --continue 49 --review-only`. The job runs `make validate` once on the branch
+tip and gives the reviewer the result (a failure is reviewed too, with no fix turn), runs one review round and
+posts it on the PR, then ends. It never runs a dev, fix or sync turn and never pushes. With findings, the final
+⚠️ message says the review is on the PR and the author pushes the fixes; then you ask for the next review the
+same way (nothing re-reviews on its own). Approval ends as any approved job does. It needs an open PR (it never
+opens one) and fails if the host's clone has commits for that branch that aren't on origin. If the branch
+conflicts with the default branch, before or during the review, the review still runs and the job ends ⚠️ needs
+attention with the files: the author merges the default branch in. The flag stays when the job waits behind a
+held PR and when you tap Retry. A later `--continue` without it is a normal continuation. `/jobs` and
+`agent-dev show` say `review only`.
+
 **PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
 `agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it
 something changed (the repo's webhook: a push to the default branch, or an agent PR opened, reopened, marked

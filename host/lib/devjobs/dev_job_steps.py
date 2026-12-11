@@ -1,10 +1,18 @@
-"""The runner's publish and review steps."""
+"""The runner's publish and review steps.
+
+Review only (job["review_only"], agent-dev --continue PR --review-only): begin_review_only instead of
+begin_continuation. It needs the open PR (never opens one) and a local branch that isn't ahead of origin, runs the
+repo check once on the branch tip (no fix turn), then review_only_round: exactly one review, posted on the PR. No
+dev, fix or sync turn runs and nothing is pushed. A conflict with the fresh default branch, before or after the
+review, ends the job "needs attention", never "ready to merge".
+"""
 
 from chat.telegram_format import shorten
 from devjobs.dev_job_cards import MAX_ROUNDS
 from devjobs.dev_job_decision import ACCEPTED
-from devjobs.dev_job_pr import blocking_findings, extract_pr_body, pr_body
+from devjobs.dev_job_pr import blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
+from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import job_action
 
 
@@ -39,6 +47,56 @@ class JobSteps:
             summary = ""
         self.summary = summary
         return self.begin_review(summary, last_comment)
+
+    def begin_review_only(self, pr):
+        """A review-only continuation (module docstring): checks, then review_only_round."""
+        job, dev_dir, branch, gh = self.job, self.dev_dir, self.branch, self.gh
+        pr = pr or self.review_only_pr()
+        self.record_pr(pr)
+        self.verify_pr("continue", pr)
+        if self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD"):
+            job_action(job, "push", "refused", "review_only", stage="continue")
+            self.fail(f"Local branch {branch} has commits that aren't on origin, and --review-only never pushes. "
+                      "Push them or remove them from the host's clone first.")
+        # The lease check may defer the job behind a held PR (dev_jobs.defer_for_pr keeps review_only); no sync turn.
+        conflicts = self.sync_conflicts()
+        last_comment = self.pr_last_comment(gh, self.pr_number)
+        self.pr_comment(self.pr_number, continued_comment(job, self.base, conflicts), stage="continue")
+        self.review_only_check()  # the repo check once, for the reviewer (lib/devjobs/dev_job_sync.py)
+        self.summary = pr.get("body") or ""
+        self.tell("in review", ("Link", job.get("pr_url")), "Review only: one review, no fixes or pushes.")
+        return self.review_only_round(self.summary, last_comment)
+
+    def review_only_findings(self, target, followups_detail, result):
+        """The final message of a review-only job whose review has findings: they're the PR author's to fix."""
+        self.tell("review has findings", ("Review", "1 round, review only"),
+                  ("Findings", len(blocking_findings(result))), ("Link", target), followups_detail,
+                  "The review is on the PR. The PR's author pushes the fixes, then run the review again.",
+                  format_findings(result, blocking_only=True)[:2500], emoji="⚠️", terminal=True)
+
+    def review_only_round(self, summary, last_comment):
+        """Exactly one review round, posted on the PR. -> (verdict, review). NeedsAttention when the branch
+        conflicts with the fresh default branch after the review (it may have moved during it)."""
+        job = self.job
+        self.update(round=1)
+        self.review_checkout()
+        ask = continued_review_prompt(job, self.branch, self.base_ref, self.pr_number, summary, last_comment, 1)
+        ask += (f"\n\nMerge check: {self.merge_check()}"
+                f"\n\nThe runner's repo check on the branch tip (no dev turn ran): {self.check_line}")
+        result = self.review_turn(1, ask)
+        verdict = result["verdict"]
+        self.update(verdict=verdict)
+        self.phase = None
+        conflicts = self.refresh_conflicts()  # fetches: a default branch that moved during the review counts
+        if conflicts:
+            review = "approved" if verdict == "approve" else f"{len(blocking_findings(result))} blocking finding(s)"
+            raise NeedsAttention(f"the branch conflicts with {self.base}", conflicts,
+                                 f"Review (on the PR): {review}. The PR's author merges {self.base} into the "
+                                 "branch" + ("" if verdict == "approve" else " and fixes the findings")
+                                 + ", pushes, then the review runs again.")
+        if verdict == "approve":
+            self.tell("review 1 approved", emoji="✅")
+        return verdict, result
 
     def publish_initial(self, summary):
         job, dev_dir, branch, gh = self.job, self.dev_dir, self.branch, self.gh

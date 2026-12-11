@@ -41,7 +41,7 @@ that start to conflict later are lib/devjobs/pr_sync.py's (GitHub webhook + brid
 Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). A timeout or usage limit in
 an agent turn is salvaged before cleanup (Runner.salvage()), and agent-dev --continue starts a job on
 an existing agent/* branch at review round 1, reusing its open PR or opening one when credentials are
-available. Recovery helpers are in lib/devjobs/dev_job_recovery.py.
+available. Recovery helpers are in lib/devjobs/dev_job_recovery.py; --review-only is dev_job_steps.py's.
 
 Failure (lib/devjobs/job_failures.py): a job that ends "failed" (an error, a salvaged timeout or usage limit, or a
 worker restart mid-job) is spooled for one read-only investigation turn in the chat bridge; never cancelled
@@ -522,8 +522,8 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
                   ("Continues", continues_label(cont) if cont else None))
 
         self.dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
-        if cont:
-            return self.begin_continuation(pr)
+        if cont or job.get("review_only"):  # review only without a PR fails in begin_review_only, before any turn
+            return self.begin_review_only(pr) if job.get("review_only") else self.begin_continuation(pr)
         self.phase = ("dev", 0)
         dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, self.dev_rules)
         self.update(dev_session=dev_session, dev_sessions=[dev_session])
@@ -650,10 +650,12 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
         child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
                         selection=job.get("selection"), **route_fields(job), after=[holder["id"]], continuation_of=jid,
-                        sync=job.get("sync"), merge_review=sync, keep_hold=job.get("keep_hold"))
+                        sync=job.get("sync"), merge_review=sync, keep_hold=job.get("keep_hold"),
+                        review_only=job.get("review_only"))
 
-        def publish():
-            self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
+        def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
+            if not job.get("review_only"):
+                self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
 
         retained_lease = self.deferred_lease(original_lease, holder)
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
@@ -770,6 +772,8 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
         elif verdict in ("approve", ACCEPTED):
             runner.tell("review complete", ("Review", review_words(job)), ("Link", target),
                         followups_detail, review_note, emoji="⚠️")
+        elif job.get("review_only"):
+            runner.review_only_findings(target, followups_detail, result)
         else:
             runner.tell("done with findings", ("Review", f"still has findings after {job.get('round') or MAX_ROUNDS} rounds"),
                         ("Link", target), followups_detail, None if job.get("review_published") else review_note,
