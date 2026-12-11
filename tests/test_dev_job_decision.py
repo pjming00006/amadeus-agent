@@ -59,6 +59,9 @@ class PauseTest(JobHarness):
             p.start()
             self.addCleanup(p.stop)
         self.seen, self.final_checks = [], []
+        support.SIGNED_JOBS[JOB] = int(time.time())  # root let it run, so root keeps its pause
+        self.addCleanup(support.SIGNED_JOBS.pop, JOB, None)
+        self.addCleanup(support.PAUSED_JOBS.pop, JOB, None)
         p = mock.patch.object(dev_jobs.Runner, "final_check", lambda runner: self.final_checks.append(1))
         p.start()
         self.addCleanup(p.stop)
@@ -270,6 +273,32 @@ class PauseTest(JobHarness):
         self.assertEqual((verdict, job["decision"]["state"]), ("changes", "stop"))
         refused = [e for e in support.agent_actions("dev_job.decision") if e["outcome"] == "refused"]
         self.assertTrue(refused and refused[-1]["reason"] == "root_refused")
+
+    def test_the_pause_is_kept_by_root_with_what_a_new_worker_needs(self):
+        with self.decide("stop"):
+            self.run_job()
+        (waiting,) = self.seen
+        kept = support.PAUSED_JOBS[JOB]
+        self.assertEqual(waiting["decision"]["since_epoch"], kept["since"])
+        self.assertEqual((kept["commit"], kept["pr"]), (waiting["review_commit"], waiting.get("pr_number")))
+        self.assertIn("pause_job", [verb for verb, _ in support.ROOT_CALLS])
+        saved = dev_job_decision.load_pause(JOB)
+        self.assertEqual((saved["round"], saved["result"]["verdict"]), (2, "changes"))
+        self.assertIn("fixed", saved["summary"], "the last dev summary: fix round 1's")
+
+    def test_a_pause_root_did_not_keep_still_waits(self):
+        support.SIGNED_JOBS.pop(JOB)
+        saved = []
+
+        def sleep(_):
+            saved.append(dev_job_decision.pause_path(JOB).exists())
+            self.agent_dev("decide", JOB, "stop")
+        with mock.patch.object(dev_job_decision.time, "sleep", sleep):
+            job, verdict = self.run_job()
+        self.assertEqual((verdict, job["decision"]["state"], saved), ("changes", "stop", [False]))
+        refused = [e for e in support.agent_actions("dev_job.decision")
+                   if e["outcome"] == "refused" and e["trace_id"] == job["trace_id"]]
+        self.assertEqual((refused[0]["reason"], refused[0]["meta"].get("stage")), ("root_refused", "pause"))
 
     def test_a_continuation_never_pauses(self):
         self.assertFalse(dev_jobs.Runner.needs_decision(mock.Mock(job={"continues": {"pr": 3}}), 2))

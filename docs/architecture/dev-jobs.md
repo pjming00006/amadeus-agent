@@ -521,7 +521,10 @@ an agent, has to weigh completeness against scope.
   It stays `running` with its lease, branch and worktrees, records `job["decision"]` (state `waiting`, the round,
   one compact line per finding: severity · normal|rare · rule id · file:line: issue) and shows `needs decision`
   on its card. The job deadline pauses and the parallel slot becomes free. The job's lease still protects
-  its files. Continuation and sync jobs never pause. `MAX_ROUNDS` is unchanged.
+  its files. Continuation and sync jobs never pause. `MAX_ROUNDS` is unchanged. Root keeps when the pause
+  began, the reviewed commit and the PR number (`sudo ra-turn pause job`, once per job it let run,
+  `dev-jobs-paused.json`), and the runner saves what a new worker needs in `jobs/<id>.pause`: the round's review,
+  the last dev summary, follow-ups, carried diff pieces and the job time left.
 - **Decision turn.** The worker spools `<epoch>-<id>.decide.json` for the bridge (`job_failures.report_decision`).
   The bridge first tries to resume the conversation in the chat that queued the job. The owner must be
   on the sender allowlist and still in that chat, and the conversation must have a resumable session.
@@ -553,9 +556,24 @@ an agent, has to weigh completeness against scope.
   `refused` / `error` for a decision root didn't vouch for), `dev_job.decide` from the CLI (ok or a fixed
   reason: `read_only`, `not_waiting`, `not_found`, `already_submitted`, `root_refused`, `root_unavailable`),
   root's `turn.sign_decision` / `turn.check_decision`.
-- **Known limits (follow-ups).** A worker restart while a job waits fails it like any job mid-run (the wait
-  lives in the worker thread); the worker's restart after a deploy waits for it too. Several jobs can wait at
-  once. A decision after the timeout finds no waiting job and is refused.
+- **Worker restart.** The host may stop while a job waits (the keep-awake hold ends after 4 h). At the next
+  worker start, before any queued job, a job in state `waiting` or `slot_wait` goes back to waiting in its own
+  thread, with the same id, lease, branch, PR, round and 24 h window (root's pause start, wall clock: time while
+  the host was off counts). First root checks it again (`sudo ra-turn resume job`, the worker's main process
+  only): its stamp is the one root kept, the fields root signed are unchanged, its branch is the job's, root
+  saw it pause, and the record's reviewed commit and PR are the ones root kept then. The task text comes from
+  root's copy. The resumed round's verdict is always `changes` (a job pauses only after findings), never the
+  `.pause` file's. Then the worktree must be on the job branch at the reviewed commit and the PR open with that
+  head (`verify_pr`). A failed check fails the job with the reason. No second
+  decision turn: one notice says the job still waits. A `slot_wait` job's continue was already used, so it waits
+  for a new decision and the notice asks again: the agent-owned record never stands in for a signed decision.
+  A window that ended while the host was off ends the job with findings left. A decision made while the worker
+  was down still counts if root checks it. Trace: `dev_job.decision` `resume`, or `refused` / `error` with stage
+  `resume` and a fixed reason; root's `turn.pause_job` / `turn.resume_job`.
+- **Known limits (follow-ups).** A job interrupted in any other step (dev turn, review, fix, checks, lease wait)
+  still fails after a worker restart; so does a waiting job whose pause root couldn't record. The worker's restart
+  after a deploy waits for a waiting job too. Several jobs can wait at once. A decision after the timeout finds no
+  waiting job and is refused.
 
 #### Read-only turns
 
