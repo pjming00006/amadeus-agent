@@ -80,7 +80,7 @@ class JobSteps:
         job = self.job
         self.update(round=1)
         self.review_checkout()
-        ask = continued_review_prompt(job, self.branch, self.base_ref, self.pr_number, summary, last_comment, 1)
+        ask = continued_review_prompt(job, self.branch, self.pr_number, summary, last_comment, 1)
         ask += (f"\n\nMerge check: {self.merge_check()}"
                 f"\n\nThe runner's repo check on the branch tip (no dev turn ran): {self.check_line}")
         result = self.review_turn(1, ask)
@@ -134,14 +134,14 @@ class JobSteps:
             sync = self.ensure_synced(rnd)
             self.review_checkout()
             if rnd == 1 and cont:
-                ask = continued_review_prompt(job, branch, base_ref, self.pr_number, summary, last_comment, MAX_ROUNDS)
+                ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, MAX_ROUNDS)
             elif rnd == 1:
                 ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
                        f"PR description by the dev agent:\n{summary}")
             else:
                 previous = job["review_commit"]
-                ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and changed code with "
-                       f"`git diff {previous} HEAD`. The task diff is `git diff {base_ref}...HEAD`.")
+                ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and code changed "
+                       f"since commit `{previous}` in the diff pieces.")
                 if first_review_commit and first_review_commit != previous:
                     ask += f" Round 1 reviewed commit `{first_review_commit}`."
                 ask += f" Dev agent says:\n{summary}"

@@ -82,12 +82,12 @@ BASE_CHANGES_CHARS = 6000  # of all of them
 
 
 class NeedsAttention(Exception):
-    """The branch can't be made mergeable without the owner: reason, the conflicting files, details
-    (the sync turn's questions or the merge review's findings)."""
+    """The job needs attention before merge, e.g. a conflict or missing review coverage."""
 
-    def __init__(self, reason, files=None, details=None):
+    def __init__(self, reason, files=None, details=None, *, unread_files=None):
         super().__init__(reason)
         self.files, self.details = list(files or []), details
+        self.unread_files = unread_files
 
 
 def files_line(files, shown=FILES_SHOWN):

@@ -8,15 +8,23 @@ asked once for only the block (lib/prompts/review-verdict.md); none after that f
 dev_job.verdict action event (metadata only) say where it was found. Job 13h31h (2026-12-03) is why: the
 reviewer wrote its block, then waited on a backgrounded `make validate`, and its final message had none, so
 an approved job failed with "couldn't read the reviewer's verdict".
+
+Full reviews also ask once for missing diff receipts. Only the final usable verdict can approve the round,
+and only when its receipts cover every piece.
 """
 
 import time
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
 from devjobs import review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS
+from devjobs.dev_job_diff import write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
+from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import job_action
 from tracing import tracing
 
@@ -54,10 +62,7 @@ class ReviewSteps:
         return policy, policy.select(changed_paths)
 
     def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None):
-        """One reviewer turn (resuming its session) and its verdict, posted on the PR. rnd: the review round, or
-        "merge" (lib/devjobs/dev_job_sync.py). The verdict comes from the final message, else an earlier message of the
-        same turn, else one re-ask in the same session (module docstring); the job log and the
-        dev_job.verdict trace event say which. fail() (JobError) when even the re-ask has none."""
+        """Run a review in the existing session and post its verdict."""
         where = "the merge review" if rnd == "merge" else f"round {rnd}"
         base_ref = base_ref or self.base_ref
         rules = self.review_rules(base_ref)
@@ -68,29 +73,61 @@ class ReviewSteps:
             rules += policy.prompt(selected, task)
         commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
-        self.review_session, review = self.agent_turn(self.review_session, ask, self.review_dir, rules,
-                                                      readonly=True)
-        self.update(review_session=self.review_session)
-        self.note(f"{'merge review' if rnd == 'merge' else f'review {rnd}'}:\n{review}")
-        result, found = find_review(review, self.last_texts)
-        if not found:
-            self.note(f"No valid verdict block in {where}. Asking the reviewer once.")
-            self.review_session, again = self.agent_turn(self.review_session, self.load("verdict"), self.review_dir,
-                                                         rules, readonly=True)
-            self.update(review_session=self.review_session)
-            self.note(f"verdict re-ask:\n{again}")
-            result, found = find_review(again, self.last_texts)
-            found = found and REASK
+        full = rnd != "merge"
+        # A sibling of the checkout keeps git status clean and stays readable by the reviewing user.
+        directory = TemporaryDirectory(prefix=f"review-{rnd}-", dir=self.review_dir.parent) if full else nullcontext()
+        with directory as path:
+            pieces = []
+            if full:
+                revision = f"{base}...{commit}" if rnd == 1 else f"{self.job['review_commit']}..{commit}"
+                pieces, samples = write_review_diff(self.review_dir, revision, Path(path))
+                ask += "\n\n" + self.load("review_diff", pieces=piece_list(pieces),
+                                          samples="\n".join(f"- {sample}" for sample in samples) or "None.")
+            result, found, missing = self.review_verdict(where, ask, rules, pieces)
+        result.pop("receipts", None)
         if found and policy:
             policy.apply(result, selected, task, self.note)
-        tracing.write_action("dev_job", "dev_job.verdict", "ok" if found else "error", None if found else "no_verdict",
+        coverage = {}
+        incomplete = bool(found and missing and result["verdict"] == "approve")
+        if full:
+            coverage = {"pieces_read": len(pieces) - len(missing), "pieces_total": len(pieces)}
+            result.update(coverage, unread_files=list(dict.fromkeys(file for piece in missing for file in piece.files)))
+        if incomplete:
+            result["verdict"] = "needs attention"
+        reason = "no_verdict" if not found else "missing_receipts" if incomplete else None
+        tracing.write_action("dev_job", "dev_job.verdict", "error" if reason else "ok", reason,
                              self.job.get("trace_id"), job_id=self.job.get("id"), round=str(rnd),
                              source=VERDICT_SOURCES.get(found),
-                             verdict=result["verdict"] if found else None)
+                             verdict=result["verdict"] if found else None, **coverage)
         if not found:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
-        return self.post_review(rnd, result, commit)
+        self.post_review(rnd, result, commit)
+        if incomplete:
+            raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
+        return result
+
+    def ask_reviewer(self, ask, rules, label):
+        self.review_session, reply = self.agent_turn(self.review_session, ask, self.review_dir, rules, readonly=True)
+        self.update(review_session=self.review_session)
+        self.note(f"{label}:\n{reply}")
+        return find_review(reply, self.last_texts)
+
+    def review_verdict(self, where, ask, rules, pieces):
+        result, found = self.ask_reviewer(ask, rules, where)
+        if not found:
+            self.note(f"No valid verdict block in {where}. Asking the reviewer once.")
+            result, found = self.ask_reviewer(self.load("verdict"), rules, "verdict re-ask")
+            found = found and REASK
+        missing = missing_pieces(pieces, result)
+        if found and missing:
+            retry = self.load("review_receipts", pieces=piece_list(missing))
+            revised, revised_found = self.ask_reviewer(retry, rules, "receipt re-ask")
+            # If the retry has no verdict, keep the original findings and known coverage.
+            if revised_found:
+                result, found = revised, REASK
+                missing = missing_pieces(pieces, result)
+        return result, found, missing
 
     def post_review(self, rnd, result, commit):
         """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
@@ -179,9 +216,26 @@ class ReviewSteps:
         return len(findings)
 
 
+def missing_pieces(pieces, result):
+    receipts = set(result.get("receipts", ()))
+    return [piece for piece in pieces if piece.receipt not in receipts]
+
+
+def piece_list(pieces):
+    return "\n".join(f"- {piece.label()}" for piece in pieces) or "None."
+
+
 def format_review(rnd, result, rounds=MAX_ROUNDS):
     """rnd: the review round, or "merge" for a review of a merge resolution (lib/devjobs/dev_job_sync.py); rounds: the
     job's most review rounds (1 for a review-only job)."""
-    head = {"approve": "✅ Approve", "changes": "🔁 Changes requested"}.get(result["verdict"], "❓ No verdict")
+    head = {"approve": "✅ Approve", "changes": "🔁 Changes requested",
+            "needs attention": "⚠️ Needs attention"}.get(result["verdict"], "❓ No verdict")
+    unread = result.get("unread_files")
     where = "merge resolution" if rnd == "merge" else f"round {rnd}/{rounds}"
-    return f"**Reviewer agent, {where}: {head}**\n\n" + format_findings(result)
+    lines = [f"**Reviewer agent, {where}: {head}**"]
+    if "pieces_total" in result:
+        lines.append(f"Diff pieces read: {result['pieces_read']} of {result['pieces_total']}")
+    if unread:
+        lines.append("Unread files\n" + "\n".join(f"- {path}" for path in unread))
+    lines.append(format_findings(result))
+    return "\n\n".join(lines)
