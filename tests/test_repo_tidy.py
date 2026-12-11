@@ -34,6 +34,15 @@ WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "telegram_chats.py"}
 # Task rules use the neutral chat port (chats.py), never the Bot API client or Telegram's group-migration fields.
 WAKE_BOT_CHAT_RULES = {"chats.py", "tasks.py"}
 CHAT_FIELDS = re.compile(r"telegram_(?:answer|api|send)\b|migrate_(?:to|from)_chat_id")
+# Incoming events and their rules: Telegram's update fields and chat types stay in telegram_inbound.py. The queue
+# message's own fields (update_id, media_group_id, ...) may be written, never read from an update.
+WAKE_BOT_EVENT_RULES = {"inbound.py", "inbound_rules.py"}
+UPDATE_FIELDS = re.compile(
+    r"callback_query|message_reaction|chat_member|(?:actor|sender)_chat|(?:new|old)_reaction|custom_emoji|"
+    r"reply_to_message|external_reply|forward_origin|forum_topic_created|is_(?:bot|manual|member)|can_pin_messages|"
+    r"migrate_(?:to|from)_chat_id|supergroup|first_name|file_(?:name|size)|mime_type|\bcaption\b|"
+    r"""(?:\.get\(|\[)['"](?:message|chat|from|text|quote|photo|document|user|type|date|update_id|message_id|"""
+    r"""media_group_id)['"](?!\] = )""")
 # Owner card producers: they use the neutral port (cards.py), never Telegram's card fields or methods.
 WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "task_settings.py",
                            "tasks.py", "telegram_settings.py"}
@@ -108,6 +117,11 @@ class RepoTidyTest(unittest.TestCase):
                     self.assertNotRegex(source, CARD_FIELDS, "card producers use cards.Card and cards.Tap")
                 if path.name in WAKE_BOT_CHAT_RULES:
                     self.assertNotRegex(code_only(source), CHAT_FIELDS, "ask about chats through chats.py")
+                if path.name in WAKE_BOT_EVENT_RULES:
+                    self.assertNotRegex(code_only(source), UPDATE_FIELDS, "read updates in telegram_inbound.py")
+        # The check itself works: the adapter, which must read these fields, trips it.
+        self.assertRegex(code_only((WAKE_BOT / "telegram_inbound.py").read_text()), UPDATE_FIELDS)
+        self.assertTrue(WAKE_BOT_EVENT_RULES <= {path.name for path in WAKE_BOT.glob("*.py")})
         self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
 
     def test_wake_bot_boto3_stays_in_known_files(self):

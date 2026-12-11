@@ -1,4 +1,4 @@
-"""Offline tests for Telegram replies/quotes: the Lambda's reply_of() ("reply_to" in the SQS body)
+"""Offline tests for Telegram replies/quotes: the Lambda's quote ("reply_to" in the SQS body)
 and lib/chat/telegram_reply.py's with_reply() prefix on the agent's prompt. Fake SQS/Telegram; no network.
 """
 
@@ -107,7 +107,7 @@ class LambdaReplyTest(unittest.TestCase):
     def test_no_reply_unchanged(self):
         self.send(text="hello")
         self.assertEqual(self.queued, [{"chat_id": 7, "user_id": USER, "text": "hello", "message_id": 5,
-                                        "date": 1}])
+                                        "date": 1, "platform": "telegram"}])
 
     def test_long_quote_capped(self):
         self.send(text="tl;dr?", reply_to_message={"message_id": 4, "from": BOT, "text": "x" * 5000})

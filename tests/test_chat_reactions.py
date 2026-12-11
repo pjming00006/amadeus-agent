@@ -1,6 +1,6 @@
 """Offline tests for the owner's emoji reactions (docs/ARCHITECTURE.md "Emoji reactions"):
 
-- the Lambda's handle_reaction(): emoji / custom_emoji / paid labels, removal, owner + private chat or group,
+- the Lambda's reaction event and rule: emoji / custom_emoji / paid labels, removal, owner + private chat or group,
   never wakes the host or answers; ensure_webhook() re-registers a webhook without message_reaction
 - lib/chat/chat_reactions.py through the bridge: stored without a turn, the next turn of that conversation gets
   the context line, removal cancels, caps (per conversation, age), unknown messages dropped, a group's

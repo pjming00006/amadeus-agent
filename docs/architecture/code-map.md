@@ -80,7 +80,10 @@ wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner d
 wake-bot/src/cards.py           Owner cards: the neutral card and tap model and the send port
 wake-bot/src/telegram_cards.py  Telegram adapter for owner cards: buttons, taps, group check, moved notice
 wake-bot/src/chats.py           Task destinations: platform + opaque chat id, their stored form and the chat-lookup port
-wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, group migration
+wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, a replaced group's new id
+wake-bot/src/inbound.py         Incoming chat events: message, reaction, bot membership, group with a new id
+wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, command or chat, what is queued, recorded, refused
+wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
@@ -144,7 +147,7 @@ host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_groups.py  Telegram pins, chat and member lookups, migration and named groups
 host/lib/chat/telegram_notices.py Telegram notice delivery and file uploads
-host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's telegram_inbound.quote_of) -> prompt prefix
                                 legacy text intake, reply routing and text reply delivery for Telegram
 host/lib/chat/text_turn.py       scoped text turn identities, message references and text reply operation
 host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, private + groups, no wake) -> kept per conversation,
@@ -458,6 +461,7 @@ scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the h
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call); owner cards go through cards.py (telegram_cards.py
                             renders them and parses taps), task chat lookups through chats.py (telegram_chats.py);
+                            incoming messages become inbound.py events (telegram_inbound.py) for inbound_rules.py;
                             the chat queue (send_to_bridge) and SSM (ssm_value, secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             owner_decision.py: signing registry and signature checks for decisions and root-signed requests;
                             restarts.py: the /deploy overview's restart forecast from the changed files;

@@ -203,7 +203,7 @@ flowchart LR
 
 ### Replies and quotes
 
-When the owner replies to a message (or selects part of it to quote), the Lambda's `reply_of()` adds
+When the owner replies to a message (or selects part of it to quote), the Lambda (`telegram_inbound.quote_of()`) adds
 `reply_to` to the SQS body: who wrote it (`bot`, `owner`, or `other` with a name for `external_reply` and
 forwarded messages), the quote Telegram sent if any (`partial` only when the owner picked it, `is_manual`;
 else the message's text or caption, capped at 4000 characters) and a media note (`[photo]`, `[file: name]`,
@@ -227,7 +227,7 @@ characters, so a usage-limit handoff still shows what the owner asked.
 ### Emoji reactions
 
 The webhook's `allowed_updates` (`ALLOWED_UPDATES` in the Lambda's `handler.py`, same list in
-`scripts/wake-setup.sh`) includes `message_reaction`. The Lambda's `handle_reaction()` takes only an allowlisted
+`scripts/wake-setup.sh`) includes `message_reaction`. The Lambda (`telegram_inbound.reaction()`, `inbound_rules.handle_reaction()`) takes only an allowlisted
 user's reactions, in their private chat (chat type `private`, chat id = that user id) or in a `group` /
 `supergroup` (allowed by the user, like messages; the bridge keeps only chats it knows). Anonymous reactions
 (`actor_chat`, no user), channels and anyone else's are dropped. It queues
