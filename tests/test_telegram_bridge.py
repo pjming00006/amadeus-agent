@@ -20,6 +20,7 @@ from support import FakeTelegram
 support.stub_boto3()
 from chat import telegram_api
 from chat import telegram_bridge as tb  # noqa: E402
+from chat.telegram_notices import TelegramNotices  # noqa: E402
 
 USER = "42"
 
@@ -98,7 +99,7 @@ class BridgeTest(unittest.TestCase):
             }
 
         self.enterContext(patch.object(tb.named_profiles, "registry", side_effect=registry))
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
+        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
                                 activity=lambda: 0, owner=USER)
         self.bridge.start()
 
@@ -145,32 +146,32 @@ class BridgeTest(unittest.TestCase):
             return {"ok": True, "result": {"message_id": mid}}
 
         transport.answers = {"sendMessage": send_message}
-        self.bridge.tg = telegram_api.Telegram("test-token")
-        self.bridge.notices = notice_sender(self.bridge.tg)
-        self.bridge.tg.call = transport.call
+        client = telegram_api.Telegram("test-token")
+        self.bridge.notices = notice_sender(client)
+        client.call = transport.call
         paragraph = " ".join(["More detail."] * 200)
         reply = f"**Answer**\n\n{paragraph}\n\n{paragraph}"
-        send = tb.telegram_reply.TelegramTextReply.send
+        send = TelegramNotices.send_answer
         with (patch.object(tb, "run_agent", return_value=("resumed", reply, None)) as agent,
               patch.object(tb, "load_route_state", return_value={}),
               patch.object(tb.chat_selection, "check_resume"),
               patch.object(tb, "chat_turn", wraps=tb.chat_turn) as execute,
-              patch.object(tb.telegram_reply.TelegramTextReply, "send", autospec=True, side_effect=send) as port):
+              patch.object(TelegramNotices, "send_answer", autospec=True, side_effect=send) as port):
             self.sqs.send("  follow up  ", **payload)
             self.pump(lambda: not self.sqs.messages and self.idle())
 
-        _, destination, text = port.call_args.args
-        target = port.call_args.kwargs["reply_to"]
+        _, origin, text = port.call_args.args
+        destination = origin.chat
         chat_id = payload["chat_id"]
         self.assertEqual((destination.install_id, destination.platform, destination.chat_id),
                          (tb.RA_NAME, "telegram", str(chat_id)))
-        self.assertEqual((target.destination, target.message_id), (destination, "23"))
+        self.assertEqual(port.call_args.kwargs["reply_to"], 23)
         self.assertEqual(text, reply)
         inbound = execute.call_args.kwargs["inbound"]
         self.assertEqual((inbound.actor.install_id, inbound.actor.platform, inbound.actor.user_id),
                          (destination.install_id, destination.platform, USER))
         self.assertEqual(inbound.event_id, str(payload["update_id"]) if "update_id" in payload else None)
-        self.assertEqual(inbound.message, target)
+        self.assertEqual((inbound.message.destination, inbound.message.message_id), (destination, "23"))
 
         sent = [params for method, params in transport.calls if method == "sendMessage"]
         parts = [part for part in sent if part.get("parse_mode") == "HTML"]
@@ -283,7 +284,7 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("second")
         self.pump(lambda: self.bridge.pending)
         # "Crash": a new bridge on the same queue; the old worker's in-flight turn is lost.
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {})
+        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
         self.bridge.start()
         self.pump(lambda: "second" in self.agent_log and "reply to second" in self.tg.texts())
         self.assertEqual(self.agent_log.count("first"), 1, "a started turn must not be replayed")
@@ -397,7 +398,7 @@ class BridgeTest(unittest.TestCase):
             }
 
         self.enterContext(patch.object(tb.named_profiles, "registry", side_effect=registry))
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
+        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
                                 activity=lambda: 0, owner=USER)
         self.assertEqual(self.marker()["kind"], "chat")
         self.bridge.start()
@@ -642,7 +643,7 @@ provider_chat() {
                    STATE_FILE=self.tmp / "chats.json")
         tg, state = FakeTelegram(), {}
         for text in ("one", "two"):
-            tb.handle(tg, {USER}, state, {"chat_id": 1, "user_id": USER, "text": text})
+            tb.handle(notice_sender(tg), {USER}, state, {"chat_id": 1, "user_id": USER, "text": text})
         self.assertEqual(tg.texts(), ["hello", "hello"])
         self.assertEqual([h["text"] for h in state["1"]["history"]], ["one", "hello", "two", "hello"])
         handoff = tb.handoff_prompt("fake", state["1"]["history"], "three")
@@ -716,7 +717,7 @@ class SchedulerTest(unittest.TestCase):
     turn alone. No workers: pending and running are set by hand."""
 
     def setUp(self):
-        self.bridge = tb.Bridge(FakeTelegram(), None, "q", {USER}, {})
+        self.bridge = tb.Bridge(notice_sender(FakeTelegram()), None, "q", {USER}, {})
         self.seq = 0
 
     def add(self, chat, **body):
@@ -826,7 +827,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.running, self.peak, self.log, self.aborted, self.queues = set(), 0, [], [], {}
         self.release = threading.Event()
         self.sqs, self.tg = FakeSQS(), FakeTelegram()
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {})
+        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
         self.bridge.start()
         self.addCleanup(self.release.set)
 

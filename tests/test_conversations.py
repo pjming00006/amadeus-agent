@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 import support
-from support import ROOT, FakeTelegram
+from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
 from chat import bridge_controls, chat_idle, settings_barrier  # noqa: E402
@@ -74,7 +74,7 @@ class ConversationTestBase(unittest.TestCase):
         if reply_to:
             msg["reply_to"] = {"from": "bot", "name": None, "text": "quoted", "partial": False, "media": None,
                                "message_id": reply_to}
-        tb.handle(self.tg, {USER}, self.state, msg, turn or tb.Turn("1", "chat", None, sent or self.seq * 10, msg))
+        tb.handle(notice_sender(self.tg), {USER}, self.state, msg, turn or tb.Turn("1", "chat", None, sent or self.seq * 10, msg))
         return self.seq
 
     def new(self, text="/new"):
@@ -115,7 +115,7 @@ class RegistryTest(ConversationTestBase):
         self.say("hello")
         cur = self.chat()["conv_id"]
         with mock.patch.object(tb.accounts, "logged_in", return_value=True):
-            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check the news",
+            tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check the news",
                                                     "task": {"id": "t1", "summary": "Daily news"}})
         chat = self.chat()
         self.assertEqual(chat["conv_id"], cur, "a task run never becomes current by itself")
@@ -128,7 +128,7 @@ class RegistryTest(ConversationTestBase):
     def test_no_update_task_registers_nothing(self):
         tb.run_agent = lambda *a, **k: ("s", "NO_UPDATE", None)
         with mock.patch.object(tb.accounts, "logged_in", return_value=True):
-            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
+            tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
                                                     "task": {"id": "t2", "summary": "x", "kind": "followup"}})
         self.assertEqual((self.state, self.tg.sent), ({}, []))
 
@@ -267,7 +267,7 @@ class BridgeControlsTest(ConversationTestBase):
 
         self.enterContext(mock.patch.object(Change, "threaded", Change.run))
         super().setUp()
-        self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
+        self.bridge = tb.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
         self.addCleanup(setattr, chat_idle, "minutes", chat_idle.minutes)
         chat_idle.minutes = lambda cfg=None: 30
         self.addCleanup(setattr, chat_idle, "nudge_tokens", chat_idle.nudge_tokens)
@@ -326,7 +326,7 @@ class BridgeControlsTest(ConversationTestBase):
             return self.fake_agent(agent, session, text, chat_id, user_id, turn=turn, **kw)
 
         tb.run_agent = agent_tapping_stay
-        tb.handle(self.tg, {USER}, self.state, msg, turn)
+        tb.handle(notice_sender(self.tg), {USER}, self.state, msg, turn)
         self.bridge.running.clear()
         self.assertNotIn("claude: more on that", self.tg.texts(), "nothing from the aborted turn")
         self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nAnswering your message here.", self.tg.texts())
@@ -614,7 +614,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.bridge.idle_tick(t0 + 90 * 60)
         self.assertEqual((len(self.tg.sent), len(self.edits())), (n, 1), "one per idle period")
         # Persisted: a new bridge on the saved state doesn't resend.
-        bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, json.loads(tb.STATE_FILE.read_text()))
+        bridge = tb.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, json.loads(tb.STATE_FILE.read_text()))
         bridge.idle_tick(t0 + 120 * 60)
         self.assertEqual((len(self.tg.sent), len(self.edits())), (n, 1))
         # The next reply starts a new idle period: the old reply's button goes, the new reply gets one.
@@ -735,7 +735,7 @@ class BridgeControlsTest(ConversationTestBase):
 
                 try:
                     with mock.patch.object(self.tg, "edit_text", side_effect=tap_during_edit):
-                        tb.handle(self.tg, {USER}, self.state, item["body"], publishing)
+                        tb.handle(notice_sender(self.tg), {USER}, self.state, item["body"], publishing)
                 finally:
                     self.bridge.finished(publishing, item["body"])
                 if command == "idle_summary" and not newer_pending:
@@ -1044,7 +1044,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.enterContext(mock.patch.object(tb, "agent_features", return_value={"documents"}))
         msg = {"chat_id": 1, "user_id": USER, "text": "see file", "message_id": 77, "file": self.FILE,
                "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
-        tb.handle(self.tg, {USER}, self.state, msg, tb.Turn("1", "chat", self.bridge.lock, 500, msg))
+        tb.handle(notice_sender(self.tg), {USER}, self.state, msg, tb.Turn("1", "chat", self.bridge.lock, 500, msg))
 
     def tap_stay_now(self):
         token = next(s for s in self.tg.sent if s["buttons"])["buttons"][0][1].split(":")[2]

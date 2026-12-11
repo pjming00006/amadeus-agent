@@ -134,14 +134,32 @@ Only these files under `host/lib/chat/` may call the Telegram Bot API directly o
 `tests/test_repo_tidy.py` checks the host allowlist.
 
 - `telegram_api.py`
-- `telegram_bridge.py`
-- `telegram_files.py`
+- `telegram_bridge.py` (only `main`, which makes the client at startup)
 - `telegram_format.py`
 - `telegram_groups.py`
 - `telegram_notices.py`
-- `telegram_reply.py`
 
-Root-tool approval cards still go through the wake bot (next section).
+Root-tool approval cards still go through the wake bot (see Wake-bot owner cards).
+
+## Turn channel
+
+An agent turn talks to one `turn_channel.TurnChannel`. The bridge's `main` makes the Telegram one
+(`telegram_notices.TelegramNotices`) at startup, and the worker passes it to every turn. A channel provides:
+
+- **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
+  notices, fallback offers and file errors are sent this way.
+- **`send_answer`.** Sends the agent's Markdown in as many messages as the platform needs. It returns
+  the message ids and the parts as the chat shows them. The bridge saves the ids, so a reply to an old
+  message resumes its conversation. The idle notice edits the last part.
+- **`download` and `download_limit`.** Fetches an incoming file by the platform's own file id. Where files are
+  saved, safe names, the prompt and the provider's features are shared rules in `telegram_files.py`.
+- **`platform` and `label`.** The platform of the turn's `Destination`, and its name in messages to the owner.
+
+Chat, message and file ids belong to the platform. Turn code saves them and hands them back unread.
+`tests/test_repo_tidy.py` keeps the Telegram client out of the turn modules. `tests/test_turn_channel.py` runs turns
+on a made-up platform, and compares every Telegram request with a recording from before this channel existed.
+
+The queue, the pinned cards, the overview and the mail cards still assume Telegram. Slack keeps its own turn loop.
 
 ## Wake-bot owner cards
 

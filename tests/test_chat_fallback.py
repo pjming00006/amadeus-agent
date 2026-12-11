@@ -20,7 +20,7 @@ from unittest import mock
 
 import support
 import task_alerts
-from support import ROOT, FakeTelegram
+from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
 from chat import chat_turn, telegram_bridge as tb  # noqa: E402
@@ -569,7 +569,7 @@ class BridgeFallbackTest(unittest.TestCase):
             selector, _ = tb.chat_selection.parse_new(text)
             tb.new_conversation(self.state, "1", selector or tb.chat_selection.profile_id(self.state.get("1")))
             return
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, **extra})
+        tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, **extra})
 
     def tap_offer(self, callback=None):
         callback = callback or self.tg.sent[-1]["buttons"][0][1]
@@ -691,7 +691,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.limited.add("claude")
         turn = tb.Turn("1")
         tb.logged_in = lambda agent, account="main": (turn.abort(), True)[1]  # /new lands while logged_in runs
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "hi"}, turn)
+        tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "hi"}, turn)
         self.assertEqual(self.tg.sent, [], "no stale 'hit its usage limit' offer after /new")
         self.assertNotIn("stalled", self.state.get("1", {}))
 
@@ -703,7 +703,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual((self.state["1"]["profile_id"], self.state["1"]["new_at"]), ("codex-main", 500))
 
     def test_fallback_command_from_unknown_user_is_ignored(self):
-        tb.handle(self.tg, {USER}, self.state,
+        tb.handle(notice_sender(self.tg), {USER}, self.state,
                   {"chat_id": 1, "user_id": "999", "text": "", "command": "fallback", "agent": "codex"})
         self.assertEqual((self.tg.sent, self.calls), ([], []))
 
@@ -977,7 +977,7 @@ class BridgeFallbackTest(unittest.TestCase):
     def scheduled(self, task, text="run it"):
         with mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, account, *a, **k:
                                tb.logged_in(agent, account)):
-            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "task": task})
+            tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "task": task})
 
     def fire(self, profile=None):
         self.scheduled({"id": "t1", "summary": "Daily", "profile_id": profile})
@@ -1200,7 +1200,7 @@ class UnattendedReplayTest(unittest.TestCase):
                 mock.patch.object(tb.turn_record, "kill_strays"), \
                 mock.patch.object(task_alerts.Run, "failed") as failed, \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            tb.run_task(tg, ["claude", "codex", "local", "deepseek"], msg, task)
+            tb.run_task(notice_sender(tg), ["claude", "codex", "local", "deepseek"], msg, task)
         routed = [e for e in events if e.get("action") == "route.resolve" or e["type"] == "turn"]
         self.assertEqual({e["trace_id"] for e in routed}, {self.trace_id})
         return calls, events, tg.texts(), failed.call_count

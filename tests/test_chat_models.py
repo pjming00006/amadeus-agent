@@ -105,7 +105,7 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
         chat_idle.nudge_tokens = lambda cfg=None: 0
         self.tg = FakeTelegram(ids=True)
         self.state = {}
-        self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
+        self.bridge = tb.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
         self.seq = 0
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None,
@@ -679,7 +679,7 @@ class RunAgentEnvTest(ConfigMixin, unittest.TestCase):
         with mock.patch.object(accounts, "start_chat", side_effect=start), \
                 mock.patch.object(accounts, "logged_in", return_value=True), \
                 mock.patch.object(tb.gpu_wake, "before_turn", return_value=None):
-            tb.run_task(FakeTelegram(), list(AGENTS), msg, task)
+            tb.run_task(notice_sender(FakeTelegram()), list(AGENTS), msg, task)
         self.assertEqual(seen, [("deepseek", "main", PRO, "1")])
         self.assertEqual(cs.default_model("deepseek"), FLASH)
 
@@ -702,8 +702,7 @@ class ImagesPerModelTest(BridgeBase):
         self.addCleanup(setattr, tf, "FILES_DIR", tf.FILES_DIR)
         tf.FILES_DIR = self.tmp / "files"
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg"}, ids=True)
-        self.bridge.tg = self.tg
-        self.bridge.notices = notice_sender(self.bridge.tg)
+        self.bridge.notices = notice_sender(self.tg)
 
     def photo(self, chat=1, **extra):
         self.dispatch("what is this?", chat=chat, file={"kind": "photo", "file_id": "p", "mime": "image/jpeg",

@@ -267,7 +267,7 @@ class ProfileDispatchTest(unittest.TestCase):
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(bridge.turn_record, "kill_strays"), \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            bridge.switch_agent(tg, state, "42", {"chat_id": 42, "user_id": 42, "agent": "deepseek-pro",
+            bridge.switch_agent(notice_sender(tg), state, "42", {"chat_id": 42, "user_id": 42, "agent": "deepseek-pro",
                                                "route_offer": "deadbeef"}, ["deepseek"])
 
         self.assertIn("/new Work Research switches back.", tg.texts()[0])
@@ -324,7 +324,7 @@ class ProfileDispatchTest(unittest.TestCase):
                 trace_id = tracing.new_trace_id()
                 task = {"id": "t1234", "agent": p.id, "account_source": "inherited"}
                 msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": trace_id}
-                bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, task)
+                bridge.run_task(notice_sender(support.FakeTelegram()), ["deepseek"], msg, task)
                 return trace_id
 
             first, second = pool.map(run, (maximum, ordinary))
@@ -389,7 +389,7 @@ class ProfileDispatchTest(unittest.TestCase):
                     "account": "alt", "preferences": {"turn_timeout_seconds": 45}}
             for preferences in (task["preferences"], {}):
                 msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": tracing.new_trace_id()}
-                bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, dict(task, preferences=preferences))
+                bridge.run_task(notice_sender(support.FakeTelegram()), ["deepseek"], msg, dict(task, preferences=preferences))
                 catalog[first.id] = replace(first, defaults={"turn_timeout_seconds": 80})
             self.assertEqual(len(launches), 3)
             built = run_cli(raw, "build")

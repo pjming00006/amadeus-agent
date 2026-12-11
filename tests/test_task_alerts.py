@@ -12,7 +12,7 @@ import types
 import unittest
 
 import support
-from support import FakeTelegram
+from support import FakeTelegram, notice_sender
 
 support.stub_boto3()
 from chat import chat_delivery, chat_titles  # noqa: E402
@@ -72,7 +72,7 @@ class AlertTest(unittest.TestCase):
 
     def task(self, text="run it", chat_id=1, state=None, **task):
         task = dict({"id": "t1", "summary": "Daily digest"}, **task)
-        tb.handle(self.tg, {USER}, {} if state is None else state,
+        tb.handle(notice_sender(self.tg), {USER}, {} if state is None else state,
                   {"chat_id": chat_id, "user_id": USER, "text": text, "task": task})
 
     def body(self, i=-1):
@@ -233,7 +233,7 @@ class AlertTest(unittest.TestCase):
     def test_followup_kind_and_unlisted_schedule(self):
         self.listed = []  # follow-ups that fired aren't listed any more
         self.errors = {"claude": ("timeout", "claude took longer than 30 min and was stopped.")}
-        tb.run_task(self.tg, ["claude"], {"chat_id": 1, "user_id": USER, "text": "x"},
+        tb.run_task(notice_sender(self.tg), ["claude"], {"chat_id": 1, "user_id": USER, "text": "x"},
                     {"id": "fab12", "summary": "Follow-up: hotel " + "x" * 300, "kind": "followup"},
                     queued=1764522000000)
         subject, f = self.body()

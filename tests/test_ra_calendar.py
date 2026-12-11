@@ -843,7 +843,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_dispatch_hands_calendar_approvals_over(self):
         seen = []
-        bridge = tb.Bridge(types.SimpleNamespace(send=lambda *a, **k: None),
+        bridge = tb.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
                            types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
                            "q", {"42"}, {})
         with mock.patch.object(email_relay, "run_calendar_approval", lambda tg, body: seen.append("calendar")):
