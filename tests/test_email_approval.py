@@ -1230,7 +1230,7 @@ class SendAsBridgeTest(unittest.TestCase):
 
     def test_dispatch(self):
         seen = []
-        bridge = tb.Bridge(types.SimpleNamespace(send=lambda *a, **k: None),
+        bridge = tb.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
                            types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
                            "q", {"42"}, {})
         with mock.patch.object(email_relay, "run_sendas_status", lambda tg, body: seen.append("status")):
@@ -1536,7 +1536,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_dispatch_hands_approvals_over_not_to_the_agent(self):
         seen = []
-        bridge = tb.Bridge(types.SimpleNamespace(send=lambda *a, **k: None),
+        bridge = tb.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
                            types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
                            "q", {"42"}, {})
         with mock.patch.object(email_relay, "run_email_approval", lambda tg, body: seen.append(body["email_approval"])):

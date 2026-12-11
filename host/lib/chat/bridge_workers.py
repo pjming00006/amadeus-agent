@@ -221,7 +221,7 @@ class Workers:
         try:
             if body.get("command") == "idle_summary":
                 return self.run_idle_summary(body, turn)
-            result = self.tb.handle(self.tg, self.allowed, self.state, body, turn)
+            result = self.tb.handle(self.notices, self.allowed, self.state, body, turn)
         except Exception as e:  # noqa: BLE001
             log(f"error handling message: {e!r}")
             result = "error", "command_failed"

@@ -1,7 +1,7 @@
 """Files the owner sends in Telegram (photos, documents), for the chat bridge.
 
 The wake-bot Lambda queues only a file's Telegram file_id and metadata ("file" in the SQS
-body: kind, file_id, name, mime, size). The bridge downloads it here with the bot token into
+body: kind, file_id, name, mime, size). The bridge downloads it here through the turn channel into
 persistent storage, ~/files/YYYY-MM-DD/<sanitised name> (dirs 0700, files 0600, owned by the
 agent user; no automatic cleanup: the owner asks the agent to delete files), and hands the
 agent the path plus a note that the contents are untrusted.
@@ -21,9 +21,9 @@ from datetime import datetime
 
 import accounts  # same directory
 import host_config  # same directory
+from chat.owner_notice import Origin
 
 FILES_DIR = pathlib.Path.home() / "files"
-DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile limit
 MAX_NAME_BYTES = 120
 
 # The fixed vocabulary of provider_features, in /agent's display order.
@@ -118,10 +118,10 @@ def day_dir(when, base=None):
 
 # --- Saving ------------------------------------------------------------------
 
-def save(tg, file, when, base=None):
+def save(channel, file, when, base=None):
     """Download one queued file -> its saved path. Raises FileError with a message for the owner."""
-    if (file.get("size") or 0) > DOWNLOAD_LIMIT:
-        raise FileError(f"it's over Telegram's {DOWNLOAD_LIMIT // (1024 * 1024)} MB download limit")
+    if (file.get("size") or 0) > channel.download_limit:
+        raise FileError(f"it's over {channel.label}'s {channel.download_limit // (1024 * 1024)} MB download limit")
     if not file.get("file_id"):
         raise FileError("the message had no file id")
     fallback = default_name(file, when)
@@ -129,7 +129,7 @@ def save(tg, file, when, base=None):
     path, out = create_unique(day_dir(when, base), name)
     try:
         with out:
-            tg.download(file["file_id"], out, DOWNLOAD_LIMIT)
+            channel.download(file["file_id"], out)
     except (OSError, ValueError) as e:
         path.unlink(missing_ok=True)
         raise FileError(f"couldn't download it ({e})") from None
@@ -231,47 +231,48 @@ def unsupported_reply(agent, feature, path, others):
     return f"📎 File saved, not read\nSaved to: {path}\nProfile: {agent} can't read {what}.\n{hint}"
 
 
-def send_unsupported(tg, msg, agent, feature, paths, agents, features_of):
+def send_unsupported(channel, msg, agent, feature, paths, agents, features_of):
     """Report saved files the destination cannot read."""
     others = {a: features_of(a) for a in agents if a != agent}
     for path in paths:
-        tg.send(msg["chat_id"], unsupported_reply(agent, feature, path, others), reply_to=msg.get("message_id"))
+        channel.send_text(Origin(msg["chat_id"]), unsupported_reply(agent, feature, path, others),
+                          reply_to=msg.get("message_id"))
 
 
 # --- Bridge entry point ------------------------------------------------------
 
-def receive(tg, msg, file, caption, agent, agents, features_of, when):
+def receive(channel, msg, file, caption, agent, agents, features_of, when):
     """The bridge's worker got a message with a file: save it (~/files/YYYY-MM-DD/) -> (message
     for the agent, image paths for RA_IMAGES), or (None, None) when the owner was already told
     why the agent won't see it (download failed, or the agent lacks the feature: saved anyway).
     features_of(agent) -> set, i.e. the bridge's agent_features."""
-    return receive_many(tg, msg, [file], caption, agent, agents, features_of, when)
+    return receive_many(channel, msg, [file], caption, agent, agents, features_of, when)
 
 
-def save_many(tg, msg, files, when):
+def save_many(channel, msg, files, when):
     """Yield saved paths and their file metadata, reporting download failures to the owner."""
     chat_id = msg["chat_id"]
     for file in files:
         try:
-            path = save(tg, file, when)
+            path = save(channel, file, when)
         except FileError as e:
             print(f"chat {chat_id}: file not saved: {e}", flush=True)
-            tg.send(chat_id, f"❌ File not saved\nReason: {e}", reply_to=msg.get("message_id"))
+            channel.send_text(Origin(chat_id), f"❌ File not saved\nReason: {e}", reply_to=msg.get("message_id"))
             continue
         print(f"chat {chat_id}: saved {file.get('kind')} to {path}", flush=True)
         yield path, file
 
 
-def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
+def receive_many(channel, msg, files, caption, agent, agents, features_of, when):
     """receive() for several files at once (a Telegram album, merged by the bridge): saves every
     one, tells the owner about each that failed or that the agent can't read, and returns ONE
     message listing the rest (shared caption), or (None, None) when none is left for the agent."""
-    text, images, _ = prepare_saved(tg, msg, save_many(tg, msg, files, when), caption,
+    text, images, _ = prepare_saved(channel, msg, save_many(channel, msg, files, when), caption,
                                     agent, agents, features_of, check_features=agent in agents)
     return text, images
 
 
-def prepare_saved(tg, msg, saved_files, caption, agent, agents, features_of, *, check_features):
+def prepare_saved(channel, msg, saved_files, caption, agent, agents, features_of, *, check_features):
     """Build a prompt, image paths and required capabilities for the files that can be sent."""
     accepted, images, needs = [], [], set()
     have = None
@@ -280,7 +281,7 @@ def prepare_saved(tg, msg, saved_files, caption, agent, agents, features_of, *, 
         if check_features:
             have = features_of(agent) if have is None else have
             if need not in have:
-                send_unsupported(tg, msg, agent, need, [path], agents, features_of)
+                send_unsupported(channel, msg, agent, need, [path], agents, features_of)
                 continue
         accepted.append((pathlib.Path(path), file))
         needs.add(need)

@@ -20,7 +20,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import support
-from support import ROOT
+from support import ROOT, notice_sender
 
 support.stub_boto3()
 import accounts  # noqa: E402
@@ -274,7 +274,7 @@ exit 3
                 mock.patch.object(tb.turn_record, "kill_strays"), ThreadPoolExecutor(max_workers=2) as pool:
             def run(profile):
                 msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": tracing.new_trace_id()}
-                tb.run_task(support.FakeTelegram(), ["deepseek"], msg,
+                tb.run_task(notice_sender(support.FakeTelegram()), ["deepseek"], msg,
                             {"id": "t1234", "agent": profile.id, "account_source": "inherited"})
 
             list(pool.map(run, catalog.values()))

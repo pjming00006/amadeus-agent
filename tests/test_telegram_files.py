@@ -18,7 +18,7 @@ from unittest import mock
 from datetime import datetime, timezone
 
 import support
-from support import ROOT, FakeTelegram
+from support import ROOT, FakeTelegram, notice_sender
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -147,7 +147,7 @@ class SaveTest(unittest.TestCase):
 
     def test_saved_privately_in_a_day_folder_with_collision_suffixes(self):
         tg = FakeTelegram({"d": b"hello"})
-        paths = [tf.save(tg, {"kind": "document", "file_id": "d", "name": "notes.txt"}, WHEN, self.base)
+        paths = [tf.save(notice_sender(tg), {"kind": "document", "file_id": "d", "name": "notes.txt"}, WHEN, self.base)
                  for _ in range(3)]
         day = self.base / "2026-11-26"
         self.assertEqual([p.name for p in paths], ["notes.txt", "notes-1.txt", "notes-2.txt"])
@@ -159,7 +159,7 @@ class SaveTest(unittest.TestCase):
     def test_traversal_names_stay_inside(self):
         tg = FakeTelegram({"d": b"x"})
         for name in ("../../../outside.txt", "/etc/cron.d/evil", "..", "sub/../../x"):
-            p = tf.save(tg, {"kind": "document", "file_id": "d", "name": name}, WHEN, self.base)
+            p = tf.save(notice_sender(tg), {"kind": "document", "file_id": "d", "name": name}, WHEN, self.base)
             self.assertEqual(p.parent, self.base / "2026-11-26", name)
         self.assertEqual(sorted(x.name for x in self.base.parent.iterdir()), ["files"])
 
@@ -167,17 +167,17 @@ class SaveTest(unittest.TestCase):
         self.base.mkdir(mode=0o700)
         (self.base / "2026-11-26").symlink_to(self.base.parent)
         with self.assertRaises(tf.FileError):
-            tf.save(FakeTelegram({"d": b"x"}), {"kind": "document", "file_id": "d", "name": "a"}, WHEN, self.base)
+            tf.save(notice_sender(FakeTelegram({"d": b"x"})), {"kind": "document", "file_id": "d", "name": "a"}, WHEN, self.base)
 
     def test_failed_download_leaves_nothing(self):
         with self.assertRaises(tf.FileError) as cm:
-            tf.save(FakeTelegram(), {"kind": "photo", "file_id": "gone"}, WHEN, self.base)
+            tf.save(notice_sender(FakeTelegram()), {"kind": "photo", "file_id": "gone"}, WHEN, self.base)
         self.assertIn("couldn't download", str(cm.exception))
         self.assertEqual(list((self.base / "2026-11-26").iterdir()), [])
 
     def test_too_big_refused_before_download(self):
         with self.assertRaises(tf.FileError):
-            tf.save(FakeTelegram({"d": b"x"}), {"kind": "document", "file_id": "d", "size": 30 * 1024 * 1024},
+            tf.save(notice_sender(FakeTelegram({"d": b"x"})), {"kind": "document", "file_id": "d", "size": 30 * 1024 * 1024},
                     WHEN, self.base)
         self.assertFalse(self.base.exists())
 
@@ -262,7 +262,7 @@ class BridgeFileTest(unittest.TestCase):
         return "s1", "ok", None
 
     def say(self, text="", **extra):
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 3,
+        tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 3,
                                                 **extra})
 
     def test_photo_with_caption_reaches_the_agent_as_path_and_image(self):
@@ -330,7 +330,7 @@ class BridgeFileTest(unittest.TestCase):
         self.assertTrue(self.tg.texts()[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.texts()[0])
 
     def test_caption_slash_goes_to_the_worker_not_the_command_table(self):
-        bridge = tb.Bridge(self.tg, None, "q", {USER}, self.state)
+        bridge = tb.Bridge(notice_sender(self.tg), None, "q", {USER}, self.state)
         body = {"chat_id": 1, "user_id": USER, "text": "/new", "file": {"kind": "photo", "file_id": "p"}}
         bridge.dispatch({"MessageId": "m1", "ReceiptHandle": "r1", "Body": json.dumps(body),
                          "Attributes": {"SentTimestamp": "1"}})
@@ -350,7 +350,7 @@ class AlbumTest(unittest.TestCase):
         self.tg.files.update({"p2": b"\xff\xd8two", "p3": b"\xff\xd8three"})
         self.deleted = []
         sqs = types.SimpleNamespace(delete_message=lambda QueueUrl, ReceiptHandle: self.deleted.append(ReceiptHandle))
-        self.bridge = tb.Bridge(self.tg, sqs, "q", {USER}, self.state)
+        self.bridge = tb.Bridge(notice_sender(self.tg), sqs, "q", {USER}, self.state)
 
     def queue(self, n, file_id, caption="", group="g1", sent=None, **extra):
         body = {"chat_id": 1, "user_id": USER, "text": caption, "message_id": 10 + n,
@@ -364,7 +364,7 @@ class AlbumTest(unittest.TestCase):
         item, turn = self.bridge.next_message()
         for h in item.get("handles") or [item["handle"]]:
             self.deleted.append(h)
-        tb.handle(self.tg, {USER}, self.state, item["body"], turn)
+        tb.handle(notice_sender(self.tg), {USER}, self.state, item["body"], turn)
         self.bridge.finished(turn, item["body"])
         return item
 

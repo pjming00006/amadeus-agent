@@ -285,7 +285,7 @@ class TickTest(Paths):
         self.assertEqual([k["safety"] for k in self.started], [True, False, False, False, True])
 
     def test_bridge_hooks(self):
-        bridge = tb.Bridge(self.tg, None, "q", {OWNER}, {}, owner=OWNER)
+        bridge = tb.Bridge(support.notice_sender(self.tg), None, "q", {OWNER}, {}, owner=OWNER)
         overview.tick(bridge)
         self.assertEqual(self.started, [], "a bridge without start() has no overview (tests, no chat config)")
         overview.start(bridge)
@@ -320,7 +320,7 @@ class ToggleTest(Paths):
                                ("overview.set", "refused", "bad_option")])
 
     def test_bridge_answers_overview(self):
-        bridge = tb.Bridge(self.tg, None, "q", {OWNER}, {}, owner=OWNER)
+        bridge = tb.Bridge(support.notice_sender(self.tg), None, "q", {OWNER}, {}, owner=OWNER)
 
         class Now:  # the handler's thread, run at once
             def __init__(self, target, args=(), daemon=None):

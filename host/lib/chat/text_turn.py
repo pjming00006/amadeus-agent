@@ -1,7 +1,6 @@
-"""The channel contract for an authenticated text turn and its reply."""
+"""Chat destinations, message references and an authenticated text message, for every channel."""
 
 from dataclasses import dataclass
-from typing import Protocol
 
 
 @dataclass(frozen=True)
@@ -36,10 +35,3 @@ class InboundText:
     reply_to: MessageRef | None = None
     trace_id: str | None = None
     event_id: str | None = None
-
-
-class TextReply(Protocol):
-    def send(self, destination: Destination, text: str, *,
-             reply_to: MessageRef | None = None) -> tuple[MessageRef, ...]:
-        """Send a text reply and return references to the parts actually delivered."""
-        ...

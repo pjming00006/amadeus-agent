@@ -86,7 +86,7 @@ class RealCardsTest(unittest.TestCase):
 
     def test_usage_limit_offer(self):
         tg = support.FakeTelegram()
-        tb.offer_fallback(tg, {"chat_id": 42, "message_id": 1}, "main", {"resets": "9pm"},
+        tb.offer_fallback(notice_sender(tg), {"chat_id": 42, "message_id": 1}, "main", {"resets": "9pm"},
                           routed={"label": "review", "target": "codex-alt", "offer": "deadbeef"})
         sent = tg.sent[-1]
         self.ok(sent["text"], [sent["buttons"]])

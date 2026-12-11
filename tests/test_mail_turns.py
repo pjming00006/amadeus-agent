@@ -140,7 +140,7 @@ class BridgeTest(Base):
         self.tg = FakeTelegram(ids=True)
         self.marker = support.MAIL_TURNS / "last-turn.json"
         idle_stop.write_marker(self.marker, {"kind": "chat", "at": NOW - 600})
-        self.bridge = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+        self.bridge = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
@@ -157,7 +157,7 @@ class BridgeTest(Base):
         """What Bridge.work does for one item."""
         item, turn = self.bridge.next_message()
         mail_turns.taken(item)
-        tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        tb.handle(notice_sender(self.tg), self.bridge.allowed, self.bridge.state, item["body"], turn)
         with self.bridge.cond:
             body = item["body"]
             self.bridge.mark(idle_stop.on_turn_done(self.bridge.marker, turn.kind, mail_turns.task(body["mail"])["id"],
@@ -315,7 +315,7 @@ class BridgeTest(Base):
 
         mail_turns.tick(self.bridge, NOW + 120)  # done: never queued again, also after a restart
         self.assertEqual(self.bridge.pending, {})
-        again = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
+        again = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
         mail_turns.tick(again, NOW + 120)
         self.assertEqual(again.pending, {})
 
@@ -532,7 +532,7 @@ class BridgeTest(Base):
         event = support.agent_actions("route.resolve")[-1]
         self.assertEqual((event["meta"]["candidate"], event["meta"]["alias"]), ("deepseek-pro", "deepseek-pro"))
         with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-flash"}):
-            tb.handle(self.tg, {OWNER}, self.bridge.state,
+            tb.handle(notice_sender(self.tg), {OWNER}, self.bridge.state,
                       {"chat_id": int(OWNER), "user_id": OWNER, "text": "Continue",
                        "reply_to": {"from": "bot", "message_id": reply_id}})
         self.assertEqual([(c["session"], c["model"]) for c in self.calls],

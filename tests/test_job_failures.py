@@ -184,7 +184,7 @@ class BridgeBase(Isolated):
         self.marker = self.tmp / "last-turn.json"
         self.now = int(time.time())
         idle_stop.write_marker(self.marker, {"kind": "chat", "at": self.now - 600})
-        self.bridge = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+        self.bridge = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
@@ -201,7 +201,7 @@ class BridgeBase(Isolated):
         """What Bridge.work does for one item."""
         item, turn = self.bridge.next_message()
         job_failures.taken(item)
-        tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        tb.handle(notice_sender(self.tg), self.bridge.allowed, self.bridge.state, item["body"], turn)
         with self.bridge.cond:
             self.bridge.mark(idle_stop.on_turn_done(self.bridge.marker, turn.kind,
                                                     job_failures.task_of(item["body"]).get("id"),
@@ -254,7 +254,7 @@ class BridgeTest(BridgeBase):
         self.assertEqual(idle_stop.read_marker(self.marker)["kind"], "task", "the task idle clock applies")
 
         job_failures.tick(self.bridge, self.now + 120)  # done: never again, also after a restart
-        again = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
+        again = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
         job_failures.tick(again, self.now + 120)
         self.assertEqual((self.bridge.pending, again.pending), ({}, {}))
         self.assertEqual(spooled(), [])

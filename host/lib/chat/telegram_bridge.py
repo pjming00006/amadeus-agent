@@ -108,10 +108,9 @@ import job_routes
 from devjobs import job_failures, pr_sync
 from chat import mail_turns
 from chat import telegram_files, telegram_reply
-from chat.telegram_notices import TelegramNotices
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
-from chat import task_execution, unattended_turn
+from chat import owner_notice, task_execution, unattended_turn
 from chat.telegram_format import BUTTON, continue_button, notice
 from chat.bridge_controls import COMMANDS, Controls, command_name  # noqa: F401
 from chat.bridge_workers import DRAIN_SECONDS, MAX_TURNS, TASK_TURNS, Workers, exclusive, lane  # noqa: F401
@@ -313,10 +312,11 @@ def new_chat(agent=None, account=accounts.DEFAULT):
 
 
 @host_config.turn_settings()
-def handle(tg, allowed, state, msg, turn=None):
+def handle(channel, allowed, state, msg, turn=None):
     """Runs one message on the worker thread: a chat turn, a "Continue with <agent>" tap
     (command "fallback") or a scheduled task. Slash commands never get here: the main
-    loop answers them (Bridge.command). turn: see Turn (left out in some tests)."""
+    loop answers them (Bridge.command). channel: turn_channel.TurnChannel, the platform the turn talks to.
+    turn: see Turn (left out in some tests)."""
     chat_id, text = msg["chat_id"], (msg.get("text") or "").strip()
     if str(msg.get("user_id")) not in allowed:
         log(f"ignored message from user {msg.get('user_id')}")
@@ -328,17 +328,17 @@ def handle(tg, allowed, state, msg, turn=None):
 
     task = msg.get("task")
     if task:
-        run_task(tg, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
+        run_task(channel, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
         return
     if msg.get("mail") or msg.get("jobfail") or msg.get(chat_decisions.KIND):
         mod = chat_decisions if msg.get(chat_decisions.KIND) else job_failures if msg.get("jobfail") else mail_turns
-        return mod.run(sys.modules[__name__], TelegramNotices(tg), agents, msg, state, turn.lock)
+        return mod.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("command") == "fallback":
-        return switch_agent(tg, state, key, msg, agents, turn)
+        return switch_agent(channel, state, key, msg, agents, turn)
     inbound = None
     if text and not (msg.get("command") or msg.get("here") or text.startswith("/")
                      or msg.get("file") or msg.get("files") or msg.get("media_group_id")):
-        inbound = telegram_reply.inbound_text(msg, RA_NAME)
+        inbound = telegram_reply.inbound_text(msg, RA_NAME, channel.platform)
         key, text = inbound.destination.chat_id, inbound.text
     trace_id = (inbound.trace_id if inbound else tracing.valid_trace_id(msg.get("trace_id"))) or tracing.new_trace_id()
     route_state = load_route_state(trace_id)
@@ -353,7 +353,7 @@ def handle(tg, allowed, state, msg, turn=None):
         saved_files = r.get("saved_files") or ()
         if saved_files:
             msg = dict(msg, reply_to=r.get("reply_to"))
-        return chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
+        return chat_turn(channel, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
                          r.get("need"), attachments=len(saved_files or r.get("saved_paths") or images),
                          message=r.get("message"), saved_files=saved_files, saved_paths=r.get("saved_paths") or (),
                          route_state=route_state, trace_id=trace_id, agents=agents)
@@ -370,25 +370,25 @@ def handle(tg, allowed, state, msg, turn=None):
                                               preserve_route=preserve_route, inbound=inbound)
         agent, session, account = current_selection(state, key, preserve_route=preserve_route)
     if note:  # the switch notice goes out before anything runs
-        tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
+        channel.send_text(owner_notice.Origin(chat_id), note[0], reply_to=msg.get("message_id"), buttons=note[1])
     images, saved_files = [], []
     if files:
         now = telegram_files.local_now(timezone_name())
-        saved_files = [(str(path), item) for path, item in telegram_files.save_many(tg, msg, files, now)]
+        saved_files = [(str(path), item) for path, item in telegram_files.save_many(channel, msg, files, now)]
         images = [path for path, item in saved_files if telegram_files.is_image(item)]
         if not saved_files:
-            return sw and keep_for_stay(tb, TelegramNotices(tg), state, key, msg, turn, sw, None, None, (), None)
+            return sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, None, None, (), None)
     message = text  # Context-free text. Ordered attachments are added after preflight.
     if saved_files:
         brief = None
     else:
         text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
-    back = sw and keep_for_stay(tb, TelegramNotices(tg), state, key, msg, turn, sw, text, brief, images, None, message,
+    back = sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, text, brief, images, None, message,
                                preserve_route=preserve_route, saved_files=saved_files)
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
-    return chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, None,
+    return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
                      len(saved_files), message=message,
                      saved_files=saved_files,
                      route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
@@ -406,11 +406,10 @@ def current_selection(state, key, *, preserve_route=False):
     return dest.agent if dest else "", chat["session"], chat_selection.resume_account(chat)
 
 
-def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachments=0, *,
+def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, attachments=0, *,
               message=None, saved_files=(), saved_paths=(), route_state, trace_id, agents,
               inbound: InboundText | None = None):
     """Run, save and index a turn in the selected conversation."""
-    notices = TelegramNotices(tg)
     agent, session, account = sel
     trace = {"trace_id": trace_id, "entry": "telegram", "attachments": attachments}
     ordered = route_state is not None
@@ -465,14 +464,14 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
         selector = selectors.get(profile_id, profile_id)
         if saved_files:
             message, images, needs = telegram_files.prepare_saved(
-                tg, msg, saved_files, message, selector, targets, features_of, check_features=not unavailable)
+                channel, msg, saved_files, message, selector, targets, features_of, check_features=not unavailable)
             if message is None:
                 job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
                 return "refused", "unsupported_attachment"
             text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
         elif need not in features_of(selector):
             job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
-            telegram_files.send_unsupported(tg, msg, selector, need, saved_paths, targets, features_of)
+            telegram_files.send_unsupported(channel, msg, selector, need, saved_paths, targets, features_of)
             return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, timezone_name(), save_state)  # + the owner's reactions
@@ -484,7 +483,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
 
     def attempt(sel, step):
         step.started()
-        reply = run_with_typing(run_agent, notices, agent, session, context + with_summary(prompt, summary),
+        reply = run_with_typing(run_agent, channel, agent, session, context + with_summary(prompt, summary),
                                 msg, turn, images, account, trace, model, **options)
         return attempt_of(turn, reply, trace)
 
@@ -531,25 +530,25 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachm
     parts = []  # an answered reply's sent parts: its last one carries the idle notice (lib/chat/chat_idle.py)
     if limit is not None:
         if route is None:
-            offer_fallback(tg, msg, label, limit, note=fallback_note)
+            offer_fallback(channel, msg, label, limit, note=fallback_note)
         ids = []
     else:
         display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
-        ids, parts = send_turn_reply(tg, msg, display, inbound)
+        ids, parts = send_turn_reply(channel, msg, display, inbound)
     conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
     conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts)
     if limit is None and trace.get("outcome") != "error":
-        chat_idle.nudge(notices, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
+        chat_idle.nudge(channel, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
     if route is not None and limit is not None:
-        return continue_route(sys.modules[__name__], tg, state, key, msg, agents, turn, route,
-                              label, limit, fallback_note, trace["trace_id"], inbound=inbound, notices=notices)
+        return continue_route(sys.modules[__name__], channel, state, key, msg, agents, turn, route,
+                              label, limit, fallback_note, trace["trace_id"], inbound=inbound)
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
     return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, what, update, save_state)
 
 
-def offer_fallback(tg, msg, profile, limit, *, routed=None, note=None):
+def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):
     """Offer a retry bound to this stalled turn and its target profile ID."""
     if limit.get("unavailable"):
         head = notice("⚠️ Profile unavailable", ("Profile", profile), ("Reason", limit["unavailable"]))
@@ -557,15 +556,17 @@ def offer_fallback(tg, msg, profile, limit, *, routed=None, note=None):
         head = notice("⏳ Usage limit reached", ("Profile", profile), ("Resets", limit.get("resets")))
     if routed and routed.get("target"):
         id_ = routed["target"]
-        tg.send(msg["chat_id"], notice(head, ("Next profile", routed["label"]), ("Profile ID", id_)), reply_to=msg.get("message_id"),
-                buttons=[(continue_button(routed["label"]), f"chat:fallback:{id_}:{routed['offer']}"),
-                         (BUTTON["wait"], "chat:wait")])
+        channel.send_text(owner_notice.Origin(msg["chat_id"]),
+                          notice(head, ("Next profile", routed["label"]), ("Profile ID", id_)),
+                          reply_to=msg.get("message_id"),
+                          buttons=[(continue_button(routed["label"]), f"chat:fallback:{id_}:{routed['offer']}"),
+                                   (BUTTON["wait"], "chat:wait")])
         return
-    tg.send(msg["chat_id"], notice(head, note), reply_to=msg.get("message_id"))
+    channel.send_text(owner_notice.Origin(msg["chat_id"]), notice(head, note), reply_to=msg.get("message_id"))
 
 
-def switch_agent(tg, *args, **kwargs):
-    return switch_chat_agent(sys.modules[__name__], tg, *args, notices=TelegramNotices(tg), **kwargs)
+def switch_agent(channel, *args, **kwargs):
+    return switch_chat_agent(sys.modules[__name__], channel, *args, **kwargs)
 
 
 def older_than_new(state, key, turn):
@@ -625,8 +626,8 @@ def job_command(text, on_outcome=None):
     return dev_jobs.telegram_command(text, timezone_name(), on_outcome=on_outcome)
 
 
-def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
-    return unattended_turn.run_task(sys.modules[__name__], TelegramNotices(tg), agents, msg, task, state, lock, queued)
+def run_task(channel, agents, msg, task, state=None, lock=None, queued=None):
+    return unattended_turn.run_task(sys.modules[__name__], channel, agents, msg, task, state, lock, queued)
 
 
 # --- Main loop -----------------------------------------------------------------
@@ -670,10 +671,10 @@ def queue_timestamp(message):
 class Bridge(Controls, Workers):
     tb = sys.modules[__name__]  # bridge_controls reaches this module's functions through it
 
-    def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
+    def __init__(self, channel, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
                  keep_awake=False):
-        self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
-        self.notices = TelegramNotices(tg)
+        self.sqs, self.queue_url = sqs_client, queue_url
+        self.notices = channel          # everything sent to a chat, turns included (turn_channel.TurnChannel)
         self.groups = self.notices.groups
         self.tb.NOTICES = self.notices  # run_agent's side notices (gpu_wake)
         self.owner = owner              # the owner's chat (= user) id for forwarded-email turns; None: off
@@ -857,7 +858,8 @@ def main():
     _runtime_settings = True
     import host_status  # same directory
     from chat.telegram_api import Telegram
-    bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
+    from chat.telegram_notices import TelegramNotices
+    bridge = Bridge(TelegramNotices(Telegram(token)), sqs, cfg["queue_url"],
                     set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None), keep_awake=True)

@@ -1,0 +1,178 @@
+"""Agent turns talk to a chat channel (host/lib/chat/turn_channel.py), not to the Telegram client.
+
+SameAsBeforeTest replays queued messages (tests/turn_replay.py) and compares them with tests/fixtures/chat_turns.json,
+which the same script recorded from the code at cefb683. AnotherChannelTest runs turns on a channel that isn't Telegram.
+"""
+
+import json
+import tempfile
+import unittest
+from unittest import mock
+
+import support
+import turn_replay
+from chat import owner_notice, telegram_api, telegram_notices, turn_channel
+from chat import telegram_bridge as tb
+
+FIXTURE = json.loads((support.ROOT / "tests/fixtures/chat_turns.json").read_text())
+
+
+class SameAsBeforeTest(unittest.TestCase):
+    maxDiff = None
+
+    def test_requests_prompts_and_saved_state_are_what_main_produced(self):
+        self.assertEqual(FIXTURE["recorded_from"], turn_replay.BASELINE)
+        self.assertEqual(list(FIXTURE["cases"]), list(turn_replay.CASES))
+        for name, main_did in FIXTURE["cases"].items():
+            with self.subTest(name):
+                self.assertEqual(turn_replay.replay(name, support.notice_sender), main_did)
+
+    def test_the_recording_shows_what_each_case_is_about(self):
+        """The comparison above can't pass because a case did nothing on both sides."""
+        def sent(name):
+            return [params for method, params in FIXTURE["cases"][name]["requests"] if method == "sendMessage"]
+
+        def methods(name):
+            return [method for method, _ in FIXTURE["cases"][name]["requests"]]
+
+        self.assertEqual([p.get("reply_parameters", {}).get("message_id") for p in sent("answer in three parts")],
+                         [10, None, None])
+        refused, plain, rest = sent("a Markdown part Telegram refuses")
+        self.assertEqual([p.get("parse_mode") for p in (refused, plain, rest)], ["HTML", None, "HTML"])
+        self.assertTrue(plain["text"].startswith("**First** part"))
+        self.assertIn("Switched conversation", sent("a reply switches conversation")[-2]["text"])
+        stay = FIXTURE["cases"]["Stay stops the turn and runs it in the previous conversation"]
+        self.assertEqual([run["agent"] for run in stay["runs"]], ["claude", "codex", "claude", "codex"])
+        self.assertEqual(methods("album").count("download"), 2)
+        self.assertEqual(len(FIXTURE["cases"]["album"]["runs"]), 1)
+        self.assertIn("File not saved", sent("a file whose download fails")[0]["text"])
+        self.assertIn("File saved, not read", sent("a file the profile can't read")[-1]["text"])
+        self.assertIn("reply_markup", sent("usage limit with a fallback offer")[-1])
+        self.assertIn("codex: done", sent("Continue tap")[-1]["text"])
+        self.assertIn("Reply failed", sent("failed provider")[0]["text"])
+        self.assertNotIn("never sent", json.dumps(FIXTURE["cases"]["turn stopped by /new"]))
+        self.assertIn("Daily news", sent("scheduled task result, then a reply to it")[0]["text"])
+        self.assertEqual(methods("scheduled task with NO_UPDATE"), [])
+        edits = [params for method, params in
+                 FIXTURE["cases"]["idle notice on the last part, removed by the next answer"]["requests"]
+                 if method == "editMessageText"]
+        self.assertEqual([p["message_id"] for p in edits], [1002], "the last of the answer's two parts")
+
+
+class RoomChannel:
+    """A made-up platform: chats and messages have names, answers are one plain message. All it did is in .log."""
+
+    platform, label, download_limit = "rooms", "Roomchat", 1024 * 1024
+
+    def __init__(self, files=None):
+        self.files, self.log = files or {}, []
+
+    def post(self, kind, destination, **what):
+        chat = destination.chat
+        if isinstance(chat, owner_notice.Destination):
+            assert chat.platform == self.platform, chat
+            chat = chat.chat_id
+        message_id = f"msg-{len(self.log) + 1}"
+        self.log.append({"kind": kind, "chat": chat, "id": message_id, **what})
+        return message_id
+
+    def send_text(self, destination, text, *, reply_to=None, buttons=None, **_):
+        return owner_notice.Delivery([self.post("text", destination, text=text, reply_to=reply_to, buttons=buttons)])
+
+    def send_answer(self, destination, text, *, reply_to=None):
+        message_id = self.post("answer", destination, text=text, reply_to=reply_to)
+        return turn_channel.Answer([message_id], [{"id": message_id, "text": text, "html": False}])
+
+    def edit_text(self, destination, message_id, text, *, html=False, buttons=None):
+        self.post("edit", destination, of=message_id, text=text, html=html, buttons=buttons)
+        return True
+
+    def typing_while(self, destination, stop):
+        stop.wait()
+
+    def download(self, file_id, out):
+        if file_id not in self.files:
+            raise ValueError("no such file")
+        return out.write(self.files[file_id])
+
+
+class AnotherChannelTest(unittest.TestCase):
+    ROOM, OWNER = "room/general", "user/ann"
+
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.runs, self.limited, self.out = [], set(), ""
+        self.enterContext(turn_replay.offline(home, self.run_agent, self.no_network))
+        for target, name in ((telegram_api.Telegram, "__init__"), (telegram_notices.TelegramNotices, "__init__")):
+            self.enterContext(mock.patch.object(target, name, side_effect=AssertionError("no Telegram here")))
+        self.channel, self.state = RoomChannel({"file/cat": b"\xff\xd8 cat"}), {}
+
+    def no_network(self, *args, **kwargs):
+        raise AssertionError("no network here")
+
+    def run_agent(self, agent, session, text, chat_id, user_id, turn, images, *_, **__):
+        self.runs.append((agent, session, text, images))
+        if agent in self.limited:
+            return (session, "limit", {"resets": "9pm", "safe_retry": "quota"}), "error", "usage_limit", ""
+        return (session or f"{agent}-session", f"**{agent}** answers", None), "ok", None, self.out
+
+    def say(self, text="", message_id="note-1", **extra):
+        msg = {"chat_id": self.ROOM, "user_id": self.OWNER, "text": text, "message_id": message_id, **extra}
+        tb.handle(self.channel, {self.OWNER}, self.state, msg)
+
+    def test_text_turn_then_a_reply_to_its_answer(self):
+        self.out = json.dumps({"metrics": {"usage": {"input_tokens": 130_000}, "num_turns": 1}})
+        self.say("hello")
+        answer, edit = self.channel.log
+        self.assertEqual(answer, {"kind": "answer", "chat": self.ROOM, "id": "msg-1", "text": "**claude** answers",
+                                  "reply_to": "note-1"})
+        self.assertEqual((edit["kind"], edit["chat"], edit["of"], edit["html"]), ("edit", self.ROOM, "msg-1", False))
+        self.assertTrue(edit["text"].startswith("**claude** answers\n\n💬 Long conversation"), edit["text"])
+        chat = self.state[self.ROOM]
+        self.assertEqual((set(chat["msgs"]), chat["reply_msg"]["id"]), ({"note-1", "msg-1"}, "msg-1"))
+
+        tb.new_conversation(self.state, self.ROOM, "codex-main")
+        self.say("and then?", "note-2", reply_to={"message_id": "msg-1", "from": "bot", "text": "answers"})
+        self.assertEqual(self.runs[-1][:2], ("claude", "claude-session"), "the answer's conversation")
+        switched = next(entry for entry in self.channel.log if "Switched conversation" in entry["text"])
+        self.assertEqual((switched["chat"], switched["reply_to"]), (self.ROOM, "note-2"))
+
+    def test_file_turn(self):
+        self.say("what is it?", file={"kind": "photo", "file_id": "file/cat", "mime": "image/jpeg", "size": 6})
+        (_, _, prompt, (image,)), = self.runs
+        self.assertIn(f"[owner sent a photo: {image} (image/jpeg, 1 KB)]", prompt)
+        with open(image, "rb") as saved:
+            self.assertEqual(saved.read(), b"\xff\xd8 cat")
+        self.assertEqual([entry["kind"] for entry in self.channel.log], ["answer"])
+
+    def test_file_errors_name_this_platform_and_its_limit(self):
+        self.say(file={"kind": "photo", "file_id": "file/dog"})
+        self.say(file={"kind": "photo", "file_id": "file/cat", "size": 2 * 1024 * 1024})
+        self.assertEqual([(entry["chat"], entry["text"], entry["reply_to"]) for entry in self.channel.log],
+                         [(self.ROOM, "❌ File not saved\nReason: couldn't download it (no such file)", "note-1"),
+                          (self.ROOM, "❌ File not saved\nReason: it's over Roomchat's 1 MB download limit", "note-1")])
+        self.assertEqual(self.runs, [])
+
+    def test_unreadable_file_is_saved_and_reported(self):
+        tb.new_conversation(self.state, self.ROOM, "codex-main")
+        self.say(file={"kind": "document", "file_id": "file/cat", "name": "cat.pdf", "mime": "application/pdf"})
+        (entry,), runs = self.channel.log, self.runs
+        self.assertTrue(entry["text"].startswith("📎 File saved, not read\n"), entry["text"])
+        self.assertEqual(runs, [])
+
+    def test_fallback_offer_and_its_tap(self):
+        self.limited.add("claude")
+        self.say("plan my day")
+        (offer,) = self.channel.log
+        self.assertEqual((offer["kind"], offer["chat"], offer["reply_to"]), ("text", self.ROOM, "note-1"))
+        _, _, profile, token = offer["buttons"][0][1].split(":")
+        self.say(message_id=None, command="fallback", agent=profile, route_offer=token)
+        switched, answer = self.channel.log[1:]
+        self.assertTrue(switched["text"].startswith("🔀 Switched profile\nProfile: codex-main"), switched["text"])
+        self.assertEqual((answer["kind"], answer["chat"], answer["text"], answer["reply_to"]),
+                         ("answer", self.ROOM, "[codex-main] **codex** answers", None))
+        self.assertIn(answer["id"], self.state[self.ROOM]["msgs"])
+
+
+if __name__ == "__main__":
+    unittest.main()

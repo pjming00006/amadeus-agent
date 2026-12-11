@@ -64,7 +64,7 @@ def unattended(entry):
 def task_entry(kind):
     def entry(tg):
         task = {"id": "t1234", "summary": "Check the news"} | ({"kind": "followup"} if kind == "followup" else {})
-        tb.run_task(tg, AGENTS, {"chat_id": OWNER, "user_id": OWNER, "text": "Check it.", "trace_id": TRACE}, task)
+        tb.run_task(notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "text": "Check it.", "trace_id": TRACE}, task)
     return entry
 
 

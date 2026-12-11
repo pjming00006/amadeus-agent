@@ -561,7 +561,7 @@ class BridgeTest(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.tg, self.sqs = FakeTelegram(), support.SQSDeletes()
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {"42"}, {}, marker_path=self.tmp / "m.json", owner=42)
+        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {"42"}, {}, marker_path=self.tmp / "m.json", owner=42)
 
     def dispatch(self, body, mid="m1"):
         self.bridge.dispatch({"MessageId": mid, "ReceiptHandle": f"h-{mid}", "Body": json.dumps(body),
