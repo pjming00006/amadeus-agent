@@ -324,7 +324,7 @@ class BridgeAccountTest(TempHome):
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
     def say(self, text, chat=1):
-        tb.handle(self.tg, {"42"}, self.state, {"chat_id": chat, "user_id": "42", "text": text})
+        tb.handle(notice_sender(self.tg), {"42"}, self.state, {"chat_id": chat, "user_id": "42", "text": text})
 
     def new(self, text, chat=1):
         _, registry = cs.catalog()
@@ -375,7 +375,7 @@ class BridgeAccountTest(TempHome):
 
     def run_tasks(self, *tasks, agents=("claude", "codex")):
         for task in tasks:
-            tb.run_task(self.tg, list(agents), {"chat_id": 1, "user_id": "42", "text": "go"}, task)
+            tb.run_task(notice_sender(self.tg), list(agents), {"chat_id": 1, "user_id": "42", "text": "go"}, task)
         return self.calls
 
     def test_ordered_followup_advances_only_on_safe_failures(self):

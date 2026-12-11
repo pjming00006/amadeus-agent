@@ -17,7 +17,8 @@ Someone else's message (another chat, or a forward) is marked as not the owner's
 import re
 
 from chat import chat_selection, conversations
-from chat.text_turn import AuthenticatedActor, Destination, InboundText, MessageRef, TextReply
+from chat.owner_notice import Origin
+from chat.text_turn import AuthenticatedActor, Destination, InboundText, MessageRef
 from tracing import tracing
 
 REPLY_QUOTE_MAX = 2000
@@ -27,10 +28,10 @@ BRIEF_QUOTE_MAX = 300
 NAME_MAX = 100
 
 
-def inbound_text(msg, install_id):
-    """Normalize a legacy queue message after the bridge checks its sender."""
-    destination = Destination(install_id, "telegram", str(msg["chat_id"]))
-    actor = AuthenticatedActor(install_id, "telegram", str(msg["user_id"]))
+def inbound_text(msg, install_id, platform):
+    """Normalize a legacy queue message after the bridge checks its sender. platform: the turn channel's."""
+    destination = Destination(install_id, platform, str(msg["chat_id"]))
+    actor = AuthenticatedActor(install_id, platform, str(msg["user_id"]))
     reply = msg.get("reply_to")
     reply_id = reply.get("message_id") if isinstance(reply, dict) else None
     message_id = msg.get("message_id")
@@ -62,28 +63,11 @@ def route_reply(tb, state, key, msg, turn, agents, *, preserve_route=False, inbo
     return sw, note
 
 
-class TelegramTextReply(TextReply):
-    def __init__(self, tg):
-        self.tg = tg
-        self.parts = []  # rendered Telegram text for the legacy idle notice
-
-    def send(self, destination, text, *, reply_to=None):
-        ids = self.tg.send(int(destination.chat_id), text,
-                           reply_to=int(reply_to.message_id) if reply_to else None,
-                           markdown=True, sent=self.parts)
-        return tuple(MessageRef(destination, str(mid)) for mid in ids or ())
-
-
-def send_turn_reply(tg, msg, text, inbound=None, *, in_reply_to=True):
-    """Return index keys and the rendered parts used by Telegram's conversation state."""
-    if inbound is not None:
-        reply = TelegramTextReply(tg)
-        refs = reply.send(inbound.destination, text, reply_to=inbound.message if in_reply_to else None)
-        return [ref.message_id for ref in refs], reply.parts
-    parts = []
-    ids = tg.send(msg["chat_id"], text, reply_to=msg.get("message_id") if in_reply_to else None,
-                  markdown=True, sent=parts)
-    return ids or [], parts
+def send_turn_reply(channel, msg, text, inbound=None, *, in_reply_to=True):
+    """Send the agent's answer to the turn's chat. -> (message ids to index, parts as shown for the idle notice)"""
+    chat = inbound.destination if inbound else msg["chat_id"]
+    answer = channel.send_answer(Origin(chat), text, reply_to=msg.get("message_id") if in_reply_to else None)
+    return answer.ids, answer.parts
 
 
 def one_line(value, limit=NAME_MAX):

@@ -122,6 +122,7 @@ host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, 
 host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
 host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results
+host/lib/chat/turn_channel.py   what a chat platform must do for agent turns: the notice protocol plus answers and downloads
 host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
 host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces
@@ -146,10 +147,10 @@ host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -
                             levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_groups.py  Telegram pins, chat and member lookups, migration and named groups
-host/lib/chat/telegram_notices.py Telegram notice delivery and file uploads
+host/lib/chat/telegram_notices.py Telegram notice delivery, file uploads, agent answers and file downloads
 host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's telegram_inbound.quote_of) -> prompt prefix
-                                legacy text intake, reply routing and text reply delivery for Telegram
-host/lib/chat/text_turn.py       scoped text turn identities, message references and text reply operation
+                                queue text intake, reply routing and sending a turn's answer through its channel
+host/lib/chat/text_turn.py       scoped text turn identities and message references
 host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, private + groups, no wake) -> kept per conversation,
                             context lines in front of its next turn
 host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (pushed by the Lambda's activity.push(), plus

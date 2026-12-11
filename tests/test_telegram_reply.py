@@ -21,7 +21,7 @@ support.stub_boto3()
 from chat import telegram_bridge as tb  # noqa: E402
 from chat import telegram_files as tf  # noqa: E402
 from chat import telegram_reply as tr  # noqa: E402
-from support import FakeTelegram  # noqa: E402
+from support import FakeTelegram, notice_sender  # noqa: E402
 
 USER = "42"
 BOT = {"id": 999, "is_bot": True, "first_name": "Bot"}
@@ -182,7 +182,7 @@ class BridgeReplyTest(unittest.TestCase):
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg"})
 
     def say(self, text, **extra):
-        tb.handle(self.tg, {USER}, {}, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 3, **extra})
+        tb.handle(notice_sender(self.tg), {USER}, {}, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 3, **extra})
 
     def test_agent_sees_quote_before_text(self):
         self.say("why?", reply_to={"from": "bot", "text": "It's 42."})
@@ -190,7 +190,7 @@ class BridgeReplyTest(unittest.TestCase):
 
     def test_history_keeps_the_owner_text_after_a_long_quote(self):
         state = {}
-        tb.handle(self.tg, {USER}, state, {"chat_id": 1, "user_id": USER, "text": "my question", "message_id": 3,
+        tb.handle(notice_sender(self.tg), {USER}, state, {"chat_id": 1, "user_id": USER, "text": "my question", "message_id": 3,
                                           "reply_to": {"from": "bot", "text": "z" * 2500}})
         self.assertIn("z" * 2000, self.calls[0], "the agent gets the long quote")
         user = state["1"]["history"][0]["text"]
@@ -205,11 +205,11 @@ class BridgeReplyTest(unittest.TestCase):
             if agent == "claude" else ("s2", "ok", None)
         with mock.patch.object(tb.host_config, "chat_fallback", return_value=["codex"]), \
                 mock.patch.object(tb.accounts, "logged_in", return_value=True):
-            tb.handle(self.tg, {USER}, state, msg)
+            tb.handle(notice_sender(self.tg), {USER}, state, msg)
             self.assertIn("z" * 2000, state["1"]["stalled"]["text"])
             _, _, profile, offer = self.tg.last()[1][0][1].split(":")
             body = {"chat_id": 1, "user_id": USER, "command": "fallback", "agent": profile, "route_offer": offer}
-            tb.handle(self.tg, {USER}, state, body)
+            tb.handle(notice_sender(self.tg), {USER}, state, body)
         self.assertTrue(state["1"]["history"][0]["text"].endswith("my question"))
 
     def test_no_reply_unchanged(self):
@@ -224,7 +224,7 @@ class BridgeReplyTest(unittest.TestCase):
         self.assertTrue(text.endswith("like this?"))
 
     def test_quoted_slash_text_is_chat_not_a_command(self):
-        bridge = tb.Bridge(self.tg, None, "q", {USER}, {})
+        bridge = tb.Bridge(notice_sender(self.tg), None, "q", {USER}, {})
         body = {"chat_id": 1, "user_id": USER, "text": "explain", "reply_to": {"from": "bot", "text": "/new"}}
         bridge.dispatch({"MessageId": "m1", "ReceiptHandle": "r1", "Body": json.dumps(body),
                          "Attributes": {"SentTimestamp": "1"}})

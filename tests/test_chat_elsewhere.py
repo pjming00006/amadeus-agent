@@ -247,7 +247,7 @@ class BridgeTest(Base):
         msg = {"chat_id": other, "user_id": OWNER, "text": "hello", "message_id": 950}
         with mock.patch.object(ce, "stored", wraps=ce.stored) as read_activity, \
                 mock.patch.object(ce, "job_items", wraps=ce.job_items) as read_jobs:
-            tb.handle(self.tg, {OWNER}, self.bridge.state, msg, tb.Turn(other, "chat", None, 1, msg))
+            tb.handle(notice_sender(self.tg), {OWNER}, self.bridge.state, msg, tb.Turn(other, "chat", None, 1, msg))
         prompt = self.calls[-1]["text"]
         self.assertIn("hello", prompt)
         self.assertNotIn("Elsewhere", prompt)

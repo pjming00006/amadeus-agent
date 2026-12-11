@@ -82,7 +82,7 @@ class GroupCardTest(unittest.TestCase):
         self.path = pathlib.Path(folder.name) / "group-cards.json"
         self.tg = CardTelegram()
         self.sqs = mock.Mock()
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {OWNER, "99"}, {}, owner=OWNER)
+        self.bridge = tb.Bridge(support.notice_sender(self.tg), self.sqs, "q", {OWNER, "99"}, {}, owner=OWNER)
         self.query = mock.Mock(side_effect=snapshot)
         self.patch(usage_limits, "query", self.query)
         self.patch(tb, "STATE_FILE", self.path.with_name("chats.json"))

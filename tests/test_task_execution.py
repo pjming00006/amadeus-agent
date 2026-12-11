@@ -269,7 +269,7 @@ class TaskAttemptTest(unittest.TestCase):
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(task_alerts.Run, "failed"), \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            bridge.run_task(tg, ["claude", "deepseek"], msg, task)
+            bridge.run_task(support.notice_sender(tg), ["claude", "deepseek"], msg, task)
         self.assertEqual(ready.call_args.kwargs["model"], "deepseek-pro")
         return calls, events, tg.texts()
 
@@ -322,7 +322,7 @@ class TaskAttemptTest(unittest.TestCase):
                 mock.patch.object(accounts, "logged_in", side_effect=lambda agent, *a, **k: agent == "deepseek"), \
                 mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch, \
                 mock.patch("chat.unattended_turn.log") as log:
-            bridge.run_task(support.FakeTelegram(), ["claude", "deepseek"], msg, task)
+            bridge.run_task(support.notice_sender(support.FakeTelegram()), ["claude", "deepseek"], msg, task)
         self.assertEqual(launch.call_args.args[0], "deepseek")
         self.assertIsNone(launch.call_args.kwargs["account"])
         self.assertIn("t1234 uses legacy routing (profile claude-alt)", log.call_args.args[0])
@@ -336,7 +336,7 @@ class TaskAttemptTest(unittest.TestCase):
                 mock.patch("chat.unattended_turn.log") as log:
             for fields in ({}, {"account": "alt", "account_source": "inherited"}, {"account": "alt"}):
                 task = {"id": "t1234", "agent": "codex", **fields}
-                bridge.run_task(support.FakeTelegram(), ["claude", "codex"], msg, task)
+                bridge.run_task(support.notice_sender(support.FakeTelegram()), ["claude", "codex"], msg, task)
                 self.assertEqual(launch.call_args.args[0], "codex")
                 self.assertEqual(launch.call_args.kwargs["account"], "main")
                 self.assertEqual("Check whether its old login was intentional." in log.call_args.args[0],
@@ -358,7 +358,7 @@ class TaskAttemptTest(unittest.TestCase):
         with mock.patch.object(job_routes, "load", return_value=route), \
                 mock.patch.object(accounts, "logged_in", return_value=True) as ready, \
                 mock.patch.object(bridge, "run_agent", return_value=(None, "NO_UPDATE", None)) as launch:
-            bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, task)
+            bridge.run_task(support.notice_sender(support.FakeTelegram()), ["deepseek"], msg, task)
         self.assertEqual(ready.call_args.args[:2], ("deepseek", "main"))
         self.assertEqual(ready.call_args.kwargs["model"], "deepseek-flash")
         self.assertEqual(launch.call_args.kwargs["destination"].ref.id, "deepseek-flash")
@@ -434,7 +434,7 @@ class TaskAttemptTest(unittest.TestCase):
                 mock.patch.object(bridge.turn_record, "kill_strays"), mock.patch.object(task_alerts, "Run") as run, \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
             ordered.return_value = {"rules": {}, "chain": ["deepseek-flash"]}
-            bridge.run_task(support.FakeTelegram(), ["deepseek", "claude"], msg, task)
+            bridge.run_task(support.notice_sender(support.FakeTelegram()), ["deepseek", "claude"], msg, task)
             start.assert_not_called()
             self.assertEqual([(e["action"], e["outcome"]) for e in events[-2:]],
                              [("route.exhausted", "refused"), ("bridge.scheduled", "refused")])
@@ -443,7 +443,7 @@ class TaskAttemptTest(unittest.TestCase):
             ordered.return_value["chain"].append("claude-main")
             # Keep actual fallback bookkeeping while avoiding any disk writes or sends.
             run.return_value.use_fallback.side_effect = lambda _agent, _account, trace: dict(trace, fallback=True)
-            bridge.run_task(support.FakeTelegram(), ["deepseek", "claude"], msg, task)
+            bridge.run_task(support.notice_sender(support.FakeTelegram()), ["deepseek", "claude"], msg, task)
             self.assertEqual(start.call_args.args[:2], ("claude", "main"))
             self.assertEqual([e["action"] for e in events if e["type"] == "action"],
                              ["route.resolve", "bridge.task_settings", "route.resolve",

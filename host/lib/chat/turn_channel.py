@@ -1,0 +1,43 @@
+"""What a chat platform must do for the bridge to run agent turns on it."""
+
+from dataclasses import dataclass, field
+from typing import BinaryIO, Protocol, TypedDict
+
+from chat.owner_notice import DirectTarget, NoticeChannel
+
+
+class ShownPart(TypedDict):
+    """One delivered part as the chat shows it. The idle notice edits the last part, so it must be able to send the
+    same text again (html: how edit_text has to send it). It is saved in the chat state."""
+
+    id: str | int
+    text: str
+    html: bool
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What arrived of an agent's answer. Empty when nothing did."""
+
+    ids: list = field(default_factory=list)
+    parts: list[ShownPart] = field(default_factory=list)
+
+
+class TurnChannel(NoticeChannel, Protocol):
+    """The notice channel plus the two things only a turn needs: answers and incoming files.
+
+    The entry point makes one and passes it along. Chat, message and file ids belong to the platform: turn code saves
+    them and hands them back, and never reads them."""
+
+    platform: str  # the platform of this channel's text_turn.Destination
+    label: str  # the platform's name in messages to the owner
+    download_limit: int  # bytes of the largest file download() can fetch
+
+    def send_answer(self, destination: DirectTarget, text: str, *, reply_to=None) -> Answer:
+        """Send the agent's Markdown in as many messages as it needs, the first one replying to reply_to."""
+        ...
+
+    def download(self, file_id: str, out: BinaryIO) -> int:
+        """Write an incoming file to out -> its size. Raises ValueError (refused, or over download_limit) or OSError
+        (network). The owner sees the error's text, so it holds no secret."""
+        ...
