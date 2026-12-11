@@ -31,9 +31,10 @@ While a job runs (LeaseSteps, a mixin of the Runner): job["lease"] starts as its
 Every grant, widen, pause and resume writes a `dev_job.lease` action event (metadata only: counts, job ids, fixed
 reason codes; never globs or file names).
 
-Running jobs: one marker per job in jobs/active/<id> (mark_active), read by agentctl (idle auto-stop, deploy
-restarts), ra-sleep and /host. jobs/ACTIVE is the single marker of workers from before parallel jobs; readers
-still count it, so a deploy during such a worker's job doesn't restart it mid-job.
+Running jobs: one marker per job in jobs/active/<id> (mark_active), read by agentctl (deploy restarts), ra-sleep,
+/host and the worker's keep-awake holds for idle auto-stop (none for a job waiting for a decision: dev_job_worker).
+jobs/ACTIVE is the single marker of workers from before parallel jobs; readers still count it, so a deploy during
+such a worker's job doesn't restart it mid-job.
 """
 
 import fcntl
