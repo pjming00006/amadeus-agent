@@ -2287,19 +2287,19 @@ if __name__ == "__main__":
 
 
 class OwnerZoneTest(unittest.TestCase):
-    """ra_common.owner_tz: the chat config's "timezone", the default only as a last resort."""
+    """Runtime, installed, and default time zones for host and root tools."""
 
     def setUp(self):
-        p = mock.patch.dict(rm.owner_tz._known, clear=True)
-        p.start()
-        self.addCleanup(p.stop)
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(rm.owner_tz, "INSTALLED_TZ", self.root / "timezone.json"))
+        self.enterContext(mock.patch.dict(rm.owner_tz._known, clear=True))
 
     def test_falls_back_without_the_config(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(rm.owner_tz.name(os.path.join(d, "missing-env")), rm.owner_tz.DEFAULT_TZ)
+        self.assertEqual(rm.owner_tz.name(self.root / "missing-env"), rm.owner_tz.DEFAULT_TZ)
         self.assertEqual(rm.owner_tz.cached(), rm.owner_tz.DEFAULT_TZ)
 
-    def test_chat_config_wins_and_is_asked_once(self):
+    def test_runtime_zone_wins_and_is_asked_once(self):
+        rm.owner_tz.INSTALLED_TZ.write_text(json.dumps("America/New_York"))
         with mock.patch.object(rm.owner_tz, "fetch", side_effect=["Europe/Berlin", "Asia/Tokyo"]) as f:
             self.assertEqual(rm.owner_tz.name(), "Europe/Berlin")
             self.assertEqual(rm.owner_tz.name(), "Europe/Berlin")
@@ -2318,6 +2318,6 @@ class OwnerZoneTest(unittest.TestCase):
         import ra_common.trace
         self.assertEqual(host_config.DEFAULT_TZ, rm.owner_tz.DEFAULT_TZ)
         self.assertEqual(ra_common.trace.TRACE_TZ, rm.owner_tz.DEFAULT_TZ)
-        with mock.patch.object(host_config, "chat_config", side_effect=RuntimeError("no SSM")):
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=RuntimeError("settings unavailable")):
             self.assertEqual(host_config.owner_tz_name(), host_config.DEFAULT_TZ)
-        self.assertEqual(host_config.owner_tz_name({"timezone": "Europe/Paris"}), "Europe/Paris")
+            self.assertEqual(host_config.owner_tz_name({"timezone": "Europe/Paris"}), "Europe/Paris")
