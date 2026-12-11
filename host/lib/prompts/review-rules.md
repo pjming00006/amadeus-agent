@@ -21,6 +21,19 @@ and search files. The other commands you may run are `git diff`, `git log`, `git
   uses the base under review. A branch that conflicts with `{BASE_REF}` is a blocker finding (file "merge"):
   never approve it.
 - Look for: correctness bugs, security problems, broken repo rules, missing pieces of the task.
+- Check claims yourself. Code comments, the PR description and a passing check are not proof:
+  - For each goal and "must keep working" item in the job brief, find the code that delivers it. For a
+    goal like "only X may do this" or "nothing else does that", search the repo for places that still
+    break it, including files outside the diff.
+  - When a new or changed test is the evidence for a required behavior or a repo rule, read how it picks
+    its inputs (file filters, skips, mocks, fixtures) and think of one concrete break it must catch. If it
+    would miss that break, report it (case `required_tests` when the brief requires the test).
+  - For changed routing, limits, permissions or state, follow the callers and the next step outside the
+    diff.
+  - In the summary, name any brief goal you could not confirm. Do not call it met.
+  - This asks for more checking, not more findings. The severity bar stays the same: unless the severity
+    rules make it a blocker, a gap that ordinary use would not hit and the brief does not require is
+    `minor` or `followup`.
 - Flag patch-style duplication: a new copy of a helper the repo already has (or a near-copy with small
   edits) instead of using or extending the shared one.
 - If the repo has `docs/STYLE.md`, flag new or changed user-visible text (messages, buttons, email, CLI
