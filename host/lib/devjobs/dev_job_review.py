@@ -9,8 +9,8 @@ dev_job.verdict action event (metadata only) say where it was found. Job 13h31h 
 reviewer wrote its block, then waited on a backgrounded `make validate`, and its final message had none, so
 an approved job failed with "couldn't read the reviewer's verdict".
 
-Full reviews also ask once for missing diff receipts. Only the final usable verdict can approve the round,
-and only when its receipts cover every piece.
+Full reviews also ask once for missing diff receipts. To approve, the latest usable verdict must
+have receipts for every piece across the round's replies, including pieces missed in prior rounds.
 """
 
 import time
@@ -22,7 +22,7 @@ import agent_memory
 import host_config
 from devjobs import review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS
-from devjobs.dev_job_diff import write_review_diff
+from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import job_action
@@ -80,10 +80,16 @@ class ReviewSteps:
             pieces = []
             if full:
                 revision = f"{base}...{commit}" if rnd == 1 else f"{self.job['review_commit']}..{commit}"
-                pieces, samples = write_review_diff(self.review_dir, revision, Path(path))
-                ask += "\n\n" + self.load("review_diff", pieces=piece_list(pieces),
+                directory = Path(path)
+                pieces, samples = write_review_diff(self.review_dir, revision, directory)
+                carried = [write_piece(directory, number, patch, files)
+                           for number, (patch, files) in enumerate(self.unread_patches, len(pieces) + 1)]
+                ask += "\n\n" + self.load("review_diff", pieces=piece_list(pieces), carried=piece_list(carried),
                                           samples="\n".join(f"- {sample}" for sample in samples) or "None.")
+                pieces.extend(carried)
             result, found, missing = self.review_verdict(where, ask, rules, pieces)
+            if full:
+                self.unread_patches = [(piece.patch(), piece.files) for piece in missing]
         result.pop("receipts", None)
         if found and policy:
             policy.apply(result, selected, task, self.note)
@@ -119,14 +125,16 @@ class ReviewSteps:
             self.note(f"No valid verdict block in {where}. Asking the reviewer once.")
             result, found = self.ask_reviewer(self.load("verdict"), rules, "verdict re-ask")
             found = found and REASK
-        missing = missing_pieces(pieces, result)
+        receipts = set(result.get("receipts", ()))
+        missing = missing_pieces(pieces, receipts)
         if found and missing:
             retry = self.load("review_receipts", pieces=piece_list(missing))
             revised, revised_found = self.ask_reviewer(retry, rules, "receipt re-ask")
             # If the retry has no verdict, keep the original findings and known coverage.
             if revised_found:
                 result, found = revised, REASK
-                missing = missing_pieces(pieces, result)
+                receipts.update(revised.get("receipts", ()))
+                missing = missing_pieces(missing, receipts)
         return result, found, missing
 
     def post_review(self, rnd, result, commit):
@@ -216,8 +224,7 @@ class ReviewSteps:
         return len(findings)
 
 
-def missing_pieces(pieces, result):
-    receipts = set(result.get("receipts", ()))
+def missing_pieces(pieces, receipts):
     return [piece for piece in pieces if piece.receipt not in receipts]
 
 

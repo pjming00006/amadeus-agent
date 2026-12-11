@@ -314,6 +314,7 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   The dev and review rules now say: long commands in the foreground, no `pgrep -f`/`pkill -f` waits.
 - **Full reviews** (`lib/devjobs/dev_job_diff.py`): round 1 uses the diff from the fresh base's merge base
   to the branch tip. Rounds 2 and 3 use the diff from the previously reviewed commit to the new tip.
+  The prompt lists unread pieces from previous rounds separately and gives them fresh receipt codes.
   Renames are shown as additions and deletions so each path can be reviewed or sampled.
   A conflict with the fresh base is a blocker. The runner writes numbered text files beside the review
   checkout and removes them after reading the verdict. Each piece is at most 20,000 characters, including
@@ -328,7 +329,8 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   `reask`). Motivation: in job 13h31h the reviewer wrote its block, then waited on a backgrounded
   `make validate`, and its final message had none, so an approved job failed.
 - **Diff receipts.** Full-review verdicts include a `receipts` list. If any codes are missing, the runner
-  names the missing pieces and asks once in the same session for a complete verdict. An approval with
+  names the missing pieces and asks once in the same session for a complete verdict. The runner combines
+  receipts from both replies and uses the latest usable verdict for the summary and findings. An approval with
   missing receipts ends as `needs attention`, including in a review-only job. A changes verdict follows
   the usual fix or decision flow. The PR review lists the unread files and reports pieces read out of the
   total. The `dev_job.verdict` trace carries the two counts. Merge-only reviews use their existing Git

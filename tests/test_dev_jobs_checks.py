@@ -381,13 +381,33 @@ class VerdictTest(JobTest):
         self.assertFalse(list(self.runner.review_dir.parent.glob("review-*")))
 
     def test_receipt_reask_can_complete_an_approval(self):
-        self.steps = [self.dev(), review_reply(verdict="approve", receipts=["unrelated"]), REVIEW_APPROVE]
+        first_reply = {"text": ""}
+        retry_reply = {"text": ""}
+
+        def first(checkout):
+            piece, _ = review_pieces(checkout)
+            first_reply["text"] = review_reply(verdict="approve", receipts=[read_piece(piece)[1], "unrelated"],
+                                               summary="First verdict.")
+
+        def retry(checkout):
+            piece, remaining = review_pieces(checkout)
+            prompt = self.calls[-1][0]
+            self.assertNotIn(str(piece), prompt)
+            self.assertIn(str(remaining), prompt)
+            retry_reply["text"] = review_reply(verdict="approve", receipts=[read_piece(remaining)[1]],
+                                               summary="Updated verdict.")
+
+        content = "".join(f"{index:03} {'a' * 95}\n" for index in range(210))
+        self.steps = [[edit_f(content, "large patch"), PR_BODY.format(what="large")],
+                      [first, first_reply], [retry, retry_reply]]
         job = self.run_job()
         self.assertEqual(job["verdict"], "approve")
         self.assertEqual(self.sessions, [None, None, "s2"])
-        self.assertIn("piece-001.txt (f.txt)", self.calls[-1][0])
-        self.assertIn("Diff pieces read: 1 of 1", self.gh.comments()[-1])
-        self.assertEqual(trace_actions("dev_job.verdict")[0]["meta"]["source"], "reask")
+        self.assertIn("Diff pieces read: 2 of 2", self.gh.comments()[-1])
+        self.assertIn("Updated verdict.", self.gh.comments()[-1])
+        (event,) = trace_actions("dev_job.verdict")
+        self.assertEqual(event["meta"]["source"], "reask")
+        self.assertEqual((event["meta"]["pieces_read"], event["meta"]["pieces_total"]), (2, 2))
 
     def test_a_line_longer_than_a_piece_is_preserved(self):
         def inspect(checkout):
@@ -413,30 +433,48 @@ class VerdictTest(JobTest):
         self.assertEqual((e["meta"]["pieces_read"], e["meta"]["pieces_total"]), (0, 1))
         self.assertNotIn("f.txt", json.dumps(e))
 
-    def test_unread_changes_go_to_fix_and_next_round_covers_only_new_changes(self):
+    def run_with_unread_changes(self, *, read_carried):
         first = []
+        second_reply = {"text": ""}
 
         def inspect_first(checkout):
-            first.append(read_piece(review_pieces(checkout)[0])[1])
+            (piece,) = review_pieces(checkout)
+            first.extend(read_piece(piece))
 
         def inspect_second(checkout):
-            (piece,) = review_pieces(checkout)
+            piece, carried = review_pieces(checkout)
             patch, receipt = read_piece(piece)
-            self.assertNotIn(receipt, first)
+            old_patch, old_receipt = read_piece(carried)
+            self.assertEqual(old_patch, first[0])
+            self.assertNotIn(first[1], (receipt, old_receipt))
             self.assertIn("+add the fix", patch)
             self.assertNotIn("f.txt", patch)
+            prompt = self.calls[-1][0]
+            self.assertIn(f"Unread pieces from earlier rounds\n- {carried} (f.txt)", prompt)
+            second_reply["text"] = review_reply(verdict="approve", receipts=[receipt])
 
         changes = review_reply({"severity": "major", "issue": "Fix this."}, receipts=[])
         self.steps = [self.dev(), [inspect_first, changes], changes,
-                      [self.commit("add the fix"), PR_BODY.format(what="fixed")], [inspect_second, REVIEW_APPROVE]]
+                      [self.commit("add the fix"), PR_BODY.format(what="fixed")], [inspect_second, second_reply],
+                      REVIEW_APPROVE if read_carried else second_reply]
         job = self.run_job()
-        self.assertEqual((job["status"], job["verdict"], job["round"]), ("done", "approve", 2), job.get("error"))
-        self.assertEqual(self.roles(), ["dev", "review", "review", "dev", "review"])
-        self.assertEqual(self.sessions, [None, None, "s2", None, "s3"])
+        self.assertEqual((job["status"], job["round"]), ("done", 2), job.get("error"))
+        self.assertEqual(self.roles(), ["dev", "review", "review", "dev", "review", "review"])
+        self.assertEqual(self.sessions, [None, None, "s2", None, "s3", "s5"])
         first_review = next(comment for comment in self.gh.comments() if "round 1/3" in comment)
         self.assertIn("Changes requested", first_review)
         self.assertIn("Unread files\n- f.txt", first_review)
         self.assertIn("Diff pieces read: 0 of 1", first_review)
+        return job
+
+    def test_next_round_reads_incremental_diff_and_carried_piece(self):
+        self.assertEqual(self.run_with_unread_changes(read_carried=True)["verdict"], "approve")
+        self.assertIn("Diff pieces read: 2 of 2", self.gh.comments()[-1])
+
+    def test_missing_carried_piece_prevents_approval_in_next_round(self):
+        job = self.run_with_unread_changes(read_carried=False)
+        self.assertEqual((job["verdict"], job["unread_files"]), ("needs attention", ["f.txt"]))
+        self.assertIn("Diff pieces read: 1 of 2", self.gh.comments()[-1])
 
     def test_fixtures_locks_and_binaries_are_listed_with_size_and_need_no_receipt(self):
         def add_samples(checkout):
@@ -458,6 +496,42 @@ class VerdictTest(JobTest):
         self.assertEqual(self.run_job()["verdict"], "approve")
         self.assertEqual(self.roles(), ["dev", "review"])
         self.assertIn("Diff pieces read: 0 of 0", self.gh.comments()[-1])
+
+    def test_requirements_document_needs_a_receipt_but_generated_pip_lock_does_not(self):
+        def add_text(checkout):
+            (checkout / "docs").mkdir()
+            (checkout / "docs/business_requirements.txt").write_text("A business requirement.\n")
+            (checkout / "requirements-dev.txt").write_text(
+                "#\n# This file is autogenerated by pip-compile with Python 3.12\n#\nexample==1.2.3\n")
+            self.sh(checkout, "add", ".")
+            self.sh(checkout, "commit", "-m", "add requirements")
+
+        def inspect(checkout):
+            (piece,) = review_pieces(checkout)
+            self.assertIn("docs/business_requirements.txt", read_piece(piece)[0])
+            self.assertRegex(self.calls[-1][0], r"requirements-dev\.txt \(lock file, \d+ bytes\)")
+
+        self.steps = [[add_text, PR_BODY.format(what="requirements")], [inspect, REVIEW_APPROVE]]
+        self.assertEqual(self.run_job()["verdict"], "approve")
+        self.assertIn("Diff pieces read: 1 of 1", self.gh.comments()[-1])
+
+    def test_file_replaced_by_directory_keeps_sample_out_of_parent_patch(self):
+        def replace_file(checkout):
+            (checkout / "f.txt").unlink()
+            (checkout / "f.txt").mkdir()
+            (checkout / "f.txt/data.bin").write_bytes(b"\0data")
+            self.sh(checkout, "add", "-A")
+            self.sh(checkout, "commit", "-m", "replace file with directory")
+
+        def inspect(checkout):
+            (piece,) = review_pieces(checkout)
+            patch, _ = read_piece(piece)
+            self.assertIn("deleted file mode", patch)
+            self.assertNotIn("data.bin", patch)
+            self.assertIn("f.txt/data.bin (binary, 5 bytes)", self.calls[-1][0])
+
+        self.steps = [[replace_file, PR_BODY.format(what="replace file")], [inspect, REVIEW_APPROVE]]
+        self.assertEqual(self.run_job()["verdict"], "approve")
 
     def test_advisory_findings_approve_and_append_followups(self):
         self.steps = [self.dev(), review_reply(FOLLOWUP, MINOR)]
