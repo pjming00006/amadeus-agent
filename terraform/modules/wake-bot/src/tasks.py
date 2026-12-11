@@ -1258,7 +1258,7 @@ def chats_request(req):
 
 
 def chat_migrated(old, new):
-    """The platform's message says group old is now new (chats.parse_move; anyone could have sent it). The platform
+    """The platform's message says group old is now new (inbound.Moved; anyone could have sent it). The platform
     must name the same new id for the old one (chats.state); then every live task delivering to the old id moves
     there (move_chat_tasks, as chat_gone_request does on a delivery refusal), one move_chat activity event each
     (actor system). Not confirmed: one move_chat "refused" event per such task (reason "not confirmed"), nothing

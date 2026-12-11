@@ -60,15 +60,6 @@ class ChatsTest(unittest.TestCase):
         self.assertEqual(chats.state(chat(-2), follow=False), chats.State(None, False, None, "moved"))
         self.assertEqual([m for m, *_ in self.calls], ["getChat", "getChat"])
 
-    def test_parse_move(self):
-        pair = (chat(-5), chat(-9))
-        self.assertEqual(chats.parse_move({"chat": {"id": -5}, "migrate_to_chat_id": -9}), pair)
-        self.assertEqual(chats.parse_move({"chat": {"id": -9}, "migrate_from_chat_id": -5}), pair)
-        for bad in ({"chat": {"id": -5}}, {"chat": {"id": -5}, "migrate_to_chat_id": -5},
-                    {"chat": {"id": 5}, "migrate_to_chat_id": -9}, {"chat": {"id": -5}, "migrate_to_chat_id": "-9"},
-                    {"migrate_to_chat_id": -9}):
-            self.assertIsNone(chats.parse_move(bad), bad)
-
 
 if __name__ == "__main__":
     unittest.main()
