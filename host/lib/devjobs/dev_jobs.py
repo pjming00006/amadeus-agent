@@ -382,6 +382,8 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
     def update(self, **kw):
         self.job.update(kw)
         save_job(self.job)
+        if "decision" in kw:  # a job waiting for the owner's decision holds no keep-awake hold (dev_job_worker)
+            dev_job_worker.AWAKE.set()
 
     def fail(self, msg, reason=None):
         raise JobError(msg, reason=reason)
