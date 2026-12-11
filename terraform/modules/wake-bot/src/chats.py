@@ -12,8 +12,8 @@ Stored form: a task keeps {"platform", "chat_id"} (to_stored / from_stored). cha
 type. A task stored before "platform" existed has none, which means DEFAULT_PLATFORM.
 
 Port (this module's functions; one adapter today, telegram_chats.py): parse a chat id, private, title, owner_chats,
-owner_in, state, and parse_move. Lookups never raise for a platform refusal. What to do with the answers (which
-tasks move, what is recorded or refused) stays in tasks.py.
+owner_in and state. Lookups never raise for a platform refusal. What to do with the answers (which tasks move, what
+is recorded or refused) stays in tasks.py. The message that a group has a new id comes in as inbound.Moved.
 """
 
 from dataclasses import dataclass
@@ -89,9 +89,3 @@ def owner_in(destination):
 def state(destination, *, follow=True):
     """The chat's State. follow=False: don't look for a replacement (moved_to stays None)."""
     return _adapter().state(destination, follow=follow)
-
-
-def parse_move(message):
-    """The platform's "this group has a new id" message -> (old, new) destinations, or None. Only a claim: check it
-    with state(old)."""
-    return _adapter().parse_move(message)

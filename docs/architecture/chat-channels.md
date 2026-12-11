@@ -175,6 +175,33 @@ job release). Only their wake-bot label checks use the adapter's `tapped_labels`
 The host model in `chat/owner_notice.py` is not in the Lambda bundle, so the wake bot has its own
 card model with the same meaning.
 
+## Incoming messages
+
+Everything the wake bot receives from a chat, except button taps, becomes a neutral event before any rule
+sees it. `handler.py` checks the webhook secret, has the adapter parse the update and hands the event to the rules.
+
+- **Events.** `terraform/modules/wake-bot/src/inbound.py` has four. A `Message` has the actor, destination, text,
+  message id, date and order number. It says whether it came from a group and whether it was posted under a group's
+  or channel's identity, and may carry a file reference, an album id and the quoted message. A `Reaction` has the
+  labels before and after. A `Membership` says whether the bot is in a group and may pin there. A `Moved` names a
+  group's old and new id. Destinations are the `Destination` from `chats.py`. File and message ids are opaque.
+- **Port.** `inbound_rules.handle(event, headers)` takes one event and returns the webhook's answer. The rules decide
+  who is allowed, what is a command, what is queued, what wakes the host, and what is recorded or refused.
+  Commands are read only from the sender's own text, never from a caption or a quote. A `Membership` or `Moved`
+  event that can't be queued answers 503, so the platform sends it again.
+- **Telegram adapter.** `telegram_inbound.py` owns the update's field names, chat types, the negative group id
+  rule, the reaction and media types, and the 20 MB bot download limit. It returns nothing for updates the bot
+  ignores, such as stickers, edits and anonymous reactions.
+- **Queue fields.** A message keeps `chat_id`, `user_id`, `text`, `message_id` and `date`, with `file`,
+  `media_group_id`, `reply_to`, `update_id`, `group_interaction` and `trace_id` when they apply. Reactions keep
+  `reaction`, and group events keep `group_card_event`. All of them now also carry `"platform": "telegram"`.
+  The host doesn't read it yet.
+- **Another platform's adapter would provide** a check that the request really comes from the platform, done before
+  parsing. It would also provide an actor and destination for each event, a group flag, an order number that increases
+  within the same second, file references the host can download, and the platform's download limit.
+- **Still Telegram only.** Taps on the host's own buttons and their queue messages, the signed commands' queue
+  messages (`/peer`, `/routes`, `/idle` and others), command replies and notices, and the webhook itself.
+
 ## Task destinations
 
 Scheduled tasks, to-dos and follow-ups (`tasks.py`) deliver to a `Destination`: a platform plus an
@@ -182,15 +209,15 @@ opaque chat id. `tasks.py` compares and passes destinations and never interprets
 and the chat lookups are the port `terraform/modules/wake-bot/src/chats.py`.
 
 - **Port.** Parse a chat id, private or group, title, the owner's private chats, whether the owner is
-  in the chat, and its state: reachable, replaced by a new id, or the refusal text. It also parses the
-  platform's "this group has a new id" message into old and new. `tasks.py` decides which tasks move,
-  what is recorded and what is refused.
+  in the chat, and its state: reachable, replaced by a new id, or the refusal text. The platform's "this
+  group has a new id" message arrives as a `Moved` event (previous section). `tasks.py` decides which tasks
+  move, what is recorded and what is refused.
 - **Telegram adapter.** `telegram_chats.py` owns Telegram's id rules, `getChat`, `getChatMember` and
-  the group-migration fields.
+  the new group id in their refusals.
 - **Stored form.** New and rewritten tasks carry `"platform": "telegram"` next to `chat_id`. The Lambda
   sets it. A task without `platform` is a Telegram task, so older schedules run unchanged. `chat_id`
   keeps its name, value and type, so earlier Lambda code can read new tasks after a rollback.
-- **Still Telegram only.** The queue message and the signed `agent-tasks` request carry a bare `chat_id`.
+- **Still Telegram only.** A task's queue message and the signed `agent-tasks` request carry a bare `chat_id`.
   A second platform would need `platform` there too, and an adapter chosen by it.
 
 ## Telegram feature inventory and Slack v1

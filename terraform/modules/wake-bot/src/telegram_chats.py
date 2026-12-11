@@ -4,8 +4,7 @@ Ids: an int; a group's is negative and a private chat's is the user's id. Stored
 hold the same digits as text, which stays as it is).
 
 A group that became a supergroup has a new id. Telegram names it as parameters.migrate_to_chat_id on a refusal
-(migrated_to), and in a service message: migrate_to_chat_id in the old group, migrate_from_chat_id in the new one
-(parse_move; both may come).
+(migrated_to). Its service message about the same thing is read by telegram_inbound.moved.
 """
 
 import re
@@ -90,12 +89,3 @@ def state(destination, *, follow=True):
     if answer.get("ok"):
         return State(title_of(answer), not new, new)
     return State(None, False, new, answer.get("description"))
-
-
-def parse_move(message):
-    chat = (message.get("chat") or {}).get("id")
-    old, new = (chat, message.get("migrate_to_chat_id")) if message.get("migrate_to_chat_id") else \
-        (message.get("migrate_from_chat_id"), chat)
-    if not (isinstance(old, int) and isinstance(new, int) and old < 0 and new < 0 and old != new):
-        return None
-    return Destination(PLATFORM, old), Destination(PLATFORM, new)

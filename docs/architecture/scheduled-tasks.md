@@ -238,7 +238,7 @@ flowchart LR
   `deliver failed` event with `to`, the new id).
 - **Migrated group, before any run.** When a group becomes a supergroup Telegram posts a service message
   (`migrate_to_chat_id` in the old group, `migrate_from_chat_id` in the new one; whether a bot's webhook gets
-  both is unverified). The Lambda (`handler.handle_telegram` -> `tasks.chat_migrated`) checks it with Telegram
+  both is unverified). The Lambda (`inbound_rules.handle_moved` -> `tasks.chat_migrated`) checks it with Telegram
   (`telegram_chats.migrated_to`, below), which must name the same new id for the old one, then moves every live task of the
   old id there (`move_chat_tasks`), one `move_chat done` activity event each (actor `system`). Not confirmed: one
   `move_chat refused` event per task on the old id (reason `not confirmed`), nothing moves. No Confirm: Telegram itself says it's the same group, as

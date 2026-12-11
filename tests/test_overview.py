@@ -341,11 +341,18 @@ class ToggleTest(Paths):
 class LambdaTest(unittest.TestCase):
     def test_overview_is_routed_and_its_changes_recorded(self):
         import handler as h
+        import inbound
+        import inbound_rules
+        from chats import Destination
+
+        def recorded(text):
+            return inbound_rules.bridge_command_event(inbound.Message("42", Destination("telegram", 42), text))
+
         self.assertEqual(h.COMMANDS["overview"][0], h.BRIDGE)
-        self.assertEqual(h.bridge_command_event("/overview off", {}),
+        self.assertEqual(recorded("/overview off"),
                          ("overview", "started", None, "pinned overview off", {"set": "off"}))
-        self.assertEqual(h.bridge_command_event("/overview ON", {})[4], {"set": "on"})
-        self.assertIsNone(h.bridge_command_event("/overview", {}), "a status report isn't recorded")
+        self.assertEqual(recorded("/overview ON")[4], {"set": "on"})
+        self.assertIsNone(recorded("/overview"), "a status report isn't recorded")
 
 
 if __name__ == "__main__":
