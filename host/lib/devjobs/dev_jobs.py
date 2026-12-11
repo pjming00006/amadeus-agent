@@ -334,6 +334,7 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
         self.review_session = None
+        self.unread_patches = []
         self.init_route(job, RA_ROOT)
         self.pending_merge_review = None
         self.check_line = None  # the runner's repo check after the last dev/fix turn, for the review (turn_check)

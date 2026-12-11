@@ -609,11 +609,14 @@ class TgSendTest(unittest.TestCase):
         self.assertEqual(self.up.calls, [])
 
     def test_secret_locations_refused(self):
-        for p in (pathlib.Path.home() / ".ssh/config", pathlib.Path.home() / ".claude/.credentials.json",
-                  pathlib.Path.home() / ".codex/auth.json", pathlib.Path("/srv/agent/secrets/gmail.json"),
-                  pathlib.Path.home() / ".aws/config"):
-            with self.assertRaisesRegex(tg_send.Refused, "never sent|secret", msg=str(p)):
-                tg_send.check_name(p)
+        # tg-send captures its home and protected paths when it loads.
+        with mock.patch.object(pathlib.Path, "home", return_value=self.tmp):
+            tool = support.load_tool("tg-send")
+        for p in (self.tmp / ".ssh/config", self.tmp / ".claude/.credentials.json",
+                  self.tmp / ".codex/auth.json", pathlib.Path("/srv/agent/secrets/gmail.json"),
+                  self.tmp / ".aws/config"):
+            with self.assertRaisesRegex(tool.Refused, "never sent|secret", msg=str(p)):
+                tool.check_name(p)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads everything")
     def test_unreadable_file_refused(self):
