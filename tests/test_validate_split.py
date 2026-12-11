@@ -14,9 +14,21 @@ import yaml
 
 from support import ROOT
 
-TERRAFORM_STEPS = ["Terraform format", "Terraform root modules", "Terraform plan tests"]
-CODE_STEPS = ["ShellCheck", "Python syntax", "Ruff", "unittest"]
-STEP = re.compile(r'validate-step\.sh "([^"]+)"')
+STEP = re.compile(r'validate-step\.sh "([^"]+)" (.*)')
+TF = ".venv/bin/terraform"
+TERRAFORM_STEPS = [
+    ("Terraform format", f"{TF} fmt -check -recursive terraform"),
+    ("Terraform root modules", "bash -ec 'for dir in terraform/bootstrap terraform/envs/*/; do "
+     f'{TF} -chdir="$dir" init -backend=false -input=false; {TF} -chdir="$dir" validate; done\''),
+    ("Terraform plan tests", f"{TF} -chdir=terraform/envs/prod test -no-color"),
+]
+# Each code step's command up to its file list.
+CODE_STEPS = [
+    ("ShellCheck", ".venv/bin/shellcheck -x "),
+    ("Python syntax", "env PYTHONPYCACHEPREFIX=.build/pycache .venv/bin/python -m py_compile "),
+    ("Ruff", "env RUFF_CACHE_DIR=.build/ruff-cache .venv/bin/ruff check --quiet --select F,E9 . "),
+    ("unittest", "env PYTHONPYCACHEPREFIX=.build/pycache .venv/bin/python -m scripts.test_runner"),
+]
 
 
 @unittest.skipUnless(shutil.which("make"), "needs make")
@@ -30,12 +42,21 @@ class ValidateTargetsTest(unittest.TestCase):
         env["HOME"] = str(self.home)  # the Makefile creates its Terraform provider cache under HOME
         out = subprocess.run(["make", "-n", "--no-print-directory", target], cwd=ROOT, env=env,
                              capture_output=True, text=True, check=True, timeout=120)
-        return out.stdout.splitlines()
+        return out.stdout.replace(os.path.realpath(ROOT) + "/", "").splitlines()
+
+    @staticmethod
+    def steps(lines):
+        return [m.groups() for line in lines if (m := STEP.search(line))]
 
     def test_validate_runs_both_halves_terraform_first(self):
         terraform, code = self.dry_run("validate-terraform"), self.dry_run("validate-code")
-        self.assertEqual([m for line in terraform for m in STEP.findall(line)], TERRAFORM_STEPS)
-        self.assertEqual([m for line in code for m in STEP.findall(line)], CODE_STEPS)
+        self.assertEqual(self.steps(terraform), TERRAFORM_STEPS)
+        got = self.steps(code)
+        self.assertEqual([name for name, _ in got], [name for name, _ in CODE_STEPS])
+        for (name, command), (_, want) in zip(got, CODE_STEPS):
+            with self.subTest(step=name):
+                self.assertTrue(command.startswith(want), command[:200])
+        self.assertIn("scripts/dev-setup.sh", got[0][1].split())  # ShellCheck gets the lint files
         self.assertEqual(self.dry_run("validate"), terraform + code)
 
     def test_the_code_half_runs_no_terraform(self):
@@ -65,7 +86,14 @@ class WorkflowsTest(unittest.TestCase):
             with self.subTest(run=run):
                 self.assertNotIn("terraform", run.lower())
                 self.assertNotRegex(run, r"\bmake (dev|validate)\s*$")
-        self.assertEqual(list(wf["jobs"]), ["validate"])  # ra-github validate-result reads this job name
+        # ra-github validate-result reads the job by its name and the attempt's test artifact
+        self.assertEqual(list(wf["jobs"]), ["validate"])
+        self.assertEqual(wf["jobs"]["validate"].get("name", "validate"), "validate")
+        upload = next(s for s in wf["jobs"]["validate"]["steps"]
+                      if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["name"], "ra-test-results-${{ github.run_attempt }}")
+        self.assertEqual(upload["with"]["path"], ".build/test-results.json")
+        self.assertEqual(upload["if"], "${{ !cancelled() }}")
         cache = next(s for s in wf["jobs"]["validate"]["steps"] if s.get("uses", "").startswith("actions/cache@"))
         self.assertTrue(cache["with"]["key"].startswith("dev-code-"), cache["with"]["key"])
 
