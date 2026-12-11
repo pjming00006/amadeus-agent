@@ -16,12 +16,14 @@ GRANDFATHERED = {"chat/telegram_bridge.py": 904}
 TELEGRAM_ADAPTERS = {
     "telegram_api.py",
     "telegram_bridge.py",
-    "telegram_files.py",
     "telegram_format.py",
     "telegram_groups.py",
     "telegram_notices.py",
-    "telegram_reply.py",
 }
+# The code that runs an agent turn talks to a turn_channel.TurnChannel. telegram_bridge.main() makes the Telegram one.
+TURN_MODULES = {"bridge_workers.py", "chat_turn.py", "telegram_bridge.py", "telegram_files.py", "telegram_reply.py",
+                "turn_channel.py", "unattended_turn.py"}
+RAW_CLIENT = {"tg", "Telegram", "TelegramNotices", "telegram_api", "telegram_client", "telegram_notices"}
 BOT_API = re.compile(
     r"api\.telegram\.org|"
     r"""['"](?:sendMessage|sendDocument|sendPhoto|sendChatAction|editMessage\w+|"""
@@ -78,6 +80,23 @@ def telegram_client_uses(source):
                 yield node.lineno
 
 
+def raw_client_names(tree):
+    """Every way to name the raw client or its wrapper in tree: names, parameters, attributes and imports."""
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.Name):
+            names = [node.id]
+        elif isinstance(node, ast.arg):
+            names = [node.arg]
+        elif isinstance(node, ast.Attribute):
+            names = [node.attr]
+        elif isinstance(node, ast.alias):
+            names = [*node.name.split("."), node.asname]
+        elif isinstance(node, ast.ImportFrom):
+            names = (node.module or "").split(".")
+        yield from (name for name in names if name in RAW_CLIENT)
+
+
 def imports(source, module):
     """Whether source imports module (or from it), at any level."""
     for node in ast.walk(ast.parse(source)):
@@ -110,6 +129,24 @@ class RepoTidyTest(unittest.TestCase):
                 if path.suffix == ".py" or (shebang.startswith("#!") and "python" in shebang):
                     self.assertEqual(list(telegram_client_uses(source)), [],
                                      "use chat.owner_notice for host chat delivery")
+
+    def test_turns_use_a_channel_not_the_client(self):
+        for name in sorted(TURN_MODULES):
+            tree = ast.parse((LIB / "chat" / name).read_text())
+            if name == "telegram_bridge.py":
+                main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+                tree.body.remove(main)
+                made = [node.func.id for node in ast.walk(main) if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name) and node.func.id in RAW_CLIENT]
+                self.assertEqual(sorted(made), ["Telegram", "TelegramNotices"], "startup makes one channel")
+            with self.subTest(file=name):
+                self.assertEqual(list(raw_client_names(tree)), [], "use the turn channel (chat.turn_channel)")
+
+    def test_raw_client_names_are_found(self):
+        for source in ("def handle(tg, msg): ...", "self.tg.send(1, 'x')", "from chat.telegram_api import Telegram as T",
+                       "from chat import telegram_notices", "channel = TelegramNotices(client)"):
+            with self.subTest(source=source):
+                self.assertTrue(list(raw_client_names(ast.parse(source))))
 
     def test_wake_bot_telegram_calls_stay_in_the_adapter(self):
         for path in sorted(WAKE_BOT.glob("*.py")):

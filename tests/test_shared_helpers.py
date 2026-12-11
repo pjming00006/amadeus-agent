@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 import support
-from support import LIB, ROOT, FakeSSM, ParameterNotFound
+from support import LIB, ROOT, FakeSSM, ParameterNotFound, notice_sender
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -137,7 +137,7 @@ class CommitTurnTest(unittest.TestCase):
         self.assertEqual((state["1"]["session"], state["1"]["profile_id"]), ("s2", "codex-alt"))
 
     def test_add_pending_wakes_the_worker(self):
-        bridge = tb.Bridge(types.SimpleNamespace(), None, "q", set(), {})
+        bridge = tb.Bridge(notice_sender(types.SimpleNamespace()), None, "q", set(), {})
         bridge.add_pending("m1", "r1", 5, {"chat_id": 1, "text": "x"})
         item = bridge.pending["m1"]
         self.assertEqual((item["handle"], item["sent"], item["body"]), ("r1", 5, {"chat_id": 1, "text": "x"}))

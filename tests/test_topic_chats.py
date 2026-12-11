@@ -763,7 +763,7 @@ class DevChatTest(HostBase):
 
     def test_bridge_answers_devchat_with_the_groups_title(self):
         tg = FakeBotAPI({-1001: DEV})
-        bridge = tb.Bridge(tg, None, "q", {OWNER}, {})
+        bridge = tb.Bridge(notice_sender(tg), None, "q", {OWNER}, {})
 
         class Now:  # the handler's thread, run at once
             def __init__(self, target, args=(), daemon=None):

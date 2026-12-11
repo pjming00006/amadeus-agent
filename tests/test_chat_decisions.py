@@ -26,7 +26,7 @@ import unittest
 from unittest import mock
 
 import support
-from support import FakeTelegram
+from support import FakeTelegram, notice_sender
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -71,7 +71,7 @@ class Base(unittest.TestCase):
             setattr(mod, k, v)
         self.tg = FakeTelegram(ids=True)
         self.marker = self.tmp / "last-turn.json"
-        self.bridge = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+        self.bridge = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
                                 activity=lambda: 0, owner=OWNER)
         self.now = int(time.time())
         self.chat = self.chat_with()
@@ -117,7 +117,7 @@ class Base(unittest.TestCase):
         if conv:
             self.chat["conv_id"], self.chat["session"] = conv, "s-orig"
         msg = {"chat_id": OWNER, "user_id": OWNER, "text": text, "message_id": 900 + len(self.calls)}
-        tb.handle(self.tg, {OWNER}, self.bridge.state, msg, tb.Turn(OWNER, "chat", None, 1, msg))
+        tb.handle(notice_sender(self.tg), {OWNER}, self.bridge.state, msg, tb.Turn(OWNER, "chat", None, 1, msg))
         return self.calls[-1]["text"]
 
     def group_chat(self, key=GROUP):
@@ -132,7 +132,7 @@ class Base(unittest.TestCase):
 
     def work_once(self):
         item, turn = self.bridge.next_message()
-        tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        tb.handle(notice_sender(self.tg), self.bridge.allowed, self.bridge.state, item["body"], turn)
         self.bridge.finished(turn, item["body"])
         return turn
 
@@ -201,7 +201,7 @@ class PassiveTest(Base):
         prompt = self.say("what now?", conv="0f1a2b3c")
         self.assertRegex(prompt, r"^\[\d\d:\d\d owner discarded email draft d1e2f3a4b5c6: '[^']+'\]\n\nwhat now\?$")
         self.tick(20)
-        again = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, self.bridge.state, owner=OWNER)
+        again = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, self.bridge.state, owner=OWNER)
         cd.tick(again, self.now + 40, force_remote=True)  # a restart reads the same events again
         self.assertEqual(self.say("and?"), "and?")
 
@@ -457,7 +457,7 @@ class PushTest(Base):
 
     def group_turn(self):
         item, turn = self.bridge.next_message()
-        tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        tb.handle(notice_sender(self.tg), self.bridge.allowed, self.bridge.state, item["body"], turn)
         self.bridge.finished(turn, item["body"])
         return self.calls[-1]["text"]
 

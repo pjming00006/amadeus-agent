@@ -583,7 +583,7 @@ class BridgeUnavailableTest(unittest.TestCase):
         if text.startswith("/new"):
             tb.new_conversation(self.state, "1", text.removeprefix("/new "))
             return
-        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 7})
+        tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 7})
 
     def test_chat_falls_back_at_once_with_one_line(self):
         self.say("/new local")
@@ -638,7 +638,7 @@ class BridgeUnavailableTest(unittest.TestCase):
 
     def test_scheduled_task_runs_on_the_fallback(self):
         with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
-            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
+            tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
                                                     "task": {"id": "t1", "summary": "Daily", "profile_id": None}})
         self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
         self.assertIn("Ran on claude", self.tg.last()[0])
@@ -701,7 +701,7 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
     def test_scheduled_task_runs_on_the_fallback(self):
         with self.background_routes(), mock.patch.object(tb.accounts, "logged_in", return_value=True):
             for kind in ("task", "followup"):
-                tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": {
+                tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": {
                     "id": "t1", "summary": "Daily", "profile_id": None, "kind": kind}})
                 self.assertEqual([c[0] for c in self.calls[-2:]], ["local", "claude"], kind)
                 self.assertIn("Ran on claude", self.tg.last()[0])

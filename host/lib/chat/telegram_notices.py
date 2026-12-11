@@ -1,4 +1,4 @@
-"""Telegram delivery for host notices and files."""
+"""Telegram delivery for host notices, files and agent turns (turn_channel.TurnChannel)."""
 
 import mimetypes
 import os
@@ -9,11 +9,13 @@ from chat.owner_notice import Delivery, DeliveryError, Dev, NamedGroup, Origin, 
 from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
 from chat.text_turn import Destination, MessageRef
+from chat.turn_channel import Answer
 
 
 MAX_BYTES = 50 * 1024 * 1024
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_CAPTION = 1024
+DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile limit
 PHOTO_EXTENSIONS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 TEXT_LIMIT = telegram_api.TG_LIMIT
 
@@ -42,6 +44,10 @@ def _chat(destination):
 class TelegramNotices:
     """Bind the Telegram client at the entry point. Callers use logical destinations and delivery results."""
 
+    platform = "telegram"
+    label = "Telegram"
+    download_limit = DOWNLOAD_LIMIT
+
     def __init__(self, client, config=None):
         self._client = client
         self._config = config
@@ -66,6 +72,16 @@ class TelegramNotices:
         gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
         return Delivery(ids, telegram_destination(chat), failure, bool(errors))
+
+    def send_answer(self, destination, text, *, reply_to=None):
+        """Send an agent's Markdown as Telegram HTML, long answers in parts."""
+        parts = []
+        ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,
+                                markdown=True, sent=parts)
+        return Answer(list(ids or ()), parts)
+
+    def download(self, file_id, out):
+        return self._client.download(file_id, out, self.download_limit)
 
     def dev_route(self, default, owner):
         from chat import dev_chat

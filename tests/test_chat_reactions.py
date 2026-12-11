@@ -17,7 +17,7 @@ import unittest
 from datetime import datetime, timezone
 
 import support
-from support import ROOT, FakeTelegram
+from support import ROOT, FakeTelegram, notice_sender
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -177,7 +177,7 @@ class BridgeReactionTest(unittest.TestCase):
         self.tg = FakeTelegram(ids=True)
         self.state = {}
         self.sqs = support.SQSDeletes()
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, self.state)
+        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, self.state)
         self.seq = 0
 
     def fake_agent(self, agent, session, text, *a, **k):
@@ -188,7 +188,7 @@ class BridgeReactionTest(unittest.TestCase):
     def say(self, text, chat=1):
         self.seq += 1
         msg = {"chat_id": chat, "user_id": USER, "text": text, "message_id": self.seq}
-        tb.handle(self.tg, {USER}, self.state, msg, tb.Turn(str(chat), "chat", None, self.seq * 10, msg))
+        tb.handle(notice_sender(self.tg), {USER}, self.state, msg, tb.Turn(str(chat), "chat", None, self.seq * 10, msg))
         return self.tg.sent[-1]["ids"][-1]
 
     def react(self, mid, emoji, old=(), user=USER, chat=1):
