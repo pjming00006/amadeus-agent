@@ -504,8 +504,8 @@ class ProviderGuardTest(unittest.TestCase):
 
     def test_reviewer_model_precedence(self):
         for settings, model_env, claude, codex in (
-            ({}, {}, "claude-sonnet-5-5", None),
-            ({"codex_model": "codex-dev"}, {}, "claude-sonnet-5-5", "codex-dev"),
+            ({}, {}, "claude-opus-5-5", None),
+            ({"codex_model": "codex-dev"}, {}, "claude-opus-5-5", "codex-dev"),
             ({"review_model": "default", "codex_model": "codex-dev"}, {"RA_MODEL": "dev-pin"}, None, "dev-pin"),
             ({"review_model": "sonnet", "codex_review_model": "codex-review"}, {"RA_MODEL": "dev-pin"},
              "sonnet", "codex-review"),

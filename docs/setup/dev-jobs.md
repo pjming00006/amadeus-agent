@@ -54,7 +54,7 @@ Use `--clear` in place of the model to restore the provider default. When creati
 [managed Claude login exception](agent-profiles.md).
 
 - Claude uses `agent_settings.review_model` when the profile has no review pin. It defaults to
-  `claude-sonnet-5-5`. Set it to `default` to use Claude's own default.
+  `claude-opus-5-5`. Set it to `default` to use Claude's own default.
 - Codex uses `agent_settings.codex_review_model` when the profile has no review pin. Leave it
   unset to use the dev model.
 - Dev fixes, syncs and fixes after a failed repo check use the dev model. If the account refuses the
