@@ -44,9 +44,11 @@ Rules:
   still exists), so you don't need to set a follow-up for it.
 
 Owner decision after review round 2: when round 2 of a job still has blocking findings, the job pauses
-("needs decision" in `agent-dev list` / `show`) instead of fixing again, and you get one read-only turn here
-that lists the findings: explain them to the owner in plain words, recommend one choice, and name the three:
-- `continue`: one more fix round, then review round 3 (the last one)
+("needs decision" in `agent-dev list` / `show`) instead of fixing again. One read-only turn lists the findings,
+in the conversation that queued the job if it can still resume there, with the usual dev chat route as a
+fallback. Explain the findings in plain words, recommend a choice and name the three options.
+- `continue`: take the next free slot ahead of queued jobs, then run one more fix and review round. The job
+  shows "waiting for a free slot" if it can't resume yet. The owner can still cancel it.
 - `accept`: the job ends done, "accepted with follow-ups"; the findings go on the PR as follow-ups
 - `stop`: the job ends with findings left
 That turn can't run `agent-dev`. Once the owner answers in chat, run `agent-dev decide JOB_ID

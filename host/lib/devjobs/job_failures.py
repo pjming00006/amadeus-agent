@@ -31,8 +31,9 @@ in is skipped with a "↪️ Sent here" line under the label.
 
 Decision turns (lib/devjobs/dev_job_decision.py): a job whose review round 2 still has blocking findings pauses
 for the owner, and report_decision(job) spools SPOOL/<epoch>-<id>.decide.json = {"v": 1, "job": "<id>",
-"decide": true}. The bridge runs it like an investigation (same checks, routing, resume-or-fresh, read-only
-"jobfail" record, so the turn can't run agent-dev decide/start/cancel: no chains), with its own prompt
+"decide": true}. The bridge first tries to resume the origin conversation in its own chat if that chat is
+allowlisted and the owner is still in it. If it can't resume there, it uses the investigation route.
+The same read-only "jobfail" record applies, so the turn can't run agent-dev decide/start/cancel, and it has its own prompt
 (lib/prompts/job-decision.md: the open findings from job["decision"]["findings"], in the untrusted block),
 label "🛠 Job <id> needs a decision", no Retry button, task id "jobdecide-<id>", done key "<id>.decide". It is
 taken only while the job still waits (status "running", decision "waiting") and isn't held back by PER_DAY
@@ -238,6 +239,13 @@ def chat_of(bridge, job):
     return route_of(bridge, job)[0]
 
 
+def can_use_origin(notices, chat, owner, allowed, *, cached=True):
+    """Check the origin against the bridge allowlist and the owner's group membership."""
+    return chat in allowed and (chat == str(owner) or (
+        chat.startswith("-") and dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False,
+                                                  cached=cached) is True))
+
+
 def tick(bridge, now=None):
     """Queue the failed jobs not investigated yet (Bridge.run, after each SQS poll). bridge.owner None: off.
     Never raises: a bug here mustn't hold up the poll loop's other work (idle notices)."""
@@ -268,12 +276,18 @@ def _tick(bridge, now):
             bridge.notices.send_dev(chat_id, text, bridge.owner, (KIND, job_id), chat_note,
                                     buttons=retry_buttons(job_id), trace_id=job.get("trace_id"))
             continue
+        body = {"chat_id": chat_id, "user_id": bridge.owner,
+                KIND: {"job": job_id, "decide": True} if decide else {"job": job_id},
+                "delivery_fallback": chat_note}
+        origin_chat = str(job.get("chat_id") or "")
+        if (decide and origin_chat != str(chat_id)
+                and resumable(bridge.state, bridge.lock, origin_chat, job, bridge.tb.chat_agents())
+                and can_use_origin(bridge.notices, origin_chat, bridge.owner, bridge.allowed)):
+            body.update(chat_id=origin_chat, delivery_fallback=None, decision_backup=(chat_id, chat_note))
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
-            turn = {"job": job_id, "decide": True} if decide else {"job": job_id}
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": key,
-                                 "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: turn,
-                                          "delivery_fallback": chat_note}})
+                                 "body": body})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id, decide), activity, now))
         log(f"{'decision turn for paused' if decide else 'investigation of failed'} job {job_id} queued")
 
@@ -431,7 +445,7 @@ def resume(tb, notices, msg, job, origin, label, trace, state, lock, run):
     return True
 
 
-def run(tb, notices, agents, msg, state=None, lock=None):
+def run(tb, notices, agents, msg, state=None, lock=None, *, allowed=()):
     """The worker runs one investigation or decision turn (telegram_bridge.handle)."""
     job_id = str((msg.get(KIND) or {}).get("job") or "")
     decide = bool((msg.get(KIND) or {}).get("decide"))
@@ -439,10 +453,22 @@ def run(tb, notices, agents, msg, state=None, lock=None):
     why = why_not(job, int(time.time()), decide)
     if why:
         return log(f"{'decision turn' if decide else 'investigation'} of job {job_id} skipped: {why}")
-    chat_id, t = msg["chat_id"], task(job, decide)
-    r = Run(job, msg.get("user_id"), msg.get("delivery_fallback"), chat_id, decide)
+    chat_id, owner, t = msg["chat_id"], msg.get("user_id"), task(job, decide)
     label = f"🛠 Job {job_id} {'needs a decision' if decide else 'failed'}" + (f" · {job['title']}" if job.get("title") else "")
     trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": t["id"], "attachments": 0}
+    backup = msg.get("decision_backup")
+    if decide and isinstance(backup, tuple):  # set only by the bridge, after selecting the origin lane
+        origin = resumable(state, lock, chat_id, job, agents)
+        if (origin and chat_id == str(job.get("chat_id") or "")
+                and can_use_origin(notices, chat_id, owner, allowed, cached=False)):
+            r = Run(job, owner, None, chat_id, decide)
+            if resume(tb, notices, msg, job, origin, label, trace, state, lock, r):
+                return
+            trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": t["id"], "attachments": 0}
+        # Read-only turns run on their own, so the alternate chat has no concurrent turn.
+        chat_id, chat_note = backup
+        msg = dict(msg, chat_id=chat_id, delivery_fallback=chat_note)
+    r = Run(job, owner, msg.get("delivery_fallback"), chat_id, decide)
     origin = resumable(state, lock, chat_id, job, agents)
     if origin and resume(tb, notices, msg, job, origin, label, trace, state, lock, r):
         return

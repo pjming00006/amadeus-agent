@@ -330,9 +330,12 @@ def handle(channel, allowed, state, msg, turn=None):
     if task:
         run_task(channel, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
         return
-    if msg.get("mail") or msg.get("jobfail") or msg.get(chat_decisions.KIND):
-        mod = chat_decisions if msg.get(chat_decisions.KIND) else job_failures if msg.get("jobfail") else mail_turns
-        return mod.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
+    if msg.get(chat_decisions.KIND):
+        return chat_decisions.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
+    if msg.get("jobfail"):
+        return job_failures.run(sys.modules[__name__], channel, agents, msg, state, turn.lock, allowed=allowed)
+    if msg.get("mail"):
+        return mail_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("command") == "fallback":
         return switch_agent(channel, state, key, msg, agents, turn)
     inbound = None

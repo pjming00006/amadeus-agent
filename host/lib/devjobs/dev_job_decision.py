@@ -5,30 +5,32 @@ blocking findings, the job doesn't start fix round 2. It pauses for the owner in
 
 - the job stays "running" with its lease, branch and worktrees, and job["decision"] = {"state": "waiting",
   "since", "round", "findings"} (compact lines, findings_lines()); cards show "needs decision". The job deadline
-  stops while it waits, and a waiting job doesn't count toward the parallel limit (dev_job_leases.blocked);
-  its lease still does.
-- the conversation that queued it gets one read-only decision turn (lib/devjobs/job_failures.py
-  report_decision(): the failed-job investigation's routing and no-chains rule) that explains the findings
-  and the three choices.
+  stops while it waits. The wait frees a parallel slot (dev_job_leases.blocked) and keeps the lease.
+- one read-only decision turn explains the findings and the three choices (lib/devjobs/job_failures.py).
+  The bridge tries the conversation that queued the job first, with the investigation route as a fallback.
 - the owner answers in chat; the agent runs `agent-dev decide ID continue|accept|stop`. The CLI has root sign
   the decision (`sudo ra-turn sign decision`, refused where `sign job` is: the decision turn itself, correspondent
   mail, a detached process) and leaves it in JOBS_DIR/<id>.decision. The waiting job reads it, deletes it and
   has root check it (`sudo ra-turn check decision`: this job, signed after the pause began, each one once;
   ra_common/signed.py). An unsigned or refused file is ignored and the job keeps waiting.
-- continue: fix round 2, then review round 3 as before. accept: the job ends "done", verdict ACCEPTED, the
+- continue: reclaim a slot before any queued job, then run fix round 2 and review round 3. While all slots are
+  taken, the job stays cancellable in state "slot_wait" with its lease and its deadline paused. The decision
+  timeout ends once the choice is taken. accept: the job ends "done", verdict ACCEPTED, the
   findings go into a PR comment and the PR's follow-ups, after the same final check an approval gets.
   stop, or no decision within TIMEOUT: the job ends "findings left", as after round 3.
 
 Continuation jobs (agent-dev start --continue) and sync jobs never pause. A worker restart while a job waits
 fails it like any job mid-run (the wait lives in the worker's thread).
-Trace: dev_job.decision (pause, then the choice or "timeout", waited_ms, findings count), dev_job.decide (the CLI).
+Trace: dev_job.decision (pause, slot_wait if needed, then the choice or "timeout", waited_ms, findings count),
+dev_job.decide (the CLI).
 """
 
 import json
 import time
 
+from devjobs import dev_job_leases as leases
 from devjobs.dev_job_pr import blocking_findings, finding_location
-from devjobs.job_queue import job_action
+from devjobs.job_queue import job_action, job_claim_lock
 from tracing import tracing, turn_record
 
 DECISION_ROUND = 2
@@ -77,7 +79,7 @@ class DecisionSteps:
         return rnd == DECISION_ROUND and not self.job.get("continues") and not self.job.get("sync")
 
     def await_decision(self, rnd, result):
-        """Pause until the owner decides or TIMEOUT passes. -> "continue", "accept", "stop" or "timeout"."""
+        """Wait for the decision, then a slot if continuing. -> "continue", "accept", "stop" or "timeout"."""
         from devjobs import job_failures
         job = self.job
         lines = findings_lines(result)
@@ -97,17 +99,38 @@ class DecisionSteps:
                 if time.monotonic() - started > TIMEOUT:
                     choice = "timeout"
                     break
-                choice = self.read_decision(since)
-                if choice is None:
+                picked = self.read_decision(since)
+                if picked == "continue":
+                    self.await_slot(rnd)
+                choice = picked
+                if not choice:
                     time.sleep(POLL)
         finally:
             waited = time.monotonic() - started
             self.deadline += waited
-            decision = dict(job.get("decision") or {}, state=choice or "cancelled", decided=_dj().now_iso())
-            self.update(decision=decision)
+            if choice != "continue":  # await_slot already saved the slot claim under the worker's lock
+                self.update(decision=dict(job["decision"], state=choice or "cancelled", decided=_dj().now_iso()))
         job_action(job, "decision", "ok", choice, round=rnd, waited_ms=int(waited * 1000))
         self.note(f"decision after review {rnd}: {choice}")
         return choice
+
+    def await_slot(self, rnd):
+        """Reclaim a slot under the same locks as the worker's queued-job claim."""
+        dj, job = _dj(), self.job
+        decided = dj.now_iso()
+        while True:
+            with leases.LOCK, job_claim_lock():
+                self.check_cancel()
+                running = dj.running_jobs(dj.list_jobs())
+                if leases.slots_in_use(running) < leases.max_parallel():
+                    self.update(decision=dict(job["decision"], state="continue", decided=decided))
+                    return
+                first_wait = not leases.waiting_for_slot(job)
+                if first_wait:
+                    self.update(decision=dict(job["decision"], state="slot_wait", decided=decided))
+            if first_wait:
+                job_action(job, "decision", "ok", "slot_wait", round=rnd)
+            time.sleep(POLL)
 
     def read_decision(self, since):
         """The owner's choice when a decision file is there and root vouches for it, else None."""
