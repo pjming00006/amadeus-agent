@@ -1,4 +1,4 @@
-"""The dev chat: one Telegram group that gets every dev-job message, set by the owner's /devchat.
+"""The dev chat: the Telegram group for dev-job updates, set by the owner's /devchat.
 
   /devchat here    (in a group) dev-job messages go to this group from now on
   /devchat off     back to the default: each job's own chat (the chat it was queued from, else the owner's)
@@ -7,7 +7,8 @@
 What goes there when it's set (route() / send() / deliver()): job progress and results (lib/devjobs/dev_jobs.py Runner and the
 worker's restart notice), PR conflicts cards (lib/devjobs/pr_sync.py, after each job and at bridge start), the
 pre-merge check status (lib/devjobs/pr_validate.py) and the
-failed-job investigation turn (lib/devjobs/job_failures.py). Telegram /deploy results don't: the deploy build reads
+failed-job investigation turn (lib/devjobs/job_failures.py). Decision turns try to resume the origin
+conversation in its own chat first and use the dev route as a fallback. Telegram /deploy results don't: the deploy build reads
 neither this host's files nor a parameter the wake bot could write, so they still go to the chat /deploy was sent
 from (send /deploy in the dev chat to get them there).
 

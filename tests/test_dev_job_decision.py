@@ -27,11 +27,12 @@ import support
 from support import live_turn
 
 support.stub_boto3()
+from chat import dev_chat  # noqa: E402
 from devjobs import dev_jobs, dev_job_cards, dev_job_decision, dev_job_leases, job_failures  # noqa: E402
 import ra_common.activity  # noqa: E402
 from ra_common import Refused, signed, turn  # noqa: E402
 from test_dev_jobs_sessions import JobHarness, PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
-from test_job_failures import BridgeBase, failed_job  # noqa: E402
+from test_job_failures import OWNER, BridgeBase, failed_job  # noqa: E402
 
 JOB = "abcdef"
 KEY = bytes(range(32))
@@ -71,6 +72,8 @@ class PauseTest(JobHarness):
                 self.seen.append(dev_jobs.load_job(JOB))
             if count[0] == sleeps_first + 1 and choice:
                 self.agent_dev("decide", JOB, choice)
+            if choice == "continue":
+                self.assertLessEqual(count[0], sleeps_first + 1, "a free slot needs no further polling")
         return mock.patch.object(dev_job_decision.time, "sleep", sleep)
 
     def agent_dev(self, *argv, env=None):
@@ -111,7 +114,77 @@ class PauseTest(JobHarness):
         self.assertEqual(job["decision"]["state"], "continue")
         self.assertEqual(self.final_checks, [1])
 
+    def fill_slots(self):
+        self.enterContext(mock.patch.object(dev_job_leases, "max_parallel", return_value=2))
+        for job_id, status in (("first1", "running"), ("second", "running"), ("queued", "queued")):
+            dev_jobs.save_job({"id": job_id, "repo": job_id, "status": status})
+
+    def test_continue_waits_for_a_slot_and_resumes_ahead_of_queued_jobs(self):
+        self.fill_slots()
+        self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
+        monotonic = time.monotonic
+        offset = 0
+        polls = 0
+
+        def sleep(_):
+            nonlocal polls, offset
+            polls += 1
+            self.assertEqual(len(self.calls), 4, "fix round must still be paused")
+            if polls == 1:
+                self.agent_dev("decide", JOB, "continue")
+                return
+            waiting = dev_jobs.load_job(JOB)
+            self.assertEqual((waiting["status"], waiting["decision"]["state"]), ("running", "slot_wait"))
+            self.assertEqual(dev_job_leases.lease_of(waiting), ["**"])
+            for args in (("list",), ("show", JOB)):
+                self.assertIn("waiting for a free slot", self.agent_dev(*args))
+            with self.assertRaisesRegex(SystemExit, "isn't waiting for a decision"):
+                self.agent_dev("decide", JOB, "stop")
+            self.assertFalse(dev_job_decision.decision_path(JOB).exists())
+            if polls == 2:
+                offset += dev_job_decision.TIMEOUT + 10
+                return
+            self.assertEqual(polls, 3, "the job resumes when a slot frees")
+            dev_jobs.save_job(dict(dev_jobs.load_job("first1"), status="done"))
+            # The worker's next scheduling pass comes before the waiting thread polls again.
+            start, waits = dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000)
+            self.assertEqual(start, [])
+            self.assertIn("waiting for a free slot", waits["queued"])
+
+        with mock.patch.object(dev_job_decision.time, "sleep", sleep), \
+                mock.patch.object(dev_job_decision.time, "monotonic", side_effect=lambda: monotonic() + offset):
+            job, verdict = self.run_job()
+        self.assertEqual((verdict, job["decision"]["state"], len(self.calls)), ("approve", "continue", 6))
+        events = [e.get("reason") for e in support.agent_actions("dev_job.decision")
+                  if e["trace_id"] == job["trace_id"]]
+        self.assertEqual(events, ["pause", "slot_wait", "continue"])
+
+    def test_cancel_while_waiting_for_a_slot(self):
+        self.check_cancel_while_waiting_for_a_slot(lambda: self.agent_dev("cancel", JOB))
+
+    def test_stopjob_while_waiting_for_a_slot(self):
+        self.check_cancel_while_waiting_for_a_slot(lambda: dev_jobs.telegram_command(f"/stopjob {JOB}"))
+
+    def check_cancel_while_waiting_for_a_slot(self, cancel):
+        self.fill_slots()
+        polls = 0
+
+        def sleep(_):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self.agent_dev("decide", JOB, "continue")
+            else:
+                self.assertEqual(polls, 2, "the runner must stop polling after cancellation")
+                self.assertTrue(dev_job_leases.waiting_for_slot(dev_jobs.load_job(JOB)))
+                self.assertIn("stopping", cancel())
+
+        with mock.patch.object(dev_job_decision.time, "sleep", sleep), self.assertRaises(dev_jobs.Cancelled):
+            self.run_job()
+        self.assertEqual((dev_jobs.load_job(JOB)["decision"]["state"], len(self.calls)), ("cancelled", 4))
+
     def test_accept_ends_accepted_with_followups(self):
+        self.fill_slots()
         with self.decide("accept"):
             job, verdict = self.run_job()
         self.assertEqual((verdict, job["verdict"], len(self.calls)), ("accepted", "accepted", 4))
@@ -137,6 +210,7 @@ class PauseTest(JobHarness):
         self.assertIn("loop ends early", body)
 
     def test_stop_ends_with_findings_left(self):
+        self.fill_slots()
         with self.decide("stop"):
             job, verdict = self.run_job()
         self.assertEqual((verdict, len(self.calls), self.final_checks), ("changes", 4, []))
@@ -298,6 +372,76 @@ class RaTurnDecisionTest(unittest.TestCase):
 
 
 class DecisionTurnTest(BridgeBase):
+    ORIGIN_CHAT, DEV_CHAT, CONV = "-10011", "-10012", "orig0001"
+
+    def set_up_dev_chat(self, *, origin_member="member", conversation=True):
+        self.enterContext(mock.patch.object(dev_chat, "STATE", self.tmp / "dev-chat.json"))
+        self.enterContext(mock.patch.object(dev_chat, "_checked", {}))
+        dev_chat.save(self.DEV_CHAT, "Dev")
+        self.bridge.allowed.update({self.ORIGIN_CHAT, self.DEV_CHAT})
+        self.tg.answers = {
+            "getChatMember": lambda params: {
+                "ok": True,
+                "result": {"status": origin_member if str(params["chat_id"]) == self.ORIGIN_CHAT else "member"},
+            },
+        }
+        if conversation:
+            self.chat_with(parked={self.CONV: ("codex", "main", "s-orig")})
+            self.bridge.state[self.ORIGIN_CHAT] = self.bridge.state.pop(OWNER)
+        return {"chat_id": self.ORIGIN_CHAT, "origin": {"conv_id": self.CONV, "agent": "codex", "account": "main"}}
+
+    def test_resumes_the_origin_conversation_instead_of_using_the_dev_chat(self):
+        self.paused(**self.set_up_dev_chat())
+        job_failures.tick(self.bridge, self.now)
+        turn = self.work_once()
+        (call,) = self.calls
+        self.assertEqual(turn.key, self.ORIGIN_CHAT)
+        self.assertEqual((call["chat"], call["agent"], call["conv_id"], call["session"]),
+                         (self.ORIGIN_CHAT, "codex", self.CONV, "s-orig"))
+        (sent,) = self.tg.sent
+        self.assertEqual(sent["chat_id"], self.ORIGIN_CHAT)
+        self.assertEqual(self.bridge.state[self.ORIGIN_CHAT]["msgs"][str(sent["ids"][0])][0], self.CONV)
+
+    def test_missing_origin_conversation_uses_dev_chat(self):
+        self.paused(**self.set_up_dev_chat(conversation=False))
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (call,) = self.calls
+        self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
+        self.assertEqual(self.tg.sent[0]["chat_id"], self.DEV_CHAT)
+
+    def test_origin_group_the_owner_left_uses_dev_chat(self):
+        self.paused(**self.set_up_dev_chat(origin_member="left"))
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (call,) = self.calls
+        self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
+
+    def test_origin_group_outside_allowlist_uses_dev_chat(self):
+        self.paused(**self.set_up_dev_chat())
+        self.bridge.allowed.remove(self.ORIGIN_CHAT)
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (call,) = self.calls
+        self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
+
+    def test_failed_resume_uses_dev_chat(self):
+        self.paused(**self.set_up_dev_chat())
+        self.replies = [(None, "The session is gone.", "error")]
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        self.assertEqual([(call["chat"], call["session"]) for call in self.calls],
+                         [(self.ORIGIN_CHAT, "s-orig"), (self.DEV_CHAT, None)])
+        self.assertEqual([sent["chat_id"] for sent in self.tg.sent], [self.DEV_CHAT])
+
+    def test_failed_job_still_uses_dev_chat(self):
+        self.failed(**self.set_up_dev_chat())
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (call,) = self.calls
+        self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
+        self.assertTrue(self.tg.sent[0]["buttons"], "Retry remains available")
+
     def paused(self, **kw):
         job = failed_job(JOB, status="running", finished=None, pr_url="https://github.com/o/r/pull/7",
                          decision={"state": "waiting", "since": dev_jobs.now_iso(), "round": 2,
