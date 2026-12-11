@@ -31,8 +31,8 @@ in is skipped with a "↪️ Sent here" line under the label.
 
 Decision turns (lib/devjobs/dev_job_decision.py): a job whose review round 2 still has blocking findings pauses
 for the owner, and report_decision(job) spools SPOOL/<epoch>-<id>.decide.json = {"v": 1, "job": "<id>",
-"decide": true}. The bridge first tries to resume the origin conversation in its own chat if that chat is
-allowlisted and the owner is still in it. If it can't resume there, it uses the investigation route.
+"decide": true}. For an allowlisted owner, the bridge first tries to resume the origin conversation in its
+own chat if the owner is still in it. If it can't resume there, it uses the investigation route.
 The same read-only "jobfail" record applies, so the turn can't run agent-dev decide/start/cancel, and it has its own prompt
 (lib/prompts/job-decision.md: the open findings from job["decision"]["findings"], in the untrusted block),
 label "🛠 Job <id> needs a decision", no Retry button, task id "jobdecide-<id>", done key "<id>.decide". It is
@@ -240,8 +240,8 @@ def chat_of(bridge, job):
 
 
 def can_use_origin(notices, chat, owner, allowed, *, cached=True):
-    """Check the origin against the bridge allowlist and the owner's group membership."""
-    return chat in allowed and (chat == str(owner) or (
+    """Apply the bridge's sender allowlist and check the owner's group membership."""
+    return str(owner) in allowed and (chat == str(owner) or (
         chat.startswith("-") and dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False,
                                                   cached=cached) is True))
 

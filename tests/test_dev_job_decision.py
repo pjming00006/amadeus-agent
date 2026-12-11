@@ -29,6 +29,7 @@ from support import live_turn
 support.stub_boto3()
 from chat import dev_chat  # noqa: E402
 from devjobs import dev_jobs, dev_job_cards, dev_job_decision, dev_job_leases, job_failures  # noqa: E402
+from devjobs.job_queue import job_claim_lock  # noqa: E402
 import ra_common.activity  # noqa: E402
 from ra_common import Refused, signed, turn  # noqa: E402
 from test_dev_jobs_sessions import JobHarness, PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
@@ -159,6 +160,38 @@ class PauseTest(JobHarness):
                   if e["trace_id"] == job["trace_id"]]
         self.assertEqual(events, ["pause", "slot_wait", "continue"])
 
+    def test_submitted_continue_has_priority_before_and_during_verification(self):
+        self.fill_slots()
+        self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
+        check_decision = dev_job_decision.turn_record.check_decision
+
+        def check_queue():
+            with dev_job_leases.LOCK, job_claim_lock():
+                self.assertTrue(dev_job_leases.needs_decision(dev_jobs.load_job(JOB)))
+                start, waits = dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000)
+            self.assertEqual(start, [])
+            self.assertIn("waiting for a free slot", waits["queued"])
+
+        def sleep(_):
+            self.assertEqual(len(self.calls), 4)
+            self.agent_dev("decide", JOB, "continue")
+            dev_jobs.save_job(dict(dev_jobs.load_job("first1"), status="done"))
+            check_queue()  # The scheduler runs before the waiting job polls.
+            with self.assertRaisesRegex(SystemExit, "already pending"):
+                self.agent_dev("decide", JOB, "stop")
+            self.assertEqual(support.agent_actions("dev_job.decide")[-1]["reason"], "already_submitted")
+
+        def verify(*args, **kwargs):
+            checked = check_decision(*args, **kwargs)
+            check_queue()  # Root checked the file, but the runner has yet to claim the slot.
+            return checked
+
+        with mock.patch.object(dev_job_decision.time, "sleep", side_effect=sleep) as poll, \
+                mock.patch.object(dev_job_decision.turn_record, "check_decision", side_effect=verify):
+            job, verdict = self.run_job()
+        poll.assert_called_once()
+        self.assertEqual((verdict, job["decision"]["state"], len(self.calls)), ("approve", "continue", 6))
+
     def test_cancel_while_waiting_for_a_slot(self):
         self.check_cancel_while_waiting_for_a_slot(lambda: self.agent_dev("cancel", JOB))
 
@@ -229,7 +262,7 @@ class PauseTest(JobHarness):
         def sleep(_):
             count[0] += 1
             if count[0] == 1:  # written straight into the queue, no root signature
-                dev_job_decision.decision_path(JOB).write_text(json.dumps({"job": JOB, "choice": "accept"}))
+                dev_job_decision.decision_path(JOB).write_text(json.dumps({"job": JOB, "choice": "continue"}))
             elif count[0] == 2:
                 self.agent_dev("decide", JOB, "stop")
         with mock.patch.object(dev_job_decision.time, "sleep", sleep):
@@ -378,7 +411,6 @@ class DecisionTurnTest(BridgeBase):
         self.enterContext(mock.patch.object(dev_chat, "STATE", self.tmp / "dev-chat.json"))
         self.enterContext(mock.patch.object(dev_chat, "_checked", {}))
         dev_chat.save(self.DEV_CHAT, "Dev")
-        self.bridge.allowed.update({self.ORIGIN_CHAT, self.DEV_CHAT})
         self.tg.answers = {
             "getChatMember": lambda params: {
                 "ok": True,
@@ -417,10 +449,13 @@ class DecisionTurnTest(BridgeBase):
         (call,) = self.calls
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
 
-    def test_origin_group_outside_allowlist_uses_dev_chat(self):
+    def test_origin_membership_is_checked_again_before_resuming(self):
         self.paused(**self.set_up_dev_chat())
-        self.bridge.allowed.remove(self.ORIGIN_CHAT)
         job_failures.tick(self.bridge, self.now)
+        self.tg.answers["getChatMember"] = lambda params: {
+            "ok": True,
+            "result": {"status": "left" if str(params["chat_id"]) == self.ORIGIN_CHAT else "member"},
+        }
         self.work_once()
         (call,) = self.calls
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
