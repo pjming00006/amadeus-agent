@@ -1,6 +1,8 @@
 # Testing
 
 Run `make dev` once to install the pinned tools. Use `make test` for the offline Python suite.
+Without Terraform, `make dev-code` installs only the Python packages, which is enough for `make test` and
+`make validate-code`.
 To run only the tests you need while editing, pass one or more paths, modules, classes, or methods.
 Use shell-style wildcards (`*`, `?`, or `[abc]`) to match a top-level test module name or a full dotted test ID.
 Quote the `T` value so the shell passes the patterns to the runner. When selectors overlap, each test
@@ -12,8 +14,15 @@ make test T="test_mail_turns.SpoolTest test_telegram_bridge.ConcurrencyTest.test
 make test T='test_mail_turns.SpoolTest.test_*'
 ```
 
-Run `make validate` before committing or handing off for review. It checks Terraform, shell scripts,
-and Python, and always runs the full Python suite.
+Run `make validate` before committing or handing off for review. It runs two halves, Terraform first:
+
+- `make validate-terraform`: `terraform fmt` check, `init` + `validate` of every root module (no backend),
+  and the offline plan tests. Needs `make dev` and access to the Terraform registry.
+- `make validate-code`: the unlinted-file check, ShellCheck, Python syntax, Ruff, and the full Python suite.
+  Needs only `make dev-code`.
+
+An outside environment that can't download Terraform may run `make validate-code` alone. Say in the PR
+that the Terraform checks were not run. Dev jobs and host pre-merge checks always run the full `make validate`.
 
 ## Python test results
 

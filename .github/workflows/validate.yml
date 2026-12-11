@@ -1,5 +1,7 @@
-# Runs `make validate` on pushes to main with changes outside the documentation filters,
-# and on manual runs.
+# Runs the code checks (`make validate-code`: ShellCheck, Python syntax, Ruff, offline tests) on pushes to main
+# with changes outside the documentation filters, and on manual runs. It installs only the Python dev tools
+# (`make dev-code`) and never runs Terraform: terraform.yml runs `make validate-terraform` when Terraform or its
+# tooling changes. The dev job runner and host pre-merge checks still run the full `make validate`.
 #
 # Rule: this workflow never gets AWS credentials (no secrets, no OIDC role). Deploys are started
 # outside GitHub, from the laptop or Telegram /deploy. See README "Deploying from Telegram".
@@ -34,7 +36,8 @@ jobs:
       - name: Get Python version
         id: python
         run: python3 -c 'import platform; print("version=" + platform.python_version())' >> "$GITHUB_OUTPUT"
-      - name: Cache dev tools (.venv)
+      # Own key prefix: this .venv holds only the Python packages, so it never shares a cache with a full make dev.
+      - name: Cache Python dev tools (.venv)
         id: dev-tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         env:
@@ -42,13 +45,13 @@ jobs:
         with:
           path: .venv
           key: >-
-            dev-tools-ubuntu-24.04-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{
-            hashFiles('Makefile', 'scripts/dev-setup.sh', 'requirements-dev.txt', '.terraform-version') }}
-      - name: Dev tools (.venv)
+            dev-code-ubuntu-24.04-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{
+            hashFiles('Makefile', 'scripts/dev-setup.sh', 'requirements-dev.txt') }}
+      - name: Python dev tools (.venv)
         if: steps.dev-tools.outputs.cache-hit != 'true'
-        run: make dev
-      - name: Validate
-        run: make validate
+        run: make dev-code
+      - name: Validate code
+        run: make validate-code
       - name: Upload test results
         if: ${{ !cancelled() }}
         continue-on-error: true
