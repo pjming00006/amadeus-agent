@@ -36,6 +36,9 @@ CODEX_RELEASES=https://github.com/openai/codex/releases
 # "Agent CLI versions"). Codex doesn't update itself here, so the host runs exactly this version:
 # provider_install (re)installs it whenever the installed one differs, i.e. after a pin bump + /deploy.
 CODEX_PIN="$(dirname "${BASH_SOURCE[0]}")/cli-pin.json"
+# The memory-instructions helper, found from this file: agentctl's as_account doesn't export RA_ROOT to
+# the child shell that sources this script (and local/deepseek source it from their own directory).
+CODEX_AGENT_MEMORY="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/agent_memory.py"
 
 # The installed codex's version ("" if none).
 codex_installed_version() {
@@ -164,7 +167,7 @@ provider_check() {
 codex_interactive() {
   local agent=$1 instructions
   shift
-  instructions=$(python3 -I "$RA_ROOT/lib/agent_memory.py" instructions "$agent") || return 1
+  instructions=$(python3 -I "$CODEX_AGENT_MEMORY" instructions "$agent") || return 1
   if [ -n "$instructions" ]; then
     set -- -c "developer_instructions=$(jq -Rs . <<<"$instructions")" "$@"
   fi
