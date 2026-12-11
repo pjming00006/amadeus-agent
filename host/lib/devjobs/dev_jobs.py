@@ -90,7 +90,7 @@ from devjobs.dev_job_recovery import (JOB_BRANCH_PREFIX, ContinueSteps, SalvageS
                               continues_label, find_earlier_job, merge_conflicts, new_job,
                               origin_from_env, parse_continue_ref, salvage_comment, uncommitted_files)
 # Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
-from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line, set_worktree_config
+from devjobs.dev_job_sync import NeedsAttention, SyncSteps, set_worktree_config
 from devjobs import job_failures
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
@@ -706,17 +706,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             pr_details = runner.verify_pr("final") if published_approval else None
             followups = runner.publish_followups(pr_details)
     except NeedsAttention as e:
-        # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
-        followups = runner.publish_followups()
-        coverage = {"unread_files": e.unread_files} if e.unread_files else {}
-        finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(e),
-                   conflicts=e.files, followups=followups, **coverage)
-        files = ("Unread files", files_line(e.unread_files)) if e.unread_files else (
-            "Conflicts", files_line(e.files) if e.files else None)
-        next_step = ("Run the review again." if e.unread_files
-                     else "Not ready to merge: the branch must merge cleanly first.")
-        runner.tell("needs attention", ("Reason", str(e)), files, ("Link", job.get("pr_url") or job.get("compare_url")),
-                    dev_job_cards.followups_line(job), e.details, next_step, emoji="⚠️", terminal=True)
+        runner.finish_needs_attention(e)
     except Cancelled:
         finish_job(job, "cancelled", "ok", "cancelled")
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),

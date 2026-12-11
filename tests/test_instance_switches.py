@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 import support
-from ra_common import approval, instance_switches, trace
+from ra_common import approval, instance_switches, owner_tz, trace
 import accounts
 import agent_memory
 import host_config
@@ -33,6 +33,7 @@ class SwitchPolicyTest(unittest.TestCase):
         self.flag = self.root / "telegram.disabled"
         self.enterContext(mock.patch.multiple(instance_switches, PATH=self.file, TELEGRAM_DISABLED=self.flag,
                                              VAULT_IDENTITY=self.identity))
+        self.enterContext(mock.patch.object(owner_tz, "INSTALLED_TZ", self.root / "timezone.json"))
         # The test runner can write fixtures as an ordinary user. Test UID and mode enforcement separately.
         self.enterContext(mock.patch.object(
             instance_switches, "_protected", side_effect=lambda info: not info.st_mode & 0o022))

@@ -8,15 +8,30 @@ review, ends the job "needs attention", never "ready to merge".
 """
 
 from chat.telegram_format import shorten
-from devjobs.dev_job_cards import MAX_ROUNDS
+from devjobs.dev_job_cards import MAX_ROUNDS, followups_line
 from devjobs.dev_job_decision import ACCEPTED
 from devjobs.dev_job_pr import blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
-from devjobs.dev_job_sync import NeedsAttention
-from devjobs.job_queue import job_action
+from devjobs.dev_job_sync import NeedsAttention, files_line
+from devjobs.job_queue import finish_job, job_action
 
 
 class JobSteps:
+    def finish_needs_attention(self, error):
+        job = self.job
+        followups = self.publish_followups()
+        coverage = {"unread_files": error.unread_files} if error.unread_files else {}
+        finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(error),
+                   conflicts=error.files, followups=followups, **coverage)
+        if error.unread_files:
+            files = ("Unread files", files_line(error.unread_files))
+            next_step = "Run the review again."
+        else:
+            files = ("Conflicts", files_line(error.files) if error.files else None)
+            next_step = "Not ready to merge: the branch must merge cleanly first."
+        self.tell("needs attention", ("Reason", str(error)), files, ("Link", job.get("pr_url") or job.get("compare_url")),
+                  followups_line(job), error.details, next_step, emoji="⚠️", terminal=True)
+
     def begin_continuation(self, pr):
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
         last_comment = None
