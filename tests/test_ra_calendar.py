@@ -37,10 +37,14 @@ from chat import telegram_bridge as tb  # noqa: E402
 KEY = "ab" * 32
 OWNER_TG = "42"
 OWNER = "owner@example.com"
-TZ = rc.zone()
-DAY = rc.now_local().date() + datetime.timedelta(days=10)
+TZ = rc.owner_tz.zone(rc.owner_tz.DEFAULT_TZ)
+DAY = datetime.datetime.now(TZ).date() + datetime.timedelta(days=10)
 D = DAY.isoformat()
 D1 = (DAY + datetime.timedelta(days=1)).isoformat()
+
+
+def setUpModule():
+    unittest.enterModuleContext(mock.patch.object(rc.owner_tz, "name", return_value=TZ.key))
 
 
 def at(day, hm):
