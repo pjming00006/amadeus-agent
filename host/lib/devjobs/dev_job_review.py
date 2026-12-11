@@ -101,7 +101,8 @@ class ReviewSteps:
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
             try:
-                self.gh.comment(self.pr_number, format_review(rnd, result), commit_id=commit)
+                rounds = 1 if self.job.get("review_only") else MAX_ROUNDS
+                self.gh.comment(self.pr_number, format_review(rnd, result, rounds), commit_id=commit)
             except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
                 tracing.write_action("dev_job", "dev_job.publish_review", "error", "github_error", **trace)
                 where = "the merge review" if rnd == "merge" else f"review round {rnd}"
@@ -178,8 +179,9 @@ class ReviewSteps:
         return len(findings)
 
 
-def format_review(rnd, result):
-    """rnd: the review round, or "merge" for a review of a merge resolution (lib/devjobs/dev_job_sync.py)."""
+def format_review(rnd, result, rounds=MAX_ROUNDS):
+    """rnd: the review round, or "merge" for a review of a merge resolution (lib/devjobs/dev_job_sync.py); rounds: the
+    job's most review rounds (1 for a review-only job)."""
     head = {"approve": "✅ Approve", "changes": "🔁 Changes requested"}.get(result["verdict"], "❓ No verdict")
-    where = "merge resolution" if rnd == "merge" else f"round {rnd}/{MAX_ROUNDS}"
+    where = "merge resolution" if rnd == "merge" else f"round {rnd}/{rounds}"
     return f"**Reviewer agent, {where}: {head}**\n\n" + format_findings(result)

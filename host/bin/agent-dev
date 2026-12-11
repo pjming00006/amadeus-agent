@@ -2,7 +2,7 @@
 """agent-dev: hand a code change to a background dev job (lib/devjobs/dev_jobs.py).
 
   agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID]
-  agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT] [--title TEXT] [...]
+  agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only] [--task TEXT] [--title TEXT] [...]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
@@ -25,6 +25,13 @@ job waits.
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
 timed out: the job works on that branch and PR and starts with a review of the branch tip. --task
 defaults to the task of the earlier job on that PR/branch (required when there's none).
+
+--review-only (with --continue only): review the PR once and stop. The job runs the repo check once, has the
+reviewer review the branch tip with that result, posts the review on the PR and ends. No dev, fix or sync turn
+runs and nothing is pushed: the PR's author makes the fixes, pushes, and the owner runs it again. The PR must be
+open (the job never opens one), and the local branch may not have commits that aren't on origin. A conflict
+with the default branch is reviewed and reported, never "ready to merge". A later plain --continue of the same
+PR doesn't inherit it.
 
 --after JOB_ID (repeatable) waits for each named job's PR to merge.
 
@@ -74,6 +81,9 @@ def refuse_start(reason, message):
 
 
 def cmd_start(a):
+    if a.review_only and not a.continue_ref:
+        refuse_start("review_only_needs_continue",
+                     "--review-only needs --continue PR_OR_BRANCH: it reviews an existing PR once")
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
         refuse_start("clone_missing", f"no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
@@ -119,6 +129,7 @@ def cmd_start(a):
         scope = [leases.WHOLE_REPO]
     job = dj.new_job(a.repo, task, title, sel.agent, sel.account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont, scope=scope, after=after, keep_hold=bool(keep_hold),  # signed with the rest
+                     review_only=a.review_only,  # never inherited from the earlier job
                      profile_id=pin, route_id=sel.candidate.id, route_mode=sel.mode,
                      route_remaining=[candidate.candidate.id for candidate in remaining])
     job_id = job["id"]
@@ -138,6 +149,7 @@ def cmd_start(a):
         if wait:
             where += f" · {wait}" if wait.startswith("Blocked: ") else f"; waits: {wait}"
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
+    what += " (review only)" if a.review_only else ""
     print(f"Queued job {job_id}{what} ({where}). First profile: {sel.label()}. Progress comes on Telegram. "
           f"/jobs lists jobs, /stopjob {job_id} cancels.")
 
@@ -180,6 +192,8 @@ def main():
                                    "the earlier job's task)")
     s.add_argument("--continue", dest="continue_ref", metavar="PR_OR_BRANCH",
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
+    s.add_argument("--review-only", action="store_true",
+                   help="with --continue: review the PR once, post the findings and stop (no fixes, no pushes)")
     s.add_argument("--scope", action="append", metavar="GLOB",
                    help="files the job expects to change (repeatable; default: held lease or whole repo)")
     s.add_argument("--after", action="append", metavar="JOB_ID",
