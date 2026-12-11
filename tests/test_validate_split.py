@@ -93,6 +93,7 @@ class WorkflowsTest(unittest.TestCase):
                       if s.get("uses", "").startswith("actions/upload-artifact@"))
         self.assertEqual(upload["with"]["name"], "ra-test-results-${{ github.run_attempt }}")
         self.assertEqual(upload["with"]["path"], ".build/test-results.json")
+        self.assertIs(upload["with"]["include-hidden-files"], True)  # .build/ is a hidden directory
         self.assertEqual(upload["if"], "${{ !cancelled() }}")
         cache = next(s for s in wf["jobs"]["validate"]["steps"] if s.get("uses", "").startswith("actions/cache@"))
         self.assertTrue(cache["with"]["key"].startswith("dev-code-"), cache["with"]["key"])
