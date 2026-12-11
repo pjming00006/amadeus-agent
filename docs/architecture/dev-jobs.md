@@ -353,20 +353,22 @@ flowchart LR
   (`lib/idle_stop.py`).
 - **Webhook** (wake-bot `src/github_webhook.py`, `POST <Function URL>/github`). Checks in this order, cheapest
   first, nothing after a failed one: POST, at most 60 requests a minute per execution environment (429), body at
-  most 1 MB, `X-GitHub-Event` is `push`, `pull_request` or `ping`, `X-Hub-Signature-256` is well formed, the
-  body's `repository.full_name` is on the allowlist (`GITHUB_WEBHOOK_REPOS` from Terraform `github_webhook_repos`,
-  default `github_repo`); only then the secret is read (SSM `/<wake>/secrets/github-webhook-secret`, Lambda-only:
-  in the host role's `DenyLambdaOnlySecrets`) and the HMAC-SHA256 of the raw body compared with
-  `hmac.compare_digest` (a mismatch reads the secret once more, so a rotation works at once). No secret yet: 503.
-  A rescan is asked for only by a push to the repo's default branch or a `pull_request` `opened`, `reopened`,
-  `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a same-repo `agent/*` branch; `ping`
-  answers `pong`; the rest gets 202 and is dropped. The rescan goes on the chat queue with `DelaySeconds=20`, and
-  the same repo's next events within 20 s are dropped as `coalesced` (the delayed message hasn't been read, so its
-  scan sees them). A verified unmerged closure goes straight to the queue with its PR number and closure time.
-  The host isn't woken. A message waits in SQS up to
-  a day. Every request is one `github webhook` [activity](activity-log.md#activity-log) event; refusals carry a fixed reason
-  code and are capped at 20 records an hour per execution environment (the rest only in CloudWatch). Only
-  allowlisted repo names, known event names and the delivery GUID are recorded.
+  most 1 MB, `X-GitHub-Event` is `push`, `pull_request`, `workflow_run` or `ping`, `X-Hub-Signature-256` is well
+  formed, the body's `repository.full_name` is on the allowlist (`GITHUB_WEBHOOK_REPOS` from Terraform
+  `github_webhook_repos`, default `github_repo`); only then the secret is read (SSM
+  `/<wake>/secrets/github-webhook-secret`, Lambda-only: in the host role's `DenyLambdaOnlySecrets`) and the
+  HMAC-SHA256 of the raw body compared with `hmac.compare_digest` (a mismatch reads the secret once more, so a
+  rotation works at once). No secret yet: 503. A rescan is asked for only by a push to the repo's default branch or
+  a `pull_request` `opened`, `reopened`, `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a
+  same-repo `agent/*` branch; `ping` answers `pong`; a completed `validate` workflow run (`workflow_run`) is saved
+  in the 30-day CI inbox and queued for the host without the coalescing below, and a repeat of the same attempt is
+  dropped ([CI results](../setup/ci-results.md)); the rest gets 202 and is dropped. The rescan goes on the chat
+  queue with `DelaySeconds=20`, and the same repo's next events within 20 s are dropped as `coalesced` (the delayed
+  message hasn't been read, so its scan sees them). A verified unmerged closure goes straight to the queue with its
+  PR number and closure time. The host isn't woken. A message waits in SQS up to a day. Every request is one
+  `github webhook` [activity](activity-log.md#activity-log) event; refusals carry a fixed reason code and are capped
+  at 20 records an hour per execution environment (the rest only in CloudWatch). Only allowlisted repo names, known
+  event names and the delivery GUID are recorded.
 - **Bridge.** `{"command": "pr_rescan"}` has no user: it's never a turn, a reply or owner activity
   (`bridge_controls.unattended`). `request_rescan` maps `owner/name` to a clone in `~/workspace` (anything else is
   refused), coalesces requests for a repo already waiting, and runs scans on one thread, one at a time.
