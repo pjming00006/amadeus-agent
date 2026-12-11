@@ -168,10 +168,10 @@ def check_decision(req, run=None, trace_id=None):
     return _json_answer(*_root(["check", "decision"], req, run, trace_id))
 
 
-def pause_job(job_id, run=None, trace_id=None):
-    """Root keeps when this job's decision pause began (`sudo ra-turn pause job`, the runner only, once per job).
-    -> ({"job", "since"}, None, False) or (None, problem, refused)."""
-    return _json_answer(*_root(["pause", "job"], {"job": job_id}, run, trace_id))
+def pause_job(job_id, commit, pr, run=None, trace_id=None):
+    """Root keeps when this job's decision pause began, its reviewed commit and its PR number or None (`sudo ra-turn
+    pause job`, the runner only, once per job). -> ({"job", "since"}, None, False) or (None, problem, refused)."""
+    return _json_answer(*_root(["pause", "job"], {"job": job_id, "commit": commit, "pr": pr}, run, trace_id))
 
 
 def resume_job(job, run=None, trace_id=None):

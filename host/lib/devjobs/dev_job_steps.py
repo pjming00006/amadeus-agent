@@ -147,7 +147,7 @@ class JobSteps:
         for rnd in range(first, MAX_ROUNDS + 1):
             if paused and rnd == first:
                 result, since = paused
-                verdict = result.get("verdict")
+                verdict = "changes"  # a job pauses only after findings; never the saved file's word (load_pause)
                 choice = self.resume_decision(rnd, since)
             else:
                 self.update(round=rnd)

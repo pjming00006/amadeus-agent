@@ -278,7 +278,9 @@ class PauseTest(JobHarness):
         with self.decide("stop"):
             self.run_job()
         (waiting,) = self.seen
-        self.assertEqual(waiting["decision"]["since_epoch"], support.PAUSED_JOBS[JOB])
+        kept = support.PAUSED_JOBS[JOB]
+        self.assertEqual(waiting["decision"]["since_epoch"], kept["since"])
+        self.assertEqual((kept["commit"], kept["pr"]), (waiting["review_commit"], waiting.get("pr_number")))
         self.assertIn("pause_job", [verb for verb, _ in support.ROOT_CALLS])
         saved = dev_job_decision.load_pause(JOB)
         self.assertEqual((saved["round"], saved["result"]["verdict"]), (2, "changes"))

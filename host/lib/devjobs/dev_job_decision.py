@@ -6,10 +6,10 @@ blocking findings, the job doesn't start fix round 2. It pauses for the owner in
 - the job stays "running" with its lease, branch and worktrees, and job["decision"] = {"state": "waiting",
   "since", "round", "findings"} (compact lines, findings_lines()); cards show "needs decision". The job deadline
   stops while it waits. The wait frees a parallel slot (dev_job_leases.blocked) and keeps the lease.
-- root keeps when the pause began (`sudo ra-turn pause job`, once per job): the 24 h window runs on root's wall
-  clock, so time while the host is off counts. The runner saves what a new worker needs in JOBS_DIR/<id>.pause
-  (save_pause(): the round's review result, the last dev summary, follow-ups, carried diff pieces, the job time
-  left). If root can't record the pause, the job still waits, but a worker restart fails it.
+- root keeps when the pause began, the reviewed commit and the PR (`sudo ra-turn pause job`, once per job): the
+  24 h window runs on root's wall clock, so time while the host is off counts. The runner saves what a new worker
+  needs in JOBS_DIR/<id>.pause (save_pause(): the round's review result, the last dev summary, follow-ups, carried
+  diff pieces, the job time left). If root can't record the pause, the job still waits, but a worker restart fails it.
 - one read-only decision turn explains the findings and the three choices (lib/devjobs/job_failures.py).
   The bridge tries the conversation that queued the job first, with the investigation route as a fallback.
 - the owner answers in chat; the agent runs `agent-dev decide ID continue|accept|stop`. The CLI has root sign
@@ -26,12 +26,14 @@ blocking findings, the job doesn't start fix round 2. It pauses for the owner in
 Continuation jobs (agent-dev start --continue) and sync jobs never pause.
 
 Worker restart (dev_job_worker.recover_jobs, before any queued job starts): a job in state "waiting" or "slot_wait"
-has root check it again (`sudo ra-turn resume job`: its stamp, the fields root signed, its branch, and that root saw
-the pause). Root's answer gives the task text and the pause start; the agent-owned record and .pause file never
-stand in for those. The job then waits again in its own thread with the same id, lease, branch, PR and round
-(Runner.resume): the worktree must be on the job branch at the reviewed commit and the PR open with that head, or
-the job fails with the reason. No second decision turn: one notice says it still waits. A "slot_wait" job's continue
-was used, so it waits for a new decision and the notice asks again. A window that ended while the host was off ends
+has root check it again (`sudo ra-turn resume job`: its stamp, the fields root signed, its branch, that root saw
+the pause, and that its reviewed commit and PR are the ones the runner gave root at the pause). Root's answer gives
+the task text and the pause start; the agent-owned record and .pause file never stand in for those, and the
+resumed round's verdict is always "changes" (load_pause refuses any other). The job then waits again in its own
+thread with the same id, lease, branch, PR and round (Runner.resume): the worktree must be on the job branch at the
+reviewed commit and the PR open with that head, or the job fails with the reason. No second decision turn: one
+notice says it still waits. A "slot_wait" job's continue was used, so it waits for a new decision and the notice
+asks again. A window that ended while the host was off ends
 the job with findings left. A job in any other state, or one root refuses, fails as before.
 Trace: dev_job.decision (pause, resume, slot_wait if needed, then the choice or "timeout", waited_ms, findings count;
 error/refused root_unavailable/root_refused with stage pause when root didn't keep the pause), dev_job.decide (the
@@ -76,7 +78,9 @@ def load_pause(job_id):
     except (OSError, ValueError):
         return None
     result = saved.get("result") if isinstance(saved, dict) else None
+    # A job pauses only after a "changes" verdict; the agent-owned file never turns it into another one.
     if (saved and saved.get("job") == job_id and saved.get("round") == DECISION_ROUND and isinstance(result, dict)
+            and result.get("verdict") == "changes"
             and isinstance(result.get("findings"), list) and isinstance(saved.get("summary"), str)
             and isinstance(saved.get("followups"), list) and isinstance(saved.get("unread_patches"), list)
             and isinstance(saved.get("deadline_left"), (int, float))):
@@ -154,7 +158,8 @@ class DecisionSteps:
     def root_pause(self):
         """Root's start of the pause (module docstring), or None when root didn't keep it."""
         job = self.job
-        out, problem, refused = turn_record.pause_job(job["id"], trace_id=tracing.valid_trace_id(job.get("trace_id")))
+        out, problem, refused = turn_record.pause_job(job["id"], job.get("review_commit"), self.pr_number,
+                                                      trace_id=tracing.valid_trace_id(job.get("trace_id")))
         since = out.get("since") if out and out.get("job") == job["id"] else None
         if type(since) is int:
             return since
