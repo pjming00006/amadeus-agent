@@ -6,8 +6,8 @@
 #   - AWS Session Manager plugin (pinned, checksum-verified; for make login/attach/shell) -> .venv/bin
 # Nothing is installed system-wide. Re-run any time; it's idempotent.
 #
-# --code-only (make dev-code): the Python packages only, enough for make validate-code. Downloads no Terraform,
-# AWS CLI or Session Manager plugin, and leaves any already in .venv/ as they are.
+# --code-only (make dev-code): the Python packages only, enough for make validate-code. Doesn't upgrade pip,
+# downloads no Terraform, AWS CLI or Session Manager plugin, and leaves any already in .venv/ as they are.
 #
 # Updating a pin: set the version, download each artifact (URLs in the install blocks below) and put its
 # `shasum -a 256` here. AWS publishes no checksum files for these, only signatures (.sig for the
@@ -36,7 +36,8 @@ VENV=.venv
 BIN=$VENV/bin
 
 python3 -m venv "$VENV"
-"$BIN/python" -m pip install --quiet --upgrade pip
+# --code-only keeps the pip that venv bootstrapped: only the pinned requirements are fetched.
+[ "$code_only" = 1 ] || "$BIN/python" -m pip install --quiet --upgrade pip
 "$BIN/pip" install --quiet -r requirements-dev.txt
 
 if [ "$code_only" = 1 ]; then

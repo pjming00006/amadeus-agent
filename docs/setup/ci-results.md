@@ -3,7 +3,7 @@
 The weekly scheduled-task email includes runs, failed runs, flaky runs, the top three failing tests and the
 five tests with the highest recorded duration. Run counts show GitHub and host checks separately.
 
-GitHub Actions has two workflows. Neither runs on PRs.
+GitHub Actions has two validation workflows. Neither runs on PRs.
 
 - **validate** runs `make validate-code` on pushes to `main`: ShellCheck, Python syntax, Ruff and the
   Python suite, with no Terraform. It skips pushes that change only files under `docs/` or files ending in
