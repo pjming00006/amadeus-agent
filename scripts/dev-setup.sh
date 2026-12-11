@@ -45,7 +45,7 @@ if [ "$code_only" = 1 ]; then
   "$BIN/shellcheck" --version | sed -n 2p
   "$BIN/ruff" --version
   echo
-  echo "Python dev tools ready (no Terraform or AWS tools: make dev installs those). make targets use .venv automatically."
+  echo "Python dev tools ready (make dev installs Terraform and the AWS tools). make targets use .venv automatically."
   exit 0
 fi
 
