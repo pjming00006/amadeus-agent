@@ -54,7 +54,7 @@ def job_state(job, now, position=None):
         word = "needs decision" if needs_decision(job) else "paused" if job.get("waiting") else "running"
         state = f"{word} {so_far}" if so_far else word
         if job.get("round"):
-            state += f" · review {job['round']}/{MAX_ROUNDS}"
+            state += f" · review {job['round']}/{1 if job.get('review_only') else MAX_ROUNDS}"
         return state
     if status == "queued":
         state = f"queued (#{position} in line)" if position else "queued"
@@ -133,6 +133,8 @@ def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False)
     line += f" · {profile_label(job)}"
     if job.get("continues"):
         line += f" · continues {continues_label(job['continues'])}"
+    if job.get("review_only"):
+        line += " · review only"
     lines = [line, f"  {job_title(job)}"]
     if job.get("status") == "running":
         lines.append(f"  Lease: {short_lease(lease_of(job))}")
@@ -175,6 +177,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
                          ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
                          ("Keep hold", "yes (its PR's lease is never auto-released)" if job.get("keep_hold") else None),
+                         ("Mode", "review only (one review, no fixes or pushes)" if job.get("review_only") else None),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
                          ("Error", job.get("error"))):
         if value:

@@ -13,6 +13,10 @@ job creates one with a snapshot of the branch. Without GitHub credentials, it us
 The job starts at review round 1 and includes the PR's last comment if there is one. When the branch
 conflicts with the default branch, the sync turn (lib/devjobs/dev_job_sync.py) merges the base before review.
 
+Review only (agent-dev --continue PR --review-only, job["review_only"]): the PR must already be open (looked up,
+never opened), the local branch may not be ahead of origin, and the job runs one review round with no dev, fix or
+sync turn and no push (lib/devjobs/dev_job_steps.py begin_review_only). The PR's author makes the fixes.
+
 Retry (lib/devjobs/job_failures.py, the owner's Retry tap on a failed job): the same task again as a new job,
 continuing the failed job's branch when it is on origin (branch_on_origin), else from scratch.
 
@@ -160,9 +164,10 @@ def uncommitted_files(cwd):
 
 
 def continue_hint(job):
-    """The agent-dev command that picks the job's PR (or branch) up again."""
+    """The agent-dev command that picks the job's PR (or branch) up again (a review-only job: with --review-only)."""
     ref = job.get("pr_number") or job.get("branch")
-    return f"agent-dev start --repo {job['repo']} --continue {ref}" if ref else None
+    flag = " --review-only" if job.get("review_only") else ""
+    return f"agent-dev start --repo {job['repo']} --continue {ref}{flag}" if ref else None
 
 
 def salvage_comment(job, reason, phase, rnd, facts, result, result_round):
@@ -182,6 +187,14 @@ def salvage_comment(job, reason, phase, rnd, facts, result, result_round):
 
 def continued_comment(job, base, conflicts):
     """PR comment when a job picks the PR up again (agent-dev --continue)."""
+    if job.get("review_only"):
+        out = [f"**Dev job {job['id']} reviews this PR once (review only)**", "",
+               "One review of the branch as it is now. The job makes no fixes and pushes nothing: "
+               "the PR's author pushes the fixes."]
+        if conflicts:
+            out += ["", f"⚠️ The branch conflicts with `{base}` in: " + ", ".join(f"`{f}`" for f in conflicts[:20])
+                    + f". The job doesn't merge `{base}`: the author does, before this PR can merge."]
+        return "\n".join(out)
     out = [f"**Dev job {job['id']} continues this PR**", "",
            "Review round 1 looks at the branch as it is now, then the usual fix and review rounds."]
     if conflicts:
@@ -198,6 +211,10 @@ def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comm
              f"Review round 1 of {rounds}. This is a continued {subject}: {where} already has work from an earlier "
              "job (which may have stopped mid-fix) or by hand. Review the whole change as it stands now "
              f"(git diff {base_ref}...HEAD), including whether it does the whole task."]
+    if job.get("review_only"):
+        parts.append("This is a review-only job: no dev agent fixes your findings. The PR's author reads your "
+                     "review on the PR, pushes fixes and asks for another review. Write each finding so that "
+                     "author can act on it without this job's context.")
     if pr_number:
         parts.append(f"Last comment on the PR:\n{last_comment}" if last_comment else "The PR has no comments yet.")
     description, _, followups = (summary or "").partition(FOLLOWUPS_SECTION)
@@ -304,6 +321,19 @@ class ContinueSteps:
         )
         return pr_body(body, self.job)
 
+    def review_only_pr(self):
+        """A review-only job's open PR for its checked-out branch (by head branch, within the repo). Never opens
+        one: no GitHub identity, a failed lookup or no open PR fails the job."""
+        if not self.gh:
+            self.fail("--review-only needs the PR on GitHub, and the host has no GitHub identity for this repo")
+        try:
+            pr = self.gh.open_pr_for(self.branch)
+        except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+            self.fail(f"Could not look up the open PR on GitHub. {str(e)[:300]}", reason="pr_lookup")
+        if not pr:
+            self.fail(f"{self.branch} has no open PR. --review-only reviews an open PR and never opens one")
+        return pr
+
     def pr_last_comment(self, gh, number):
         try:
             text = gh.last_comment(number)
@@ -329,7 +359,7 @@ class SalvageSteps:
         phase, rnd = self.phase
         job, facts, pushed = self.job, [], 0
         try:
-            if phase != "review" and self.dev_dir:
+            if phase != "review" and self.dev_dir and not job.get("review_only"):  # review only: never pushes
                 pushed = self.push_unpushed()
                 facts.append(f"Pushed {pushed} commit(s) to {job['branch']}." if pushed else "Nothing new to push.")
         except Exception as e:  # noqa: BLE001
