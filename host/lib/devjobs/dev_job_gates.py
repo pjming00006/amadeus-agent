@@ -8,6 +8,7 @@ import time
 from chat.telegram_format import BUTTON, notice
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_cards import parse_time
+from devjobs.dev_job_decision import has_slot_priority
 from devjobs.job_queue import job_action, job_claim_lock
 import host_config
 from tracing import tracing
@@ -361,7 +362,11 @@ def startable(jobs, mem_mb=None, limit=None):
             waits[job["id"]] = wait[1] if wait[0] == "Waits" else f"Blocked: {wait[1]}"
         else:
             ready.append(dict(job, lease=inherited_scope(job, held)))
-    start, lease_waits = leases.schedule(ready, running_jobs(jobs), limit or leases.max_parallel(), mem_mb,
-                                       leases.min_free_mb(), held=held)
+    running = running_jobs(jobs)
+    if ready and any(has_slot_priority(job) for job in running):
+        waits.update({job["id"]: "a paused job is waiting for a free slot" for job in ready})
+        return [], waits
+    start, lease_waits = leases.schedule(ready, running, limit or leases.max_parallel(), mem_mb,
+                                        leases.min_free_mb(), held=held)
     # The worker sends the unchanged, signed queue record to root before claiming it.
     return [by_id[j["id"]] for j in start], {**waits, **lease_waits}

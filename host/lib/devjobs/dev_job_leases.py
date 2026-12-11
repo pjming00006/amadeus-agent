@@ -240,16 +240,29 @@ def same_pr(job, other):
     return bool(branch and branch == other_branch)
 
 
-def needs_decision(job):
-    """Running, but waiting for the owner's continue / accept / stop (lib/devjobs/dev_job_decision.py)."""
+def decision_state(job):
     d = job.get("decision")
-    return job.get("status") == "running" and isinstance(d, dict) and d.get("state") == "waiting"
+    return d.get("state") if job.get("status") == "running" and isinstance(d, dict) else None
+
+
+def needs_decision(job):
+    """Running, but waiting for the owner's continue / accept / stop."""
+    return decision_state(job) == "waiting"
+
+
+def waiting_for_slot(job):
+    """The owner chose continue and the job is waiting to reclaim a slot."""
+    return decision_state(job) == "slot_wait"
+
+
+def slots_in_use(running):
+    """Count running jobs apart from those waiting for a decision or a free slot."""
+    return sum(decision_state(job) not in ("waiting", "slot_wait") for job in running)
 
 
 def blocked(job, running, limit, mem_mb, min_mb):
-    """Why queued `job` can't start next to `running` now (a "waits: …" text), or None. A job waiting for the
-    owner's decision runs no agent, so it doesn't count toward the limit (its lease still does)."""
-    count = sum(1 for other in running if not needs_decision(other))
+    """Why queued `job` can't start next to `running` now (a "waits: …" text), or None."""
+    count = slots_in_use(running)
     if count >= limit:
         return "a job is running" if limit == 1 else f"{count} jobs running (limit {limit})"
     for other in running:

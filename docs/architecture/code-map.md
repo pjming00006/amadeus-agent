@@ -64,10 +64,11 @@ host/lib/named_profiles.py  root-approved profile catalog for routing, capabilit
 host/lib/chat/chat_selection.py  chat profile resolution, /new selection, legacy state mapping and /agent readiness
 host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
                             (getChat, cached); known() groups for `agent-tasks chats`
-host/lib/chat/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,
-                            failed-job turns; owner checked with getChatMember; fallback via chat_delivery.py)
+host/lib/chat/dev_chat.py        /devchat here|off: group for job notices, PR sync cards and failed-job turns.
+                            Decision turns use it as a fallback. Delivery checks owner membership.
 host/lib/devjobs/dev_job_decision.py pauses a job whose review round 2 still has blocking findings until the owner's
-                            agent-dev decide continue|accept|stop (root-signed, `ra-turn sign/check decision`) or 24 h
+                            agent-dev decide continue|accept|stop (root-signed, `ra-turn sign/check decision`) or 24 h.
+                            After continue, the job reclaims a slot ahead of queued jobs.
 host/lib/prompts/job-decision.md    the paused job's read-only decision turn (findings in an untrusted block)
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
