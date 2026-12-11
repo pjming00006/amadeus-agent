@@ -120,7 +120,7 @@ class RoutingTest(unittest.TestCase):
         req = {"chat": STRANGERS, "text": "Private approval result", "trace_id": trace_id}
         for result in ({"ok": False}, HTTPError("https://example.invalid", 403, "Forbidden", {}, None)):
             with self.subTest(result=result), mock.patch.object(ea.activity, "record") as record, \
-                    mock.patch("builtins.print") as output, mock.patch.object(h, "telegram_send") as send:
+                    mock.patch("builtins.print") as output, mock.patch.object(tg_cards, "telegram_send") as send:
                 if isinstance(result, HTTPError):
                     send.side_effect = result
                     with self.assertRaises(HTTPError):
