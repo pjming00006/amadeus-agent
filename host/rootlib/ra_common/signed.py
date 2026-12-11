@@ -21,11 +21,12 @@ can't read either), each in its own signing domain:
         remote-agent-jobs.service): signed after the pause began, for that job, each nonce once. Refused in the
         same turns as a job (read-only, correspondent mail, detached).
   pause  the paused job's runner tells root when the pause begins (`sudo ra-turn pause job`, once per job that root
-        let run): root keeps that start, so the 24 h window can't be moved by the agent-owned record. After a worker
+        let run, with the reviewed commit and the PR number): root keeps the start, the commit and the PR, so the
+        agent-owned record can't move the 24 h window or point the job at another commit or PR. After a worker
         restart the worker has root check the job again (`sudo ra-turn resume job`, check_resume()) before it waits
         again: the record's stamp matches root's kept copy, the fields root signed are unchanged, the branch is the
-        job's, and root saw the pause. Root answers with its copy and the pause start; a decision is still checked
-        as above.
+        job's, root saw the pause, and the record's reviewed commit and PR are the ones root kept. Root answers with
+        its copy and the pause start; a decision is still checked as above.
   gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
         a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
         signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
@@ -285,30 +286,46 @@ def check_decision(key, req, now, seen):
 PAUSE_MAX_AGE = JOB_MAX_AGE  # how long root remembers when a job paused
 
 
+PAUSE_COMMIT = re.compile(r"[0-9A-Za-z_-]{1,64}").fullmatch  # the reviewed commit (a git object id; only compared)
+
+
 def check_pause(req, checked, paused):
-    """The runner's pause of job req["job"]: a job root let run, paused once. -> the job id."""
+    """The runner's pause of job req["job"] at reviewed commit req["commit"] on PR req["pr"] (None without a PR): a
+    job root let run, paused once. -> (job id, {"commit", "pr"}) for root's pause record."""
     jid = req.get("job") if isinstance(req, dict) else None
-    if not (isinstance(jid, str) and JOB_ID(jid)) or req.keys() != {"job"}:
-        raise Refused("a pause names one job id")
+    if not (isinstance(jid, str) and JOB_ID(jid)) or req.keys() != {"job", "commit", "pr"}:
+        raise Refused("a pause names one job id, its reviewed commit and its PR")
+    commit, pr = req["commit"], req["pr"]
+    if not (isinstance(commit, str) and PAUSE_COMMIT(commit)) or not (pr is None or (type(pr) is int and pr > 0)):
+        raise Refused("a pause names the reviewed commit and the PR number")
     if jid not in checked:
         raise Refused("this job never ran")
     if jid in paused:
         raise Refused("this job already paused for a decision (a job pauses once)")
-    return jid
+    return jid, {"commit": commit, "pr": pr}
+
+
+def valid_pause(entry):
+    """One entry of root's pause record: {"since", "commit", "pr"}."""
+    return (isinstance(entry, dict) and entry.keys() == {"since", "commit", "pr"} and type(entry["since"]) is int
+            and isinstance(entry["commit"], str) and bool(PAUSE_COMMIT(entry["commit"]))
+            and (entry["pr"] is None or (type(entry["pr"]) is int and entry["pr"] > 0)))
 
 
 def check_resume(key, kept, job, checked, paused):
     """A job that waited for a decision when the worker restarted. -> (root's copy of the signed job, when the pause
     began). Refused unless root let it run and saw it pause, its stamp is the one root kept, the fields root signed
-    are unchanged (check_retry) and its branch is the job's own. The decision itself is checked as before."""
+    are unchanged (check_retry), its branch is the job's own, and its reviewed commit and PR are the ones the runner
+    gave root at the pause. The decision itself is checked as before."""
     jid = job.get("id") if isinstance(job, dict) else None
     if not (isinstance(jid, str) and JOB_ID(jid)):
         raise Refused("not a job id")
     if jid not in checked:
         raise Refused("this job never ran")
-    since = paused.get(jid)
-    if type(since) is not int:
+    pause = paused.get(jid)
+    if not valid_pause(pause):
         raise Refused("root has no record of this job pausing for a decision")
+    since = pause["since"]
     body = check_retry(kept, job)
     stamp = job.get("signed")
     if not (isinstance(stamp, dict) and stamp.get("v") == 2 and type(stamp.get("iat")) is int
@@ -319,6 +336,8 @@ def check_resume(key, kept, job, checked, paused):
         raise Refused("continuations and sync jobs never pause")
     if job.get("branch") != job_branch(body):
         raise Refused("the job's branch isn't the one root's copy names")
+    if job.get("review_commit") != pause["commit"] or job.get("pr_number") != pause["pr"]:
+        raise Refused("the job's reviewed commit or PR isn't the one root saw at the pause")
     return body, since
 
 

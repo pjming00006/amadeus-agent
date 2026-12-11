@@ -251,18 +251,18 @@ def _check_decision(req, run=None, trace_id=None):
 
 
 turn_record.check_decision = _check_decision
-PAUSED_JOBS = {}  # job id -> when root saw its decision pause begin (the root-only dev-jobs-paused.json)
+PAUSED_JOBS = {}  # job id -> {since, commit, pr} of its decision pause (the root-only dev-jobs-paused.json)
 
 
-def _pause_job(job_id, run=None, trace_id=None):
+def _pause_job(job_id, commit, pr, run=None, trace_id=None):
     import time
     ROOT_CALLS.append(("pause_job", trace_id))
     now = int(time.time())
     try:
-        jid = ra_common.signed.check_pause({"job": job_id}, SIGNED_JOBS, PAUSED_JOBS)
+        jid, kept = ra_common.signed.check_pause({"job": job_id, "commit": commit, "pr": pr}, SIGNED_JOBS, PAUSED_JOBS)
     except ra_common.Refused as e:
         return None, str(e), True
-    PAUSED_JOBS[jid] = now
+    PAUSED_JOBS[jid] = dict(kept, since=now)
     return {"job": jid, "since": now}, None, False
 
 

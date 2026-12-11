@@ -5,7 +5,8 @@ Each test runs a root-signed job until it pauses after review round 2, stops the
 jobs directory is put back as it was at that moment) and builds a fresh worker over the saved state:
 - (a) the job waits again with the same id, lease, branch, round and root's pause start; no second decision turn
 - (b) continue (fix round 2 gets the round-2 findings, then review round 3), accept and stop work as before
-- (c) an unsigned or edited decision, or a record edited to another decision state or task, moves nothing on
+- (c) an unsigned or edited decision, or a record edited to another decision state, task, reviewed commit or PR,
+  moves nothing on; a saved review edited to "approve" never ends the job approved
 - (d) a window that ended while the host was off ends the job with findings left
 - (e) a job that had a continue and waited for a slot asks for the decision again
 - (f) a missing worktree or a changed PR head fails the job with the reason
@@ -35,6 +36,7 @@ from test_dev_jobs_sessions import JobHarness, PR_BODY, REVIEW_APPROVE, REVIEW_C
 
 JOB = "rsm001"
 KEY = bytes(range(32))
+PAUSE = {"job": JOB, "commit": "c" * 40, "pr": 7}  # the runner's `ra-turn pause job` request
 
 
 class PowerOff(BaseException):
@@ -131,7 +133,7 @@ class ResumeTest(JobHarness):
         seen = []
         recovered, job = self.restart(self.decide("stop", seen))
         ((again, since),) = recovered
-        self.assertEqual(since, support.PAUSED_JOBS[JOB])
+        self.assertEqual(since, support.PAUSED_JOBS[JOB]["since"])
         (waiting,) = seen
         for key in ("id", "lease", "branch", "round", "trace_id", "signed", "review_commit"):
             self.assertEqual(waiting[key], before[key], key)
@@ -174,6 +176,31 @@ class ResumeTest(JobHarness):
         _, job = self.restart(self.decide("stop"))
         self.assertEqual((job["status"], job["verdict"], len(self.calls), self.final_checks),
                          ("done", "changes", 4, []))
+
+    def test_a_saved_review_edited_to_approve_never_ends_approved(self):
+        for name, sleep in (("stop", self.decide("stop")), ("timeout", None)):
+            with self.subTest(name):
+                self.pause_and_power_off()
+                path = dev_job_decision.pause_path(JOB)
+                saved = json.loads(path.read_text())
+                saved["result"]["verdict"] = "approve"
+                path.write_text(json.dumps(saved))
+                _, job = self.restart(sleep)
+                self.assertEqual((job["status"], job["verdict"]), ("failed", "changes"))
+                self.assertIn("saved review", job["error"])
+                self.assertEqual(self.final_checks, [])
+                self.tearDown_job()
+        # Even if the file got past load_pause, the resumed round's verdict stays "changes".
+        self.pause_and_power_off()
+        support.PAUSED_JOBS[JOB]["since"] -= dev_job_decision.TIMEOUT + 60
+        real = dev_job_decision.load_pause
+
+        def approved(jid):
+            saved = real(jid)
+            return dict(saved, result=dict(saved["result"], verdict="approve"))
+        with mock.patch.object(dev_job_decision, "load_pause", approved):
+            _, job = self.restart()
+        self.assertEqual((job["status"], job["verdict"], self.final_checks), ("done", "changes", []))
 
     def test_a_decision_made_while_the_worker_was_down_counts(self):
         self.pause_and_power_off()
@@ -228,7 +255,9 @@ class ResumeTest(JobHarness):
     def test_an_edited_task_or_a_pause_root_never_saw_fails(self):
         cases = (("task", lambda: self.edit_record(task="Something else."), "task"),
                  ("pause", lambda: support.PAUSED_JOBS.pop(JOB), "no record of this job pausing"),
-                 ("branch", lambda: self.edit_record(branch="agent/other-rsm001"), "branch"))
+                 ("branch", lambda: self.edit_record(branch="agent/other-rsm001"), "branch"),
+                 ("commit", lambda: self.edit_record(review_commit="h40"), "reviewed commit or PR"),
+                 ("pr", lambda: self.edit_record(pr_number=999), "reviewed commit or PR"))
         for name, edit, reason in cases:
             with self.subTest(name):
                 self.pause_and_power_off()
@@ -244,7 +273,7 @@ class ResumeTest(JobHarness):
     # (d)
     def test_a_window_that_ended_while_the_host_was_off_ends_with_findings_left(self):
         self.pause_and_power_off()
-        support.PAUSED_JOBS[JOB] -= dev_job_decision.TIMEOUT + 60  # root's clock: the pause began 24 h ago
+        support.PAUSED_JOBS[JOB]["since"] -= dev_job_decision.TIMEOUT + 60  # root's clock: the pause began 24 h ago
         _, job = self.restart()
         self.assertEqual((job["status"], job["verdict"], job["decision"]["state"]), ("done", "changes", "timeout"))
         self.assertEqual(len(self.calls), self.paused_calls)
@@ -284,6 +313,7 @@ class ResumeTest(JobHarness):
     def test_a_changed_pr_head_fails_the_job(self):
         self.pause_and_power_off()
         self.edit_record(pr_number=7, pr_url="https://github.com/owner/repo/pull/7")
+        support.PAUSED_JOBS[JOB]["pr"] = 7  # as if the runner had told root about PR 7 at the pause
         test = self
 
         class Auth:
@@ -343,7 +373,7 @@ class ResumeTest(JobHarness):
                 mock.patch.object(dev_job_leases, "mem_available_mb", lambda path=None: 9999), \
                 mock.patch("devjobs.dev_job_worker.keep_awake"), self.assertRaises(Stop):
             dev_jobs.main()
-        self.assertEqual(started, [(JOB, support.PAUSED_JOBS[JOB]), ("queued", None)])
+        self.assertEqual(started, [(JOB, support.PAUSED_JOBS[JOB]["since"]), ("queued", None)])
 
 
 class RestoreRouteTest(unittest.TestCase):
@@ -387,30 +417,40 @@ class RootSideTest(unittest.TestCase):
         return job, kept
 
     def test_check_pause_once_for_a_job_that_ran(self):
-        self.assertEqual(signed.check_pause({"job": JOB}, {JOB: 1}, {}), JOB)
-        for req, checked, paused in (({"job": JOB}, {}, {}), ({"job": JOB}, {JOB: 1}, {JOB: 5}),
-                                     ({"job": "BAD"}, {JOB: 1}, {}), ({"job": JOB, "since": 1}, {JOB: 1}, {})):
+        req = {"job": JOB, "commit": "a" * 40, "pr": 7}
+        self.assertEqual(signed.check_pause(req, {JOB: 1}, {}), (JOB, {"commit": "a" * 40, "pr": 7}))
+        self.assertEqual(signed.check_pause(dict(req, pr=None), {JOB: 1}, {})[1]["pr"], None)
+        for req, checked, paused in ((req, {}, {}), (req, {JOB: 1}, {JOB: {"since": 5}}),
+                                     (dict(req, job="BAD"), {JOB: 1}, {}), (dict(req, since=1), {JOB: 1}, {}),
+                                     ({"job": JOB}, {JOB: 1}, {}), (dict(req, commit="../x"), {JOB: 1}, {}),
+                                     (dict(req, commit=None), {JOB: 1}, {}), (dict(req, pr=0), {JOB: 1}, {}),
+                                     (dict(req, pr="7"), {JOB: 1}, {}), (dict(req, pr=True), {JOB: 1}, {})):
             with self.assertRaises(Refused):
                 signed.check_pause(req, checked, paused)
 
     def test_check_resume(self):
-        job, kept = self.job()
-        body, since = signed.check_resume(KEY, kept, job, {JOB: 1}, {JOB: 77})
+        job, kept = self.job(review_commit="c" * 40, pr_number=7)
+        p = {JOB: {"since": 77, "commit": "c" * 40, "pr": 7}}
+        body, since = signed.check_resume(KEY, kept, job, {JOB: 1}, p)
         self.assertEqual((body["task"], since), ("T", 77))
-        bad = [(dict(job, task="Other"), kept, {JOB: 1}, {JOB: 77}),
-               (job, kept, {}, {JOB: 77}),
+        bad = [(dict(job, task="Other"), kept, {JOB: 1}, p),
+               (job, kept, {}, p),
                (job, kept, {JOB: 1}, {}),
-               (dict(job, branch="agent/x-rsm001"), kept, {JOB: 1}, {JOB: 77}),
-               (dict(job, signed=dict(job["signed"], sig="0" * 64)), kept, {JOB: 1}, {JOB: 77}),
-               (job, dict(kept, iat=5), {JOB: 1}, {JOB: 77}),
-               (job, {"iat": 1000, "job": dict(kept["job"], task="Other")}, {JOB: 1}, {JOB: 77})]
+               (job, kept, {JOB: 1}, {JOB: 77}),
+               (dict(job, review_commit="d" * 40), kept, {JOB: 1}, p),
+               (dict(job, pr_number=8), kept, {JOB: 1}, p),
+               (dict(job, pr_number=None), kept, {JOB: 1}, p),
+               (dict(job, branch="agent/x-rsm001"), kept, {JOB: 1}, p),
+               (dict(job, signed=dict(job["signed"], sig="0" * 64)), kept, {JOB: 1}, p),
+               (job, dict(kept, iat=5), {JOB: 1}, p),
+               (job, {"iat": 1000, "job": dict(kept["job"], task="Other")}, {JOB: 1}, p)]
         for i, (j, k, checked, paused) in enumerate(bad):
             with self.subTest(i), self.assertRaises(Refused):
                 signed.check_resume(KEY, k, j, checked, paused)
-        cont, kept = self.job()
+        cont, kept = self.job(review_commit="c" * 40, pr_number=7)
         kept["job"]["continues"] = {"pr": 3}
         with self.assertRaises(Refused):
-            signed.check_resume(KEY, kept, dict(cont, continues={"pr": 3}), {JOB: 1}, {JOB: 77})
+            signed.check_resume(KEY, kept, dict(cont, continues={"pr": 3}), {JOB: 1}, p)
 
 
 class RaTurnPauseResumeTest(unittest.TestCase):
@@ -444,21 +484,21 @@ class RaTurnPauseResumeTest(unittest.TestCase):
         code, out, _ = self.ra_turn(["sign", "job"], job)
         self.assertEqual(code, 0)
         job["signed"] = json.loads(out)
-        code, _, err = self.ra_turn(["pause", "job"], {"job": JOB}, cgroup=self.rt.JOBS_CGROUP)
+        code, _, err = self.ra_turn(["pause", "job"], PAUSE, cgroup=self.rt.JOBS_CGROUP)
         self.assertEqual(code, 3)
         self.assertIn("never ran", err)
         code, _, _ = self.ra_turn(["check", "job"], job, cgroup=self.rt.JOBS_CGROUP)
         self.assertEqual(code, 0)
-        code, _, err = self.ra_turn(["pause", "job"], {"job": JOB})
+        code, _, err = self.ra_turn(["pause", "job"], PAUSE)
         self.assertEqual(code, 3)
         self.assertIn("only the dev-job runner", err)
-        code, out, _ = self.ra_turn(["pause", "job"], {"job": JOB}, cgroup=self.rt.JOBS_CGROUP)
+        code, out, _ = self.ra_turn(["pause", "job"], PAUSE, cgroup=self.rt.JOBS_CGROUP)
         self.assertEqual((code, json.loads(out)), (0, {"job": JOB, "since": self.now}))
-        code, _, err = self.ra_turn(["pause", "job"], {"job": JOB}, cgroup=self.rt.JOBS_CGROUP)
+        code, _, err = self.ra_turn(["pause", "job"], PAUSE, cgroup=self.rt.JOBS_CGROUP)
         self.assertEqual(code, 3)
         self.assertIn("pauses once", err)
         running = dict(job, status="running", branch=signed.job_branch(job), lease=["**"],
-                       decision={"state": "waiting"})
+                       decision={"state": "waiting"}, review_commit="c" * 40, pr_number=7)
         code, _, err = self.ra_turn(["resume", "job"], running, cgroup=self.rt.JOBS_CGROUP)
         self.assertEqual(code, 3)
         self.assertIn("only the dev-job worker", err)
@@ -467,6 +507,9 @@ class RaTurnPauseResumeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         answer = json.loads(out)
         self.assertEqual((answer["since"], answer["job"]["task"]), (self.now - 3600, "T"))
+        code, _, err = self.ra_turn(["resume", "job"], dict(running, pr_number=8), main_pid=4242)
+        self.assertEqual(code, 3)
+        self.assertIn("reviewed commit or PR", err)
         code, _, err = self.ra_turn(["resume", "job"], dict(running, task="Other"), main_pid=4242)
         self.assertEqual(code, 3)
         self.assertIn("task", err)
