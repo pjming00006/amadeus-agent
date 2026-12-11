@@ -6,10 +6,20 @@
 #   - AWS Session Manager plugin (pinned, checksum-verified; for make login/attach/shell) -> .venv/bin
 # Nothing is installed system-wide. Re-run any time; it's idempotent.
 #
+# --code-only (make dev-code): the Python packages only, enough for make validate-code. Downloads no Terraform,
+# AWS CLI or Session Manager plugin, and leaves any already in .venv/ as they are.
+#
 # Updating a pin: set the version, download each artifact (URLs in the install blocks below) and put its
 # `shasum -a 256` here. AWS publishes no checksum files for these, only signatures (.sig for the
 # Linux CLI zips, Apple's for the pkg), so check one of those once when you bump the version.
 set -euo pipefail
+
+code_only=0
+case "${1:-}" in
+  "") ;;
+  --code-only) code_only=1 ;;
+  *) echo "usage: $0 [--code-only]" >&2; exit 2 ;;
+esac
 
 AWSCLI_VERSION=2.43.0
 AWSCLI_SHA256_MAC=458855d5a11dd0fd0d431b5a290dbbac9433d09b71f75be704035978b4ae0c0b         # AWSCLIV2-<v>.pkg (arm64 + x86_64)
@@ -28,6 +38,16 @@ BIN=$VENV/bin
 python3 -m venv "$VENV"
 "$BIN/python" -m pip install --quiet --upgrade pip
 "$BIN/pip" install --quiet -r requirements-dev.txt
+
+if [ "$code_only" = 1 ]; then
+  echo
+  "$BIN/shellcheck" --version | sed -n 2p
+  "$BIN/ruff" --version
+  echo
+  echo "Python dev tools ready (no Terraform or AWS tools: make dev installs those). make targets use .venv automatically."
+  exit 0
+fi
+
 # AWS CLI v1 came from pip before v2; remove it so its bin/aws doesn't shadow (or later delete) v2's link.
 if "$BIN/pip" show --quiet awscli >/dev/null 2>&1; then
   echo "removing pip AWS CLI v1"

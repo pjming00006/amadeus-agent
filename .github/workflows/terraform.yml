@@ -1,0 +1,40 @@
+# Runs the Terraform checks (`make validate-terraform`: format, root modules, offline plan tests) on pushes to
+# main that change Terraform or the tooling it runs with, and on manual runs. validate.yml runs the code checks
+# without Terraform. The dev job runner and host pre-merge checks still run the full `make validate`.
+#
+# Rule: this workflow never gets AWS credentials (no secrets, no OIDC role), like validate.yml. The plan tests
+# are offline (mocked providers); `terraform init -backend=false` needs only the public registry.
+name: terraform
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - '.terraform-version'
+      - 'Makefile'
+      - 'scripts/dev-setup.sh'
+      - 'scripts/validate-step.sh'
+      - '.github/workflows/terraform.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  terraform:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dev tools (.venv)
+        run: make dev
+      - name: Validate Terraform
+        run: make validate-terraform
