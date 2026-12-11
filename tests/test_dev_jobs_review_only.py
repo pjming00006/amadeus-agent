@@ -100,6 +100,17 @@ class ReviewOnlyJobTest(MainMoves, GitJobTest):
         self.assertNotIn("Merge, then /deploy.", last)
         self.assertNotIn("is fixing", "\n".join(self.tg.texts()))
 
+    def test_approval_requires_receipts(self):
+        self.steps = [REVIEW_APPROVE.replace('"findings"', '"receipts": [], "findings"')] * 2
+        job = self.review_only()
+        self.assert_review_only(job, turns=2)
+        self.assertEqual(self.sessions, [None, "s1"])
+        self.assertEqual((job["status"], job["verdict"], job["unread_files"]), ("done", "needs attention", ["f.txt"]))
+        self.assertIn("round 1/1: ⚠️ Needs attention", self.gh.comments()[-1])
+        self.assertIn("Diff pieces read: 0 of 1", self.gh.comments()[-1])
+        self.assertIn("f.txt", dev_jobs.describe(job, verbose=True))
+        self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+
     def test_a_failed_check_goes_to_the_reviewer_without_a_fix_turn(self):
         self.sh(self.clone, "switch", "--quiet", "-c", "tmp", f"origin/{BRANCH}")
         (self.clone / "Makefile").write_text("validate:\n\t@echo check-output-here; exit 1\n")

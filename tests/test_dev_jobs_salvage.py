@@ -14,6 +14,7 @@ host/bin/agent-dev). Real git against a local bare "origin"; fake GitHub, Telegr
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,27 @@ from devjobs import dev_job_pr, dev_jobs, job_failures  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 
 TIMEOUT, LIMITED = "timeout", "limited"
+
+
+def review_pieces(checkout):
+    return sorted(checkout.parent.glob("review-*/piece-*.txt"))
+
+
+def read_piece(path):
+    patch, receipt = path.read_bytes().decode().rsplit("\nReceipt: ", 1)
+    return patch, receipt.strip()
+
+
+def add_receipts(reply, receipts):
+    """The fake reviewer normally returns receipts for the pieces it opened."""
+    def add(match):
+        verdict = json.loads(match[1])
+        if not isinstance(verdict, dict) or "verdict" not in verdict or "receipts" in verdict:
+            return match[0]
+        verdict["receipts"] = receipts
+        return "```json\n" + json.dumps(verdict) + "\n```"
+
+    return re.sub(r"```json\s*(\{.*?\})\s*```", add, reply, flags=re.S)
 
 
 class PatAuth:
@@ -88,7 +110,7 @@ class GitJobTest(unittest.TestCase):
         self.sh(self.clone, "add", "f.txt")
         self.sh(self.clone, "commit", "--quiet", "-m", "base")
         self.sh(self.clone, "push", "--quiet", "origin", "HEAD:main")
-        self.steps, self.calls, self.tg = [], [], FakeTelegram()
+        self.steps, self.calls, self.sessions, self.tg = [], [], [], FakeTelegram()
 
     def sh(self, cwd, *args, check=True):
         return subprocess.run(["git", *args], cwd=cwd, check=check, capture_output=True, text=True).stdout.strip()
@@ -135,6 +157,14 @@ class GitJobTest(unittest.TestCase):
                                        "limited": True}) + "\n", ""
                 # A dict step: the provider_chat line's fields (e.g. {"text", "texts"}, RA_REPLY_TEXTS).
                 fields = reply if isinstance(reply, dict) else {"text": reply}
+                if self.env["RA_READONLY"]:
+                    pieces = review_pieces(pathlib.Path(self.env["RA_WORKDIR"]))
+                    if pieces:
+                        receipts = [read_piece(path)[1] for path in pieces]
+                        fields = dict(fields)
+                        fields["text"] = add_receipts(fields["text"], receipts)
+                        if "texts" in fields:
+                            fields["texts"] = [add_receipts(text, receipts) for text in fields["texts"]]
                 return json.dumps({"session_id": f"s{len(test.calls)}", "error": None, **fields}) + "\n", ""
         return FakePopen
 
@@ -145,8 +175,11 @@ class GitJobTest(unittest.TestCase):
             dev_jobs.queue_job(job)
         fake = self.popen()
         # Only the agent turn is faked (accounts.start_chat); git runs for real.
-        with mock.patch.object(dev_jobs.accounts, "start_chat",
-                               lambda agent, account, session, extra, root: fake([], env=extra)):
+        def start_chat(agent, account, session, extra, root):
+            self.sessions.append(session)
+            return fake([], env=extra)
+
+        with mock.patch.object(dev_jobs.accounts, "start_chat", start_chat):
             dev_jobs.run_job(job, notice_sender(self.tg), None)
         self.gh = FakeGitHub.last
         return json.loads((self.tmp / f"jobs/{job['id']}.json").read_text())

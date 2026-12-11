@@ -315,6 +315,7 @@ host/lib/devjobs/dev_job_leases.py  manages file-scope leases for parallel jobs
 host/lib/devjobs/dev_job_pr.py      formats PR descriptions and parses review verdicts
 host/lib/devjobs/dev_job_recovery.py saves work from interrupted jobs and prepares continuations
 host/lib/devjobs/dev_job_review.py  runs review turns and collects verdicts
+host/lib/devjobs/dev_job_diff.py    writes numbered diff pieces and receipts for full reviews
 host/lib/devjobs/review_policy.py   selects review rules by path and grades structured findings
 host/lib/devjobs/dev_job_steps.py   publishes job changes and coordinates review
 host/lib/devjobs/dev_job_sync.py    checks the base branch and reconciles changes from it

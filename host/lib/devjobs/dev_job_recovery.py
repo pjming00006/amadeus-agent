@@ -203,14 +203,14 @@ def continued_comment(job, base, conflicts):
     return "\n".join(out)
 
 
-def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, rounds):
+def continued_review_prompt(job, branch, pr_number, summary, last_comment, rounds):
     """The first review prompt of a continued job: no dev round ran, so it says where the work came from."""
     where = f"branch `{branch}`" + (f" (PR #{pr_number})" if pr_number else "")
     subject = "PR" if pr_number else "branch"
     parts = [f"Task the change is for:\n{job['task']}",
              f"Review round 1 of {rounds}. This is a continued {subject}: {where} already has work from an earlier "
-             "job (which may have stopped mid-fix) or by hand. Review the whole change as it stands now "
-             f"(git diff {base_ref}...HEAD), including whether it does the whole task."]
+             "job (which may have stopped mid-fix) or by hand. Review the whole change as it stands now, "
+             "including whether it does the whole task."]
     if job.get("review_only"):
         parts.append("This is a review-only job: no dev agent fixes your findings. The PR's author reads your "
                      "review on the PR, pushes fixes and asks for another review. Write each finding so that "

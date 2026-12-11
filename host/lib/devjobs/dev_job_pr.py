@@ -96,6 +96,8 @@ def verdict_block(text):
         if verdict == "changes" and not findings:
             continue
         result = {"verdict": verdict, "summary": str(r.get("summary") or ""), "findings": findings}
+        if isinstance(receipts := r.get("receipts"), list):
+            result["receipts"] = [code for code in receipts if isinstance(code, str)]
         if findings:
             result["verdict"] = "changes" if blocking_findings(result) else "approve"
         return result
