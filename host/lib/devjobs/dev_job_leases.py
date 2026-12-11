@@ -265,9 +265,6 @@ def blocked(job, running, limit, mem_mb, min_mb):
     count = slots_in_use(running)
     if count >= limit:
         return "a job is running" if limit == 1 else f"{count} jobs running (limit {limit})"
-    # Let jobs whose owners chose continue claim first when their threads poll again.
-    if any(waiting_for_slot(other) for other in running):
-        return "a paused job is waiting for a free slot"
     for other in running:
         if same_pr(job, other) or (other.get("repo") == job.get("repo")
                                    and leases_overlap(lease_of(other), lease_of(job))):

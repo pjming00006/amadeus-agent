@@ -509,8 +509,8 @@ an agent, has to weigh completeness against scope.
   on its card. The job deadline pauses and the parallel slot becomes free. The job's lease still protects
   its files. Continuation and sync jobs never pause. `MAX_ROUNDS` is unchanged.
 - **Decision turn.** The worker spools `<epoch>-<id>.decide.json` for the bridge (`job_failures.report_decision`).
-  The bridge first tries to resume the conversation in the chat that queued the job. That chat must be
-  allowlisted, the owner must still be in it, and the conversation must have a resumable session.
+  The bridge first tries to resume the conversation in the chat that queued the job. The owner must be
+  on the sender allowlist and still in that chat, and the conversation must have a resumable session.
   If the attempt can't run there, the bridge uses the failed-job investigation route (dev chat and its usual
   fallbacks). The progress notice uses the usual dev route. The turn is recorded as read-only `jobfail` by
   root, so it can't run `agent-dev`. Prompt:
@@ -524,8 +524,9 @@ an agent, has to weigh completeness against scope.
   this job, after the pause began, each decision once (`dev-jobs-decisions.json`). Root writes "job decide done"
   to the activity log. An unsigned or refused file is ignored and the job keeps waiting.
   - continue: reclaim a parallel slot ahead of queued jobs, then run fix round 2 and review round 3.
-    The worker checks and claims under the same lock it uses for queued jobs. With all slots taken, the job
-    keeps its lease and shows `waiting for a free slot` (decision state `slot_wait`). Its job deadline stays
+    The queue gives a submitted continue priority while root checks it. The worker claims the slot under
+    the same lock it uses for queued jobs. With all slots taken, the job keeps its lease and shows
+    `waiting for a free slot` (decision state `slot_wait`). Its job deadline stays
     paused, and the 24 h decision timeout no longer applies. You can still cancel the job. A second
     `agent-dev decide` is refused.
   - accept: done with verdict `accepted` ("accepted with follow-ups"). The open findings go into one PR comment
@@ -536,8 +537,8 @@ an agent, has to weigh completeness against scope.
 - **Trace.** `dev_job.decision` (`pause`, `slot_wait` if needed, then `continue` / `accept` / `stop` /
   `timeout` with `waited_ms`;
   `refused` / `error` for a decision root didn't vouch for), `dev_job.decide` from the CLI (ok or a fixed
-  reason: `read_only`, `not_waiting`, `not_found`, `root_refused`, `root_unavailable`), root's
-  `turn.sign_decision` / `turn.check_decision`.
+  reason: `read_only`, `not_waiting`, `not_found`, `already_submitted`, `root_refused`, `root_unavailable`),
+  root's `turn.sign_decision` / `turn.check_decision`.
 - **Known limits (follow-ups).** A worker restart while a job waits fails it like any job mid-run (the wait
   lives in the worker thread); the worker's restart after a deploy waits for it too. Several jobs can wait at
   once. A decision after the timeout finds no waiting job and is refused.

@@ -168,6 +168,8 @@ def cmd_decide(a):
         if not leases.needs_decision(job):
             refuse("not_waiting", f"job {a.id} isn't waiting for a decision (it is {job.get('status')}); "
                    "agent-dev show it for its state", job)
+        if dj.decision_path(a.id).exists():
+            refuse("already_submitted", f"a decision for job {a.id} is already pending", job)
         return job
 
     if not dj.ID_RE.fullmatch(a.id or ""):
