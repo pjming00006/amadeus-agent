@@ -32,8 +32,7 @@ own deny rules (claude: --disallowedTools). Jobs don't hand work to other agents
 subagents (e.g. Claude's Agent tool) stay available.
 The PR description is the dev agent's final reply in a fixed format (## Why / What / Validation /
 Deployment, see lib/prompts/dev-job-rules.md); a reply without it is wrapped, never a reason to fail the job.
-It never merges, never pushes the default branch and never deploys: the owner
-merges the PR and runs /deploy.
+It never merges, never pushes the default branch and never deploys: the owner merges the PR and runs /deploy.
 
 Mergeable: lib/devjobs/dev_job_sync.py (sync turns against the fresh default branch, "needs attention"). Open agent/* PRs
 that start to conflict later are lib/devjobs/pr_sync.py's (GitHub webhook + bridge start), not the job's.
@@ -47,8 +46,7 @@ Failure (lib/devjobs/job_failures.py): a job that ends "failed" (an error, a sal
 worker restart mid-job) is spooled for one read-only investigation turn in the chat bridge; never cancelled
 or done jobs. job["origin"] (agent-dev) is the chat conversation that queued it, which the bridge resumes.
 
-Routing: a new job records its profile pin and ordered route. Once its first dev turn
-starts work, the dev and reviewer sessions use that resolved login.
+Routing: a new job records its profile pin and route; from its first dev turn, dev and reviewer use that login.
 
 Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
 """
