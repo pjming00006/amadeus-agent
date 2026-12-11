@@ -311,7 +311,9 @@ REVIEW_RULES_FILE = RA_ROOT / "lib/prompts/review-rules.md"
 PROMPT_FILES = {"sync": RA_ROOT / "lib/prompts/dev-job-sync.md", "check_fix": RA_ROOT / "lib/prompts/dev-job-check-fix.md",
                 "turn_check_fix": RA_ROOT / "lib/prompts/dev-job-turn-check-fix.md",
                 "review_merge": RA_ROOT / "lib/prompts/review-merge.md", "verdict": RA_ROOT / "lib/prompts/review-verdict.md",
-                "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md"}
+                "review_rules": REVIEW_RULES_FILE, "review_memory": RA_ROOT / "lib/prompts/review-memory.md",
+                "review_diff": RA_ROOT / "lib/prompts/review-diff.md",
+                "review_receipts": RA_ROOT / "lib/prompts/review-receipts.md"}
 
 
 def load_rules(path, **values):
@@ -706,11 +708,15 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
     except NeedsAttention as e:
         # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
         followups = runner.publish_followups()
+        coverage = {"unread_files": e.unread_files} if e.unread_files else {}
         finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(e),
-                   conflicts=e.files, followups=followups)
-        runner.tell("needs attention", ("Reason", str(e)), ("Conflicts", files_line(e.files) if e.files else None),
-                    ("Link", job.get("pr_url") or job.get("compare_url")), dev_job_cards.followups_line(job),
-                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️", terminal=True)
+                   conflicts=e.files, followups=followups, **coverage)
+        files = ("Unread files", files_line(e.unread_files)) if e.unread_files else (
+            "Conflicts", files_line(e.files) if e.files else None)
+        next_step = ("Run the review again." if e.unread_files
+                     else "Not ready to merge: the branch must merge cleanly first.")
+        runner.tell("needs attention", ("Reason", str(e)), files, ("Link", job.get("pr_url") or job.get("compare_url")),
+                    dev_job_cards.followups_line(job), e.details, next_step, emoji="⚠️", terminal=True)
     except Cancelled:
         finish_job(job, "cancelled", "ok", "cancelled")
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),

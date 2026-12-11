@@ -24,7 +24,7 @@ import support  # (sys.path, env scrub)
 support.stub_boto3()
 import cli_guard  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
-from devjobs import dev_job_sync, dev_job_routing  # noqa: E402
+from devjobs import dev_job_review, dev_job_sync, dev_job_routing  # noqa: E402
 from ra_common import agent_profiles  # noqa: E402
 
 ROOT = support.ROOT
@@ -61,6 +61,9 @@ class JobHarness(unittest.TestCase):
             self.addCleanup(p.stop)
         # No real git here: the branch always merges cleanly (lib/devjobs/dev_job_sync.py; real git in test_dev_jobs_sync).
         p = mock.patch.object(dev_job_sync, "merge_conflicts", lambda cwd, base_ref, head="HEAD": [])
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(dev_job_review, "write_review_diff", return_value=([], []))
         p.start()
         self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()
@@ -473,6 +476,9 @@ class ProviderGuardTest(unittest.TestCase):
         self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob,Bash")
         self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
         self.assertIn("--strict-mcp-config", args)
+        self.assertEqual(args[args.index("--allowedTools") + 1], "Read")
+        self.assertNotIn("--add-dir", args)
+        self.assertFalse(any(rule.startswith("Read") for rule in self.denied(args)))
         self.assertIn("Bash(git diff:*)", args)
         self.assertIn("Bash(codex *)", self.denied(args))
         self.assertEqual(args[args.index("--resume") + 1], "rev-1")
@@ -578,7 +584,7 @@ class RulesTextTest(unittest.TestCase):
         review = dev_jobs.load_rules(dev_jobs.REVIEW_RULES_FILE, branch="agent/x-abcdef", repo="o/r",
                                      base_ref="origin/main")
         self.assertIn("branch `agent/x-abcdef` of o/r", dev)
-        self.assertIn("git diff origin/main...HEAD", review)
+        self.assertIn("read the numbered diff pieces", review)
         self.assertIn('{"verdict": "approve" | "changes"', review)  # literal braces survive
         for text in (dev, review):
             self.assertNotRegex(text, r"\{[A-Z_]+\}")

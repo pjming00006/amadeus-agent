@@ -179,6 +179,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
                          ("Keep hold", "yes (its PR's lease is never auto-released)" if job.get("keep_hold") else None),
                          ("Mode", "review only (one review, no fixes or pushes)" if job.get("review_only") else None),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
+                         ("Unread files", ", ".join(job.get("unread_files") or [])),
                          ("Error", job.get("error"))):
         if value:
             text += f"\n{label}: {value}"

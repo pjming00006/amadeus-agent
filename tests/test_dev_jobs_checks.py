@@ -28,11 +28,11 @@ import support
 from support import ROOT
 
 support.stub_boto3()
-from devjobs import dev_job_pr  # noqa: E402
+from devjobs import dev_job_diff, dev_job_pr  # noqa: E402
 from devjobs import dev_job_sync  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, jsonl, provider_call  # noqa: E402
-from test_dev_jobs_salvage import LIMITED, TIMEOUT, GitJobTest  # noqa: E402
+from test_dev_jobs_salvage import LIMITED, TIMEOUT, GitJobTest, read_piece, review_pieces  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 from test_dev_jobs_sync import MainMoves, edit_f, merge_main, run  # noqa: E402
 
@@ -338,8 +338,8 @@ FOLLOWUP = {"severity": "followup", "file": "f.txt", "line": 1, "issue": "A late
 MINOR = {"severity": "minor", "issue": "Polish wording."}
 
 
-def review_reply(*findings, verdict="changes"):
-    return "```json\n" + json.dumps({"verdict": verdict, "findings": findings}) + "\n```"
+def review_reply(*findings, verdict="changes", **fields):
+    return "```json\n" + json.dumps({"verdict": verdict, "findings": findings, **fields}) + "\n```"
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -356,6 +356,108 @@ class VerdictTest(JobTest):
         self.assertIn("verdict approve (round 1), found in: final message", self.job_log())
         (e,) = trace_actions("dev_job.verdict")
         self.assertEqual((e["outcome"], e["meta"]["source"], e["meta"]["verdict"]), ("ok", "final", "approve"))
+        self.assertEqual((e["meta"]["pieces_read"], e["meta"]["pieces_total"]), (1, 1))
+        self.assertIn("Diff pieces read: 1 of 1", self.gh.comments()[-1])
+
+    def test_large_diff_is_complete_and_readable_outside_the_checkout(self):
+        def inspect(checkout):
+            pieces = review_pieces(checkout)
+            self.assertGreaterEqual(len(pieces), 4)
+            self.assertEqual(self.sh(checkout, "status", "--porcelain"), "")
+            for piece in pieces:
+                self.assertEqual(piece.parent.parent, checkout.parent)
+                self.assertIn(f"{piece} (f.txt)", self.calls[-1][0])
+                self.assertLessEqual(len(piece.read_bytes().decode()), dev_job_diff.MAX_PIECE_CHARS)
+            expected = subprocess.check_output(
+                ["git", "diff", "origin/main...HEAD", "--", "f.txt"], cwd=checkout).decode()
+            patches, receipts = zip(*(read_piece(piece) for piece in pieces), strict=True)
+            self.assertEqual("".join(patches), expected)
+            self.assertTrue(all(patch.endswith("\n") for patch in patches))
+            self.assertEqual(len(set(receipts)), len(pieces))
+
+        content = "".join(f"{index:04} {'x' * 92}é  \r\n" for index in range(600))
+        self.steps = [[edit_f(content, "large patch"), PR_BODY.format(what="large")], [inspect, REVIEW_APPROVE]]
+        self.assertEqual(self.run_job()["verdict"], "approve")
+        self.assertFalse(list(self.runner.review_dir.parent.glob("review-*")))
+
+    def test_receipt_reask_can_complete_an_approval(self):
+        self.steps = [self.dev(), review_reply(verdict="approve", receipts=["unrelated"]), REVIEW_APPROVE]
+        job = self.run_job()
+        self.assertEqual(job["verdict"], "approve")
+        self.assertEqual(self.sessions, [None, None, "s2"])
+        self.assertIn("piece-001.txt (f.txt)", self.calls[-1][0])
+        self.assertIn("Diff pieces read: 1 of 1", self.gh.comments()[-1])
+        self.assertEqual(trace_actions("dev_job.verdict")[0]["meta"]["source"], "reask")
+
+    def test_a_line_longer_than_a_piece_is_preserved(self):
+        def inspect(checkout):
+            pieces = review_pieces(checkout)
+            self.assertTrue(any(len(piece.read_bytes().decode()) == dev_job_diff.MAX_PIECE_CHARS for piece in pieces))
+            expected = subprocess.check_output(["git", "diff", "origin/main...HEAD"], cwd=checkout).decode()
+            self.assertEqual("".join(read_piece(piece)[0] for piece in pieces), expected)
+
+        self.steps = [[edit_f("a" * 21_000, "one long line"), PR_BODY.format(what="long line")],
+                      [inspect, REVIEW_APPROVE]]
+        self.assertEqual(self.run_job()["verdict"], "approve")
+
+    def test_unread_approval_needs_attention_with_file_names(self):
+        self.steps = [self.dev(), review_reply(verdict="approve", receipts=[]), "Could not open it."]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"], job["unread_files"]), ("done", "needs attention", ["f.txt"]))
+        self.assertEqual(self.roles(), ["dev", "review", "review"])
+        self.assertIn("Unread files\n- f.txt", self.gh.comments()[-1])
+        self.assertIn("Unread files: 1 file: f.txt", self.tg.texts()[-1])
+        self.assertNotIn("Approve", self.gh.comments()[-1])
+        (e,) = trace_actions("dev_job.verdict")
+        self.assertEqual((e["outcome"], e["reason"]), ("error", "missing_receipts"))
+        self.assertEqual((e["meta"]["pieces_read"], e["meta"]["pieces_total"]), (0, 1))
+        self.assertNotIn("f.txt", json.dumps(e))
+
+    def test_unread_changes_go_to_fix_and_next_round_covers_only_new_changes(self):
+        first = []
+
+        def inspect_first(checkout):
+            first.append(read_piece(review_pieces(checkout)[0])[1])
+
+        def inspect_second(checkout):
+            (piece,) = review_pieces(checkout)
+            patch, receipt = read_piece(piece)
+            self.assertNotIn(receipt, first)
+            self.assertIn("+add the fix", patch)
+            self.assertNotIn("f.txt", patch)
+
+        changes = review_reply({"severity": "major", "issue": "Fix this."}, receipts=[])
+        self.steps = [self.dev(), [inspect_first, changes], changes,
+                      [self.commit("add the fix"), PR_BODY.format(what="fixed")], [inspect_second, REVIEW_APPROVE]]
+        job = self.run_job()
+        self.assertEqual((job["status"], job["verdict"], job["round"]), ("done", "approve", 2), job.get("error"))
+        self.assertEqual(self.roles(), ["dev", "review", "review", "dev", "review"])
+        self.assertEqual(self.sessions, [None, None, "s2", None, "s3"])
+        first_review = next(comment for comment in self.gh.comments() if "round 1/3" in comment)
+        self.assertIn("Changes requested", first_review)
+        self.assertIn("Unread files\n- f.txt", first_review)
+        self.assertIn("Diff pieces read: 0 of 1", first_review)
+
+    def test_fixtures_locks_and_binaries_are_listed_with_size_and_need_no_receipt(self):
+        def add_samples(checkout):
+            (checkout / "tests/fixtures").mkdir(parents=True)
+            for path, contents in (("tests/fixtures/record.json", b"{}\n"), ("package-lock.json", b"{}\n"),
+                                   ("data.bin", b"\0data")):
+                (checkout / path).write_bytes(contents)
+            self.sh(checkout, "add", ".")
+            self.sh(checkout, "commit", "-m", "record test data")
+
+        def inspect(checkout):
+            self.assertFalse(review_pieces(checkout))
+            prompt = self.calls[-1][0]
+            for label in ("tests/fixtures/record.json (fixture, 3 bytes)", "package-lock.json (lock file, 3 bytes)",
+                          "data.bin (binary, 5 bytes)"):
+                self.assertIn(label, prompt)
+
+        self.steps = [[add_samples, PR_BODY.format(what="samples")], [inspect, review_reply(verdict="approve")]]
+        self.assertEqual(self.run_job()["verdict"], "approve")
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertIn("Diff pieces read: 0 of 0", self.gh.comments()[-1])
 
     def test_advisory_findings_approve_and_append_followups(self):
         self.steps = [self.dev(), review_reply(FOLLOWUP, MINOR)]
@@ -381,7 +483,7 @@ class VerdictTest(JobTest):
         self.assertIn("Loop count is off.", fix)
         self.assertNotIn(FOLLOWUP["issue"], fix)
         self.assertNotIn(MINOR["issue"], fix)
-        self.assertIn("Check the previous fixes and changed code with `git diff ", self.calls[3][0])
+        self.assertIn("Check the previous fixes and code changed since commit", self.calls[3][0])
         self.assertIn("## Follow-ups", self.gh.bodies()[-1][1])
 
     def test_fix_turn_usage_limit_publishes_followups_on_the_reviewed_head(self):

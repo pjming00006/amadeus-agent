@@ -16,21 +16,22 @@ class JobError(Exception):
         self.reason = reason
 
 
-def git(cwd, *args, check=True):
-    """git in cwd; writes to a clone's shared .git (dev_job_leases.LOCKED_GIT) under the repo's lock."""
+def git(cwd, *args, check=True, raw=False):
+    """Run git in cwd, locking shared .git writes. raw=True preserves stdout as bytes."""
     if leases.needs_git_lock(args):
         try:
             with leases.git_lock(leases.repo_name(str(cwd))):
                 if args[0] in ("fetch", "push") and vault_git_disabled(cwd, push=args[0] == "push"):
                     raise JobError("The personal knowledge vault is disabled on this install")
-                p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+                p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=not raw, timeout=300)
         except TimeoutError as e:
             raise JobError(f"git {args[0]}: {e}") from None
     else:
-        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=not raw, timeout=300)
     if check and p.returncode != 0:
-        raise JobError(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()[-400:]}")
-    return p.stdout.strip()
+        error = (p.stderr or p.stdout).strip()[-400:]
+        raise JobError(f"git {' '.join(args)}: {error.decode(errors='replace') if raw else error}")
+    return p.stdout if raw else p.stdout.strip()
 
 
 def github_repo_from_url(url):
