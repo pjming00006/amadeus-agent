@@ -92,6 +92,30 @@ class SameAsBeforeTest(unittest.TestCase):
             with self.subTest(case["name"]):
                 self.assertEqual(run(case["tap"], **case.get("state", {})), case["main"])
 
+    def test_malformed_sync_taps_are_recorded_as_refused_syncs(self):
+        for data in ("chat:sync:ab12cd34:", "chat:sync:ab12cd34:12:", "chat:syncignore:ab12cd34:"):
+            with self.subTest(data=data):
+                label = "Ignore" if data.startswith("chat:syncignore:") else "Sync #12"
+                tap = {
+                    "id": "cb", "data": data, "from": {"id": 42},
+                    "message": {
+                        "message_id": 77, "date": 1765400000, "chat": {"id": 42, "type": "private"},
+                        "text": "⚠️ PR conflicts with main\n#12 · Fix the bill card",
+                        "reply_markup": support.approval_markup(data, label),
+                    },
+                }
+                result = run(tap)
+                log = result["log"]
+                self.assertEqual(result["answer"]["statusCode"], 200)
+                self.assertEqual([entry[1:] for entry in log if entry[0] == "bot"], [
+                    ["answerCallbackQuery", {"callback_query_id": "cb", "text": "Not allowed."}],
+                ])
+                event, = [entry[1] for entry in log if entry[0] == "activity"]
+                self.assertEqual((event["source"], event["action"], event["outcome"]), ("job", "sync", "refused"))
+                self.assertEqual([json.loads(entry[2]) for entry in log if entry[0] == "sqs"], [
+                    {"activity_event": event},
+                ])
+
     def test_the_cases_cover_each_prefix_both_ways(self):
         """Each prefix has taps that reach the host and taps that are refused, so the comparison can't pass by
         both sides doing nothing."""

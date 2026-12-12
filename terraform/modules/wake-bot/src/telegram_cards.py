@@ -186,7 +186,7 @@ def parse(cq, headers=None):
     kind, action, request_id, token = (m[1], m[2], m[3] or "", m[4] or "") if m else (data.split(":", 1)[0], "", "", "")
     text = msg.get("text") if isinstance(msg.get("text"), str) else None
     date = msg.get("date")
-    return Tap(kind=kind, action=action, request_id=request_id, token=token,
+    return Tap(kind=kind, action=action, request_id=request_id, token=token, data=data,
                actor=str((cq.get("from") or {}).get("id", "")), destination="" if chat is None else str(chat),
                message=msg.get("message_id"), text=text, shown_at=date if type(date) is int else None,
                labels=tuple(tapped_labels(msg, data)), markup=markup(text, msg.get("entities") or []),
