@@ -29,6 +29,7 @@ import time
 from typing import TYPE_CHECKING
 
 import host_config  # same directory
+from chat import chat_kind
 from tracing import tracing
 
 if TYPE_CHECKING:
@@ -44,10 +45,6 @@ _client = []  # the bridge's Telegram group client (set_client); none: no lookup
 
 def set_client(groups: "TelegramGroups | None"):
     _client[:] = [groups] if groups else []
-
-
-def is_private(chat_id):
-    return str(chat_id or "").isdigit()
 
 
 def _load():
@@ -67,7 +64,7 @@ def clean(title):
 def title_of(chat_id, now=None, groups: "TelegramGroups | None" = None):
     """A group's title (cached, refreshed after TTL), else None. Notes the chat as seen. Never raises."""
     cid = str(chat_id or "")
-    if not cid or is_private(cid):
+    if not cid or chat_kind.is_private(cid):
         return None
     now = int(now or time.time())
     groups = groups or (_client[0] if _client else None)
@@ -103,15 +100,10 @@ def _save(data):
         host_config.log(f"couldn't write {STATE}: {e!r}")
 
 
-def _group_id(value):
-    v = str(value or "")
-    return v if v.startswith("-") and v[1:].isdigit() else None
-
-
 def _mark(data, old, new, now, entry=None):
     """data[old] (or entry, the old one's dict being built) migrated to new: "migrated_to" on it, the title on new.
     -> True when that's news (one trace action)."""
-    old, new = _group_id(old), _group_id(new)
+    old, new = chat_kind.group_id(old), chat_kind.group_id(new)
     if not old or not new or old == new:
         return False
     entry = entry if entry is not None else (data.get(old) if isinstance(data.get(old), dict) else {})
@@ -147,7 +139,7 @@ def record_migration(old, new, now=None):
 def migrations():
     """{old group id: new supergroup id} for every recorded migration."""
     return {k: str(v["migrated_to"]) for k, v in _load().items()
-            if isinstance(v, dict) and _group_id(k) and _group_id(v.get("migrated_to"))}
+            if isinstance(v, dict) and chat_kind.group_id(k) and chat_kind.group_id(v.get("migrated_to"))}
 
 
 def cached_title(chat_id):
@@ -167,7 +159,7 @@ def label(chat_id, now=None, groups=None):
     cid = str(chat_id or "")
     if not cid:
         return ""
-    if is_private(cid):
+    if chat_kind.is_private(cid):
         return "private"
     title = title_of(cid, now, groups)
     return prompt_group(title) if title else f"group {cid}"
@@ -181,5 +173,5 @@ def context_line(chat_id, now=None, groups=None, end=""):
 
 def known():
     """Group ids the bridge has seen a turn in (most recent first); a migrated group by its new id only."""
-    data = {k: v for k, v in _load().items() if isinstance(v, dict) and _group_id(k) and not v.get("migrated_to")}
+    data = {k: v for k, v in _load().items() if isinstance(v, dict) and chat_kind.group_id(k) and not v.get("migrated_to")}
     return sorted(data, key=lambda k: -int(data[k].get("seen") or 0))

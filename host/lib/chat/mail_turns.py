@@ -41,7 +41,7 @@ from chat import chat_selection
 import named_profiles
 import route_dispatch
 from tracing import tracing
-from chat import chat_delivery, conversations, dev_chat, unattended_turn
+from chat import chat_delivery, chat_kind, conversations, dev_chat, unattended_turn
 from chat.chat_reply import model_refusal
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
@@ -83,7 +83,7 @@ def group():
         value = str(json.loads(CHAT.read_text())["chat_id"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return value if re.fullmatch(r"-[0-9]+", value) else None
+    return chat_kind.saved_group_id(value)
 
 
 def private_group(notices: "TelegramNotices", chat, owner):
@@ -132,7 +132,7 @@ def command(notices, owner, chat, text, order=None):
         gen = _start_change(order)
         if gen is None:
             return _superseded(trace_id, "mailchat.set")
-        if not str(chat).startswith("-") or not private_group(notices, chat, owner):
+        if not chat_kind.is_group(chat) or not private_group(notices, chat, owner):
             tracing.write_action("bridge", "mailchat.set", "refused", "not_private_group", trace_id=trace_id)
             return notice("❌ Mail chat not set", "Use /mailchat here in a group with just you and the bot.")
         with ROUTING_LOCK:
@@ -242,7 +242,7 @@ def resume_problem(notices: "TelegramNotices", state, lock, owner, resume, agent
     its chat must be the owner's private chat or a group the owner is still in, and the conversation must still
     be there with a session on the same agent and account. -> (reason, conversation)."""
     chat = str(resume.get("chat"))
-    if not chat.startswith("-"):
+    if not chat_kind.is_group(chat):
         if chat != str(owner):
             return "not_owner_chat", None
     elif dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False, cached=False) is not True:
@@ -558,7 +558,7 @@ def resume(tb, notices, agents, msg, state, lock):
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(notices, owner, peer["fallback"], "not_run", what, trace["trace_id"])
     tracing.write_action("bridge", "peer.resume", "ok", None, trace_id=trace["trace_id"],
-                         rule=peer["name"], private=not chat_id.startswith("-"))
+                         rule=peer["name"], private=not chat_kind.is_group_text(chat_id))
     if tb.no_update(reply):
         return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, notices, chat_id, f"{RESUME_LABEL} · {peer['name']}", None, agent, reply, account,

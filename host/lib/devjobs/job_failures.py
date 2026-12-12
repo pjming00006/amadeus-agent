@@ -60,6 +60,7 @@ from devjobs import dev_job_cards, dev_job_decision
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
+from chat import chat_kind
 from chat import conversations
 from chat import dev_chat
 from chat.owner_notice import CommandButton, Origin
@@ -238,7 +239,7 @@ def route_of(bridge, job):
     cid = str(job.get("chat_id") or "")
     default = cid if cid in bridge.allowed else bridge.owner
     chat, fallback = bridge.notices.dev_route(default, bridge.owner)
-    if not fallback and cid.startswith("-") and str(chat) == str(bridge.owner):
+    if not fallback and chat_kind.is_group(cid) and str(chat) == str(bridge.owner):
         fallback = chat_delivery.Fallback(cid, "check_failed")
     return chat, fallback
 
@@ -250,8 +251,8 @@ def chat_of(bridge, job):
 def can_use_origin(notices, chat, owner, allowed, *, cached=True):
     """Apply the bridge's sender allowlist and check the owner's group membership."""
     return str(owner) in allowed and (chat == str(owner) or (
-        chat.startswith("-") and dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False,
-                                                  cached=cached) is True))
+        chat_kind.is_group_text(chat) and dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False,
+                                                            cached=cached) is True))
 
 
 def tick(bridge, now=None):
