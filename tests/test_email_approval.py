@@ -1488,6 +1488,42 @@ class EndToEndTest(EmailBase):
                                  ["bridge.approval_relay", "bridge.approval_notice"])
         self.assertEqual(len(self.google.sent()), 1)
 
+    def test_quota_refusal_updates_the_draft_card_and_allows_retry(self):
+        self.wire_lambda()
+        did, digest, _ = self.propose(body="Private draft body")
+        _, shown = self.tg[-1]
+        data = f"email:s:{did}:{digest}"
+        bridge_tg = support.FakeTelegram(ids=True)
+        notices = notice_sender(bridge_tg)
+
+        def run(argv, input, env, **kwargs):
+            code, out, err = self.main("--approval", stdin=input)
+            return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
+
+        self.tap(data, shown["text"], markup=shown["reply_markup"])
+        ra.write_private(ra.path("email-external-sent.json"), json.dumps([time.time()]))
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
+            email_relay.run_email_approval(notices, self.queued[-1], run)
+        edited, = bridge_tg.text_edits
+        self.assertEqual(edited["message_id"], self.queued[-1]["message_id"])
+        self.assertTrue(edited["text"].startswith(shown["text"] + "\n"))
+        self.assertIn("1 emails to people off the allowlist per 24 hours", edited["text"])
+        self.assertIn("Next slot after ", edited["text"])
+        self.assertFalse(bridge_tg.sent)
+        self.assertNotIn("Private draft body", json.dumps(self.queued))
+        self.assertEqual(len(ra.pending_drafts()), 1)
+        self.assertEqual(len(self.google.sent()), 0)
+        markup = {"inline_keyboard": [[{"text": label, "callback_data": cb} for label, cb in row]
+                                      for row in edited["buttons"]]}
+        self.assertEqual(markup, shown["reply_markup"])
+        self.tap(data, edited["text"].replace("Private draft body", "Changed draft body"), markup=markup)
+        email_relay.run_email_approval(notices, self.queued[-1], run)
+        self.assertEqual(len(self.google.sent()), 0)
+        self.tap(data, edited["text"], markup=markup)
+        email_relay.run_email_approval(notices, self.queued[-1], run)
+        self.assertEqual(len(self.google.sent()), 1)
+        self.assertEqual(len(bridge_tg.button_edits), 1)
+
     def test_propose_tap_approve(self):
         self.wire_lambda()
         did, dh, _ = self.propose()

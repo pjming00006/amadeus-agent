@@ -62,7 +62,7 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
     trace_id = None
     request_id = None
     env = {}
-    reply_to = None
+    quota_result = None
     if key in TRACED_APPROVALS:
         trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         candidate = token.get("id") if isinstance(token, dict) else None
@@ -100,7 +100,7 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
             record("bridge.approval_notice", "ok", via="root")
             return
         if result.get("quota_refusal"):
-            reply_to = body.get("message_id")
+            quota_result = result
         structured = result.get("notice")
         if structured:
             text = notice(structured["title"], *(tuple(line) if isinstance(line, list) else line
@@ -116,8 +116,21 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
         text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
         try:
-            options = {"reply_to": reply_to} if reply_to else {}
-            ids = notices.send_text(owner_notice.Origin(chat_id), text, **options).ids
+            origin = owner_notice.Origin(chat_id)
+            message_id = body.get("message_id")
+            if quota_result and message_id and body.get("card_buttons") and quota_result.get("preview"):
+                footer = quota_result["quota_footer"]
+                card = "\n".join(filter(None, (quota_result["preview"], body.get("routing_footer"), footer)))
+                try:
+                    edited = body.get("retry_footer") == footer or notices.edit_text(
+                        origin, message_id, card, buttons=body["card_buttons"])
+                except Exception:  # noqa: BLE001 (reply if the card is no longer editable)
+                    edited = False
+                if edited:
+                    record("bridge.approval_notice", "ok", via="bridge")
+                    return
+            options = {"reply_to": message_id} if quota_result and message_id else {}
+            ids = notices.send_text(origin, text, **options).ids
         except Exception:
             record("bridge.approval_notice", "error", "send_failed", via="bridge")
             raise

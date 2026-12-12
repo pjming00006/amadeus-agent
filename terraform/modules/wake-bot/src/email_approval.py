@@ -92,7 +92,7 @@ import owner_decision
 from activity_event import valid_trace_id
 from chat.chat_delivery import REASONS, note as delivery_note, with_note
 from peer_keyboard import FALLBACK_PREFIX, OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
-from ra_common import user_settings
+from ra_common import EMAIL_QUOTA_FOOTER, user_settings
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
@@ -244,11 +244,15 @@ def handle_notice(req, kind="email"):
     return {"ok": result.ok}
 
 
-def queue_signed(tap, queue, token, toast, *, kind=None, trace_id=None, keep=False):
+def queue_signed(tap, queue, token, toast, *, kind=None, trace_id=None, keep=False, retry_footer=None, routing_footer=None):
     """Queue a signed token for the host like a chat message (waking it) under body key queue
     (email_approval, drive_approval, ...), acknowledge the tap and remove the card's buttons:
     unless root may allow another tap (keep=True)."""
-    body = cards.bridge_body(tap, **{queue: token})
+    body = cards.bridge_body(tap, copy_buttons=kind == "email", **{queue: token})
+    if retry_footer:
+        body["retry_footer"] = retry_footer
+    if routing_footer:
+        body["routing_footer"] = routing_footer
     if keep:
         body["keep_approval"] = True
     if trace_id:
@@ -313,6 +317,11 @@ def handle_callback(tap, kind="email"):
         record("failed", "approvals aren't set up")
         return cards.ack(tap, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
     record("discarded" if action == "discard" else "approved")
+    retry_footer = routing_footer = None
+    if kind == "email":
+        preview, _, footer = text.rpartition("\n")
+        if preview and footer.startswith(EMAIL_QUOTA_FOOTER):
+            retry_footer, text = footer, preview
     if tap.private:
         preview, _, footer = text.rpartition("\n")
         if kind == "peer":
@@ -320,7 +329,7 @@ def handle_callback(tap, kind="email"):
         else:
             recognized = any(footer == delivery_note(("approval", kind), reason) for reason in REASONS)
         if preview and recognized:
-            text = preview  # Root compares the signed hash with its complete original preview.
+            routing_footer, text = footer, preview  # Root still compares the entire original preview.
     token = {"v": 1, "id": rid, "h": tap.token, "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
     token["sig"] = owner_decision.sign(kind, key, token)
@@ -328,7 +337,8 @@ def handle_callback(tap, kind="email"):
     # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
     keep = kind in ("peer", "email")
     toast = "Checking the draft…" if kind == "email" and action != "discard" else k["results"][action]
-    return queue_signed(tap, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep)
+    return queue_signed(tap, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep,
+                        retry_footer=retry_footer, routing_footer=routing_footer if kind == "email" else None)
 
 
 def handle_peer_callback(tap):

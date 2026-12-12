@@ -139,7 +139,10 @@ class TasksTest(unittest.TestCase):
         for expr, want in cases.items():
             self.assertEqual(tasks.next_run_text(expr), want, expr)
         self.assertEqual(tasks.next_run_text("rate(6 hours)"), "6 hours after it's switched on, then every 6 hours")
-        self.assertIsNone(tasks.next_run_text("cron(0 9 L * ? *)"))  # unusual syntax: just not shown
+        self.assertIn("Nov 30 09:00 PST", tasks.next_run_text("cron(0 9 L * ? *)"))
+        self.assertIn("Nov 30 09:00 PST", tasks.next_run_text("cron(0 9 30W * ? *)"))
+        self.assertIn("Nov 27 09:00 PST", tasks.next_run_text("cron(0 9 ? * FRIL *)"))
+        self.assertIn("Dec 4 09:00 PST", tasks.next_run_text("cron(0 9 ? * FRI#1 *)"))
 
     def test_next_run_respects_until(self):
         end = tasks.end_of_day_utc("2026-11-24")  # until today, after today's 09:00 has passed

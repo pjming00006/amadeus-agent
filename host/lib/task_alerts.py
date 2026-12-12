@@ -133,6 +133,22 @@ class EmailQuotaReached(RuntimeError):
     """The outgoing mail tool refused before sending."""
 
 
+def email_limit_notice(notices, title, reason, action, trace_id, *, source):
+    """Tell the configured owner that a background email was refused."""
+    from chat import owner_notice
+    from chat.telegram_format import notice
+
+    if not notices:
+        tracing.write_action(source, action, "refused", "no_notice_channel", trace_id)
+        return
+    try:
+        sent = notices.send_text(owner_notice.Private(None), notice(title, ("Reason", reason)), trace_id=trace_id)
+    except Exception:  # noqa: BLE001 (sending the notice must not break the task or timer)
+        sent = None
+    tracing.write_action(source, action, "ok" if sent and sent.ids else "error",
+                         None if sent and sent.ids else "send_failed", trace_id)
+
+
 def send_email(subject, body, runner=subprocess.run, *, trace_id=None, html=False):
     """Send one email to the owner through ra-email. Raises when it fails."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -286,9 +302,6 @@ class Run:
     def limit_notice(self, reason, now, trace_id):
         if not self.notices:
             return
-        from chat import owner_notice
-        from chat.telegram_format import notice
-
         with LOCK:
             state = load(ALERTS)
             last = parse_ts(state.get("limit_notice"))
@@ -296,10 +309,8 @@ class Run:
                 return
             state["limit_notice"] = stamp(now)
             host_config.write_json(ALERTS, state, indent=1)
-        sent = self.notices.send_text(owner_notice.Private(None),
-                                      notice("⏳ Task emails paused", ("Reason", reason)), trace_id=trace_id)
-        tracing.write_action("bridge", "owner_notice.task_failure_email", "ok" if sent.ids else "error",
-                             None if sent.ids else "send_failed", trace_id)
+        email_limit_notice(self.notices, "⏳ Task emails paused", reason, "owner_notice.task_failure_email", trace_id,
+                           source="bridge")
 
     def info(self):
         """The task's schedule info: `agent-tasks list` (also refreshes the registry), else the registry."""

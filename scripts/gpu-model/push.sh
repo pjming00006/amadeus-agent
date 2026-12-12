@@ -46,18 +46,13 @@ case "$cmd" in
          base64 -d bundle.b64 >bundle.tgz && rm -rf src.new && mkdir src.new && tar -xzf bundle.tgz -C src.new --no-same-owner
          rm -rf /opt/gpu-model/src && mv src.new/gpu-model /opt/gpu-model/src && cd / && rm -rf /opt/gpu-model/upload
          install -d -m 0755 /etc/gpu-model
-         printf '%s\n' '{\"region\":\"$region\",\"parameter\":\"/$project/gpu-model/runtime-cap\"}' >/etc/gpu-model/runtime-settings.json
-         systemctl reset-failed gpu-model-setup 2>/dev/null || true
-         systemd-run --unit gpu-model-setup --description 'GPU model setup' /opt/gpu-model/src/setup.sh
-         echo 'Setup started (downloads ~18 GB of weights). Check: push.sh $id status'"
-    local_cap=$(run 'cd /opt/gpu-model/src && python3 -c "import gpu_settings as g; from pathlib import Path; p=g.ETC / \"settings.local.env\"; s=g.load((p,)); print(s.get(\"DAILY_CAP_HOURS\", \"default\"))"')
-    local_cap=$(printf '%s' "$local_cap" | tr -d '[:space:]')
-    if [[ "$local_cap" != default && ! "$local_cap" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-      echo 'GPU runtime override must be a non-negative number.' >&2
-      exit 1
-    fi
+         printf '%s\n' '{\"region\":\"$region\",\"parameter\":\"/$project/gpu-model/runtime-cap\"}' >/etc/gpu-model/runtime-settings.json"
+    local_cap=$(run 'cd /opt/gpu-model/src && python3 -c "import gpu_settings as g; print(g.runtime_install_cap())"')
     "$aws" ssm put-parameter --name "/$project/gpu-model/runtime-default" --type String \
       --value "$local_cap" --overwrite --region "$region" >/dev/null
+    run "systemctl reset-failed gpu-model-setup 2>/dev/null || true
+         systemd-run --unit gpu-model-setup --description 'GPU model setup' /opt/gpu-model/src/setup.sh &&
+         echo 'Setup started (downloads ~18 GB of weights). Check: push.sh $id status'"
     ;;
   status)
     run 'for u in gpu-model-setup gpu-model-benchmark gpu-model-vllm nginx gpu-model-idle.timer; do

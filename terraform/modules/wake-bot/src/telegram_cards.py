@@ -220,8 +220,21 @@ def clear(tap):
                           reply_markup={"inline_keyboard": []})
 
 
-def bridge_body(tap, *, about_card=True, **extra_fields):
+def bridge_body(tap, *, about_card=True, copy_buttons=False, **extra_fields):
     _, msg, chat = _query(tap)
     if not about_card:
         return {"chat_id": chat, "user_id": tap.actor, "text": "", **extra_fields}
+    if copy_buttons:
+        rows = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
+        buttons = []
+        for row in rows:
+            pairs = []
+            for button in row:
+                data = button.get("callback_data", "")
+                match = DATA.fullmatch(data)
+                if match and (match[1], match[3], match[4]) == (tap.kind, tap.request_id, tap.token):
+                    pairs.append((button["text"], data))
+            if pairs:
+                buttons.append(pairs)
+        extra_fields["card_buttons"] = buttons
     return h.chat_body(chat, tap.actor, msg, "", **extra_fields)

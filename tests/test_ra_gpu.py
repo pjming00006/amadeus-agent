@@ -110,21 +110,28 @@ class LambdaTest(unittest.TestCase):
         r = gpu.handle_request(signed.sign_gpu(KEY, "start", None, now), now)  # pending now: nothing to do
         self.assertEqual((r["ok"], r["changed"], len(self.ec2.calls)), (True, False, 1))
 
-    def test_start_checks_runtime_and_passes_the_admitted_cap_to_the_box(self):
+    def test_start_checks_runtime_and_passes_the_admitted_install_cap_to_the_box(self):
         now = int(time.time())
-        with (mock.patch.dict(os.environ, {"GPU_RUNTIME_PARAMETER": "/test/gpu-model/runtime-cap"}),
-              mock.patch.object(gpu.settings_runtime, "values", return_value=(1.5,)),
-              mock.patch.object(gpu.h, "ssm") as ssm):
-            blocked = gpu.handle_request(signed.sign_gpu(KEY, "start", None, now, runtime=1.5), now)
-            self.assertFalse(blocked["ok"])
-            self.assertIn("1.5 h limit", blocked["error"])
-            ssm.put_parameter.assert_not_called()
-            self.assertEqual(self.ec2.calls, [])
-            started = gpu.handle_request(signed.sign_gpu(KEY, "start", None, now, runtime=1.25), now)
-            self.assertTrue(started["changed"])
-            self.assertEqual(json.loads(ssm.put_parameter.call_args.kwargs["Value"])["hours"], 1.5)
-            gpu.handle_request(signed.sign_gpu(KEY, "start", None, now, runtime=1.5), now)
-            ssm.put_parameter.assert_called_once()
+        for cap in (0.5, 0.0):
+            self.ec2.state = "stopped"
+            self.ec2.calls.clear()
+            with (self.subTest(cap=cap), mock.patch.dict(os.environ, {
+                    "GPU_RUNTIME_PARAMETER": "/test/gpu-model/runtime-cap",
+                    "GPU_RUNTIME_DEFAULT_PARAMETER": "/test/gpu-model/runtime-default"}),
+                  mock.patch.object(gpu.h, "ssm") as ssm):
+                ssm.get_parameter.return_value = {"Parameter": {"Value": str(cap)}}
+                if cap:
+                    blocked = gpu.handle_request(signed.sign_gpu(KEY, "start", None, now, runtime=cap), now)
+                    self.assertFalse(blocked["ok"])
+                    self.assertIn("0.5 h limit", blocked["error"])
+                    ssm.put_parameter.assert_not_called()
+                    self.assertEqual(self.ec2.calls, [])
+                runtime = 0.25 if cap else 5.0
+                started = gpu.handle_request(signed.sign_gpu(KEY, "start", None, now, runtime=runtime), now)
+                self.assertTrue(started["changed"])
+                self.assertEqual(json.loads(ssm.put_parameter.call_args.kwargs["Value"])["hours"], cap)
+                gpu.handle_request(signed.sign_gpu(KEY, "start", None, now, runtime=cap), now)
+                ssm.put_parameter.assert_called_once()
 
     def test_stop_and_stopping(self):
         now = int(time.time())

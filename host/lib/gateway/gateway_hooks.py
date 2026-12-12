@@ -370,16 +370,19 @@ class GatewayLogger(_base()):
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 print(f"gateway budget: {type(e).__name__}", file=sys.stderr)
                 reason = "budget_unavailable"
-            if reason == gateway_budget.CAP_REASON:
-                try:
-                    gateway_budget.flag_notice(now.date().isoformat(), model, tid, limit)
-                except (OSError, ValueError, AttributeError) as e:
-                    print(f"gateway budget notice: {type(e).__name__}", file=sys.stderr)
             if reason:
                 status = 503 if reason == "budget_unavailable" else 429
                 message = BUDGET_MESSAGES[reason]
                 if reason == gateway_budget.CAP_REASON:
-                    message = f"Model budget reached. Limit is ${limit:g} per UTC day."
+                    midnight = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                    try:
+                        gateway_budget.flag_notice(now.date().isoformat(), model, tid, limit,
+                                                   reset_at=midnight.timestamp() if limit else None)
+                    except (OSError, ValueError, AttributeError) as e:
+                        print(f"gateway budget notice: {type(e).__name__}", file=sys.stderr)
+                    message = gateway_budget.cap_message(limit)
+                    if limit:
+                        message += f" Resets {midnight:%a %b %d %H:%M %Z}."
                 refuse((status, reason, message), model, self.aliases, tid, attempt)
             meta.update(ra_budget_id=request_id, ra_budget_alias=model)
         return data

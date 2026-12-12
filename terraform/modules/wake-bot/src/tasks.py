@@ -82,8 +82,10 @@ function can work out, and the host dedupes occurrences by (task, scheduled time
 import os
 import re
 import secrets as pysecrets
+from calendar import monthrange
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from itertools import pairwise
 from zoneinfo import ZoneInfo
 
@@ -180,7 +182,7 @@ def at_expression(value):
     return f"at({when:%Y-%m-%dT%H:%M:00})"
 
 
-def validate_expression(expr, minimum=None):
+def validate_expression(expr, minimum=None, *, now=None, end=None):
     """Raise ValueError unless expr is a Scheduler expression we allow."""
     if minimum is None:
         minimum, = settings_runtime.values("tasks_min_interval")
@@ -209,7 +211,7 @@ def validate_expression(expr, minimum=None):
             raise ValueError("Use fixed numbers for cron minutes.")
         if "?" not in (fields[2], fields[4]):
             raise ValueError("cron needs '?' in either day-of-month or day-of-week.")
-        if cron_too_frequent(fields, minimum, now_local()):
+        if cron_too_frequent(fields, minimum, now or now_local(), end):
             raise ValueError(f"Recurring schedules need at least {minimum} minutes between runs.")
         return
     raise ValueError("Schedule must be at(YYYY-MM-DDThh:mm:ss), rate(N minutes|hours|days) or cron(6 fields).")
@@ -253,33 +255,123 @@ def _cron_field(spec, lo, hi, names=None):
     return out
 
 
-def cron_too_frequent(fields, minimum, now, end=None):
-    """Check only same-day and adjacent-day runs. The configurable minimum is at most one day."""
+def _cron_day_matcher(dom, dow):
+    """Compile Scheduler's day selector, including last, nearest weekday and nth weekday."""
+    if dow == "?":
+        if dom == "L":
+            return lambda day: day.day == monthrange(day.year, day.month)[1]
+        if match := re.fullmatch(r"(\d{1,2})W", dom):
+            target = int(match[1])
+            if not 1 <= target <= 31:
+                raise ValueError("Cron weekday is outside its allowed range.")
+
+            def nearest_weekday(day):
+                last = monthrange(day.year, day.month)[1]
+                if target > last or abs(day.day - target) > 2:
+                    return False
+                weekday = day.replace(day=target).weekday()
+                if weekday == 5:
+                    return day.day == target + (2 if target == 1 else -1)
+                if weekday == 6:
+                    return day.day == target + (-2 if target == last else 1)
+                return day.day == target
+
+            return nearest_weekday
+        days = _cron_field(dom, 1, 31)
+        return lambda day: days is None or day.day in days
+
+    def weekday(day):
+        return (day.weekday() + 1) % 7 + 1
+
+    if dow == "L":
+        dow = "7"
+    if match := re.fullmatch(r"([A-Z]{3}|[1-7])(L|#[1-5])", dow):
+        wanted, = _cron_field(match[1], 1, 7, CRON_DAYS)
+        selector = match[2]
+        if selector == "L":
+            return lambda day: weekday(day) == wanted and day.day + 7 > monthrange(day.year, day.month)[1]
+        ordinal = int(selector[1])
+        return lambda day: weekday(day) == wanted and (day.day - 1) // 7 + 1 == ordinal
+    days = _cron_field(dow, 1, 7, CRON_DAYS)
+    return lambda day: days is None or weekday(day) in days
+
+
+def _cron_parts(fields):
     minutes = _cron_field(fields[0], 0, 59)
     hours = _cron_field(fields[1], 0, 23)
-    times = sorted(h * 60 + m for h in (range(24) if hours is None else hours) for m in minutes)
-    if (not times or not all(0 <= m < 60 for m in minutes)
-            or (hours is not None and not all(0 <= h < 24 for h in hours))):
+    times = sorted(h * 60 + m for h in (range(24) if hours is None else hours)
+                   for m in (range(60) if minutes is None else minutes))
+    if not times:
         raise ValueError("Use valid cron hours and minutes.")
-    within = any(b - a < minimum for a, b in pairwise(times))
-    overnight = 1440 + times[0] - times[-1] < minimum
-    if not within and not overnight:
-        return False
-    dom, months = _cron_field(fields[2], 1, 31), _cron_field(fields[3], 1, 12, MONTHS)
-    dow, years = _cron_field(fields[4], 1, 7, CRON_DAYS), _cron_field(fields[5], 1970, 2199)
-    last = min(end.date(), datetime(2199, 12, 31).date()) if end else datetime(2199, 12, 31).date()
-    day, previous = now.date(), None
+    months = _cron_field(fields[3], 1, 12, MONTHS)
+    years = _cron_field(fields[5], 1970, 2199)
+    matches_day = _cron_day_matcher(fields[2].upper(), fields[4].upper())
+    return times, months, years, matches_day
+
+
+def _cron_days(day, last, months, years, matches_day):
     while day <= last:
-        if ((dom is None or day.day in dom) and (months is None or day.month in months)
-                and (dow is None or (day.weekday() + 1) % 7 + 1 in dow) and (years is None or day.year in years)):
-            day_start = datetime.combine(day, datetime.min.time(), tzinfo=now.tzinfo)
-            for minute in times:
-                run = day_start + timedelta(minutes=minute)
-                if run > now and (end is None or run <= end):
-                    if previous is not None and run - previous < timedelta(minutes=minimum):
-                        return True
-                    previous = run
+        if ((months is None or day.month in months) and (years is None or day.year in years)
+                and matches_day(day)):
+            yield day
         day += timedelta(days=1)
+
+
+@lru_cache(maxsize=32)
+def _cron_transitions(zone, first_year, last_year):
+    """Dates near an offset change, shared by schedule checks in the same zone."""
+    day = datetime(first_year, 1, 1, tzinfo=zone)
+    stop = datetime(last_year + 1, 1, 1, tzinfo=zone)
+    offset = day.utcoffset()
+    transitions = []
+    while day < stop:
+        next_day = day + timedelta(days=1)
+        next_offset = next_day.utcoffset()
+        if offset != next_offset:
+            transitions.append(day.date())
+        day, offset = next_day, next_offset
+    return transitions
+
+
+def _cron_occurrences(day, zone, times):
+    midnight = datetime.combine(day, datetime.min.time())
+    for minute in times:
+        clock = midnight + timedelta(minutes=minute)
+        # Scheduler skips missing times and runs once, at the second occurrence of a repeated time.
+        run = clock.replace(tzinfo=zone, fold=1).astimezone(timezone.utc)
+        if run.astimezone(zone).replace(tzinfo=None) == clock:
+            yield run
+
+
+def cron_too_frequent(fields, minimum, now, end=None):
+    times, months, years, matches_day = _cron_parts(fields)
+    zone = now.tzinfo
+    first = now.astimezone(timezone.utc)
+    first_day = now.date()
+    last_day = datetime(max(years) if years else 2199, 12, 31).date()
+    if end is not None:
+        last_day = min(last_day, end.astimezone(zone).date())
+        end = end.astimezone(timezone.utc)
+    if first_day > last_day:
+        return False
+
+    # If every wall-clock gap is safe, only offset changes can shorten a gap.
+    wall_gaps = [b - a for a, b in pairwise(times)] + [1440 + times[0] - times[-1]]
+    windows = [(first_day, last_day)]
+    if min(wall_gaps) >= minimum:
+        # Include enough neighboring dates for a one-day minimum even when the offset shifts by a day.
+        windows = [(max(first_day, day - timedelta(days=3)), min(last_day, day + timedelta(days=3)))
+                   for day in _cron_transitions(zone, first_day.year - 1, last_day.year)]
+    minimum = timedelta(minutes=minimum)
+    for start, stop in windows:
+        previous = None
+        for day in _cron_days(start, stop, months, years, matches_day):
+            for run in _cron_occurrences(day, zone, times):
+                if run <= first or (end is not None and run > end):
+                    continue
+                if previous is not None and run - previous < minimum:
+                    return True
+                previous = run
     return False
 
 
@@ -309,25 +401,19 @@ def limit_conflict(key, value):
 
 
 def next_cron(fields, now):
-    mins, hours = _cron_field(fields[0], 0, 59), _cron_field(fields[1], 0, 23)
-    dom, months = _cron_field(fields[2], 1, 31), _cron_field(fields[3], 1, 12, MONTHS)
-    dow, years = _cron_field(fields[4], 1, 7, CRON_DAYS), _cron_field(fields[5], 1970, 2199)
-    for i in range(400):
-        day = now.date() + timedelta(days=i)
-        if ((dom and day.day not in dom) or (months and day.month not in months)
-                or (dow and (day.weekday() + 1) % 7 + 1 not in dow) or (years and day.year not in years)):
-            continue
-        for hh in sorted(hours if hours is not None else range(24)):
-            for mm in sorted(mins if mins is not None else range(60)):
-                when = datetime(day.year, day.month, day.day, hh, mm, tzinfo=now.tzinfo)
-                if when > now:
-                    return when
+    times, months, years, matches_day = _cron_parts(fields)
+    last = min(now.date() + timedelta(days=399), datetime(2199, 12, 31).date())
+    first = now.astimezone(timezone.utc)
+    for day in _cron_days(now.date(), last, months, years, matches_day):
+        for run in _cron_occurrences(day, now.tzinfo, times):
+            if run > first:
+                return run.astimezone(now.tzinfo)
     return None
 
 
 def next_run(expr, now=None, *, zone=None):
     """Next time a schedule fires (local datetime), or None when it can't be worked out
-    here (rate(): counted from when it's switched on; unusual cron syntax)."""
+    here (rate(): counted from when it's switched on)."""
     zone = zone or tz()
     now = (now or now_local()).astimezone(zone)
     try:
@@ -429,11 +515,13 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
         preferences = task_preferences.validate(preferences)
         if preferences and kind in (TODO, FOLLOWUP):
             raise ValueError("Execution settings are for scheduled agent tasks.")
+    zone_name = tz_name()
+    end = end_of_day_utc(until) if until else None
     if kind == FOLLOWUP:
         validate_expression(expression, minimum=0)
     else:
         minimum, capacity = settings_runtime.values("tasks_min_interval", "tasks_max")
-        validate_expression(expression, minimum=minimum)
+        validate_expression(expression, minimum=minimum, now=now_utc().astimezone(tz(zone_name)), end=end)
     if kind == TODO and (expression.startswith("rate(") or next_run(expression) is None):
         raise ValueError("A to-do needs a clock time: --at, or a cron() schedule (not rate()).")
     # Follow-ups have their own limits (create_followup) and don't take the owner's task slots.
@@ -460,8 +548,7 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
     if origin_trace_id := valid_trace_id(origin_trace_id):
         task["origin_trace_id"] = origin_trace_id
     schedule_store.create(schedule_store.Schedule(
-        id=task_id, expression=expression, timezone=tz_name(), enabled=enabled,
-        end=end_of_day_utc(until) if until else None, task=task), description=summary)
+        id=task_id, expression=expression, timezone=zone_name, enabled=enabled, end=end, task=task), description=summary)
     return task_id
 
 
@@ -655,7 +742,7 @@ def not_due(s, now):
         if when is None or not utc(when) - FIRE_EARLY <= utc(now) <= utc(when) + FIRE_LATE:
             return "not due"
     elif expr.startswith("cron("):
-        when = next_run(expr, now - FIRE_LATE, zone=zone)
+        when = next_run(expr, utc(now) - FIRE_LATE, zone=zone)
         if when is not None and utc(when) > utc(now) + FIRE_EARLY:
             return "not due"
     return None
@@ -703,7 +790,7 @@ def occurrence_time(s, now=None):
         when = next_run(expr, now, zone=zone)
         if when is not None:
             return when
-    last, when = None, next_run(expr, now - FIRE_LATE, zone=zone) if expr.startswith("cron(") else None
+    last, when = None, next_run(expr, utc(now) - FIRE_LATE, zone=zone) if expr.startswith("cron(") else None
     for _ in range(200):
         if when is None or utc(when) > utc(now) + FIRE_EARLY:
             break

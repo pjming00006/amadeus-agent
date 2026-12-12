@@ -378,8 +378,8 @@ def duration(seconds):
 
 def runtime_text(s):
     about = "about " if s["about_24h"] else ""
-    return (f"{about}{s['hours_24h']:.1f} h of the {s['cap_hours']:g} h daily cap · "
-            f"~${s['cost_24h']:.2f} at ${PRICE_PER_HOUR}/h")
+    cap = f" of the {s['cap_hours']:g} h daily cap" if s["cap_hours"] else " · runtime cap off"
+    return f"{about}{s['hours_24h']:.1f} h{cap} · ~${s['cost_24h']:.2f} at ${PRICE_PER_HOUR}/h"
 
 
 def brief(s):
