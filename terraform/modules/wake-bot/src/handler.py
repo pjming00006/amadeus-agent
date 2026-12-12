@@ -17,12 +17,12 @@ Three entry points on one Lambda Function URL:
                    Lambda-only secret; a push to main or an agent PR's change queues one coalesced
                    "pr_rescan" for the bridge (never wakes the host).
 
-Inline buttons (callback_query): owner cards' handlers get the neutral tap (cards.py; telegram_cards.parse), the
-bridge's buttons ("chat", "joblease", "gcard", "todo") the callback query.
+Inline buttons (callback_query): every handler gets the neutral tap (cards.py; telegram_cards.parse).
 "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up; Confirm/Cancel on a move card,
 task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
-"chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation", a failed
-dev job's Retry: the bridge's);
+"chat:...", "joblease:...", "jobdecision:...", "gcard:...", "todo:..." -> bridge_taps.py (the bridge's own buttons:
+usage-limit fallback, reply-switch "stay", idle "New conversation", a failed dev job's Retry, PR sync, job leases
+and decisions, the group card and to-dos);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
@@ -82,7 +82,6 @@ Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 
 import json
 import os
-import re
 import time
 import urllib.error
 import urllib.request
@@ -96,7 +95,7 @@ from activity_event import valid_trace_id
 from commands import HELP
 from owner_decision import same
 from telegram_inbound import group_chat
-from tgfmt import BUTTON, kept_bold, notice, title_entities
+from tgfmt import kept_bold, notice, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -318,11 +317,9 @@ def send_to_bridge(body):
 
 
 def callback_handler(module, name):
-    """A CALLBACKS entry, imported on first use: a bridge button's handler here gets the callback query; an owner
-    card's handler in `module` gets the neutral tap (telegram_cards.parse: cards.py)."""
+    """A CALLBACKS entry, imported on first use: the handler `name` in `module` gets the neutral tap
+    (telegram_cards.parse: cards.py), for an owner card's buttons and the bridge's own (bridge_taps.py) alike."""
     def run(cq, headers):
-        if module is None:
-            return globals()[name](cq)
         import telegram_cards
         return getattr(__import__(module), name)(telegram_cards.parse(cq, headers))
     return run
@@ -332,11 +329,11 @@ def callback_handler(module, name):
 # to tasks.handle_callback (it refuses what isn't "task:"). tests/test_activity.py taps each prefix and checks
 # it records its own activity events.
 CALLBACKS = {
-    "chat": (callback_handler(None, "handle_chat_callback"), "chat"),
-    "joblease": (callback_handler(None, "handle_job_release_callback"), "job"),
-    "jobdecision": (callback_handler(None, "handle_job_decision_callback"), "job"),
-    "gcard": (callback_handler(None, "handle_group_card_callback"), "chat"),
-    "todo": (callback_handler(None, "handle_todo_callback"), "chat"),
+    "chat": (callback_handler("bridge_taps", "handle_chat_callback"), "chat"),
+    "joblease": (callback_handler("bridge_taps", "handle_job_release_callback"), "job"),
+    "jobdecision": (callback_handler("bridge_taps", "handle_job_decision_callback"), "job"),
+    "gcard": (callback_handler("bridge_taps", "handle_group_card_callback"), "chat"),
+    "todo": (callback_handler("bridge_taps", "handle_todo_callback"), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback"), "deploy"),
     "email": (callback_handler("email_approval", "handle_callback"), "email"),
     "peer": (callback_handler("email_approval", "handle_peer_callback"), "peer"),
@@ -416,54 +413,6 @@ def observe_group(msg, user_id, date):
     chat = msg.get("chat")
     if CHAT_QUEUE_URL and group_chat(chat) and not msg.get("sender_chat") and is_owner(user_id):
         queue_observation({"chat_id": chat["id"], "user_id": user_id, "date": date, "update_id": None})
-
-
-def handle_group_card_callback(cq):
-    from email_approval import is_owner
-    user_id, msg, chat_id = callback_parts(cq)
-    data = cq.get("data") or ""
-    match = re.fullmatch(r"gcard:([a-f0-9]{12}):(conversations|usage|todos|back|(?:go|open|clear|resend|page):([a-f0-9]{1,16}))",
-                         data)
-    actor = "owner" if is_owner(user_id) else "system"
-    if (actor != "owner" or user_id not in ALLOWED_USER_IDS or not group_chat(msg.get("chat"))
-            or type(msg.get("message_id")) is not int or not msg.get("date") or not match):
-        activity.record("chat", "group_card_tap", "refused", actor=actor, details={"reason": "not_allowed"})
-        return answer_ok(cq, "Not allowed.")
-    if not CHAT_QUEUE_URL or instance()["State"]["Name"] != "running":
-        activity.record("chat", "group_card_tap", "refused", actor=actor, details={"reason": "host_unavailable"})
-        return answer_ok(cq, "Send /wake, then tap again.")
-    action = match[2].split(":", 1)[0]
-    body = {"chat_id": chat_id, "user_id": user_id, "message_id": msg["message_id"],
-            "event_date": int(time.time()), "revision": match[1], "action": action, "target": match[3]}
-    if not queue_group_event("tap", body, button=action):
-        return answer_ok(cq, "Could not reach the host. Tap again.")
-    return answer_ok(cq, "")
-
-
-def handle_todo_callback(cq):
-    """Clear on a to-do's own card (host lib/chat/todos.py), in a group or the owner's private chat. Only the owner's
-    tap is queued, with the card's chat and message id: the host clears the occurrence only for a card it sent for
-    it in that chat. A host that is off is started for it (the tap waits in the queue), since the owner asked."""
-    from email_approval import is_owner
-    user_id, msg, chat_id = callback_parts(cq)
-    match = re.fullmatch(r"todo:clear:([a-f0-9]{12})", cq.get("data") or "")
-    actor = "owner" if is_owner(user_id) else "system"
-    chat = msg.get("chat") or {}
-    where_ok = group_chat(chat) or (chat.get("type") == "private" and str(chat.get("id")) == user_id)
-    if (actor != "owner" or user_id not in ALLOWED_USER_IDS or not where_ok or not match
-            or type(msg.get("message_id")) is not int or not CHAT_QUEUE_URL):
-        activity.record("chat", "group_card_todo_clear", "refused", actor=actor, details={"reason": "not_allowed"})
-        return answer_ok(cq, "Not allowed.")
-    body = {"chat_id": chat_id, "user_id": user_id, "message_id": msg["message_id"],
-            "event_date": int(time.time()), "occurrence": match[1]}
-    if not queue_group_event("todo_clear", body):
-        return answer_ok(cq, "Could not reach the host. Tap again.")
-    state = instance()["State"]["Name"]
-    if state == "running":
-        return answer_ok(cq, "")
-    if state == "stopped":
-        ec2.start_instances(InstanceIds=[INSTANCE_ID])
-    return answer_ok(cq, "Clears when the host is up.")
 
 
 def check_webhook_once():
@@ -687,324 +636,6 @@ def wake_for_bridge(origin=None):
                       "I'll start it again right after and answer in a few minutes.")
     queued_wake_event(trace_id, via, "refused", "state_unstartable", origin_trace_id=origin)
     return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
-
-
-def msg_button(cq):
-    """The label of the tapped button ("2" on the /chats list), else "it"."""
-    data = cq.get("data")
-    rows = (((cq.get("message") or {}).get("reply_markup") or {}).get("inline_keyboard")) or []
-    return next((f"number {b.get('text')}" for row in rows for b in row if b.get("callback_data") == data), "it")
-
-
-def handle_chat_callback(cq):
-    """Buttons the bridge puts under its messages:
-    chat:fallback:<agent>[:<offer>]  queue a command to continue with the offered agent or destination
-    chat:wait              just acknowledge; the user sends the message again later
-    chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
-    chat:idlenew:<token>   (conversation notice) queue {"command": "idle_new"}: start fresh, same agent + account
-    chat:idlesummary:<token> queue {"command": "idle_summary"}: summarize before starting fresh
-    chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
-    chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
-    chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
-    The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
-    if cq.get("data") == "chat:capabilities":
-        return handle_capabilities_callback(cq)
-    if (cq.get("data") or "").startswith(("chat:sync:", "chat:syncignore:")):
-        return handle_sync_callback(cq)
-    user_id, msg, chat_id = callback_parts(cq)
-    data = cq.get("data") or ""
-    routed = re.fullmatch(r"(chat:fallback:[a-z0-9_-]{1,32}):([0-9a-f]{8})", data)
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|idlesummary|go):([0-9a-f]{1,16})|"
-                     r"(retry):([a-z0-9]{6}))", routed[1] if routed else data)
-    if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
-        activity.record("chat", "tap", "refused", actor=who(user_id), subject="Not allowed")
-        return answer_ok(cq, "Not allowed.")
-    note = None
-    verb, token = (m[4], m[5]) if m[4] else (m[6], m[7])
-    if not chat_button_ok(msg, cq.get("data"), verb or ("fallback" if m[1] else "wait"), token or m[2]):
-        print(f"chat callback {cq.get('data')} on a message that isn't the bridge's own card")
-        activity.record("chat", "tap", "refused", actor=who(user_id), subject="not the bridge's own card")
-        return answer_ok(cq, NOT_OWN_CARD)
-    action = {"idlenew": "new_conversation", "idlesummary": "new_with_summary",
-              "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
-
-    trace_id = activity.new_trace_id() if m[1] or verb else None
-    profile = next((line.removeprefix("Next profile: ") for line in (msg.get("text") or "").splitlines()
-                    if line.startswith("Next profile: ")), m[2]) if routed else m[2]
-
-    def record(outcome, **why):
-        activity.record("chat", action, outcome, token if verb == "retry" else None, who(user_id),
-                        f"continue with {profile}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
-                        {"profile_id" if routed else "agent": m[2], "conversation": token if verb in ("stay", "go") else None,
-                         "trace_id": trace_id, **why})
-
-    if (m[1] or verb) and not CHAT_QUEUE_URL:
-        record("failed", reason="chat not set up")
-        result = "⚠️ Telegram chat isn't set up"
-    elif m[1] or verb:
-        body = (chat_body(chat_id, user_id, msg, "", token=token,
-                          command={"idlenew": "idle_new", "idlesummary": "idle_summary",
-                                   "retry": "retry_job"}.get(verb, verb)) if verb else
-                chat_body(chat_id, user_id, msg, "", command="fallback", agent=m[2]))
-        body["trace_id"] = trace_id
-        if routed:
-            body["route_offer"] = routed[2]
-        try:
-            note = queue_for_bridge(body)
-        except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
-            print(f"chat callback {cq.get('data')}: not queued: {e!r}")
-            record("failed", reason=e.__class__.__name__)
-            return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
-        record("started")  # handed to the bridge, which checks it against its state and does it
-        result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…",
-                  "idlesummary": "⏳ Summarizing the conversation…",
-                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {profile}…"}.get(
-                      verb, "🆕 Starting a new conversation…")
-    else:
-        record("done")
-        result = "⏳ Waiting: send your message again after the reset"
-    if verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(msg):
-        # Preserve the agent reply's formatting. Remove its buttons and show the result as a toast.
-        answer_callback(cq, result + (f" {note.splitlines()[0]}" if note else ""))
-        return webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
-                            reply_markup={"inline_keyboard": []})
-    answer_callback(cq, result)
-    return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
-
-
-def handle_capabilities_callback(cq):
-    """Open the read-only capability card for the chat's current selection."""
-    user_id, msg, chat_id = callback_parts(cq)
-    trace_id = activity.new_trace_id()
-    kwargs = {"actor": who(user_id), "details": {"trace_id": trace_id}}
-    if user_id not in ALLOWED_USER_IDS or not chat_id:
-        activity.record("chat", "capabilities", "refused", **kwargs)
-        return answer_ok(cq, "Not allowed.")
-    if not chat_button_ok(msg, "chat:capabilities", "capabilities", None):
-        activity.record("chat", "capabilities", "refused", **kwargs)
-        return answer_ok(cq, NOT_OWN_CARD)
-    try:
-        body = chat_body(chat_id, user_id, msg, "", command="capabilities")
-        note = queue_for_bridge(dict(body, trace_id=trace_id))
-    except Exception as e:  # noqa: BLE001
-        print(f"capabilities callback: not queued: {type(e).__name__}")
-        activity.record("chat", "capabilities", "failed", **kwargs)
-        return answer_ok(cq, "❌ Not sent to the host")
-    activity.record("chat", "capabilities", "started", **kwargs)
-    return answer_ok(cq, note or "Opening capabilities…")
-
-
-NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
-CONVERSATION_NOTICE_VERBS = ("idlenew", "idlesummary")
-CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conversation")
-# First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
-CHAT_CARD_TITLES = {
-    "capabilities": re.compile(r"🤖 (?:Agents|Chat profile)"),
-    "fallback": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),       # turn_core.offer_fallback
-    "wait": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),
-    "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
-    **dict.fromkeys(CONVERSATION_NOTICE_VERBS, CONVERSATION_NOTICE_TITLE),  # chat_idle.card (silent fallback)
-    "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
-    "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
-    "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
-}
-
-
-# A notice appended to an agent reply (host lib/chat/chat_idle.py line()).
-CONVERSATION_NOTICE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?|💬 Long conversation · context ~\d+k tokens per call")
-
-
-def notice_on_reply(msg):
-    """The tapped message is an agent reply carrying a conversation notice as its last line."""
-    text = msg.get("text") if isinstance(msg, dict) else None
-    return isinstance(text, str) and bool(CONVERSATION_NOTICE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
-
-
-def chat_button_ok(msg, data, verb, arg):
-    """The tapped chat: button is one the bridge made: its label says what it does (the bridge's BUTTON
-    names) and it sits under that card (its first line; a job's Retry under that job's failure message;
-    a PR's Sync under the card that lists it; New Conversation also under an agent reply whose last line is the
-    idle line). With the bot token the agent could put chat: data under a
-    look-alike button or message ("Got it" that queues a sync job and is logged as the owner's choice),
-    as for the email and deploy buttons. Not a MAC: the bridge runs as the agent's user, so no key there
-    would be secret from it; the agent can still copy a whole card, and then the owner sees what it does."""
-    import telegram_cards  # lazily, like the other callbacks (it imports this module)
-    labels = telegram_cards.tapped_labels(msg, data)
-    text = msg.get("text") if isinstance(msg, dict) else None
-    if not labels or not isinstance(text, str) or not text:
-        return False
-    first = text.split("\n", 1)[0]
-    if verb == "retry":
-        title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
-    elif verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(msg):
-        title_ok = True
-    else:
-        title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
-    if verb == "sync":
-        want = lambda x: x == f"Sync #{arg}" and f"\n#{arg} · " in text  # noqa: E731
-    elif verb == "go":
-        want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
-    elif verb == "fallback":
-        if re.search(r":[0-9a-f]{8}$", data) and f"Profile ID: {arg}" in text.splitlines():
-            offered = next((line.removeprefix("Next profile: ") for line in text.splitlines()
-                            if line.startswith("Next profile: ")), "")
-            want = f"Continue with {offered}".__eq__ if offered else lambda _: False
-        else:
-            want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
-    else:
-        want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
-                "idlesummary": BUTTON["new_summary"],
-                "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
-    return title_ok and all(isinstance(x, str) and want(x) for x in labels)
-
-
-JOB_RELEASE_DATA = re.compile(r"joblease:(lease|after):([a-z0-9]{6})")
-
-
-def handle_job_release_callback(cq):
-    user_id, msg, chat_id = callback_parts(cq)
-    data = cq.get("data") or ""
-    match = JOB_RELEASE_DATA.fullmatch(data)
-    kind, jid = match.groups() if match else (None, None)
-    action = "release_dependencies" if kind == "after" else "release_lease"
-    actor = who(user_id)
-    subject = "Release job dependencies" if kind == "after" else "Release PR lease"
-    if user_id not in ALLOWED_USER_IDS or not match or not chat_id:
-        activity.record("job", action, "refused", jid, actor, subject, {"reason": "not_allowed"})
-        return answer_ok(cq, "Not allowed.")
-    import telegram_cards
-    labels = telegram_cards.tapped_labels(msg, data)
-    first = (msg.get("text") or "").split("\n", 1)[0]
-    titles = ({f"🛠 Job {jid} dependencies"} if kind == "after" else
-              {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention")}
-              | {f"❌ Job {jid} failed", f"🛠 Job {jid} lease"})
-    if first not in titles or not labels or any(label != BUTTON["release"] for label in labels):
-        activity.record("job", action, "refused", jid, actor, subject, {"reason": "wrong_card"})
-        return answer_ok(cq, NOT_OWN_CARD)
-    trace_id = activity.new_trace_id()
-    details = {"trace_id": trace_id}
-    if not CHAT_QUEUE_URL:
-        activity.record("job", action, "failed", jid, actor, subject, dict(details, reason="not_setup"))
-        return answer_ok(cq, "Telegram chat isn't set up.")
-    try:
-        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="release_job",
-                                         token=jid, release_kind=kind, trace_id=trace_id))
-    except Exception:  # noqa: BLE001
-        activity.record("job", action, "failed", jid, actor, subject, dict(details, reason="dispatch_failed"))
-        return answer_ok(cq, "❌ Release request failed. Try again.")
-    activity.record("job", action, "started", jid, actor, subject, details)
-    answer_callback(cq, "Release requested")
-    return append_result(chat_id, msg, "⏳ Release requested" + (f"\n{note}" if note else ""))
-
-
-# Match the visible action on the card before accepting its callback token.
-JOB_DECISION_LABELS = {"continue": "Continue", "accept": "Accept", "stop": "Stop",
-                       "more3": "+3 Rounds", "more1": "+1 Round", "release": "Release"}
-
-
-def handle_job_decision_callback(cq):
-    import telegram_cards
-    from email_approval import is_owner
-
-    user_id, msg, chat_id = callback_parts(cq)
-    data = cq.get("data") or ""
-    match = re.fullmatch(r"jobdecision:([a-z0-9]{6}):([a-z0-9]+)", data)
-    jid, choice = match.groups() if match else (None, None)
-    label = JOB_DECISION_LABELS.get(choice)
-    owner = is_owner(user_id) and user_id in ALLOWED_USER_IDS
-    trace_id = activity.new_trace_id()
-
-    def record(outcome, reason=None):
-        details = {"trace_id": trace_id, **({"choice": choice} if label else {})}
-        if reason:
-            details["reason"] = reason
-        activity.record("job", "decide", outcome, jid, who(user_id) if owner else "system", details=details)
-
-    if not owner or not label or not chat_id or not msg.get("message_id"):
-        record("refused", "not_allowed")
-        return answer_ok(cq, "Not allowed.")
-    text = msg.get("text") or ""
-    first = text.split("\n", 1)[0].strip("*")
-    title = f"🛠 Job {jid} needs a decision"
-    labels = telegram_cards.tapped_labels(msg, data)
-    if (first != title and not first.startswith(title + " · ")) or not labels or any(
-            button not in (label, f"⭐ {label}") for button in labels):
-        record("refused", "wrong_card")
-        return answer_ok(cq, NOT_OWN_CARD)
-    if not CHAT_QUEUE_URL:
-        record("failed", "not_setup")
-        return answer_ok(cq, "Telegram chat isn't set up.")
-    body = chat_body(chat_id, user_id, msg, "", command="decide_job", token=f"{jid}:{choice}",
-                     card_text=text, card_presentation=msg.get("entities"), trace_id=trace_id)
-    try:
-        send_to_bridge(body)
-    except Exception:  # noqa: BLE001 (keep the buttons so the owner can retry)
-        record("failed", "queue_failed")
-        return answer_ok(cq, "❌ Decision request failed. Try again.")
-    record("started")
-    try:
-        note = wake_for_bridge(trace_id)
-    except Exception:  # noqa: BLE001 (the choice is already queued)
-        record("failed", "wake_failed")
-        return answer_ok(cq, "Decision queued. The host couldn't start.")
-    return answer_ok(cq, note or "Decision requested")
-
-
-SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
-
-
-def handle_sync_callback(cq):
-    """The PR conflicts card (host lib/devjobs/pr_sync.py: one PR per card), owner only:
-    chat:sync:<card>:<N>     queue {"command": "sync_pr", "token": "<card>:<N>"} (waking the host): the bridge
-                             queues a sync job for PR #N if the card is still current; the buttons go
-    chat:syncignore:<card>   queue {"command": "sync_ignore", "token": "<card>"} without waking the host: the bridge
-                             skips that PR at this main commit and shows the next conflicting PR; the buttons go
-    chat:sync:<card>:all     (Sync All, only on cards from before one-card-at-a-time) refused: out of date
-    Every tap is recorded in the activity log (source "job": the host's chat bridge tells the dev job's
-    conversation, host/lib/chat/chat_decisions.py); a sync only once the bridge has it (failed if the queue refused)."""
-    user_id, msg, chat_id = callback_parts(cq)
-    m = SYNC_DATA.fullmatch(cq.get("data") or "")
-    if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
-        activity.record("job", "ignore" if m and m[3] else "sync", "refused", m and (m[3] or m[1]), who(user_id),
-                        "Not allowed")
-        return answer_ok(cq, "Not allowed.")
-    if m[2] == "all":
-        activity.record("job", "sync", "refused", m[1], who(user_id), "Sync All: card out of date")
-        answer_callback(cq, CARD_OUT_OF_DATE)
-        return append_result(chat_id, msg, f"🗑 {CARD_OUT_OF_DATE}")
-    if not chat_button_ok(msg, cq.get("data"), "syncignore" if m[3] else "sync", m[2]):
-        print(f"sync callback {cq.get('data')} on a message that isn't the PR conflicts card")
-        activity.record("job", "ignore" if m[3] else "sync", "refused", m[3] or m[1], who(user_id),
-                        "not the PR conflicts card")
-        return answer_ok(cq, NOT_OWN_CARD)
-    if m[3]:
-        activity.record("job", "ignore", "discarded", m[3], who(user_id), "PR conflicts card")
-        if CHAT_QUEUE_URL:
-            try:  # the host shows the next conflicting PR; it doesn't need to wake for that
-                send_to_bridge(chat_body(chat_id, user_id, msg, "", command="sync_ignore", token=m[3]))
-            except Exception as e:  # noqa: BLE001 (the next scan sends the same card again; nothing else lost)
-                print(f"sync ignore {m[3]}: not queued: {e!r}")
-        answer_callback(cq, "Ignored")
-        return append_result(chat_id, msg, "🗑 Ignored. No sync job queued.")
-    card, which = m[1], m[2]
-    subject, details = f"sync #{which}", {"card": card, "pr": which}
-    if not CHAT_QUEUE_URL:
-        activity.record("job", "sync", "failed", card, who(user_id), subject, dict(details, reason="chat not set up"))
-        return append_result(chat_id, msg, "⚠️ Telegram chat isn't set up")
-    try:
-        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="sync_pr", token=f"{card}:{which}"))
-    except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: the buttons stay, so the owner can tap again)
-        print(f"sync callback {cq.get('data')}: not queued: {e!r}")
-        activity.record("job", "sync", "failed", card, who(user_id), subject,
-                        dict(details, reason=e.__class__.__name__))
-        return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
-    activity.record("job", "sync", "started", card, who(user_id), subject, details)
-    result = f"🛠 Queuing a sync job for #{which}…"
-    answer_callback(cq, result)
-    return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))
-
-
-CARD_OUT_OF_DATE = "Card out of date. Nothing was queued; a new card comes if a PR still conflicts."
 
 
 def invoke_self(payload):

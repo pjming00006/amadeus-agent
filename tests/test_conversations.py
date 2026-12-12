@@ -1202,8 +1202,14 @@ class LambdaButtonsTest(unittest.TestCase):
         os.environ.update(INSTANCE_ID="i-1", SECRETS_PREFIX="/ra/secrets", ALLOWED_USER_IDS=USER,
                           CHAT_QUEUE_URL="https://sqs/q")
         sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
+        import bridge_taps
         import handler
-        cls.h = handler
+        import telegram_cards
+        cls.h, cls.bt, cls.tg_cards = handler, bridge_taps, telegram_cards
+
+    def chat_tap(self, cq):
+        """The chat: button handler (bridge_taps) on the tap Telegram's callback query becomes."""
+        return self.bt.handle_chat_callback(self.tg_cards.parse(cq))
 
     def setUp(self):
         self.queued, self.api = [], []
@@ -1226,7 +1232,7 @@ class LambdaButtonsTest(unittest.TestCase):
 
     def tap(self, data, user=USER, text=None, label=None):
         card = self.CARDS.get(data.split(":")[1], ("notice", "x"))
-        return self.h.handle_chat_callback({"id": "cb", "data": data, "from": {"id": int(user)},
+        return self.chat_tap({"id": "cb", "data": data, "from": {"id": int(user)},
                                             "message": {"message_id": 7, "chat": {"id": 1}, "text": text or card[0],
                                                         "reply_markup": support.approval_markup(
                                                             data, label or card[1])}})
@@ -1272,7 +1278,7 @@ class LambdaButtonsTest(unittest.TestCase):
         self.tap("chat:idlesummary:xyz")
         self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.tap("chat:idlesummary:123", label="New Conversation")
-        self.assertEqual(self.api[-1][1]["text"], self.h.NOT_OWN_CARD)
+        self.assertEqual(self.api[-1][1]["text"], self.bt.NOT_OWN_CARD)
         self.assertEqual(len(self.queued), 2)
 
     def test_retry_is_queued_with_a_job_id_only(self):
@@ -1302,7 +1308,7 @@ class LambdaButtonsTest(unittest.TestCase):
                 ("chat:retry:abc123", "🛠 Job ffffff failed · Other", None),
                 ("chat:retry:abc123", "Thanks! Tap to close.", None)):
             self.tap(data, text=text, label=label)
-            self.assertEqual(self.api[-1][1]["text"], self.h.NOT_OWN_CARD, data)
+            self.assertEqual(self.api[-1][1]["text"], self.bt.NOT_OWN_CARD, data)
         self.assertEqual(self.queued, [])
 
     def test_here_and_where_go_to_the_bridge(self):

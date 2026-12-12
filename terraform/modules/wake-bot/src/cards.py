@@ -10,14 +10,18 @@ Model (no chat-platform field names):
           tapped), destination and message (where the card was), text (the card's text exactly as shown),
           shown_at (the platform's send time, if any), labels (the labels shown on every button carrying the
           tapped action) and markup (PLAIN, TITLED or FORMATTED: any formatting other than the title and the
-          platform's automatic links). Producers keep their own checks (owner, preview binding, label, expiry,
-          signature) on these fields.
+          platform's automatic links), place (PRIVATE: a one-to-one chat with the bot, GROUP, OTHER, or "" when the
+          adapter can't tell where the card is) and formatting (the platform's own formatting of the text, opaque:
+          passed back to the host unread). data is the exact action string, including malformed actions. Producers keep
+          their own checks (owner, preview binding, label, expiry, signature) on these fields.
 
 Port (this module's functions; one adapter today, telegram_cards.py): send / try_send / reply a card, answer a
 command with plain text (answer; answer_long when it may not fit one message), edit or clear a card already sent,
 route an approval to a checked group or the private chat (and tell a group its request moved), parse a tap, check it
 came through the authenticated channel, and answer it (toast, finish the card with a result line, clear its
-buttons). Delivery is synchronous: nothing here queues or retries.
+buttons). The bridge's own buttons (bridge_taps.py) answer with append_result (their cards keep the platform's own
+link handling) and hand the tap to the host's chat queue (bridge_body; bridge_chat for a body built by hand).
+Delivery is synchronous: nothing here queues or retries.
 docs/architecture/chat-channels.md "Wake-bot owner cards" says what another chat adapter must provide.
 """
 
@@ -25,6 +29,7 @@ from dataclasses import dataclass, field
 
 PLAIN, TITLED, HTML = "plain", "titled", "html"
 FORMATTED = "formatted"
+PRIVATE, GROUP, OTHER = "private", "group", "other"
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,9 @@ class Tap:
     shown_at: int | None
     labels: tuple
     markup: str
+    data: str
+    place: str = ""
+    formatting: object = field(default=None, repr=False, compare=False)
     raw: object = field(default=None, repr=False, compare=False)  # the adapter's own context, never read here
 
     def label_is(self, *accepted):
@@ -165,7 +173,18 @@ def clear(tap):
     return _adapter().clear(tap)
 
 
+def append_result(tap, line):
+    """finish for the bridge's own cards: the response that appends "\n\n<line>" to the tapped card as shown and
+    removes its buttons, leaving links as the platform shows them and the length unchecked."""
+    return _adapter().append_result(tap, line)
+
+
 def bridge_body(tap, *, about_card=True, copy_buttons=False, **extra):
     """A chat-queue body for the host's bridge from the tap's chat and actor; about_card adds the card's own
     message reference (for a reply to it). copy_buttons keeps its controls when it is edited for a retry."""
     return _adapter().bridge_body(tap, about_card=about_card, copy_buttons=copy_buttons, **extra)
+
+
+def bridge_chat(tap):
+    """The tap's chat as the host's bridge names it, for a chat-queue body built by hand."""
+    return _adapter().bridge_chat(tap)

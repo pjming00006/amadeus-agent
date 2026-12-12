@@ -1064,8 +1064,14 @@ class LambdaCallbackTest(unittest.TestCase):
         os.environ.update(INSTANCE_ID="i-1", SECRETS_PREFIX="/ra/secrets", ALLOWED_USER_IDS=USER,
                           CHAT_QUEUE_URL="https://sqs/q")
         sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
+        import bridge_taps
         import handler
-        cls.h = handler
+        import telegram_cards
+        cls.h, cls.bt, cls.tg_cards = handler, bridge_taps, telegram_cards
+
+    def chat_tap(self, cq):
+        """The chat: button handler (bridge_taps) on the tap Telegram's callback query becomes."""
+        return self.bt.handle_chat_callback(self.tg_cards.parse(cq))
 
     def setUp(self):
         self.queued, self.api = [], []
@@ -1082,7 +1088,7 @@ class LambdaCallbackTest(unittest.TestCase):
 
     def tap(self, data, user=USER, label=None, text="⏳ Usage limit reached\nAgent: claude"):
         label = label or ("Wait" if data == "chat:wait" else "Continue with codex")
-        return self.h.handle_chat_callback({
+        return self.chat_tap({
             "id": "cb1", "data": data, "from": {"id": int(user)},
             "message": {"message_id": 7, "chat": {"id": 1}, "text": text,
                         "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data}]]}}})
@@ -1130,13 +1136,13 @@ class LambdaCallbackTest(unittest.TestCase):
         own message, queues nothing."""
         self.tap("chat:fallback:codex", label="Wait")
         self.tap("chat:fallback:codex", label="Continue with codexx")
-        self.h.handle_chat_callback({"id": "cb1", "data": "chat:fallback:codex", "from": {"id": int(USER)},
+        self.chat_tap({"id": "cb1", "data": "chat:fallback:codex", "from": {"id": int(USER)},
                                      "message": {"message_id": 7, "chat": {"id": 1}, "text": "Lunch at noon?",
                                                  "reply_markup": {"inline_keyboard": [[
                                                      {"text": "Continue with codex",
                                                       "callback_data": "chat:fallback:codex"}]]}}})
         self.assertEqual(self.queued, [])
-        self.assertTrue(all(p["text"] == self.h.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
+        self.assertTrue(all(p["text"] == self.bt.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
         self.tap("chat:fallback:codex", label="Continue with codex (main)")
         self.assertEqual(len(self.queued), 1)
 
@@ -1144,9 +1150,10 @@ class LambdaCallbackTest(unittest.TestCase):
         h = self.h
         h.secret = lambda name: "s3cret"
         called = []
-        saved = h.handle_chat_callback
-        self.addCleanup(setattr, h, "handle_chat_callback", saved)
-        h.handle_chat_callback = lambda cq: called.append(cq["data"]) or h.http(200, "ok")
+        bt = self.bt
+        saved = bt.handle_chat_callback
+        self.addCleanup(setattr, bt, "handle_chat_callback", saved)
+        bt.handle_chat_callback = lambda tap: called.append(tap.data) or h.http(200, "ok")
         event = {"body": json.dumps({"callback_query": {"id": "c", "data": "chat:wait"}})}
         h.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
         self.assertEqual(called, ["chat:wait"])
