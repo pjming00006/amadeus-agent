@@ -186,7 +186,9 @@ host/lib/chat/gpu_idle_notice.py the GPU box's idle-stop heads-up (bridge tick):
 host/lib/chat/gateway_budget_notice.py  private Telegram notice on the first hosted model budget refusal each day
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
-host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
+host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), the button handlers, idle_tick
+host/lib/chat/bridge_buttons.py  host button taps (stay, go, idle, retry/decide/release job, PR sync, capabilities): one
+                            neutral entry (handle) and one ACTIONS table: barrier, thread, answer, owner-only, delete
 host/lib/chat/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
                             at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM
 host/lib/tracing/__init__.py        tracing package

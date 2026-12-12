@@ -1,0 +1,163 @@
+"""Host button taps: one platform-neutral entry for the buttons on the chat bridge's own cards (conversation notices,
+/chats, dev-job and PR sync cards, the /agent card).
+
+A tap is a dict body: {"command": <action>, "chat_id", "user_id", "token", "trace_id", ...}. The Lambda queues it
+for Telegram taps (terraform/modules/wake-bot/src/bridge_taps.py; the queue loop in lib/chat/chat_bridge.py hands
+it here); another chat platform hands its own taps to the same entry, without the queue (receipt None: nothing to
+delete).
+
+  handle(bridge, body, mid, receipt, sent)  the queue loop's entry: False when the body isn't a host button tap
+                        (then it goes on as any other message); else the settings barrier where the action takes
+                        it, then tap()
+  tap(bridge, body, mid, receipt, sent)     the button step alone: delete the queue message, check who tapped,
+                        run the action (Controls.button calls it)
+
+ACTIONS is the one table. Per action:
+  call       (bridge, Tap) -> (fn, *args): what runs
+  via        "control" (bridge.control: traced with the action's name), "answer" (bridge.answer: fn's text is sent
+             to the chat under `name`) or None (fn itself)
+  barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, idle_new: they change
+             the chat's conversation), "turn" queues it in the chat's turn lane through bridge.queue_setting_turn
+             (idle_summary, fallback: they run an agent turn), None runs it now
+  thread     run on its own short-lived thread (GitHub calls, dev-job commands)
+  owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
+  delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
+             restart before it ran sees the tap again)
+  button     False for fallback: a tap from someone not allowed is no button tap (the loop goes on with it)
+A command not in the table runs as idle_new in tap() (handle() leaves it to the loop).
+
+Refusals: a user not in bridge.allowed, or decide_job from anyone but the owner, is ignored with a
+bridge.<action> refused not_allowed trace. A body without a valid trace id gets a new one.
+"""
+
+import threading
+from dataclasses import dataclass
+from typing import Callable
+
+from devjobs import dev_job_gates, job_failures, pr_sync
+from host_config import log
+from tracing import tracing
+
+SETTING, TURN = "setting", "turn"
+FIRST, AFTER = "first", "after"
+
+
+@dataclass(frozen=True)
+class Tap:
+    """What an action's call gets: the tap's body (with its trace id), the queue message id, when it was sent."""
+
+    action: str
+    body: dict
+    mid: str
+    sent: int
+    trace_id: str
+
+    @property
+    def token(self):
+        return str(self.body.get("token") or "")
+
+
+@dataclass(frozen=True)
+class Action:
+    call: Callable
+    via: str | None = "control"
+    name: str | None = None
+    barrier: str | None = None
+    thread: bool = False
+    owner_only: bool = False
+    delete: str = FIRST
+    button: bool = True
+
+
+def idle_new(bridge, t):
+    return bridge.tap_idle_new, t.body, t.mid, t.sent
+
+
+def retry_job(bridge, t):
+    def retry(job):
+        try:
+            return job_failures.retry(job, trace_id=t.trace_id)
+        except Exception:
+            tracing.write_action("bridge", "bridge.retry_job", "error", "retry_failed", t.trace_id)
+            raise
+
+    return retry, t.token
+
+
+ACTIONS = {
+    "stay": Action(lambda b, t: (b.tap_stay, t.body, t.mid, t.sent), barrier=SETTING),
+    "idle_new": Action(idle_new, barrier=SETTING),
+    "idle_summary": Action(idle_new, barrier=TURN),
+    "fallback": Action(idle_new, barrier=TURN, button=False),
+    "go": Action(lambda b, t: (b.switch_to, t.body["chat_id"], t.token), barrier=SETTING),
+    "retry_job": Action(retry_job, via="answer", name="retry", thread=True),
+    "decide_job": Action(lambda b, t: (job_failures.tap_decision, b.notices, t.body), name="decide", thread=True,
+                         owner_only=True, delete=AFTER),
+    "release_job": Action(lambda b, t: (dev_job_gates.request_release, t.token, t.body.get("release_kind"),
+                                        t.trace_id), via="answer", name="release"),
+    "sync_pr": Action(lambda b, t: (pr_sync.tap, t.token, t.body["chat_id"]), via="answer", name="sync", thread=True),
+    # The Lambda already said "Ignored": no reply.
+    "sync_ignore": Action(lambda b, t: (pr_sync.ignore, t.token, b.notices, getattr(b, "owner", None)), via=None,
+                          thread=True),
+    "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
+}
+BUTTONS = tuple(action for action, spec in ACTIONS.items() if spec.button)
+
+
+def handle(bridge, body, mid, receipt, sent):
+    """Run a host button tap with its settings barrier; False when `body` isn't one."""
+    action = body.get("command")
+    spec = ACTIONS.get(action)
+    if spec is None:
+        return False
+    allowed = str(body.get("user_id")) in bridge.allowed
+    if spec.barrier == TURN and allowed:
+        bridge.queue_setting_turn(body, mid, receipt, sent)
+        return True
+    if not spec.button:
+        return False
+    if spec.barrier == SETTING and allowed:
+        bridge.start_setting(body, sent, action, lambda: tap(bridge, body, mid, receipt, sent), receipt)
+    else:
+        tap(bridge, body, mid, receipt, sent)
+    return True
+
+
+def tap(bridge, body, mid, receipt, sent):
+    """The button step: refusals, then the action. Returns its control() result where the barrier needs it."""
+    action = body.get("command")
+    spec = ACTIONS.get(action) or ACTIONS["idle_new"]
+    if spec.delete == FIRST:
+        bridge.delete(receipt)
+    trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+    body = dict(body, trace_id=trace_id)
+    user_id = str(body.get("user_id"))
+    if user_id not in bridge.allowed or (spec.owner_only and user_id != str(bridge.owner)):
+        if spec.delete == AFTER:
+            bridge.delete(receipt)
+        tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
+        log(f"ignored a button from user {body.get('user_id')}")
+        return None
+    fn, *args = spec.call(bridge, Tap(action, body, mid, sent, trace_id))
+    if spec.via == "control":
+        target, args = bridge.control, (body, action, fn, *args)
+    elif spec.via == "answer":
+        target, args = bridge.answer, (body["chat_id"], spec.name, fn, *args)
+    else:
+        target = fn
+    if spec.delete == AFTER:
+        target, args = then_delete(spec.name, target, args, lambda: bridge.delete(receipt)), ()
+    if not spec.thread:
+        return target(*args)
+    threading.Thread(target=target, **({"args": tuple(args)} if args else {}), daemon=True).start()
+    return None
+
+
+def then_delete(name, command, args, delete):
+    """command(*args), then delete the queue message: a tap kept queued until its command has run."""
+    def run():
+        command(*args)
+        delete()
+
+    run.__name__ = run.__qualname__ = name  # the thread's target is named after the action ("decide")
+    return run

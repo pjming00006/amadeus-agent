@@ -221,6 +221,23 @@ job release). Only their wake-bot label checks use the adapter's `tapped_labels`
 The host model in `chat/owner_notice.py` is not in the Lambda bundle, so the wake bot has its own
 card model with the same meaning.
 
+### Where host button taps enter
+
+Taps on those host buttons reach the host as a queue body `{"command": <action>, "chat_id", "user_id", "token",
+"trace_id"}` (the Lambda's `bridge_taps.py`). The queue loop (`chat_bridge.py`) hands each one to
+`host/lib/chat/bridge_buttons.py`, the one platform-neutral entry:
+
+- `handle(bridge, body, mid, receipt, sent)` returns False for a body that isn't a host button tap. Otherwise it runs
+  the settings barrier where the action takes it, then `tap()`.
+- `tap()` deletes the queue message, refuses a user not allowed (and `decide_job` from anyone but the owner) with a
+  `bridge.<action>` refused `not_allowed` trace, then runs the action.
+- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, idle_new) or
+  `queue_setting_turn` (idle_summary, fallback), runs on a thread, answers through `answer()`, is owner-only, and
+  whether the queue message goes first or after the command ran (`decide_job`).
+
+Another platform (Slack socket-mode taps, later) checks the tap on its side and hands the same body to `handle()`
+with no receipt. Group-card taps (`group_card_event`) don't go through it.
+
 ## Incoming messages
 
 Everything the wake bot receives from a chat, except button taps, becomes a neutral event before any rule
@@ -246,7 +263,8 @@ hands the event to the rules.
 - **Another platform's adapter would provide** a check that the request really comes from the platform, done before
   parsing. It would also provide an actor and destination for each event, a group flag, an order number that increases
   within the same second, file references the host can download, and the platform's download limit.
-- **Still Telegram only.** Taps on the host's own buttons and their queue messages, the signed commands' queue
+- **Still Telegram only.** Taps on the host's own buttons and their queue messages (the host side is neutral:
+  `bridge_buttons.py`), the signed commands' queue
   messages (`/peer`, `/routes`, `/idle` and others), and the webhook itself.
 
 ## Task destinations
