@@ -685,8 +685,14 @@ class LambdaTapTest(unittest.TestCase):
         os.environ.update(INSTANCE_ID="i-1", SECRETS_PREFIX="/ra/secrets", ALLOWED_USER_IDS=cls.USER,
                           CHAT_QUEUE_URL="https://sqs/q")
         support.add_wake_bot_src()
+        import bridge_taps
         import handler
-        cls.h = handler
+        import telegram_cards
+        cls.h, cls.bt, cls.tg_cards = handler, bridge_taps, telegram_cards
+
+    def chat_tap(self, cq):
+        """The chat: button handler (bridge_taps) on the tap Telegram's callback query becomes."""
+        return self.bt.handle_chat_callback(self.tg_cards.parse(cq))
 
     def setUp(self):
         self.queued, self.api, self.records, self.started = [], [], [], []
@@ -712,7 +718,7 @@ class LambdaTapTest(unittest.TestCase):
     def tap(self, data, user=None, text=None):
         msg = {"message_id": 7, "chat": {"id": 1}, "text": text or self.TEXT,
                "reply_markup": {"inline_keyboard": self.keyboard}}
-        r = self.h.handle_chat_callback({"id": "cb", "data": data, "from": {"id": int(user or self.USER)},
+        r = self.chat_tap({"id": "cb", "data": data, "from": {"id": int(user or self.USER)},
                                          "message": msg})
         return json.loads(r["body"]) if r["body"].startswith("{") else r["body"]
 
@@ -759,7 +765,7 @@ class LambdaTapTest(unittest.TestCase):
         self.tap("chat:syncignore:abcd1234")
         self.assertEqual(self.queued, [])
         self.assertEqual({(r[2], r[5]) for r in self.records}, {("refused", "not the PR conflicts card")})
-        self.assertTrue(all(p["text"] == self.h.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
+        self.assertTrue(all(p["text"] == self.bt.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
         self.keyboard[0][1]["text"] = "Ignore"
         self.tap("chat:sync:abcd1234:76")
         self.assertEqual(len(self.queued), 1)
