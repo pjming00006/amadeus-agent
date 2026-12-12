@@ -26,7 +26,7 @@ Pure functions on the chat dict: the bridge holds its state lock and saves.
 import time
 from datetime import datetime
 
-from chat import conversations
+from chat import chat_kind, conversations
 import host_config  # same directory
 from tracing import tracing
 
@@ -144,7 +144,7 @@ def receive(bridge, body, save):
     the bridge doesn't know yet has nothing to react to."""
     reaction = body.get("reaction") if isinstance(body.get("reaction"), dict) else {}
     # the trace: counts and flags only, never the emoji or the message's text
-    meta = {"group": str(body.get("chat_id") or "").startswith("-"), "emoji": len(labels(reaction.get("emoji"))),
+    meta = {"group": chat_kind.is_group(body.get("chat_id") or ""), "emoji": len(labels(reaction.get("emoji"))),
             "emoji_before": len(labels(reaction.get("old")))}
     if str(body.get("user_id")) not in bridge.allowed:
         log(f"ignored reaction from user {body.get('user_id')}")

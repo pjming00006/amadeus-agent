@@ -43,7 +43,7 @@ import pathlib
 import time
 
 import host_config  # same directory
-from chat import chat_titles
+from chat import chat_kind, chat_titles
 from tracing import tracing
 
 MAX_ITEMS = 5
@@ -168,7 +168,7 @@ def where(item, chat_key):
         return ""
     if chat == str(chat_key):
         return " here (another conversation)"
-    if chat_titles.is_private(chat):
+    if chat_kind.is_private(chat):
         return " in private chat"
     title = chat_titles.cached_title(chat)
     return f" in {chat_titles.prompt_group(title)}" if title else " in a group"
@@ -213,7 +213,7 @@ def mark(chat, conv_id, now):
 
 def for_turn(state, key, turn, text, tz, save, trace_id=None, now=None, decisions_file=None, jobs_dir=None):
     """Add the digest to a private chat prompt and advance its conversation's watermark."""
-    if not chat_titles.is_private(key):
+    if not chat_kind.is_private(key):
         return text
     now = int(now or time.time())
     trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()

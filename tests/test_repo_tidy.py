@@ -69,6 +69,10 @@ WAKE_BOT_SCHEDULE_RULES = {"schedule_store.py", "task_settings.py", "tasks.py"}
 SCHEDULER_NAMES = re.compile(r"ScheduleExpression|EndDate|CreationDate|LastModificationDate|ActionAfterCompletion|"
                              r"GroupName|ResourceNotFoundException|ValidationException|\b(?:ENABLED|DISABLED)\b|\bsched\b|"
                              r"\b(?:create|update|delete|get|list)_schedules?\b")
+# Group or private chat: neutral host code asks chat.chat_kind; only the Telegram adapters know its id rule (a group's
+# id starts with "-"). These files parse command-line flags, not chat ids.
+CHAT_ID_RULE = re.compile(r"""\.startswith\(\s*['"]-['"]""")
+CHAT_ID_RULE_OK = {"mcp_host/mcp_registry.py", "tracing/tracing.py"}
 CLIENT_METHODS = {"send", "call", "edit", "edit_text", "edit_buttons", "upload", "download", "typing_while", "_message"}
 
 
@@ -116,10 +120,11 @@ def imports(source, module):
 
 
 # The neutral turn core and queue loop: a second chat platform reuses them. They import no Telegram adapter module;
-# the Telegram-named helper they still share with the Telegram code is listed in TELEGRAM_SHARED (chat_idle.py's
-# size(); notices and buttons come from notice_format).
+# the Telegram-named helpers they still share with the Telegram code are listed in TELEGRAM_SHARED (chat_idle.py's
+# size(); notices and buttons come from notice_format; telegram_chat_ids: the id rule chat_kind answers with until a
+# second platform brings its own).
 NEUTRAL_BRIDGE = {"chat_bridge.py", "turn_core.py"}
-TELEGRAM_SHARED = {"telegram_format"}
+TELEGRAM_SHARED = {"telegram_format", "telegram_chat_ids"}
 # The two pinned cards build neutral text (Markdown, notice()) and send it through the notice port
 # (owner_notice.NoticeChannel.send_card/edit_card); the Telegram adapter draws it.
 NEUTRAL_CARDS = {"overview.py", "group_cards.py"}
@@ -216,6 +221,19 @@ class RepoTidyTest(unittest.TestCase):
             with self.subTest(file=path.relative_to(LIB)):
                 self.assertFalse(imports(path.read_text(), "telegram_bridge") or "telegram_bridge" in set(
                     imported_modules(path.read_text())), "import the module that owns the name")
+
+    def test_group_checks_ask_the_chat_kind_port(self):
+        for path in sorted(LIB.rglob("*.py")):
+            name = path.relative_to(LIB).as_posix()
+            if path.name.startswith("telegram_") or name in CHAT_ID_RULE_OK:
+                continue
+            with self.subTest(file=name):
+                self.assertNotRegex(code_only(path.read_text()), CHAT_ID_RULE,
+                                    "ask chat.chat_kind whether a chat is a group or private")
+        for source in ('if str(chat).startswith("-"):', "x.startswith( '-' )"):
+            self.assertRegex(source, CHAT_ID_RULE)
+        for name in CHAT_ID_RULE_OK:
+            self.assertTrue((LIB / name).is_file(), f"remove {name} from CHAT_ID_RULE_OK")
 
     def test_raw_client_names_are_found(self):
         for source in ("def handle(tg, msg): ...", "self.tg.send(1, 'x')", "from chat.telegram_api import Telegram as T",
