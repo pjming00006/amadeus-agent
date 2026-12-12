@@ -69,7 +69,7 @@ from ra_common import user_settings
 import idle_stop  # same directory
 from tracing import tracing, turn_record
 from chat import unattended_turn
-from chat.telegram_format import BUTTON, notice, shorten
+from chat.notice_format import BUTTON, notice, shorten
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent"
 SPOOL = STATE / "job-failures"

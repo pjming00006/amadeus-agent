@@ -159,12 +159,17 @@ An agent turn talks to one `turn_channel.TurnChannel`. `telegram_bridge.main` ma
 Chat, message and file ids belong to the platform. Turn code saves them and hands them back unread.
 The turn core (`turn_core.py`) and the queue loop (`chat_bridge.py`) are platform-neutral: only
 `telegram_bridge.py` builds the Telegram client. Their file and quote helpers (`chat_files.py`,
-`chat_quotes.py`) are platform-neutral; they still share `telegram_format.py` with the Telegram code.
+`chat_quotes.py`) are platform-neutral; notices and buttons come from the neutral `notice_format.py`, and they still
+share `telegram_format.py` (through `chat_idle.py`'s `size()`) with the Telegram code.
 `tests/test_repo_tidy.py` keeps the Telegram client out of the turn modules and the Telegram adapter modules out
 of the core and the loop. `tests/test_turn_channel.py` runs turns
 on a made-up platform, and compares every Telegram request with a recording from before this channel existed.
 
-The queue, the pinned cards, the overview and the mail cards still assume Telegram. Slack keeps its own turn loop.
+The pinned overview (`overview.py`) and the group conversation cards (`group_cards.py`) build neutral text (the
+overview as Markdown: `**bold**` and `md_escape()`'d text; the group cards with `notice()`) and send and edit it with
+the notice port's `send_card` / `edit_card`: one unsplit, silent message and its exact result, for pinning. Only
+`telegram_notices.py` implements them (Telegram: `telegram_format.card_html`, `TelegramGroups`); pins and chat lookups
+still use `TelegramGroups`. The queue and the mail cards still assume Telegram. Slack keeps its own turn loop.
 
 ## Wake-bot owner cards
 

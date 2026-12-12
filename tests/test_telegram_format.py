@@ -172,6 +172,26 @@ class ChunkTest(unittest.TestCase):
             self.assertLessEqual(len(html.encode("utf-16-le")) // 2, 4000)
 
 
+class CardHtmlTest(unittest.TestCase):
+    """card_html(): a card's Markdown (the pinned overview) -> HTML, only **bold** and md_escape()'s escapes."""
+
+    def test_escaped_text_is_exactly_html_escaped(self):
+        from chat.notice_format import md_escape
+        for text in ["Fix `foo` and `bar`", "a\x00b", "<Hi> & *b* _i_ ~~s~~ [a](b) # 1. - + | > \\ {c} 你好 🙂",
+                     "**x** __y__", "`", "\\`a`\\", ""]:
+            with self.subTest(text=text):
+                self.assertEqual(tf.card_html(md_escape(text)), tf.esc(text))
+        self.assertNotEqual(tf.to_html(md_escape("Fix `foo` and `bar`")), tf.esc("Fix `foo` and `bar`"),
+                            "to_html reads code spans before escapes: why cards have their own renderer")
+
+    def test_bold_lines_and_unpaired_marks(self):
+        self.assertEqual(tf.card_html("📌 **Overview**\n\n**Dev jobs** → none"),
+                         "📌 <b>Overview</b>\n\n<b>Dev jobs</b> → none")
+        self.assertEqual(tf.card_html("**a** b **"), "<b>a</b> b **")
+        self.assertEqual(tf.card_html("1 < 2 & 3"), "1 &lt; 2 &amp; 3")
+        self.assertTrue(tags_balanced(tf.card_html("**a ** b **")))
+
+
 class FakeTelegramAPI(telegram_api.Telegram):
     """Telegram.call records the request; HTML containing `refuse` is answered like Telegram does."""
 

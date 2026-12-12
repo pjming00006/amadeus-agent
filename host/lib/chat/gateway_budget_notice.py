@@ -5,7 +5,7 @@ import threading
 
 import host_config
 from chat import owner_notice
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from gateway import gateway_budget
 from ra_common import user_settings
 from tracing import tracing

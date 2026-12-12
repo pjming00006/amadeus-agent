@@ -78,7 +78,7 @@ from devjobs import dev_job_gates, pr_validate
 from devjobs.dev_job_git import vault_git_disabled
 import host_config  # same directory
 from tracing import tracing
-from chat.telegram_format import BUTTON, notice, sync_button
+from chat.notice_format import BUTTON, notice, sync_button
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-sync.json"
 CARD_ID = re.compile(r"[0-9a-f]{8}")

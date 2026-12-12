@@ -1,5 +1,6 @@
 """The system's own Telegram messages (not the agents' replies): English only, one format
-(host/lib/chat/telegram_format.py "System messages", mirrored by the wake bot's tgfmt.py)."""
+(host/lib/chat/notice_format.py, drawn by telegram_format.py "System messages and cards", mirrored by the wake bot's
+tgfmt.py). The format itself (notice(), BUTTON, md_escape()) is tested in test_notice_format.py."""
 
 import importlib.util
 import re
@@ -7,6 +8,7 @@ import unittest
 
 import support
 
+from chat import notice_format as nf
 from chat import telegram_format as tf
 
 CJK = re.compile("[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
@@ -42,19 +44,10 @@ class EnglishOnlyTest(unittest.TestCase):
 
 
 class FormatTest(unittest.TestCase):
-    def test_notice_title_then_label_lines(self):
-        text = tf.notice("✅ Task confirmed", ("Task", "t1a2b"), ("Next run", None), ("Agent", ""), "Free text.",
-                         None, False)
-        self.assertEqual(text, "✅ Task confirmed\nTask: t1a2b\nFree text.")
-
     def test_title_entity_is_the_first_line_in_utf16_units(self):
         self.assertEqual(tf.title_entities("✅ Sent\nTo: a@b.c"), [{"type": "bold", "offset": 0, "length": 6}])
         self.assertEqual(tf.title_entities("📧 Email"), [{"type": "bold", "offset": 0, "length": 8}])  # 📧 = 2
         self.assertEqual(tf.title_entities(""), [])
-
-    def test_md_escape_survives_markdown(self):
-        label = "⏰ t1a2 · Check *PR* #12 [draft]"
-        self.assertEqual(tf.to_html(f"**{tf.md_escape(label)}**"), f"<b>{tf.esc(label)}</b>")
 
     def test_send_bolds_the_title_of_system_messages_only(self):
         tg = tf_send_recorder()
@@ -63,16 +56,12 @@ class FormatTest(unittest.TestCase):
         tg.send(1, "**hi**", markdown=True)  # an agent reply: its own Markdown, no title entity
         self.assertNotIn("entities", tg.calls[-1])
 
-    def test_buttons_are_plain_title_case(self):
-        for label in tf.BUTTON.values():
-            self.assertRegex(label, r"^[A-Z][a-z]*( (?:in|with|of|\+|[A-Z][a-z]*))*$")
-
     def test_lambda_mirror_matches(self):
         m = load_tgfmt()
         for key, label in m.BUTTON.items():
-            self.assertEqual(label, tf.BUTTON[key])
+            self.assertEqual(label, nf.BUTTON[key])
         args = ("⏰ Follow-up set", ("Next run", "Mon"), ("Reason", None), "It will check:")
-        self.assertEqual(m.notice(*args), tf.notice(*args))
+        self.assertEqual(m.notice(*args), nf.notice(*args))
         self.assertEqual(m.title_entities("📧 Email\nx"), tf.title_entities("📧 Email\nx"))
         msg = {"entities": [{"type": "bold", "offset": 0, "length": 3}, {"type": "url", "offset": 5, "length": 9}]}
         self.assertEqual(m.kept_bold(msg), [{"type": "bold", "offset": 0, "length": 3}])

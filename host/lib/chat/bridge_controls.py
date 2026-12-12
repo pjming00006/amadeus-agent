@@ -64,7 +64,7 @@ from devjobs import pr_sync
 from ra_common import Failed, Refused
 from tracing import tracing
 from host_config import log  # same directory
-from chat.telegram_format import BUTTON, notice
+from chat.notice_format import BUTTON, notice
 
 IDLE_EVERY = 30  # s between idle checks
 OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")

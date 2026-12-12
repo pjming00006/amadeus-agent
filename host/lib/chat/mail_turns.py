@@ -45,7 +45,7 @@ from chat import chat_delivery, conversations, dev_chat, unattended_turn
 from chat.chat_reply import model_refusal
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
-from chat.telegram_format import notice
+from chat.notice_format import notice
 
 if TYPE_CHECKING:
     from chat.telegram_notices import TelegramNotices

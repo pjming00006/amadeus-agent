@@ -75,7 +75,7 @@ from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: 
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
-from chat.telegram_format import notice
+from chat.notice_format import notice
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, PR_FOOTER, PR_SECTIONS, blocking_findings,  # noqa: F401
                               extract_pr_body, format_findings, has_pr_sections, parse_review, pr_body)
@@ -367,7 +367,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         log(f"job {self.job['id']}: {msg.splitlines()[0] if msg else ''}")
 
     def tell(self, title, *lines, emoji="🛠", head=None, terminal=False):
-        """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (telegram_format)."""
+        """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (notice_format)."""
         buttons = {}
         if terminal and self.job in dev_job_gates.held_leases(list_jobs(), dev_job_gates.load()):
             lines += (dev_job_gates.hold_notice(self.job),)

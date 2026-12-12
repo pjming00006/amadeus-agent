@@ -4,21 +4,10 @@ from dataclasses import dataclass
 
 import host_config
 from chat import chat_titles, telegram_api, telegram_format
-from chat.owner_notice import Delivery, Origin
+from chat.owner_notice import CardResult, Delivery, Origin
 from chat.telegram_failures import chat_failure_reason
 from chat.text_turn import Destination, MessageRef
 from tracing import tracing
-
-
-@dataclass(frozen=True)
-class CardResult:
-    ok: bool
-    message: MessageRef | None
-    moved_to: int | None
-    missing: bool
-    definitively_refused: bool
-    recheck_permission: bool
-    description: str | None
 
 
 @dataclass(frozen=True)

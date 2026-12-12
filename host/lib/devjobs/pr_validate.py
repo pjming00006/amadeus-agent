@@ -59,7 +59,7 @@ from chat import chat_delivery, owner_notice
 from devjobs import ci_results
 import host_config  # same directory
 from tracing import tracing
-from chat.telegram_format import notice
+from chat.notice_format import notice
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-validate.json"
 LOGS = pathlib.Path.home() / ".local/state/remote-agent/pr-validate"

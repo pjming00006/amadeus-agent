@@ -102,7 +102,7 @@ from chat import chat_files, chat_quotes
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import owner_notice, task_execution, unattended_turn
-from chat.telegram_format import BUTTON, continue_button, notice
+from chat.notice_format import BUTTON, continue_button, notice
 from chat.bridge_controls import COMMANDS, command_name  # noqa: F401
 from chat.chat_quotes import send_turn_reply
 from chat.text_turn import InboundText

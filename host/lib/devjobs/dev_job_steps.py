@@ -7,7 +7,7 @@ dev, fix or sync turn runs and nothing is pushed. A conflict with the fresh defa
 review, ends the job "needs attention", never "ready to merge".
 """
 
-from chat.telegram_format import shorten
+from chat.notice_format import shorten
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines, fix_turn_fields
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body

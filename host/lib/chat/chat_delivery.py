@@ -65,7 +65,7 @@ def with_note(text, line, markdown=False):
     """text with `line` after its first line (the title), escaped for Markdown text."""
     head, _, rest = text.partition("\n")
     if markdown:
-        from chat.telegram_format import md_escape
+        from chat.notice_format import md_escape
         line = md_escape(line)
     return f"{head}\n{line}" + (f"\n{rest}" if rest else "")
 
