@@ -18,7 +18,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 from chat import chat_decisions  # noqa: E402
 from chat import overview  # noqa: E402
-from chat import chat_bridge, turn_core as tb  # noqa: E402
+from chat import chat_bridge, telegram_format, telegram_notices, turn_core as tb  # noqa: E402
 from devjobs import dev_jobs, pr_sync  # noqa: E402
 import ra_common.activity as activity  # noqa: E402
 
@@ -80,11 +80,17 @@ class Paths(unittest.TestCase):
         return [(m, p) for m, p in getattr(self.tg, "calls", []) if method is None or m == method]
 
 
+def drawn(data, zone):
+    """render() as Telegram shows it: the card's Markdown through the adapter's card_html()."""
+    text, body = overview.render(data, NOW, zone)
+    return telegram_format.card_html(text), body
+
+
 class RenderTest(unittest.TestCase):
     zone = overview.host_config.zone(ZONE)
 
     def test_empty_state(self):
-        text, body = overview.render({}, NOW, self.zone)
+        text, body = drawn({}, self.zone)
         self.assertEqual(text, "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → nothing\n\n<b>Dev jobs</b> → none\n\n"
                                "<b>Next 24 h</b> → no tasks\n\nUpdated 10:00")
         self.assertNotIn("Updated", body, "the change check ignores the clock")
@@ -99,7 +105,7 @@ class RenderTest(unittest.TestCase):
                              "round": 1}],
                 "queued": [{"id": f"q{i}aaaa", "title": f"Job {i}"} for i in range(5)],
                 "due": [(NOW + timedelta(hours=h), {"id": "t1a2b", "summary": "Weekdays 09:00"}) for h in range(1, 11)]}
-        text, _ = overview.render(data, NOW, self.zone)
+        text, _ = drawn(data, self.zone)
         self.assertIn("<b>Waiting for you</b> → 9", text)
         self.assertIn("📧 Email · to a@b.c: &lt;Hi&gt; 0", text)
         self.assertEqual(text.count("📧"), 6)
@@ -114,10 +120,10 @@ class RenderTest(unittest.TestCase):
         self.assertIn("<b>Next 24 h</b> → 10 tasks", text)
         self.assertIn("⏰ 11:00 · t1a2b · Weekdays 09:00", text, "local time")
         self.assertIn("+2 more", text.split("Next 24 h")[1])
-        self.assertLessEqual(len(text), overview.TG_LIMIT)
+        self.assertLessEqual(len(text), telegram_notices.TEXT_LIMIT)
 
     def test_tasks_unavailable(self):
-        text, _ = overview.render({"tasks_error": True}, NOW, self.zone)
+        text, _ = drawn({"tasks_error": True}, self.zone)
         self.assertIn("<b>Next 24 h</b> → tasks unavailable", text)
 
 

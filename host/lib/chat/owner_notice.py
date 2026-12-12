@@ -78,6 +78,19 @@ class Delivery:
         return self.destination.chat_id if self.destination else ""
 
 
+@dataclass(frozen=True)
+class CardResult:
+    """The exact outcome of one card send or edit (a single, unsplit, silent message), e.g. to pin it."""
+
+    ok: bool
+    message: MessageRef | None
+    moved_to: int | None
+    missing: bool
+    definitively_refused: bool
+    recheck_permission: bool
+    description: str | None
+
+
 NoticeTarget = Private | Origin | Dev | NamedGroup
 DirectTarget = Private | Origin
 
@@ -95,6 +108,18 @@ class NoticeChannel(Protocol):
     def edit_text(self, destination: DirectTarget, message_id, text: str, *, html=False, buttons=None) -> bool: ...
 
     def edit_buttons(self, destination: DirectTarget, message_id) -> bool: ...
+
+    # A card the caller keeps (and may pin): one unsplit, silent message, no link previews, and the exact result.
+    # markdown=True: the text is Markdown (**bold**, md_escape()'d literal text); otherwise plain text whose first
+    # line is the title, shown bold. edit_card(buttons=None) on a plain card removes its buttons.
+    def send_card(self, destination: DirectTarget, text: str, *, markdown=False) -> CardResult: ...
+
+    def edit_card(self, destination: DirectTarget, message_id, text: str, *, markdown=False,
+                  buttons=None) -> CardResult: ...
+
+    # The whole Markdown card as this platform draws it (no cut at the message limit), e.g. to compare it with a
+    # card saved in that form.
+    def render_card(self, text: str) -> str: ...
 
     def typing_while(self, destination: DirectTarget, stop: Event) -> None: ...
 

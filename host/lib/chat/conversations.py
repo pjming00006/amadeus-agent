@@ -40,7 +40,7 @@ from datetime import datetime
 
 import host_config  # same directory
 from chat import chat_selection
-from chat.telegram_format import BUTTON, notice
+from chat.notice_format import BUTTON, notice
 
 CONV_KEYS = ("profile_id", "conv_id", "session", "title", "created", "last_active", "last_reply",
              "history", "stalled", "ctx", "context_nudge", "previous_summary", "gateway_work")

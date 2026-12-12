@@ -25,6 +25,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/chat/chat_turn.py      the bridge's running agent turn (so /new can stop it)
   lib/chat/chat_selection.py  each chat's profile selection and readiness
   lib/chat/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
+  lib/chat/notice_format.py  the system's own messages: notice(), button names, md_escape() (any chat platform)
   lib/chat/telegram_format.py agent replies' Markdown → Telegram HTML (aligned tables, bold, code, links)
   lib/chat/chat_files.py     photos/documents from the chat platform (Telegram for now) → ~/files/YYYY-MM-DD/; provider features for /agent
   lib/chat/chat_quotes.py    the message you replied to / quoted, as a prefix on the agent's prompt

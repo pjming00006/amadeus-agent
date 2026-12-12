@@ -67,7 +67,7 @@ from datetime import datetime, timezone
 import named_profiles
 from chat import chat_delivery, chat_elsewhere, chat_selection
 from chat import chat_reactions, owner_notice
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from chat import conversations
 import host_config  # same directory
 import idle_stop  # same directory

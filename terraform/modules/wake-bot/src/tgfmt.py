@@ -1,5 +1,5 @@
-"""System-message format for the wake bot: a minimal mirror of host/lib/chat/telegram_format.py's
-"System messages" section (the Lambda can't import host code; keep the two in step).
+"""System-message format for the wake bot: a minimal mirror of host/lib/chat/notice_format.py's
+"System messages" section and telegram_format.title_entities (the Lambda can't import host code; keep them in step).
 
   <emoji> <Short title>          first line, bold (a "bold" entity: nothing to escape)
   Label: value                   details, the same label names everywhere
@@ -10,7 +10,7 @@ Buttons: short English Title Case words without emoji. After a tap the message g
 BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
     "approve": "Approve",
-    # The bridge's own buttons (host lib/chat/telegram_format.py): bridge_taps.chat_button_ok checks a tap's label.
+    # The bridge's own buttons (host lib/chat/notice_format.py): bridge_taps.chat_button_ok checks a tap's label.
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
     "ignore": "Ignore", "capabilities": "View Capabilities",
@@ -48,7 +48,7 @@ def kept_bold(msg):
     return [e for e in (msg or {}).get("entities") or [] if isinstance(e, dict) and e.get("type") == "bold"]
 
 
-# Lists (/tasks): mirror of telegram_format.py's "Lists" section.
+# Lists (/tasks): mirror of notice_format.py's "Lists" section.
 TITLE_MAX = 200
 
 

@@ -41,7 +41,8 @@ reviewers, who flag deviations (`host/lib/prompts/review-rules.md`), and chat / 
 ## 3. Telegram system messages (notices)
 
 Everything the system itself sends (command answers, notices, approvals, task / deploy / dev-job updates,
-button results; not agent replies). Built with `notice()` in `host/lib/chat/telegram_format.py`, mirrored by
+button results; not agent replies). Built with `notice()` in `host/lib/chat/notice_format.py` (platform-neutral;
+`telegram_format.py` only draws it for Telegram), mirrored by
 `terraform/modules/wake-bot/src/tgfmt.py` for the Lambda (keep the two in step).
 
 ```
@@ -84,7 +85,7 @@ Reason: the hotel should have replied by then
 
 - Short **Title Case verbs, no emoji**: Confirm, Cancel, Send, Discard, Share, Approve, Wait,
   Stay in Previous, New Conversation, Retry, `Continue with <agent>`, `Deploy <sha7>`, `Deploy <sha7> Now`.
-  Shared names live in `BUTTON` (telegram_format.py / tgfmt.py).
+  Shared names live in `BUTTON` (notice_format.py / tgfmt.py).
 - After a tap the message gets `<emoji> <Result>` appended, title kept bold: `✅ Confirmed: /cancel t1a2b
   stops it`, `🗑 Cancelled`, `🗑 Discarded. Nothing was created.`
 - Callback data never changes for a restyle (old messages must still work).

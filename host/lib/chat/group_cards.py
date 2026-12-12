@@ -17,7 +17,7 @@ import idle_stop
 import usage_limits
 from chat import owner_notice
 from chat import chat_delivery, chat_selection, conversations, todos
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/group-cards.json"
@@ -386,7 +386,7 @@ class GroupCards:
         return self.render({"view": "usage"}, chat)[0]
 
     def edit(self, key, mid, text, buttons=None):
-        return self.bridge.groups.edit_card(key, mid, text, buttons=buttons)
+        return self.bridge.notices.edit_card(owner_notice.Origin(key), mid, text, buttons=buttons)
 
     def refresh_safely(self, key, st, trace=None, force=False):
         trace = trace or tracing.new_trace_id()
@@ -417,7 +417,7 @@ class GroupCards:
                 return "refused", "send_unconfirmed"
             st["sending"] = True
             self.save()
-            answer = self.bridge.groups.send_card(key, PLACEHOLDER)
+            answer = self.bridge.notices.send_card(owner_notice.Origin(key), PLACEHOLDER)
             mid = int(answer.message.message_id) if answer.message else None
             if mid or answer.definitively_refused:
                 st.update(mid=mid, pinned=False, sending=False, digest=None, paused_as=None)

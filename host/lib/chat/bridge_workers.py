@@ -33,7 +33,7 @@ from devjobs import job_failures
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
 from host_config import log  # same directory
-from chat.telegram_format import notice
+from chat.notice_format import notice
 
 MAX_TURNS = 2  # agent turns at once, across all chats (4 GB host: 2 chats + a dev job + Chromium)
 TASK_TURNS = max(1, MAX_TURNS - 1)  # task-kind turns at once: the last slot is always free for an owner chat

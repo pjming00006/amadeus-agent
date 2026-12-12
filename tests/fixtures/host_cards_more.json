@@ -1,0 +1,635 @@
+{
+ "recorded_from": "4f2dd6cbb72ab4a83d2c31ce2e1a8b8383f10352",
+ "cases": {
+  "overview repin after the pin was lost": {
+   "requests": [
+    [
+     "editMessageText",
+     {
+      "message_id": 1001,
+      "parse_mode": "HTML",
+      "chat_id": 42,
+      "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 4 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+1 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:15",
+      "disable_web_page_preview": true
+     }
+    ],
+    [
+     "getChat",
+     {
+      "chat_id": 42
+     }
+    ],
+    [
+     "pinChatMessage",
+     {
+      "chat_id": 42,
+      "message_id": 1001,
+      "disable_notification": true
+     }
+    ]
+   ],
+   "actions": [
+    [
+     "bridge",
+     "overview.refresh",
+     "ok",
+     null,
+     {
+      "mode": "repin",
+      "waiting": 11,
+      "running": 1,
+      "queued": 4,
+      "due": 10
+     }
+    ]
+   ]
+  },
+  "overview first safety refresh on saved state": {
+   "saved_state": {
+    "on": true,
+    "message_id": 1001,
+    "body": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 4 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+1 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more",
+    "at": 1796407200
+   },
+   "safety refresh": {
+    "requests": [
+     [
+      "editMessageText",
+      {
+       "message_id": 1001,
+       "parse_mode": "HTML",
+       "chat_id": 42,
+       "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 4 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+1 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:15",
+       "disable_web_page_preview": true
+      }
+     ],
+     [
+      "getChat",
+      {
+       "chat_id": 42
+      }
+     ]
+    ],
+    "actions": []
+   },
+   "next refresh": {
+    "requests": [],
+    "actions": []
+   }
+  },
+  "group card edit refused: the group moved": {
+   "refused": {
+    "requests": [
+     [
+      "getChatMember",
+      {
+       "chat_id": -401,
+       "user_id": 123
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1001,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -401,
+       "text": "💬 Current conversation\nConversation: \"Renamed\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000003:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000003:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000003:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.refresh",
+      "error",
+      "edit_failed",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": null,
+      "pinned": null,
+      "sending": null,
+      "moved": "-402"
+     },
+     "-402": {
+      "mid": null,
+      "pinned": null,
+      "sending": null,
+      "moved": null
+     }
+    }
+   },
+   "after": {
+    "requests": [
+     [
+      "getChatMember",
+      {
+       "chat_id": -402,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -402,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ],
+     [
+      "pinChatMessage",
+      {
+       "chat_id": -402,
+       "message_id": 1002,
+       "disable_notification": true
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1002,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -402,
+       "text": "💬 Current conversation\nConversation: \"Renamed\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000006:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000006:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000006:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ],
+     [
+      "getChatMember",
+      {
+       "chat_id": -402,
+       "user_id": 123
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1002,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -402,
+       "text": "💬 Current conversation\nConversation: \"Renamed\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000006:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000006:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000006:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ],
+     [
+      "getChat",
+      {
+       "chat_id": -402
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.refresh",
+      "ok",
+      "updated",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": null,
+      "pinned": null,
+      "sending": null,
+      "moved": "-402"
+     },
+     "-402": {
+      "mid": 1002,
+      "pinned": true,
+      "sending": false,
+      "moved": null
+     }
+    }
+   }
+  },
+  "group card send refused: the group moved": {
+   "refused": {
+    "requests": [
+     [
+      "getMe",
+      {}
+     ],
+     [
+      "getChatMember",
+      {
+       "chat_id": -401,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -401,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.membership",
+      "ok",
+      "changed",
+      {}
+     ],
+     [
+      "bridge",
+      "group_card.refresh",
+      "error",
+      "send_failed",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": null,
+      "pinned": null,
+      "sending": null,
+      "moved": "-402"
+     },
+     "-402": {
+      "mid": null,
+      "pinned": null,
+      "sending": null,
+      "moved": null
+     }
+    }
+   },
+   "after": {
+    "requests": [
+     [
+      "getChatMember",
+      {
+       "chat_id": -402,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -402,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ],
+     [
+      "pinChatMessage",
+      {
+       "chat_id": -402,
+       "message_id": 1001,
+       "disable_notification": true
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1001,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -402,
+       "text": "💬 Current conversation\nConversation: \"Trip\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000004:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000004:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000004:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ],
+     [
+      "getChatMember",
+      {
+       "chat_id": -402,
+       "user_id": 123
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1001,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -402,
+       "text": "💬 Current conversation\nConversation: \"Trip\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000004:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000004:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000004:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ],
+     [
+      "getChat",
+      {
+       "chat_id": -402
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.refresh",
+      "ok",
+      "updated",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": null,
+      "pinned": null,
+      "sending": null,
+      "moved": "-402"
+     },
+     "-402": {
+      "mid": 1001,
+      "pinned": true,
+      "sending": false,
+      "moved": null
+     }
+    }
+   }
+  },
+  "group card send refused for good: sent again": {
+   "refused": {
+    "requests": [
+     [
+      "getMe",
+      {}
+     ],
+     [
+      "getChatMember",
+      {
+       "chat_id": -401,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -401,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.membership",
+      "ok",
+      "changed",
+      {}
+     ],
+     [
+      "bridge",
+      "group_card.refresh",
+      "error",
+      "send_failed",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": null,
+      "pinned": false,
+      "sending": false,
+      "moved": null
+     }
+    }
+   },
+   "after": {
+    "requests": [
+     [
+      "getChatMember",
+      {
+       "chat_id": -401,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -401,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ],
+     [
+      "pinChatMessage",
+      {
+       "chat_id": -401,
+       "message_id": 1001,
+       "disable_notification": true
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1001,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -401,
+       "text": "💬 Current conversation\nConversation: \"Trip\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000004:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000004:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000004:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.refresh",
+      "ok",
+      "updated",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": 1001,
+      "pinned": true,
+      "sending": false,
+      "moved": null
+     }
+    }
+   }
+  }
+ }
+}

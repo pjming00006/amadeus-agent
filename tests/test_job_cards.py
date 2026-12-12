@@ -1,5 +1,6 @@
-"""/jobs as cards (host/lib/devjobs/dev_job_cards.py, dev_jobs.jobs_summary) and the list helpers in telegram_format.py:
-local time first, compact durations, full titles, queue order, long lists split between cards."""
+"""/jobs as cards (host/lib/devjobs/dev_job_cards.py, dev_jobs.jobs_summary) and the list helpers in
+notice_format.py and telegram_format.py: local time first, compact durations, full titles, queue order, long lists
+split between cards."""
 
 import pathlib
 import shutil
@@ -12,6 +13,7 @@ import support  # noqa: F401  (host/lib on sys.path)
 
 from devjobs import dev_job_cards as cards
 from devjobs import dev_jobs
+from chat import notice_format as nf
 from chat import telegram_format as tf
 
 NOW = datetime(2026, 12, 2, 3, 41, tzinfo=timezone.utc)  # 12/01 19:41 in Los Angeles
@@ -28,17 +30,17 @@ class HelpersTest(unittest.TestCase):
     def test_compact_duration(self):
         for secs, want in ((45, "45s"), (26 * 60 + 5, "26m"), (72 * 60, "1h12m"), (3600, "1h"),
                            (51 * 3600, "2d3h"), (48 * 3600, "2d")):
-            self.assertEqual(tf.compact_duration(secs), want)
-        self.assertIsNone(tf.compact_duration(None))
-        self.assertIsNone(tf.compact_duration(-1))
+            self.assertEqual(nf.compact_duration(secs), want)
+        self.assertIsNone(nf.compact_duration(None))
+        self.assertIsNone(nf.compact_duration(-1))
 
     def test_shorten_keeps_titles_whole_up_to_200(self):
-        self.assertEqual(tf.shorten(LONG_TITLE), LONG_TITLE)
+        self.assertEqual(nf.shorten(LONG_TITLE), LONG_TITLE)
         long = "word " * 60
-        cut = tf.shorten(long)
+        cut = nf.shorten(long)
         self.assertTrue(cut.endswith("word…"), cut)
         self.assertLessEqual(len(cut), 200)
-        self.assertEqual(tf.shorten("a\n  b"), "a b")
+        self.assertEqual(nf.shorten("a\n  b"), "a b")
 
     def test_split_messages_between_cards(self):
         text = "🛠 Dev jobs\n\n" + "\n\n".join(f"✅ card {i}\n  " + "x" * 300 for i in range(30))

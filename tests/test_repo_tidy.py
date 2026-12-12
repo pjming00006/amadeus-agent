@@ -115,19 +115,24 @@ def imports(source, module):
 
 
 # The neutral turn core and queue loop: a second chat platform reuses them. They import no Telegram adapter module;
-# the Telegram-named helper they still share with the Telegram code is listed in TELEGRAM_SHARED.
+# the Telegram-named helper they still share with the Telegram code is listed in TELEGRAM_SHARED (chat_idle.py's
+# size(); notices and buttons come from notice_format).
 NEUTRAL_BRIDGE = {"chat_bridge.py", "turn_core.py"}
 TELEGRAM_SHARED = {"telegram_format"}
+# The two pinned cards build neutral text (Markdown, notice()) and send it through the notice port
+# (owner_notice.NoticeChannel.send_card/edit_card); the Telegram adapter draws it.
+NEUTRAL_CARDS = {"overview.py", "group_cards.py"}
+CARD_ADAPTER_MODULES = {"telegram_format", "telegram_groups", "html"}
 
 
 def imported_modules(source):
-    """The last part of every module source imports, at any level (from chat import x -> x)."""
+    """The last part of every module source imports, at any level (from chat import x -> x; from . import x -> x)."""
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             yield from (alias.name.rsplit(".", 1)[-1] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             yield (node.module or "").rsplit(".", 1)[-1]
-            if node.module == "chat":
+            if node.module in ("chat", None):
                 yield from (alias.name for alias in node.names)
 
 
@@ -192,6 +197,14 @@ class RepoTidyTest(unittest.TestCase):
                 self.assertLessEqual(found, TELEGRAM_SHARED, "only telegram_bridge.py builds the Telegram client")
         self.assertEqual(set(imported_modules("from chat import telegram_api\nfrom chat.telegram_notices import X")),
                          {"chat", "telegram_api", "telegram_notices"})
+        relative = "from . import telegram_format as tf\nfrom .telegram_groups import X"
+        self.assertLessEqual({"telegram_format", "telegram_groups"}, set(imported_modules(relative)))
+
+    def test_pinned_cards_leave_formatting_to_the_adapter(self):
+        for name in sorted(NEUTRAL_CARDS):
+            with self.subTest(file=name):
+                found = set(imported_modules((LIB / "chat" / name).read_text())) & CARD_ADAPTER_MODULES
+                self.assertEqual(found, set(), "build Markdown or notice() text; send it with notices.send_card")
 
     def test_telegram_bridge_is_only_startup(self):
         tree = ast.parse((LIB / "chat/telegram_bridge.py").read_text())

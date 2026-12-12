@@ -149,7 +149,10 @@ host/lib/laptop_mcp_auth.py   local bearer for the laptop-browser MCP server (in
                             HTTP request checks); docs/architecture/laptop-browser.md
 host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> fullbrowser -> home -> laptop -> owner; host names,
                             levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
-host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
+host/lib/chat/notice_format.py   platform-neutral system-message text: notice(), BUTTON, md_escape(), shorten(),
+                            compact_duration() (docs/STYLE.md; mirrored by wake-bot/src/tgfmt.py)
+host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback);
+                            title_entities() and card_html() draw notices and Markdown cards for Telegram
 host/lib/chat/telegram_groups.py  Telegram pins, chat and member lookups, migration and named groups
 host/lib/chat/telegram_notices.py Telegram notice delivery, file uploads, agent answers and file downloads
 host/lib/chat/chat_quotes.py     replied-to/quoted message ("reply_to" from the Lambda's telegram_inbound.quote_of) -> prompt prefix

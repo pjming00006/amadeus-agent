@@ -28,7 +28,7 @@ from functools import partial
 
 from chat import owner_notice
 from chat import chat_files
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from tracing import tracing
 
 FEATURE = "local-model"
