@@ -111,8 +111,6 @@ JOB_TIMEOUT = 120 * 60  # whole job: dev + all review/fix rounds
 ID_RE = re.compile(r"^[a-z0-9]{6}$")
 # Stubs that stand in for the other agent CLIs in dev-job sessions (RA_CLI_GUARD, lib/cli_guard.py).
 CLI_GUARD_DIR = HOME / ".local/state/remote-agent/cli-guard"
-# Fix-round prompt: at most this much of `git diff --stat` and `git log --oneline` inline.
-FIX_CONTEXT_CHARS = 4000
 
 
 log = host_config.log
@@ -559,39 +557,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             return False
         job_action(self.job, "comment", "ok", stage=stage, pr=number)
         return True
-
-    def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
-        """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
-        is and how to see it (plus the commits and diffstat so far), the previous PR description and
-        the reviewer's blocking findings."""
-        description = extract_pr_body(summary) or (summary or "").partition(FOLLOWUPS_SECTION)[0]
-
-        def inline(*args):
-            out = git(dev_dir, *args, check=False)
-            if len(out) > FIX_CONTEXT_CHARS:
-                out = out[:FIX_CONTEXT_CHARS].rstrip() + "\n… (cut; run the command for the rest)"
-            return out or "(none)"
-
-        rounds = dev_job_cards.review_rounds(self.job)
-        review_round = rnd or self.job["decision_round"]
-        position = (f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}."
-                    if rnd else f"The owner queued this fix after review round {review_round} of the previous job.")
-        return (
-            f"Task:\n{self.job['task']}\n\n"
-            f"{position} "
-            f"An earlier dev session already did the task on branch `{branch}`, which is checked out in "
-            "your current directory, and a reviewer asked for changes. You start without that session's "
-            f"memory: before changing anything, look at what was done with `git log {base_ref}..HEAD` and "
-            f"`git diff {base_ref}...HEAD`, and read the files involved.\n\n"
-            f"Commits so far (git log --oneline {base_ref}..HEAD):\n{inline('log', '--oneline', f'{base_ref}..HEAD')}\n\n"
-            f"Files changed (git diff --stat {base_ref}...HEAD):\n{inline('diff', '--stat', f'{base_ref}...HEAD')}\n\n"
-            f"PR description from the previous round:\n{description}\n\n"
-            f"The reviewer's blocking findings (review round {review_round}):\n"
-            f"{format_findings(result, blocking_only=True)}\n\n"
-            "Fix what you agree with, commit on this branch, and say briefly what you changed and what you "
-            "disagree with (and why). After that, end your reply with the updated PR body for the whole "
-            "change as it now stands, in the same format (## Why, ## What, ## Validation, ## Deployment), "
-            "starting at the ## Why heading. A fix to the PR description alone needs no commit.")
 
     def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
         """After a dev fix turn: push new commits, if any, and update the PR description either way

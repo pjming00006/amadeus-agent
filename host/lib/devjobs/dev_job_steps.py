@@ -10,10 +10,14 @@ review, ends the job "needs attention", never "ready to merge".
 from chat.telegram_format import shorten
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines
-from devjobs.dev_job_pr import blocking_findings, extract_pr_body, format_findings, pr_body
+from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.dev_job_sync import NeedsAttention, files_line
 from devjobs.job_queue import finish_job, job_action
+
+
+# Fix-round prompt: at most this much of `git diff --stat` and `git log --oneline` inline.
+FIX_CONTEXT_CHARS = 4000
 
 
 class JobSteps:
@@ -192,6 +196,39 @@ class JobSteps:
             summary = self.summary
         self.phase = None
         return verdict, result
+
+    def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
+        """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
+        is and how to see it (plus the commits and diffstat so far), the previous PR description and
+        the reviewer's blocking findings."""
+        description = extract_pr_body(summary) or (summary or "").partition(FOLLOWUPS_SECTION)[0]
+
+        def inline(*args):
+            out = self._git(dev_dir, *args, check=False)
+            if len(out) > FIX_CONTEXT_CHARS:
+                out = out[:FIX_CONTEXT_CHARS].rstrip() + "\n… (cut; run the command for the rest)"
+            return out or "(none)"
+
+        rounds = review_rounds(self.job)
+        review_round = rnd or self.job["decision_round"]
+        position = (f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}."
+                    if rnd else f"The owner queued this fix after review round {review_round} of the previous job.")
+        return (
+            f"Task:\n{self.job['task']}\n\n"
+            f"{position} "
+            f"An earlier dev session already did the task on branch `{branch}`, which is checked out in "
+            "your current directory, and a reviewer asked for changes. You start without that session's "
+            f"memory: before changing anything, look at what was done with `git log {base_ref}..HEAD` and "
+            f"`git diff {base_ref}...HEAD`, and read the files involved.\n\n"
+            f"Commits so far (git log --oneline {base_ref}..HEAD):\n{inline('log', '--oneline', f'{base_ref}..HEAD')}\n\n"
+            f"Files changed (git diff --stat {base_ref}...HEAD):\n{inline('diff', '--stat', f'{base_ref}...HEAD')}\n\n"
+            f"PR description from the previous round:\n{description}\n\n"
+            f"The reviewer's blocking findings (review round {review_round}):\n"
+            f"{format_findings(result, blocking_only=True)}\n\n"
+            "Fix what you agree with, commit on this branch, and say briefly what you changed and what you "
+            "disagree with (and why). After that, end your reply with the updated PR body for the whole "
+            "change as it now stands, in the same format (## Why, ## What, ## Validation, ## Deployment), "
+            "starting at the ## Why heading. A fix to the PR description alone needs no commit.")
 
     def run_review_fix(self, rnd, summary, result):
         job, dev_dir = self.job, self.dev_dir
