@@ -12,11 +12,10 @@ current(): the recorded kind of the turn this process is part of (agent-dev, age
 treat it as read-only: fail closed).
 
 sign(what, obj): `sudo ra-turn sign task|job|decision` -> root's signed request / job stamp / decision (agent-tasks,
-dev_jobs.queue_job, agent-dev decide); check_decision(req): `sudo ra-turn check decision` (a paused job's runner);
+dev_jobs.queue_job, agent-dev decide); check_decision(req): `sudo ra-turn check decision` (the dev-job worker);
 check_job(job): `sudo ra-turn check job` (the dev-job runner, before it runs a job); verify_job(job): `sudo ra-turn
 verify job` (the bridge's Retry tap: root's own copy of the failed job, when its record wasn't changed);
-pause_job(id) / resume_job(job): `sudo ra-turn pause|resume job` (a job's decision pause, and waiting again after a
-worker restart: lib/devjobs/dev_job_decision.py). All return
+All return
 (result, problem, refused): refused is True when root said no (exit 3), not when it couldn't be asked. trace_id:
 passed to root as RA_TRACE_ID (sudo keeps it), so root's action event joins the job's trace.
 
@@ -163,21 +162,9 @@ def check_job(job, run=None, trace_id=None):
 
 
 def check_decision(req, run=None, trace_id=None):
-    """Root checks the owner's signed decision for a paused job (`sudo ra-turn check decision`, the runner only).
+    """Root checks the owner's signed decision for a finished job (`sudo ra-turn check decision`, the runner only).
     req: {"job", "since", "decision"}. -> ({"job", "choice"}, None, False) or (None, problem, refused)."""
     return _json_answer(*_root(["check", "decision"], req, run, trace_id))
-
-
-def pause_job(job_id, commit, pr, run=None, trace_id=None):
-    """Root keeps when this job's decision pause began, its reviewed commit and its PR number or None (`sudo ra-turn
-    pause job`, the runner only, once per job). -> ({"job", "since"}, None, False) or (None, problem, refused)."""
-    return _json_answer(*_root(["pause", "job"], {"job": job_id, "commit": commit, "pr": pr}, run, trace_id))
-
-
-def resume_job(job, run=None, trace_id=None):
-    """Root checks a job that waited for a decision when the worker restarted (`sudo ra-turn resume job`, the
-    worker's main process only). -> ({"job": root's copy, "since"}, None, False) or (None, problem, refused)."""
-    return _json_answer(*_root(["resume", "job"], job, run, trace_id))
 
 
 def sign_continuation(job, trace_id=None):

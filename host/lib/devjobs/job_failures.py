@@ -29,14 +29,14 @@ conversation is current never changes. With a dev chat set (/devchat, lib/chat/d
 there instead (route_of): the origin conversation is resumed only when it is in that chat. A dev chat the owner isn't
 in is skipped with a "↪️ Sent here" line under the label.
 
-Decision turns (lib/devjobs/dev_job_decision.py): a job whose review round 2 still has blocking findings pauses
-for the owner, and report_decision(job) spools SPOOL/<epoch>-<id>.decide.json = {"v": 1, "job": "<id>",
-"decide": true}. For an allowlisted owner, the bridge first tries to resume the origin conversation in its
+Decision turns (lib/devjobs/dev_job_decision.py): a job that ends with blocking findings can need an early
+or final choice. report_decision(job) spools SPOOL/<epoch>-<id>.decide.json = {"v": 1, "job": "<id>",
+"decide": true, "kind": "early" or "final"}. For an allowlisted owner, the bridge first tries to resume the origin conversation in its
 own chat if the owner is still in it. If it can't resume there, it uses the investigation route.
 The same read-only "jobfail" record applies, so the turn can't run agent-dev decide/start/cancel, and it has its own prompt
 (lib/prompts/job-decision.md: the open findings from job["decision"]["findings"], in the untrusted block),
 label "🛠 Job <id> needs a decision", no Retry button, task id "jobdecide-<id>", done key "<id>.decide". It is
-taken only while the job still waits (status "running", decision "waiting") and isn't held back by PER_DAY
+taken only while the job still waits (status "done", decision "waiting" or "timeout") and isn't held back by PER_DAY
 (at most one per job).
 
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
@@ -60,7 +60,7 @@ from datetime import datetime, timezone
 import accounts  # same directory
 import job_routes
 from chat import chat_selection
-from devjobs import dev_job_cards, dev_job_leases
+from devjobs import dev_job_cards, dev_job_decision
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
@@ -118,12 +118,12 @@ def report(job, note=log, now=None):
 
 
 def report_decision(job, note=log, now=None):
-    """The job just paused for the owner's decision: spool its decision turn. Never raises."""
+    """The job just ended and needs the owner's decision: spool its decision turn. Never raises."""
     try:
         if (job.get("origin") or {}).get("kind") == KIND:
             return None
         path = SPOOL / f"{int(now or time.time())}-{job['id']}{DECIDE}.json"
-        host_config.write_json(path, {"v": 1, "job": job["id"], "decide": True})
+        host_config.write_json(path, {"v": 1, "job": job["id"], "decide": True, "kind": job["decision"]["kind"]})
         note("spooled for a decision turn")
         return path
     except Exception as e:  # noqa: BLE001  (the worker goes on)
@@ -182,8 +182,10 @@ def why_not(job, now, decide=False):
     if not job:
         return "no such job"
     if decide:
-        if not dev_job_leases.needs_decision(job):
+        if not dev_job_decision.pending(job):
             return f"it doesn't wait for a decision (it is {job.get('status')})"
+        if newer := dev_job_decision.newer_continuation(job, dev_jobs().list_jobs()):
+            return f"the newer job {newer['id']} replaced it"
     elif job.get("status") != "failed":
         return f"it is {job.get('status')}"
     if not decide and finished_at(job) < now - MAX_AGE:
@@ -219,6 +221,8 @@ def waiting(now=None):
         ok = (isinstance(entry, dict) and entry.get("v") == 1 and entry.get("job") == job_id
               and bool(entry.get("decide")) == decide)
         job = load(job_id) if ok else None
+        if decide and job and entry.get("kind") != (job.get("decision") or {}).get("kind"):
+            ok = False
         why = why_not(job, now, decide) if ok else "not a valid spool entry"
         if why:
             log(f"job {'decision' if decide else 'failure'} {name}: {why}; not run")
@@ -300,7 +304,7 @@ def _tick(bridge, now):
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": key,
                                  "body": body})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id, decide), activity, now))
-        log(f"{'decision turn for paused' if decide else 'investigation of failed'} job {job_id} queued")
+        log(f"{'decision turn for' if decide else 'investigation of failed'} job {job_id} queued")
 
 
 def taken(item):
@@ -371,10 +375,15 @@ def decision_prompt(job, resumed=False, tag=None):
     d = job.get("decision") if isinstance(job.get("decision"), dict) else {}
     findings = "\n".join(f"{n}. {line}" for n, line in enumerate(d.get("findings") or [], 1)
                          if isinstance(line, str))
+    choices = ("**continue** (one fix and review round), **accept** (record PR follow-ups), or "
+               "**stop** (release the files and leave the PR open)" if d["kind"] == "early" else
+               "**more3** (up to three fix and review rounds), **more1** (one fix and review round), or "
+               "**release** (release the files and leave the PR open)")
     values = {"CONTEXT": "You queued this job earlier in this conversation.\n\n" if resumed else "",
               "JOB": job["id"], "TITLE": untrusted(job.get("title") or "-"), "REPO": job.get("repo") or "-",
               "LINK": job.get("pr_url") or job.get("compare_url") or "-", "ROUND": str(d.get("round") or 2),
-              "MAX": str(dev_job_cards.review_rounds(job)), "SINCE": d.get("since") or "-",
+              "MAX": str(dev_job_cards.review_rounds(job)), "KIND": d["kind"], "CHOICES": choices,
+              "RELEASED": "yes" if d["state"] == "timeout" else "no",
               "FINDINGS": untrusted(findings[:FINDINGS_CHARS] or "-"), "TAG": tag}
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), DECISION_PROMPT.read_text())
 
@@ -544,6 +553,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
         new = dj.new_job(kept["repo"], kept["task"], kept.get("title"), kept.get("agent"), account,
                          kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id,
                          after=kept.get("after"), keep_hold=kept.get("keep_hold"), review_only=kept.get("review_only"),
+                         max_rounds=kept.get("max_rounds"),
                          **dj.route_fields(kept))
         try:
             dj.queue_job(new, trace_id=trace_id)

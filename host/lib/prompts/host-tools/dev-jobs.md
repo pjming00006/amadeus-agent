@@ -15,7 +15,7 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   `agent/*` branch. `--task` defaults to the earlier job's task. Unresolved PRs hold their files until merged,
   closed, or released by the owner. A continuation uses the held scope by default. A held lease with no owner
   decision is auto-released after a set time (default 2 h); add `--keep-hold` only when the owner wants a PR
-  to keep its files until they decide.
+  to keep its files until they decide. An early or final decision uses its own 4 h window.
 - Add `--review-only` to a `--continue` only when the owner wants a review and no fixes, e.g. for a PR someone
   else wrote: the job runs `make validate` once, reviews once, posts the review on the PR and ends. It never runs a
   dev, fix or sync turn and never pushes; the PR's author pushes the fixes, then the owner asks for another review.
@@ -43,14 +43,16 @@ Rules:
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.
 
-Owner decision after review round 2: when round 2 of a job still has blocking findings, the job pauses
-("needs decision" in `agent-dev list` / `show`) instead of fixing again. One read-only turn lists the findings,
-in the conversation that queued the job if it can still resume there, with the usual dev chat route as a
-fallback. Explain the findings in plain words, recommend a choice and name the three options.
-- `continue`: take the next free slot ahead of queued jobs, then run one more fix and review round. The job
-  shows "waiting for a free slot" if it can't resume yet. The owner can still cancel it.
-- `accept`: the job ends done, "accepted with follow-ups"; the findings go on the PR as follow-ups
-- `stop`: the job ends with findings left
-That turn can't run `agent-dev`. Once the owner answers in chat, run `agent-dev decide JOB_ID
-continue|accept|stop` with their choice. Run it only because the owner said so in this chat, never on your own
-judgment. No decision within 24 h ends the job with findings left.
+A job can end with blocking findings and need an owner decision. Sync and review-only jobs skip this step.
+A read-only turn explains the findings and choices in the original conversation when available, with the
+usual dev route as a fallback.
+
+- **Early**, after review round 2 of a new job with another round available. `continue` queues one fix and
+  review round. `accept` records the findings as PR follow-ups. `stop` releases the files and leaves the PR open.
+- **Final**, after the last allowed review of a new job or continuation. `more3` queues up to three fix and
+  review rounds. `more1` queues one. `release` releases the files and leaves the PR open.
+
+The PR holds its files for 4 h. You can still decide after the files are released. A continuation takes
+priority over new jobs and can end in a new final decision. Use `agent-dev show JOB_ID` to check its state.
+Run `agent-dev decide JOB_ID CHOICE` only after the owner gives that choice in chat. The read-only decision
+turn can't run this command.

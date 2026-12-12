@@ -191,7 +191,7 @@ class ReviewSteps:
             elif (pr.get("base") or {}).get("ref") != self.base:
                 reason = "pr_base_mismatch"
                 message = f"PR #{number} must target {self.base}. Check the target branch before retrying."
-            elif stage in ("final", "resume") and pr.get("head", {}).get("sha") != self.job["review_commit"]:
+            elif stage == "final" and pr.get("head", {}).get("sha") != self.job["review_commit"]:
                 reason = "pr_head_changed"
                 message = f"PR #{number} has a new head. Run a review of the latest commit."
         tracing.write_action("dev_job", "dev_job.verify_pr", "error" if reason else "ok", reason,

@@ -26,15 +26,9 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    It fixes and pushes, then the reviewer checks the fixes and changed code. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
-   The default is **3 review rounds** and the time limit is **120 minutes** per job. Change the review round quota in `/settings limits`. If review round 2 still has blocking findings and another round is available,
-   the job pauses (`needs decision`). The agent explains the findings in the conversation that queued it
-   if it can still resume there. Otherwise it uses the dev chat or the usual chat fallback. Answer
-   there with **continue** (one more fix and review round), **accept** (done, "accepted with follow-ups": the
-   findings go on the PR as follow-ups) or **stop** (done, findings left); the agent runs
-   `agent-dev decide ID continue|accept|stop`. No answer within 24 h ends it with findings left.
-   After **continue**, the job takes the next free slot ahead of queued jobs. You can cancel it
-   while it shows `waiting for a free slot`
-   ([details](../architecture/dev-jobs.md#background-dev-jobs)).
+   The default is **3 review rounds**, with a **120 minute** time limit per job.
+   Change the review round quota in `/settings limits`. If blocking findings remain, the job may end
+   with a [decision for you](#owner-decisions).
    If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
    agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
    PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
@@ -71,6 +65,29 @@ Use `--clear` in place of the model to restore the provider default. When creati
 
 Queue one complete feature per job. For a request with several separable features, queue them with
 `--after` to set the order up front. State non-goals and any rare cases that can wait.
+
+#### Owner decisions
+
+The job ends and frees its worker slot when it needs a decision. The agent explains the open
+findings in the conversation that queued the job, or through the dev chat route.
+
+- **Early** means a new job finished review round 2 with blocking findings and had another round
+  available. Choose `continue` to queue one fix and review round, `accept` to record the findings
+  as PR follow-ups, or `stop` to release the files and leave the PR open. Acceptance checks that the
+  reviewed commit is still current and merges cleanly.
+- **Final** means the last allowed review of a new job or continuation still had blocking findings.
+  Choose `more3` or `more1` to queue up to three or one fix and review rounds, or `release` to
+  release the files and leave the PR open. A continuation can end with another final decision.
+- Sync and review-only jobs skip these decisions.
+
+Reply in chat and the agent runs `agent-dev decide JOB_ID CHOICE`. A continuation starts with the
+open findings, runs ahead of new jobs and uses the PR's held files. Once a newer continuation
+exists, use its job ID for decisions.
+
+`agent-dev list` and `agent-dev show` show the kind and time spent waiting. After **4 h** the worker
+releases the files, including for a job started with `--keep-hold`. You can still decide after the
+release while the PR is open. The host can sleep while it waits for you. If the host was off,
+the worker checks for expired holds when it starts.
 
 **Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
 it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
@@ -175,7 +192,8 @@ continuation ID. Use `/stopjob ID` or `agent-dev cancel ID` to cancel the contin
 the holder's PR closes unmerged or you release its lease. You can waive the continuation's dependency with
 **Release** under `/job ID`.
 
-**Auto-release.** If you don't decide on an unresolved PR (Release, a continuation or Sync, merge, close)
+**Auto-release.** Jobs with an early or final decision use the 4 h window above. For other unresolved PRs,
+if you leave the PR open without releasing, continuing or syncing it
 within `dev_jobs_auto_release_minutes` (default `120`, `0` = never) after its hold began, the worker releases
 its lease as if you had tapped **Release**, also on its first pass after the host was off past that time. You
 get one line where the result notice went: the job, the PR, that overlapping jobs may start now and that the PR

@@ -77,8 +77,8 @@ from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, 
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.telegram_format import notice
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
-from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
-                        has_pr_sections, parse_review, pr_body)
+from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, PR_FOOTER, PR_SECTIONS, blocking_findings,  # noqa: F401
+                              extract_pr_body, format_findings, has_pr_sections, parse_review, pr_body)
 # Review turns: the verdict from the whole turn or one re-ask, posted on the PR.
 from devjobs.dev_job_review import ReviewSteps, format_review  # noqa: F401
 # Salvage/continue helpers; re-exported for bin/agent-dev and tests (dev_jobs.parse_continue_ref, ...).
@@ -93,8 +93,8 @@ from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
 from devjobs.dev_job_git import JobError, git, github_repo_from_url
 from devjobs.dev_job_steps import JobSteps
-from devjobs.dev_job_decision import (ACCEPTED, CHOICES as DECISIONS, DecisionSteps,  # noqa: F401 (agent-dev)
-                                     decision_path, pause_path)
+from devjobs import dev_job_decision as decisions
+from devjobs.dev_job_decision import ACCEPTED, NEEDS_DECISION
 from devjobs.dev_job_routing import RouteSteps, SafeStartFailure, route_fields
 from devjobs import dev_job_worker
 from ra_common.signed import job_branch
@@ -322,7 +322,7 @@ def load_rules(path, **values):
     return text
 
 
-class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
+class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps, RouteSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
@@ -379,8 +379,6 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
     def update(self, **kw):
         self.job.update(kw)
         save_job(self.job)
-        if "decision" in kw:  # a job waiting for the owner's decision holds no keep-awake hold (dev_job_worker)
-            dev_job_worker.AWAKE.set()
 
     def fail(self, msg, reason=None):
         raise JobError(msg, reason=reason)
@@ -575,9 +573,12 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
             return out or "(none)"
 
         rounds = dev_job_cards.review_rounds(self.job)
+        review_round = rnd or self.job["decision_round"]
+        position = (f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}."
+                    if rnd else f"The owner queued this fix after review round {review_round} of the previous job.")
         return (
             f"Task:\n{self.job['task']}\n\n"
-            f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}. "
+            f"{position} "
             f"An earlier dev session already did the task on branch `{branch}`, which is checked out in "
             "your current directory, and a reviewer asked for changes. You start without that session's "
             f"memory: before changing anything, look at what was done with `git log {base_ref}..HEAD` and "
@@ -585,7 +586,7 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
             f"Commits so far (git log --oneline {base_ref}..HEAD):\n{inline('log', '--oneline', f'{base_ref}..HEAD')}\n\n"
             f"Files changed (git diff --stat {base_ref}...HEAD):\n{inline('diff', '--stat', f'{base_ref}...HEAD')}\n\n"
             f"PR description from the previous round:\n{description}\n\n"
-            f"The reviewer's blocking findings (review round {rnd}):\n"
+            f"The reviewer's blocking findings (review round {review_round}):\n"
             f"{format_findings(result, blocking_only=True)}\n\n"
             "Fix what you agree with, commit on this branch, and say briefly what you changed and what you "
             "disagree with (and why). After that, end your reply with the updated PR body for the whole "
@@ -654,6 +655,7 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
             target["pr"] = job["pr_number"]
         child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
+                        max_rounds=job.get("max_rounds"),
                         selection=job.get("selection"), **route_fields(job), after=[holder["id"]], continuation_of=jid,
                         sync=job.get("sync"), merge_review=sync, keep_hold=job.get("keep_hold"),
                         review_only=job.get("review_only"))
@@ -681,12 +683,13 @@ def review_words(job):
     return f"approved after {job['round']} round(s)"
 
 
-def run_job(job, tg, default_chat, *, legacy_holder=None, resume=None):  # resume: DecisionSteps.resume's since
+def run_job(job, tg, default_chat, *, legacy_holder=None):
     if not claim(job):
         return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
     runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
     continuation_id = None
+    cleaned = False
     try:
         try:
             if legacy_holder:
@@ -696,7 +699,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None, resume=None):  # resum
                 if job.get("sync") and (sync := checkpoint.get("pending_sync")):
                     runner.pending_merge_review = dict(sync, head=checkpoint["head"])
                 raise leases.PRHeld(legacy_holder)
-            verdict, result = runner.run() if resume is None else runner.resume(resume)
+            verdict, result = runner.run()
         except leases.PRHeld as e:
             holder = e.holder
             runner.note(str(e))
@@ -755,6 +758,25 @@ def run_job(job, tg, default_chat, *, legacy_holder=None, resume=None):  # resum
                         ("Link", holder.get("pr_url")), f"Cancel with /stopjob {continuation_id}.",
                         emoji="⏳", terminal=True)
             return
+        if verdict == NEEDS_DECISION:
+            # Free the branch before publishing the decision, so its continuation can check it out.
+            remove_checkouts(job, runner.note)
+            cleaned = True
+            rnd = job["round"]
+            kind = decisions.decision_kind(job, rnd, dev_job_cards.review_rounds(job))
+            history = job.pop("review_history")
+            data = {"state": "waiting", "kind": kind, "round": rnd, "since": now_iso(),
+                    "findings": history[-1]["findings"], "history": history}
+            found = blocking_findings(result)
+            finish_job(job, "done", "ok", NEEDS_DECISION, verdict=verdict, followups=followups,
+                       decision=data, decision_findings=found)
+            job_action(job, "decision", "ok", "waiting", kind=kind, round=rnd, findings=len(found))
+            job_failures.report_decision(job, runner.note)
+            runner.tell("waiting for decision", ("Findings", len(found)), ("Link", target),
+                        ("Choices", decisions.choice_text(kind)),
+                        f"Files are released after {decisions.DECISION_TIMEOUT // 3600} h. You can still decide later.",
+                        emoji="⚠️", terminal=True)
+            return
         finish_job(job, "done", "ok", verdict=verdict, followups=followups)
         followups_detail = dev_job_cards.followups_line(job)
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
@@ -782,12 +804,11 @@ def run_job(job, tg, default_chat, *, legacy_holder=None, resume=None):  # resum
             job.pop("waiting", None)
             save_job(job)
         trace_job_timing(job)
-        if continuation_id and not legacy_holder:
+        if cleaned or (continuation_id and not legacy_holder):
             runner.logf.close()
         else:
             runner.cleanup()
         (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
-        pause_path(job["id"]).unlink(missing_ok=True)
         leases.unmark_active(JOBS_DIR, job["id"])
 
 
