@@ -935,7 +935,7 @@ def handle_job_decision_callback(cq):
         record("failed", "not_setup")
         return answer_ok(cq, "Telegram chat isn't set up.")
     body = chat_body(chat_id, user_id, msg, "", command="decide_job", token=f"{jid}:{choice}",
-                     card_text=text, trace_id=trace_id)
+                     card_text=text, card_presentation=msg.get("entities"), trace_id=trace_id)
     try:
         send_to_bridge(body)
     except Exception:  # noqa: BLE001 (keep the buttons so the owner can retry)

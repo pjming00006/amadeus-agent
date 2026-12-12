@@ -377,7 +377,11 @@ def decision_prompt(job, tag=None):
     fixes = []
     for fix in job.get("fix_summaries", []):
         where = " of the previous job" if fix.get("previous_job") else ""
-        fixes.append(f"Fix after review {fix['round']}{where}\n{fix['summary']}")
+        stage = fix.get("stage")
+        heading = (f"Check fix after review {fix['round']}{where}" if stage == "fix_check" else
+                   "Check fix after the first dev turn" if stage == "dev_check" else
+                   f"Fix after review {fix['round']}{where}")
+        fixes.append(f"{heading}\n{fix['summary']}")
     choices = ("**continue** (one fix and review round), **accept** (record PR follow-ups), or "
                "**stop** (release the files and leave the PR open)" if d["kind"] == "early" else
                "**more3** (up to three fix and review rounds), **more1** (one fix and review round), or "
@@ -425,18 +429,26 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
     prompt_text = decision_prompt(job)
     try:
         candidates = route_dispatch.plan("decision", tb.default_agent())
-        result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates,
-                                             require_reply=True)
+        result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
     except job_routes.RouteError:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=task["id"])
         result = None
     selected, session, reply, recommendation = None, None, "", None
     if result:
-        selected, (session, raw_reply, _), trace = result
-        if trace.get("outcome") != "aborted":
+        selected, (session, raw_reply, limit), trace = result
+        # The provider may already have used tools. Only replay-safe refusals advance the route.
+        if trace.get("outcome") == "ok" and limit is None and session and raw_reply and not tb.no_update(raw_reply):
             reply, recommendation = card_reply(raw_reply, job["decision"]["kind"])
     delivery = dict(fallback=run.delivery_fallback, trace_id=trace["trace_id"], group_title=run.group_title,
                     report_what=(KIND, job["id"]))
+    if msg.get("decision_backup"):
+        def alternate(text, **options):
+            backup, note = notices.dev_route(owner, owner)
+            if str(backup) in (str(owner), str(chat)):
+                return None
+            return notices.send_dev(backup, text, owner, run.what, note, trace_id=trace["trace_id"], **options)
+
+        delivery["alternate"] = alternate
     if reply:
         reply = reply[:CARD_REPLY_CHARS].rstrip() + ("…" if len(reply) > CARD_REPLY_CHARS else "")
         agent, account = selected.agent, selected.destination.account
@@ -447,7 +459,8 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
         sent = chat_delivery.send(notices, chat, plain_decision_card(job, label), owner, run.what,
                                   buttons=decision_buttons(job), **delivery)
     tracing.write_action("bridge", "bridge.job_decision_card", "ok" if sent.ids else "error",
-                         None if sent.ids else "delivery_failed", trace["trace_id"], fallback=not bool(reply))
+                         None if sent.ids else "delivery_failed", trace["trace_id"],
+                         fallback=not bool(reply), rerouted=sent.fell_back)
 
 
 def tap_decision(notices, body):
@@ -456,18 +469,19 @@ def tap_decision(notices, body):
     job_id, _, choice = str(body.get("token") or "").partition(":")
     if choice not in DECISION_BUTTONS or not body.get("message_id") or not body.get("card_text"):
         return "refused", "invalid_card"
-    outcome, reason, message = dev_job_decision.submit(job_id, choice, trace_id=trace_id)
+    outcome, reason, message = dev_job_decision.submit(job_id, choice, trace_id=trace_id, verify_pr=True)
     if outcome == "ok":
         time_label = datetime.now(host_config.zone(host_config.owner_tz_name())).strftime("%H:%M")
         footer = f"✅ {DECISION_BUTTONS[choice]} ({time_label})"
     elif outcome == "refused":
         footer = f"⚠️ Card out of date: {shorten(message, 240)}"
     else:
-        # Keep the buttons when signing is temporarily unavailable.
-        notices.send_text(Origin(body["chat_id"]), notice("⚠️ Decision not recorded", "Tap again in a minute."))
+        detail = message if reason == "pr_unverified" else None
+        notices.send_text(Origin(body["chat_id"]),
+                          notice("⚠️ Decision not recorded", detail, "Tap again in a minute."))
         return outcome, reason
     ref = notices.message_ref(Origin(body["chat_id"]), body["message_id"])
-    edited = notices.edit_notice(ref, f"{body['card_text']}\n\n{footer}")
+    edited = notices.finish_card(ref, body["card_text"], footer, presentation=body.get("card_presentation"))
     tracing.write_action("bridge", "bridge.job_decision_card_edit", "ok" if edited else "error",
                          None if edited else "edit_failed", trace_id)
     return outcome, reason
@@ -565,7 +579,7 @@ def run(tb, notices, agents, msg, state=None, lock=None, *, allowed=()):
         if isinstance(backup, tuple) and (str(chat_id) != str(job.get("chat_id") or "")
                                           or not can_use_origin(notices, str(chat_id), owner, allowed, cached=False)):
             chat_id, chat_note = backup
-            msg = dict(msg, chat_id=chat_id, delivery_fallback=chat_note)
+            msg = dict(msg, chat_id=chat_id, delivery_fallback=chat_note, decision_backup=None)
         return run_decision(tb, notices, agents, msg, job, label, trace, t, state, lock)
     r = Run(job, owner, msg.get("delivery_fallback"), chat_id)
     origin = resumable(state, lock, chat_id, job, agents)

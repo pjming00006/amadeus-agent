@@ -109,7 +109,8 @@ class DecisionLifecycleTest(JobHarness):
         self.assertEqual([r["round"] for r in d["history"]], [1, 2])
         self.assertNotEqual(d["history"][0]["findings"], d["findings"])
         self.assertEqual(d["history"][1]["findings"], d["findings"])
-        self.assertEqual(before["fix_summaries"], [{"round": 1, "summary": "Fixed the loop.", "previous_job": False}])
+        self.assertEqual(before["fix_summaries"],
+                         [{"round": 1, "stage": "review", "summary": "Fixed the loop.", "previous_job": False}])
         self.assertEqual(dev_jobs.running_jobs(dev_jobs.list_jobs()), [])
         self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [before])
         self.assertIn("needs decision (early) · waiting 0h 0m", agent_dev("show", JOB))
@@ -606,6 +607,33 @@ class DecisionTurnTest(BridgeBase):
         (call,) = self.calls
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
 
+    def test_origin_send_refused_parks_conversation_in_dev_chat(self):
+        self.decision_job(**self.set_up_dev_chat())
+        self.tg.refuse[self.ORIGIN_CHAT] = {
+            "ok": False, "error_code": 403, "description": "Forbidden: not enough rights to send text messages",
+        }
+        self.replies = [("card-session", "Open findings remain.\nDECISION: continue", "ok")]
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        first, card = self.tg.sent
+        self.assertEqual((first["chat_id"], first["ids"], card["chat_id"]), (self.ORIGIN_CHAT, [], self.DEV_CHAT))
+        self.assertTrue(support.agent_actions("bridge.job_decision_card")[-1]["meta"]["rerouted"])
+        turn_core.handle(support.notice_sender(self.tg), self.bridge.allowed, self.bridge.state,
+                         {"chat_id": self.DEV_CHAT, "user_id": OWNER, "text": "What will the fix change?",
+                          "reply_to": {"message_id": card["ids"][0]}})
+        self.assertEqual(self.calls[-1]["session"], "card-session")
+
+    def test_plain_card_also_uses_dev_chat_when_origin_send_is_refused(self):
+        self.decision_job(**self.set_up_dev_chat())
+        self.tg.refuse[self.ORIGIN_CHAT] = self.tg.GONE
+        self.replies = [("empty", "", "ok")]
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        first, card = self.tg.sent
+        self.assertEqual((first["chat_id"], first["ids"], card["chat_id"]), (self.ORIGIN_CHAT, [], self.DEV_CHAT))
+        self.assertIn("No recommendation: agent unavailable", card["text"])
+        self.assertEqual([label for label, _ in card["buttons"]], ["Continue", "Accept", "Stop"])
+
     def test_failed_job_still_uses_dev_chat(self):
         self.failed(**self.set_up_dev_chat())
         job_failures.tick(self.bridge, self.now)
@@ -676,7 +704,8 @@ class DecisionTurnTest(BridgeBase):
 
     def test_owner_tap_queues_one_round_and_second_tap_marks_card_stale(self):
         support.add_wake_bot_src()
-        import handler
+        with mock.patch.dict(os.environ, {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets"}):
+            import handler
 
         job = self.decision_job(kind="final", pr_number=7, github_repo="o/r", review_commit=CHECKED_HEAD,
                                 decision_findings=[{"file": "host/x.py", "line": 9, "issue": "loop ends early"}],
@@ -687,9 +716,12 @@ class DecisionTurnTest(BridgeBase):
         self.work_once()
         (card,) = self.tg.sent
         label, data = card["buttons"][1]
+        entities = [{"type": "bold", "offset": 0, "length": 32},
+                    {"type": "text_link", "offset": 40, "length": 8, "url": job["pr_url"]}]
         cq = {"id": "tap", "from": {"id": int(OWNER)}, "data": data, "message": {
             "message_id": card["ids"][0], "chat": {"id": int(OWNER), "type": "private"},
-            "text": card["text"], "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data}]]},
+            "text": card["text"], "entities": entities,
+            "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data}]]},
         }}
         self.bridge.sqs = support.SQSDeletes()
 
@@ -709,13 +741,27 @@ class DecisionTurnTest(BridgeBase):
                 self.bridge.dispatch({"MessageId": str(number), "ReceiptHandle": str(number), "Body": json.dumps(body)})
             return body["trace_id"]
 
-        with mock.patch.object(dev_job_gates, "pr_status", return_value="closed"):
-            closed_trace = tap("closed")
-        self.assertTrue(closed_trace)
-        self.assertIn("⚠️ Card out of date: job abcdef's PR is closed", self.tg.edits[-1][2])
-        self.assertFalse(dev_job_decision.decision_path(JOB).exists())
-
-        trace_id = tap(1)
+        with (
+            mock.patch.object(dev_jobs, "GitHubAuth", DecisionAuth),
+            mock.patch.object(dev_jobs, "GitHub", FakeGitHub),
+        ):
+            for cached in ({}, {"prs": {job["repo"]: {"7": "open"}}}):
+                with (
+                    mock.patch.object(dev_job_gates, "load", return_value=cached),
+                    mock.patch.object(FakeGitHub, "prs", {7: {"state": "closed"}}),
+                ):
+                    self.assertTrue(tap(f"closed-{bool(cached)}"))
+                self.assertIn(("get_pr", 7), FakeGitHub.last.calls)
+                self.assertIn("⚠️ Card out of date: job abcdef's PR is closed", self.tg.text_edits[-1]["text"])
+                self.assertFalse(dev_job_decision.decision_path(JOB).exists())
+                self.assertEqual(len(dev_jobs.list_jobs()), 1)
+            with mock.patch.object(FakeGitHub, "get_pr", side_effect=OSError):
+                self.assertTrue(tap("unverified"))
+            self.assertIn("GitHub couldn't confirm the PR is open", self.tg.sent[-1]["text"])
+            self.assertFalse(dev_job_decision.decision_path(JOB).exists())
+            self.assertEqual(len(self.tg.text_edits), 2, "keep the buttons after a temporary lookup failure")
+            with mock.patch.object(FakeGitHub, "prs", {7: {"state": "open"}}):
+                trace_id = tap(1)
         self.assertTrue(trace_id)
         event = next(e for e in support.LAMBDA_ACTIVITY if e["details"].get("trace_id") == trace_id
                      and e["action"] == "decide")
@@ -724,16 +770,19 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual((tap_event["trace_id"], tap_event["outcome"]), (trace_id, "ok"))
         edit_event = support.agent_actions("bridge.job_decision_card_edit")[-1]
         self.assertEqual((edit_event["trace_id"], edit_event["outcome"]), (trace_id, "ok"))
-        chat_id, mid, text = self.tg.edits[-1]
-        self.assertEqual((str(chat_id), mid), (OWNER, card["ids"][0]))
-        self.assertRegex(text.splitlines()[-1], r"✅ \+1 Round \(\d{2}:\d{2}\)")
+        edit = self.tg.text_edits[-1]
+        self.assertEqual((str(edit["chat_id"]), edit["message_id"]), (OWNER, card["ids"][0]))
+        self.assertRegex(edit["text"].splitlines()[-1], r"✅ \+1 Round \(\d{2}:\d{2}\)")
+        self.assertTrue(edit["text"].startswith(cq["message"]["text"] + "\n\n"))
+        self.assertEqual(edit["entities"], entities)
+        self.assertIsNone(edit["buttons"])
         decided, _ = dev_job_decision.apply_submission(JOB)
         child = dev_jobs.load_job(decided["decision"]["continuation_id"])
         self.assertEqual((child["status"], child["max_rounds"], child["continuation_of"]), ("queued", 1, JOB))
         self.assertEqual(len(self.calls), 1, "the tap never runs another agent turn")
 
         trace_id = tap(2)
-        self.assertIn("⚠️ Card out of date: decide on the newer job", self.tg.edits[-1][2])
+        self.assertIn("⚠️ Card out of date: decide on the newer job", self.tg.text_edits[-1]["text"])
         tap_event = support.agent_actions("bridge.decide_job")[-1]
         self.assertEqual((tap_event["trace_id"], tap_event["outcome"]), (trace_id, "refused"))
         self.assertEqual(len(dev_jobs.list_jobs()), 2)
@@ -744,7 +793,13 @@ class DecisionTurnTest(BridgeBase):
 
     def test_exhausted_decision_route_sends_the_plain_digest(self):
         self.decision_job(kind="final")
-        self.replies = [(None, "API error containing private details", "error"), ("empty", "", "ok")]
+        self.replies = [(None, "API error containing private details", "error")] * 2
+
+        def refused(*args, **kwargs):
+            session, reply, _ = self.fake_agent(*args, **kwargs)
+            return session, reply, {"safe_retry": "quota"}
+
+        self.enterContext(mock.patch.object(turn_core, "run_agent", side_effect=refused))
         self.enterContext(mock.patch.object(turn_core, "chat_agents", return_value=["claude", "deepseek"]))
         self.enterContext(mock.patch.object(turn_core.accounts, "logged_in", return_value=True))
         self.enterContext(mock.patch.object(route_dispatch.job_routes, "load", return_value={"rules": {}}))
@@ -760,6 +815,20 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual([label for label, _ in sent["buttons"]], ["+3 Rounds", "+1 Round", "Release"])
         self.assertTrue(support.agent_actions("route.exhausted"))
         self.assertTrue(support.agent_actions("bridge.job_decision_card")[-1]["meta"]["fallback"])
+
+    def test_ambiguous_provider_error_sends_plain_card_without_replay(self):
+        self.decision_job(kind="final")
+        self.replies = [("failed-session", "Provider error with private details", "error")]
+        self.enterContext(mock.patch.object(turn_core, "chat_agents", return_value=["claude", "deepseek"]))
+        self.enterContext(mock.patch.object(turn_core.accounts, "logged_in", return_value=True))
+        self.enterContext(mock.patch.object(route_dispatch.job_routes, "load", return_value={"rules": {}}))
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        self.assertEqual([call["agent"] for call in self.calls], ["deepseek"])
+        (sent,) = self.tg.sent
+        self.assertIn("No recommendation: agent unavailable", sent["text"])
+        self.assertNotIn("private details", sent["text"])
+        self.assertEqual([label for label, _ in sent["buttons"]], ["+3 Rounds", "+1 Round", "Release"])
 
     def test_missing_or_wrong_kind_recommendations_leave_buttons_unmarked(self):
         for reply in ("Open findings remain.", "Open findings remain.\nDECISION: more1",

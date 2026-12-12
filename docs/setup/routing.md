@@ -19,8 +19,7 @@ Auto starts at the top and walks the chain.
 - `top` starts at the top and skips the starting profile.
 - `none` stops after the starting profile and reports why.
 
-Fallback requires a refusal before any tools ran or output was produced. Read-only decision turns can
-also try the next profile when a provider fails to produce a reply. The owner can set routes directly
+Fallback requires a refusal before any tools ran or output was produced. The owner can set routes directly
 or approve an agent's `sudo ra-routes propose KIND PROFILE [down|top|none]` proposal.
 
 `/routes` shows the sandbox level for Codex-family route defaults, built-ins and saved profiles. To change a

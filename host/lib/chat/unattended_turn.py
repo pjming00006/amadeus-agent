@@ -104,10 +104,9 @@ def park_reply(tb, state, lock, sent, task, selected, session, prompt, reply):
             tb.save_state(state)
 
 
-def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates, *, require_reply=False):
+def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
     """Walk the plan through route_dispatch. -> ((selection, run_agent result, attempt trace), notice lines), or
-    (None, notice lines) when no candidate ran to the end. Scheduled work checks for cancellation before a replay.
-    require_reply lets a read-only decision explanation try the next route after a missing reply."""
+    (None, notice lines) when no candidate ran to the end. Scheduled work checks for cancellation before a replay."""
     turn = current_turn()
     last_rejection = None
 
@@ -138,7 +137,7 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates, *, requ
         result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=account,
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
-        session, reply, limit = result
+        limit = result[2]
         value = (sel, result, attempt)
         outcome = attempt.get("outcome") or ("error" if limit else "ok")
         if guarded and attempt.get("reason") == "cancellation_unverified":
@@ -159,9 +158,6 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates, *, requ
             if replay_check:
                 last_rejection = value, step.reasons.copy()
             return route_dispatch.Attempt(value, retry=retry, note=tb.limit_note(sel.label(), limit))
-        if require_reply and task_kind == "jobfail":
-            if limit is not None or outcome != "ok" or not session or not (reply or "").strip() or tb.no_update(reply):
-                return route_dispatch.Attempt(value, retry="read_only_reply_unavailable")
         reason = "replay_unverified" if limit else attempt.get("reason") or "completed"
         if cancelled is None:
             reason = "cancellation_unverified"

@@ -72,8 +72,9 @@ The job ends and frees its worker slot when it needs a decision. A new conversat
 that queued the job gets a card with the review history, open findings and a recommendation.
 If that chat is unavailable, the card goes through the dev chat route. The `decision` route
 starts on `deepseek-flash` by default and can fall back through the global chain. Use
-`/routes set decision PROFILE [down|top|none]` to change it. If no profile can answer, the card
-still shows the open findings and buttons.
+`/routes set decision PROFILE [down|top|none]` to change it. If the route runs out of profiles
+or a dispatched turn fails without a replay-safe result, the card still shows the open findings
+and buttons.
 
 - **Early** means a new job finished review round 2 with blocking findings and had another round
   available. Choose `continue` to queue one fix and review round, `accept` to record the findings
