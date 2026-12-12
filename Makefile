@@ -3,7 +3,8 @@ SHELL := /bin/bash
 # Every target declares its own `.PHONY: <target>` line right above its rule: no shared list that every new
 # target edits (two PRs adding targets would conflict on it).
 
-# All tools (terraform, aws, shellcheck, session-manager-plugin) come from .venv/.
+# All tools (terraform, aws, shellcheck, session-manager-plugin) come from .venv/ (make dev; make dev-code: the
+# Python ones only).
 VENV := $(CURDIR)/.venv
 export PATH := $(VENV)/bin:$(PATH)
 TERRAFORM  := $(VENV)/bin/terraform
@@ -65,8 +66,12 @@ host-ids:
 
 ##@ Dev environment
 .PHONY: dev
-dev: ## Create/refresh .venv with pinned tools (run first)
+dev: ## Create/refresh .venv with pinned tools: Python packages, Terraform, AWS CLI, SSM plugin (run first)
 	./scripts/dev-setup.sh
+
+.PHONY: dev-code
+dev-code: ## Python packages only (enough for make validate-code): no Terraform, AWS CLI or SSM plugin
+	./scripts/dev-setup.sh --code-only
 
 .PHONY: dev-lock
 dev-lock: ## Re-pin requirements-dev.txt from requirements-dev.in
@@ -330,20 +335,36 @@ fmt: ## terraform fmt
 validate_step = $(if $(filter 1,$(V)),,@./scripts/validate-step.sh "$(1)")
 test_command = env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m scripts.test_runner
 
+# The two halves of `make validate`, as canned recipes so validate runs them in order in one make (same output as one
+# recipe). One recipe line per line, no backslash continuations. validate-terraform needs Terraform and its provider
+# downloads (make dev); validate-code needs only the Python packages (make dev-code).
+TF_ROOT_MODULES = for dir in terraform/bootstrap terraform/envs/*/; do $(TERRAFORM) -chdir="$$dir" init -backend=false -input=false; $(TERRAFORM) -chdir="$$dir" validate; done
+define validate_terraform_steps
+$(call validate_step,Terraform format) $(TERRAFORM) fmt -check -recursive terraform
+$(call validate_step,Terraform root modules) bash -ec '$(TF_ROOT_MODULES)'
+$(call validate_step,Terraform plan tests) $(TERRAFORM) -chdir=terraform/envs/prod test -no-color
+endef
+define validate_code_steps
+@[ -z "$(UNLINTED)" ] || { echo "error: not a shell or python script (shebang?): $(UNLINTED)" >&2; exit 1; }
+$(call validate_step,ShellCheck) $(SHELLCHECK) -x $(SH_FILES)
+$(call validate_step,Python syntax) env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
+$(call validate_step,Ruff) env RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
+$(call validate_step,unittest) $(test_command)
+endef
+
+# The dev job runner looks for a literal `validate:` rule (host/lib/devjobs/dev_job_sync.py repo_check): keep it.
 .PHONY: validate
-validate: ## fmt check + validate every root module (no backend needed), offline plan tests, lint, offline tests
-	$(call validate_step,Terraform format) $(TERRAFORM) fmt -check -recursive terraform
-	$(call validate_step,Terraform root modules) bash -ec '\
-	  for dir in terraform/bootstrap terraform/envs/*/; do \
-	    $(TERRAFORM) -chdir="$$dir" init -backend=false -input=false; \
-	    $(TERRAFORM) -chdir="$$dir" validate; \
-	  done'
-	$(call validate_step,Terraform plan tests) $(TERRAFORM) -chdir=terraform/envs/prod test -no-color
-	@[ -z "$(UNLINTED)" ] || { echo "error: not a shell or python script (shebang?): $(UNLINTED)" >&2; exit 1; }
-	$(call validate_step,ShellCheck) $(SHELLCHECK) -x $(SH_FILES)
-	$(call validate_step,Python syntax) env PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
-	$(call validate_step,Ruff) env RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
-	$(call validate_step,unittest) $(test_command)
+validate: ## Full check: validate-terraform, then validate-code (needs make dev)
+	$(validate_terraform_steps)
+	$(validate_code_steps)
+
+.PHONY: validate-terraform
+validate-terraform: ## fmt check + validate every root module (no backend needed) + offline plan tests (needs make dev)
+	$(validate_terraform_steps)
+
+.PHONY: validate-code
+validate-code: ## Unlinted-file check, ShellCheck, Python syntax, Ruff, offline tests (no Terraform; make dev-code is enough)
+	$(validate_code_steps)
 
 .PHONY: test
 test: export T := $(T)

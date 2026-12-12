@@ -433,7 +433,9 @@ laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdl
 .github/dependabot.yml      weekly Dependabot updates (pip-compile pairs, actions, Terraform locks; MCP locks
                             security-only); .github/workflows/chrome-pin.yml + scripts/chrome-pin-check.py:
                             weekly issue when the browser's Chrome pin is behind stable. README "Dependabot"
-.github/workflows/validate.yml  make validate on main pushes outside the documentation filters and on manual runs
+.github/workflows/validate.yml  make validate-code (no Terraform) on main pushes outside the documentation filters and
+                            on manual runs; terraform.yml: make validate-terraform on main pushes that change Terraform
+                            or its tooling, and on manual runs
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
 scripts/test_runner.py      unittest runner for `make test` with per-test timings and structured results (docs/setup/testing.md)
