@@ -12,7 +12,7 @@ Model (no chat-platform field names):
           tapped action) and markup (PLAIN, TITLED or FORMATTED: any formatting other than the title and the
           platform's automatic links), place (PRIVATE: a one-to-one chat with the bot, GROUP, OTHER, or "" when the
           adapter can't tell where the card is) and formatting (the platform's own formatting of the text, opaque:
-          passed back to the host unread). data joins the tapped action's parts as on its button. Producers keep
+          passed back to the host unread). data is the exact action string, including malformed actions. Producers keep
           their own checks (owner, preview binding, label, expiry, signature) on these fields.
 
 Port (this module's functions; one adapter today, telegram_cards.py): send / try_send / reply a card, answer a
@@ -72,14 +72,10 @@ class Tap:
     shown_at: int | None
     labels: tuple
     markup: str
+    data: str
     place: str = ""
     formatting: object = field(default=None, repr=False, compare=False)
     raw: object = field(default=None, repr=False, compare=False)  # the adapter's own context, never read here
-
-    @property
-    def data(self):
-        """The tapped action as one string, "<kind>:<action>[:<request_id>[:<token>]]" (empty parts left out)."""
-        return ":".join(part for part in (self.kind, self.action, self.request_id, self.token) if part)
 
     def label_is(self, *accepted):
         """The tapped button (and any other button carrying the same action) shows one of the accepted labels."""
