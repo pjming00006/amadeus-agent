@@ -1037,10 +1037,10 @@ class BridgeControlsTest(ConversationTestBase):
     FILE = {"kind": "document", "file_id": "f", "name": "a.pdf", "mime": "application/pdf", "size": 10}
 
     def switched_file_message(self, receive):
-        """Reply to A with a file (receive: fake telegram_files.receive_many). -> the turn's Turn."""
+        """Reply to A with a file (receive: fake chat_files.receive_many). -> the turn's Turn."""
         a_reply = self.switched()
-        self.addCleanup(setattr, tb.telegram_files, "save_many", tb.telegram_files.save_many)
-        tb.telegram_files.save_many = receive
+        self.addCleanup(setattr, tb.chat_files, "save_many", tb.chat_files.save_many)
+        tb.chat_files.save_many = receive
         self.enterContext(mock.patch.object(tb, "agent_features", return_value={"documents"}))
         msg = {"chat_id": 1, "user_id": USER, "text": "see file", "message_id": 77, "file": self.FILE,
                "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
@@ -1087,7 +1087,7 @@ class BridgeControlsTest(ConversationTestBase):
 
     def test_here_as_a_file_caption_never_switches(self):
         a_reply = self.switched()
-        self.enterContext(mock.patch.object(tb.telegram_files, "save_many", return_value=[("/tmp/a.pdf", self.FILE)]))
+        self.enterContext(mock.patch.object(tb.chat_files, "save_many", return_value=[("/tmp/a.pdf", self.FILE)]))
         self.enterContext(mock.patch.object(tb, "agent_features", return_value={"documents"}))
         self.dispatch({"text": "/here compare", "file": self.FILE,
                        "reply_to": {"from": "bot", "text": "q", "message_id": a_reply}}, 900)

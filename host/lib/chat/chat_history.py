@@ -3,7 +3,7 @@ each chat keeps its last HISTORY_MAX messages, each truncated, so a fallback age
 
 from chat import chat_selection
 from chat.chat_reply import NOW_LINE
-from chat.telegram_reply import with_quote
+from chat.chat_quotes import with_quote
 
 HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
 HISTORY_CHARS = 1500  # each one truncated to this

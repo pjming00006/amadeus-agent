@@ -1,5 +1,5 @@
 """Offline tests for Telegram files: the Lambda queueing photos/documents (metadata only), the
-bridge saving them under ~/files and handing the path to the agent (lib/chat/telegram_files.py),
+bridge saving them under ~/files and handing the path to the agent (lib/chat/chat_files.py),
 provider_features and the /agent table, codex's --image flags, and host/bin/tg-send.
 Fake Telegram, SQS and SSM; nothing talks to the network.
 """
@@ -25,7 +25,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 from chat import chat_bridge, turn_core as tb  # noqa: E402
-from chat import telegram_files as tf  # noqa: E402
+from chat import chat_files as tf  # noqa: E402
 from chat import chat_album  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, provider_call  # noqa: E402
 

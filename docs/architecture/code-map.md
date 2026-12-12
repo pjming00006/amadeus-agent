@@ -131,7 +131,7 @@ host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the u
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces
                             (mail, dev, tasks, follow-ups, to-dos, job investigations, decision turns);
                             daily fallback reports to the wake bot and existing migration retries
-host/lib/chat/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
+host/lib/chat/chat_files.py     photos/documents from the chat platform (Telegram for now) -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/chat/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
                             (and a Drive share approval to `sudo ra-drive --approval`, an app request to
@@ -151,7 +151,7 @@ host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_groups.py  Telegram pins, chat and member lookups, migration and named groups
 host/lib/chat/telegram_notices.py Telegram notice delivery, file uploads, agent answers and file downloads
-host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's telegram_inbound.quote_of) -> prompt prefix
+host/lib/chat/chat_quotes.py     replied-to/quoted message ("reply_to" from the Lambda's telegram_inbound.quote_of) -> prompt prefix
                                 queue text intake, reply routing and sending a turn's answer through its channel
 host/lib/chat/text_turn.py       scoped text turn identities and message references
 host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, private + groups, no wake) -> kept per conversation,

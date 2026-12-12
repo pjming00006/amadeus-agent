@@ -122,7 +122,7 @@ provider_serve() {
   claude "${args[@]}"
 }
 
-# What this provider supports (vocabulary: host/lib/chat/telegram_files.py FEATURES). Images and
+# What this provider supports (vocabulary: host/lib/chat/chat_files.py FEATURES). Images and
 # documents: the bridge names the saved file's path in the message and Claude's Read tool opens
 # images and PDFs (text files too) from a local path. usage: providers/claude/usage.py.
 provider_features() { echo "images documents usage"; }
@@ -273,7 +273,7 @@ provider_chat() {
     if [ -n "${RA_MODEL:-}" ]; then
       args+=(--model "$RA_MODEL")
     fi
-    # Telegram files (lib/chat/telegram_files.py): read what the owner sent, delete on request.
+    # Chat files, e.g. from Telegram (lib/chat/chat_files.py): read what the owner sent, delete on request.
     local files; files=$(files_dir)
     [ -d "$files" ] && args+=(--add-dir "$files")
   fi

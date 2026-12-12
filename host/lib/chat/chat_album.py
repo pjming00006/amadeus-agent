@@ -4,7 +4,7 @@ Telegram sends an album (several photos or documents in one message) as one upda
 all with the same media_group_id; the wake-bot Lambda queues each separately and passes that
 id on. The bridge's worker runs them as ONE turn: when it takes the first one it waits until
 ALBUM_WAIT seconds pass without another item of that album arriving, takes the rest out of
-the pending queue and merges them into one body with "files" (telegram_files.receive_many
+the pending queue and merges them into one body with "files" (chat_files.receive_many
 saves each and lists every path). SQS bookkeeping stays per message: every member's MessageId
 goes into `done` and its receipt handle into the item's "handles", deleted before the turn runs.
 """

@@ -181,19 +181,19 @@ flowchart LR
   Lambda passes on. The bridge's worker (holding that chat's lane, so no other worker takes a photo alone) waits until 1.5 s pass without another photo of that album
   (`chat_album.ALBUM_WAIT`), takes the rest of it out of the pending queue and runs one turn: every file saved, one
   `[owner sent a photo: ...]` line each, and the caption (Telegram puts it on just one photo).
-- `host/lib/chat/telegram_files.py` sanitises names (last path component only, no control/bidi characters, no
+- `host/lib/chat/chat_files.py` sanitises names (last path component only, no control/bidi characters, no
   leading dot), creates files with `O_EXCL` (collisions get `-1`, `-2`...) and refuses a symlinked folder.
   Storage is persistent and never cleaned automatically; the agent deletes files when the owner asks.
 - **Untrusted content:** a file (or a photo of text) can carry prompt injection like a web page. The message
   says so, and `agent-tasks.md` tells the agent to follow only the owner's own messages. The same tool rules
   apply as for any untrusted input (tasks need a Confirm tap, email goes only to the allowlist, `tg-send`
   only reaches the owner).
-- **Features:** each `provider.sh` may define `provider_features` (fixed vocabulary in `telegram_files.FEATURES`:
+- **Features:** each `provider.sh` may define `provider_features` (fixed vocabulary in `chat_files.FEATURES`:
   `images documents usage`; anything else, or no function, means unsupported). The bridge uses it to refuse
   files the current agent can't read (the file is still saved) and for `/agent`. Images also go to
   `provider_chat` in `RA_IMAGES` (codex attaches them with `--image`; Claude opens the path with Read).
   Both CLIs get `--add-dir ~/files` so they can read and delete there.
-  `agent-tasks.md` names the folder by absolute path (`{FILES_DIR}`, filled in from `telegram_files.FILES_DIR`
+  `agent-tasks.md` names the folder by absolute path (`{FILES_DIR}`, filled in from `chat_files.FILES_DIR`
   by `turn_core.instructions()`) and tells agents to look there first (newest day first) when the owner
   mentions an earlier file without a path, not in the working directory.
 - **Outbound:** `tg-send` runs as the agent user (no sudo): only files it can read, ≤ 50 MB, never
@@ -207,7 +207,7 @@ When the owner replies to a message (or selects part of it to quote), the Lambda
 `reply_to` to the SQS body: who wrote it (`bot`, `owner`, or `other` with a name for `external_reply` and
 forwarded messages), the quote Telegram sent if any (`partial` only when the owner picked it, `is_manual`;
 else the message's text or caption, capped at 4000 characters) and a media note (`[photo]`, `[file: name]`,
-...). On the host, `host/lib/chat/telegram_reply.py` puts it in front of the turn's text (after a file's
+...). On the host, `host/lib/chat/chat_quotes.py` puts it in front of the turn's text (after a file's
 description, so captions get it too), cut to 2000 characters, with a known agent's `[agent] ` label removed;
 names and media notes are flattened to one line, and someone else's message is marked as context, not the
 owner's instructions:

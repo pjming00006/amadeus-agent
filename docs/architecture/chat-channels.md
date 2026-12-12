@@ -153,13 +153,13 @@ An agent turn talks to one `turn_channel.TurnChannel`. `telegram_bridge.main` ma
   the message ids and the parts as the chat shows them. The bridge saves the ids, so a reply to an old
   message resumes its conversation. The idle notice edits the last part.
 - **`download` and `download_limit`.** Fetches an incoming file by the platform's own file id. Where files are
-  saved, safe names, the prompt and the provider's features are shared rules in `telegram_files.py`.
+  saved, safe names, the prompt and the provider's features are shared rules in `chat_files.py`.
 - **`platform` and `label`.** The platform of the turn's `Destination`, and its name in messages to the owner.
 
 Chat, message and file ids belong to the platform. Turn code saves them and hands them back unread.
 The turn core (`turn_core.py`) and the queue loop (`chat_bridge.py`) are platform-neutral: only
-`telegram_bridge.py` builds the Telegram client. They still share `telegram_format.py`, `telegram_files.py` and
-`telegram_reply.py` with the Telegram code.
+`telegram_bridge.py` builds the Telegram client. Their file and quote helpers (`chat_files.py`,
+`chat_quotes.py`) are platform-neutral; they still share `telegram_format.py` with the Telegram code.
 `tests/test_repo_tidy.py` keeps the Telegram client out of the turn modules and the Telegram adapter modules out
 of the core and the loop. `tests/test_turn_channel.py` runs turns
 on a made-up platform, and compares every Telegram request with a recording from before this channel existed.
@@ -263,13 +263,13 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
 
 - **Do** → Explicit owner mentions in allowed channels, with thread replies.
   Telegram text ingress carries group identity, sender and forwarded-origin metadata
-  (`handler.py`, `chat_titles.py`, `telegram_reply.py`).
+  (`handler.py`, `chat_titles.py`, `chat_quotes.py`).
 - **Degrade** → Plain text, setup notices and split replies.
   Omit typing pulses, silent idle edits and context nudges. Telegram uses HTML, link preview
   controls, callback answers and quiet cards (`telegram_api.py`, `telegram_format.py`, `chat_idle.py`).
 - **Degrade** → Thread roots provide reply continuity. Leave Telegram's selected quotes,
   reply-to-switch and Stay undo, `/here`, `/where`, `/chats`, and idle New Conversation
-  and Summarize actions for later (`telegram_reply.py`, `chat_selection.py`,
+  and Summarize actions for later (`chat_quotes.py`, `chat_selection.py`,
   `conversations.py`, `bridge_controls.py`, `chat_idle.py`).
 - **Later** → Owner DMs, help, reset, model selection and provider fallback
   (`turn_core.py`, `bridge_controls.py`, `capability_card.py`, `chat_turn.py`).
@@ -281,7 +281,7 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
   (`handler.py`, `chat_reactions.py`).
 - **Later** → Photo/document download, captions, albums, provider file checks and file delivery
   through `tg-send`. Report skipped attachments and accept pasted text. Other media may
-  appear as quote context in Telegram (`handler.py`, `telegram_files.py`, `chat_album.py`,
+  appear as quote context in Telegram (`handler.py`, `chat_files.py`, `chat_album.py`,
   `host/bin/tg-send`).
 - **Later** → Private `/overview` and group pins, live conversation and quota menus,
   to-do lists with paging, Clear and Resend. App Home could later host the private view.
@@ -516,7 +516,7 @@ are proposed.
    Any approval workflow needs the trust decision above and its own execution and refusal tests.
 
 After the pilot, schedule files, private overview and each new approval workflow as separate
-jobs. Files use `telegram_files.py`, `tg-send` and the Slack adapter, with a round-trip under
+jobs. Files use `chat_files.py`, `tg-send` and the Slack adapter, with a round-trip under
 file policy. The private overview uses `overview.py` and App Home, with stale action tests.
 Each approval job ports one workflow at its owning tool or wake-bot action and proves execution
 and refusal. A future Discord adapter can start with one complete basic conversation path.
