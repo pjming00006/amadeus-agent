@@ -34,7 +34,7 @@ def gpu_default():
     if not parameter:
         return None
     import handler
-    return user_settings.gpu_install_cap(handler.ssm, parameter)
+    return user_settings.gpu_install_cap(lambda: handler.ssm.get_parameter(Name=parameter))
 
 
 def begin():

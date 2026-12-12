@@ -188,7 +188,7 @@ def host_config(ssm, name):
     return json.loads(parameter["Parameter"]["Value"])
 
 
-def host_store(boto3, region, project):
+def host_store(boto3, region, name):
     """Read the shared runtime store using the host's settings descriptor."""
     from botocore.config import Config
 
@@ -196,20 +196,24 @@ def host_store(boto3, region, project):
         raise LookupError("No AWS region configured.")
     config = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
     ssm = boto3.client("ssm", region_name=region, config=config)
-    descriptor = host_config(ssm, project)
+    descriptor = host_config(ssm, name)
     s3 = boto3.client("s3", region_name=region, config=config)
-    return Store(s3, descriptor["bucket"], descriptor,
-                 gpu_default=lambda: gpu_install_cap(ssm, descriptor.get("gpu_runtime_default_parameter")))
 
-
-def gpu_install_cap(ssm, parameter):
-    """A GPU setup may publish its pre-existing local cap as the install default."""
-    if not parameter:
+    def gpu_default():
+        if descriptor.get("gpu_runtime_default_parameter"):
+            return gpu_install_cap(lambda: ssm.get_parameter(Name=f"/{name}/gpu-model/runtime-default"))
         return None
+
+    return Store(s3, descriptor["bucket"], descriptor,
+                 gpu_default=gpu_default)
+
+
+def gpu_install_cap(get_parameter):
+    """A GPU setup may publish its pre-existing local cap as the install default."""
     from botocore.exceptions import ClientError
 
     try:
-        raw = ssm.get_parameter(Name=parameter)["Parameter"]["Value"]
+        raw = get_parameter()["Parameter"]["Value"]
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ParameterNotFound":
             return None

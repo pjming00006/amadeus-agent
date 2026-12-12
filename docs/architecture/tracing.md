@@ -133,6 +133,8 @@ runner, PR sync/validate, the pre-push guard):
   `unknown_or_ambiguous_group`, `title_unverified`, `membership_unverified`, `lookup_failed` and
   `delivery_failed` without message text or group titles.
   It contributes to action analytics and does not count as a standalone request.
+  `owner_notice.task_failure_email` records delivery of the task email quota notice with the task's
+  trace ID and the fixed reason `send_failed` if delivery fails.
   `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
