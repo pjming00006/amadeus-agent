@@ -54,7 +54,7 @@ class Change:
         self.deadline = self.arrived + WAIT_SECONDS
         self.timer = Timer(WAIT_SECONDS, self.finish, args=("error", "timeout"))
         self.timer.daemon = True
-        self.began = self.done = self.applied = self.failed = self.timed_out = False
+        self.began = self.done = self.applied = self.failed = self.timed_out = self.released = False
 
     @property
     def expired(self):
@@ -88,6 +88,38 @@ class Change:
         self.applied = True
         self.timer.cancel()
 
+    def release(self):
+        """Hand a started agent turn over to its own turn timeout: leave the lane and drop the deadline.
+        Later messages then wait for the running turn as usual, and /new can stop it. False if already ended."""
+        barrier = self.barrier
+        with barrier.condition:
+            if self.done or self.expired:
+                return False
+            self.released = True
+            self.deadline = float("inf")
+            self.timer.cancel()
+            next_change = self._leave()
+        self._advance(next_change)
+        return True
+
+    def _leave(self):
+        """Leave the lane with the condition held. -> the change to start next, if any."""
+        barrier = self.barrier
+        lane = barrier.lanes[self.key]
+        was_first = lane[0] is self
+        lane.remove(self)
+        next_change = lane[0] if was_first and lane else None
+        if not lane:
+            del barrier.lanes[self.key]
+        barrier.condition.notify_all()
+        return next_change
+
+    def _advance(self, next_change):
+        if self.barrier.wake:
+            self.barrier.wake()
+        if next_change:
+            next_change.start()
+
     def finish(self, outcome, reason=None):
         """Release the queue before reporting. Return whether to send the normal confirmation."""
         barrier = self.barrier
@@ -100,17 +132,9 @@ class Change:
             self.failed = outcome not in ("ok", "noop")
             self.timed_out = reason == "timeout"
             self.timer.cancel()
-            lane = barrier.lanes[self.key]
-            was_first = lane[0] is self
-            lane.remove(self)
-            next_change = lane[0] if was_first and lane else None
-            if not lane:
-                del barrier.lanes[self.key]
+            next_change = None if self.released else self._leave()
             barrier.condition.notify_all()
-        if barrier.wake:
-            barrier.wake()
-        if next_change:
-            next_change.start()
+        self._advance(next_change)
         barrier.report(self.body, self.action, outcome, reason)
         if not self.began:
             self.skip()

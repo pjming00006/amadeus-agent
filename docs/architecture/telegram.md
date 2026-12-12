@@ -140,7 +140,9 @@ flowchart LR
   because root treats every process in the bridge's service as part of it. Dev jobs stay in their own
   service, one at a time.
 - **Per-chat state:** the running turns are a map chat → Turn. Settings changes hold later turns in their
-  own chat for up to 10 seconds. Slow profile checks run outside the bridge state lock. The bridge
+  own chat for up to 10 seconds. A New + Summary tap counts against that deadline only until its summary turn
+  starts; from then on only the normal turn timeout ends it, and later messages wait for it like any running
+  turn. Slow profile checks run outside the bridge state lock. The bridge
   saves conversation changes with one atomic write under the state lock and publishes them in memory
   after the save succeeds. A failed write leaves the previous conversation in effect and sends one
   failure notice. A stalled write can delay dispatch past the deadline in any chat.
@@ -439,7 +441,8 @@ was at least 80,000. The bridge omits this header from fallback history and stri
 **New Conversation** (`chat:idlenew:<token>`) runs `/new`. **New + Summary**
 (`chat:idlesummary:<token>`) queues one turn in the current session, parks it and starts a conversation on the
 same agent and account. The bridge stores the summary with the new conversation and quotes it as background
-on the first owner turn there. A summary error starts a plain conversation. `bridge.idle_summary` records the
+on the first owner turn there. If the summary fails (timeout, usage limit, provider error, empty, out of
+date), the chat stays in its conversation and one notice gives the reason. `bridge.idle_summary` records the
 tap and `chat.handoff_summary` records the result with metadata only. Both buttons require the same notice,
 conversation and reply, with no newer owner message or other chat turn running or waiting. A tap can arrive
 while the worker that sent the reply is still publishing its size notice. A summary waits for that worker
