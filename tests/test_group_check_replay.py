@@ -3,10 +3,11 @@
 
 tests/fixtures/group_check.json holds the inputs (fixed edge cases plus seeded random signs and digits, as text and
 as int) and, per call site, the answer it gave at main e24e67c, before the move. Each probe runs the call site's own
-code and stops it right after the check (a patched next step raises Stop), so a site that asks the port gets the same
-answer only if it asks the right question. Sites that only ever get text (they call str methods on the id, or get a
-str from their caller) are probed with the text inputs. Both must stay equal: a change meant to alter what a site
-decides edits its answers.
+code and stops it right after the check (a patched next step raises Stop) or reads what it went on to do, so a site
+that asks the port gets the same answer only if it asks the right question. Every site gets every input, also the
+ones it only ever gets as text: an error is an answer too (a text-only site raises on an int, as it did). Both must
+stay equal: a change meant to alter what a site decides edits its answers. An int too long for str() can't go in
+JSON; test_group_card_big_int checks that one directly.
 
 Record: RECORD_GROUP_CHECK=1 make test T=tests/test_group_check_replay.py (writes the fixture, then fails).
 """
@@ -17,6 +18,7 @@ import os
 import pathlib
 import random
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -59,10 +61,6 @@ def inputs():
         as_int = rnd.random() < 0.3 and text.lstrip("-").isdigit() and text.count("-") <= 1
         drawn.append(int(text) if as_int else text)
     return fixed + drawn
-
-
-def text_inputs():
-    return [v for v in inputs() if isinstance(v, str)]
 
 
 def answer(probe, value):
@@ -108,17 +106,18 @@ def devchat_title(value):
 
 
 def decision_wake_fallback(value):
-    """chat_decisions.queue_wake: a wake asked in a group that lands in the owner's private chat notes a fallback."""
-    made = []
-    bridge = types.SimpleNamespace(owner=OWNER, activity=stop)
+    """chat_decisions.queue_wake: a wake asked in a group that lands in the owner's private chat queues its turn with
+    a delivery fallback naming the group (read from the queued body)."""
+    queued = []
+    bridge = types.SimpleNamespace(owner=OWNER, activity=lambda: None, cond=threading.Lock(), marker=None,
+                                   enqueue=lambda key, item: queued.append(item), mark=lambda *a: None)
     st = {"wakes": [], "reqs": {"k": {"chat": value}}}
     with mock.patch.object(chat_decisions.host_config, "operational_limit", lambda *a: 10), \
-            mock.patch.object(chat_decisions.chat_delivery, "Fallback", lambda *a: made.append(a) or a):
-        try:
-            chat_decisions.queue_wake(bridge, st, (str(OWNER), "c1"), "k", 100000)
-        except Stop:
-            pass
-    return bool(made)
+            mock.patch.object(chat_decisions.idle_stop, "on_task_queued", lambda *a: None), \
+            mock.patch.object(chat_decisions, "log"):
+        chat_decisions.queue_wake(bridge, st, (str(OWNER), "c1"), "k", 100000)
+    fallback = queued[0]["body"]["delivery_fallback"]
+    return fallback and [fallback.chat_id, fallback.reason]
 
 
 def reaction_meta(value):
@@ -150,6 +149,19 @@ def titles_migration(value):
     with state_files():
         out = [chat_titles.record_migration("-5", value, now=1000), chat_titles.record_migration(value, "-6", now=1000)]
         return out + [chat_titles.migrations(), chat_titles.known()]
+
+
+def titles_saved(value):
+    """chat_titles.migrations and known() on a saved state that has the id as a migrated group, as a migration
+    target and as a group seen (only "-" + digits keys and targets count, _group_id)."""
+    with state_files() as d:
+        path = d / "titles.json"
+        path.write_text(json.dumps({str(value): {"title": "A", "seen": 5, "migrated_to": "-6"},
+                                    "-900000000000000007": {"title": "B", "seen": 3, "migrated_to": value},
+                                    "-900000000000000008": {"seen": 9}}))
+        first = [chat_titles.migrations(), chat_titles.known()]
+        path.write_text(json.dumps({str(value): {"seen": 4}, "-900000000000000008": {"seen": 9}}))
+        return first + [chat_titles.known()]
 
 
 def elsewhere_where(value):
@@ -195,6 +207,15 @@ def mailchat_here(value):
     """mail_turns.command "/mailchat here": refused outside a group (else the membership check runs)."""
     with state_files(), mock.patch.object(mail_turns, "private_group", stop):
         return mail_turns.command(None, OWNER, value, "/mailchat here")
+
+
+def mailchat_saved(value):
+    """mail_turns.group: the saved mail chat counts only as "-" + ASCII digits."""
+    with state_files() as d:
+        path = d / "mail-chat.json"
+        path.write_text(json.dumps({"chat_id": value}))
+        with mock.patch.object(mail_turns, "CHAT", path):
+            return mail_turns.group()
 
 
 def resume_problem(value):
@@ -248,33 +269,33 @@ def agent_tasks_known(value):
         return tool.known_chats(path)
 
 
-ANY, TEXT = "any", "text"
 PROBES = {
-    "bridge_controls.cmd_devchat": (devchat_title, ANY),
-    "chat_decisions.queue_wake": (decision_wake_fallback, ANY),
-    "chat_reactions.receive": (reaction_meta, ANY),
-    "chat_titles.label": (titles_label, ANY),
-    "chat_titles.title_of": (titles_seen, ANY),
-    "chat_titles.migrations": (titles_migration, ANY),
-    "chat_elsewhere.where": (elsewhere_where, ANY),
-    "chat_elsewhere.for_turn": (elsewhere_for_turn, ANY),
-    "dev_chat.get": (devchat_get, ANY),
-    "dev_chat.command": (devchat_here, ANY),
-    "mail_turns.command": (mailchat_here, ANY),
-    "mail_turns.resume_problem": (resume_problem, ANY),
-    "mail_turns.resume": (resume_private, TEXT),
-    "job_failures.route_of": (job_route_fallback, ANY),
-    "job_failures.can_use_origin": (job_origin, TEXT),
-    "group_cards.group_id": (group_card_id, ANY),
-    "agent-tasks.known_chats": (agent_tasks_known, ANY),
+    "bridge_controls.cmd_devchat": devchat_title,
+    "chat_decisions.queue_wake": decision_wake_fallback,
+    "chat_reactions.receive": reaction_meta,
+    "chat_titles.label": titles_label,
+    "chat_titles.title_of": titles_seen,
+    "chat_titles.migrations": titles_migration,
+    "chat_titles.saved": titles_saved,
+    "chat_elsewhere.where": elsewhere_where,
+    "chat_elsewhere.for_turn": elsewhere_for_turn,
+    "dev_chat.get": devchat_get,
+    "dev_chat.command": devchat_here,
+    "mail_turns.command": mailchat_here,
+    "mail_turns.group": mailchat_saved,
+    "mail_turns.resume_problem": resume_problem,
+    "mail_turns.resume": resume_private,
+    "job_failures.route_of": job_route_fallback,
+    "job_failures.can_use_origin": job_origin,
+    "group_cards.group_id": group_card_id,
+    "agent-tasks.known_chats": agent_tasks_known,
 }
 
 
 def record():
     out = {"inputs": inputs(), "sites": {}}
-    for name, (probe, kind) in PROBES.items():
-        values = inputs() if kind == ANY else text_inputs()
-        out["sites"][name] = [[v, answer(probe, v)] for v in values]
+    for name, probe in PROBES.items():
+        out["sites"][name] = [[v, answer(probe, v)] for v in inputs()]
     return json.loads(json.dumps(out))
 
 
@@ -290,6 +311,11 @@ class GroupCheckReplay(unittest.TestCase):
         for name in want["sites"]:
             with self.subTest(site=name):
                 self.assertEqual(want["sites"][name], got["sites"][name])
+
+    def test_group_card_big_int(self):
+        """group_cards.group_id compares an int's sign: an int too long for str() is still a group id or not."""
+        self.assertIs(group_cards.group_id(-(10 ** 5000)), True)
+        self.assertIs(group_cards.group_id(10 ** 5000), False)
 
     def test_the_probes_reach_both_answers(self):
         """Each probe's answers differ between some inputs: a probe stuck on one answer checks nothing."""
