@@ -22,7 +22,7 @@ sequenceDiagram
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
     W->>Dev: new session if "changes": task + blocking findings + diffstat + last PR body
-    Note over W,You: round 2 still "changes": pause, decision turn in chat, agent-dev decide (continue / accept / stop)
+    Note over W,You: early or final decision: end the job and ask the owner in chat
     Dev-->>W: fix commits, pushed
   end
   W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
@@ -142,6 +142,7 @@ two jobs plus two chat turns, hence the memory gate below.
   leaves the previous hold in place. Merge and close also release the lease. The owner can tap **Release**
   on the result notice or under `/job ID`.
 - **Auto-release** (`dev_job_gates.auto_release`, each worker pass under the claim lock, before scheduling).
+  Early and final decisions use the separate 4 h window described below.
   A held lease is released like a Release tap (`released_leases[id] = "auto"`: lease only, `--after` merge
   dependencies stay; a salvage continuation keeps waiting for the merge instead of showing `Blocked`) once
   `agent_settings.dev_jobs_auto_release_minutes` (default 120, 0 = never) passed since the window began. The
@@ -197,12 +198,12 @@ two jobs plus two chat turns, hence the memory gate below.
   and `/host` count any of them, plus the single `jobs/ACTIVE` of a worker from before this change, so a deploy
   during such a worker's job doesn't restart it mid-job. After a deploy the worker starts no new job and exits
   once no job runs (`code_hash`). The idle check counts the keep-awake holds the worker keeps from them: one per
-  running job except a job waiting for the owner's decision ([power](power.md#keep-awake-holds-and-idle-settings)).
+  running job ([power](power.md#keep-awake-holds-and-idle-settings)).
   Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
   `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
   on the same `.git`.
 - **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short), `Paused: waits for <id>: …`
-  and `needs decision` or `waiting for a free slot` after review round 2 (below);
+  and finished jobs with `needs decision` when a choice is open (below);
   queued jobs with `Scope: …` (when declared) and `Waits: lease overlap with <id> in <repo>`, `Waits: memory (…)`
   or `Waits: N jobs running (limit N)`. PR gates show `Waits: #193 not merged (held lease)`,
   `Waits: after io3858 (#193 not merged)` or `Blocked: io3858 cancelled`. `agent-dev start` prints the same reason. `/host` marks paused jobs.
@@ -214,7 +215,7 @@ two jobs plus two chat turns, hence the memory gate below.
 
 Queue order (`dev_jobs.queue_order`) is sync jobs, continuations, then new jobs, oldest first within each group.
 A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off (through the
-worker's keep-awake holds; not while a job waits for the owner's decision) and hold back the
+worker's keep-awake holds) and hold back the
 worker's restart on deploy ([what restarts](shipping.md#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
@@ -518,71 +519,34 @@ flowchart LR
   `agent-dev`. So an investigation can't queue a job or a follow-up (no chains), and a job whose origin kind is
   `jobfail` is never spooled.
 
-**The owner decides after review round 2** (`lib/devjobs/dev_job_decision.py`). Motivation: review loops never
-cut scope on their own. PR #194 burned 6 rounds (3 in the job, 3 in a `--continue` job), and the owner, not
-an agent, has to weigh completeness against scope.
-- **Pause.** When review round 2 of a new job still has blocking findings, the job doesn't start fix round 2.
-  It stays `running` with its lease, branch and worktrees, records `job["decision"]` (state `waiting`, the round,
-  one compact line per finding: severity · normal|rare · rule id · file:line: issue) and shows `needs decision`
-  on its card. The job deadline pauses and the parallel slot becomes free. The job's lease still protects
-  its files. Continuation and sync jobs never pause. `MAX_ROUNDS` is unchanged. Root keeps when the pause
-  began, the reviewed commit and the PR number (`sudo ra-turn pause job`, once per job it let run,
-  `dev-jobs-paused.json`), and the runner saves what a new worker needs in `jobs/<id>.pause`: the round's review,
-  the last dev summary, follow-ups, carried diff pieces and the job time left.
-- **Decision turn.** The worker spools `<epoch>-<id>.decide.json` for the bridge (`job_failures.report_decision`).
-  The bridge first tries to resume the conversation in the chat that queued the job. The owner must be
-  on the sender allowlist and still in that chat, and the conversation must have a resumable session.
-  If the attempt can't run there, the bridge uses the failed-job investigation route (dev chat and its usual
-  fallbacks). The progress notice uses the usual dev route. The turn is recorded as read-only `jobfail` by
-  root, so it can't run `agent-dev`. Prompt:
-  `lib/prompts/job-decision.md` (findings in an untrusted block): explain the findings, recommend, list the three
-  choices. Label `🛠 Job <id> needs a decision`, no Retry button, once per pause, not counted in the per-day cap.
-  Trace: the usual `turn` event (entry `jobfail`, task id `jobdecide-<id>`).
-- **Decide.** The owner answers in chat and the agent runs `agent-dev decide ID continue|accept|stop`, only for
-  a job that waits. Root signs the decision like a new job (`sudo ra-turn sign decision`: refused in a read-only
-  turn, correspondent mail or a detached process) and the CLI leaves it in `jobs/<id>.decision`. The waiting job
-  reads it and has root check it (`sudo ra-turn check decision`, from `remote-agent-jobs.service` only): signed for
-  this job, after the pause began, each decision once (`dev-jobs-decisions.json`). Root writes "job decide done"
-  to the activity log. An unsigned or refused file is ignored and the job keeps waiting.
-  - continue: reclaim a parallel slot ahead of queued jobs, then run fix round 2 and review round 3.
-    The queue gives a submitted continue priority while root checks it. The worker claims the slot under
-    the same lock it uses for queued jobs. With all slots taken, the job keeps its lease and shows
-    `waiting for a free slot` (decision state `slot_wait`). Its job deadline stays
-    paused, and the 24 h decision timeout no longer applies. You can still cancel the job. A second
-    `agent-dev decide` is refused.
-  - accept: done with verdict `accepted` ("accepted with follow-ups"). The open findings go into one PR comment
-    and the PR's Follow-ups section, after the same final check an approval gets. For leases it counts like an
-    approval (`dev_job_gates.full_approval`: the PR's held lease is released); `--after` still waits for the merge.
-  - stop: done, findings left, as after round 3.
-- **Timeout.** No decision within 24 h: done, findings left. Lease rules are the usual ones.
-- **Trace.** `dev_job.decision` (`pause`, `slot_wait` if needed, then `continue` / `accept` / `stop` /
-  `timeout` with `waited_ms`;
-  `refused` / `error` for a decision root didn't vouch for), `dev_job.decide` from the CLI (ok or a fixed
-  reason: `read_only`, `not_waiting`, `not_found`, `already_submitted`, `root_refused`, `root_unavailable`),
-  root's `turn.sign_decision` / `turn.check_decision`.
-- **Host stop.** A job in state `waiting` holds no keep-awake hold and doesn't count as running for idle
-  auto-stop or the task idle clock, so the host stops on its normal idle rules. It still counts as running
-  everywhere else: its lease, `/jobs`, the worker's restart on deploy (the worker waits for it) and `ra-sleep`.
-  Once a decision is taken (continue, including `slot_wait`, accept or stop) the job holds the host awake again
-  until it ends.
-- **Worker restart.** The host may stop while a job waits (above). At the next
-  worker start, before any queued job, a job in state `waiting` or `slot_wait` goes back to waiting in its own
-  thread, with the same id, lease, branch, PR, round and 24 h window (root's pause start, wall clock: time while
-  the host was off counts). First root checks it again (`sudo ra-turn resume job`, the worker's main process
-  only): its stamp is the one root kept, the fields root signed are unchanged, its branch is the job's, root
-  saw it pause, and the record's reviewed commit and PR are the ones root kept then. The task text comes from
-  root's copy. The resumed round's verdict is always `changes` (a job pauses only after findings), never the
-  `.pause` file's. Then the worktree must be on the job branch at the reviewed commit and the PR open with that
-  head (`verify_pr`). A failed check fails the job with the reason. No second
-  decision turn: one notice says the job still waits. A `slot_wait` job's continue was already used, so it waits
-  for a new decision and the notice asks again: the agent-owned record never stands in for a signed decision.
-  A window that ended while the host was off ends the job with findings left. A decision made while the worker
-  was down still counts if root checks it. Trace: `dev_job.decision` `resume`, or `refused` / `error` with stage
-  `resume` and a fixed reason; root's `turn.pause_job` / `turn.resume_job`.
-- **Known limits (follow-ups).** A job interrupted in any other step (dev turn, review, fix, checks, lease wait)
-  still fails after a worker restart; so does a waiting job whose pause root couldn't record. The worker's restart
-  after a deploy waits for a waiting job too. Several jobs can wait at once. A decision after the timeout finds no
-  waiting job and is refused.
+**Owner decisions** (`lib/devjobs/dev_job_decision.py`). A new job that still has blocking findings
+after round 2, with another round available, ends with an early decision. Blocking findings at the last
+allowed review end a new job or continuation with a final decision. Sync and review-only jobs skip this step.
+
+- The finished job records `needs_decision`, the kind, the time and compact blocking findings for each
+  review round. The worker removes the worktrees and frees the slot. The PR holds the job's file scope.
+- The worker spools one read-only decision turn with the kind and findings. The bridge first tries the
+  conversation that queued the job, then the failed-job route. See `lib/prompts/job-decision.md`.
+- The worker's main process attests a digest of the reviewed target, task and findings with
+  `ra-turn attest decision` before showing a choice. Root keeps it under the existing secrets directory.
+  When the owner answers in chat, `agent-dev decide ID CHOICE` leaves a signed submission in
+  `jobs/<id>.decision`. `ra-turn check decision` verifies it against that digest, records the choice
+  once and returns the signed submission time.
+- Early choices are `continue`, `accept` and `stop`. Final choices are `more3`, `more1` and
+  `release`. The continuation choices queue a job on the same PR with the corresponding review budget.
+  It starts with a fix for the last review's findings, then uses the normal continuation review path.
+  It keeps the scope and queues ahead of new jobs. Acceptance runs the shared final merge check on the
+  reviewed branch, including when it only has a compare link. When the base has moved and conflicts,
+  it reviews the merge resolution before publishing the checked head. Root records the accepted choice
+  and the worker retries that choice if GitHub publication is interrupted. It records PR follow-ups
+  and releases the lease. Stop and release leave the PR open and release the lease.
+- The worker releases the files after 4 h of wall time. This overrides the general lease auto-release
+  setting, including `--keep-hold`, and applies on startup after a sleep or restart. A submission signed
+  before expiry keeps its hold. A later submission takes effect after the old hold is released. The job can still
+  take one decision while the PR is open and has no newer continuation. A queued job waiting for this
+  lease can hold the host awake until release. The decision itself holds no worker slot or running marker.
+- `dev_job.decision` records waiting, timeout and the outcome of taking a choice. Submission is traced
+  as `dev_job.decide`. Root traces signing and checking the decision.
 
 #### Read-only turns
 

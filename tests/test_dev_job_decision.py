@@ -1,15 +1,4 @@
-"""The owner's decision after review round 2 (host/lib/devjobs/dev_job_decision.py).
-
-- a job whose round-2 review still has blocking findings pauses ("needs decision") instead of fix round 2, spools
-  one decision turn and doesn't count toward the parallel limit; continuations never pause
-- agent-dev decide continue / accept / stop: continue runs fix round 2 and review round 3, accept ends it
-  "accepted" with the findings as follow-ups (after the final check), stop ends it with findings left
-- no decision within the timeout: findings left
-- only a decision root signed for this job after the pause counts; agent-dev decide is refused in the read-only
-  decision turn, for a job that isn't waiting, and writes nothing when root doesn't sign
-- root's side (ra_common/signed.py, ra-turn sign/check decision)
-- the bridge's decision turn: read-only (jobfail record), its own prompt with the findings, no Retry button
-"""
+"""Owner decisions for finished dev jobs, from signed submission to scheduling and chat."""
 
 import glob
 import io
@@ -24,19 +13,19 @@ import unittest
 from unittest import mock
 
 import support
-from support import live_turn
+from support import FakeGitHub, live_turn
 
 support.stub_boto3()
 from chat import dev_chat  # noqa: E402
-from devjobs import dev_jobs, dev_job_cards, dev_job_decision, dev_job_leases, job_failures  # noqa: E402
-from devjobs.job_queue import job_claim_lock  # noqa: E402
+from devjobs import dev_jobs, dev_job_decision, dev_job_gates, dev_job_steps, dev_job_sync, dev_job_worker, job_failures  # noqa: E402
 import ra_common.activity  # noqa: E402
 from ra_common import Refused, signed, turn  # noqa: E402
-from test_dev_jobs_sessions import JobHarness, PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
+from test_dev_jobs_sessions import FakeAuth, JobHarness, PR_BODY, REVIEW_CHANGES  # noqa: E402
 from test_job_failures import OWNER, BridgeBase, failed_job  # noqa: E402
 
 JOB = "abcdef"
 KEY = bytes(range(32))
+CHECKED_HEAD = "f" * 40
 ENV_WITHOUT_KIND = {k: v for k, v in os.environ.items() if k != "RA_TASK_KIND"}
 REVIEW_RARE = ('```json\n{"verdict": "changes", "summary": "Still one bug.", "findings": [{"file": "host/x.py", '
                '"line": 9, "severity": "major", "trigger": "rare", "rule": "R7", "issue": "loop ends early"}]}\n```')
@@ -47,303 +36,363 @@ def last_event(directory):
     return json.loads(pathlib.Path(files[-1]).read_text().splitlines()[-1]) if files else None
 
 
-class PauseTest(JobHarness):
+def agent_dev(*argv):
+    tool = support.load_tool("agent-dev")
+    with mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+            mock.patch.object(sys, "argv", ["agent-dev", *argv]), mock.patch("sys.stdout", io.StringIO()) as out:
+        tool.main()
+    return out.getvalue()
+
+
+class DecisionAuth(FakeAuth):
+    def __init__(self, repo, note):
+        self.mode = "pat"
+
+
+class DecisionLifecycleTest(JobHarness):
     def setUp(self):
         super().setUp()
-        self.heads = iter(f"h{i}" for i in range(20))
-        shutil.rmtree(support.JOB_FAILURES / "spool", ignore_errors=True)
+        self.heads = iter(f"h{i}" for i in range(50))
+        self.remote_head = "review-head"
+        self.accept_head = None
+        self.pushes = []
+        self.spool = self.tmp / "spool"
+        self.enterContext(mock.patch.object(job_failures, "SPOOL", self.spool))
+        self.enterContext(mock.patch.object(dev_jobs, "GitHubAuth", DecisionAuth))
+        self.enterContext(mock.patch.object(dev_jobs, "GitHub", FakeGitHub))
+        self.enterContext(mock.patch.object(FakeGitHub, "head_sha", staticmethod(lambda _: "review-head")))
+        self.enterContext(mock.patch.object(dev_jobs, "merge_conflicts", return_value=[]))
+        self.enterContext(mock.patch.object(dev_job_steps, "merge_conflicts", return_value=[]))
         self.replies = [("dev-1", PR_BODY.format(what="first try")), ("rev-1", REVIEW_CHANGES),
-                        ("dev-2", "Fixed.\n\n" + PR_BODY.format(what="fixed")), ("rev-1", REVIEW_RARE)]
-        for name, value in (("POLL", 0),):
-            p = mock.patch.object(dev_job_decision, name, value)
-            p.start()
-            self.addCleanup(p.stop)
-        self.seen, self.final_checks = [], []
-        support.SIGNED_JOBS[JOB] = int(time.time())  # root let it run, so root keeps its pause
-        self.addCleanup(support.SIGNED_JOBS.pop, JOB, None)
-        self.addCleanup(support.PAUSED_JOBS.pop, JOB, None)
-        p = mock.patch.object(dev_jobs.Runner, "final_check", lambda runner: self.final_checks.append(1))
-        p.start()
-        self.addCleanup(p.stop)
+                        ("dev-2", PR_BODY.format(what="fixed")), ("rev-1", REVIEW_RARE)]
 
-    def decide(self, choice, sleeps_first=0):
-        """While the job waits: record what it looks like, then the owner's choice through agent-dev decide."""
-        count = [0]
+    def fake_git(self, cwd, *args, check=True):
+        if args[:3] == ("rev-parse", "--verify", "--quiet") and args[3].startswith("refs/heads/"):
+            return ""
+        if args[:3] == ("rev-parse", "--verify", "--quiet") or (
+                args[:1] == ("rev-parse",) and args[1].startswith("refs/remotes/origin/")):
+            return self.remote_head
+        if args == ("rev-parse", "HEAD") and self.accept_head is not None:
+            return self.accept_head
+        if args[:1] == ("push",) and self.accept_head is not None:
+            self.remote_head = self.accept_head
+            self.pushes.append(args)
+        return super().fake_git(cwd, *args, check=check)
 
-        def sleep(_):
-            count[0] += 1
-            if count[0] == 1:
-                self.seen.append(dev_jobs.load_job(JOB))
-            if count[0] == sleeps_first + 1 and choice:
-                self.agent_dev("decide", JOB, choice)
-            if choice == "continue":
-                self.assertLessEqual(count[0], sleeps_first + 1, "a free slot needs no further polling")
-        return mock.patch.object(dev_job_decision.time, "sleep", sleep)
+    def run_saved(self, job):
+        with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)):
+            worker = dev_job_worker.spawn(job, None, None)
+            worker.join(5)
+            self.assertFalse(worker.is_alive(), "decisions don't keep a worker thread")
+        saved = dev_jobs.load_job(job["id"])
+        self.assertNotIn(job["id"], dev_jobs.active_ids())
+        self.assertNotEqual(saved["status"], "failed", saved.get("error"))
+        return saved
 
-    def agent_dev(self, *argv, env=None):
-        tool = support.load_tool("agent-dev")
-        with mock.patch.dict(os.environ, env or ENV_WITHOUT_KIND, clear=True), \
-                mock.patch.object(sys, "argv", ["agent-dev", *argv]), mock.patch("sys.stdout", io.StringIO()) as out:
-            tool.main()
-        return out.getvalue()
+    def early(self, **updates):
+        job = {"id": JOB, "repo": "r", "agent": "claude", "task": "Fix the loop.", "status": "queued",
+               "created": dev_jobs.now_iso(), "scope": ["host/**"]}
+        saved = self.run_saved(dict(job, **updates))
+        self.assertEqual((saved["status"], saved["verdict"], saved["decision"]["kind"]), ("done", "needs_decision", "early"))
+        return saved
 
-    def test_round_two_findings_pause_for_the_owner(self):
-        with self.decide("stop"):
-            job, verdict = self.run_job()
-        (waiting,) = self.seen
-        d = waiting["decision"]
-        self.assertEqual((waiting["status"], d["state"], d["round"]), ("running", "waiting", 2))
+    def select(self, job, choice):
+        self.assertIn(f"Decision for job {job['id']}: {choice}", agent_dev("decide", job["id"], choice))
+        return dev_job_decision.apply_submission(job["id"])[0]
+
+    def test_early_finishes_keeps_the_lease_and_persists_each_review(self):
+        before = self.early()
+        d = before["decision"]
+        self.assertEqual((d["state"], d["round"]), ("waiting", 2))
         self.assertEqual(d["findings"], ["major · rare · R7 · host/x.py:9: loop ends early"])
-        self.assertTrue(dev_job_leases.needs_decision(waiting))
-        card = dev_job_cards.job_card(waiting)
-        self.assertIn("needs decision", card)
-        self.assertIn(f"agent-dev decide {JOB}", card)
-        self.assertIsNone(dev_job_leases.blocked({"id": "q", "repo": "other"}, [waiting], 1, 9999, 0),
-                          "a waiting job runs no agent: it doesn't use a slot")
-        self.assertEqual(dev_job_leases.blocked({"id": "q", "repo": "r"}, [waiting], 2, 9999, 0),
-                         f"lease overlap with {JOB} in r", "its lease still counts")
-        spool = sorted(p.name for p in job_failures.SPOOL.iterdir())
-        self.assertEqual(len(spool), 1)
-        self.assertTrue(spool[0].endswith(f"-{JOB}.decide.json"))
-        self.assertEqual(len(self.calls), 4, "no fix round 2 before the decision")
-        events = [(e["outcome"], e.get("reason")) for e in support.agent_actions("dev_job.decision")]
-        self.assertIn(("ok", "pause"), events)
+        self.assertEqual([r["round"] for r in d["history"]], [1, 2])
+        self.assertNotEqual(d["history"][0]["findings"], d["findings"])
+        self.assertEqual(d["history"][1]["findings"], d["findings"])
+        self.assertEqual(dev_jobs.running_jobs(dev_jobs.list_jobs()), [])
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [before])
+        self.assertIn("needs decision (early) · waiting 0h 0m", agent_dev("show", JOB))
+        self.assertIn("needs decision (early)", agent_dev("list"))
+        (entry,) = self.spool.glob("*.decide.json")
+        self.assertEqual(json.loads(entry.read_text())["kind"], "early")
+        self.assertIn("continue, accept or stop", (self.tmp / f"jobs/{JOB}.log").read_text())
+        # A worker restart doesn't recover a finished job as interrupted or touch its decision.
+        with mock.patch.object(dev_job_worker.turn_record, "migrate_job", return_value=None):
+            dev_job_worker.recover_jobs(dev_jobs.list_jobs(), None, None)
+        self.assertEqual(dev_jobs.load_job(JOB), before)
+        event = support.agent_actions("dev_job.decision")[-1]
+        self.assertEqual((event["reason"], event["meta"]["kind"], event["meta"]["round"]), ("waiting", "early", 2))
 
-    def test_continue_runs_fix_round_two_and_review_round_three(self):
-        self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
-        with self.decide("continue", sleeps_first=2):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, job["round"], len(self.calls)), ("approve", 3, 6))
-        self.assertIn("fix round 2", self.calls[4][1])
-        self.assertEqual(job["decision"]["state"], "continue")
-        self.assertEqual(self.final_checks, [1])
+    def test_continue_queues_one_fix_and_review_then_final_choices(self):
+        parent = self.early()
+        pr = dict(FakeGitHub.last.created_prs[7], body=PR_BODY.format(what="the earlier change"))
+        dev_jobs.save_job({"id": "normal", "status": "queued", "repo": "r", "created": "2020-01-01T00:00:00Z"})
+        source = self.select(parent, "continue")
+        child = dev_jobs.load_job(source["decision"]["continuation_id"])
+        self.assertEqual((child["max_rounds"], child["continues"], child["scope"]),
+                         (1, {"pr": 7, "branch": parent["branch"]}, parent["lease"]))
+        self.assertEqual(dev_jobs.next_job(dev_jobs.list_jobs())["id"], child["id"])
+        with self.assertRaisesRegex(SystemExit, f"decide on the newer job {child['id']}"):
+            agent_dev("decide", JOB, "stop")
+        self.replies += [("dev-3", PR_BODY.format(what="new fix")), ("rev-2", REVIEW_RARE)]
+        self.heads = iter(["review-head", "review-head", "next-head"])
+        with mock.patch.object(FakeGitHub, "prs", {7: pr}), \
+                mock.patch.object(dev_jobs, "git", side_effect=lambda cwd, *args, **kw:
+                                  "" if args[:1] == ("rev-list",) else self.fake_git(cwd, *args, **kw)):
+            final = self.run_saved(child)
+        self.assertIn("loop ends early", self.calls[4][1])
+        self.assertIn("Review round 1 of 1", self.calls[5][1])
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual((final["round"], final["decision"]["kind"]), (1, "final"))
+        more = self.select(final, "more3")
+        self.assertEqual(dev_jobs.load_job(more["decision"]["continuation_id"])["max_rounds"], 3)
 
-    def fill_slots(self):
-        self.enterContext(mock.patch.object(dev_job_leases, "max_parallel", return_value=2))
-        for job_id, status in (("first1", "running"), ("second", "running"), ("queued", "queued")):
-            dev_jobs.save_job({"id": job_id, "repo": job_id, "status": status})
+    def final(self, **updates):
+        parent = self.early()
+        pr = FakeGitHub.last.created_prs[7]
+        child = dev_jobs.new_job("r", parent["task"], "", "claude", "main",
+                                 continues={"branch": parent["branch"], "pr": 7}, scope=["host/**"], **updates)
+        self.replies += [("rev-2", REVIEW_RARE), ("dev-3", PR_BODY.format(what="try again")), ("rev-2", REVIEW_RARE),
+                         ("dev-4", PR_BODY.format(what="try again")), ("rev-2", REVIEW_RARE)]
+        with mock.patch.object(FakeGitHub, "prs", {7: pr}):
+            final = self.run_saved(child)
+        self.assertEqual((final["status"], final["verdict"], final["round"], final["decision"]["kind"]),
+                         ("done", "needs_decision", 3, "final"))
+        return final
 
-    def test_continue_waits_for_a_slot_and_resumes_ahead_of_queued_jobs(self):
-        self.fill_slots()
-        self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
-        monotonic = time.monotonic
-        offset = 0
-        polls = 0
+    def test_continuation_ending_round_three_has_a_final_decision(self):
+        final = self.final()
+        self.assertEqual([r["round"] for r in final["decision"]["history"]], [1, 2, 3])
+        self.assertIn("more3, more1 or release", (self.tmp / f"jobs/{final['id']}.log").read_text())
+        entry, = self.spool.glob(f"*-{final['id']}.decide.json")
+        self.assertEqual(json.loads(entry.read_text())["kind"], "final")
+        selected = self.select(final, "more1")
+        self.assertEqual(dev_jobs.load_job(selected["decision"]["continuation_id"])["max_rounds"], 1)
 
-        def sleep(_):
-            nonlocal polls, offset
-            polls += 1
-            self.assertEqual(len(self.calls), 4, "fix round must still be paused")
-            if polls == 1:
-                self.agent_dev("decide", JOB, "continue")
-                return
-            waiting = dev_jobs.load_job(JOB)
-            self.assertEqual((waiting["status"], waiting["decision"]["state"]), ("running", "slot_wait"))
-            self.assertEqual(dev_job_leases.lease_of(waiting), ["**"])
-            for args in (("list",), ("show", JOB)):
-                self.assertIn("waiting for a free slot", self.agent_dev(*args))
-            with self.assertRaisesRegex(SystemExit, "isn't waiting for a decision"):
-                self.agent_dev("decide", JOB, "stop")
-            self.assertFalse(dev_job_decision.decision_path(JOB).exists())
-            if polls == 2:
-                offset += dev_job_decision.TIMEOUT + 10
-                return
-            self.assertEqual(polls, 3, "the job resumes when a slot frees")
-            dev_jobs.save_job(dict(dev_jobs.load_job("first1"), status="done"))
-            # The worker's next scheduling pass comes before the waiting thread polls again.
-            start, waits = dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000)
-            self.assertEqual(start, [])
-            self.assertIn("waiting for a free slot", waits["queued"])
+    def worker_claim(self):
+        spawn = mock.Mock(side_effect=StopIteration)
+        with mock.patch.object(dev_jobs, "spawn", spawn), \
+                mock.patch.object(dev_jobs, "notice_channel", return_value=(None, None)), \
+                mock.patch.object(dev_jobs.leases, "mem_available_mb", return_value=8192), \
+                mock.patch.object(dev_job_worker, "keep_awake"), \
+                self.assertRaises(StopIteration):
+            dev_job_worker.main()
+        return spawn.call_args.args[0]
 
-        with mock.patch.object(dev_job_decision.time, "sleep", sleep), \
-                mock.patch.object(dev_job_decision.time, "monotonic", side_effect=lambda: monotonic() + offset):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, job["decision"]["state"], len(self.calls)), ("approve", "continue", 6))
-        events = [e.get("reason") for e in support.agent_actions("dev_job.decision")
-                  if e["trace_id"] == job["trace_id"]]
-        self.assertEqual(events, ["pause", "slot_wait", "continue"])
+    def normal_job(self):
+        other = dev_jobs.new_job("r", "Overlapping edit", "", "claude", "main", scope=["host/**"])
+        dev_jobs.queue_job(other)
+        return other
 
-    def test_submitted_continue_has_priority_before_and_during_verification(self):
-        self.fill_slots()
-        self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
-        check_decision = dev_job_decision.turn_record.check_decision
+    def test_four_hour_timeout_unblocks_files_even_with_keep_hold_and_stays_decidable(self):
+        final = self.final(keep_hold=True)
+        other = self.normal_job()
+        self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs())[0], [])
+        deadline = dev_job_decision.deadline(final)
+        with mock.patch.object(time, "time", return_value=deadline + 10):
+            self.assertEqual(self.worker_claim()["id"], other["id"])
+            self.assertIn("needs decision · files released", agent_dev("show", final["id"]))
+            expired = dev_jobs.load_job(final["id"])
+            self.assertEqual(expired["decision"]["state"], "timeout")
+            self.assertEqual(support.agent_actions("dev_job.decision")[-1]["reason"], "timeout")
+            result = self.select(expired, "more1")
+        self.assertEqual(dev_jobs.load_job(result["decision"]["continuation_id"])["max_rounds"], 1)
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [])
 
-        def check_queue():
-            with dev_job_leases.LOCK, job_claim_lock():
-                self.assertTrue(dev_job_leases.needs_decision(dev_jobs.load_job(JOB)))
-                start, waits = dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000)
-            self.assertEqual(start, [])
-            self.assertIn("waiting for a free slot", waits["queued"])
+    def test_worker_respects_verified_submission_time_even_after_deadline(self):
+        for offset in (-5, 5):
+            with self.subTest(offset=offset):
+                final = self.final()
+                due = dev_job_decision.deadline(final)
+                with mock.patch.object(time, "time", return_value=due + offset):
+                    agent_dev("decide", final["id"], "more1")
+                with mock.patch.object(time, "time", return_value=due + 10):
+                    started = self.worker_claim()
+                saved = dev_jobs.load_job(final["id"])
+                self.assertEqual(started["continuation_of"], final["id"])
+                self.assertEqual(bool(saved["decision"].get("files_released")), offset > 0)
+                self.assertEqual(bool(dev_job_gates.held_leases(dev_jobs.list_jobs(), {})), offset < 0)
+                for job in dev_jobs.list_jobs():
+                    dev_jobs.job_path(job["id"]).unlink()
+                self.calls.clear()
+                self.replies = self.replies[:4]
 
-        def sleep(_):
-            self.assertEqual(len(self.calls), 4)
-            self.agent_dev("decide", JOB, "continue")
-            dev_jobs.save_job(dict(dev_jobs.load_job("first1"), status="done"))
-            check_queue()  # The scheduler runs before the waiting job polls.
-            with self.assertRaisesRegex(SystemExit, "already pending"):
-                self.agent_dev("decide", JOB, "stop")
-            self.assertEqual(support.agent_actions("dev_job.decide")[-1]["reason"], "already_submitted")
-
-        def verify(*args, **kwargs):
-            checked = check_decision(*args, **kwargs)
-            check_queue()  # Root checked the file, but the runner has yet to claim the slot.
-            return checked
-
-        with mock.patch.object(dev_job_decision.time, "sleep", side_effect=sleep) as poll, \
-                mock.patch.object(dev_job_decision.turn_record, "check_decision", side_effect=verify):
-            job, verdict = self.run_job()
-        poll.assert_called_once()
-        self.assertEqual((verdict, job["decision"]["state"], len(self.calls)), ("approve", "continue", 6))
-
-    def test_cancel_while_waiting_for_a_slot(self):
-        self.check_cancel_while_waiting_for_a_slot(lambda: self.agent_dev("cancel", JOB))
-
-    def test_stopjob_while_waiting_for_a_slot(self):
-        self.check_cancel_while_waiting_for_a_slot(lambda: dev_jobs.telegram_command(f"/stopjob {JOB}"))
-
-    def check_cancel_while_waiting_for_a_slot(self, cancel):
-        self.fill_slots()
-        polls = 0
-
-        def sleep(_):
-            nonlocal polls
-            polls += 1
-            if polls == 1:
-                self.agent_dev("decide", JOB, "continue")
-            else:
-                self.assertEqual(polls, 2, "the runner must stop polling after cancellation")
-                self.assertTrue(dev_job_leases.waiting_for_slot(dev_jobs.load_job(JOB)))
-                self.assertIn("stopping", cancel())
-
-        with mock.patch.object(dev_job_decision.time, "sleep", sleep), self.assertRaises(dev_jobs.Cancelled):
-            self.run_job()
-        self.assertEqual((dev_jobs.load_job(JOB)["decision"]["state"], len(self.calls)), ("cancelled", 4))
-
-    def test_accept_ends_accepted_with_followups(self):
-        self.fill_slots()
-        with self.decide("accept"):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, job["verdict"], len(self.calls)), ("accepted", "accepted", 4))
-        self.assertEqual(self.final_checks, [1], "the same final check an approval gets")
-        self.assertEqual(dev_job_cards.job_state(dict(job, status="done"), dev_jobs.datetime.now(dev_jobs.timezone.utc)),
-                         "done · accepted with follow-ups")
-        self.assertTrue(dev_jobs.dev_job_gates.full_approval(dict(job, status="done")))
-        comment = dev_job_decision.accepted_comment(job, 2, [json.loads(REVIEW_RARE[8:-4])["findings"][0]])
-        self.assertIn("accepted with follow-ups", comment)
-        self.assertIn("- host/x.py:9: loop ends early", comment)
-
-    def test_accept_posts_the_followups_on_the_pr(self):
-        runner = dev_jobs.Runner({"id": JOB, "repo": "r", "task": "T", "agent": "claude"}, None, None)
-        self.addCleanup(runner.logf.close)
-        runner.pr_number = 7
-        posted = []
-        runner.pr_comment = lambda number, body, stage: posted.append((number, stage, body))
-        result = json.loads(REVIEW_RARE[8:-4])
-        runner.accept_findings(2, result)
-        self.assertEqual(runner.followup_findings, result["findings"])
-        ((number, stage, body),) = posted
-        self.assertEqual((number, stage), (7, "accept"))
+    def test_accept_posts_one_comment_and_saves_followups(self):
+        parent = self.early()
+        pr = FakeGitHub.last.created_prs[7]
+        self.accept_head = self.remote_head
+        with mock.patch.object(FakeGitHub, "prs", {7: pr}):
+            accepted = self.select(parent, "accept")
+        self.assertEqual((accepted["verdict"], accepted["decision"]["state"], accepted["followups"]),
+                         ("accepted", "accepted", 1))
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [])
+        (comment,) = FakeGitHub.last.comments()
+        self.assertIn("loop ends early", comment)
+        ((_, body),) = FakeGitHub.last.bodies()
         self.assertIn("loop ends early", body)
+        with self.assertRaisesRegex(SystemExit, "already has a decision"):
+            agent_dev("decide", JOB, "accept")
 
-    def test_stop_ends_with_findings_left(self):
-        self.fill_slots()
-        with self.decide("stop"):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, len(self.calls), self.final_checks), ("changes", 4, []))
-        self.assertEqual(job["decision"]["state"], "stop")
+    def test_moved_base_runs_the_shared_sync_and_merge_review_before_acceptance(self):
+        for has_pr in (False, True):
+            with self.subTest(has_pr=has_pr):
+                with mock.patch.object(dev_jobs, "GitHubAuth", DecisionAuth if has_pr else FakeAuth):
+                    parent = self.early()
+                    prs = FakeGitHub.last.created_prs if has_pr else {}
+                    self.accept_head = self.remote_head
 
-    def check_keep_awake(self, choice, expected):
-        """Every decision state change wakes the worker's keep_awake thread; only "waiting" drops the hold."""
-        from devjobs import dev_job_worker
-        real_update, seen = dev_jobs.Runner.update, []
+                    def prepare(runner, conflicts, stage):
+                        self.assertEqual((conflicts, stage), (["host/x.py"], "final"))
+                        self.accept_head = CHECKED_HEAD
+                        return {"merge": CHECKED_HEAD, "files": conflicts}
 
-        def update(runner, **kw):
-            dev_job_worker.AWAKE.clear()
-            real_update(runner, **kw)
-            if "decision" in kw:
-                seen.append((kw["decision"]["state"], dev_job_worker.AWAKE.is_set(),
-                             dev_job_worker.awake_job_ids([JOB], [runner.job])))
-        if choice == "continue":
-            self.replies += [("dev-3", "Fixed again.\n\n" + PR_BODY.format(what="again")), ("rev-1", REVIEW_APPROVE)]
-        with self.decide(choice), mock.patch.object(dev_jobs.Runner, "update", update):
-            self.run_job()
-        self.assertEqual(seen, [("waiting", True, [])] + [(state, True, [JOB]) for state in expected])
+                    def review(runner, sync, *, publish):
+                        self.assertEqual(sync["merge"], CHECKED_HEAD)
+                        self.assertFalse(self.pushes, "publish the branch only after the merge review")
+                        self.assertFalse(publish)
+                        return {"verdict": "approve"}
 
-    def test_a_waiting_job_holds_the_host_again_after_continue(self):
-        self.check_keep_awake("continue", ["slot_wait", "continue"])
+                    with mock.patch.object(FakeGitHub, "prs", prs), \
+                            mock.patch.object(FakeGitHub, "head_sha", staticmethod(lambda _: self.remote_head)), \
+                            mock.patch.object(dev_job_sync, "merge_conflicts", side_effect=(
+                                ["host/x.py"], [])) as conflicts, \
+                            mock.patch.object(dev_jobs.Runner, "prepare_sync", autospec=True, side_effect=prepare), \
+                            mock.patch.object(dev_jobs.Runner, "merge_review", autospec=True, side_effect=review) as merge_review:
+                        accepted = self.select(parent, "accept")
+                    self.assertEqual(conflicts.call_count, 2)
+                    merge_review.assert_called_once()
+                    self.assertEqual((accepted["verdict"], accepted["accepted_head"]), ("accepted", CHECKED_HEAD))
+                    self.assertEqual(len(self.pushes), 1)
+                    if has_pr:
+                        comments = [call for call in FakeGitHub.last.calls if call[0] == "comment"]
+                        comment, = comments
+                        self.assertEqual(comment[3], CHECKED_HEAD)
+                self.calls.clear()
+                self.pushes.clear()
+                self.remote_head, self.accept_head = "review-head", None
 
-    def test_a_waiting_job_holds_the_host_again_after_accept(self):
-        self.check_keep_awake("accept", ["accept"])
+    def test_comment_failure_resumes_accept_and_refuses_a_different_choice(self):
+        parent = self.early()
+        self.accept_head = self.remote_head
+        pr = FakeGitHub.last.created_prs[7]
+        patch_body = FakeGitHub.update_pr_body
 
-    def test_a_waiting_job_holds_the_host_again_after_stop(self):
-        self.check_keep_awake("stop", ["stop"])
+        def save_body(client, number, body):
+            patch_body(client, number, body)
+            pr["body"] = body
 
-    def test_no_decision_in_time_ends_with_findings_left(self):
-        with self.decide(None), mock.patch.object(dev_job_decision, "TIMEOUT", -1):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, job["decision"]["state"], len(self.calls)), ("changes", "timeout", 4))
-        self.assertIn(("ok", "timeout"), [(e["outcome"], e.get("reason"))
-                                          for e in support.agent_actions("dev_job.decision")])
+        with mock.patch.object(FakeGitHub, "prs", {7: pr}), \
+                mock.patch.object(FakeGitHub, "update_pr_body", autospec=True, side_effect=save_body) as update:
+            with mock.patch.object(FakeGitHub, "fail_comments", True):
+                underway = self.select(parent, "accept")
+            self.assertIn("loop ends early", pr["body"])
+            self.assertEqual(underway["decision"]["state"], "accepting")
+            with self.assertRaisesRegex(SystemExit, "already has a decision"):
+                agent_dev("decide", JOB, "stop")
+            with mock.patch.object(time, "time", return_value=underway["decision"]["retry_at"] + 1):
+                accepted, _ = dev_job_decision.apply_submission(JOB)
+        update.assert_called_once()
+        self.assertEqual(accepted["verdict"], "accepted")
+        self.assertEqual(len(FakeGitHub.last.comments()), 1)
 
-    def test_an_unsigned_decision_is_ignored(self):
-        count = [0]
+    def test_signed_choice_cannot_be_redirected_by_editing_the_record(self):
+        parent = self.early()
+        for field, changed, choice in (("task", "Change another task.", "continue"),
+                                       ("repo", "another-clone", "continue"),
+                                       ("pr_number", 42, "accept"),
+                                       ("review_commit", CHECKED_HEAD, "accept"),
+                                       ("decision_findings", [], "accept")):
+            with self.subTest(field=field):
+                dev_jobs.save_job(parent)
+                agent_dev("decide", JOB, choice)
+                dev_jobs.save_job(dict(parent, **{field: changed}))
+                with mock.patch.object(dev_jobs, "GitHub") as gh:
+                    current, notice = dev_job_decision.apply_submission(JOB)
+                gh.assert_not_called()
+                self.assertIn("saved review point changed", notice[1][1])
+                self.assertEqual(current["decision"]["state"], "waiting")
+                self.assertEqual(len(dev_jobs.list_jobs()), 1)
 
-        def sleep(_):
-            count[0] += 1
-            if count[0] == 1:  # written straight into the queue, no root signature
-                dev_job_decision.decision_path(JOB).write_text(json.dumps({"job": JOB, "choice": "continue"}))
-            elif count[0] == 2:
-                self.agent_dev("decide", JOB, "stop")
-        with mock.patch.object(dev_job_decision.time, "sleep", sleep):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, job["decision"]["state"]), ("changes", "stop"))
-        refused = [e for e in support.agent_actions("dev_job.decision") if e["outcome"] == "refused"]
-        self.assertTrue(refused and refused[-1]["reason"] == "root_refused")
+    def test_stop_releases_the_lease_without_github_writes(self):
+        parent = self.early()
+        with mock.patch.object(dev_jobs, "GitHub") as gh:
+            stopped = self.select(parent, "stop")
+            gh.assert_not_called()
+        self.assertEqual((stopped["decision"]["state"], stopped["verdict"]), ("stopped", "changes"))
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [])
 
-    def test_the_pause_is_kept_by_root_with_what_a_new_worker_needs(self):
-        with self.decide("stop"):
-            self.run_job()
-        (waiting,) = self.seen
-        kept = support.PAUSED_JOBS[JOB]
-        self.assertEqual(waiting["decision"]["since_epoch"], kept["since"])
-        self.assertEqual((kept["commit"], kept["pr"]), (waiting["review_commit"], waiting.get("pr_number")))
-        self.assertIn("pause_job", [verb for verb, _ in support.ROOT_CALLS])
-        saved = dev_job_decision.load_pause(JOB)
-        self.assertEqual((saved["round"], saved["result"]["verdict"]), (2, "changes"))
-        self.assertIn("fixed", saved["summary"], "the last dev summary: fix round 1's")
+    def test_release_leaves_a_final_pr_open_without_github_writes(self):
+        final = self.final()
+        with mock.patch.object(dev_jobs, "GitHub") as gh:
+            stopped = self.select(final, "release")
+            gh.assert_not_called()
+        self.assertEqual((stopped["decision"]["state"], stopped["verdict"]), ("stopped", "changes"))
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [])
 
-    def test_a_pause_root_did_not_keep_still_waits(self):
-        support.SIGNED_JOBS.pop(JOB)
-        saved = []
+    def test_worker_applies_a_pending_choice_before_its_next_claim(self):
+        self.early()
+        agent_dev("decide", JOB, "continue")
+        other = self.normal_job()
+        started = self.worker_claim()
+        self.assertEqual((started["continuation_of"], started["status"], started["review_rounds"]),
+                         (JOB, "running", 1))
+        self.assertEqual(dev_jobs.load_job(other["id"])["status"], "queued")
 
-        def sleep(_):
-            saved.append(dev_job_decision.pause_path(JOB).exists())
-            self.agent_dev("decide", JOB, "stop")
-        with mock.patch.object(dev_job_decision.time, "sleep", sleep):
-            job, verdict = self.run_job()
-        self.assertEqual((verdict, job["decision"]["state"], saved), ("changes", "stop", [False]))
-        refused = [e for e in support.agent_actions("dev_job.decision")
-                   if e["outcome"] == "refused" and e["trace_id"] == job["trace_id"]]
-        self.assertEqual((refused[0]["reason"], refused[0]["meta"].get("stage")), ("root_refused", "pause"))
+    def test_accept_retry_reuses_the_review_already_posted_to_github(self):
+        parent = self.early()
+        pr = FakeGitHub.last.created_prs[7]
+        self.accept_head = self.remote_head
+        comment = dev_job_decision.accepted_comment(parent, 2, parent["decision_findings"])
+        with mock.patch.object(FakeGitHub, "prs", {7: pr}), mock.patch.object(FakeGitHub, "comment_text", comment):
+            accepted = self.select(parent, "accept")
+        self.assertEqual(accepted["verdict"], "accepted")
+        self.assertEqual(FakeGitHub.last.comments(), [])
 
-    def test_a_continuation_never_pauses(self):
-        self.assertFalse(dev_jobs.Runner.needs_decision(mock.Mock(job={"continues": {"pr": 3}}), 2))
-        self.assertFalse(dev_jobs.Runner.needs_decision(mock.Mock(job={"sync": True}), 2))
-        self.assertTrue(dev_jobs.Runner.needs_decision(mock.Mock(job={}), 2))
-        self.assertFalse(dev_jobs.Runner.needs_decision(mock.Mock(job={}), 1))
+    def test_a_newer_manual_continuation_refuses_a_pending_submission(self):
+        parent = self.early()
+        self.assertIn("Decision for job", agent_dev("decide", JOB, "continue"))
+        child = dev_jobs.new_job("r", parent["task"], "", "claude", "main",
+                                 continues={"pr": 7, "branch": parent["branch"]})
+        dev_jobs.queue_job(child)
+        _, notice = dev_job_decision.apply_submission(JOB)
+        self.assertIn(f"decide on the newer job {child['id']}", notice[1][1])
+        for card in (agent_dev("show", JOB), agent_dev("list")):
+            self.assertIn(f"continued as {child['id']}", card)
+            self.assertNotIn(f"agent-dev decide {JOB}", card)
+            self.assertNotIn("needs decision (early)", card)
+        self.assertEqual(dev_jobs.load_job(JOB), parent)
+
+    def test_timeout_does_not_advertise_a_superseded_decision(self):
+        parent = self.early()
+        child = dev_jobs.new_job("r", parent["task"], "", "claude", "main",
+                                 continues={"pr": 7, "branch": parent["branch"]})
+        dev_jobs.queue_job(child)
+        with mock.patch.object(time, "time", return_value=dev_job_decision.deadline(parent) + 1), \
+                mock.patch.object(dev_job_worker, "send_decision") as send:
+            self.assertEqual(self.worker_claim()["id"], child["id"])
+        send.assert_not_called()
+        self.assertEqual(dev_jobs.load_job(JOB)["decision"]["state"], "timeout")
+
+    def test_unsigned_submission_leaves_the_job_waiting(self):
+        parent = self.early()
+        path = dev_job_decision.decision_path(JOB)
+        path.write_text(json.dumps({"job": JOB, "choice": "continue"}))
+        _, notice = dev_job_decision.apply_submission(JOB)
+        self.assertIn("no root signature", notice[1][1])
+        self.assertEqual(dev_jobs.load_job(JOB), parent)
+        self.assertFalse(path.exists())
 
 
-class AgentDevDecideTest(PauseTest.__base__):
+class AgentDevDecideTest(JobHarness):
     """agent-dev decide outside a running job."""
 
     def setUp(self):
         super().setUp()
-        self.job = {"id": JOB, "repo": "r", "task": "T", "status": "running", "trace_id": None,
-                    "decision": {"state": "waiting", "since": dev_jobs.now_iso(), "round": 2, "findings": []}}
+        self.job = {"id": JOB, "repo": "r", "task": "T", "status": "done", "verdict": "needs_decision", "trace_id": None,
+                    "decision": {"state": "waiting", "kind": "early", "since": dev_jobs.now_iso(), "round": 2, "findings": []}}
         dev_jobs.save_job(self.job)
 
-    def agent_dev(self, *argv, env=None):
-        return PauseTest.agent_dev(self, *argv, env=env)
+    def agent_dev(self, *argv):
+        return agent_dev(*argv)
 
     def test_signed_decision_file(self):
         out = self.agent_dev("decide", JOB, "accept")
@@ -352,6 +401,13 @@ class AgentDevDecideTest(PauseTest.__base__):
         self.assertEqual((stamp["job"], stamp["choice"]), (JOB, "accept"))
         req = {"job": JOB, "since": int(time.time()) - 5, "decision": stamp}
         self.assertEqual(signed.check_decision(support.SIGN_KEY, req, int(time.time()), {})[:2], (JOB, "accept"))
+
+    def test_refused_for_the_wrong_kind_and_for_a_duplicate_submission(self):
+        with self.assertRaisesRegex(SystemExit, "continue, accept or stop"):
+            self.agent_dev("decide", JOB, "more1")
+        self.agent_dev("decide", JOB, "accept")
+        with self.assertRaisesRegex(SystemExit, "already pending"):
+            self.agent_dev("decide", JOB, "stop")
 
     def test_refused_from_the_decision_turn(self):
         with live_turn("jobfail"), self.assertRaises(SystemExit) as cm:
@@ -368,7 +424,7 @@ class AgentDevDecideTest(PauseTest.__base__):
         self.assertEqual(support.agent_actions("dev_job.decide")[-1]["reason"], "root_refused")
 
     def test_refused_for_a_job_that_does_not_wait(self):
-        dev_jobs.save_job(dict(self.job, decision={"state": "continue"}))
+        dev_jobs.save_job(dict(self.job, status="running", decision=None))
         with self.assertRaises(SystemExit) as cm:
             self.agent_dev("decide", JOB, "stop")
         self.assertIn("isn't waiting for a decision", str(cm.exception.code))
@@ -397,7 +453,7 @@ class SignedDecisionTest(unittest.TestCase):
         self.assertEqual((jid, choice), (JOB, "continue"))
         for why, bad, seen in (("already used", req, {nonce: self.now}),
                                ("another job", dict(req, job="zzzzzz"), {}),
-                               ("before this pause", dict(req, since=self.now + 3600), {}),
+                               ("before the job began waiting", dict(req, since=self.now + 3600), {}),
                                ("doesn't match", dict(req, decision=dict(stamp, choice="accept")), {}),
                                ("no root signature", dict(req, decision={"job": JOB, "choice": "accept"}), {})):
             with self.subTest(why=why), self.assertRaisesRegex(Refused, why):
@@ -418,7 +474,7 @@ class RaTurnDecisionTest(unittest.TestCase):
             f.write(KEY.hex() + "\n")
         os.chmod(path, 0o600)
         for k, v in {"SECRETS_DIR": self.tmp, "KEY_FILE": path, "CHECKED_LOCK": os.path.join(self.tmp, "c.lock"),
-                     "DECIDED_FILE": os.path.join(self.tmp, "decided.json")}.items():
+                     "DECISION_DIR": os.path.join(self.tmp, "points")}.items():
             p = mock.patch.object(self.rt, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -427,28 +483,58 @@ class RaTurnDecisionTest(unittest.TestCase):
         self.addCleanup(p.stop)
         self.now = int(time.time())
 
-    def ra_turn(self, argv, obj, cgroup=None):
+    def ra_turn(self, argv, obj, worker=False):
         with mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
-                mock.patch.object(turn, "proc_cgroup", lambda pid, proc=None: cgroup), \
+                mock.patch.object(turn, "unit_main_pid", return_value=123), \
+                mock.patch.object(turn, "sudo_caller", return_value=123 if worker else 456), \
+                mock.patch.object(self.rt, "checked_jobs", return_value={JOB: self.now}), \
                 mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
             code = self.rt.main(argv, stdin=io.BytesIO(json.dumps(obj).encode()), now=self.now)
         return code, out.getvalue(), err.getvalue()
 
+    def attest_review(self):
+        req = {"job": JOB, "digest": "b" * 64, "since": self.now - 10}
+        self.assertEqual(self.ra_turn(["attest", "decision"], req)[0], 3)
+        self.assertEqual(self.ra_turn(["attest", "decision"], req, worker=True)[0], 0)
+        return {"job": JOB, "digest": req["digest"]}
+
     def test_sign_then_check_once_from_the_runner(self):
-        code, out, _ = self.ra_turn(["sign", "decision"], {"job": JOB, "choice": "accept"})
+        choice = {"job": JOB, "choice": "continue"}
+        self.assertEqual(self.ra_turn(["sign", "decision"], choice)[0], 3)
+        req = self.attest_review()
+        code, out, _ = self.ra_turn(["sign", "decision"], choice)
         self.assertEqual(code, 0)
-        req = {"job": JOB, "since": self.now - 10, "decision": json.loads(out)}
+        req["decision"] = json.loads(out)
         code, _, err = self.ra_turn(["check", "decision"], req)
         self.assertEqual(code, 3)
-        self.assertIn("only the dev-job runner", err)
-        code, out, _ = self.ra_turn(["check", "decision"], req, cgroup=self.rt.JOBS_CGROUP)
-        self.assertEqual((code, json.loads(out)), (0, {"job": JOB, "choice": "accept"}))
+        self.assertIn("only the dev-job worker", err)
+        code, _, err = self.ra_turn(["check", "decision"], dict(req, digest="c" * 64), worker=True)
+        self.assertEqual(code, 3)
+        self.assertIn("saved review point changed", err)
+        code, out, _ = self.ra_turn(["check", "decision"], req, worker=True)
+        self.assertEqual((code, json.loads(out)["iat"]), (0, self.now))
         act = last_event(ra_common.activity.ACTIVITY_DIR)
         self.assertEqual((act["source"], act["action"], act["outcome"], act["request_id"], act["actor"]),
                          ("job", "decide", "done", JOB, "owner"))
-        code, _, err = self.ra_turn(["check", "decision"], req, cgroup=self.rt.JOBS_CGROUP)
+        code, _, err = self.ra_turn(["check", "decision"], req, worker=True)
         self.assertEqual(code, 3)
         self.assertIn("already used", err)
+
+    def test_acceptance_can_resume_only_the_original_choice(self):
+        req = self.attest_review()
+        stamps = {}
+        for choice in ("accept", "stop"):
+            code, out, _ = self.ra_turn(["sign", "decision"], {"job": JOB, "choice": choice})
+            self.assertEqual(code, 0)
+            stamps[choice] = json.loads(out)
+        with_accept = dict(req, decision=stamps["accept"])
+        self.assertEqual(self.ra_turn(["check", "decision"], with_accept, worker=True)[0], 0)
+        self.assertEqual(self.ra_turn(["check", "decision"], dict(req, decision=stamps["stop"]), worker=True)[0], 3)
+        self.assertEqual(self.ra_turn(["attest", "decision"], dict(req, head=CHECKED_HEAD), worker=True)[0], 0)
+        self.assertEqual(self.ra_turn(["attest", "decision"], dict(req, head=CHECKED_HEAD, followups=1), worker=True)[0], 0)
+        self.now += 8 * 86400
+        code, out, _ = self.ra_turn(["check", "decision"], with_accept, worker=True)
+        self.assertEqual((code, json.loads(out)["head"], json.loads(out)["followups"]), (0, CHECKED_HEAD, 1))
 
     def test_refused_in_the_decision_turn(self):
         with live_turn("jobfail"):
@@ -478,7 +564,7 @@ class DecisionTurnTest(BridgeBase):
         return {"chat_id": self.ORIGIN_CHAT, "origin": {"conv_id": self.CONV, "agent": "codex", "account": "main"}}
 
     def test_resumes_the_origin_conversation_instead_of_using_the_dev_chat(self):
-        self.paused(**self.set_up_dev_chat())
+        self.decision_job(**self.set_up_dev_chat())
         job_failures.tick(self.bridge, self.now)
         turn = self.work_once()
         (call,) = self.calls
@@ -490,7 +576,7 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual(self.bridge.state[self.ORIGIN_CHAT]["msgs"][str(sent["ids"][0])][0], self.CONV)
 
     def test_missing_origin_conversation_uses_dev_chat(self):
-        self.paused(**self.set_up_dev_chat(conversation=False))
+        self.decision_job(**self.set_up_dev_chat(conversation=False))
         job_failures.tick(self.bridge, self.now)
         self.work_once()
         (call,) = self.calls
@@ -498,14 +584,14 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual(self.tg.sent[0]["chat_id"], self.DEV_CHAT)
 
     def test_origin_group_the_owner_left_uses_dev_chat(self):
-        self.paused(**self.set_up_dev_chat(origin_member="left"))
+        self.decision_job(**self.set_up_dev_chat(origin_member="left"))
         job_failures.tick(self.bridge, self.now)
         self.work_once()
         (call,) = self.calls
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
 
     def test_origin_membership_is_checked_again_before_resuming(self):
-        self.paused(**self.set_up_dev_chat())
+        self.decision_job(**self.set_up_dev_chat())
         job_failures.tick(self.bridge, self.now)
         self.tg.answers["getChatMember"] = lambda params: {
             "ok": True,
@@ -516,7 +602,7 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
 
     def test_failed_resume_uses_dev_chat(self):
-        self.paused(**self.set_up_dev_chat())
+        self.decision_job(**self.set_up_dev_chat())
         self.replies = [(None, "The session is gone.", "error")]
         job_failures.tick(self.bridge, self.now)
         self.work_once()
@@ -532,15 +618,15 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
         self.assertTrue(self.tg.sent[0]["buttons"], "Retry remains available")
 
-    def paused(self, **kw):
-        job = failed_job(JOB, status="running", finished=None, pr_url="https://github.com/o/r/pull/7",
-                         decision={"state": "waiting", "since": dev_jobs.now_iso(), "round": 2,
+    def decision_job(self, kind="early", **kw):
+        job = failed_job(JOB, status="done", verdict="needs_decision", pr_url="https://github.com/o/r/pull/7",
+                         decision={"state": "waiting", "kind": kind, "since": dev_jobs.now_iso(), "round": 2,
                                    "findings": ["major · rare · R7 · host/x.py:9: loop ends early"]}, **kw)
         job_failures.report_decision(job, now=self.now)
         return job
 
     def test_one_read_only_turn_with_the_findings(self):
-        self.paused()
+        self.decision_job()
         self.chat_with()
         job_failures.tick(self.bridge, self.now)
         job_failures.tick(self.bridge, self.now + 20)
@@ -549,24 +635,45 @@ class DecisionTurnTest(BridgeBase):
         (call,) = self.calls
         self.assertEqual(call["task_kind"], "jobfail", "root records it read-only: agent-dev decide is refused")
         self.assertEqual((call["trace"]["entry"], call["trace"]["task_id"]), ("jobfail", f"jobdecide-{JOB}"))
-        for want in (f"Background dev job {JOB} is paused", "major · rare · R7 · host/x.py:9: loop ends early",
-                     f"agent-dev decide {JOB} continue|accept|stop", "**accept**", "24 h",
+        for want in (f"Background dev job {JOB} ended", "major · rare · R7 · host/x.py:9: loop ends early",
+                     f"agent-dev decide {JOB} CHOICE", "**accept**", "4 h",
                      "https://github.com/o/r/pull/7"):
             self.assertIn(want, call["text"])
         sent = self.tg.sent[0]
         self.assertTrue(sent["text"].startswith(f"**🛠 Job {JOB} needs a decision · Fix the loop**"))
         self.assertFalse(sent.get("buttons"), "no Retry button")
         job_failures.tick(self.bridge, self.now + 120)
-        self.assertEqual(self.bridge.pending, {}, "once per pause")
+        self.assertEqual(self.bridge.pending, {}, "once per decision")
+
+    def test_final_turn_presents_final_choices_after_timeout(self):
+        job = self.decision_job(kind="final")
+        job["decision"]["state"] = "timeout"
+        dev_jobs.save_job(job)
+        self.chat_with()
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (call,) = self.calls
+        for want in ("final decision", "**more3**", "**more1**", "**release**", "already released by timeout: yes"):
+            self.assertIn(want, call["text"])
+        self.assertNotIn("**accept**", call["text"])
+
+    def test_final_fallback_lists_only_final_choices(self):
+        job = self.decision_job(kind="final")
+        run = job_failures.Run(job, chat=OWNER, decide=True)
+        with mock.patch.object(job_failures.chat_delivery, "send") as send:
+            run.not_run(None, OWNER, "Job needs a decision", "Usage limit reached")
+        message = send.call_args.args[2]
+        self.assertIn("more3, more1 or release", message)
+        self.assertNotIn("continue, accept or stop", message)
 
     def test_not_run_once_the_job_stopped_waiting(self):
-        self.paused()
-        dev_jobs.save_job(dict(dev_jobs.load_job(JOB), status="done", decision={"state": "timeout"}))
+        self.decision_job()
+        dev_jobs.save_job(dict(dev_jobs.load_job(JOB), status="done", verdict="changes", decision={"state": "stopped"}))
         job_failures.tick(self.bridge, self.now)
         self.assertEqual(self.bridge.pending, {})
 
     def test_a_failure_of_the_same_job_is_still_investigated(self):
-        self.paused()
+        self.decision_job()
         job_failures.tick(self.bridge, self.now)
         self.work_once()
         dev_jobs.save_job(dict(dev_jobs.load_job(JOB), status="failed", finished=dev_jobs.now_iso()))

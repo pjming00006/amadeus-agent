@@ -42,25 +42,6 @@ class RouteSteps:
         self.ordered_start = False
         self.route_pending = bool(self.route_id)
 
-    def restore_route(self):
-        """Runner.resume: the login the job's first turn picked (job["run_profile_id"]), taken again from the signed
-        launch order, and the reviewer's session. When that login isn't in the order any more, the fix turn picks
-        again and the reviewer starts a new session."""
-        self.review_session = self.job.get("review_session")
-        if not self.route_pending:
-            return  # no route: the agent and account are the signed ones
-        try:
-            candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, fresh=False)
-        except job_routes.RouteError:
-            candidates = ()
-        for sel in candidates:
-            if sel.candidate.id == self.job.get("run_profile_id"):
-                self.agent, self.account, self.route_id = sel.agent, sel.account, sel.candidate.id
-                self.model, self.review_model = sel.settings.effective_alias, sel.destination.review_model
-                self.route_pending = False
-                return
-        self.review_session = None
-
     @host_config.turn_settings()
     def agent_turn(self, session, text, workdir, rules, readonly=False):
         if self.route_pending and session is None:

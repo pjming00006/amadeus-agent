@@ -9,11 +9,15 @@ review, ends the job "needs attention", never "ready to merge".
 
 from chat.telegram_format import shorten
 from devjobs.dev_job_cards import followups_line, review_rounds
-from devjobs.dev_job_decision import ACCEPTED
-from devjobs.dev_job_pr import blocking_findings, extract_pr_body, format_findings, pr_body
+from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines
+from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.dev_job_sync import NeedsAttention, files_line
 from devjobs.job_queue import finish_job, job_action
+
+
+# Fix-round prompt: at most this much of `git diff --stat` and `git log --oneline` inline.
+FIX_CONTEXT_CHARS = 4000
 
 
 class JobSteps:
@@ -34,6 +38,9 @@ class JobSteps:
 
     def begin_continuation(self, pr):
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
+        if job.get("initial_findings") and self._git(dev_dir, "rev-parse", "HEAD") != job["decision_commit"]:
+            self.fail("The branch changed since the decision review. Continue the PR to review the latest commit.",
+                      reason="pr_head_changed")
         last_comment = None
         created = False
         if pr is None:
@@ -61,6 +68,10 @@ class JobSteps:
         else:
             summary = ""
         self.summary = summary
+        if job.get("initial_findings"):
+            self.run_review_fix(0, summary, {"summary": "Open findings from the previous job.",
+                                             "findings": job["initial_findings"]})
+            summary = self.summary
         return self.begin_review(summary, last_comment)
 
     def begin_review_only(self, pr):
@@ -100,7 +111,7 @@ class JobSteps:
                 f"\n\nThe runner's repo check on the branch tip (no dev turn ran): {self.check_line}")
         result = self.review_turn(1, ask)
         verdict = result["verdict"]
-        self.update(verdict=verdict)
+        self.record_review(1, result)
         self.phase = None
         conflicts = self.refresh_conflicts()  # fetches: a default branch that moved during the review counts
         if conflicts:
@@ -136,73 +147,99 @@ class JobSteps:
         if self.job.get("sync"):
             return self.run_sync_job()
         self.tell("in review", ("Link", self.job.get("pr_url") or self.job.get("compare_url")))
-        return self.review_rounds(1, summary, last_comment)
+        return self.review_rounds(summary, last_comment)
 
-    def review_rounds(self, first, summary, last_comment=None, *, paused=None):
-        """paused: (round `first`'s saved review, when its decision pause began) after a worker restart
-        (Runner.resume): wait for the decision again instead of reviewing that round."""
-        job, branch, base_ref, dev_dir, gh = self.job, self.branch, self.base_ref, self.dev_dir, self.gh
+    def record_review(self, rnd, result):
+        history = self.job.get("review_history", [])
+        entry = {"round": rnd, "findings": findings_lines(result)}
+        self.update(verdict=result["verdict"], review_history=[*history, entry])
+
+    def review_rounds(self, summary, last_comment=None):
+        job, branch = self.job, self.branch
         cont = job.get("continues")
-        verdict = None
         rounds = review_rounds(job)
-        for rnd in range(first, rounds + 1):
-            if paused and rnd == first:
-                result, since = paused
-                verdict = "changes"  # a job pauses only after findings; never the saved file's word (load_pause)
-                choice = self.resume_decision(rnd, since)
+        for rnd in range(1, rounds + 1):
+            self.update(round=rnd)
+            # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
+            sync = self.ensure_synced(rnd)
+            self.review_checkout()
+            if rnd == 1 and cont:
+                ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, rounds)
+            elif rnd == 1:
+                ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {rounds}.\n\n"
+                       f"PR description by the dev agent:\n{summary}")
             else:
-                self.update(round=rnd)
-                # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
-                sync = self.ensure_synced(rnd)
-                self.review_checkout()
-                if rnd == 1 and cont:
-                    ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, rounds)
-                elif rnd == 1:
-                    ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {rounds}.\n\n"
-                           f"PR description by the dev agent:\n{summary}")
-                else:
-                    previous = job["review_commit"]
-                    ask = (f"Review round {rnd} of {rounds}. Check the previous fixes and code changed "
-                           f"since commit `{previous}` in the diff pieces.")
-                    if self.first_review_commit and self.first_review_commit != previous:
-                        ask += f" Round 1 reviewed commit `{self.first_review_commit}`."
-                    ask += f" Dev agent says:\n{summary}"
-                ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
-                if self.check_line:  # after a dev or fix turn of this job; a continuation's first round has none
-                    ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
-                result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
-                if rnd == 1:
-                    self.first_review_commit = job["review_commit"]
-                verdict = result["verdict"]
-                self.update(verdict=verdict)
-                if verdict == "approve":
-                    self.tell(f"review {rnd} approved", emoji="✅")
-                    break
-                if rnd == rounds:
-                    self.tell(f"review {rnd} has findings", f"Stopping after {rounds} rounds.", emoji="⚠️")
-                    break
-                # The owner decides scope vs completeness (lib/devjobs/dev_job_decision.py).
-                choice = self.await_decision(rnd, result) if self.needs_decision(rnd) else "continue"
-            if choice == "accept":
-                verdict = ACCEPTED
-                self.update(verdict=verdict)
-                self.accept_findings(rnd, result)
+                previous = job["review_commit"]
+                ask = (f"Review round {rnd} of {rounds}. Check the previous fixes and code changed "
+                       f"since commit `{previous}` in the diff pieces.")
+                if self.first_review_commit and self.first_review_commit != previous:
+                    ask += f" Round 1 reviewed commit `{self.first_review_commit}`."
+                ask += f" Dev agent says:\n{summary}"
+            ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
+            if self.check_line:  # after a dev or fix turn of this job
+                ask += f"\n\nThe runner's repo check after the last dev turn: {self.check_line}"
+            result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
+            if rnd == 1:
+                self.first_review_commit = job["review_commit"]
+            verdict = result["verdict"]
+            self.record_review(rnd, result)
+            if verdict == "approve":
+                self.tell(f"review {rnd} approved", emoji="✅")
+                self.final_check()
                 break
-            if choice != "continue":  # stop or timeout: findings left, as after the last round
+            kind = decision_kind(job, rnd, rounds)
+            if kind and blocking_findings(result):
+                return NEEDS_DECISION, result
+            if rnd == rounds:
                 break
-            self.tell(f"review {rnd} has findings", ("Findings", len(blocking_findings(result))), "The dev agent is fixing them.",
-                      emoji="🔁")
-            head = self._git(dev_dir, "rev-parse", "HEAD")
-            # A fresh dev session per fix round (module docstring, step 5): the prompt carries everything.
-            ask = self.fix_prompt(rnd, dev_dir, base_ref, branch, summary, result)
-            self.phase = ("fix", rnd)
-            fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)
-            self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
-            self.note(f"dev fix {rnd}:\n{summary}")
-            self.turn_check("fix", rnd, head)  # before the push, like after the dev turn
-            self.publish_fix(dev_dir, branch, head, gh, self.pr_number, summary)
-            self.summary = summary
-        if verdict in ("approve", ACCEPTED):
-            self.final_check()
+            self.run_review_fix(rnd, summary, result)
+            summary = self.summary
         self.phase = None
         return verdict, result
+
+    def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
+        """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
+        is and how to see it (plus the commits and diffstat so far), the previous PR description and
+        the reviewer's blocking findings."""
+        description = extract_pr_body(summary) or (summary or "").partition(FOLLOWUPS_SECTION)[0]
+
+        def inline(*args):
+            out = self._git(dev_dir, *args, check=False)
+            if len(out) > FIX_CONTEXT_CHARS:
+                out = out[:FIX_CONTEXT_CHARS].rstrip() + "\n… (cut; run the command for the rest)"
+            return out or "(none)"
+
+        rounds = review_rounds(self.job)
+        review_round = rnd or self.job["decision_round"]
+        position = (f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}."
+                    if rnd else f"The owner queued this fix after review round {review_round} of the previous job.")
+        return (
+            f"Task:\n{self.job['task']}\n\n"
+            f"{position} "
+            f"An earlier dev session already did the task on branch `{branch}`, which is checked out in "
+            "your current directory, and a reviewer asked for changes. You start without that session's "
+            f"memory: before changing anything, look at what was done with `git log {base_ref}..HEAD` and "
+            f"`git diff {base_ref}...HEAD`, and read the files involved.\n\n"
+            f"Commits so far (git log --oneline {base_ref}..HEAD):\n{inline('log', '--oneline', f'{base_ref}..HEAD')}\n\n"
+            f"Files changed (git diff --stat {base_ref}...HEAD):\n{inline('diff', '--stat', f'{base_ref}...HEAD')}\n\n"
+            f"PR description from the previous round:\n{description}\n\n"
+            f"The reviewer's blocking findings (review round {review_round}):\n"
+            f"{format_findings(result, blocking_only=True)}\n\n"
+            "Fix what you agree with, commit on this branch, and say briefly what you changed and what you "
+            "disagree with (and why). After that, end your reply with the updated PR body for the whole "
+            "change as it now stands, in the same format (## Why, ## What, ## Validation, ## Deployment), "
+            "starting at the ## Why heading. A fix to the PR description alone needs no commit.")
+
+    def run_review_fix(self, rnd, summary, result):
+        job, dev_dir = self.job, self.dev_dir
+        self.tell(f"review {rnd} has findings" if rnd else "fixing open findings",
+                  ("Findings", len(blocking_findings(result))), emoji="🔁")
+        head = self._git(dev_dir, "rev-parse", "HEAD")
+        ask = self.fix_prompt(rnd, dev_dir, self.base_ref, self.branch, summary, result)
+        self.phase = ("fix", rnd)
+        fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)
+        self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
+        self.note(f"dev fix {rnd}:\n{summary}")
+        self.turn_check("fix", rnd, head)
+        self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary)
+        self.summary = summary
