@@ -19,6 +19,7 @@
    "requests": [
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -67,6 +68,7 @@
    "requests": [
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -119,6 +121,7 @@
    "requests": [
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -167,6 +170,7 @@
    "requests": [
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -218,6 +222,7 @@
    "requests": [
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -273,6 +278,7 @@
    "requests": [
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -327,10 +333,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -347,6 +355,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -357,6 +366,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -368,6 +378,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -440,10 +451,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -461,6 +474,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -471,6 +485,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -482,6 +497,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -551,10 +567,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "schedule": null,
@@ -570,6 +588,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -580,6 +599,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -591,6 +611,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -663,10 +684,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -684,6 +707,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -694,6 +718,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -705,6 +730,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -790,10 +816,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -810,6 +838,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -820,6 +849,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -831,6 +861,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -907,10 +938,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -927,6 +960,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -937,6 +971,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -948,6 +983,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1033,10 +1069,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -1054,6 +1092,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1064,6 +1103,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1075,6 +1115,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1160,10 +1201,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -1180,6 +1223,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1190,6 +1234,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1201,6 +1246,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1277,10 +1323,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "schedule": null,
@@ -1297,6 +1345,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1307,6 +1356,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1318,6 +1368,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1403,10 +1454,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1008",
      "user_id": "42",
      "schedule": null,
@@ -1424,6 +1477,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1434,6 +1488,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1445,6 +1500,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1530,10 +1586,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1008",
      "user_id": "42",
      "schedule": null,
@@ -1551,6 +1609,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1561,6 +1620,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1572,6 +1632,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1653,10 +1714,12 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     },
     {
      "action": "create",
+     "platform": "telegram",
      "chat_id": "-1008",
      "user_id": "42",
      "schedule": null,
@@ -1673,6 +1736,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1683,6 +1747,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1694,6 +1759,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1779,7 +1845,8 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     }
    ],
    "answers": [
@@ -1788,6 +1855,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1798,6 +1866,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1809,6 +1878,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1868,7 +1938,8 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     }
    ],
    "answers": [
@@ -1877,6 +1948,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1887,6 +1959,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1898,6 +1971,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -1953,7 +2027,8 @@
      "known": [
       "-1009",
       "-1011"
-     ]
+     ],
+     "platform": "telegram"
     }
    ],
    "answers": [
@@ -1962,6 +2037,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -1972,6 +2048,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -1983,6 +2060,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -2037,6 +2115,7 @@
    "requests": [
     {
      "action": "followup",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "prompt": "Check mail for the hotel",
@@ -2085,6 +2164,7 @@
    "requests": [
     {
      "action": "followup",
+     "platform": "telegram",
      "chat_id": "-1009",
      "user_id": "42",
      "prompt": "Check mail for the hotel",
@@ -2118,6 +2198,7 @@
    "requests": [
     {
      "action": "followup",
+     "platform": "telegram",
      "chat_id": "42",
      "user_id": "42",
      "prompt": "Check mail for the hotel",
@@ -2162,6 +2243,7 @@
    "requests": [
     {
      "action": "edit",
+     "platform": "telegram",
      "preferences": {
       "reasoning_effort": "low"
      },
@@ -2205,6 +2287,7 @@
    "requests": [
     {
      "action": "edit",
+     "platform": "telegram",
      "preferences": {
       "reasoning_effort": "low"
      },
@@ -2244,6 +2327,7 @@
    "requests": [
     {
      "action": "edit",
+     "platform": "telegram",
      "preferences": {
       "reasoning_effort": "low"
      },
@@ -2284,6 +2368,7 @@
    "requests": [
     {
      "action": "cancel",
+     "platform": "telegram",
      "id": "t0002"
     }
    ],
@@ -2311,6 +2396,7 @@
    "requests": [
     {
      "action": "cancel",
+     "platform": "telegram",
      "id": "t0002"
     }
    ],
@@ -2334,6 +2420,7 @@
    "requests": [
     {
      "action": "cancel",
+     "platform": "telegram",
      "id": "t0002"
     }
    ],
@@ -2361,6 +2448,7 @@
    "requests": [
     {
      "action": "move",
+     "platform": "telegram",
      "id": "t0001",
      "chat_id": "42",
      "user_id": "42",
@@ -2393,6 +2481,7 @@
    "requests": [
     {
      "action": "move",
+     "platform": "telegram",
      "id": "t0001",
      "chat_id": "-1009",
      "user_id": "42",
@@ -2445,7 +2534,8 @@
    ],
    "requests": [
     {
-     "action": "list"
+     "action": "list",
+     "platform": "telegram"
     }
    ],
    "answers": [
@@ -2518,7 +2608,8 @@
    ],
    "requests": [
     {
-     "action": "list"
+     "action": "list",
+     "platform": "telegram"
     }
    ],
    "answers": [
@@ -2587,7 +2678,8 @@
    ],
    "requests": [
     {
-     "action": "list"
+     "action": "list",
+     "platform": "telegram"
     }
    ],
    "answers": [
@@ -2661,6 +2753,7 @@
    "requests": [
     {
      "action": "chats",
+     "platform": "telegram",
      "known": [
       "-1009",
       "-1011"
@@ -2673,6 +2766,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -2683,6 +2777,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -2694,6 +2789,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -2742,6 +2838,7 @@
    "requests": [
     {
      "action": "chats",
+     "platform": "telegram",
      "known": [
       "-1009",
       "-1011"
@@ -2754,6 +2851,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -2764,6 +2862,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -2775,6 +2874,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
@@ -2819,6 +2919,7 @@
    "requests": [
     {
      "action": "chats",
+     "platform": "telegram",
      "known": [
       "-1009",
       "-1011"
@@ -2831,6 +2932,7 @@
      "chats": [
       {
        "chat_id": "42",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0001"
@@ -2841,6 +2943,7 @@
       },
       {
        "chat_id": "-1009",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0002"
@@ -2852,6 +2955,7 @@
       },
       {
        "chat_id": "-1008",
+       "platform": "telegram",
        "tasks": 1,
        "task_ids": [
         "t0003"
