@@ -4,6 +4,7 @@ Settings are KEY=value lines (settings.env): the installed defaults, then the ow
 then a temporary override the benchmark writes while it tries another setting. Later files win.
 """
 
+import math
 import pathlib
 import re
 import shlex
@@ -48,7 +49,14 @@ def number(settings, key, default):
         value = float(settings.get(key, default))
     except (TypeError, ValueError):
         return float(default)
-    return value if value >= 0 else float(default)
+    return value if math.isfinite(value) and value >= 0 else float(default)
+
+
+def runtime_install_cap(path=None):
+    """Canonical SSM value for the site's idle timer override."""
+    local = load((path or ETC / "settings.local.env",))
+    cap = number(local, "DAILY_CAP_HOURS", -1)
+    return str(cap) if cap >= 0 else "default"
 
 
 def model_dir(model):

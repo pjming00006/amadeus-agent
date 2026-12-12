@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 import agent_memory
 import host_config
 from devjobs import review_policy
-from devjobs.dev_job_cards import MAX_ROUNDS
+from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
 from devjobs.dev_job_sync import NeedsAttention
@@ -146,7 +146,7 @@ class ReviewSteps:
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
             try:
-                rounds = 1 if self.job.get("review_only") else MAX_ROUNDS
+                rounds = review_rounds(self.job)
                 self.gh.comment(self.pr_number, format_review(rnd, result, rounds), commit_id=commit)
             except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
                 tracing.write_action("dev_job", "dev_job.publish_review", "error", "github_error", **trace)

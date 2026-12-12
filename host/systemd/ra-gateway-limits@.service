@@ -1,0 +1,15 @@
+[Unit]
+Description=Read model gateway operational limits
+
+[Service]
+ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/gateway/gateway_limits.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=agent
+Group=agent
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RuntimeMaxSec=10

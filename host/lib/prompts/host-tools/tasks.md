@@ -28,7 +28,7 @@ starts with is the current time (trust it over any older time). Never convert to
 - one time: `--at "2026-12-01 09:00"`
 - recurring: `--schedule 'cron(minutes hours day-of-month month day-of-week year)'`, with `?` in either
   day-of-month or day-of-week, e.g. `cron(0 9 ? * MON-FRI *)`, `cron(30 18 * * ? *)`
-- interval: `--schedule 'rate(6 hours)'`, `rate(1 day)` (at least 15 minutes apart)
+- interval: `--schedule 'rate(6 hours)'`, `rate(1 day)` (check the minimum interval with `sudo ra-settings show limits`)
 - `--until` sets the last day a recurring task may run.
 - Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise the task uses its kind default
   or the global chain.

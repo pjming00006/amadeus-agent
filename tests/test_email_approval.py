@@ -103,8 +103,8 @@ class EmailBase(Base):
         code, out, err = self.main("--approval", stdin=json.dumps(token).encode())
         return code, json.loads(out.strip().splitlines()[-1]), err
 
-    def tap(self, data, text, user=42, entities=None, secret="s", markup=None):
-        msg = {"message_id": 5, "chat": {"id": 42}, "text": text,
+    def tap(self, data, text, user=42, entities=None, secret="s", markup=None, message_id=5):
+        msg = {"message_id": message_id, "chat": {"id": 42}, "text": text,
                "reply_markup": support.approval_markup(data) if markup is None else markup}
         if entities is not None:
             msg["entities"] = entities
@@ -453,12 +453,12 @@ class ProposeTest(EmailBase):
         self.assertEqual(ra.pending_drafts(), [])
 
     def test_pending_cap(self):
-        with mock.patch.object(ra, "MAX_PENDING", 2):
+        with mock.patch.object(ra.approval, "quota_admission", return_value=(2, 30)):
             self.propose()
             self.propose()
             code, _, err = self.main("--to", HOTEL, "--subject", "x", "--body", "y")
         self.assertEqual(code, 3)
-        self.assertIn("already waiting", err)
+        self.assertIn("Email draft limit is 2", err)
 
     def test_list_and_discard_by_agent(self):
         did, _, _ = self.propose()
@@ -594,7 +594,7 @@ class ApprovalTest(EmailBase):
         self.assertFalse(result["notified"])
 
     def test_external_daily_cap(self):
-        with mock.patch.object(ra, "MAX_EXTERNAL_PER_DAY", 1):
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
             for i in range(2):
                 did, dh, text = self.propose()
                 code, result, _ = self.approve(self.token(did, dh, text))
@@ -675,12 +675,17 @@ class HistoryTest(EmailBase):
         self.assertIn("Status: sent", status)
         self.assertNotIn("refused", status)
 
-    def test_approved_but_over_the_daily_limit_is_failed(self):
+    def test_over_the_daily_limit_leaves_the_draft_available_to_retry(self):
         did, dh, text = self.propose()
         ra.write_private(ra.path("email-external-sent.json"), json.dumps([time.time()]))
-        with mock.patch.object(ra, "MAX_EXTERNAL_PER_DAY", 1):
-            self.assertEqual(self.approve(self.token(did, dh, text))[0], 3)
-        self.assertRegex(self.history(), rf"{did} · failed .*reason .*emails to people off the allowlist")
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
+            code, result, _ = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 3)
+        self.assertIn("emails to people off the allowlist", result["text"])
+        self.assertTrue(result["quota_refusal"])
+        self.assertEqual([draft["id"] for draft in ra.pending_drafts()], [did])
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.assertIn("Status: sent", self.main("--status", did)[1])
 
     def test_direct_sends_and_count(self):
         for i in range(3):
@@ -1330,11 +1335,12 @@ class LambdaTest(EmailBase):
         tok = body["email_approval"]
         self.assertEqual((tok["id"], tok["h"], tok["a"], tok["u"]), ("a" * 12, "b" * 32, "send", OWNER_TG))
         self.assertEqual(tok["p"], ra.approval.preview_sha("the preview"))
-        ra.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS)  # the host accepts the Lambda's signature
+        self.assertEqual((tok["card"], tok["footer"]), ("42:5", ""))
+        ra.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS,
+                                extra=ra.CARD_FIELDS)
         self.assertAlmostEqual(tok["exp"], time.time() + ra.approval.APPROVAL_TTL, delta=60)
-        out = json.loads(r["body"])
-        self.assertEqual(out["method"], "editMessageReplyMarkup")
-        self.assertEqual(out["reply_markup"], {"inline_keyboard": []})
+        self.assertEqual(r["statusCode"], 200)
+        self.assertTrue(body["keep_approval"])
 
     def test_non_owner_and_bad_data_rejected(self):
         for data, user in [(f"email:s:{'a' * 12}:{'b' * 32}", 99), ("email:x:aaaaaaaaaaaa:" + "b" * 32, 42),
@@ -1483,6 +1489,56 @@ class EndToEndTest(EmailBase):
                 self.assertEqual([call.args[1] for call in bridge_trace.call_args_list],
                                  ["bridge.approval_relay", "bridge.approval_notice"])
         self.assertEqual(len(self.google.sent()), 1)
+
+    def test_quota_refusal_updates_the_draft_card_and_allows_retry(self):
+        self.wire_lambda()
+        did, digest, _ = self.propose(body="Private draft body")
+        _, shown = self.tg[-1]
+        data = f"email:s:{did}:{digest}"
+        bridge_tg = support.FakeTelegram(ids=True)
+        notices = notice_sender(bridge_tg)
+
+        def run(argv, input, env, **kwargs):
+            code, out, err = self.main("--approval", stdin=input)
+            return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
+
+        self.tap(data, shown["text"], markup=shown["reply_markup"])
+        ra.write_private(ra.path("email-external-sent.json"), json.dumps([time.time()]))
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
+            email_relay.run_email_approval(notices, self.queued[-1], run)
+        edited, = bridge_tg.text_edits
+        self.assertEqual(edited["message_id"], self.queued[-1]["message_id"])
+        self.assertTrue(edited["text"].startswith(shown["text"] + "\n"))
+        self.assertIn("1 emails to people off the allowlist per 24 hours", edited["text"])
+        self.assertIn("Next slot after ", edited["text"])
+        self.assertFalse(bridge_tg.sent)
+        self.assertNotIn("Private draft body", json.dumps(self.queued))
+        self.assertEqual(len(ra.pending_drafts()), 1)
+        self.assertEqual(len(self.google.sent()), 0)
+        markup = {"inline_keyboard": [[{"text": label, "callback_data": cb} for label, cb in row]
+                                      for row in edited["buttons"]]}
+        self.assertEqual([[b["text"] for b in row] for row in markup["inline_keyboard"]],
+                         [[b["text"] for b in row] for row in shown["reply_markup"]["inline_keyboard"]])
+        retry = next(b["callback_data"] for row in markup["inline_keyboard"] for b in row if b["text"] == "Send")
+        self.assertNotEqual(retry, data)
+        self.tap(retry, edited["text"], markup=markup)
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
+            email_relay.run_email_approval(notices, self.queued[-1], run)
+        self.assertEqual(len(bridge_tg.text_edits), 1)
+        for tap_data, text, buttons, message_id in (
+            (retry, edited["text"].replace("Private draft body", "Changed draft body"), markup, 5),
+            (retry, edited["text"] + " Changed quota footer.", markup, 5),
+            (data, shown["text"] + "\n❌ Email not sent · Changed quota footer.", shown["reply_markup"], 5),
+            (retry, edited["text"], markup, 6),
+        ):
+            self.tap(tap_data, text, markup=buttons, message_id=message_id)
+            email_relay.run_email_approval(notices, self.queued[-1], run)
+            self.assertEqual(len(self.google.sent()), 0)
+            self.assertEqual(len(ra.pending_drafts()), 1)
+        self.tap(retry, edited["text"], markup=markup)
+        email_relay.run_email_approval(notices, self.queued[-1], run)
+        self.assertEqual(len(self.google.sent()), 1)
+        self.assertEqual(len(bridge_tg.button_edits), 1)
 
     def test_propose_tap_approve(self):
         self.wire_lambda()

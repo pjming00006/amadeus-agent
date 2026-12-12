@@ -177,7 +177,7 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import Failed, Refused  # noqa: E402
+from ra_common import Failed, Refused, user_settings  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, history, owner_tz, signed  # noqa: E402
 from ra_common import sandbox_net  # noqa: E402  (host/lib/sandbox_net.py, copied in by agentctl install)
@@ -197,7 +197,7 @@ GITHUB_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsab
 
 MAX_PENDING = 10                 # requests waiting at once (all apps)
 MAX_PROPOSALS_PER_DAY = 30       # proposals per rolling 24 h (each one is a Telegram message)
-UPDATE_TTL = 24 * 3600           # an update request not approved by then is dropped
+UPDATE_TTL = user_settings.APPROVAL_DAY           # an update request not approved by then is dropped
 USED_KEEP = 7 * 86400            # how long used requests' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900             # Telegram message size, in UTF-16 code units
 NOTICE_OUTPUT = 2500             # characters of (redacted) apply output in the outcome notice
@@ -1861,13 +1861,8 @@ def pending_requests():
     return sorted(out, key=lambda r: r.get("created", 0))
 
 
-def take_proposal_slot(now):
-    p = path("ra-app", "proposed.json")
-    times = read_json_private(p, []) if os.path.lexists(p) else []
-    times = [t for t in times if isinstance(t, (int, float)) and now - t < 86400] if isinstance(times, list) else []
-    if len(times) >= MAX_PROPOSALS_PER_DAY:
-        raise Refused(f"rate limit: {MAX_PROPOSALS_PER_DAY} approval requests per 24 hours already")
-    write_private(p, json.dumps(times + [now]))
+def take_proposal_slot(now, limit):
+    approval.take_slot(path("ra-app", "proposed.json"), path("ra-app"), now, limit, "app requests")
 
 
 def render_preview(meta, h):
@@ -2019,10 +2014,9 @@ def propose(meta, ttl):
     now = int(time.time())
     with Lock("pending"):
         housekeeping(now)
-        if len(pending_requests()) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} requests are already waiting for the owner; discard some first "
-                          "(sudo ra-app --list-pending, --discard ID)")
-        take_proposal_slot(now)
+        pending_limit, proposal_limit = approval.quota_admission("app", ENV_FILE, SECRETS_DIR)
+        approval.check_pending(pending_requests(), pending_limit, "App request")
+        take_proposal_slot(now, proposal_limit)
         d = ensure_dir(pending_dir())
         while True:
             rid = secrets.token_hex(6)

@@ -255,7 +255,7 @@ class ProposalTest(Base):
         self.assertIn("already waiting", self.propose(name="NOTES")["error"])
         for i in range(rc.MAX_PENDING - 1):
             self.assertTrue(self.propose(name=f"r{i}")["ok"])
-        self.assertIn("already waiting", self.propose(name="one-more")["error"])
+        self.assertIn("limit is 5 requests", self.propose(name="one-more")["error"])
 
     def test_expired_ones_are_cleaned_up(self):
         self.ssm.params[f"{PROPOSALS}/aaaaaaaaaaaa"] = json.dumps({"name": "old", "exp": 1})

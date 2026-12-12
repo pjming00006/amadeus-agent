@@ -139,3 +139,15 @@ variable "github_webhook_repos" {
     error_message = "Each entry is owner/name, e.g. \"octocat/hello-world\"."
   }
 }
+
+variable "hosted_budget_defaults" {
+  type        = map(number)
+  description = "Installed hosted model USD budgets, keyed by setting name."
+  default     = {}
+}
+
+variable "gpu_runtime_default" {
+  type        = number
+  description = "Installed GPU runtime limit in hours per rolling 24 hours."
+  default     = 4
+}

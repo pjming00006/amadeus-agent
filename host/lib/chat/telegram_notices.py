@@ -4,6 +4,7 @@ import mimetypes
 import os
 
 import host_config
+from ra_common import user_settings
 from chat import telegram_api
 from chat.owner_notice import Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
 from chat.telegram_failures import chat_failure_reason
@@ -12,10 +13,10 @@ from chat.text_turn import Destination, MessageRef
 from chat.turn_channel import Answer
 
 
-MAX_BYTES = 50 * 1024 * 1024
-MAX_PHOTO_BYTES = 10 * 1024 * 1024
-MAX_CAPTION = 1024
-DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile limit
+MAX_BYTES = user_settings.CHAT_FILE
+MAX_PHOTO_BYTES = user_settings.CHAT_PHOTO
+MAX_CAPTION = user_settings.CHAT_CAPTION
+DOWNLOAD_LIMIT = user_settings.CHAT_DOWNLOAD  # Bot API getFile limit
 PHOTO_EXTENSIONS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 TEXT_LIMIT = telegram_api.TG_LIMIT
 
@@ -66,6 +67,10 @@ class TelegramNotices:
                                  trace_id=trace_id, **options)
         if isinstance(destination, NamedGroup):
             return self.groups.send_named(destination, text, self.send_text, trace_id, options)
+        if isinstance(destination, Private) and destination.owner is None:
+            if self._config is None:
+                return Delivery([])
+            destination = configured_private(self._config)
         chat = _chat(destination)
         errors = []
         ids = self._client.send(chat, text, errors=errors, **options)

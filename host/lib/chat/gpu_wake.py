@@ -86,6 +86,8 @@ def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
                          trace_id, from_state=state, result=result, waited_ms=waited)
     if ok:
         return True, None
+    if result == "quota" and isinstance(out.get("detail"), str):
+        return False, out["detail"]
     return False, {"timeout": f"the model server wasn't ready after {WAIT_MINUTES} min",
             "stopped": "it stopped while the model loaded"}.get(result) or (
         "ra-gpu refused to start it (sudo ra-gpu status)" if code == 3 else "ra-gpu couldn't start it")

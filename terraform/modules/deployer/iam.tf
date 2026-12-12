@@ -179,6 +179,16 @@ data "aws_iam_policy_document" "deploy" {
   }
 
   statement {
+    sid = "SettingsCountDocument"
+    actions = [
+      "ssm:CreateDocument", "ssm:UpdateDocument", "ssm:UpdateDocumentDefaultVersion", "ssm:DeleteDocument",
+      "ssm:GetDocument", "ssm:DescribeDocument", "ssm:ListDocumentVersions",
+      "ssm:AddTagsToResource", "ssm:RemoveTagsFromResource", "ssm:ListTagsForResource",
+    ]
+    resources = ["arn:aws:ssm:${local.region}:${local.account}:document/${local.p}-wake-settings-count"]
+  }
+
+  statement {
     sid       = "PublicAmiParameter"
     actions   = ["ssm:GetParameter", "ssm:GetParameters"]
     resources = ["arn:aws:ssm:${local.region}::parameter/aws/service/*"]

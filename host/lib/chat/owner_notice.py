@@ -17,6 +17,8 @@ class DeliveryError(Exception):
 
 @dataclass(frozen=True)
 class Private:
+    """The configured owner when no private destination is given."""
+
     owner: str | int | None
 
 

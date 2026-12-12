@@ -29,6 +29,7 @@ import argparse
 import datetime
 import html
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -38,6 +39,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import host_config  # noqa: E402  (same directory)
 import task_alerts  # noqa: E402
 import task_schedule  # noqa: E402
+from chat import owner_notice  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 SETTLE_SECONDS = 600
@@ -309,8 +311,16 @@ def main(argv=None):
     if a.dry_run:
         print(f"Subject: {subject}\n\n{body}\n{ci_section(ci)}")
         return 0
-    task_alerts.send_email(subject, "<div>" + html.escape(body).replace("\n", "<br>\n") + "</div>" +
-                           ci_section(ci, as_html=True), html=True)
+    trace_id = tracing.valid_trace_id(os.environ.get("RA_TRACE_ID")) or tracing.new_trace_id()
+    try:
+        task_alerts.send_email(subject, "<div>" + html.escape(body).replace("\n", "<br>\n") + "</div>" +
+                               ci_section(ci, as_html=True), html=True, trace_id=trace_id)
+    except task_alerts.EmailQuotaReached as exc:
+        notices, _ = owner_notice.worker_channel()
+        task_alerts.email_limit_notice(notices, "❌ Weekly report not emailed", str(exc),
+                                       "owner_notice.task_report_email", trace_id, source="task_report")
+        log("weekly task report email refused by quota")
+        return 0
     log(f"weekly task report sent: {n} issue(s)")
     return 0
 

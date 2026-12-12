@@ -343,7 +343,7 @@ def check_resume(key, kept, job, checked, paused):
 
 # ---- GPU box power (ra-gpu -> Lambda) ------------------------------------------------------------------------
 
-def sign_gpu(key, action, kind, now, detached=False, via=None, nonce=None):
+def sign_gpu(key, action, kind, now, detached=False, via=None, nonce=None, *, runtime=None):
     """A signed {"v", "action", "via", "exp", "nonce", "sig"} for wake-bot src/gpu.py. kind: turn.kind_of() of the
     caller; detached: turn.detached(). A start is refused for a read-only turn or a detached process (status and
     stop only lower the bill or read). via: a short fixed word for the Lambda's log (bridge, agent, host_shutdown)."""
@@ -355,5 +355,7 @@ def sign_gpu(key, action, kind, now, detached=False, via=None, nonce=None):
             raise Refused("this process is detached from its chat turn, so root signs nothing for it")
     out = {"v": 1, "action": action, "via": via if isinstance(via, str) and re.fullmatch(r"[a-z_]{1,20}", via)
            else None, "exp": int(now) + GPU_TTL, "nonce": nonce or secrets.token_hex(16)}
+    if action == "start" and runtime is not None:
+        out["runtime"] = runtime
     out["sig"] = mac(key, GPU_DOMAIN, canonical(out))
     return out

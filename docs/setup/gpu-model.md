@@ -67,7 +67,8 @@ sudo ra-gpu start --wait    # $0.805/h from now on; waits until vLLM answers (up
 sudo ra-gpu stop
 ```
 
-The box stops after 10 idle minutes, 4 hours of runtime in the past 24 hours, or when the host powers off.
+The box stops after 10 idle minutes, 4 hours of runtime in the past 24 hours by default, or when the host powers off.
+The runtime quota in `/settings limits` applies to the next GPU start.
 `/host` in Telegram shows its state and rolling runtime. A chat on the `local` agent (with the self-hosted `local-qwen` alias)
 gets a short "🧠 Local model warming up" notice while the box starts; if it doesn't start, the message goes to
 the fallback agent with one line saying why ([local-provider.md](../architecture/local-provider.md)).

@@ -968,6 +968,19 @@ class SpoolApprovalTest(RootBase):
         self.assertEqual([(e["request_id"], e["details"]["how"], e["details"]["reported_by"]) for e in uses],
                          [(prop["id"], "approved", "browser"), ("f" * 12, "approved-unverified", "browser")])
 
+    def test_background_quota_notice_reports_once_without_opening_or_queuing_a_turn(self):
+        with mock.patch.object(rh.approval, "quota_admission", return_value=(0, 10)):
+            for suffix in ("ab", "ac"):
+                self.spool(f"request-0123456789{suffix}.json", {"kind": "request", "url": self.URL})
+                code, out, err = self.main("--spool")
+                self.assertEqual(code, 0, err)
+                self.assertIn("0 handled, 1 dropped", out)
+        message, = [args for method, args in self.api.calls if method == "sendMessage"]
+        self.assertEqual(str(message["chat_id"]), OWNER_TG)
+        self.assertIn("Home line request limit is 0", message["text"])
+        self.assertNotIn(self.URL, message["text"])
+        self.assertEqual(self.queued, [])
+
     def test_request_tap_approve_grants_that_url_once(self):
         self.spool("request-0123456789ab.json", {"kind": "request", "url": self.URL})
         self.spool("request-0123456789ac.json", {"kind": "request", "url": self.URL})  # same URL: one card

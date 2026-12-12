@@ -2,7 +2,8 @@
 scheduler.
 
 Each Schedule is one EventBridge schedule in TASK_GROUP, named by its id. The target is this Lambda and the target
-input is {"scheduled_task": task}, which is also the event a firing sends. One-time schedules are created with
+input contains {"scheduled_task": task}, plus Scheduler's occurrence time and a private firing key for new recurring
+to-dos. One-time schedules are created with
 ActionAfterCompletion NONE: handle_scheduled reads the stored task when it fires, so the schedule must still exist
 then (tasks.after_fire or tasks.prune deletes it). Older ones had DELETE; migrate_one_time switches them.
 """
@@ -41,8 +42,11 @@ def state(enabled):
     return "ENABLED" if enabled else "DISABLED"
 
 
-def target_input(task):
-    return json.dumps({"scheduled_task": task})
+def target_input(task, firing_key=None):
+    payload = {"scheduled_task": task}
+    if firing_key:
+        payload.update(firing_key=firing_key, scheduled_time="<aws.scheduler.scheduled-time>")
+    return json.dumps(payload)
 
 
 def read(schedule_id):
@@ -52,10 +56,11 @@ def read(schedule_id):
 
 
 def record(s):
+    payload = json.loads(s["Target"]["Input"])
     return Schedule(id=s.get("Name"), expression=s.get("ScheduleExpression", ""),
                     timezone=s.get("ScheduleExpressionTimezone") or "UTC", enabled=s.get("State") == "ENABLED",
                     end=s.get("EndDate"), created=s.get("CreationDate"), modified=s.get("LastModificationDate"),
-                    task=json.loads(s["Target"]["Input"])["scheduled_task"])
+                    task=payload["scheduled_task"], firing_key=payload.get("firing_key"))
 
 
 # --- Port ----------------------------------------------------------------------
@@ -92,7 +97,7 @@ def create(schedule, description=""):
         "Target": {
             "Arn": h.FUNCTION_ARN,
             "RoleArn": SCHEDULER_ROLE,
-            "Input": target_input(schedule.task),
+            "Input": target_input(schedule.task, schedule.firing_key),
             "RetryPolicy": dict(RETRY_POLICY),
         },
     }
@@ -116,7 +121,8 @@ def rewrite(schedule_id, changes, task=None):
     s = read(schedule_id)
     params = {k: s[k] for k in KEEP_ON_UPDATE if s.get(k) is not None} | changes
     if task is not None:
-        params["Target"] = dict(params["Target"], Input=target_input(task))
+        payload = json.loads(s["Target"]["Input"])
+        params["Target"] = dict(params["Target"], Input=target_input(task, payload.get("firing_key")))
     with neutral_errors():
         sched.update_schedule(**params)
 

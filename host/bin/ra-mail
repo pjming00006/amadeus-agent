@@ -167,6 +167,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
+from ra_common import user_settings  # noqa: E402
 from ra_common import activity, approval, correspondents, delegations, files, google, signed  # noqa: E402
 from ra_common import owner_tz, sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
@@ -2084,6 +2085,9 @@ def load_archive_state():
             "recheck": {"v": rc["v"] if type(rc.get("v")) is int else 0,
                         "ids": [i for i in rc.get("ids") or [] if isinstance(i, str) and MSG_ID.fullmatch(i)]},
             "peer": peer_counters(data.get("peer")),
+            "quota_notices": {key: stamp for key, stamp in (data.get("quota_notices") or {}).items()
+                              if key in ("automatic_mail", "mail_refusals") and type(stamp) is int}
+            if isinstance(data.get("quota_notices"), dict) else {},
             "cursor": data.get("cursor") if isinstance(data.get("cursor"), str) else None}
 
 
@@ -2092,7 +2096,7 @@ def save_archive_state(state, now):
     turns = [t for t in state["turns"] if t > now - 86400]
     alerts = [t for t in state["alerts"] if t > now - 86400]
     write_private(path(ARCHIVE_STATE), json.dumps({"since": state["since"], "done": keep, "turns": turns,
-                                                   "alerts": alerts, "recheck": state["recheck"],
+                                                   "alerts": alerts, "recheck": state["recheck"], "quota_notices": state.get("quota_notices", {}),
                                                    "peer": prune_peer_counters(state["peer"], now), "cursor": state.get("cursor")},
                                                   indent=0, sort_keys=True) + "\n")
 
@@ -2402,14 +2406,26 @@ def start_recheck(gm, state, ids, now, backfill):
     return len(again)
 
 
-def send_alerts(candidates, state, gid, now):
+def mail_quota_notice(state, gid, now, scope, limit, times):
+    notices = state.setdefault("quota_notices", {})
+    if now - notices.get(scope, 0) >= 86400:
+        spool_notice("quota", gid, now, scope=scope, limit=limit,
+                     reset=user_settings.rolling_reset(times, limit))
+        notices[scope] = now
+
+
+def send_alerts(candidates, state, gid, now, limit):
     """Heads-up spool files for refused messages that claim to be from the owner: each id at most once, at
     most ALERTS_PER_DAY in any 24 h. Returns (alerted ids, error or None)."""
     store, alerted = load_refused(), []
     for msg_id, err in candidates:
-        if store.get(msg_id, {}).get("alerted") or sum(t > now - 86400 for t in state["alerts"]) >= ALERTS_PER_DAY:
+        if store.get(msg_id, {}).get("alerted"):
             continue
         try:
+            recent = [t for t in state["alerts"] if t > now - 86400]
+            if len(recent) >= limit:
+                mail_quota_notice(state, gid, now, "mail_refusals", limit, recent)
+                break
             write_alert(msg_id, err, gid, now)
         except (OSError, Failed) as e:
             return alerted, Failed(f"couldn't queue the refusal heads-up: {e}")
@@ -2464,7 +2480,12 @@ def cmd_archive(now=None):
         seen = load_seen()
         msgids = load_msgids(now)
         known = dict(msgids)
-        capped = turns_today(state, now) >= TURNS_PER_DAY
+        try:
+            turns_limit, alerts_limit = approval.quota_values(owner_tz.ENV_FILE, "mail_auto_turns", "mail_refusal_alerts")
+        except Failed:
+            turns_limit = alerts_limit = 0
+            trace(quota_unavailable=True)
+        capped = turns_today(state, now) >= turns_limit
         next_page = None
         if peering:
             try:  # before any card: a reply in this run can match an email sent just before it
@@ -2594,12 +2615,12 @@ def cmd_archive(now=None):
         quiet |= {i for i, e in refused if legacy_backfill or (e.received or now) < counters["since"]}
         try:
             decisions, peer_lines = peer_run(archived, entries, refused, reg, counters, ident[1], now, quiet,
-                                             noted if turn else (), state, result["existing"])
+                                             noted if turn else (), state, result["existing"], turns_limit)
         except (OSError, Failed) as e:
             decisions, peer_lines = [], 0
             error = error or Failed(f"couldn't queue the correspondent lines or cards: {e}")
     else:
-        decisions = owner_decisions(archived, entries, refused, reg, noted if turn else (), state, now, result["existing"])
+        decisions = owner_decisions(archived, entries, refused, reg, noted if turn else (), state, now, result["existing"], turns_limit)
         for decision in decisions:
             log_decision(decision)
         for msg_id in archived:
@@ -2613,7 +2634,13 @@ def cmd_archive(now=None):
                     error = error or exc
     if peering and all(i in state["done"] for i in ids):
         state["cursor"] = next_page
-    alerted, alert_error = send_alerts([] if peering else alert, state, ident[1], now)
+    if any(entries[i]["meta"]["turn"] == "daily cap" for i in archived):
+        try:
+            mail_quota_notice(state, ident[1], now, "automatic_mail", turns_limit,
+                              [t for t in state["turns"] if t > now - 86400])
+        except (OSError, Failed) as exc:
+            error = error or exc
+    alerted, alert_error = send_alerts([] if peering else alert, state, ident[1], now, alerts_limit)
     error = error or alert_error
     if backfill:
         state["since"] = now
@@ -3149,11 +3176,11 @@ INBOUND_OUTCOMES = {"turn": "started", "card": "proposed", "archive": "done", "b
                     "drop": "refused"}
 
 
-def owner_decisions(archived, entries, refused, reg, noted, state, now, existing=()):
+def owner_decisions(archived, entries, refused, reg, noted, state, now, existing=(), turns_limit=TURNS_PER_DAY):
     queued = {e["id"] for e in noted}
     owner_rule = reg.owner.name if reg.owner else "owner"
     decisions = [dict(id=i, rule=owner_rule, role="owner", verified=True, matched=True,
-                      action="turn" if i in queued else "archive", budget=TURNS_PER_DAY,
+                      action="turn" if i in queued else "archive", budget=turns_limit,
                       used=turns_today(state, now),
                       turn=("already archived" if i in existing else "queue_failed")
                       if i not in queued and entries[i]["meta"]["turn"] == "queued" else entries[i]["meta"]["turn"])
@@ -3174,8 +3201,8 @@ def log_decision(decision):
                 meta=meta)
 
 
-def peer_run(archived, entries, refused, reg, counters, gid, now, quiet, noted, state, existing):
-    decisions = owner_decisions(archived, entries, refused, reg, noted, state, now, existing)
+def peer_run(archived, entries, refused, reg, counters, gid, now, quiet, noted, state, existing, turns_limit):
+    decisions = owner_decisions(archived, entries, refused, reg, noted, state, now, existing, turns_limit)
     for decision in decisions:
         log_decision(decision)
     lines = drop_lines(refused, counters, gid, now, quiet)

@@ -21,8 +21,7 @@ A job (queued with bin/agent-dev):
   5. on "changes", a NEW dev session (fix round N) gets a self-contained prompt: the task, the
      reviewer's findings, the commits and diffstat so far and the previous PR description; it reads
      the branch with git, commits fixes, and the branch is pushed again with an updated PR
-     description; back to 4. At most MAX_ROUNDS reviews. When review round 2 still has blocking
-     findings, the job first waits for the owner's continue / accept / stop (lib/devjobs/dev_job_decision.py).
+     description; back to 4. Later fixes may need the owner's decision (lib/devjobs/dev_job_decision.py).
      A fresh session, not a resumed one: a resumed dev session re-reads its whole first-round context (~170k tokens) on every step, which
      made fix rounds cost more than the first round. The reviewer keeps resuming its own session
      (small context, and it remembers its earlier findings).
@@ -575,9 +574,10 @@ class Runner(JobSteps, DecisionSteps, ContinueSteps, SalvageSteps, SyncSteps, Re
                 out = out[:FIX_CONTEXT_CHARS].rstrip() + "\n… (cut; run the command for the rest)"
             return out or "(none)"
 
+        rounds = dev_job_cards.review_rounds(self.job)
         return (
             f"Task:\n{self.job['task']}\n\n"
-            f"This is fix round {rnd} of at most {MAX_ROUNDS - 1}, after review round {rnd} of {MAX_ROUNDS}. "
+            f"This is fix round {rnd} of at most {rounds - 1}, after review round {rnd} of {rounds}. "
             f"An earlier dev session already did the task on branch `{branch}`, which is checked out in "
             "your current directory, and a reviewer asked for changes. You start without that session's "
             f"memory: before changing anything, look at what was done with `git log {base_ref}..HEAD` and "
@@ -774,7 +774,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None, resume=None):  # resum
         elif job.get("review_only"):
             runner.review_only_findings(target, followups_detail, result)
         else:
-            runner.tell("done with findings", ("Review", f"still has findings after {job.get('round') or MAX_ROUNDS} rounds"),
+            runner.tell("done with findings", ("Review", f"still has findings after {job.get('round') or dev_job_cards.review_rounds(job)} rounds"),
                         ("Link", target), followups_detail, None if job.get("review_published") else review_note,
                         format_findings(result, blocking_only=True)[:2500], emoji="⚠️", terminal=True)
     finally:

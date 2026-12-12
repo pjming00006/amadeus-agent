@@ -154,7 +154,7 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import Failed, Refused  # noqa: E402
+from ra_common import Failed, Refused, user_settings  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, google, history, signed  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
@@ -180,7 +180,7 @@ MAX_DOWNLOAD = 1024 * 1024 * 1024    # bytes per get (streamed to disk)
 MAX_LIST = 1000                      # entries ls/find print at most
 MAX_PENDING = 10                     # share requests waiting at once
 MAX_PROPOSALS_PER_DAY = 30           # share requests per rolling 24 h (each one is a Telegram message)
-REQUEST_TTL = 24 * 3600              # a request not approved by then is dropped
+REQUEST_TTL = user_settings.APPROVAL_DAY              # a request not approved by then is dropped
 USED_KEEP = 7 * 86400                # how long used requests' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900                 # Telegram message size, in UTF-16 code units
 MAX_NAME_BYTES = 200                 # downloaded file names
@@ -279,19 +279,8 @@ class Lock:
         os.close(self.fd)
 
 
-def take_proposal_slot(now):
-    """Rolling 24 h window of share requests in drive-proposed.json. Call with the drive-pending lock held."""
-    p = path("drive-proposed.json")
-    try:
-        times = json.loads(read_private(p)) if os.path.lexists(p) else []
-    except ValueError:
-        times = []
-    times = [t for t in times if isinstance(t, (int, float)) and now - t < 86400] if isinstance(times, list) else []
-    if len(times) >= MAX_PROPOSALS_PER_DAY:
-        free = datetime.datetime.fromtimestamp(min(times) + 86400).strftime("%Y-%m-%d %H:%M")
-        raise Refused(f"rate limit: {MAX_PROPOSALS_PER_DAY} share requests per 24 hours already; next one "
-                      f"possible after {free}")
-    write_private(p, json.dumps(times + [now]))
+def take_proposal_slot(now, limit):
+    approval.take_slot(path("drive-proposed.json"), SECRETS_DIR, now, limit, "share requests")
 
 
 # ---- audit log ---------------------------------------------------------------------------------
@@ -1367,10 +1356,9 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
     now = int(time.time())
     with Lock("drive-pending"):
         housekeeping(now)
-        if len(pending_requests()) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} share requests are already waiting for the owner; discard some first "
-                          "(sudo ra-drive --list-pending, --discard ID)")
-        take_proposal_slot(now)
+        pending_limit, proposal_limit = approval.quota_admission("drive", ENV_FILE, SECRETS_DIR)
+        approval.check_pending(pending_requests(), pending_limit, "Drive share")
+        take_proposal_slot(now, proposal_limit)
         d = ensure_dir(pending_dir())
         while True:
             rid = secrets.token_hex(6)

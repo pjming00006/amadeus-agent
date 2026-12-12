@@ -103,7 +103,7 @@ def load_rootlib():
 load_rootlib()
 
 
-from ra_common import Failed, Refused  # noqa: E402
+from ra_common import Failed, Refused, user_settings  # noqa: E402
 from ra_common import activity, agent_profiles, approval, destinations, files, owner_tz, routes, turn, signed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.trace import TRACE, current_trace_id, link_request_trace, trace, trace_reason, trace_write  # noqa: E402
@@ -120,7 +120,7 @@ COMMAND_DOMAIN = "ra-routes-command/v1"    # the wake-bot's routes.py signs /rou
 PROPOSAL_DOMAIN = "ra-routes-proposal/v1"  # the wake-bot's email_approval.py signs Approve / Discard taps in it
 ACTIONS = ("approve", "discard")
 OPS = ("set", "reset")
-REQUEST_TTL = 3600
+REQUEST_TTL = user_settings.APPROVAL_HOUR
 USED_KEEP = 7 * 86400
 MAX_PENDING = 3
 MAX_PER_DAY = 10
@@ -716,8 +716,8 @@ def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_reque
             agent = resolve_chain(agent, routing_registry())
         dest = check_change(op, kind, agent, account, mode) if kind != "profile" else None
         housekeeping(now)
-        if len(pending_requests()) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} routing proposals are already waiting for the owner")
+        pending_limit, proposal_limit = approval.quota_admission("routing", ENV_FILE, SECRETS_DIR)
+        approval.check_pending(pending_requests(), pending_limit, "Routing proposal")
         if kind == "profile":
             change = profile_change(op, profile_args, model, review_model)
         else:
@@ -739,7 +739,7 @@ def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_reque
                 change["profile_route_label"] = f"{profile.name} · {profile.id}"
             elif dest:
                 change["route_label"] = dest.label
-        approval.take_slot(path("proposed.json"), STATE_DIR, now, MAX_PER_DAY, "routing proposals")
+        approval.take_slot(path("proposed.json"), STATE_DIR, now, proposal_limit, "routing proposals")
         rid = secrets.token_hex(6)
         meta = {"v": 3, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
                 **change}

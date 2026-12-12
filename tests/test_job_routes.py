@@ -559,7 +559,7 @@ class ProposalTest(RaRoutesBase):
             self.assertEqual(self.run_it("propose", "email", "deepseek-flash")[0], 0)
         code, _, err = self.run_it("propose", "email", "deepseek-flash")
         self.assertEqual(code, 3)
-        self.assertIn("already waiting", err)
+        self.assertIn("Routing proposal limit is 3", err)
 
     def test_list(self):
         code, out, _ = self.run_it("list")

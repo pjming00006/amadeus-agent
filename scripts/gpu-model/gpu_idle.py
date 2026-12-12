@@ -24,6 +24,7 @@ hours in the past 24 hours, no request content) and in the journal.
 """
 
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -163,12 +164,39 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
+def admitted_cap(boot_time):
+    """Read only the cap issued for this start; keep the local self-stop cap offline."""
+    try:
+        descriptor = json.loads((gpu_settings.ETC / "runtime-settings.json").read_text())
+        import boto3
+        from botocore.config import Config
+
+        config = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
+        ssm = boto3.client("ssm", region_name=descriptor["region"], config=config)
+        value = json.loads(ssm.get_parameter(Name=descriptor["parameter"])["Parameter"]["Value"])
+        hours = value["hours"]
+        if type(hours) in (int, float) and math.isfinite(hours) and hours >= 0 and 0 <= boot_time - value["issued"] < 600:
+            return hours
+    except Exception as exc:  # noqa: BLE001 (the local idle and runtime safety checks must continue)
+        print(f"gpu runtime settings unavailable ({type(exc).__name__})", file=sys.stderr)
+    return None
+
+
 def main():
     settings = gpu_settings.load()
     now = time.time()
     boot_id, boot_time = boot_info()
     metrics = read_metrics()
-    state, reason = decide(load_state(), now, boot_id, boot_time, metrics, held(), settings)
+    previous = load_state()
+    cap = previous.get("cap_hours") if previous.get("boot_id") == boot_id else None
+    if cap is None:
+        cap = admitted_cap(boot_time)
+    effective = settings if cap is None else dict(settings, DAILY_CAP_HOURS=cap)
+    state, reason = decide(previous, now, boot_id, boot_time, metrics, held(), effective)
+    if cap is None:
+        state.pop("cap_hours", None)
+    else:
+        state["cap_hours"] = cap
     save_state(state)
     if not reason:
         return

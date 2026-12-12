@@ -1,6 +1,9 @@
 """Owner-wide preferences and conditional storage shared by the host and the wake bot."""
 
 import json
+import math
+from datetime import datetime
+from contextlib import nullcontext
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -9,6 +12,9 @@ from ra_common import owner_tz
 STATE_KEY = "user-settings/state.json"
 PARAMETER = "user-settings"
 PROPOSAL_DOMAIN = "ra-settings-request/v1"
+COUNT_DOMAIN = "ra-settings-commitment-count/v1"
+ADMISSION_DOMAIN = "ra-settings-admission/v1"
+HOST_PENDING = ("email", "drive", "calendar", "app", "routing", "home_line")
 REQUEST_TTL = 300
 CARD_TTL = 86400
 
@@ -18,15 +24,148 @@ class Setting:
     label: str
     value_type: type
     validator: Callable[[object], bool]
-    default_source: str
+    default_source: str | None
     risk: str
     invalid_message: str
+    default: object = None
+    scope: str = ""
+    commitment: str = ""
 
 
 REGISTRY = {
     "timezone": Setting("Time zone", str, owner_tz.valid, "timezone", "owner_approval",
                         "Use an IANA time zone such as Asia/Tokyo."),
 }
+
+
+def quota(label, default, minimum, maximum, scope, *, source=None, commitment=""):
+    value_type = type(default)
+    return Setting(label, value_type, lambda n: minimum <= n <= maximum, source, "owner_approval",
+                   f"Use {'a whole number' if value_type is int else 'a number'} from {minimum} to {maximum}.",
+                   default, scope, commitment)
+
+
+for tool, label, pending, daily in (
+    ("email", "Email drafts", 10, 30),
+    ("drive", "Drive share requests", 10, 30),
+    ("calendar", "Calendar requests", 10, 30),
+    ("app", "App requests", 10, 30),
+    ("routing", "Routing proposals", 3, 10),
+    ("home_line", "Home line requests", 5, 10),
+    ("repo", "Repo creation requests", 5, None),
+):
+    REGISTRY[f"{tool}_pending"] = quota(label, pending, 0, 100, "waiting at once", commitment=tool)
+    if daily is not None:
+        REGISTRY[f"{tool}_proposals"] = quota(label, daily, 0, 500, "proposals per rolling 24 h")
+
+
+HOSTED_ALIASES = ("luna", "deepseek-flash", "deepseek-pro")
+for alias in HOSTED_ALIASES:
+    key = f"model_gateway_daily_usd_{alias}"
+    REGISTRY[key] = quota(alias, 2.0, 0, 1000, "USD per calendar day in the installed time zone, per alias", source=key)
+
+REGISTRY.update({
+    "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)", source="gpu_runtime_hours"),
+    "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
+    "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
+    "dev_review_rounds": quota("Dev review rounds", 3, 1, 10, "per new dev job; review-only jobs get one"),
+    "tasks_max": quota("Tasks and to-dos", 20, 0, 500, "live, including those awaiting confirmation",
+                       source="tasks_max", commitment="schedules"),
+    "tasks_min_interval": quota("Recurring schedules", 15, 1, 1440, "minutes between scheduled runs, minimum",
+                                commitment="schedules"),
+    "followup_pending": quota("Follow-ups", 5, 0, 100, "waiting at once", commitment="schedules"),
+    "followup_daily": quota("Follow-ups", 10, 0, 200, "created per owner's local calendar day"),
+    "email_total": quota("Outgoing email", 20, 0, 500, "send attempts per rolling 24 h"),
+    "email_external": quota("External email", 10, 0, 500, "off-allowlist attempts per rolling 24 h, within total"),
+    "mail_refusal_alerts": quota("Mail refusal alerts", 3, 0, 100, "per rolling 24 h"),
+    "task_failure_emails": quota("Task failure email", 5, 0, 100, "per rolling 24 h, at most one per task per hour"),
+    "decision_wakes": quota("Decision wakes", 6, 0, 100, "per rolling 24 h, at least 10 minutes per conversation"),
+})
+
+# Protocol and tool ceilings are shared with enforcement. They have no write keys.
+CHAT_MESSAGE = 4000
+CHAT_CAPTION = 1024
+CHAT_FILE = 50 * 1024 * 1024
+CHAT_PHOTO = 10 * 1024 * 1024
+CHAT_DOWNLOAD = 20 * 1024 * 1024
+GITHUB_RATE = 10
+GITHUB_RESPONSE = 4 << 20
+GITHUB_OUTPUT = 30000
+GITHUB_LOG_OUTPUT = 60000
+GITHUB_LOGS = 3
+GITHUB_LOG_LINE = 400
+GITHUB_REQUESTS = 12
+GITHUB_EXTENDED_REQUESTS = 20
+GPU_STARTS = 12
+APPROVAL_DAY = 86400
+APPROVAL_HOUR = 3600
+PEER_APPROVAL_AGE = 7 * APPROVAL_DAY
+
+SYSTEM_CEILINGS = (
+    f"Telegram text · {CHAT_MESSAGE} characters per bridge message",
+    f"Telegram captions · {CHAT_CAPTION} characters",
+    f"Telegram files · {CHAT_FILE >> 20} MiB outgoing, {CHAT_DOWNLOAD >> 20} MiB incoming",
+    f"Telegram photos · {CHAT_PHOTO >> 20} MiB outgoing",
+    f"GitHub tool · {GITHUB_RATE} runs per rolling minute",
+    f"GitHub tool · {GITHUB_RESPONSE >> 20} MiB per response, {GITHUB_OUTPUT:,} characters of output per run",
+    f"GitHub requests · {GITHUB_REQUESTS} per run, {GITHUB_EXTENDED_REQUESTS} for PRs, checks and logs",
+    f"GitHub logs · {GITHUB_LOGS} job logs per run, {GITHUB_LOG_LINE} characters per line, {GITHUB_LOG_OUTPUT:,} total",
+    f"GPU starts · {GPU_STARTS} attempts per rolling 24 h",
+    f"Approval expiry · {APPROVAL_DAY // 3600} h for normal email, Drive, calendar, repo and app updates",
+    f"Approval expiry · {PEER_APPROVAL_AGE // APPROVAL_DAY} days for peer email drafts, 5 min to 24 h for app actions",
+    f"Approval expiry · {APPROVAL_HOUR // 3600} h for routing and home line proposals and signed tool decisions",
+)
+
+
+def display_value(value):
+    return str(value).removesuffix(".0") if type(value) is float else str(value)
+
+
+def limit_lines(snapshot):
+    lines = []
+    for key, (value, source) in snapshot.items():
+        spec = REGISTRY[key]
+        if spec.scope:
+            lines.append(f"{spec.label} · {display_value(value)} {spec.scope} ({source})\n{key}")
+    return lines
+
+
+def parse(key, raw):
+    spec = REGISTRY.get(key)
+    if spec is None:
+        raise ValueError("Unknown setting.")
+    try:
+        value = spec.value_type(raw)
+    except (ValueError, TypeError):
+        raise ValueError(spec.invalid_message) from None
+    return validate(key, value)
+
+
+def rolling_reset(times, limit, window=86400):
+    """When the next slot opens, including when a reduction leaves several entries over quota."""
+    if 0 < limit <= len(times):
+        return sorted(times)[len(times) - limit] + window
+    return None
+
+
+def local_reset(epoch, zone):
+    return datetime.fromtimestamp(epoch, zone).strftime("%a %b %d %H:%M %Z") if epoch is not None else None
+
+
+def host_value(key, loader, fallback=None):
+    """Read an operational setting. Supply a fallback only where offline operation is intentional."""
+    try:
+        return loader().effective(key)[0]
+    except Exception:  # noqa: BLE001 (both SDK and configuration failures)
+        if fallback is not None:
+            return fallback
+        from ra_common import Failed
+        raise Failed(f"{REGISTRY[key].label} limit is unavailable. Try again.") from None
+
+
+class CommitmentConflict(ValueError):
+    def __init__(self, key, value, reason):
+        super().__init__(f"{REGISTRY[key].label} · {display_value(value)} {REGISTRY[key].scope}. {reason}")
 
 
 class Conflict(ValueError):
@@ -38,7 +177,8 @@ def validate(key, value):
     spec = REGISTRY.get(key) if isinstance(key, str) else None
     if not spec:
         raise ValueError("Unknown setting.")
-    if not isinstance(value, spec.value_type) or not spec.validator(value):
+    if (type(value) is not spec.value_type and not (spec.value_type is float and type(value) is int)
+            or not spec.validator(value)):
         raise ValueError(spec.invalid_message)
     return value
 
@@ -48,7 +188,7 @@ def host_config(ssm, name):
     return json.loads(parameter["Parameter"]["Value"])
 
 
-def host_store(boto3, region, project):
+def host_store(boto3, region, name):
     """Read the shared runtime store using the host's settings descriptor."""
     from botocore.config import Config
 
@@ -56,53 +196,104 @@ def host_store(boto3, region, project):
         raise LookupError("No AWS region configured.")
     config = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
     ssm = boto3.client("ssm", region_name=region, config=config)
-    descriptor = host_config(ssm, project)
+    descriptor = host_config(ssm, name)
     s3 = boto3.client("s3", region_name=region, config=config)
-    return Store(s3, descriptor["bucket"], descriptor)
+
+    def gpu_default():
+        if descriptor.get("gpu_runtime_default_parameter"):
+            return gpu_install_cap(lambda: ssm.get_parameter(Name=f"/{name}/gpu-model/runtime-default"))
+        return None
+
+    return Store(s3, descriptor["bucket"], descriptor,
+                 gpu_default=gpu_default)
+
+
+def gpu_install_cap(get_parameter):
+    """A GPU setup may publish its pre-existing local cap as the install default."""
+    from botocore.exceptions import ClientError
+
+    try:
+        raw = get_parameter()["Parameter"]["Value"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ParameterNotFound":
+            return None
+        raise
+    if raw == "default":
+        return None
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("Invalid installed GPU runtime limit.")
+    return value
 
 
 class Store:
-    def __init__(self, s3, bucket, defaults, put_versioned=None):
+    def __init__(self, s3, bucket, defaults, put_versioned=None, check=None, guard=None, gpu_default=None):
         self.s3 = s3
         self.bucket = bucket
         self.defaults = defaults
         self.put_versioned = put_versioned
+        self.check = check
+        self.guard = guard or (lambda key: nullcontext())
+        self.gpu_default = gpu_default
 
-    def read(self):
+    def read(self, key=STATE_KEY):
         """Return state and its ETag. A scoped ListBucket grant can make a missing key return 403."""
         if not self.bucket:
             return {}, None
         from botocore.exceptions import ClientError
 
         try:
-            obj = self.s3.get_object(Bucket=self.bucket, Key=STATE_KEY)
+            obj = self.s3.get_object(Bucket=self.bucket, Key=key)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
             if code in ("NoSuchKey", "404"):
                 return {}, None
             if code in ("AccessDenied", "403"):
-                found = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=STATE_KEY, MaxKeys=1)
-                if not any(item["Key"] == STATE_KEY for item in found.get("Contents", [])):
+                found = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=key, MaxKeys=1)
+                if not any(item["Key"] == key for item in found.get("Contents", [])):
                     return {}, None
-                obj = self.s3.get_object(Bucket=self.bucket, Key=STATE_KEY)
+                obj = self.s3.get_object(Bucket=self.bucket, Key=key)
             else:
                 raise
         return json.loads(obj["Body"].read()), obj["ETag"]
 
     def default(self, key):
-        return validate(key, self.defaults.get(REGISTRY[key].default_source))
+        spec = REGISTRY[key]
+        if key == "gpu_runtime_hours" and self.gpu_default:
+            installed = self.gpu_default()
+            if installed is not None:
+                return installed
+        value = self.defaults.get(spec.default_source, spec.default)
+        # Existing install overrides predate the bounds on owner edits.
+        if type(value) is spec.value_type or (spec.value_type is float and type(value) is int):
+            if spec.value_type is str:
+                return validate(key, value)
+            if math.isfinite(value) and value >= 0:
+                return value
+        return spec.default if spec.default is not None else validate(key, value)
+
+    def effective(self, key, state=None):
+        if state is None:
+            state, _ = self.read()
+        values = state.get("values", {})
+        if key in values:
+            return validate(key, values[key]), "stored"
+        return self.default(key), "default"
 
     def snapshot(self, state=None):
         if state is None:
             state, _ = self.read()
-        values = state.get("values", {})
-        result = {}
-        for key in REGISTRY:
-            if key in values:
-                result[key] = (validate(key, values[key]), "stored")
-            else:
-                result[key] = (self.default(key), "default")
-        return result
+        return {key: self.effective(key, state) for key in REGISTRY}
+
+    def check_change(self, key, value, state):
+        if not REGISTRY[key].commitment:
+            return
+        current = self.effective(key, state)[0]
+        tighter = value > current if key == "tasks_min_interval" else value < current
+        if tighter:
+            if not self.check:
+                raise CommitmentConflict(key, value, "Existing commitments could not be checked. Try again.")
+            self.check(key, value)
 
     def write(self, state, etag):
         if not self.bucket or self.put_versioned is None:
@@ -112,13 +303,15 @@ class Store:
 
     def set(self, key, value, order):
         validate(key, value)
-        state, etag = self.read()
-        if order <= tuple(state.get("command_order", ())) or order[0] < state.get("last_applied_at", 0):
-            raise ValueError("This settings command is out of date.")
-        state["command_order"] = order
-        state.get("pending", {}).pop(key, None)
-        state.setdefault("values", {})[key] = value
-        self.write(state, etag)
+        with self.guard(key):
+            state, etag = self.read()
+            if order <= tuple(state.get("command_order", ())) or order[0] < state.get("last_applied_at", 0):
+                raise ValueError("This settings command is out of date.")
+            self.check_change(key, value, state)
+            state["command_order"] = order
+            state.get("pending", {}).pop(key, None)
+            state.setdefault("values", {})[key] = value
+            self.write(state, etag)
 
     def stage(self, key, value, request_id, issued, now, trace_id):
         validate(key, value)
@@ -126,9 +319,10 @@ class Store:
         order = (issued, request_id)
         if order <= tuple(state.get("proposal_order", ())):
             raise ValueError("This settings request is out of date.")
-        current = self.snapshot(state)[key][0]
+        current = self.effective(key, state)[0]
         if value == current:
             raise ValueError("That value is already in use.")
+        self.check_change(key, value, state)
         proposal = {"id": request_id, "current": current, "value": value, "expires": now + CARD_TTL,
                     "trace_id": trace_id}
         state["proposal_order"] = order
@@ -138,8 +332,18 @@ class Store:
 
     def decide(self, state, etag, key, apply, now):
         """Consume a proposal against the same state the adapter checked for its tap."""
-        proposal = state["pending"].pop(key)
-        if apply:
-            state["last_applied_at"] = now
-            state.setdefault("values", {})[key] = validate(key, proposal["value"])
-        self.write(state, etag)
+        with self.guard(key) if apply else nullcontext():
+            proposal = state["pending"][key]
+            if apply:
+                value = validate(key, proposal["value"])
+                try:
+                    self.check_change(key, value, state)
+                except CommitmentConflict:
+                    # End the declined card even if its delivery result is lost.
+                    state["pending"].pop(key)
+                    self.write(state, etag)
+                    raise
+                state["last_applied_at"] = now
+                state.setdefault("values", {})[key] = value
+            state["pending"].pop(key)
+            self.write(state, etag)

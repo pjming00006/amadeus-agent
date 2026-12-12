@@ -343,7 +343,7 @@ class SendTest(Base):
 
     def test_rate_limit_per_24h(self):
         self.setup_files()
-        with mock.patch.object(ra, "MAX_PER_DAY", 3):
+        with mock.patch.object(ra.approval, "quota_values", return_value=(3, 10)):
             for _ in range(3):
                 self.assertEqual(self.main("--subject", "x", "--body", "y")[0], 0)
             code, _, err = self.main("--subject", "x", "--body", "y")

@@ -66,6 +66,7 @@ def run(event, host="stopped", queue=True, queue_error=False, key=False, deploys
     import settings_runtime
     import tasks
     import telegram_cards
+    from ra_common.user_settings import Store
     calls = []
 
     def urlopen(request, timeout=None):
@@ -102,8 +103,7 @@ def run(event, host="stopped", queue=True, queue_error=False, key=False, deploys
             mock.patch.object(deploy, "full_sha", lambda sha: (None, True)), \
             mock.patch.object(bill, "_ce", CostExplorer()), \
             mock.patch.object(bill, "report", lambda: report(date(2026, 12, 11))), \
-            mock.patch.object(settings_runtime, "store", lambda *a: types.SimpleNamespace(
-                snapshot=lambda: {"timezone": ("UTC", "default")})), \
+            mock.patch.object(settings_runtime, "store", return_value=Store(None, None, {"timezone": "UTC"})), \
             mock.patch.object(tasks, "list_cards", lambda: ("⏰ Tasks\nTime zone for new tasks: UTC",
                                                             task_cards(tasks_listed))), \
             contextlib.redirect_stdout(io.StringIO()):
