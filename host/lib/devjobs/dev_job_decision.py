@@ -63,6 +63,15 @@ def choice_text(kind):
     return f"{first}, {second} or {last}"
 
 
+def fix_turn_fields(job, session, rnd, stage, summary):
+    """Keep a compact report for the decision digest along with the fix turn's session."""
+    previous_job = rnd == 0 and stage != "dev_check"
+    entry = {"round": job["decision_round"] if previous_job else rnd, "stage": stage,
+             "summary": summary.strip()[:700], "previous_job": previous_job}
+    return {"dev_sessions": [*(job.get("dev_sessions") or []), session],
+            "fix_summaries": [*job.get("fix_summaries", []), entry]}
+
+
 def decision_kind(job, rnd, rounds):
     if job.get("sync") or job.get("review_only"):
         return None
@@ -162,7 +171,24 @@ def choice_problem(job, jobs, choice):
     return None
 
 
-def submit(job_id, choice, *, trace_id=None):
+def live_pr_status(job):
+    """Read the current PR state through the configured GitHub identity."""
+    from devjobs.dev_job_gates import github_status, pr_key
+
+    if not (key := pr_key(job)):
+        return "no_pr"
+    dj = _dj()
+    try:
+        repo = job.get("github_repo") or dj.github_repo(dj.WORKSPACE / key[0])
+        auth = dj.GitHubAuth(repo, host_config.log)
+        if auth.mode:
+            return github_status(dj.GitHub(auth, repo).get_pr(key[1]))
+    except Exception as e:  # noqa: BLE001 (a failed lookup must leave the choice unsubmitted)
+        host_config.log(f"job {job['id']}: couldn't verify PR state ({type(e).__name__})")
+    return None
+
+
+def submit(job_id, choice, *, trace_id=None, verify_pr=False):
     """Sign and queue the owner's choice. Return (outcome, reason, message)."""
     dj = _dj()
     job = None
@@ -188,6 +214,12 @@ def submit(job_id, choice, *, trace_id=None):
 
     if problem := check():
         return result("refused", *problem)
+    if verify_pr:
+        status = live_pr_status(job)
+        if status in ("merged", "closed"):
+            return result("refused", "pr_closed", f"job {job_id}'s PR is closed")
+        if status is None:
+            return result("error", "pr_unverified", "GitHub couldn't confirm the PR is open.")
     stamp, problem, refused = turn_record.sign("decision", {"job": job_id, "choice": choice},
                                                trace_id=trace_id or tracing.valid_trace_id(job.get("trace_id")))
     if problem:

@@ -7,7 +7,7 @@ the first turn of a dev job (lib/devjobs/dev_job_routing.py), and Telegram chat 
 One chain per entry: plan() for fresh work (pin > kind default > global chain), saved() for work derived from a
 saved job (its signed route_id + route_remaining). dispatch() checks each candidate, records route.resolve
 skipped / started / retry / the final outcome and route.exhausted, and advances only when the attempt reports a
-replay-safe refusal. A read-only explanation can also retry after an unusable reply.
+replay-safe refusal (SAFE_RETRY_REASONS: nothing ran yet).
 """
 
 import dataclasses
@@ -108,7 +108,7 @@ def dispatch(candidates, run, *, trace_id, check, tool="bridge", meta=None, posi
             if attempt.outcome is not None:
                 record(sel, attempt.outcome, attempt.reason, position, step.trace_meta)
             return Result(sel, attempt.value, reasons if attempt.reasons is None else attempt.reasons, attempt)
-        if attempt.retry in (*SAFE_RETRY_REASONS, "read_only_reply_unavailable"):
+        if attempt.retry in SAFE_RETRY_REASONS:
             record(sel, "retry", attempt.retry, position, step.trace_meta)
             if attempt.note:
                 reasons.append(attempt.note)

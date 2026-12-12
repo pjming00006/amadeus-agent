@@ -60,6 +60,7 @@ import subprocess
 import time
 
 import host_config
+from devjobs.dev_job_decision import fix_turn_fields
 from devjobs.dev_job_pr import format_findings
 from tracing import tracing
 from devjobs.dev_job_recovery import is_ancestor, merge_conflicts, merge_in_progress, uncommitted_paths
@@ -351,7 +352,7 @@ class SyncSteps:
             return self.check_line
         ask = self.load("turn_check_fix", branch=self.branch, check=shown, output=tail(out, CHECK_OUTPUT_CHARS))
         session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
-        self.update(dev_sessions=(self.job.get("dev_sessions") or []) + [session])
+        self.update(**fix_turn_fields(self.job, session, rnd, f"{stage}_check", reply))
         self.note(f"check fix after the {stage} turn:\n{reply}")
         ok, out = self.run_check(cmd, rnd, 2, stage)
         if ok:

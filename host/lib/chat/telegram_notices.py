@@ -116,6 +116,11 @@ class TelegramNotices:
     def edit_notice(self, message, text):
         return self._client.edit(_chat(Origin(message.destination)), int(message.message_id), text)
 
+    def finish_card(self, message, text, footer, *, presentation=None):
+        """Append the outcome and clear buttons, preserving formatting from the tapped message."""
+        return self._client.edit_text(_chat(Origin(message.destination)), int(message.message_id),
+                                      f"{text}\n\n{footer}", entities=presentation)
+
     def message_ref(self, destination, message_id):
         """Restore a reference from a previously saved chat and message ID."""
         return MessageRef(telegram_destination(_chat(destination)), str(message_id))
