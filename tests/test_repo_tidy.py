@@ -126,13 +126,13 @@ CARD_ADAPTER_MODULES = {"telegram_format", "telegram_groups", "html"}
 
 
 def imported_modules(source):
-    """The last part of every module source imports, at any level (from chat import x -> x)."""
+    """The last part of every module source imports, at any level (from chat import x -> x; from . import x -> x)."""
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             yield from (alias.name.rsplit(".", 1)[-1] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             yield (node.module or "").rsplit(".", 1)[-1]
-            if node.module == "chat":
+            if node.module in ("chat", None):
                 yield from (alias.name for alias in node.names)
 
 
@@ -197,6 +197,8 @@ class RepoTidyTest(unittest.TestCase):
                 self.assertLessEqual(found, TELEGRAM_SHARED, "only telegram_bridge.py builds the Telegram client")
         self.assertEqual(set(imported_modules("from chat import telegram_api\nfrom chat.telegram_notices import X")),
                          {"chat", "telegram_api", "telegram_notices"})
+        relative = "from . import telegram_format as tf\nfrom .telegram_groups import X"
+        self.assertLessEqual({"telegram_format", "telegram_groups"}, set(imported_modules(relative)))
 
     def test_pinned_cards_leave_formatting_to_the_adapter(self):
         for name in sorted(NEUTRAL_CARDS):
