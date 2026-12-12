@@ -26,7 +26,7 @@ def fetch(env_file=ENV_FILE):
     from ra_common import user_settings
     from ra_common.approval import aws
 
-    return user_settings.host_store(*aws(env_file)).snapshot()["timezone"][0]
+    return user_settings.host_store(*aws(env_file)).effective("timezone")[0]
 
 
 def installed():

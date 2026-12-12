@@ -733,14 +733,13 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(sum(n.startswith("f") for n in self.sched.schedules), 1)
 
     def test_followups_do_not_count_as_tasks(self):
-        self.addCleanup(setattr, tasks, "MAX_TASKS", tasks.MAX_TASKS)
-        tasks.MAX_TASKS = 2
+        self.enterContext(mock.patch.dict("os.environ", {"MAX_TASKS": "2"}))
         tasks.handle_request({"action": "cancel", "id": self.followup()["id"]})
         for i in range(4):
             self.assertTrue(self.followup(**{"in": f"{i + 1}h"})["ok"])
         self.assertTrue(self.create(at="2026-11-25 09:00", summary="x")["ok"])
         self.assertTrue(self.create(at="2026-11-25 09:00", summary="x")["ok"], "pending follow-ups take no slot")
-        self.assertIn("Already 2 tasks", self.create(at="2026-11-25 09:00", summary="x")["error"])
+        self.assertIn("Task limit is 2 live schedules", self.create(at="2026-11-25 09:00", summary="x")["error"])
         self.assertTrue(self.followup()["ok"], "and full task slots don't block a follow-up")
 
     def test_prune_waits_out_the_scheduler_retry_window(self):
@@ -858,9 +857,14 @@ class TasksTest(unittest.TestCase):
             objects[Key] = {"Body": Body, "ETag": str(hash(Body))}
             return {"ETag": objects[Key]["ETag"]}
 
+        def get_object(Key, **_):
+            if Key not in objects:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return dict(objects[Key], Body=types.SimpleNamespace(read=lambda: objects[Key]["Body"]))
+
         s3 = types.SimpleNamespace(
             list_objects_v2=lambda Prefix, **_: {"Contents": [{"Key": k} for k in objects if k.startswith(Prefix)]},
-            get_object=lambda Key, **_: dict(objects[Key], Body=types.SimpleNamespace(read=lambda: objects[Key]["Body"])),
+            get_object=get_object,
             put_object=put_object,
         )
         self.enterContext(mock.patch.object(tasks.activity, "BUCKET", "test"))

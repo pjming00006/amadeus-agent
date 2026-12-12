@@ -1809,7 +1809,10 @@ class ArchiveTest(Base):
         self.assertTrue(ok, text)
         self.assertIn("6 other messages ignored", text)
         self.assertIn("heads-up queued for 3 refused messages", text)
-        notes = sorted(self.notices(), key=lambda n: n["email"])
+        notes = sorted((n for n in self.notices() if n["notice"] == "refused"), key=lambda n: n["email"])
+        quota, = (n for n in self.notices() if n["notice"] == "quota")
+        self.assertEqual((quota["scope"], quota["limit"], quota["reset"]), ("mail_refusals", 3, self.NOW + 86400))
+        self.assertNotIn("SECRET", json.dumps(quota))
         self.assertEqual([(n["notice"], n["email"], n["reason"]) for n in notes],
                          [("refused", f"r{i}", "DMARC didn't pass") for i in range(3)], "3 a day, From = owner only")
         self.assertEqual(notes[0]["received"], self.NOW - 60)
@@ -1821,7 +1824,7 @@ class ArchiveTest(Base):
         self.assertEqual(store["x1"]["reason"], "not_owner")
         self.gmail.add("r9", make_raw(ar=bad), date=(self.NOW + 86400) * 1000)
         self.archive(self.NOW + 86400 + 60)  # a day later: room again, the earlier ids aren't checked again
-        self.assertEqual(sorted(n["email"] for n in self.notices()), ["r0", "r1", "r2", "r9"])
+        self.assertEqual(sorted(n["email"] for n in self.notices() if n["notice"] == "refused"), ["r0", "r1", "r2", "r9"])
 
     def test_no_heads_up_on_the_first_run(self):
         self.gmail.add("r1", make_raw(ar="mx.google.com; dkim=fail"))
@@ -1893,12 +1896,13 @@ class ArchiveTest(Base):
         rm.save_archive_state(state, self.NOW)
         self.gmail.add("m1", make_raw(), date=(self.NOW - 60) * 1000)
         self.archive()
-        self.assertEqual(self.spooled(), [])
+        quota, = self.spooled()
+        self.assertEqual((quota["scope"], quota["limit"]), ("automatic_mail", 10))
         self.assertEqual(json.loads(pathlib.Path(self.index()[0]["path"], "meta.json").read_text())["turn"],
                          "daily cap")
         self.gmail.add("m2", make_raw(), date=(self.NOW + 86400) * 1000)  # a day later the cap has room again
         self.archive(self.NOW + 86400 + 60)
-        self.assertEqual(len(self.spooled()), 1)
+        self.assertEqual(len([x for x in self.spooled() if x.get("notice") != "quota"]), 1)
 
     def test_layout_and_permissions(self):
         self.gmail.add("m1", make_raw(files=[("invoice.pdf", "application/pdf", b"%PDF-1.4 x")]))

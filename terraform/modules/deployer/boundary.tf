@@ -12,7 +12,7 @@
 
 data "aws_iam_policy_document" "boundary" {
   # The SSM agent on the host (AmazonSSMManagedInstanceCore) and parameter reads.
-  # No SendCommand, StartSession or parameter writes (except WakeBotRepoProposals below).
+  # Scoped command and parameter writes are granted separately below.
   statement {
     sid = "SsmAgentAndParameters"
     actions = [
@@ -46,11 +46,47 @@ data "aws_iam_policy_document" "boundary" {
     resources = ["*"]
   }
 
+  # Separate authorizations for the fixed SSM document and its project-tagged targets.
+  statement {
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ssm:*:${local.account}:document/${var.project}-wake-settings-count"]
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.bot_role_arn]
+    }
+  }
+
+  statement {
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ec2:*:${local.account}:instance/*"]
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.bot_role_arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "ssm:resourceTag/Project"
+      values   = [var.project]
+    }
+  }
+
   # The wake bot keeps the agent's waiting new-repo requests (ra-repo) in its own SSM path.
   statement {
     sid       = "WakeBotRepoProposals"
     actions   = ["ssm:PutParameter", "ssm:DeleteParameter"]
     resources = ["arn:aws:ssm:*:${local.account}:parameter/${var.project}-wake/repo-proposals/*"]
+  }
+
+  statement {
+    actions   = ["ssm:PutParameter"]
+    resources = ["arn:aws:ssm:*:${local.account}:parameter/${var.project}/gpu-model/runtime-cap"]
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.bot_role_arn]
+    }
   }
 
   # The activity log (modules/wake-bot/activity.tf): only the bot adds events or stores settings and CI completions. No other prod role may put
@@ -135,7 +171,6 @@ data "aws_iam_policy_document" "boundary" {
   dynamic "statement" {
     for_each = local.forbidden_build_overrides
     content {
-      sid       = "NoOverride${replace(title(replace(statement.value, ".", " ")), " ", "")}"
       effect    = "Deny"
       actions   = ["codebuild:StartBuild"]
       resources = ["*"]

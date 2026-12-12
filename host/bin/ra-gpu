@@ -109,7 +109,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, owner_tz, signed, trace, turn  # noqa: E402
+from ra_common import activity, approval, files, owner_tz, signed, trace, turn, user_settings  # noqa: E402
 
 USAGE = __doc__.split("\n\n")[1]
 ENV_FILE = "/etc/remote-agent/env"
@@ -121,7 +121,7 @@ STARTS_FILE = os.path.join(STATE_DIR, "starts.json")
 LOCK_FILE = os.path.join(STATE_DIR, "lock")
 PRICE_PER_HOUR = 0.805  # g6.xlarge on-demand, us-west-2 (docs/architecture/gpu-model.md "Cost")
 DAILY_CAP_HOURS = 4  # the box's DAILY_CAP_HOURS default (scripts/gpu-model/settings.env)
-START_LIMIT = 12  # starts per 24 h
+START_LIMIT = user_settings.GPU_STARTS  # starts per 24 h
 WAIT_MINUTES = 8
 WAIT_MAX_MINUTES = 30
 POLL_SECONDS = 10
@@ -184,13 +184,13 @@ def actor_of(via):
     return "agent" if via == "agent" else "system"
 
 
-def ask(action, via, now=None):
+def ask(action, via, now=None, *, runtime=None):
     """Signed request -> the Lambda's reply dict (ok). Refused (a policy refusal or the Lambda said no) /
     Failed (unreachable)."""
     now = int(time.time()) if now is None else now
     kind = turn.kind_of() if action == "start" else None
     detached = turn.detached() if action == "start" else False
-    req = signed.sign_gpu(approval.load_approval_key(KEY_FILE, SECRETS_DIR), action, kind, now, detached, via)
+    req = signed.sign_gpu(approval.load_approval_key(KEY_FILE, SECRETS_DIR), action, kind, now, detached, via, runtime=runtime)
     return invoke({"gpu_request": req})
 
 
@@ -308,6 +308,18 @@ def running_hours(runs, now, start):
     return total / 3600, about
 
 
+def runtime_reset(runs, now, cap):
+    """For a stopped box, find when enough of its recorded runtime leaves the rolling window."""
+    low, high = now, now + 86400
+    while high - low > 1:
+        when = (low + high) // 2
+        if running_hours(runs, when, when - 86400)[0] >= cap:
+            low = when
+        else:
+            high = when
+    return high
+
+
 def hours_today(runs, now, tz):
     return running_hours(runs, now, day_start(now, tz))
 
@@ -348,11 +360,13 @@ def look(cfg, via, now=None, check_health=True):
     ok = check_health and ec2_state == "running" and healthy(cfg)
     hours, about = hours_today(runs, now, owner_tz.zone())
     hours_24h, about_24h = running_hours(runs, now, now - 86400)
+    cap, = approval.quota_values(ENV_FILE, "gpu_runtime_hours")
     return {"state": classify(ec2_state, ok, launch, now), "ec2_state": ec2_state, "launch": launch,
             "up_seconds": now - launch if ec2_state in ("pending", "running") and launch else 0,
             "hours_today": round(hours, 2), "about": about, "cost_today": round(hours * PRICE_PER_HOUR, 2),
             "hours_24h": hours_24h, "about_24h": about_24h, "cost_24h": round(hours_24h * PRICE_PER_HOUR, 2),
-            "cap_hours": DAILY_CAP_HOURS}
+            "cap_reset": runtime_reset(runs, now, cap) if ec2_state == "stopped" and 0 < cap <= hours_24h else None,
+            "cap_hours": cap}
 
 
 # ---- output ---------------------------------------------------------------------------------------------------
@@ -364,7 +378,7 @@ def duration(seconds):
 
 def runtime_text(s):
     about = "about " if s["about_24h"] else ""
-    return (f"{about}{s['hours_24h']:.1f} h of the {s['cap_hours']} h daily cap · "
+    return (f"{about}{s['hours_24h']:.1f} h of the {s['cap_hours']:g} h daily cap · "
             f"~${s['cost_24h']:.2f} at ${PRICE_PER_HOUR}/h")
 
 
@@ -451,11 +465,13 @@ def cmd_start(wait, minutes, as_json, clock=time.monotonic, sleep=time.sleep):
     if s["state"] == "stopping":
         raise Refused("the GPU box is still stopping; try again in a minute")
     if s["state"] == "stopped":
-        if s["hours_24h"] >= DAILY_CAP_HOURS:
-            raise Refused(f"the GPU box reached its {DAILY_CAP_HOURS} h daily cap in the past 24 h. "
-                          "Try again when earlier runtime drops out of the window")
+        cap = s["cap_hours"]
+        if cap > 0 and s["hours_24h"] >= cap:
+            reset = user_settings.local_reset(s["cap_reset"], owner_tz.zone())
+            raise approval.RateLimited(f"The GPU box reached its {cap:g} h daily cap in the past 24 h. "
+                          f"Next start after {reset}.")
         take_start_slot(now)
-        r = ask("start", via)
+        r = ask("start", via, runtime=s["hours_24h"])
         started = bool(r.get("changed"))
         if started:
             activity.record("gpu", "start", "started", None, actor_of(via), "GPU model box starting",
@@ -622,9 +638,12 @@ def run(argv, clock=time.monotonic, sleep=time.sleep):
 def main(argv=None, clock=time.monotonic, sleep=time.sleep):
     code, error = 0, None
     trace.TRACE.clear()  # one run, one event
+    args = sys.argv[1:] if argv is None else argv
     try:
-        code = run(sys.argv[1:] if argv is None else argv, clock, sleep)
+        code = run(args, clock, sleep)
     except Refused as e:
+        if "--json" in args and isinstance(e, approval.RateLimited):
+            print(json.dumps({"result": "quota", "detail": str(e)}))
         print(f"ra-gpu: refused: {e}", file=sys.stderr)
         code, error = 3, e
         if trace.TRACE.get("action") == "gpu.start":

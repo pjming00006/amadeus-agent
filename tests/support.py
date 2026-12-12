@@ -473,6 +473,17 @@ def agentctl_function(name):
     return m.group(0)
 
 
+# Host-side quota readers use installed defaults in offline tests. Settings-specific tests
+# exercise the real readers with local state and signed requests.
+from ra_common import approval as _quota_approval, user_settings as _quota_settings  # noqa: E402
+
+_quota_approval.quota_admission = lambda scope, *_: tuple(
+    _quota_settings.REGISTRY[f"{scope}_{key}"].default for key in ("pending", "proposals")
+)
+_quota_approval.quota_values = lambda _env, *keys: tuple(_quota_settings.REGISTRY[key].default for key in keys)
+_host_config.operational_limit = lambda key, fallback=None: _quota_settings.REGISTRY[key].default
+
+
 def load_tool(name):
     """host/bin/<name> (no .py suffix) as a fresh module, its action events under TRACES. A root tool's loader
     finds ra_common already imported from host/rootlib (above)."""

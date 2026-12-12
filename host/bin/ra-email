@@ -182,7 +182,7 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import Failed, Refused  # noqa: E402
+from ra_common import Failed, Refused, user_settings  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, correspondents, delegations, files, google, history, signed  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
@@ -214,8 +214,8 @@ TIMEOUT = 60
 MAX_EXTERNAL_PER_DAY = 10      # approved or temporarily allowed external emails per rolling 24 h
 MAX_PENDING = 10               # drafts waiting for the owner at once
 MAX_PROPOSALS_PER_DAY = 30     # drafts proposed per rolling 24 h (each one is a Telegram message)
-PEER_DRAFT_TTL = 7 * 86400
-DRAFT_TTL = 24 * 3600          # a draft not approved by then is dropped
+PEER_DRAFT_TTL = user_settings.PEER_APPROVAL_AGE
+DRAFT_TTL = user_settings.APPROVAL_DAY          # a draft not approved by then is dropped
 TEMP_ALLOW_DAYS = 7            # "Send + Allow To 7 Days"
 ALLOW_LABEL = f"Allowed {TEMP_ALLOW_DAYS} days if you tap Send + Allow To"  # preview line: the exact addresses
 USED_KEEP = 7 * 86400          # how long used drafts' metadata stays (replay answers, audit)
@@ -601,8 +601,8 @@ class RateLimit(Lock):
         sent = self.recent(now)
         limit = MAX_PER_DAY if self.limit is None else self.limit
         if len(sent) >= limit:
-            free = datetime.datetime.fromtimestamp(min(sent) + 86400).strftime("%Y-%m-%d %H:%M")
-            raise Refused(f"rate limit: {limit} {self.what} per 24 hours already; next one possible after {free}")
+            raise approval.RateLimited(f"rate limit: {limit} {self.what} per 24 hours already."
+                                       + approval.rolling_detail(sent, limit))
         return sent
 
     def take(self, now=None):
@@ -616,10 +616,11 @@ def take_send_slots(external, now=None):
     """One slot of MAX_PER_DAY, plus one of MAX_EXTERNAL_PER_DAY for external mail: both or neither."""
     now = time.time() if now is None else now
     with RateLimit(what="emails sent") as rl:
+        rl.limit, external_limit = approval.quota_values(ENV_FILE, "email_total", "email_external")
         if not external:
             rl.take(now)
             return
-        with RateLimit("email-external-sent", MAX_EXTERNAL_PER_DAY, "emails to people off the allowlist") as ext:
+        with RateLimit("email-external-sent", external_limit, "emails to people off the allowlist") as ext:
             ext.check(now)
             rl.take(now)
             ext.take(now)
@@ -1180,10 +1181,9 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
     now = int(time.time())
     with Lock("email-pending"):
         housekeeping(now)
-        if len(pending_drafts()) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} drafts are already waiting for the owner; discard some first "
-                          "(sudo ra-email --list-pending, --discard ID)")
-        with RateLimit("email-proposed", MAX_PROPOSALS_PER_DAY, "drafts proposed") as rl:
+        pending_limit, proposal_limit = approval.quota_admission("email", ENV_FILE, SECRETS_DIR)
+        approval.check_pending(pending_drafts(), pending_limit, "Email draft")
+        with RateLimit("email-proposed", proposal_limit, "drafts proposed") as rl:
             rl.take(now)
         d = ensure_pending_dir()
         while True:
@@ -1357,6 +1357,7 @@ def take_draft(token, now, registry=None):
                 raw = f.read()
             if hashlib.sha256(raw).hexdigest() != meta["eml_sha256"]:
                 raise Refused(f"draft {did}'s message bytes changed")
+        peers = []
         if token["a"] != "discard" and registry is not None:
             peers = peer_recipients(registry, meta["to"] + meta.get("cc", []))
             if peers:
@@ -1372,6 +1373,8 @@ def take_draft(token, now, registry=None):
                 reserve_peer_send(meta, registry, peers, now)
             elif registry.owner and registry.owner.address not in meta["to"] + meta.get("cc", []):
                 raise Refused("the owner copy changed; ask the agent to propose the email again")
+        if token["a"] != "discard" and not peers:
+            take_send_slots(meta["external"], now)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         used.pop("body", None)
         write_private(draft_file(did, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -1443,7 +1446,7 @@ def send_approved(token, now):
             warning = "\n⚠️ The email was sent. The round-trip record could not be saved."
         warning += record_delegation(meta, raw, peers, msg_id, info, thread, now)
     else:
-        msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
+        msg_id = deliver(raw, rcpts, subject, meta["external"], reserved=True, **extra)
         warning = ""
     text = (f"✅ Email sent\nDraft: {did}\nTo: {', '.join(rcpts)}\n" + (f"Cc: {', '.join(meta['cc'])}\n" if meta["cc"] else "")
             + f"Subject: {subject}\nGmail ID: {msg_id}")
@@ -1469,7 +1472,7 @@ def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
     code, failed, did, chat = 0, "❌ Email not sent", None, None
-    show = True
+    show, quota_refusal = True, False
     trace("email.approval")
     try:
         try:
@@ -1499,6 +1502,7 @@ def cmd_approval(stdin):
         trace("email.send", outcome="refused", reason="peer_budget", draft_id=did)
         outcome("approval-refused", [], "", reason="peer_budget", draft=did)
     except Refused as e:
+        quota_refusal = isinstance(e, approval.RateLimited)
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
         try:
@@ -1508,14 +1512,17 @@ def cmd_approval(stdin):
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-    notified = True
+    notified = not quota_refusal
     try:
-        if show:
+        if show and not quota_refusal:
             invoke_bot({"email_notice": approval.with_chat(
                 {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
-    print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
+    result = {"text": text, "ok": code == 0, "notified": notified}
+    if quota_refusal:
+        result["quota_refusal"] = True
+    print(json.dumps(result, ensure_ascii=False))
     return code
 
 

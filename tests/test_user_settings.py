@@ -28,11 +28,17 @@ import telegram_settings  # noqa: E402
 class SettingsObjects:
     def __init__(self):
         self.body, self.etag = None, None
+        self.auxiliary = {}
         self.gets = 0
         self.before_put = None
 
     def get_object(self, Bucket, Key):
-        assert Bucket == "test-settings" and Key == user_settings.STATE_KEY
+        assert Bucket == "test-settings"
+        if Key != user_settings.STATE_KEY:
+            if Key not in self.auxiliary:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            body, etag = self.auxiliary[Key]
+            return {"Body": io.BytesIO(body), "ETag": etag}
         self.gets += 1
         if self.body is None:
             raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
@@ -43,7 +49,15 @@ class SettingsObjects:
         return {"Contents": [{"Key": Prefix}] if self.body is not None else []}
 
     def put_object(self, Bucket, Key, Body, ContentType, **condition):
-        assert Bucket == "test-settings" and Key == user_settings.STATE_KEY
+        assert Bucket == "test-settings"
+        if Key != user_settings.STATE_KEY:
+            _, previous = self.auxiliary.get(Key, (None, None))
+            expected = {"IfMatch": previous} if previous else {"IfNoneMatch": "*"}
+            if condition != expected:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            etag = json.loads(Body)["revision"]
+            self.auxiliary[Key] = (Body, etag)
+            return {"ETag": etag}
         if self.before_put:
             hook, self.before_put = self.before_put, None
             hook()
@@ -126,6 +140,7 @@ class SettingsTest(unittest.TestCase):
               mock.patch.object(root.approval, "invoke_bot", side_effect=invoke),
               mock.patch.object(root.approval, "aws", return_value=(None, None, None)),
               mock.patch.object(user_settings, "host_store", side_effect=lambda *args: self.store()),
+              mock.patch.object(root.trace, "TRACE", {}),
               mock.patch.object(root.trace, "trace_write") as traced,
               mock.patch.object(root.trace, "current_trace_id", return_value="t_12345678"),
               redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
@@ -141,6 +156,7 @@ class SettingsTest(unittest.TestCase):
               mock.patch.object(root.approval, "load_approval_key") as load_key,
               mock.patch.object(root.signed, "mac") as sign,
               mock.patch.object(root.approval, "invoke_bot") as invoke,
+              mock.patch.object(root.trace, "TRACE", {}),
               mock.patch.object(root.trace, "trace_write") as traced,
               redirect_stderr(io.StringIO()) as err):
             self.assertEqual(root.main(["propose", "timezone", "Asia/Tokyo"]), 3)
@@ -190,6 +206,84 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(approved["details"]["origin_trace_id"], "t_12345678")
         self.assertNotIn("Asia/Tokyo", json.dumps(support.LAMBDA_ACTIVITY))
 
+    def test_task_limit_checked_on_direct_set_and_rechecked_on_apply(self):
+        from schedule_store import Schedule
+
+        records = [(Schedule(id=f"t{index:04d}", expression="rate(1 hour)", enabled=True), {})
+                   for index in range(4)]
+        with mock.patch.object(tasks, "list_all", return_value=records):
+            self.assertIn("4 schedules already exist", self.command("/settings set tasks_max 3"))
+            self.assertEqual(self.store().effective("tasks_max"), (20, "default"))
+            code, _, err = self.tool("propose", "tasks_max", "3")
+            self.assertEqual(code, 3)
+            self.assertIn("4 schedules already exist", err)
+            fourth = records.pop()
+            code, _, err = self.tool("propose", "tasks_max", "3")
+            self.assertEqual(code, 0, err)
+            card = self.sent[-1][1]
+            records.append(fourth)
+            applied = self.tap(card)
+            self.assertIn("4 schedules already exist", json.loads(applied["body"])["text"])
+            self.assertEqual(self.store().effective("tasks_max"), (20, "default"))
+            self.assertEqual(len(records), 4)
+            self.assertIn("Limit: 4 live", self.command("/settings set tasks_max 4", update_id=100))
+            self.assertEqual(self.store().effective("tasks_max"), (4, "stored"))
+            self.assertIn("4 live, including those awaiting confirmation", self.command("/settings limits"))
+            records.pop()
+            code, _, err = self.tool("propose", "tasks_max", "3")
+            self.assertEqual(code, 0, err)
+            compatible = self.sent[-1][1]
+            self.assertIn("Scope: live, including those awaiting confirmation", compatible["text"])
+            self.tap(compatible)
+            self.assertEqual(self.store().effective("tasks_max"), (3, "stored"))
+            self.assertEqual(len(records), 3)
+
+    def test_host_proposal_fence_refuses_a_stale_reduction(self):
+        import settings_host
+        from ra_common import signed
+        import time
+
+        req = {"key": "routing", "issued": int(time.time()), "trace_id": "t_12345678"}
+        req["sig"] = signed.mac(support.SIGN_KEY, user_settings.ADMISSION_DOMAIN, signed.canonical(req))
+
+        def race():
+            self.assertEqual(handler.handler({"settings_admission": req}, None)["limits"], [3, 10])
+
+        with mock.patch.object(settings_host, "pending_count", return_value=1):
+            self.objects.before_put = race
+            self.assertIn("Settings changed", self.command("/settings set routing_pending 1"))
+            self.assertEqual(self.store().effective("routing_pending"), (3, "default"))
+
+        with mock.patch.object(settings_host, "pending_count", side_effect=OSError):
+            self.assertIn("could not be checked", self.command("/settings set routing_pending 1"))
+        with mock.patch.object(settings_host, "pending_count", return_value=1):
+            self.assertIn("Quota changed", self.command("/settings set routing_pending 1"))
+        self.assertEqual(handler.handler({"settings_admission": req}, None)["limits"], [1, 10])
+        self.assertFalse(handler.handler({"settings_admission": dict(req, key="email")}, None)["ok"])
+
+    def test_recurring_commitment_and_unavailable_check(self):
+        from schedule_store import Schedule
+
+        records = [(Schedule(id="tabcd", expression="cron(0 * * * ? *)", enabled=True), {})]
+        with mock.patch.object(tasks, "list_all", return_value=records):
+            self.assertIn("Schedule tabcd runs more often", self.command("/settings set tasks_min_interval 61"))
+            self.assertIn("Limit: 60 minutes", self.command("/settings set tasks_min_interval 60"))
+        with mock.patch.object(tasks, "list_all", side_effect=OSError):
+            self.assertIn("could not be checked", self.command("/settings set tasks_max 3"))
+
+    def test_limits_view_bounds_and_read_only(self):
+        code, out, err = self.tool("show", "limits")
+        self.assertEqual(code, 0, err)
+        self.assertIn("3 waiting at once", out)
+        self.assertIn("10 proposals per rolling 24 h", out)
+        self.assertIn("owner's local calendar day", out)
+        self.assertIn("per UTC calendar day, per alias", out)
+        self.assertIn("System ceilings (read-only)", out)
+        self.assertIn("GitHub logs", self.command("/settings limits"))
+        self.assertIn("Unknown setting", self.command("/settings set github_rate 99"))
+        self.assertIn("whole number", self.command("/settings set email_total 2.5"))
+        self.assertIn("Use a number", self.command("/settings set model_gateway_daily_usd_luna nan"))
+
     def test_discard_and_stale_proposal(self):
         card = self.proposal("Asia/Tokyo")
         self.tap(card, button=1)
@@ -235,7 +329,7 @@ class SettingsTest(unittest.TestCase):
             self.assertIn("America/Los_Angeles]", telegram_bridge.with_now("Still in this turn"))
             reads = self.objects.gets
             self.command("/at tomorrow 09:00: reminder")
-            self.assertEqual(self.objects.gets - reads, 1)
+            self.assertEqual(self.objects.gets - reads, 2)  # one timezone snapshot and one admission read
             self.command("/every day 10:00: recurring reminder")
             schedules = list(sched.schedules.values())
             old, new, recurring = schedules

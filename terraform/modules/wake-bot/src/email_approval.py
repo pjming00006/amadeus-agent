@@ -92,6 +92,7 @@ import owner_decision
 from activity_event import valid_trace_id
 from chat.chat_delivery import REASONS, note as delivery_note, with_note
 from peer_keyboard import FALLBACK_PREFIX, OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
+from ra_common import user_settings
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
@@ -103,7 +104,7 @@ APP_ACTIONS = {"a": "approve", "d": "discard"}
 CALENDAR_ACTIONS = {"a": "approve", "d": "discard"}
 HOMELINE_ACTIONS = {"a": "approve", "d": "discard"}
 ROUTES_ACTIONS = {"a": "approve", "d": "discard"}
-APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
+APPROVAL_TTL = user_settings.APPROVAL_HOUR  # the host checks the same bound (ra-email APPROVAL_TTL)
 MAIL_FALLBACK_FOOTER = re.compile(
     re.escape(FALLBACK_PREFIX)
     + r'mail chat(?: "[^"\r\n]{1,64}")? is not usable '
@@ -325,8 +326,8 @@ def handle_callback(tap, kind="email"):
     token["sig"] = owner_decision.sign(kind, key, token)
     print(f"{kind} request {rid}: {action} approved by {user_id}")
     # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
-    keep = kind == "peer" or (kind == "email" and "Correspondent: Owner approval required" in text.splitlines())
-    toast = "Checking the draft…" if keep and kind == "email" and action == "send" else k["results"][action]
+    keep = kind in ("peer", "email")
+    toast = "Checking the draft…" if kind == "email" and action != "discard" else k["results"][action]
     return queue_signed(tap, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep)
 
 

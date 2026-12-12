@@ -94,6 +94,33 @@ data "aws_iam_policy_document" "bot" {
     resources = local.repo_proposals_arns
   }
 
+  statement {
+    sid     = "ReadHostCommitments"
+    actions = ["ssm:SendCommand"]
+    resources = [
+      aws_ssm_document.settings_count.arn,
+      "arn:aws:ec2:${local.region}:${local.account}:instance/${var.instance_id}",
+    ]
+  }
+
+  dynamic "statement" {
+    for_each = var.gpu_instance_id == null ? [] : [var.gpu_instance_id]
+    content {
+      sid       = "SetGpuBootCap"
+      actions   = ["ssm:PutParameter"]
+      resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${var.host_parameter_prefix}/gpu-model/runtime-cap"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.gpu_instance_id == null ? [] : [var.gpu_instance_id]
+    content {
+      sid       = "ReadGpuRuntimeDefault"
+      actions   = ["ssm:GetParameter"]
+      resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${var.host_parameter_prefix}/gpu-model/runtime-default"]
+    }
+  }
+
   # Task and user settings use compare-and-swap in a separate prefix of the existing bucket.
   statement {
     sid       = "Settings"

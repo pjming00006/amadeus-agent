@@ -130,7 +130,7 @@ def load_rootlib():
 load_rootlib()
 
 
-from ra_common import Failed, Refused  # noqa: E402
+from ra_common import Failed, Refused, user_settings  # noqa: E402
 from ra_common import activity, approval, files, instance_switches, owner_tz, sealed, signed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
@@ -177,7 +177,7 @@ SWITCHES = {
 }
 AUTH_LABEL = "tailscale-auth-key"
 ACTIONS = ("approve", "discard")
-REQUEST_TTL = 3600                         # an approval request not tapped by then is dropped
+REQUEST_TTL = user_settings.APPROVAL_HOUR                         # an approval request not tapped by then is dropped
 GRANT_TTL = 3600                           # an approved URL may be opened once within this
 USED_KEEP = 7 * 86400
 MAX_PENDING = 5
@@ -424,9 +424,9 @@ def propose(url, eid, now, origin_trace_id=None):
         housekeeping(now)
         if any(m.get("url") == url for m in pending_requests()):
             return None
-        if len(pending_requests()) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} home-line requests are already waiting for the owner")
-        approval.take_slot(path("proposed.json"), path(), now, MAX_REQUESTS_PER_DAY, "home-line requests")
+        pending_limit, proposal_limit = approval.quota_admission("home_line", ENV_FILE, SECRETS_DIR)
+        approval.check_pending(pending_requests(), pending_limit, "Home line request")
+        approval.take_slot(path("proposed.json"), path(), now, proposal_limit, "home-line requests")
         rid = eid if not os.path.lexists(request_file(eid)) and not os.path.lexists(request_file(eid, "used.json")) \
             else secrets.token_hex(6)
         meta = {"v": 1, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "url": url,
@@ -667,12 +667,30 @@ def record_use(ev, eid):
                 domain=site_name(host), how=how, result=result, request_id=req, reported_by="browser")
 
 
+def proposal_limit_notice(reason, trace_id):
+    """One notice per hour while the browser outbox repeatedly hits the same quota."""
+    try:
+        with lock():
+            approval.take_slot(path("quota-notices.json"), path(), time.time(), 1,
+                               "home line quota notices", window=3600, per="hour")
+    except approval.RateLimited:
+        return
+    try:
+        invoke_bot({"homeline_notice": approval.with_chat(
+            {"text": f"⏳ Home line requests paused\nReason: {reason}"}, None, trace_id=trace_id)})
+        trace_event("homeline.limit_notice", "ok", trace_id=trace_id)
+    except (Refused, Failed, OSError):
+        trace_event("homeline.limit_notice", "error", trace_id=trace_id, reason="send_failed")
+
+
 def record_proposal(ev, eid):
     trace_id = ev.get("trace_id")
     try:
         rid = propose(ev.get("url"), eid, time.time(), origin_trace_id=trace_id)
     except (Refused, Failed, OSError) as e:
         refused = isinstance(e, Refused)
+        if isinstance(e, approval.RateLimited):
+            proposal_limit_notice(str(e), trace_id)
         trace_event("homeline.request", "refused" if refused else "error", trace_id=trace_id,
                     reason="proposal_refused" if refused else "proposal_failed", reported_by="browser")
         raise

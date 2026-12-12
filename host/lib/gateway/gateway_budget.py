@@ -69,9 +69,9 @@ def notice_dir():
     return tracing.base_dir() / "models" / ".budget-notices"
 
 
-def flag_notice(day, alias, trace_id):
+def flag_notice(day, alias, trace_id, limit=None):
     """Publish the first cap refusal of the day to the bridge, with metadata only."""
     with locked():
         path = notice_dir() / f"{day}.json"
         if not path.exists():
-            host_config.write_json(path, {"day": day, "alias": alias, "trace_id": trace_id})
+            host_config.write_json(path, {"day": day, "alias": alias, "trace_id": trace_id, "limit": limit})

@@ -1140,6 +1140,15 @@ def dispatch(event, context):
     if "homeline_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["homeline_proposal"], "homeline")
+    if "homeline_notice" in event:
+        import email_approval
+        return email_approval.handle_notice(event["homeline_notice"], "homeline")
+    if "settings_commitment_count" in event:
+        import settings_host
+        return settings_host.report(event["settings_commitment_count"])
+    if "settings_admission" in event:
+        import settings_host
+        return settings_host.admit(event["settings_admission"])
     if "settings_proposal" in event:
         import telegram_settings
         return telegram_settings.propose(event["settings_proposal"])

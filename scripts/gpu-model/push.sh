@@ -24,6 +24,12 @@ run() { scripts/ssm-exec.sh "$aws" "$region" "$id" "$@"; }
 
 case "$cmd" in
   setup)
+    project=$("$aws" ec2 describe-instances --instance-ids "$id" --region "$region" \
+      --query 'Reservations[0].Instances[0].Tags[?Key==`Project`].Value | [0]' --output text)
+    [[ "$project" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ && "$project" != None && "$region" =~ ^[a-z0-9-]+$ ]] || {
+      echo 'Could not read the GPU project and region.' >&2
+      exit 1
+    }
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     COPYFILE_DISABLE=1 tar -C scripts -czf "$tmp/bundle.tgz" --exclude __pycache__ gpu-model
@@ -39,9 +45,19 @@ case "$cmd" in
          [ \"\$(tr -d '\\n' <bundle.b64 | sha256sum | cut -d' ' -f1)\" = $sum ] || { echo 'upload corrupted' >&2; exit 1; }
          base64 -d bundle.b64 >bundle.tgz && rm -rf src.new && mkdir src.new && tar -xzf bundle.tgz -C src.new --no-same-owner
          rm -rf /opt/gpu-model/src && mv src.new/gpu-model /opt/gpu-model/src && cd / && rm -rf /opt/gpu-model/upload
+         install -d -m 0755 /etc/gpu-model
+         printf '%s\n' '{\"region\":\"$region\",\"parameter\":\"/$project/gpu-model/runtime-cap\"}' >/etc/gpu-model/runtime-settings.json
          systemctl reset-failed gpu-model-setup 2>/dev/null || true
          systemd-run --unit gpu-model-setup --description 'GPU model setup' /opt/gpu-model/src/setup.sh
          echo 'Setup started (downloads ~18 GB of weights). Check: push.sh $id status'"
+    local_cap=$(run 'cd /opt/gpu-model/src && python3 -c "import gpu_settings as g; from pathlib import Path; p=g.ETC / \"settings.local.env\"; s=g.load((p,)); print(s.get(\"DAILY_CAP_HOURS\", \"default\"))"')
+    local_cap=$(printf '%s' "$local_cap" | tr -d '[:space:]')
+    if [[ "$local_cap" != default && ! "$local_cap" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      echo 'GPU runtime override must be a non-negative number.' >&2
+      exit 1
+    fi
+    "$aws" ssm put-parameter --name "/$project/gpu-model/runtime-default" --type String \
+      --value "$local_cap" --overwrite --region "$region" >/dev/null
     ;;
   status)
     run 'for u in gpu-model-setup gpu-model-benchmark gpu-model-vllm nginx gpu-model-idle.timer; do

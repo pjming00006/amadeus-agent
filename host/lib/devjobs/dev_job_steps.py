@@ -8,7 +8,7 @@ review, ends the job "needs attention", never "ready to merge".
 """
 
 from chat.telegram_format import shorten
-from devjobs.dev_job_cards import MAX_ROUNDS, followups_line
+from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_decision import ACCEPTED
 from devjobs.dev_job_pr import blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
@@ -144,7 +144,8 @@ class JobSteps:
         job, branch, base_ref, dev_dir, gh = self.job, self.branch, self.base_ref, self.dev_dir, self.gh
         cont = job.get("continues")
         verdict = None
-        for rnd in range(first, MAX_ROUNDS + 1):
+        rounds = review_rounds(job)
+        for rnd in range(first, rounds + 1):
             if paused and rnd == first:
                 result, since = paused
                 verdict = "changes"  # a job pauses only after findings; never the saved file's word (load_pause)
@@ -155,13 +156,13 @@ class JobSteps:
                 sync = self.ensure_synced(rnd)
                 self.review_checkout()
                 if rnd == 1 and cont:
-                    ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, MAX_ROUNDS)
+                    ask = continued_review_prompt(job, branch, self.pr_number, summary, last_comment, rounds)
                 elif rnd == 1:
-                    ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
+                    ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {rounds}.\n\n"
                            f"PR description by the dev agent:\n{summary}")
                 else:
                     previous = job["review_commit"]
-                    ask = (f"Review round {rnd} of {MAX_ROUNDS}. Check the previous fixes and code changed "
+                    ask = (f"Review round {rnd} of {rounds}. Check the previous fixes and code changed "
                            f"since commit `{previous}` in the diff pieces.")
                     if self.first_review_commit and self.first_review_commit != previous:
                         ask += f" Round 1 reviewed commit `{self.first_review_commit}`."
@@ -177,8 +178,8 @@ class JobSteps:
                 if verdict == "approve":
                     self.tell(f"review {rnd} approved", emoji="✅")
                     break
-                if rnd == MAX_ROUNDS:
-                    self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
+                if rnd == rounds:
+                    self.tell(f"review {rnd} has findings", f"Stopping after {rounds} rounds.", emoji="⚠️")
                     break
                 # The owner decides scope vs completeness (lib/devjobs/dev_job_decision.py).
                 choice = self.await_decision(rnd, result) if self.needs_decision(rnd) else "continue"

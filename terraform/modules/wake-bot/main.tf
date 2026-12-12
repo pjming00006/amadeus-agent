@@ -56,20 +56,22 @@ resource "aws_lambda_function" "bot" {
 
   environment {
     variables = {
-      INSTANCE_ID       = var.instance_id
-      SECRETS_PREFIX    = "/${var.name}/secrets"
-      ALLOWED_USER_IDS  = join(",", var.telegram_user_ids)
-      OPEN_URL          = var.open_url
-      HOST_LABEL        = var.host_label
-      IDLE_STOP_MINUTES = tostring(var.idle_stop_minutes)
-      CHAT_QUEUE_URL    = aws_sqs_queue.chat.url
-      TASK_GROUP        = aws_scheduler_schedule_group.tasks.name
-      SCHEDULER_ROLE    = aws_iam_role.scheduler.arn
-      TIMEZONE          = var.timezone
-      MAX_TASKS         = tostring(var.max_tasks)
-      DEPLOY_PROJECT    = try(var.deploy.project, "")
-      DEPLOY_PARAMETERS = try(var.deploy.parameter_prefix, "")
-      DEPLOY_REPO       = try(var.deploy.github_repo, "")
+      INSTANCE_ID             = var.instance_id
+      SECRETS_PREFIX          = "/${var.name}/secrets"
+      ALLOWED_USER_IDS        = join(",", var.telegram_user_ids)
+      OPEN_URL                = var.open_url
+      HOST_LABEL              = var.host_label
+      IDLE_STOP_MINUTES       = tostring(var.idle_stop_minutes)
+      CHAT_QUEUE_URL          = aws_sqs_queue.chat.url
+      TASK_GROUP              = aws_scheduler_schedule_group.tasks.name
+      SCHEDULER_ROLE          = aws_iam_role.scheduler.arn
+      TIMEZONE                = var.timezone
+      MAX_TASKS               = tostring(var.max_tasks)
+      SETTINGS_COUNT_DOCUMENT = aws_ssm_document.settings_count.name
+      HOSTED_BUDGET_DEFAULTS  = jsonencode(var.hosted_budget_defaults)
+      DEPLOY_PROJECT          = try(var.deploy.project, "")
+      DEPLOY_PARAMETERS       = try(var.deploy.parameter_prefix, "")
+      DEPLOY_REPO             = try(var.deploy.github_repo, "")
       # Read by the Lambda itself (iam.tf) to look up main for the /deploy buttons.
       GITHUB_TOKEN_PARAMETER = try(var.deploy.github_token_parameter, "")
       # Whose provider.sh restarts the agent, for the overview's restart forecast (src/restarts.py).
@@ -82,7 +84,10 @@ resource "aws_lambda_function" "bot" {
       # Repos whose GitHub webhook may queue a PR conflict rescan (src/github_webhook.py).
       GITHUB_WEBHOOK_REPOS = join(",", var.github_webhook_repos)
       # The GPU model box (modules/gpu-model), started/stopped only on ra-gpu's root-signed request (src/gpu.py).
-      GPU_INSTANCE_ID = var.gpu_instance_id == null ? "" : var.gpu_instance_id
+      GPU_INSTANCE_ID               = var.gpu_instance_id == null ? "" : var.gpu_instance_id
+      GPU_RUNTIME_DEFAULT_PARAMETER = var.gpu_instance_id == null ? "" : "${var.host_parameter_prefix}/gpu-model/runtime-default"
+      GPU_RUNTIME_PARAMETER         = var.gpu_instance_id == null ? "" : "${var.host_parameter_prefix}/gpu-model/runtime-cap"
+      GPU_RUNTIME_DEFAULT           = tostring(var.gpu_runtime_default)
     }
   }
 

@@ -39,6 +39,7 @@ import threading
 
 import host_config  # same directory
 import task_schedule  # same directory
+from ra_common import user_settings
 from tracing import tracing
 
 STATE_DIR = pathlib.Path.home() / ".local/state/remote-agent"
@@ -54,7 +55,7 @@ REASON_CHARS = 160
 SUBJECT_CHARS = 150
 CHAT_GONE = "its chat isn't reachable"  # Run.chat_gone's reason (the run itself went fine)
 RUN_ASYNC = True  # tests set False: failed() then sends before it returns
-LOCK = threading.Lock()  # state files: one alert thread at a time (the worker runs one task at a time anyway)
+LOCK = threading.RLock()  # state files: one alert thread at a time (the worker runs one task at a time anyway)
 log = host_config.log
 
 
@@ -128,6 +129,10 @@ def remember(tasks, now=None, path=None):
 
 # --- Email -------------------------------------------------------------------------------------
 
+class EmailQuotaReached(RuntimeError):
+    """The outgoing mail tool refused before sending."""
+
+
 def send_email(subject, body, runner=subprocess.run, *, trace_id=None, html=False):
     """Send one email to the owner through ra-email. Raises when it fails."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -145,6 +150,9 @@ def send_email(subject, body, runner=subprocess.run, *, trace_id=None, html=Fals
             command.append("--html")
         p = runner(command, capture_output=True, text=True, timeout=120, env=env)
         if p.returncode != 0:
+            refusal = "ra-email: refused: rate limit: "
+            if p.returncode == 3 and p.stderr.startswith(refusal):
+                raise EmailQuotaReached(one_line(p.stderr[len(refusal):], 300))
             raise RuntimeError(f"ra-email exit {p.returncode}: {one_line(p.stderr, 300)}")
     finally:
         os.unlink(name)
@@ -155,14 +163,16 @@ def subject_line(tag, text):
     return one_line(f"[{tag}] {' '.join(str(text).split())}", SUBJECT_CHARS)
 
 
-def allow(state, task_id, now):
+def allow(state, task_id, now, limit=MAX_PER_DAY):
     """None when a failure email may go out now, else why not (rate limits)."""
     sent = [(parse_ts(s.get("ts")), s.get("task_id")) for s in state.get("sent") or []]
     day = [t for t, _ in sent if t and now - t < datetime.timedelta(days=1)]
     if any(t and i == task_id and now - t < PER_TASK for t, i in sent):
         return f"already emailed about {task_id} in the last hour"
-    if len(day) >= MAX_PER_DAY:
-        return f"{MAX_PER_DAY} failure emails in the last 24 h"
+    if len(day) >= limit:
+        reset = user_settings.rolling_reset([t.timestamp() for t in day], limit)
+        shown = user_settings.local_reset(reset, host_config.zone(host_config.owner_tz_name()))
+        return f"Failure email limit is {limit} per rolling 24 h." + (f" Next slot after {shown}." if shown else "")
     return None
 
 
@@ -187,8 +197,9 @@ class Run:
     """A scheduled task / follow-up run in the bridge (run_task). account and fallback are filled in
     as the run goes; failed() sends the email (or records why not)."""
 
-    def __init__(self, task, kind, agent, account, tz_name, queued_ms=None, sender=None, lister=None, owner=None):
+    def __init__(self, task, kind, agent, account, tz_name, queued_ms=None, sender=None, lister=None, owner=None, notices=None):
         self.task, self.kind, self.agent, self.account = task or {}, kind, agent, account
+        self.notices = notices
         self.owner = owner  # the owner's private chat: where messages go when the task's chat is gone
         self.tz = host_config.zone(tz_name)
         self.tz_name = tz_name
@@ -253,16 +264,42 @@ class Run:
     def _alert(self, fields):
         try:
             now = now_utc()
-            why = allow(load(ALERTS), self.task_id, now)
+            limit = host_config.operational_limit("task_failure_emails", 0)
+            with LOCK:
+                why = allow(load(ALERTS), self.task_id, now, limit)
+                record(fields, "suppressed" if why else True, now)
             if why:
                 log(f"task {self.task_id} failed; email suppressed: {why}")
-                return record(fields, "suppressed", now)
-            record(fields, True, now)  # counted before sending: a hanging ra-email can't cause a burst
+                if why.startswith("Failure email limit"):
+                    self.limit_notice(why, now, fields["trace_id"])
+                return
             subject, body = self.email(fields)
-            self.sender(subject, body, trace_id=fields["trace_id"])
+            try:
+                self.sender(subject, body, trace_id=fields["trace_id"])
+            except EmailQuotaReached as exc:
+                self.limit_notice(f"Outgoing email limit reached. {exc}", now, fields["trace_id"])
+                return
             log(f"task {self.task_id} failed; emailed the owner")
         except Exception as e:  # noqa: BLE001 (the email must never break the bridge)
             log(f"task {self.task_id} failure email failed: {e!r}")
+
+    def limit_notice(self, reason, now, trace_id):
+        if not self.notices:
+            return
+        from chat import owner_notice
+        from chat.telegram_format import notice
+
+        with LOCK:
+            state = load(ALERTS)
+            last = parse_ts(state.get("limit_notice"))
+            if last and now - last < datetime.timedelta(days=1):
+                return
+            state["limit_notice"] = stamp(now)
+            host_config.write_json(ALERTS, state, indent=1)
+        sent = self.notices.send_text(owner_notice.Private(None),
+                                      notice("⏳ Task emails paused", ("Reason", reason)), trace_id=trace_id)
+        tracing.write_action("bridge", "task.failure_email_notice", "ok" if sent.ids else "error",
+                             None if sent.ids else "send_failed", trace_id)
 
     def info(self):
         """The task's schedule info: `agent-tasks list` (also refreshes the registry), else the registry."""

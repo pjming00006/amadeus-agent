@@ -18,18 +18,18 @@ that can't be reached is Failed (exit 1).
 The tools pass in their own paths (tests point them elsewhere); nothing here reads one from the environment.
 """
 
-import datetime
 import fcntl
 import hashlib
 import json
 import os
 import pwd
+import time
 import re
 import unicodedata
 
-from ra_common import Failed, Refused, files, signed
+from ra_common import Failed, Refused, files, signed, user_settings
 
-APPROVAL_TTL = 3600  # the Lambda's signature is valid this long (email_approval.APPROVAL_TTL)
+APPROVAL_TTL = user_settings.APPROVAL_HOUR  # the Lambda's signature is valid this long (email_approval.APPROVAL_TTL)
 REQUEST_ID = re.compile(r"[0-9a-f]{12}")
 REQUEST_HASH = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
@@ -66,10 +66,51 @@ def take_slot(p, parent, now, limit, what, window=86400, per="24 hours"):
         times = []
     times = [t for t in times if isinstance(t, (int, float)) and now - t < window] if isinstance(times, list) else []
     if len(times) >= limit:
-        free = datetime.datetime.fromtimestamp(min(times) + window).astimezone()
-        free = free.strftime("%H:%M:%S" if window < 86400 else "%Y-%m-%d %H:%M")
-        raise RateLimited(f"rate limit: {limit} {what} per {per} already; next one possible after {free}")
+        raise RateLimited(f"rate limit: {limit} {what} per {per} already." + rolling_detail(times, limit, window))
     files.write_private(p, json.dumps(times + [now]))
+
+
+def quota_admission(scope, env_file, secrets_dir):
+    """Call under the existing tool lock before storing a new proposal."""
+    from ra_common import trace, user_settings
+
+    key = load_approval_key(os.path.join(secrets_dir, "approval.key"), secrets_dir)
+    request = {"key": scope, "issued": int(time.time()), "trace_id": trace.current_trace_id()}
+    request["sig"] = signed.mac(key, user_settings.ADMISSION_DOMAIN, signed.canonical(request))
+    out = invoke_bot({"settings_admission": request}, env_file)
+    try:
+        pending, daily = out["limits"]
+        return (user_settings.validate(f"{scope}_pending", pending),
+                user_settings.validate(f"{scope}_proposals", daily))
+    except (ValueError, KeyError, TypeError):
+        raise Failed("Approval quotas are unavailable. Try again.") from None
+
+
+def quota_values(env_file, *keys):
+    """Load related rolling limits from one settings generation."""
+    from ra_common import user_settings
+
+    try:
+        store = user_settings.host_store(*aws(env_file))
+        state, _ = store.read()
+        return tuple(store.effective(key, state)[0] for key in keys)
+    except Exception:  # noqa: BLE001 (including SDK and local configuration failures)
+        raise Failed("Operational limits are unavailable. Try again.") from None
+
+
+def rolling_detail(times, limit, window=86400):
+    from ra_common import owner_tz, user_settings
+
+    if limit == 0:
+        return " The quota is disabled."
+    reset = user_settings.rolling_reset(times, limit, window)
+    return f" Next slot after {user_settings.local_reset(reset, owner_tz.zone())}." if reset is not None else ""
+
+
+def check_pending(waiting, limit, label):
+    if len(waiting) >= limit:
+        detail = rolling_detail([record["expires"] for record in waiting], limit, 0)
+        raise RateLimited(f"{label} limit is {limit} waiting at once." + detail)
 
 
 def request_hash(meta):

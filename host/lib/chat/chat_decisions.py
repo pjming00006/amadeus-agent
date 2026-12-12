@@ -66,7 +66,8 @@ from datetime import datetime, timezone
 
 import named_profiles
 from chat import chat_delivery, chat_elsewhere, chat_selection
-from chat import chat_reactions
+from chat import chat_reactions, owner_notice
+from chat.telegram_format import notice
 from chat import conversations
 import host_config  # same directory
 import idle_stop  # same directory
@@ -76,7 +77,7 @@ from chat import unattended_turn
 _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent.parent / "rootlib")
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
-from ra_common import activity, activity_event  # noqa: E402
+from ra_common import activity, activity_event, user_settings  # noqa: E402
 
 DONE = pathlib.Path.home() / ".local/state/remote-agent/decisions.json"
 PROMPT = pathlib.Path(__file__).resolve().parent.parent / "prompts/decision-wake.md"
@@ -570,8 +571,20 @@ def queue_wake(bridge, st, where, key, now):
     """One turn in the conversation, within the limits (else its line just waits). -> queued?"""
     chat_key, conv = where
     recent = [w for w in st["wakes"] if now - w[0] < 86400]
-    if len(recent) >= WAKE_PER_DAY or any(w[1] == conv and now - w[0] < WAKE_GAP for w in recent):
+    limit = host_config.operational_limit("decision_wakes", 0)
+    gap = max((when + WAKE_GAP for when, cid in recent if cid == conv and now - when < WAKE_GAP), default=None)
+    if len(recent) >= limit or gap:
         log(f"decisions: {key}: wake limit reached, the line waits for conversation {conv}'s next turn")
+        trace_id = st["reqs"].get(key, {}).get("origin_trace_id")
+        tracing.write_action("bridge", "decision.wake", "refused", "limit_reached", trace_id)
+        if now - st.get("wake_notice_at", 0) >= 86400:
+            day_reset = user_settings.rolling_reset([w[0] for w in recent], limit)
+            reset = max((t for t in (day_reset, gap) if t is not None), default=None) if limit else None
+            text = notice("⏳ Decision wake paused", ("Limit", f"{limit} per rolling 24 h and one per conversation every 10 min"),
+                          ("Resets", user_settings.local_reset(reset, host_config.zone(bridge.tb.timezone_name()))),
+                          "The decision will be included in the conversation’s next turn.")
+            if bridge.notices.send_text(owner_notice.Private(bridge.owner), text, trace_id=trace_id).ids:
+                st["wake_notice_at"] = now
         return False
     asked = str(st["reqs"][key].get("chat") or "")
     fallback = (chat_delivery.Fallback(asked, "check_failed")

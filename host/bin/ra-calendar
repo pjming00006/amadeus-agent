@@ -134,7 +134,7 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import Failed, Refused  # noqa: E402
+from ra_common import Failed, Refused, user_settings  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, google, history, owner_tz, signed  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
@@ -160,7 +160,7 @@ MAX_WINDOW_DAYS = 400                 # agenda/find window
 MAX_FREE_DAYS = 31                    # free window
 MAX_PENDING = 10                      # requests waiting at once
 MAX_PROPOSALS_PER_DAY = 30            # requests per rolling 24 h (each one is a Telegram message)
-REQUEST_TTL = 24 * 3600               # a request not approved by then is dropped
+REQUEST_TTL = user_settings.APPROVAL_DAY               # a request not approved by then is dropped
 USED_KEEP = 7 * 86400                 # how long used requests' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900                  # Telegram message size, in UTF-16 code units
 MAX_TITLE, MAX_LOCATION, MAX_DESCRIPTION = 200, 300, 2000
@@ -924,10 +924,9 @@ def propose(cfg, action, cid, body=None, event=None):
     now = int(time.time())
     with lock():
         housekeeping(now)
-        if len(pending_requests()) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} calendar requests are already waiting for the owner; discard some first "
-                          "(sudo ra-calendar --list-pending, --discard ID)")
-        approval.take_slot(path("calendar-proposed.json"), SECRETS_DIR, now, MAX_PROPOSALS_PER_DAY,
+        pending_limit, proposal_limit = approval.quota_admission("calendar", ENV_FILE, SECRETS_DIR)
+        approval.check_pending(pending_requests(), pending_limit, "Calendar request")
+        approval.take_slot(path("calendar-proposed.json"), SECRETS_DIR, now, proposal_limit,
                            "calendar requests")
         d = ensure_dir(pending_dir())
         while True:
