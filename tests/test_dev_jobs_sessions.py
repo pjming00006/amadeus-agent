@@ -24,7 +24,7 @@ import support  # (sys.path, env scrub)
 support.stub_boto3()
 import cli_guard  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
-from devjobs import dev_job_review, dev_job_sync, dev_job_routing  # noqa: E402
+from devjobs import dev_job_review, dev_job_sync, dev_job_routing, dev_job_steps  # noqa: E402
 from ra_common import agent_profiles  # noqa: E402
 
 ROOT = support.ROOT
@@ -384,7 +384,7 @@ class FixRoundSessionTest(JobHarness):
         with mock.patch.object(dev_jobs, "git", lambda cwd, *a, check=True: "x" * 10000):
             ask = runner.fix_prompt(2, self.tmp, "origin/main", "b", "S", {"summary": "s", "findings": []})
         self.assertIn("(cut; run the command for the rest)", ask)
-        self.assertLess(len(ask), 2 * dev_jobs.FIX_CONTEXT_CHARS + 3000)
+        self.assertLess(len(ask), 2 * dev_job_steps.FIX_CONTEXT_CHARS + 3000)
         self.assertIn("fix round 2 of at most 2", ask)
 
 
