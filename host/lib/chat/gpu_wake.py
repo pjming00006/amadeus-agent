@@ -1,7 +1,7 @@
 """Wake the GPU model box before a turn whose agent needs it (docs/architecture/gpu-model.md "Wake and stop").
 
 The contract for a provider that runs on the self-hosted model (providers/local, while its alias is self-hosted):
-  - its provider_features prints the word FEATURE ("local-model") next to the others (lib/chat/telegram_files.py
+  - its provider_features prints the word FEATURE ("local-model") next to the others (lib/chat/chat_files.py
     ignores words it doesn't show in /agent);
   - before every bridge turn of that agent (chat, scheduled task, follow-up, mail turn, job investigation: all go
     through turn_core.run_agent), ensure_ready() checks the box with `sudo -n ra-gpu status --json`. When
@@ -27,7 +27,7 @@ import time
 from functools import partial
 
 from chat import owner_notice
-from chat import telegram_files
+from chat import chat_files
 from chat.telegram_format import notice
 from tracing import tracing
 
@@ -45,7 +45,7 @@ def unavailable(why):
 
 def needs_gpu(ra_root, agent, model=None):
     """The agent's provider_features names FEATURE (for the turn's model, RA_MODEL)."""
-    return FEATURE in telegram_files.provider_features(ra_root, agent, known=(FEATURE,), model=model)
+    return FEATURE in chat_files.provider_features(ra_root, agent, known=(FEATURE,), model=model)
 
 
 def ra_gpu(args, trace_id, timeout, run=subprocess.run):

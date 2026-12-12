@@ -34,8 +34,8 @@ only between matching logins. The switch notice names the profile to return to w
 Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) and new repos the owner
 approved (ra-repo) go to lib/chat/email_relay.py.
 
-Files ("file": photo/document metadata): lib/chat/telegram_files.py; an album's photos (same "media_group_id") run
-as one turn: lib/chat/chat_album.py. Replies/quotes ("reply_to"): lib/chat/telegram_reply.py.
+Files ("file": photo/document metadata): lib/chat/chat_files.py; an album's photos (same "media_group_id") run
+as one turn: lib/chat/chat_album.py. Replies/quotes ("reply_to"): lib/chat/chat_quotes.py.
 
 Conversations (lib/chat/conversations.py): a chat keeps every conversation, the current one inline. Replying to
 a message of another conversation (agent replies, task results, the owner's own messages are indexed by
@@ -98,13 +98,13 @@ import host_config  # same directory
 import job_routes
 from devjobs import job_failures
 from chat import mail_turns
-from chat import telegram_files, telegram_reply
+from chat import chat_files, chat_quotes
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import owner_notice, task_execution, unattended_turn
 from chat.telegram_format import BUTTON, continue_button, notice
 from chat.bridge_controls import COMMANDS, command_name  # noqa: F401
-from chat.telegram_reply import send_turn_reply
+from chat.chat_quotes import send_turn_reply
 from chat.text_turn import InboundText
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -163,21 +163,21 @@ def timezone_name():
 
 
 def now_text(tz_name=None):
-    return telegram_files.local_now(tz_name or timezone_name()).strftime("%A %Y-%m-%d %H:%M")
+    return chat_files.local_now(tz_name or timezone_name()).strftime("%A %Y-%m-%d %H:%M")
 
 
 NOTICES = None  # the bridge's notice sender (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
 
 
 def agent_features(agent, model=None, *, timeout=10):  # optional provider_features, as a set; model: the conversation's
-    return telegram_files.provider_features(RA_ROOT, agent, model=chat_selection.model_env(agent, model), timeout=timeout)
+    return chat_files.provider_features(RA_ROOT, agent, model=chat_selection.model_env(agent, model), timeout=timeout)
 
 
 def instructions(agent=None):
     """lib/prompts/agent-tasks.md filled in, plus lib/prompts/agent-memory.md (+ MEMORY.md) for agents without native
     memory; the shorter lean files for an agent with that profile (lib/prompt_profile.py)."""
     tz_name = timezone_name()
-    text = prompt_profile.instructions(agent, tz_name, now_text(tz_name), telegram_files.FILES_DIR)
+    text = prompt_profile.instructions(agent, tz_name, now_text(tz_name), chat_files.FILES_DIR)
     return agent_memory.with_memory(agent, text) if agent else text
 
 
@@ -321,7 +321,7 @@ def handle(channel, allowed, state, msg, turn=None):
     inbound = None
     if text and not (msg.get("command") or msg.get("here") or text.startswith("/")
                      or msg.get("file") or msg.get("files") or msg.get("media_group_id")):
-        inbound = telegram_reply.inbound_text(msg, RA_NAME, channel.platform)
+        inbound = chat_quotes.inbound_text(msg, RA_NAME, channel.platform)
         key, text = inbound.destination.chat_id, inbound.text
     trace_id = (inbound.trace_id if inbound else tracing.valid_trace_id(msg.get("trace_id"))) or tracing.new_trace_id()
     route_state = load_route_state(trace_id)
@@ -349,23 +349,23 @@ def handle(channel, allowed, state, msg, turn=None):
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
             return "refused", "stopping" if turn.aborted and turn.abort_reason == "stopping" else "superseded"
-        sw, note = telegram_reply.route_reply(tb, state, key, msg, turn, agents,
-                                              preserve_route=preserve_route, inbound=inbound)
+        sw, note = chat_quotes.route_reply(tb, state, key, msg, turn, agents,
+                                           preserve_route=preserve_route, inbound=inbound)
         agent, session, account = current_selection(state, key, preserve_route=preserve_route)
     if note:  # the switch notice goes out before anything runs
         channel.send_text(owner_notice.Origin(chat_id), note[0], reply_to=msg.get("message_id"), buttons=note[1])
     images, saved_files = [], []
     if files:
-        now = telegram_files.local_now(timezone_name())
-        saved_files = [(str(path), item) for path, item in telegram_files.save_many(channel, msg, files, now)]
-        images = [path for path, item in saved_files if telegram_files.is_image(item)]
+        now = chat_files.local_now(timezone_name())
+        saved_files = [(str(path), item) for path, item in chat_files.save_many(channel, msg, files, now)]
+        images = [path for path, item in saved_files if chat_files.is_image(item)]
         if not saved_files:
             return sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, None, None, (), None)
     message = text  # Context-free text. Ordered attachments are added after preflight.
     if saved_files:
         brief = None
     else:
-        text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
+        text, brief = chat_quotes.prompt_and_brief(message, msg.get("reply_to"), agents)
     back = sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, text, brief, images, None, message,
                                preserve_route=preserve_route, saved_files=saved_files)
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
@@ -446,15 +446,15 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
 
         selector = selectors.get(profile_id, profile_id)
         if saved_files:
-            message, images, needs = telegram_files.prepare_saved(
+            message, images, needs = chat_files.prepare_saved(
                 channel, msg, saved_files, message, selector, targets, features_of, check_features=not unavailable)
             if message is None:
                 job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
                 return "refused", "unsupported_attachment"
-            text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
+            text, brief = chat_quotes.prompt_and_brief(message, msg.get("reply_to"), agents)
         elif need not in features_of(selector):
             job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
-            telegram_files.send_unsupported(channel, msg, selector, need, saved_paths, targets, features_of)
+            chat_files.send_unsupported(channel, msg, selector, need, saved_paths, targets, features_of)
             return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, timezone_name(), save_state)  # + the owner's reactions

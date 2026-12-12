@@ -748,7 +748,7 @@ class BridgeFallbackTest(unittest.TestCase):
                                           ready or agent != "deepseek") as login, \
                         mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None:
                                           {"documents", "images"} if agent == "codex" else {"documents"}), \
-                        mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                        mock.patch.object(tb.chat_files, "FILES_DIR", saved_dir), \
                         mock.patch.object(tb.job_routes, "record") as record, \
                         mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run:
                     self.say("read this", file=photo)
@@ -792,7 +792,7 @@ class BridgeFallbackTest(unittest.TestCase):
                                               ready or agent != "deepseek"), \
                             mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None:
                                               next(fallback_features) if agent == "codex" else {"documents"}), \
-                            mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                            mock.patch.object(tb.chat_files, "FILES_DIR", saved_dir), \
                             mock.patch.object(tb.job_routes, "record") as record, \
                             mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run:
                         self.say("read this", files=files)
@@ -835,7 +835,7 @@ class BridgeFallbackTest(unittest.TestCase):
         saved_dir = pathlib.Path(self.tmp.name) / "legacy-album"
         features = {"claude": {"documents", "images"}, "codex": {"documents"}}
         with mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None: features[agent]), \
-                mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                mock.patch.object(tb.chat_files, "FILES_DIR", saved_dir), \
                 mock.patch.object(tb, "run_agent", return_value=("parked-session", "usage limit",
                                                                  {"resets": None})) as run:
             self.say("read this", files=[self.PDF, self.JPEG],
