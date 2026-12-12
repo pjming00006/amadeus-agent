@@ -44,9 +44,10 @@ ea = h = None
 
 def lambda_modules():
     """Imported lazily, as test_ra_drive does: the wake-bot tests install their own fake boto3 first."""
-    global ea, h
+    global ea, h, telegram_bot
     import email_approval
     import handler
+    import telegram_bot
     ea, h = email_approval, handler
 
 KEY = "cd" * 32
@@ -1545,7 +1546,7 @@ class LambdaTest(unittest.TestCase):
             def get_parameter(self, Name, WithDecryption=False):
                 return {"Parameter": {"Value": KEY if Name.endswith(ea.KEY_NAME) else "s"}}
 
-        for mod, k, v in [(h, "telegram_api", self.api), (h, "ssm", SSM()),
+        for mod, k, v in [(telegram_bot, "telegram_api", self.api), (h, "ssm", SSM()),
                           (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
                           (h, "wake_for_bridge", lambda origin=None: None), (h, "CHAT_QUEUE_URL", "q"),
                           (h, "ALLOWED_USER_IDS", {OWNER_TG})]:
@@ -1570,7 +1571,7 @@ class LambdaTest(unittest.TestCase):
             if markup:
                 msg["reply_markup"] = markup
             cq = {"id": "q1", "from": {"id": 42}, "data": data, "message": msg}
-            h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
+            telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
             self.assertEqual(self.tg[-1][1]["text"], "This message can't approve an app request.")
         self.assertEqual(self.queued, [])
 
@@ -1579,7 +1580,7 @@ class LambdaTest(unittest.TestCase):
               "message": {"message_id": 5, "chat": {"id": 42}, "text": "the preview",
                           "reply_markup": support.approval_markup(f"app:a:{'a' * 12}:{'b' * 32}")}}
         h._secrets["telegram-webhook-secret"] = "s"
-        h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
+        telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
         body, = self.queued
         tok = body["app_approval"]
         self.assertEqual((tok["a"], tok["p"]), ("approve", ra.approval.preview_sha("the preview")))

@@ -32,12 +32,14 @@ from test_chat_fallback import HAVE_SHELL, provider_call  # noqa: E402
 USER = "42"
 WHEN = datetime(2026, 11, 26, 10, 15, 30)
 h = None
+telegram_bot = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3.
-    global h
+    global h, telegram_bot
     import handler
+    import telegram_bot
     h = handler
 
 
@@ -61,7 +63,7 @@ class LambdaFileTest(unittest.TestCase):
 
     def send(self, user=42, **fields):
         msg = {"message_id": 5, "date": 1, "chat": {"id": 7}, "from": {"id": user}, **fields}
-        r = h.handle_telegram({"body": json.dumps({"message": msg})}, {"x-telegram-bot-api-secret-token": "s3cret"})
+        r = telegram_bot.handle_telegram({"body": json.dumps({"message": msg})}, {"x-telegram-bot-api-secret-token": "s3cret"})
         return json.loads(r["body"]).get("text") if r["body"].startswith("{") else None
 
     def test_photo_takes_the_largest_size_and_queues_metadata_only(self):

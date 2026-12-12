@@ -164,11 +164,12 @@ class TelegramTest(BridgeBase):
 
     def tap(self, card, *, user=42):
         import handler
+        import telegram_bot
 
         tap = {"id": "a", "from": {"id": user}, "message": msg(card["text"], [card["buttons"]]), "data": TAP}
         with mock.patch.object(handler, "queue_for_bridge", return_value=None) as queue, \
-                mock.patch.object(handler, "answer_callback"), mock.patch.object(handler, "observe_group"):
-            handler.handle_callback_query(tap, {})
+                mock.patch.object(telegram_bot, "answer_callback"), mock.patch.object(handler, "observe_group"):
+            telegram_bot.handle_callback_query(tap, {})
         if not queue.called:
             return None
         body = queue.call_args.args[0]

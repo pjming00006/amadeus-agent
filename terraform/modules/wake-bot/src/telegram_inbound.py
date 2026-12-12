@@ -5,7 +5,7 @@ types, and the bot download limit. It only reads the update: who is allowed and 
 
 Updates that give no event: voice, video, stickers, edits and other messages without text, photo or document; an
 anonymous reaction or one in a channel or in a private chat that isn't the reactor's own; the bot's membership
-outside groups; a migration message without two group ids. Button taps (callback_query) go to handler.py.
+outside groups; a migration message without two group ids. Button taps (callback_query) go to telegram_bot.py.
 """
 
 import inbound

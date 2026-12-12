@@ -512,7 +512,8 @@ class QuotaCacheTest(unittest.TestCase):
 class WebhookGroupCardTest(unittest.TestCase):
     def setUp(self):
         import handler
-        self.h = handler
+        import telegram_bot
+        self.h, self.tb = handler, telegram_bot
         self.queue = []
         self.activity = []
         for target, field, value in (
@@ -521,7 +522,7 @@ class WebhookGroupCardTest(unittest.TestCase):
             (handler, "ALLOWED_USER_IDS", {OWNER, "99"}),
             (handler, "allowed_user_ids", lambda: [OWNER, "99"]),
             (handler, "send_to_bridge", self.queue.append),
-            (handler, "answer_callback", mock.Mock()),
+            (telegram_bot, "answer_callback", mock.Mock()),
             (handler, "instance", lambda: {"State": {"Name": "running"}}),
             (handler, "ec2", types.SimpleNamespace(start_instances=mock.Mock())),
             (handler.activity, "write", self.activity.append),
@@ -531,7 +532,7 @@ class WebhookGroupCardTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def webhook(self, update, headers=HOOK):
-        return self.h.handle_telegram({"body": json.dumps(update)}, headers)
+        return self.tb.handle_telegram({"body": json.dumps(update)}, headers)
 
     def member(self, old, new, actor=42, headers=HOOK):
         bot = {"id": 123, "is_bot": True}

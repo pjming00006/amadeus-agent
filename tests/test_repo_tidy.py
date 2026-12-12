@@ -31,16 +31,17 @@ BOT_API = re.compile(
     r"""getChat\w*|getMe|getFile|pinChatMessage|unpinChatMessage|deleteMessage|answerCallbackQuery)['"]"""
 )
 WAKE_BOT = ROOT / "terraform/modules/wake-bot/src"
-# Wake-bot files that may call the Bot API by method name: the webhook entry and the adapters for owner cards and for
-# chat lookups.
-WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "telegram_chats.py"}
+# Wake-bot files that may call the Bot API by method name: the Telegram adapters for the webhook entry (and its Bot API
+# client), for owner cards and for chat lookups. handler.py has no Telegram code at all
+# (test_wake_bot_handler_has_no_telegram_code).
+WAKE_BOT_TELEGRAM = {"telegram_bot.py", "telegram_cards.py", "telegram_chats.py"}
+WAKE_BOT_HANDLER_TELEGRAM = ("api.telegram.org", "urllib", "callback_query", "webhook_call")
 # Task rules use the neutral chat port (chats.py), never the Bot API client or Telegram's group-migration fields.
 WAKE_BOT_CHAT_RULES = {"chats.py", "tasks.py"}
 CHAT_FIELDS = re.compile(r"telegram_(?:answer|api|send)\b|migrate_(?:to|from)_chat_id")
-# Command answers and notices go out through the send port (cards.py). handler.py keeps webhook_call: its append_result
-# (telegram_cards.append_result, for the bridge's own buttons) still uses it.
+# Command answers and notices go out through the send port (cards.py). telegram_bot.py defines webhook_call (its
+# append_result is telegram_cards.append_result's, for the bridge's own buttons).
 WAKE_BOT_SENDS = re.compile(r"\b(?:telegram_(?:reply|reply_parts|send)|webhook_call)\b")
-WAKE_BOT_SENDS_HANDLER = re.compile(r"\btelegram_(?:reply|reply_parts|send)\b")
 # Incoming events and their rules: Telegram's update fields and chat types stay in telegram_inbound.py. The queue
 # message's own fields (update_id, media_group_id, ...) may be written, never read from an update.
 WAKE_BOT_EVENT_RULES = {"inbound.py", "inbound_rules.py"}
@@ -55,7 +56,7 @@ WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "
                            "tasks.py", "telegram_settings.py"}
 CARD_FIELDS = re.compile(r"inline_keyboard|callback_data|reply_markup|\bentities\b")
 # The bridge's own buttons (chat, joblease, jobdecision, gcard, todo) are handled on the neutral cards.Tap: never the
-# platform's own tap (tap.raw), its update or card fields, or handler.py's Telegram calls.
+# platform's own tap (tap.raw), its update or card fields, the Telegram adapters or Telegram calls through handler.py.
 WAKE_BOT_TAP_HANDLERS = {"bridge_taps.py"}
 TAP_RAW = re.compile(r"\.raw\b")
 HANDLER_TELEGRAM_HELPERS = re.compile(
@@ -230,9 +231,9 @@ class RepoTidyTest(unittest.TestCase):
                     self.assertNotRegex(source, BOT_API, "use the ports: cards.py to send, chats.py for chat lookups")
                 if path.name in WAKE_BOT_CARD_PRODUCERS:
                     self.assertNotRegex(source, CARD_FIELDS, "card producers use cards.Card and cards.Tap")
-                if path.name != "telegram_cards.py":
-                    sends = WAKE_BOT_SENDS_HANDLER if path.name == "handler.py" else WAKE_BOT_SENDS
-                    self.assertNotRegex(code_only(source), sends, "answer commands and send notices through cards.py")
+                if path.name not in ("telegram_cards.py", "telegram_bot.py"):
+                    self.assertNotRegex(code_only(source), WAKE_BOT_SENDS,
+                                        "answer commands and send notices through cards.py")
                 if path.name in WAKE_BOT_CHAT_RULES:
                     self.assertNotRegex(code_only(source), CHAT_FIELDS, "ask about chats through chats.py")
                 if path.name in WAKE_BOT_TAP_HANDLERS:
@@ -242,11 +243,23 @@ class RepoTidyTest(unittest.TestCase):
                     self.assertNotRegex(code_only(source), UPDATE_FIELDS, "read updates in telegram_inbound.py")
         # The check itself works: the adapter, which must read these fields, trips it.
         self.assertRegex(code_only((WAKE_BOT / "telegram_inbound.py").read_text()), UPDATE_FIELDS)
-        for sends in (WAKE_BOT_SENDS, WAKE_BOT_SENDS_HANDLER):
-            self.assertRegex(code_only((WAKE_BOT / "telegram_cards.py").read_text()), sends)
+        self.assertRegex(code_only((WAKE_BOT / "telegram_cards.py").read_text()), WAKE_BOT_SENDS)
         self.assertTrue(WAKE_BOT_EVENT_RULES <= {path.name for path in WAKE_BOT.glob("*.py")})
         self.assertTrue(WAKE_BOT_TAP_HANDLERS <= {path.name for path in WAKE_BOT.glob("*.py")})
         self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
+
+    def test_wake_bot_handler_has_no_telegram_code(self):
+        # The entry module is platform-neutral: the Bot API client and the Telegram webhook are telegram_bot.py, so a
+        # second chat platform adds its own entry next to it.
+        handler = (WAKE_BOT / "handler.py").read_text()
+        for needle in WAKE_BOT_HANDLER_TELEGRAM:
+            with self.subTest(needle=needle):
+                self.assertNotIn(needle, handler, "Telegram code goes in telegram_bot.py")
+        self.assertNotRegex(code_only(handler), UPDATE_FIELDS, "read updates in telegram_inbound.py / telegram_bot.py")
+        # The check itself works: the adapter has each of them.
+        adapter = (WAKE_BOT / "telegram_bot.py").read_text()
+        for needle in WAKE_BOT_HANDLER_TELEGRAM:
+            self.assertIn(needle, adapter)
 
     def test_bridge_taps_guard_rejects_adapter_bypasses(self):
         for source, violation in (
