@@ -200,8 +200,10 @@ cards, and `/deploy` buttons. Command replies and plain notices (such as "Host i
   It reads the tapped message's entities and buttons. It re-checks the webhook secret against
   SSM. It runs the owner-only group check for approvals and posts the "moved to your private
   chat" notice. `telegram_bot.py` parses each tap once and hands the `Tap` to `handler.handle_tap`, which passes it
-  to its producer by kind (`CALLBACKS`) and records the activity. `handler.py` has no Telegram code: a second
-  platform adds its own entry next to `telegram_bot.py` and calls the same `handle_tap`. It may need to fill
+  to its producer by kind (`CALLBACKS`) and records the activity. `handler.py` has no Telegram transport or
+  update parsing, but the card port still picks `telegram_cards.py` (also for `cards.bridge_chat`), so a second
+  platform needs its own entry next to `telegram_bot.py`, which calls the same `handle_tap`, and an adapter choice
+  in `cards.py`. It may need to fill
   `Tap.posted_as_chat` (a card shown as sent by a chat, such as a group's anonymous admin), which keeps a group
   tap from being observed as the owner's.
   A reply is the webhook's response body, so it needs no extra request and no bot token. A long

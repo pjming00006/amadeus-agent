@@ -599,10 +599,11 @@ class CallbackTest(LambdaBase):
 
     def test_handle_telegram_routes_every_tap_through_the_table(self):
         src = (ROOT / "terraform/modules/wake-bot/src/telegram_bot.py").read_text()
-        body = src[src.index("def handle_callback_query("):src.index("def check_webhook_once(")]
-        self.assertIn("handle_callback_query(", body)
-        self.assertIn("h.handle_tap(", body)
-        self.assertNotIn("data.startswith(", body)
+        webhook = src[src.index("def handle_telegram("):src.index("def check_webhook_once(")]
+        self.assertIn("return handle_callback_query(", webhook)
+        adapter = src[src.index("def handle_callback_query("):src.index("def handle_telegram(")]
+        self.assertIn("return h.handle_tap(", adapter)
+        self.assertNotIn("startswith(", adapter)
         src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
         body = src[src.index("def handle_tap("):src.index("def queue_group_event(")]
         self.assertIn("CALLBACKS.get(tap.kind", body)
