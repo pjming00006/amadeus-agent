@@ -1,7 +1,8 @@
 """The turn core (lib/chat/turn_core.py) and the queue loop (lib/chat/chat_bridge.py) work without Telegram.
 
 A fresh process refuses to import any module whose name starts with "telegram" (except the shared helpers in
-test_repo_tidy.TELEGRAM_SHARED), imports both modules and runs one text turn on a made-up channel with non-numeric
+test_repo_tidy.TELEGRAM_SHARED, and the chat id rule that the chat_kind port loads for neutral code; nothing here
+imports that rule itself, test_repo_tidy checks), imports both modules and runs one text turn on a made-up channel with non-numeric
 chat, user and message ids. No network, no real provider.
 """
 
@@ -11,7 +12,7 @@ import sys
 import unittest
 
 import support
-from test_repo_tidy import TELEGRAM_SHARED
+from test_repo_tidy import CHAT_ID_RULE_MODULE, TELEGRAM_SHARED
 
 SCRIPT = r'''
 import importlib.abc, json, pathlib, sys, tempfile, threading
@@ -106,7 +107,7 @@ print(json.dumps({"runs": runs, "log": channel.log, "msgs": sorted(saved["msgs"]
 
 class WithoutTelegramTest(unittest.TestCase):
     def test_core_and_loop_run_a_text_turn_without_telegram_modules(self):
-        done = subprocess.run([sys.executable, "-c", SCRIPT, json.dumps(sorted(TELEGRAM_SHARED))],
+        done = subprocess.run([sys.executable, "-c", SCRIPT, json.dumps(sorted(TELEGRAM_SHARED | {CHAT_ID_RULE_MODULE}))],
                               cwd=support.ROOT / "tests", capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr[-3000:])
         result = json.loads(done.stdout.strip().splitlines()[-1])

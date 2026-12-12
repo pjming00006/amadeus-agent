@@ -32,7 +32,7 @@ OFF = notice("📌 Conversation card off")
 
 def group_id(value):
     """A queued body's group id: an int (as the platform adapter queues it) that is a group's."""
-    return type(value) is int and chat_kind.is_group(value)
+    return chat_kind.is_group_int(value)
 
 
 def order(body):
