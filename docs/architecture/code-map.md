@@ -64,8 +64,9 @@ host/lib/named_profiles.py  root-approved profile catalog for routing, capabilit
 host/lib/chat/chat_selection.py  chat profile resolution, /new selection, legacy state mapping and /agent readiness
 host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
                             (getChat, cached); known() groups for `agent-tasks chats`
-host/lib/chat/chat_kind.py       group or private chat? the neutral port (is_group, is_private, group_id) host code asks;
-                            answers with the platform's id rule (Telegram's today)
+host/lib/chat/chat_kind.py       group or private chat? the neutral port host code asks (is_group, is_group_text,
+                            is_group_int, is_private, group_id, saved_group_id); answers with the platform's id rule
+                            (Telegram's today)
 host/lib/chat/telegram_chat_ids.py  Telegram's chat id rule for chat_kind: a group's id starts with "-", a private chat's
                             is all digits
 host/lib/chat/dev_chat.py        /devchat here|off: group for job notices, PR sync cards and failed-job turns.

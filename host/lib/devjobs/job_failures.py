@@ -251,8 +251,8 @@ def chat_of(bridge, job):
 def can_use_origin(notices, chat, owner, allowed, *, cached=True):
     """Apply the bridge's sender allowlist and check the owner's group membership."""
     return str(owner) in allowed and (chat == str(owner) or (
-        chat_kind.is_group(chat) and dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False,
-                                                  cached=cached) is True))
+        chat_kind.is_group_text(chat) and dev_chat.owner_in(notices.groups, chat, owner, follow_migration=False,
+                                                            cached=cached) is True))
 
 
 def tick(bridge, now=None):

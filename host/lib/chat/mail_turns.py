@@ -83,7 +83,7 @@ def group():
         value = str(json.loads(CHAT.read_text())["chat_id"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return value if re.fullmatch(r"-[0-9]+", value) else None
+    return chat_kind.saved_group_id(value)
 
 
 def private_group(notices: "TelegramNotices", chat, owner):
@@ -558,7 +558,7 @@ def resume(tb, notices, agents, msg, state, lock):
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(notices, owner, peer["fallback"], "not_run", what, trace["trace_id"])
     tracing.write_action("bridge", "peer.resume", "ok", None, trace_id=trace["trace_id"],
-                         rule=peer["name"], private=not chat_kind.is_group(chat_id))
+                         rule=peer["name"], private=not chat_kind.is_group_text(chat_id))
     if tb.no_update(reply):
         return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, notices, chat_id, f"{RESUME_LABEL} · {peer['name']}", None, agent, reply, account,
