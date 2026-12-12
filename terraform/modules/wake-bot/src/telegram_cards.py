@@ -13,20 +13,26 @@ Taps: parse() turns a callback query into a cards.Tap. Its labels are those of e
 that carries the same callback data (the agent holds the bot token, so it could relabel buttons or copy them under
 a message of its own: producers check labels and text). Its markup is PLAIN when the message has only Telegram's
 automatic entities, TITLED when it also has exactly the bold title, else FORMATTED (spoilers, hidden links and
-the like can disguise text). authentic() re-reads the webhook secret from SSM and compares it with the request's
-header (a rotated secret takes effect at once, unlike the per-environment cache the webhook entry uses).
+the like can disguise text). Its place is GROUP, PRIVATE or OTHER from the tapped message's chat type ("" with
+no chat), and its formatting is the message's entities, kept opaque for append_result(). authentic() re-reads the
+webhook secret from SSM and compares it with the request's header (a rotated secret takes effect at once, unlike the
+per-environment cache the webhook entry uses).
 
 Routing: route() is the owner-only group check for approvals (getChatMember, getChatMemberCount): a group is used
 only when the owner is in it and it has no one else but the bot; otherwise the owner's private chat (a private
 chat's id is the user's id), and a group with other people in it gets MOVED_NOTICE.
+
+Bridge buttons (bridge_taps.py): append_result() adds a line under the tapped message, keeping its bold title and
+buttons as they were (handler.append_result); bridge_chat() is the tapped message's chat id as the bridge's queue
+messages carry it.
 """
 
 import re
 
 import handler as h
-from cards import FORMATTED, HTML, PLAIN, TITLED, Sent, Tap
+from cards import FORMATTED, GROUP, HTML, OTHER, PLAIN, PRIVATE, TITLED, Sent, Tap
 from chat.telegram_failures import chat_failure_reason
-from telegram_inbound import REPLY_TEXT_MAX
+from telegram_inbound import REPLY_TEXT_MAX, group_chat
 from tgfmt import kept_bold, notice, split_messages, title_entities
 
 DATA = re.compile(r"([a-z]{1,16}):([A-Za-z0-9_-]{1,40})(?::([A-Za-z0-9_-]{1,64}))?(?::([A-Za-z0-9_-]{1,64}))?")
@@ -163,6 +169,14 @@ def markup(text, entities):
     return FORMATTED
 
 
+def place(chat):
+    """GROUP for a group or supergroup, PRIVATE for a one-to-one chat, OTHER for a channel or anything else; "" for
+    no chat (or a falsy chat id)."""
+    if not isinstance(chat, dict) or not chat.get("id"):
+        return ""
+    return GROUP if group_chat(chat) else PRIVATE if chat.get("type") == "private" else OTHER
+
+
 def parse(cq, headers=None):
     cq = cq if isinstance(cq, dict) else {}
     data = cq.get("data") if isinstance(cq.get("data"), str) else ""
@@ -172,11 +186,11 @@ def parse(cq, headers=None):
     kind, action, request_id, token = (m[1], m[2], m[3] or "", m[4] or "") if m else (data.split(":", 1)[0], "", "", "")
     text = msg.get("text") if isinstance(msg.get("text"), str) else None
     date = msg.get("date")
-    return Tap(kind=kind, action=action, request_id=request_id, token=token,
+    return Tap(kind=kind, action=action, request_id=request_id, token=token, data=data,
                actor=str((cq.get("from") or {}).get("id", "")), destination="" if chat is None else str(chat),
                message=msg.get("message_id"), text=text, shown_at=date if type(date) is int else None,
                labels=tuple(tapped_labels(msg, data)), markup=markup(text, msg.get("entities") or []),
-               raw=(cq, headers or {}))
+               place=place(msg.get("chat")), formatting=msg.get("entities"), raw=(cq, headers or {}))
 
 
 def webhook_secret_now():
@@ -218,6 +232,15 @@ def clear(tap):
     _, msg, chat = _query(tap)
     return h.webhook_call("editMessageReplyMarkup", chat_id=chat, message_id=msg.get("message_id"),
                           reply_markup={"inline_keyboard": []})
+
+
+def append_result(tap, line):
+    _, msg, chat = _query(tap)
+    return h.append_result(chat, msg, line)
+
+
+def bridge_chat(tap):
+    return _query(tap)[2]
 
 
 def bridge_body(tap, *, about_card=True, copy_buttons=False, **extra_fields):

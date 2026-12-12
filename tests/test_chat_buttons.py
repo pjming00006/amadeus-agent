@@ -1,4 +1,4 @@
-"""Offline tests for the wake bot's check of the bridge's chat: buttons (handler.chat_button_ok): the cards the
+"""Offline tests for the wake bot's check of the bridge's chat: buttons (bridge_taps.chat_button_ok): the cards the
 host really renders (lib/chat/conversations.py, chat_idle.py, turn_core.py, job_failures.py, pr_sync.py) pass,
 with their real button labels; the same data under another label or message doesn't (an agent's look-alike).
 """
@@ -24,6 +24,13 @@ from chat import turn_core as tb  # noqa: E402
 h = None
 
 
+def button_ok(message, data, verb, arg):
+    """bridge_taps.chat_button_ok on the tap Telegram's callback query becomes."""
+    import bridge_taps
+    import telegram_cards
+    return bridge_taps.chat_button_ok(telegram_cards.parse({"data": data, "message": message}), verb, arg)
+
+
 def msg(text, rows):
     """A tapped message as Telegram reports it: its text and keyboard ([(label, data)] rows)."""
     return {"message_id": 5, "chat": {"id": 42}, "text": text,
@@ -47,14 +54,14 @@ class RealCardsTest(unittest.TestCase):
                 verb, a, b = verb_arg(data)
                 arg = b if verb == "sync" else a
                 with self.subTest(data=data):
-                    self.assertTrue(h.chat_button_ok(msg(text, rows), data, verb, arg), (text, label))
+                    self.assertTrue(button_ok(msg(text, rows), data, verb, arg), (text, label))
 
     def test_switch_notice_stay(self):
         conv = {"conv_id": "a1b2c3d4", "agent": "claude", "turns": [{"prompt": "Hotel in Kyoto"}],
                 "last_active": 1795954437}
         text = cv.switch_notice(conv, dict(conv, conv_id="b1"))
         self.ok(text, [[(cv.STAY_LABEL, "chat:stay:1795954437")]])
-        self.assertFalse(h.chat_button_ok(msg(text, [[("Send", "chat:stay:1")]]), "chat:stay:1", "stay", "1"))
+        self.assertFalse(button_ok(msg(text, [[("Send", "chat:stay:1")]]), "chat:stay:1", "stay", "1"))
 
     def test_chats_report_go(self):
         chat = {}
@@ -99,7 +106,7 @@ class RealCardsTest(unittest.TestCase):
         sent = tg.sent[-1]
         self.ok(sent["text"], [sent["buttons"]])
         other = msg(sent["text"].replace("ab12cd", "ffffff"), [sent["buttons"]])
-        self.assertFalse(h.chat_button_ok(other, "chat:retry:ab12cd", "retry", "ab12cd"))
+        self.assertFalse(button_ok(other, "chat:retry:ab12cd", "retry", "ab12cd"))
 
     def test_pr_conflicts_card(self):
         for pr, waiting in (({"number": 7, "title": "One", "files": ["a"]}, 0),
