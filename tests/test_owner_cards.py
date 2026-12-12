@@ -22,9 +22,10 @@ ID, HASH = "0123456789ab", "f" * 32
 
 
 def setUpModule():
-    global cards, tg, h
+    global cards, tg, h, telegram_bot
     import cards as cards_module
     import handler
+    import telegram_bot
     import telegram_cards
     cards, tg, h = cards_module, telegram_cards, handler
 
@@ -61,7 +62,7 @@ def card_kinds():
 class OwnerCardTest(unittest.TestCase):
     def setUp(self):
         self.sent = []
-        p = mock.patch.object(h, "telegram_api", lambda method, **kw: self.sent.append((method, kw))
+        p = mock.patch.object(telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw))
                               or {"ok": True, "result": {"message_id": 5}})
         p.start()
         self.addCleanup(p.stop)
@@ -129,9 +130,9 @@ class OwnerCardTest(unittest.TestCase):
 
     def test_try_send_tells_a_refusal_from_no_answer(self):
         card = cards.Card(42, "⏰ Change task settings?")
-        with mock.patch.object(h, "telegram_api", return_value={"ok": False, "error_code": 403, "description": "no"}):
+        with mock.patch.object(telegram_bot, "telegram_api", return_value={"ok": False, "error_code": 403, "description": "no"}):
             self.assertEqual(cards.try_send(card), cards.Sent(False, None, "no", True))
-        with mock.patch.object(h, "telegram_api", side_effect=OSError):
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=OSError):
             self.assertEqual(cards.try_send(card), cards.Sent(False))
 
 

@@ -34,11 +34,12 @@ chats = eventbridge_schedules = h = tasks = twt = None
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3 (test_commands).
-    global chats, eventbridge_schedules, h, tasks, twt
+    global chats, eventbridge_schedules, h, tasks, twt, telegram_bot
     import chats as chats_module
     import eventbridge_schedules as schedules_module
     import handler
     import tasks as tasks_module
+    import telegram_bot
     import test_wake_bot_tasks
     chats, eventbridge_schedules, h, tasks, twt = chats_module, schedules_module, handler, tasks_module, test_wake_bot_tasks
 
@@ -80,7 +81,7 @@ class LambdaBase(unittest.TestCase):
             return {"ok": True, "result": {"message_id": len(self.sent)}}
 
         for mod, k, v in ((eventbridge_schedules, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
-                          (tasks, "now_local", lambda: self.now), (h, "telegram_api", api),
+                          (tasks, "now_local", lambda: self.now), (telegram_bot, "telegram_api", api),
                           (h, "ALLOWED_USER_IDS", {OWNER}),
                           (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY)):
             p = mock.patch.object(mod, k, v)
@@ -329,8 +330,8 @@ class ChatsTest(LambdaBase):
     def service(self, **msg):
         msg = dict({"message_id": 1, "date": 0, "from": {"id": 7}}, **msg)
         with mock.patch.object(h, "matches_secret", lambda *a: True), \
-                mock.patch.object(h, "check_webhook_once", lambda: None):
-            return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+                mock.patch.object(telegram_bot, "check_webhook_once", lambda: None):
+            return telegram_bot.handle_telegram({"body": json.dumps({"message": msg})}, {})
 
     def test_telegrams_migrate_message_moves_the_groups_tasks(self):
         tid = self.migrate()
@@ -354,8 +355,8 @@ class DevChatCommandLambdaTest(unittest.TestCase):
     def send(self, text, chat=-1001, user=42):
         msg = {"message_id": 1, "date": 0, "chat": {"id": chat}, "from": {"id": user}, "text": text}
         with mock.patch.object(h, "matches_secret", lambda *a: True), \
-                mock.patch.object(h, "check_webhook_once", lambda: None):
-            return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+                mock.patch.object(telegram_bot, "check_webhook_once", lambda: None):
+            return telegram_bot.handle_telegram({"body": json.dumps({"message": msg})}, {})
 
     def test_devchat_is_queued_and_its_changes_recorded(self):
         import telegram_cards
@@ -455,14 +456,14 @@ class CreateElsewhereTest(LambdaBase):
         self.assertEqual([e["outcome"] for e in self.events("create")], ["refused", "refused"])
 
     def test_a_card_that_cant_be_posted_creates_nothing(self):
-        real = h.telegram_api
+        real = telegram_bot.telegram_api
 
         def api(method, **kw):
             if method == "sendMessage":
                 self.sent.append((method, kw))
                 return {"ok": False, "error_code": 403, "description": "Forbidden: bot is not a member"}
             return real(method, **kw)
-        with mock.patch.object(h, "telegram_api", api):
+        with mock.patch.object(telegram_bot, "telegram_api", api):
             out = self.create_elsewhere()
         self.assertFalse(out["ok"])
         self.assertIn("Couldn't post the Confirm card in that chat (\"Reminders\")", out["error"])

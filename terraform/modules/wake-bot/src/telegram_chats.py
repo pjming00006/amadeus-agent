@@ -10,6 +10,7 @@ A group that became a supergroup has a new id. Telegram names it as parameters.m
 import re
 
 import handler as h
+import telegram_bot as tb
 from chats import Destination, State
 from tgfmt import shorten
 
@@ -41,7 +42,7 @@ def title_of(answer):
 def title(destination):
     if not group(destination):
         return None
-    return title_of(h.telegram_answer("getChat", chat_id=int(str(destination))))
+    return title_of(tb.telegram_answer("getChat", chat_id=int(str(destination))))
 
 
 def owner_chats():
@@ -54,7 +55,7 @@ def owner_in(destination):
     if not group(destination):
         return False
     for uid in sorted(h.ALLOWED_USER_IDS):
-        r = h.telegram_answer("getChatMember", chat_id=int(str(destination)), user_id=int(uid))
+        r = tb.telegram_answer("getChatMember", chat_id=int(str(destination)), user_id=int(uid))
         status = ((r or {}).get("result") or {}).get("status") if isinstance(r, dict) and r.get("ok") else None
         if status in MEMBER:
             return True
@@ -71,8 +72,8 @@ def migrated_to(destination, answer):
     elif (answer.get("result") or {}).get("type") not in (None, "group") or not h.ALLOWED_USER_IDS:
         return None
     else:
-        r = h.telegram_answer("getChatMember", chat_id=int(str(destination)),
-                              user_id=int(sorted(h.ALLOWED_USER_IDS)[0]))
+        r = tb.telegram_answer("getChatMember", chat_id=int(str(destination)),
+                               user_id=int(sorted(h.ALLOWED_USER_IDS)[0]))
         new = (r.get("parameters") or {}).get("migrate_to_chat_id") \
             if isinstance(r, dict) and not r.get("ok") else None
     new = parse(new) if new else None
@@ -82,7 +83,7 @@ def migrated_to(destination, answer):
 def state(destination, *, follow=True):
     if parse(destination) is None:
         return State()
-    answer = h.telegram_answer("getChat", chat_id=int(str(destination)))
+    answer = tb.telegram_answer("getChat", chat_id=int(str(destination)))
     if not isinstance(answer, dict):
         return State()
     new = migrated_to(destination, answer) if follow else None

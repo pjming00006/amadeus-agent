@@ -66,7 +66,7 @@ setup_telegram() {
   local me
   me=$(telegram_api "$token" getMe '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["username"])')
 
-  # allowed_updates: keep in step with ALLOWED_UPDATES in the Lambda's handler.py (a test checks).
+  # allowed_updates: keep in step with ALLOWED_UPDATES in the Lambda's telegram_bot.py (a test checks).
   telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message","callback_query","message_reaction","my_chat_member"],"drop_pending_updates":true}' \
     "$url" "$webhook_secret")" >/dev/null
   # The menu comes from MENU in the Lambda's commands.py (stdlib only, so -I is safe).

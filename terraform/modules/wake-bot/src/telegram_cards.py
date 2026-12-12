@@ -23,13 +23,14 @@ only when the owner is in it and it has no one else but the bot; otherwise the o
 chat's id is the user's id), and a group with other people in it gets MOVED_NOTICE.
 
 Bridge buttons (bridge_taps.py): append_result() adds a line under the tapped message, keeping its bold title and
-buttons as they were (handler.append_result); bridge_chat() is the tapped message's chat id as the bridge's queue
+buttons as they were (telegram_bot.append_result); bridge_chat() is the tapped message's chat id as the bridge's queue
 messages carry it.
 """
 
 import re
 
 import handler as h
+import telegram_bot as tb
 from cards import FORMATTED, GROUP, HTML, OTHER, PLAIN, PRIVATE, TITLED, Sent, Tap
 from chat.telegram_failures import chat_failure_reason
 from telegram_inbound import REPLY_TEXT_MAX, group_chat
@@ -49,15 +50,15 @@ MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "t
 
 def telegram_send(chat_id, text, **extra):
     """sendMessage (no link previews, bold title) -> the Bot API's answer. extra: reply_markup, title=False, ..."""
-    return h.telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
-                          **h.titled(text, extra))
+    return tb.telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
+                           **tb.titled(text, extra))
 
 
 def telegram_reply(chat_id, text, **extra):
     # Telegram accepts a Bot API call as the webhook's response body, so a
     # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup, title=False.
-    return h.webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
-                          **h.titled(text, extra))
+    return tb.webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
+                           **tb.titled(text, extra))
 
 
 def callback_data(action):
@@ -92,8 +93,8 @@ def send(card):
 
 def try_send(card):
     options = extra(card)
-    return sent(h.telegram_answer("sendMessage", chat_id=card.destination, text=card.text,
-                                  disable_web_page_preview=True, **h.titled(card.text, options)))
+    return sent(tb.telegram_answer("sendMessage", chat_id=card.destination, text=card.text,
+                                   disable_web_page_preview=True, **tb.titled(card.text, options)))
 
 
 def reply(card):
@@ -110,13 +111,13 @@ def answer_long(destination, text):
 
 
 def clear_sent(destination, message):
-    return h.telegram_api("editMessageReplyMarkup", chat_id=destination, message_id=message,
-                          reply_markup={"inline_keyboard": []})
+    return tb.telegram_api("editMessageReplyMarkup", chat_id=destination, message_id=message,
+                           reply_markup={"inline_keyboard": []})
 
 
 def edit_sent(destination, message, text):
-    return h.telegram_api("editMessageText", chat_id=destination, message_id=message, text=text,
-                          disable_web_page_preview=True)
+    return tb.telegram_api("editMessageText", chat_id=destination, message_id=message, text=text,
+                           disable_web_page_preview=True)
 
 
 # --- routing -----------------------------------------------------------------------------------------
@@ -124,14 +125,14 @@ def edit_sent(destination, message, text):
 def route(asked, owner):
     if type(asked) is not int or asked >= 0 or owner is None:
         return owner, None, None
-    answer = h.telegram_answer("getChatMember", chat_id=asked, user_id=owner)
+    answer = tb.telegram_answer("getChatMember", chat_id=asked, user_id=owner)
     member = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
     status = member.get("status") if isinstance(member, dict) else None
     allowed = status in MEMBER_STATUSES or (status == "restricted" and member.get("is_member") is True)
     if not allowed:
         absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
         return owner, None, "owner_absent" if absent else chat_failure_reason(answer)
-    answer = h.telegram_answer("getChatMemberCount", chat_id=asked)
+    answer = tb.telegram_answer("getChatMemberCount", chat_id=asked)
     count = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
     if type(count) is int:
         if 0 < count <= OWNER_ONLY_GROUP:
@@ -190,7 +191,8 @@ def parse(cq, headers=None):
                actor=str((cq.get("from") or {}).get("id", "")), destination="" if chat is None else str(chat),
                message=msg.get("message_id"), text=text, shown_at=date if type(date) is int else None,
                labels=tuple(tapped_labels(msg, data)), markup=markup(text, msg.get("entities") or []),
-               place=place(msg.get("chat")), formatting=msg.get("entities"), raw=(cq, headers or {}))
+               place=place(msg.get("chat")), formatting=msg.get("entities"), raw=(cq, headers or {}),
+               posted_as_chat=bool(msg.get("sender_chat")))
 
 
 def webhook_secret_now():
@@ -215,28 +217,28 @@ def _query(tap):
 
 
 def toast(tap, text):
-    return h.answer_callback(_query(tap)[0], text)
+    return tb.answer_callback(_query(tap)[0], text)
 
 
 def ack(tap, text):
-    return h.answer_ok(_query(tap)[0], text)
+    return tb.answer_ok(_query(tap)[0], text)
 
 
 def finish(tap, line):
     _, msg, chat = _query(tap)
-    return h.webhook_call("editMessageText", chat_id=chat, message_id=msg.get("message_id"), entities=kept_bold(msg),
-                          text=f"{msg.get('text') or ''}\n\n{line}"[:TEXT_MAX], disable_web_page_preview=True)
+    return tb.webhook_call("editMessageText", chat_id=chat, message_id=msg.get("message_id"), entities=kept_bold(msg),
+                           text=f"{msg.get('text') or ''}\n\n{line}"[:TEXT_MAX], disable_web_page_preview=True)
 
 
 def clear(tap):
     _, msg, chat = _query(tap)
-    return h.webhook_call("editMessageReplyMarkup", chat_id=chat, message_id=msg.get("message_id"),
-                          reply_markup={"inline_keyboard": []})
+    return tb.webhook_call("editMessageReplyMarkup", chat_id=chat, message_id=msg.get("message_id"),
+                           reply_markup={"inline_keyboard": []})
 
 
 def append_result(tap, line):
     _, msg, chat = _query(tap)
-    return h.append_result(chat, msg, line)
+    return tb.append_result(chat, msg, line)
 
 
 def bridge_chat(tap):
@@ -260,4 +262,4 @@ def bridge_body(tap, *, about_card=True, copy_buttons=False, **extra_fields):
             if pairs:
                 buttons.append(pairs)
         extra_fields["card_buttons"] = buttons
-    return h.chat_body(chat, tap.actor, msg, "", **extra_fields)
+    return tb.chat_body(chat, tap.actor, msg, "", **extra_fields)

@@ -1204,8 +1204,9 @@ class LambdaButtonsTest(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
         import bridge_taps
         import handler
+        import telegram_bot
         import telegram_cards
-        cls.h, cls.bt, cls.tg_cards = handler, bridge_taps, telegram_cards
+        cls.h, cls.bt, cls.tg_cards, cls.tb = handler, bridge_taps, telegram_cards, telegram_bot
 
     def chat_tap(self, cq):
         """The chat: button handler (bridge_taps) on the tap Telegram's callback query becomes."""
@@ -1214,13 +1215,14 @@ class LambdaButtonsTest(unittest.TestCase):
     def setUp(self):
         self.queued, self.api = [], []
         h = self.h
-        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
+        self.addCleanup(setattr, self.tb, "telegram_api", self.tb.telegram_api)
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
         self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
         h.CHAT_QUEUE_URL, h.ALLOWED_USER_IDS = "https://sqs/q", {USER}
         h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
             json.loads(MessageBody)))
         h.instance = lambda: {"State": {"Name": "running"}}
-        h.telegram_api = lambda method, **kw: self.api.append((method, kw))
+        self.tb.telegram_api = lambda method, **kw: self.api.append((method, kw))
 
     CARDS = {  # verb -> (card text, button label) as the bridge sends them
         "stay": ('↩️ Switched conversation\nConversation: "Hotel"', "Stay in Previous"),

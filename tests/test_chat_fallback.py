@@ -1066,8 +1066,9 @@ class LambdaCallbackTest(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
         import bridge_taps
         import handler
+        import telegram_bot
         import telegram_cards
-        cls.h, cls.bt, cls.tg_cards = handler, bridge_taps, telegram_cards
+        cls.h, cls.bt, cls.tg_cards, cls.tb = handler, bridge_taps, telegram_cards, telegram_bot
 
     def chat_tap(self, cq):
         """The chat: button handler (bridge_taps) on the tap Telegram's callback query becomes."""
@@ -1076,7 +1077,8 @@ class LambdaCallbackTest(unittest.TestCase):
     def setUp(self):
         self.queued, self.api = [], []
         h = self.h
-        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "secret",
+        self.addCleanup(setattr, self.tb, "telegram_api", self.tb.telegram_api)
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "secret",
                                              "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
         self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
         # Another test module may have imported handler first with a different env.
@@ -1084,7 +1086,7 @@ class LambdaCallbackTest(unittest.TestCase):
         h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
             json.loads(MessageBody)))
         h.instance = lambda: {"State": {"Name": "running"}}
-        h.telegram_api = lambda method, **kw: self.api.append((method, kw))
+        self.tb.telegram_api = lambda method, **kw: self.api.append((method, kw))
 
     def tap(self, data, user=USER, label=None, text="⏳ Usage limit reached\nAgent: claude"):
         label = label or ("Wait" if data == "chat:wait" else "Continue with codex")
@@ -1155,7 +1157,7 @@ class LambdaCallbackTest(unittest.TestCase):
         self.addCleanup(setattr, bt, "handle_chat_callback", saved)
         bt.handle_chat_callback = lambda tap: called.append(tap.data) or h.http(200, "ok")
         event = {"body": json.dumps({"callback_query": {"id": "c", "data": "chat:wait"}})}
-        h.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
+        self.tb.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
         self.assertEqual(called, ["chat:wait"])
 
 
@@ -1466,7 +1468,7 @@ class UnattendedReplayTest(unittest.TestCase):
     def test_cancellation_orders_storage_before_scheduler_and_blocks_in_flight_replay(self):
         from datetime import datetime, timezone
 
-        from test_wake_bot_tasks import NOW, FakeScheduler, eventbridge_schedules, tasks
+        from test_wake_bot_tasks import NOW, FakeScheduler, eventbridge_schedules, tasks, telegram_bot
 
         for entry, task_id, kind in (("command", "t1234", "task"), ("button", "f1234", "followup"),
                                      ("request", "t1234", "task")):
@@ -1512,7 +1514,7 @@ class UnattendedReplayTest(unittest.TestCase):
                         if entry == "command":
                             return tasks.handle_command("cancel", f"/cancel {task_id}", 1, USER)
                         if entry == "button":
-                            response = tasks.h.handle_callback_query(
+                            response = telegram_bot.handle_callback_query(
                                 {"id": "cq", "from": {"id": USER}, "data": f"task:del:{task_id}",
                                  "message": {"chat": {"id": 1}, "message_id": 5}}, {})
                             if response["body"] == "ok":
@@ -1550,7 +1552,7 @@ class UnattendedReplayTest(unittest.TestCase):
                             mock.patch.object(tasks, "now_local", return_value=NOW), \
                             mock.patch.object(tasks, "is_owner", return_value=True), \
                             mock.patch.object(tasks.h, "observe_group") as observe_group, \
-                            mock.patch.object(tasks.h, "answer_callback") as toast, \
+                            mock.patch.object(telegram_bot, "answer_callback") as toast, \
                             mock.patch.object(scheduler, method, side_effect=mutate), \
                             mock.patch.object(activity, "push"), \
                             mock.patch.object(activity, "write", side_effect=write), \

@@ -41,6 +41,7 @@ support.stub_boto3()
 with mock.patch.dict(os.environ, {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}):
     import handler
     import deploy
+    import telegram_bot
 
 HEAD = "a" * 40
 LAST = "b" * 40
@@ -103,12 +104,12 @@ class DeployTest(unittest.TestCase):
             self.enterContext(mock.patch.object(target, name, value))
         self.gh = FakeGitHub()
         self.tg = []
-        self._orig = (deploy.github_get, handler.telegram_api)
+        self._orig = (deploy.github_get, telegram_bot.telegram_api)
         deploy.github_get = self.gh.get
-        handler.telegram_api = lambda method, **p: self.tg.append((method, p)) or {"ok": True}
+        telegram_bot.telegram_api = lambda method, **p: self.tg.append((method, p)) or {"ok": True}
 
     def tearDown(self):
-        deploy.github_get, handler.telegram_api = self._orig
+        deploy.github_get, telegram_bot.telegram_api = self._orig
 
     @staticmethod
     def no_network(*a, **k):
@@ -268,7 +269,7 @@ class DeployTest(unittest.TestCase):
         if msg is None:
             msg, _ = self.overview()
         cq = {"id": "q1", "from": {"id": user}, "data": data, "message": msg}
-        return handler.handle_telegram(
+        return telegram_bot.handle_telegram(
             {"body": json.dumps({"callback_query": cq})},
             {"x-telegram-bot-api-secret-token": "s"})
 

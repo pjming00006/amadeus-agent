@@ -66,7 +66,8 @@ flowchart LR
   and any automatic rollback. One file per UTC day under `/srv/agent/activity` (root-owned, 0644, append-only;
   the directory is `root:agent 0750`), pruned after 400 days. The per-tool audit logs stay the source of each
   tool's `--history` (they hold more, e.g. hashes, and older requests); the activity log is the cross-tool index.
-- **Lambda half.** Every button tap goes through `CALLBACKS` in `handler.py`, and each handler records what it
+- **Lambda half.** Every button tap goes through `CALLBACKS` in `handler.py` (`handle_tap`, on the neutral
+  `cards.Tap` that the Telegram adapter `telegram_bot.py` hands it), and each handler records what it
   did (approved / discarded / confirmed / cancelled / started, or refused with why); a tap whose handler recorded
   nothing still gets a plain `tap` event, and a test taps every prefix. Commands that change something record too:
   `/wake`, `/sleep` (and the Shortcut's), `/deploy` (full SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,

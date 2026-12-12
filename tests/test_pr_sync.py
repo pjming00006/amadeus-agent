@@ -687,8 +687,9 @@ class LambdaTapTest(unittest.TestCase):
         support.add_wake_bot_src()
         import bridge_taps
         import handler
+        import telegram_bot
         import telegram_cards
-        cls.h, cls.bt, cls.tg_cards = handler, bridge_taps, telegram_cards
+        cls.h, cls.bt, cls.tg_cards, cls.tb = handler, bridge_taps, telegram_cards, telegram_bot
 
     def chat_tap(self, cq):
         """The chat: button handler (bridge_taps) on the tap Telegram's callback query becomes."""
@@ -697,7 +698,8 @@ class LambdaTapTest(unittest.TestCase):
     def setUp(self):
         self.queued, self.api, self.records, self.started = [], [], [], []
         h = self.h
-        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS",
+        self.addCleanup(setattr, self.tb, "telegram_api", self.tb.telegram_api)
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS",
                                             "ec2")}
         self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
         p = mock.patch.object(h.activity, "record", lambda *a, **k: self.records.append(a))
@@ -708,7 +710,7 @@ class LambdaTapTest(unittest.TestCase):
             json.loads(MessageBody)))
         h.instance = lambda: {"State": {"Name": "stopped"}}
         h.ec2 = types.SimpleNamespace(start_instances=lambda InstanceIds: self.started.append(InstanceIds))
-        h.telegram_api = lambda method, **kw: self.api.append((method, kw))
+        self.tb.telegram_api = lambda method, **kw: self.api.append((method, kw))
         self.keyboard = [[{"text": "Sync #76", "callback_data": "chat:sync:abcd1234:76"},
                           {"text": "Ignore", "callback_data": "chat:syncignore:abcd1234"}]]
 

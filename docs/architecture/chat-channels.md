@@ -18,8 +18,8 @@ and Telegram webhook have their own deployment lifecycle.
 ## What runs today
 
 Checked against `main` at `a6ca1a4`. Telegram updates go to the wake-bot Lambda
-(`terraform/modules/wake-bot/src/handler.py`). The Lambda authenticates the webhook,
-handles some commands and taps itself, and queues host work in SQS.
+(`terraform/modules/wake-bot/src/handler.py`; its Telegram adapter `telegram_bot.py` takes the webhook).
+The Lambda authenticates the webhook, handles some commands and taps itself, and queues host work in SQS.
 `host/lib/chat/telegram_bridge.py` starts the bridge with the Telegram channel. Its queue loop
 (`chat_bridge.py`) long polls SQS, and the turn core (`turn_core.py`) runs turns and replies through that channel.
 Telegram assumptions also reach conversation state, delivery routes, dev-job cards, root
@@ -199,7 +199,11 @@ cards, and `/deploy` buttons. Command replies and plain notices (such as "Host i
   (`<kind>:<action>[:<id>[:<token>]]`, at most 64 bytes) and sends, edits and answers taps.
   It reads the tapped message's entities and buttons. It re-checks the webhook secret against
   SSM. It runs the owner-only group check for approvals and posts the "moved to your private
-  chat" notice. `handler.py` hands every owner card's tap to its producer as a `Tap`.
+  chat" notice. `telegram_bot.py` parses each tap once and hands the `Tap` to `handler.handle_tap`, which passes it
+  to its producer by kind (`CALLBACKS`) and records the activity. `handler.py` has no Telegram code: a second
+  platform adds its own entry next to `telegram_bot.py` and calls the same `handle_tap`. It may need to fill
+  `Tap.posted_as_chat` (a card shown as sent by a chat, such as a group's anonymous admin), which keeps a group
+  tap from being observed as the owner's.
   A reply is the webhook's response body, so it needs no extra request and no bot token. A long
   answer is split between its blank-line blocks at 4000 UTF-16 units. The first parts are sent
   as requests, and the last part is the webhook response, so the order holds.
@@ -218,7 +222,8 @@ card model with the same meaning.
 ## Incoming messages
 
 Everything the wake bot receives from a chat, except button taps, becomes a neutral event before any rule
-sees it. `handler.py` checks the webhook secret, has the adapter parse the update and hands the event to the rules.
+sees it. `telegram_bot.py` checks the webhook secret, has the adapter (`telegram_inbound.py`) parse the update and
+hands the event to the rules.
 
 - **Events.** `terraform/modules/wake-bot/src/inbound.py` has four. A `Message` has the actor, destination, text,
   message id, date and order number. It says whether it came from a group and whether it was posted under a group's
@@ -269,7 +274,7 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
 
 - **Do** → Explicit owner mentions in allowed channels, with thread replies.
   Telegram text ingress carries group identity, sender and forwarded-origin metadata
-  (`handler.py`, `chat_titles.py`, `chat_quotes.py`).
+  (`telegram_inbound.py`, `chat_titles.py`, `chat_quotes.py`).
 - **Degrade** → Plain text, setup notices and split replies.
   Omit typing pulses, silent idle edits and context nudges. Telegram uses HTML, link preview
   controls, callback answers and quiet cards (`telegram_api.py`, `telegram_format.py`, `chat_idle.py`).
@@ -281,13 +286,13 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
   (`turn_core.py`, `bridge_controls.py`, `capability_card.py`, `chat_turn.py`).
 - **Degrade** → Use allowlisted channels and threads for topic groups. Stop shared delivery
   if permission is lost. Telegram tracks group membership, pin rights, migration and stale
-  events and resolves titles and private fallbacks (`handler.py`, `chat_titles.py`,
+  events and resolves titles and private fallbacks (`telegram_inbound.py`, `chat_titles.py`,
   `group_cards.py`, `chat_delivery.py`).
 - **Later** → Reaction-triggered turns and emoji changes. Accept typed feedback
-  (`handler.py`, `chat_reactions.py`).
+  (`telegram_inbound.py`, `chat_reactions.py`).
 - **Later** → Photo/document download, captions, albums, provider file checks and file delivery
   through `tg-send`. Report skipped attachments and accept pasted text. Other media may
-  appear as quote context in Telegram (`handler.py`, `chat_files.py`, `chat_album.py`,
+  appear as quote context in Telegram (`telegram_inbound.py`, `chat_files.py`, `chat_album.py`,
   `host/bin/tg-send`).
 - **Later** → Private `/overview` and group pins, live conversation and quota menus,
   to-do lists with paging, Clear and Resend. App Home could later host the private view.
@@ -506,7 +511,7 @@ are proposed.
 
 1. **Telegram through the chat contract.** Extract the core and Telegram adapter behind the
    current entry point. Main paths are `host/lib/chat/telegram_bridge.py`, `turn_core.py`, `chat_bridge.py`,
-   `telegram_*.py`, `bridge_workers.py`, `conversations.py` and wake-bot `handler.py`. Done when old
+   `telegram_*.py`, `bridge_workers.py`, `conversations.py` and wake-bot `telegram_bot.py`. Done when old
    messages, callbacks, saved conversations and wakes still take the same routes and reply.
 2. **Capability-based delivery.** Route messages and cards through capability declarations.
    Main paths are `host/lib/chat/chat_delivery.py`, the card modules and chat API wrappers.

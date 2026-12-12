@@ -38,9 +38,10 @@ ea = h = None  # the Lambda's modules: imported in setUp, after discovery (test_
 
 
 def lambda_modules():
-    global ea, h
+    global ea, h, telegram_bot
     import email_approval
     import handler
+    import telegram_bot
     ea, h = email_approval, handler
 
 HOTEL = "reservations@hotel.example"
@@ -59,7 +60,7 @@ class EmailBase(Base):
         self.queued = []     # bodies the Lambda queued for the bridge
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY,
                             f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
-        patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
+        patches = [(telegram_bot, "telegram_api", self.api), (h, "ssm", self.ssm),
                    (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
                    (h, "wake_for_bridge", lambda origin=None: None), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG})]
@@ -110,7 +111,7 @@ class EmailBase(Base):
             msg["entities"] = entities
         cq = {"id": "q1", "from": {"id": user}, "data": data, "message": msg}
         h._secrets["telegram-webhook-secret"] = "s"
-        return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
+        return telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                  {"x-telegram-bot-api-secret-token": secret})
 
     def log_events(self):
@@ -1146,7 +1147,7 @@ class SendAsLambdaTest(EmailBase):
 
     def menu(self):
         h._secrets["telegram-webhook-secret"] = "s"
-        r = h.handle_telegram({"body": json.dumps({"message": {"message_id": 1, "chat": {"id": 42},
+        r = telegram_bot.handle_telegram({"body": json.dumps({"message": {"message_id": 1, "chat": {"id": 42},
                                                               "from": {"id": 42}, "text": "/sendas"}})},
                               {"x-telegram-bot-api-secret-token": "s"})
         return json.loads(r["body"])
@@ -1160,7 +1161,7 @@ class SendAsLambdaTest(EmailBase):
                         b["text"] = label
         cq = {"id": "q1", "from": {"id": user}, "data": f"sendas:{mode}",
               "message": {"message_id": 9, "chat": {"id": 42}, "text": menu["text"], "reply_markup": markup}}
-        return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
+        return telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                  {"x-telegram-bot-api-secret-token": "s"})
 
     def test_menu_has_both_buttons_and_asks_the_host(self):
@@ -1389,7 +1390,7 @@ class LambdaTest(EmailBase):
         self.assertEqual(r["statusCode"], 401)
         self.assertEqual(self.queued, [])
         h._secrets["telegram-webhook-secret"] = "rotated"
-        h.handle_telegram({"body": json.dumps({"callback_query": {
+        telegram_bot.handle_telegram({"body": json.dumps({"callback_query": {
             "id": "q", "from": {"id": 42}, "data": f"email:s:{'a' * 12}:{'b' * 32}",
             "message": {"message_id": 5, "chat": {"id": 42}, "text": "t",
                         "reply_markup": support.approval_markup(f"email:s:{'a' * 12}:{'b' * 32}")}}})},
@@ -1423,7 +1424,7 @@ class LambdaTest(EmailBase):
 class EndToEndTest(EmailBase):
     def test_ack_failure_leaves_a_successful_queue_handoff(self):
         did, digest, preview = self.propose()
-        with mock.patch.object(ea.activity, "write"), mock.patch.object(h, "answer_callback", return_value={"ok": False}):
+        with mock.patch.object(ea.activity, "write"), mock.patch.object(telegram_bot, "answer_callback", return_value={"ok": False}):
             self.tap(f"email:s:{did}:{digest}", preview)
         body, = self.queued
         events = ea.activity.RECORDED
@@ -1434,7 +1435,7 @@ class EndToEndTest(EmailBase):
     def test_queue_failure_has_no_wake_or_acknowledgment(self):
         did, digest, preview = self.propose()
         with mock.patch.object(ea.activity, "write"), mock.patch.object(h, "wake_for_bridge") as wake, \
-                mock.patch.object(h, "answer_callback") as ack, \
+                mock.patch.object(telegram_bot, "answer_callback") as ack, \
                 mock.patch.object(h, "send_to_bridge", side_effect=OSError), self.assertRaises(OSError):
             self.tap(f"email:s:{did}:{digest}", preview)
         wake.assert_not_called()

@@ -3,7 +3,7 @@ for the laptop browser (both kept by host/bin/ra-homeline).
 
 The home line lets the host's browser retry a page a site blocked once through a small proxy on the owner's Mac
 (docs/MCP.md "Home line"). Only the owner may switch it on: a typed /homeline on|off reaches this function through
-the webhook (its secret and the user allowlist are checked by handler.handle_telegram; on|off only from the owner,
+the webhook (its secret and the user allowlist are checked by telegram_bot.handle_telegram; on|off only from the owner,
 email_approval.is_owner), is signed here with the
 approval key (email_approval.approval_key, its own signing domain SWITCH_DOMAIN) and queued for the host like a
 chat message (waking it); the chat bridge hands it to `sudo -n ra-homeline --approval`, which checks the signature,
