@@ -54,8 +54,8 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
 Open the [code map](docs/architecture/code-map.md) to locate a specific file or module, and add a line there for each new tool or module.
 
 ## Conventions
-- **Tooling:** everything comes from `.venv/` (`make dev`). Python deps go in `requirements-dev.in`, then `make dev-lock`
-  to pin them. The Terraform version is in `.terraform-version`. Don't use system or Homebrew tools.
+- **Tooling:** everything comes from `.venv/` (`make dev`; `make dev-code` installs only the Python packages).
+  Python deps go in `requirements-dev.in`, then `make dev-lock` to pin them. The Terraform version is in `.terraform-version`. Don't use system or Homebrew tools.
 - **Credentials:** AWS keys live in `~/.aws/`. `.env` (gitignored) holds only `AWS_PROFILE`. Never write or print secrets.
   No secrets in Terraform either, since they would end up in state. Use SSM SecureString under `/<name>/secrets/` or `make login`.
 - **Tags:** `Project`, `Environment`, `ManagedBy`, `Repository`, `Stack`, set in provider `default_tags`. Where those
@@ -67,9 +67,16 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
 - **Host changes** ship through `make deploy` (S3 bundle + SSM). cloud-init is first-boot only and kept minimal.
 - **Terraform style:** typed variables with descriptions, `prevent_destroy` on stateful resources,
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
-- **Before committing:** `make validate` (fmt, validate, shellcheck) must pass. On the agent host, run `make dev` once
-  in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on pushes to
-  `main` with changes outside the documentation filters, and on manual runs.
+- **Before committing:** `make validate` must pass. It runs `make validate-terraform` (fmt, root modules,
+  plan tests), then `make validate-code` (unlinted files, ShellCheck, Python syntax, Ruff, tests). On the
+  agent host, run `make dev` once in your clone first. Our own dev jobs and pre-merge checks run the full
+  `make validate`.
+- **Without Terraform:** an outside environment that can't download Terraform or its providers may run
+  `make dev-code` and `make validate-code` instead, and must say in the PR that the Terraform checks were not run.
+- **CI:** GitHub Actions `.github/workflows/validate.yml` runs `make validate-code` (no Terraform) on pushes to
+  `main` with changes outside the documentation filters, and on manual runs. `.github/workflows/terraform.yml`
+  runs `make validate-terraform` on pushes to `main` that change `terraform/**`, `.terraform-version`, the
+  `Makefile`, `scripts/dev-setup.sh`, `scripts/validate-step.sh` or that workflow, and on manual runs.
 - **Dependency updates:** Dependabot PRs (`.github/dependabot.yml`) are merged by the owner on GitHub like any other
   PR; Telegram `/deploy` only deploys GitHub-merged commits. A new lock file (pip-compile pair, `requirements*.txt`,
   `.terraform.lock.hcl`) gets a line there (tests/test_dependabot.py checks). Actions stay pinned by commit SHA.

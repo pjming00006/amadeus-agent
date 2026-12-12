@@ -3,10 +3,17 @@
 The weekly scheduled-task email includes runs, failed runs, flaky runs, the top three failing tests and the
 five tests with the highest recorded duration. Run counts show GitHub and host checks separately.
 
-GitHub Actions runs `make validate` on pushes to `main`. It skips pushes that change only files under
-`docs/` or files ending in `.md`, `.markdown` or `.rst`. To run the full check on a branch, open
-**Actions → validate → Run workflow** and select a branch with the manual trigger. Manual runs skip
-the path filter.
+GitHub Actions has two validation workflows. Neither runs on PRs.
+
+- **validate** runs `make validate-code` on pushes to `main`: ShellCheck, Python syntax, Ruff and the
+  Python suite, with no Terraform. It skips pushes that change only files under `docs/` or files ending in
+  `.md`, `.markdown` or `.rst`. Its results are the ones recorded below.
+- **terraform** runs `make validate-terraform` on pushes to `main` that change `terraform/**`,
+  `.terraform-version`, `Makefile`, `scripts/dev-setup.sh`, `scripts/validate-step.sh` or the workflow
+  itself. It is not recorded in CI results.
+
+To run either on a branch, open **Actions → validate** (or **terraform**) **→ Run workflow** and select a
+branch. Manual runs skip the path filter. The full `make validate` runs in dev jobs and host pre-merge checks.
 
 PRs get no automatic Actions validation. Expect no validate runs in `ra-github checks` or `ra-github logs`
 for a PR unless its head has a manual or historical run. Host pre-merge results for eligible agent PRs
