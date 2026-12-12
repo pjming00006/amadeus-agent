@@ -8,7 +8,7 @@ import time
 from chat.telegram_format import BUTTON, notice
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_cards import parse_time
-from devjobs.dev_job_decision import has_slot_priority
+from devjobs.dev_job_decision import NEEDS_DECISION, deadline, pending
 from devjobs.job_queue import job_action, job_claim_lock
 import host_config
 from tracing import tracing
@@ -44,7 +44,7 @@ def github_status(pr):
 def unresolved(job):
     return (job.get("status") == "failed" or
             (job.get("status") == "done" and
-             (bool(job.get("continuation_id")) or job.get("verdict") in ("changes", "needs attention"))))
+             (bool(job.get("continuation_id")) or job.get("verdict") in ("changes", "needs attention", NEEDS_DECISION))))
 
 
 def full_approval(job):
@@ -64,7 +64,8 @@ def held_leases(jobs, state):
             decisions[key] = job
     released = state.get("released_leases", {})
     return [job for key, job in decisions.items()
-            if unresolved(job) and job["id"] not in released and pr_status(state, key) not in ("merged", "closed")]
+            if unresolved(job) and job["id"] not in released and not (job.get("decision") or {}).get("files_released")
+            and pr_status(state, key) not in ("merged", "closed")]
 
 
 def dependency_wait(job, by_id, state):
@@ -84,7 +85,9 @@ def dependency_wait(job, by_id, state):
         status = pr_status(state, key)
         if status == "closed":
             return "Blocked", f"{jid} (#{key[1]} closed without merging)"
-        if key and job.get("continuation_of") and state.get("released_leases", {}).get(jid) == "owner":
+        if key and job.get("continuation_of") and (
+                state.get("released_leases", {}).get(jid) == "owner"
+                or (dep.get("decision") or {}).get("state") == "stopped"):
             return "Blocked", f"{jid} (#{key[1]} lease released)"
         if status != "merged" and waiting is None:
             waiting = ("Waits", f"after {jid} (#{key[1]} not merged)" if key else f"after {jid} (waiting for a PR)")
@@ -188,7 +191,7 @@ def auto_release_due(jobs, state, minutes):
         return []
     out = []
     for holder in held_leases(jobs, state):
-        if holder.get("keep_hold") or any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)
+        if pending(holder) or holder.get("keep_hold") or any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)
                                           for j in jobs):
             continue
         started = hold_started(holder, jobs)
@@ -220,7 +223,8 @@ def awake_wanted(jobs, minutes, now=None):
     state = load()
     held = held_leases(jobs, state)
     reasons, until = {}, {}
-    for holder, release_at in auto_release_due(jobs, state, minutes):
+    decision_holds = [(holder, at) for holder in held if (at := deadline(holder)) is not None]
+    for holder, release_at in decision_holds + auto_release_due(jobs, state, minutes):
         if release_at + AWAKE_GRACE > now and lease_waiters(holder, jobs, state, held):
             key = awake_key(holder)
             reasons[key] = f"lease auto-release for #{holder['pr_number']}"
@@ -261,6 +265,9 @@ def hold_notice(job):
 
 def auto_release_line(job, jobs, state, minutes=None):
     """The held lease's auto-release, for /job ID and agent-dev show: kept (--keep-hold), off, or when."""
+    if at := deadline(job):
+        left = max(0, int(at - time.time()) // 60)
+        return f"Auto-release: in {left // 60}h {left % 60}m with no decision"
     if job.get("keep_hold"):
         return "Auto-release: off for this job (--keep-hold)"
     minutes = leases.auto_release_minutes() if minutes is None else minutes
@@ -363,9 +370,6 @@ def startable(jobs, mem_mb=None, limit=None):
         else:
             ready.append(dict(job, lease=inherited_scope(job, held)))
     running = running_jobs(jobs)
-    if ready and any(has_slot_priority(job) for job in running):
-        waits.update({job["id"]: "a paused job is waiting for a free slot" for job in ready})
-        return [], waits
     start, lease_waits = leases.schedule(ready, running, limit or leases.max_parallel(), mem_mb,
                                         leases.min_free_mb(), held=held)
     # The worker sends the unchanged, signed queue record to root before claiming it.

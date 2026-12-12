@@ -23,7 +23,7 @@
 - ra_common.awake (keep-awake holds, root's first-seen record, the idle override and config) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
   `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job(),
-  verify_job(), check_decision(), pause_job() and resume_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
+  verify_job() and check_decision() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
   read it; root's kept job copies in SIGNED_COPIES, keep_signed(); every call's trace id in ROOT_CALLS), and
   signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY); kill_strays() finds
   nothing (never asks systemd or kills a real process, e.g. `make validate` run from the bridge's own service by
@@ -235,48 +235,41 @@ def _migrate_job(checkpoint, trace_id=None):
 
 
 turn_record.migrate_job = _migrate_job
-USED_DECISIONS = {}  # nonce -> when root's check took it (the root-only dev-jobs-decisions.json)
+DECISION_POINTS = {}
+
+
+def _attest_decision(req, trace_id=None):
+    ROOT_CALLS.append(("attest_decision", trace_id))
+    if "head" in req:
+        point = DECISION_POINTS[req["job"]]
+        point.update({key: req[key] for key in ("head", "followups") if key in req})
+    else:
+        DECISION_POINTS[req["job"]] = dict(req)
+    return None
 
 
 def _check_decision(req, run=None, trace_id=None):
     import time
     ROOT_CALLS.append(("check_decision", trace_id))
-    now = int(time.time())
-    try:
-        jid, choice, nonce = ra_common.signed.check_decision(SIGN_KEY, req, now, USED_DECISIONS)
-    except ra_common.Refused as e:
-        return None, str(e), True
-    USED_DECISIONS[nonce] = now
-    return {"job": jid, "choice": choice}, None, False
+    point = DECISION_POINTS.get(req["job"])
+    if not point or req["digest"] != point["digest"]:
+        return None, "the saved review point changed", True
+    stamp = req["decision"]
+    if existing := point.get("decision"):
+        if existing["choice"] != "accept" or existing != stamp:
+            return None, "this decision was already used", True
+    else:
+        try:
+            ra_common.signed.check_decision(SIGN_KEY, dict(req, since=point["since"]), int(time.time()), {})
+        except ra_common.Refused as e:
+            return None, str(e), True
+        point["decision"] = stamp
+    return {"job": req["job"], "choice": stamp["choice"], "iat": stamp["iat"],
+            "head": point.get("head"), "followups": point.get("followups")}, None, False
 
 
+turn_record.attest_decision = _attest_decision
 turn_record.check_decision = _check_decision
-PAUSED_JOBS = {}  # job id -> {since, commit, pr} of its decision pause (the root-only dev-jobs-paused.json)
-
-
-def _pause_job(job_id, commit, pr, run=None, trace_id=None):
-    import time
-    ROOT_CALLS.append(("pause_job", trace_id))
-    now = int(time.time())
-    try:
-        jid, kept = ra_common.signed.check_pause({"job": job_id, "commit": commit, "pr": pr}, SIGNED_JOBS, PAUSED_JOBS)
-    except ra_common.Refused as e:
-        return None, str(e), True
-    PAUSED_JOBS[jid] = dict(kept, since=now)
-    return {"job": jid, "since": now}, None, False
-
-
-def _resume_job(job, run=None, trace_id=None):
-    ROOT_CALLS.append(("resume_job", trace_id))
-    try:
-        body, since = ra_common.signed.check_resume(SIGN_KEY, SIGNED_COPIES.get(job.get("id")) or {}, job,
-                                                    SIGNED_JOBS, PAUSED_JOBS)
-    except ra_common.Refused as e:
-        return None, str(e), True
-    return {"job": body, "since": since}, None, False
-
-
-turn_record.pause_job, turn_record.resume_job = _pause_job, _resume_job
 
 
 def agent_actions(action):
@@ -765,6 +758,9 @@ class FakeGitHub:
     def open_pr_for(self, branch):
         self.calls.append(("open_pr_for", branch))
         return self.by_head.get(branch)
+
+    def has_review(self, number, body):
+        return body == self.comment_text
 
     def last_comment(self, number):
         return self.comment_text

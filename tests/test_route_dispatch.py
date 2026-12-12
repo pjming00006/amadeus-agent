@@ -132,7 +132,6 @@ CALL_SITES = {
     ("lib/devjobs/job_failures.py", "run", "route_dispatch.saved"): ("jobfail",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.saved"): ("dev",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.dispatch"): ("dev",),
-    ("lib/devjobs/dev_job_routing.py", "restore_route", "route_dispatch.saved"): ("dev",),
     ("bin/agent-dev", "cmd_start", "route_dispatch.plan"): ("dev",),
     ("lib/chat/chat_turn.py", "dispatch", "route_dispatch.dispatch"): ("chat",),
 }

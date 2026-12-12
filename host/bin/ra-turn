@@ -14,24 +14,15 @@ only what that turn may ask for (ra_common/signed.py).
                                  followup/move in a follow-up's run
   sudo ra-turn sign job          a new dev job's record (JSON on stdin) -> its "signed" stamp; refused in a jobfail turn.
                                  Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
-  sudo ra-turn sign decision     agent-dev decide: the owner's continue/accept/stop for a paused dev job ({"job",
+  sudo ra-turn sign decision     agent-dev decide: the owner's choice for a finished dev job ({"job",
                                  "choice"} on stdin) -> the signed decision; refused where `sign job` is
   sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
                                  stdin): root's copy of the job when the fields a Retry takes are still what root
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
-  sudo ra-turn check decision    the paused job's runner (remote-agent-jobs.service only): {"job", "since",
-                                 "decision"} on stdin -> {"job", "choice"} when root signed it for that job after
-                                 the pause began and it wasn't used before; else refused (3)
-  sudo ra-turn pause job         a dev job's runner (remote-agent-jobs.service only) when the job pauses for the owner's
-                                 decision ({"job", "commit", "pr"} on stdin): root keeps when the pause began, the
-                                 reviewed commit and the PR (dev-jobs-paused.json), once per job it let run
-                                 -> {"job", "since"}; else refused (3)
-  sudo ra-turn resume job        the dev-job worker's main process at start, for a job that was waiting for a decision
-                                 (its record on stdin): {"job": root's copy, "since": the pause start} when root let it
-                                 run and saw it pause, and its stamp, signed fields, branch, reviewed commit and PR are
-                                 the ones root kept; else refused (3)
+  sudo ra-turn attest decision   the worker records a finished review point or a checked acceptance head.
+  sudo ra-turn check decision    the worker checks the signed choice against that review point.
   sudo ra-turn continue job      sign a continuation of an already checked job (dev-job worker main process only)
   sudo ra-turn migrate job       verify a legacy checkpoint digest or remove the retired digests after migration
 
@@ -131,8 +122,7 @@ CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
 CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
 KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
-DECIDED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-decisions.json")  # used decision nonces -> iat (run once)
-PAUSED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-paused.json")  # job id -> {since, commit, pr} of its decision pause
+DECISION_DIR = os.path.join(SECRETS_DIR, "dev-jobs-decision-points")
 JOBS_UNIT = "remote-agent-jobs.service"
 JOBS_CGROUP = f"/system.slice/{JOBS_UNIT}"  # agentctl's JOBS_UNIT
 
@@ -190,6 +180,10 @@ def cmd_sign(what, stdin, now):
     elif what == "decision":
         trace.trace(job=job_id_of({"id": req.get("job")}))
         out = signed.sign_decision(load_key(), req, kind, now)
+        with approval.Lock(CHECKED_LOCK):
+            kept = read_decision(os.path.join(DECISION_DIR, out["job"]))
+            if "decision" in kept:
+                raise Refused("this job already has a decision")
         trace.trace(choice=out["choice"])
     else:
         trace.trace(job=job_id_of(req))
@@ -250,81 +244,82 @@ def cmd_check_job(stdin, now):
     return 0
 
 
-def used_decisions(now):
-    """{nonce: iat} of decisions already applied, the expired ones dropped. Fails closed when unreadable."""
+def decision_file(req):
+    jid, digest = req.get("job"), req.get("digest")
+    if not (isinstance(jid, str) and signed.JOB_ID(jid)
+            and isinstance(digest, str) and signed.HEX64(digest)):
+        raise Refused("the decision needs a job ID and review digest")
+    trace.trace(job=jid)
+    return os.path.join(DECISION_DIR, jid)
+
+
+def read_decision(path, digest=None):
+    if not os.path.lexists(path):
+        raise Refused("root has no record of this review point")
     try:
-        data = json.loads(files.read_private(DECIDED_FILE, SECRETS_DIR, text=True)) \
-            if os.path.lexists(DECIDED_FILE) else {}
+        kept = json.loads(files.read_private(path, DECISION_DIR, text=True))
     except ValueError:
-        raise Failed("the dev-job decision history is invalid") from None
-    if not isinstance(data, dict) or any(not signed.NONCE(k) or type(v) is not int for k, v in data.items()):
-        raise Failed("the dev-job decision history is invalid")
-    return {k: v for k, v in data.items() if v > now - signed.DECISION_MAX_AGE - 86400}
+        raise Failed("the saved review point is invalid") from None
+    if digest is not None and kept["digest"] != digest:
+        raise Refused("the saved review point changed")
+    return kept
+
+
+def cmd_attest_decision(stdin):
+    """Only the worker can attest the review snapshot and a later checked merge head."""
+    trace.trace("turn.attest_decision")
+    require_job_worker()
+    req = read_stdin(stdin)
+    path = decision_file(req)
+    files.ensure_dir(DECISION_DIR)
+    with approval.Lock(CHECKED_LOCK):
+        if "head" in req:
+            kept = read_decision(path, req["digest"])
+            head = req["head"]
+            if (kept.get("decision", {}).get("choice") != "accept" or not isinstance(head, str)
+                    or not signed.GIT_OID(head)):
+                raise Refused("a checked merge head needs a verified acceptance")
+            if "followups" in kept:
+                raise Refused("this acceptance already finished")
+            kept["head"] = head
+            if "followups" in req:
+                if type(req["followups"]) is not int or req["followups"] < 0:
+                    raise Refused("the acceptance needs a follow-up count")
+                kept["followups"] = req["followups"]
+        else:
+            if os.path.lexists(path):
+                raise Refused("root already recorded this review point")
+            if req["job"] not in checked_jobs():
+                raise Refused("this job never ran")
+            if type(req.get("since")) is not int:
+                raise Refused("the review point needs a start time")
+            kept = {"digest": req["digest"], "since": req["since"]}
+        files.write_private(path, json.dumps(kept))
+    return 0
 
 
 def cmd_check_decision(stdin, now):
     trace.trace("turn.check_decision")
-    if turn.proc_cgroup(turn.sudo_caller()) != JOBS_CGROUP:
-        raise Refused("only the dev-job runner (remote-agent-jobs.service) checks decisions")
-    req = read_stdin(stdin)
-    trace.trace(job=job_id_of({"id": req.get("job")}))
-    key = load_key()
-    files.ensure_dir(SECRETS_DIR)
-    with approval.Lock(CHECKED_LOCK):
-        seen = used_decisions(now)
-        jid, choice, nonce = signed.check_decision(key, req, now, seen)
-        files.write_private(DECIDED_FILE, json.dumps(dict(seen, **{nonce: int(now)}), sort_keys=True))
-    trace.trace(choice=choice)
-    activity.record("job", "decide", "done", jid, "owner", "", {"choice": choice}, tool="ra-turn")
-    print(json.dumps({"job": jid, "choice": choice}))
-    return 0
-
-
-def paused_jobs(now):
-    """{job id: {"since", "commit", "pr"}} of the paused jobs root remembers, the old ones dropped. Fails closed when
-    unreadable."""
-    try:
-        data = json.loads(files.read_private(PAUSED_FILE, SECRETS_DIR, text=True)) \
-            if os.path.lexists(PAUSED_FILE) else {}
-    except ValueError:
-        raise Failed("the dev-job pause history is invalid") from None
-    if not isinstance(data, dict) or any(not signed.JOB_ID(k) or not signed.valid_pause(v) for k, v in data.items()):
-        raise Failed("the dev-job pause history is invalid")
-    return {k: v for k, v in data.items() if v["since"] > now - signed.PAUSE_MAX_AGE}
-
-
-def cmd_pause_job(stdin, now):
-    trace.trace("turn.pause_job")
-    if turn.proc_cgroup(turn.sudo_caller()) != JOBS_CGROUP:
-        raise Refused("only the dev-job runner (remote-agent-jobs.service) pauses jobs")
-    req = read_stdin(stdin)
-    trace.trace(job=job_id_of({"id": req.get("job") if isinstance(req, dict) else None}))
-    files.ensure_dir(SECRETS_DIR)
-    with approval.Lock(CHECKED_LOCK):
-        paused = paused_jobs(now)
-        jid, kept = signed.check_pause(req, checked_jobs(), paused)
-        files.write_private(PAUSED_FILE, json.dumps(dict(paused, **{jid: dict(kept, since=int(now))}), sort_keys=True))
-    print(json.dumps({"job": jid, "since": int(now)}))
-    return 0
-
-
-def cmd_resume_job(stdin, now):
-    """A job that waited for a decision when the worker restarted (signed.check_resume)."""
-    trace.trace("turn.resume_job")
     require_job_worker()
-    job = read_stdin(stdin)
-    jid = job_id_of(job)
-    trace.trace(job=jid)
-    p = os.path.join(KEPT_DIR, f"{jid}.json")
-    if jid == "other" or not os.path.lexists(p):
-        raise Refused("root has no signed copy of this job")
-    try:
-        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
-    except ValueError:
-        raise Refused("root has no signed copy of this job (its copy is unreadable)") from None
+    req = read_stdin(stdin)
+    path = decision_file(req)
     with approval.Lock(CHECKED_LOCK):
-        body, since = signed.check_resume(load_key(), kept, job, checked_jobs(), paused_jobs(now))
-    print(json.dumps({"job": body, "since": since}, ensure_ascii=False))
+        kept = read_decision(path, req["digest"])
+        resume = "decision" in kept
+        if resume:
+            if kept["decision"]["choice"] != "accept" or req.get("decision") != kept["decision"]:
+                raise Refused("this decision was already used (a decision counts once)")
+            stamp = kept["decision"]
+        else:
+            stamp = req.get("decision")
+            signed.check_decision(load_key(), dict(req, since=kept["since"]), now, {})
+            kept["decision"] = stamp
+            files.write_private(path, json.dumps(kept))
+    trace.trace(choice=stamp["choice"], resume=resume)
+    if not resume:
+        activity.record("job", "decide", "done", req["job"], "owner", "", {"choice": stamp["choice"]}, tool="ra-turn")
+    print(json.dumps({"job": req["job"], "choice": stamp["choice"], "iat": stamp["iat"],
+                      "head": kept.get("head"), "followups": kept.get("followups")}))
     return 0
 
 
@@ -396,7 +391,7 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"], ["decision"])) or \
-        (cmd in ("check", "verify", "continue", "migrate", "pause", "resume") and args == ["job"]) or (cmd == "check" and args == ["decision"])
+        (cmd in ("check", "verify", "continue", "migrate") and args == ["job"]) or (cmd in ("attest", "check") and args == ["decision"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -412,12 +407,10 @@ def run(argv, stdin=None, now=None):
         return cmd_verify_job(stdin, now)
     if cmd == "continue":
         return cmd_continue_job(stdin, now)
+    if cmd == "attest":
+        return cmd_attest_decision(stdin)
     if cmd == "migrate":
         return cmd_migrate_job(stdin)
-    if cmd == "pause":
-        return cmd_pause_job(stdin, now)
-    if cmd == "resume":
-        return cmd_resume_job(stdin, now)
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
@@ -432,7 +425,6 @@ REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "
                   "turn.sign_decision": ("job", "decide"), "turn.check_decision": ("job", "decide"),
                   "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
                   "turn.continue_job": ("job", "queue"), "turn.migrate_job": ("job", "run"),
-                  "turn.pause_job": ("job", "run"), "turn.resume_job": ("job", "run"),
                   "turn.begin": ("chat", "turn")}
 REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked (a decide: the agent ran it)
 

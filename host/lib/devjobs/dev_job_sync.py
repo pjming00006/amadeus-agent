@@ -439,7 +439,7 @@ class SyncSteps:
                 f"`git diff {m}^1 {m}` and `git diff {m}^2 {m}`. The runner's repo check after the merge: "
                 f"{sync.get('check') or 'not run'}.")
 
-    def merge_review(self, sync):
+    def merge_review(self, sync, *, publish=True):
         """A review of only the merge resolution (lib/prompts/review-merge.md), resuming the reviewer's session
         when there is one. -> the parsed review."""
         self.review_checkout()
@@ -466,17 +466,24 @@ class SyncSteps:
                         files=bullets(sync["files"]), merge=sync["merge"], later=later,
                         check=self.merge_check(saved_base),
                         validate=sync.get("check") or "not run", reply=reply or "(nothing)", task=self.job["task"])
-        return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=paths)
+        options = {} if publish else {"publish": False}
+        return self.review_turn("merge", ask, base_ref=saved_base, changed_paths=paths, **options)
 
-    def final_check(self):
+    def final_check(self, *, publish=True):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module
-        docstring). -> True when it had to sync again; NeedsAttention when it can't be made clean."""
+        docstring). Return True after a sync. Raise NeedsAttention when the branch can't be made clean.
+        Acceptance defers publication until the merge review passes and the worker records the checked head."""
         conflicts = self.sync_conflicts()
         if not conflicts:
             return False
         self.note(f"final check: {self.base} moved; conflicts in {', '.join(conflicts)}")
-        sync = self.sync_turn(conflicts, "final")
-        result = self.merge_review(sync)
+        if publish:
+            sync = self.sync_turn(conflicts, "final")
+            result = self.merge_review(sync)
+        else:
+            sync = self.prepare_sync(conflicts, "final")
+            self.lease_check("sync", resync=False)
+            result = self.merge_review(sync, publish=False)
         if result["verdict"] != "approve":
             raise NeedsAttention("the reviewer has findings on the merge resolution", conflicts,
                                  format_findings(result)[:1500])
