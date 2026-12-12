@@ -320,7 +320,7 @@ class TasksTest(unittest.TestCase):
                 return chats.get(kw["chat_id"]) or {"ok": False, "error_code": 400,
                                                     "description": "Bad Request: chat not found"}
             return {"ok": True, "result": {"message_id": len(self.sent)}}
-        self.addCleanup(setattr, h, "telegram_api", telegram_bot.telegram_api)
+        self.addCleanup(setattr, telegram_bot, "telegram_api", telegram_bot.telegram_api)
         telegram_bot.telegram_api = api
 
     TRIP = {"ok": True, "result": {"id": -1009, "type": "group", "title": "Trip  planning\n"}}

@@ -11,7 +11,9 @@ command in `/help` is routed and that the two tables agree. Unknown commands get
 In the Lambda, `telegram_bot.py` is the Telegram adapter for the webhook: the Bot API client, the webhook secret
 check and `ALLOWED_UPDATES`. It parses an update once and hands a neutral event to `inbound_rules.py`
 (`telegram_inbound.py` parses it) or a button tap, as a `cards.Tap` (`telegram_cards.parse`), to
-`handler.handle_tap`, which routes it by kind (`CALLBACKS`). `handler.py` has no Telegram code.
+`handler.handle_tap`, which routes it by kind (`CALLBACKS`). `handler.py` has no Telegram transport or update
+parsing (no Bot API client, webhook or raw update fields); the card port (`cards.py`) still picks the Telegram
+adapter, `telegram_cards.py`, for card sends and `cards.bridge_chat`.
 
 ```mermaid
 flowchart TB
