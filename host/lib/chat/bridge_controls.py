@@ -51,6 +51,7 @@ from chat import owner_notice
 from chat import capability_card
 from chat import chat_decisions
 from chat import chat_idle
+from chat import chat_kind
 from chat import chat_reactions
 from chat import chat_selection
 from chat import chat_titles
@@ -260,7 +261,7 @@ class Controls:
 
     def cmd_devchat(self, chat_id, text):  # the owner's (Bridge.command checked the user); getChat: own thread
         def run():
-            name = chat_titles.title_of(chat_id, groups=self.groups) if str(chat_id).startswith("-") else None
+            name = chat_titles.title_of(chat_id, groups=self.groups) if chat_kind.is_group(chat_id) else None
             return dev_chat.command(chat_id, text, name)
         threading.Thread(target=self.answer, args=(chat_id, "/devchat", run), daemon=True).start()
 

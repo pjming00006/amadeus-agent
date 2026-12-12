@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING
 
 from chat import owner_notice
 from chat import chat_delivery
+from chat import chat_kind
 from chat import chat_titles
 import host_config  # same directory
 from chat.notice_format import notice
@@ -60,8 +61,7 @@ def get():
         data = json.loads(STATE.read_text())
     except (OSError, ValueError):
         return None
-    cid = str((data or {}).get("chat_id") or "") if isinstance(data, dict) else ""
-    return cid if cid.startswith("-") and cid[1:].isdigit() else None
+    return chat_kind.group_id(data.get("chat_id")) if isinstance(data, dict) else None
 
 
 def title():
@@ -184,7 +184,7 @@ def command(chat_id, text, chat_title=None):
                       "/devchat off sends them back to each job's own chat.")
     trace = tracing.new_trace_id()
     if word == "here":
-        if not str(chat_id).startswith("-"):
+        if not chat_kind.is_group(chat_id):
             tracing.write_action("bridge", "devchat.set", "refused", "private_chat", trace_id=trace)
             return notice("❌ Dev chat not set", ("Reason", "this is your private chat"),
                           "Send /devchat here in a group (just you and the bot).")

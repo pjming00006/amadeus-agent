@@ -267,6 +267,29 @@ and the chat lookups are the port `terraform/modules/wake-bot/src/chats.py`.
 - **Still Telegram only.** A task's queue message and the signed `agent-tasks` request carry a bare `chat_id`.
   A second platform would need `platform` there too, and an adapter chosen by it.
 
+## Group or private chat
+
+Whether a chat is a group, a private chat or neither is the platform's rule. Neutral code asks a port
+and never reads the id itself.
+
+- **Host port.** `host/lib/chat/chat_kind.py`: `is_group(chat_id)`, `is_private(chat_id)` and
+  `group_id(value)` (the well-formed group id as text, else `None`). `is_group` is the loose check the
+  bridge always used (the id starts like a group's); `group_id` is the strict one for stored ids
+  (`chat_titles`, `dev_chat`, `agent-tasks chats`). `group_cards.group_id` asks it for a queued body's
+  int id.
+- **Telegram rule.** `host/lib/chat/telegram_chat_ids.py`: a group's id starts with `-`, a private
+  chat's is all digits. `chat_kind` uses it today. Another platform's ids (Slack's `C0123`) are neither
+  a group nor private under it. The neutral turn core loads it through `chat_kind`, so it is one of the
+  Telegram-named helpers the core may import (`TELEGRAM_SHARED` in `tests/test_repo_tidy.py`).
+- **Wake bot.** The adapters decide and hand the answer on: `telegram_inbound.py` sets the event's
+  `group`, `telegram_cards.py` sets a tap's `place`, `telegram_chats.py` answers for task destinations.
+  `handler.py`, `inbound_rules.py` and `bridge_taps.py` read those fields only.
+- **Still Telegram only.** `bridge_controls.chat_ref` and the turn worker turn a chat key back into
+  Telegram's int id (`lstrip("-")`). `ra-mail` is a root tool and can't import `host/lib`, so its
+  resume line keeps its own `-` check.
+- `tests/test_repo_tidy.py` keeps `startswith("-")` out of `host/lib` outside the `telegram_*` modules
+  and two files that parse command-line flags.
+
 ## Telegram feature inventory and Slack v1
 
 **Do** ships in the pilot. **Degrade** ships a smaller form. **Later** leaves the corresponding
