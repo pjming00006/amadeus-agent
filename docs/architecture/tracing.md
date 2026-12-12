@@ -11,7 +11,7 @@ code](#root-tools-shared-code-ra_common); they run as `python3 -I`, so they can'
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app · ra-github (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID RA_PLATFORM RA_CONV_ID RA_ACCOUNT)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app · ra-github (root)"]
   pc --> tg["tg-send (agent)"]
   pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
@@ -25,8 +25,9 @@ A later Continue tap starts its own trace. All dev and review turns of a job sha
 `provider_chat` as `RA_TRACE_ID`; the CLI and its shell tools inherit it (Codex's default environment policy only
 drops `*KEY*`/`*SECRET*`/`*TOKEN*` names, and its exec-policy `sudo ra-*` rule runs the command with that
 environment). sudo resets the environment, so agentctl's sudoers file has
-`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"` (`RA_CHAT_ID`: the chat
-an approval goes back to, see "Email to anyone else"; `RA_CONV_ID` / `RA_ACCOUNT`: the conversation a request
+`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_PLATFORM RA_CONV_ID RA_ACCOUNT"` (`RA_CHAT_ID`: the chat
+an approval goes back to, see "Email to anyone else"; `RA_PLATFORM`: that chat's platform, kept with it and
+not read root-side yet; `RA_CONV_ID` / `RA_ACCOUNT`: the conversation a request
 came from, see [Owner decisions reach the agent](telegram.md#owner-decisions-reach-the-agent)), scoped to the root tools (checked with
 `visudo -c` before it replaces the old file, as before). The id only correlates: the agent can set any value, so
 the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an

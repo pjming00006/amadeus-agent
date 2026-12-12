@@ -62,6 +62,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools; RA_CHAT_ID is also kept
                       by sudo for the ra-* tools, whose approval requests go back to this chat
                       (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
+    RA_PLATFORM       the chat platform of RA_CHAT_ID ("telegram"; unset with no chat): agent-tasks sends it with
+                      the chat id, tg-send picks its notice adapter by it (docs/architecture/chat-channels.md)
     RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail"; root
                       records all but "decision": lib/tracing/turn_record.py
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
@@ -93,7 +95,7 @@ from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_s
 from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
-from chat import gpu_wake
+from chat import DEFAULT_PLATFORM, gpu_wake
 import host_config  # same directory
 import job_routes
 from devjobs import job_failures
@@ -167,6 +169,11 @@ def now_text(tz_name=None):
 
 
 NOTICES = None  # the bridge's notice sender (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
+
+
+def turn_platform():
+    """The chat platform of the turns this bridge runs (its channel's), for RA_PLATFORM."""
+    return getattr(NOTICES, "platform", None) or DEFAULT_PLATFORM
 
 
 def agent_features(agent, model=None, *, timeout=10):  # optional provider_features, as a set; model: the conversation's
@@ -243,7 +250,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
-                 RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
+                 RA_CHAT_ID=str(chat_id or ""), RA_PLATFORM=turn_platform() if chat_id else None,
+                 RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
                  RA_CODEX_SANDBOX=sandbox,
                  RA_ORDERED_ROUTE="1" if ordered else None,

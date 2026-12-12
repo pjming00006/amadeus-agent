@@ -1,0 +1,3047 @@
+{
+ "agent_tasks": [
+  {
+   "case": "create/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build"
+   ],
+   "requests": [
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build"
+   ],
+   "requests": [
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build"
+   ],
+   "requests": [
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-todo/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--todo",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Call the dentist"
+   ],
+   "requests": [
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Call the dentist",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "kind": "todo",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "kind": "todo"
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-todo/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--todo",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Call the dentist"
+   ],
+   "requests": [
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Call the dentist",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "kind": "todo",
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "kind": "todo"
+    }
+   ],
+   "bot": [
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-todo/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--todo",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Call the dentist"
+   ],
+   "requests": [
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Call the dentist",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "kind": "todo"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "kind": "todo"
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-private/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "private"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-private/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "private"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "-1009",
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in private",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "private"
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-private/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "private"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-title/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "Team"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "42",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-title/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "Team"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-title/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "Team"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "42"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-id/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "-1009"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "42",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-id/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "-1009"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in Telegram",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-id/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "-1009"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "42"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-old-id/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "-1007"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1008",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "42",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team 2\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team 2\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1008
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "sendMessage",
+     -1008
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-old-id/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "-1007"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1008",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "-1009",
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team 2\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team 2\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1008
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "sendMessage",
+     -1008
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-old-id/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "-1007"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    },
+    {
+     "action": "create",
+     "platform": "telegram",
+     "chat_id": "-1008",
+     "user_id": "42",
+     "schedule": null,
+     "at": "2026-11-25 09:00",
+     "prompt": "Check the build",
+     "summary": "Wed Nov 25, 09:00",
+     "until": null,
+     "from_chat_id": "42"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    },
+    {
+     "ok": true,
+     "id": "t0004",
+     "state": "pending: the user must tap Confirm in \"Team 2\"",
+     "schedule": "at(2026-11-25T09:00:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+     "profile": "default",
+     "chat": "\"Team 2\""
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "getChatMember",
+     -1008
+    ],
+    [
+     "getChat",
+     -1008
+    ],
+    [
+     "sendMessage",
+     -1008
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "create-chat-unknown/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "Nowhere"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 1
+  },
+  {
+   "case": "create-chat-unknown/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "Nowhere"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 1
+  },
+  {
+   "case": "create-chat-unknown/unset",
+   "env": {},
+   "argv": [
+    "create",
+    "--at",
+    "2026-11-25 09:00",
+    "--summary",
+    "Wed Nov 25, 09:00",
+    "--prompt",
+    "Check the build",
+    "--chat",
+    "Nowhere"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "known": [
+      "-1009",
+      "-1011"
+     ],
+     "platform": "telegram"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 1
+  },
+  {
+   "case": "followup/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "followup",
+    "--in",
+    "2d",
+    "--reason",
+    "Hotel reply",
+    "--prompt",
+    "Check mail for the hotel"
+   ],
+   "requests": [
+    {
+     "action": "followup",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "prompt": "Check mail for the hotel",
+     "reason": "Hotel reply",
+     "at": null,
+     "in": "2d",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "f0004",
+     "kind": "followup",
+     "state": "active (the owner was told and can cancel it)",
+     "schedule": "at(2026-11-26T18:28:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Thu Nov 26 18:28 PST (in 2d)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "followup/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "followup",
+    "--in",
+    "2d",
+    "--reason",
+    "Hotel reply",
+    "--prompt",
+    "Check mail for the hotel"
+   ],
+   "requests": [
+    {
+     "action": "followup",
+     "platform": "telegram",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "prompt": "Check mail for the hotel",
+     "reason": "Hotel reply",
+     "at": null,
+     "in": "2d",
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": false,
+     "error": "Follow-ups can only be set from the owner's private chat with the bot. Use `agent-tasks create` instead (the owner confirms it)."
+    }
+   ],
+   "bot": [],
+   "exit": 1
+  },
+  {
+   "case": "followup/unset",
+   "env": {},
+   "argv": [
+    "followup",
+    "--in",
+    "2d",
+    "--reason",
+    "Hotel reply",
+    "--prompt",
+    "Check mail for the hotel"
+   ],
+   "requests": [
+    {
+     "action": "followup",
+     "platform": "telegram",
+     "chat_id": "42",
+     "user_id": "42",
+     "prompt": "Check mail for the hotel",
+     "reason": "Hotel reply",
+     "at": null,
+     "in": "2d"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "f0004",
+     "kind": "followup",
+     "state": "active (the owner was told and can cancel it)",
+     "schedule": "at(2026-11-26T18:28:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Thu Nov 26 18:28 PST (in 2d)",
+     "profile": "default"
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "edit/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "edit",
+    "t0001",
+    "--effort",
+    "low"
+   ],
+   "requests": [
+    {
+     "action": "edit",
+     "platform": "telegram",
+     "preferences": {
+      "reasoning_effort": "low"
+     },
+     "id": "t0001",
+     "chat_id": "42",
+     "user_id": "42",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0001",
+     "state": "waiting for the owner to confirm in Telegram",
+     "preferences": {
+      "reasoning_effort": "low"
+     }
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "edit/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "edit",
+    "t0001",
+    "--effort",
+    "low"
+   ],
+   "requests": [
+    {
+     "action": "edit",
+     "platform": "telegram",
+     "preferences": {
+      "reasoning_effort": "low"
+     },
+     "id": "t0001",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0001",
+     "state": "waiting for the owner to confirm in Telegram",
+     "preferences": {
+      "reasoning_effort": "low"
+     }
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "edit/unset",
+   "env": {},
+   "argv": [
+    "edit",
+    "t0001",
+    "--effort",
+    "low"
+   ],
+   "requests": [
+    {
+     "action": "edit",
+     "platform": "telegram",
+     "preferences": {
+      "reasoning_effort": "low"
+     },
+     "id": "t0001",
+     "chat_id": "42",
+     "user_id": "42"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0001",
+     "state": "waiting for the owner to confirm in Telegram",
+     "preferences": {
+      "reasoning_effort": "low"
+     }
+    }
+   ],
+   "bot": [
+    [
+     "sendMessage",
+     42
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "cancel/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "cancel",
+    "t0002"
+   ],
+   "requests": [
+    {
+     "action": "cancel",
+     "platform": "telegram",
+     "id": "t0002"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0002",
+     "state": "cancelled"
+    }
+   ],
+   "bot": [],
+   "exit": 0
+  },
+  {
+   "case": "cancel/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "cancel",
+    "t0002"
+   ],
+   "requests": [
+    {
+     "action": "cancel",
+     "platform": "telegram",
+     "id": "t0002"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0002",
+     "state": "cancelled"
+    }
+   ],
+   "bot": [],
+   "exit": 0
+  },
+  {
+   "case": "cancel/unset",
+   "env": {},
+   "argv": [
+    "cancel",
+    "t0002"
+   ],
+   "requests": [
+    {
+     "action": "cancel",
+     "platform": "telegram",
+     "id": "t0002"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "id": "t0002",
+     "state": "cancelled"
+    }
+   ],
+   "bot": [],
+   "exit": 0
+  },
+  {
+   "case": "move/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "move",
+    "t0001"
+   ],
+   "requests": [
+    {
+     "action": "move",
+     "platform": "telegram",
+     "id": "t0001",
+     "chat_id": "42",
+     "user_id": "42",
+     "conv_id": "a1b2c3d4"
+    }
+   ],
+   "answers": [
+    {
+     "id": "t0001",
+     "summary": "Daily check",
+     "from_chat": "42",
+     "ok": false,
+     "error": "t0001 already delivers to this chat (private); nothing to move"
+    }
+   ],
+   "bot": [],
+   "exit": 1
+  },
+  {
+   "case": "move/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "move",
+    "t0001"
+   ],
+   "requests": [
+    {
+     "action": "move",
+     "platform": "telegram",
+     "id": "t0001",
+     "chat_id": "-1009",
+     "user_id": "42",
+     "conv_id": "b2c3d4e5"
+    }
+   ],
+   "answers": [
+    {
+     "id": "t0001",
+     "summary": "Daily check",
+     "from_chat": "42",
+     "ok": true,
+     "state": "waiting: the owner must tap Confirm in this chat",
+     "now_delivers_to": "private"
+    }
+   ],
+   "bot": [
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "move/unset",
+   "env": {},
+   "argv": [
+    "move",
+    "t0001"
+   ],
+   "requests": [],
+   "answers": [],
+   "bot": [],
+   "exit": 1
+  },
+  {
+   "case": "list/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "list"
+   ],
+   "requests": [
+    {
+     "action": "list",
+     "platform": "telegram"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "timezone": "America/Los_Angeles",
+     "tasks": [
+      {
+       "id": "t0001",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Daily check",
+       "profile": "default",
+       "prompt": "Daily check: report",
+       "chat": "private",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      },
+      {
+       "id": "t0002",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Team digest",
+       "profile": "default",
+       "prompt": "Team digest: report",
+       "chat": "\"Team\"",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      },
+      {
+       "id": "t0003",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Old team digest",
+       "profile": "default",
+       "prompt": "Old team digest: report",
+       "chat": "-1007",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1007
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "list/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "list"
+   ],
+   "requests": [
+    {
+     "action": "list",
+     "platform": "telegram"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "timezone": "America/Los_Angeles",
+     "tasks": [
+      {
+       "id": "t0001",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Daily check",
+       "profile": "default",
+       "prompt": "Daily check: report",
+       "chat": "private",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      },
+      {
+       "id": "t0002",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Team digest",
+       "profile": "default",
+       "prompt": "Team digest: report",
+       "chat": "\"Team\"",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      },
+      {
+       "id": "t0003",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Old team digest",
+       "profile": "default",
+       "prompt": "Old team digest: report",
+       "chat": "-1007",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1007
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "list/unset",
+   "env": {},
+   "argv": [
+    "list"
+   ],
+   "requests": [
+    {
+     "action": "list",
+     "platform": "telegram"
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "timezone": "America/Los_Angeles",
+     "tasks": [
+      {
+       "id": "t0001",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Daily check",
+       "profile": "default",
+       "prompt": "Daily check: report",
+       "chat": "private",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      },
+      {
+       "id": "t0002",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Team digest",
+       "profile": "default",
+       "prompt": "Team digest: report",
+       "chat": "\"Team\"",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      },
+      {
+       "id": "t0003",
+       "kind": "task",
+       "state": "active",
+       "schedule": "cron(0 9 * * ? *)",
+       "timezone": "America/Los_Angeles",
+       "until": null,
+       "summary": "Old team digest",
+       "profile": "default",
+       "prompt": "Old team digest: report",
+       "chat": "-1007",
+       "next_run": "Wed Nov 25 09:00 PST (in 14h 32m)",
+       "active_since": "2026-11-24T18:28:00-08:00"
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1007
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "chats/private",
+   "env": {
+    "RA_CHAT_ID": "42",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "a1b2c3d4"
+   },
+   "argv": [
+    "chats"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "platform": "telegram",
+     "known": [
+      "-1009",
+      "-1011"
+     ]
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "chats/group",
+   "env": {
+    "RA_CHAT_ID": "-1009",
+    "RA_USER_ID": "42",
+    "RA_CONV_ID": "b2c3d4e5"
+   },
+   "argv": [
+    "chats"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "platform": "telegram",
+     "known": [
+      "-1009",
+      "-1011"
+     ]
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 0
+  },
+  {
+   "case": "chats/unset",
+   "env": {},
+   "argv": [
+    "chats"
+   ],
+   "requests": [
+    {
+     "action": "chats",
+     "platform": "telegram",
+     "known": [
+      "-1009",
+      "-1011"
+     ]
+    }
+   ],
+   "answers": [
+    {
+     "ok": true,
+     "chats": [
+      {
+       "chat_id": "42",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0001"
+       ],
+       "kind": "private",
+       "title": null,
+       "label": "private"
+      },
+      {
+       "chat_id": "-1009",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0002"
+       ],
+       "kind": "group",
+       "title": "Team",
+       "label": "\"Team\"",
+       "reachable": true
+      },
+      {
+       "chat_id": "-1008",
+       "platform": "telegram",
+       "tasks": 1,
+       "task_ids": [
+        "t0003"
+       ],
+       "was": [
+        "-1007"
+       ],
+       "kind": "group",
+       "title": "Team 2",
+       "label": "\"Team 2\"",
+       "reachable": true
+      }
+     ]
+    }
+   ],
+   "bot": [
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "getChat",
+     -1007
+    ],
+    [
+     "getChat",
+     -1011
+    ],
+    [
+     "getChat",
+     -1008
+    ]
+   ],
+   "exit": 0
+  }
+ ],
+ "tg_send": [
+  {
+   "case": "owner",
+   "env": {
+    "RA_CHAT_ID": "42"
+   },
+   "sent": [
+    [
+     "sendDocument",
+     "42",
+     "document"
+    ]
+   ]
+  },
+  {
+   "case": "second-owner",
+   "env": {
+    "RA_CHAT_ID": "43"
+   },
+   "sent": [
+    [
+     "sendDocument",
+     "43",
+     "document"
+    ]
+   ]
+  },
+  {
+   "case": "group",
+   "env": {
+    "RA_CHAT_ID": "-1009"
+   },
+   "sent": [
+    [
+     "sendDocument",
+     "42",
+     "document"
+    ]
+   ]
+  },
+  {
+   "case": "unset",
+   "env": {},
+   "sent": [
+    [
+     "sendDocument",
+     "42",
+     "document"
+    ]
+   ]
+  }
+ ]
+}

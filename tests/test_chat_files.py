@@ -543,7 +543,7 @@ class TgSendTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.up = FakeUploader()
         cfg = {"telegram_user_ids": ["42", "43"], "bot_token_parameter": "/x/token"}
-        adapter = tg_send.telegram_notices
+        adapter = tg_send.DEFAULT_ADAPTER
         self.enterContext(mock.patch.object(adapter.host_config, "aws_client"))
         self.enterContext(mock.patch.object(adapter.host_config, "chat_config", return_value=cfg))
         self.enterContext(mock.patch.object(adapter, "telegram_channel",
@@ -557,12 +557,12 @@ class TgSendTest(unittest.TestCase):
         return p
 
     def test_method_choice(self):
-        self.assertEqual(tg_send.telegram_notices._file_type("a.JPG", 100), ("sendPhoto", "photo", "image/jpeg"))
-        self.assertEqual(tg_send.telegram_notices._file_type("a.png", 100)[0], "sendPhoto")
-        self.assertEqual(tg_send.telegram_notices._file_type("a.png", 11 * 1024 * 1024)[0], "sendDocument")
-        self.assertEqual(tg_send.telegram_notices._file_type("a.gif", 100)[0], "sendDocument")
-        self.assertEqual(tg_send.telegram_notices._file_type("a.pdf", 100), ("sendDocument", "document", "application/pdf"))
-        self.assertEqual(tg_send.telegram_notices._file_type("noext", 100)[2], "application/octet-stream")
+        self.assertEqual(tg_send.DEFAULT_ADAPTER._file_type("a.JPG", 100), ("sendPhoto", "photo", "image/jpeg"))
+        self.assertEqual(tg_send.DEFAULT_ADAPTER._file_type("a.png", 100)[0], "sendPhoto")
+        self.assertEqual(tg_send.DEFAULT_ADAPTER._file_type("a.png", 11 * 1024 * 1024)[0], "sendDocument")
+        self.assertEqual(tg_send.DEFAULT_ADAPTER._file_type("a.gif", 100)[0], "sendDocument")
+        self.assertEqual(tg_send.DEFAULT_ADAPTER._file_type("a.pdf", 100), ("sendDocument", "document", "application/pdf"))
+        self.assertEqual(tg_send.DEFAULT_ADAPTER._file_type("noext", 100)[2], "application/octet-stream")
 
     def test_sends_to_the_owner_chat_only(self):
         p = self.file("chart.png")
@@ -571,9 +571,9 @@ class TgSendTest(unittest.TestCase):
         self.assertEqual(self.up.calls[-1], ("sendPhoto", "43", "photo", "chart.png", 5, "image/png", "Here"))
         tg_send.send(str(self.file("r.pdf")), environ={"RA_CHAT_ID": "-100123"})  # not an owner: ignored
         self.assertEqual(self.up.calls[-1][:3], ("sendDocument", "42", "document"))
-        self.assertEqual(tg_send.telegram_notices.configured_private({"telegram_user_ids": [42]}).owner, "42")
+        self.assertEqual(tg_send.DEFAULT_ADAPTER.configured_private({"telegram_user_ids": [42]}).owner, "42")
         with self.assertRaises(tg_send.Failed):
-            tg_send.telegram_notices.configured_private({"telegram_user_ids": []})
+            tg_send.DEFAULT_ADAPTER.configured_private({"telegram_user_ids": []})
 
     def test_reads_environment_defaults_before_selecting_the_private_chat(self):
         with (mock.patch.dict(os.environ, {"RA_CHAT_ID": ""}),
@@ -632,6 +632,29 @@ class TgSendTest(unittest.TestCase):
             tg_send.send(str(self.file("a.txt")))
         self.assertEqual(tg_send.main([str(self.file("b.txt"))]), 1)
         self.assertEqual(tg_send.main([str(self.file("c.sh"))]), 3)
+
+    def test_platform_picks_the_notice_adapter(self):
+        # RA_PLATFORM=telegram (what the bridge sets with RA_CHAT_ID) is the same as none: the Telegram adapter.
+        out = tg_send.send(str(self.file("r.pdf")), environ={"RA_CHAT_ID": "43", "RA_PLATFORM": "telegram"})
+        self.assertEqual(self.up.calls[-1][:3], ("sendDocument", "43", "document"))
+        self.assertIn("to the owner's Telegram chat", out)
+        from chat import configured_notice_adapter, telegram_notices
+        self.assertIs(configured_notice_adapter(), telegram_notices)
+        self.assertIs(configured_notice_adapter("telegram"), telegram_notices)
+        self.assertIsNone(configured_notice_adapter("slack"))
+
+    def test_platform_without_adapter_is_refused_and_nothing_sent(self):
+        # Never sent to the owner's Telegram chat instead: refused (exit 3), the same chat id included.
+        for env in ({"RA_CHAT_ID": "42", "RA_PLATFORM": "slack"}, {"RA_CHAT_ID": "C123", "RA_PLATFORM": "slack"}):
+            with self.assertRaisesRegex(tg_send.Refused, "'slack' chat"):
+                tg_send.send(str(self.file("r.pdf")), "Here", environ=env)
+        with mock.patch.dict(os.environ, {"RA_CHAT_ID": "42", "RA_PLATFORM": "slack"}):
+            self.assertEqual(tg_send.main([str(self.file("r.pdf"))]), 3)
+        self.assertEqual(self.up.calls, [])
+        from chat import owner_notice
+        with self.assertRaisesRegex(owner_notice.DeliveryError, "slack"):
+            owner_notice.send_file(owner_notice.Private("42"), "r.pdf", b"hello", platform="slack")
+        self.assertEqual(self.up.calls, [])
 
     def test_blocked_extensions_match_ra_email(self):
         ra = support.load_tool("ra-email")
