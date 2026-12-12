@@ -61,7 +61,7 @@ from datetime import datetime, timedelta, timezone
 
 import host_config  # same directory
 from chat import owner_notice
-from chat.notice_format import MD_SPECIAL, md_escape, notice, shorten
+from chat.notice_format import md_escape, notice, shorten
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/overview.json"
@@ -75,9 +75,6 @@ LINE_CHARS = 60
 APPROVALS = {"email": ("📧", "Email"), "drive": ("📁", "Drive share"), "calendar": ("📅", "Calendar"),
              "app": ("🧾", "App request"), "repo": ("📦", "New repo")}
 CLOSED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed")
-# Before the card text became Markdown, the saved "body" was the card's Telegram HTML (see same_body()).
-LEGACY_TOKEN = re.compile(f"\\\\([{MD_SPECIAL}])|\\*\\*|[&<>]")
-LEGACY_ESC = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
 REMOTE_KEY = re.compile(r"events/\d{4}/\d{2}/\d{2}/\d{6}-repo-[^/]*\.json")  # activity.object_key(), repo only
 log = host_config.log
 _lock = threading.Lock()  # one refresh or toggle at a time: STATE and the message
@@ -185,24 +182,11 @@ def esc(text):
     return md_escape(str(text or ""))
 
 
-def legacy_body(body):
-    """body as main saved it before the card became Markdown: **bold** -> <b>, escapes -> the HTML-escaped character."""
-    bold = False
-
-    def one(m):
-        nonlocal bold
-        if m.group() == "**":
-            bold = not bold
-            return "<b>" if bold else "</b>"
-        char = m.group(1) or m.group()
-        return LEGACY_ESC.get(char, char)
-    return LEGACY_TOKEN.sub(one, body)
-
-
-def same_body(saved, body):
-    """The change check: also true for the same card saved as HTML by the code before the Markdown body, so the
-    first refresh after the upgrade behaves (edits, traces) as it would have without the upgrade."""
-    return saved == body or (isinstance(saved, str) and saved.startswith("📌 <b>") and saved == legacy_body(body))
+def same_body(saved, body, rendered):
+    """The change check. Before the card text became Markdown, the saved "body" was the card as the chat platform
+    drew it (Telegram HTML); rendered(body) gives that form, so the first refresh after the upgrade behaves (edits,
+    traces) as it would have without the upgrade."""
+    return saved == body or (isinstance(saved, str) and saved.startswith("📌 <b>") and saved == rendered(body))
 
 
 def short(text, limit=LINE_CHARS):
@@ -437,7 +421,7 @@ class Overview:
                   "queued": len(data.get("queued") or []), "due": len(data.get("due") or [])}
         reason = "partial" if failed else None
         mid = st.get("message_id")
-        changed = not mid or not same_body(st.get("body"), body)
+        changed = not mid or not same_body(st.get("body"), body, self.bridge.notices.render_card)
         if not changed and not safety:
             if reason:
                 tracing.write_action("bridge", "overview.refresh", "error", reason, trace, mode="unchanged", **counts)

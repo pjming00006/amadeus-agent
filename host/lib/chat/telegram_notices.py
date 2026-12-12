@@ -118,6 +118,9 @@ class TelegramNotices:
     def edit_text(self, destination, message_id, text, *, html=False, buttons=None):
         return self._client.edit_text(_chat(destination), message_id, text, html=html, buttons=buttons)
 
+    def render_card(self, text):
+        return telegram_format.card_html(text)
+
     def send_card(self, destination, text, *, markdown=False):
         if markdown:
             return self.groups.send_card(_chat(destination), _card_html(text), html=True)
