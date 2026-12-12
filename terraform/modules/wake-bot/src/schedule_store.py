@@ -14,7 +14,7 @@ time zone: another scheduler's adapter would have to accept them.
 Errors: NotFound and Rejected, with the scheduler's own text. Anything else the scheduler raises propagates as it is.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 
@@ -36,6 +36,7 @@ class Schedule:
     created: datetime | None = None
     modified: datetime | None = None
     task: dict | None = None
+    firing_key: str | None = field(default=None, repr=False)
 
 
 def _adapter():

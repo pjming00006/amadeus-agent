@@ -107,6 +107,14 @@ data "aws_iam_policy_document" "host_chat" {
     resources = ["arn:aws:scheduler:${local.region}:${local.account}:schedule/${aws_scheduler_schedule_group.tasks.name}/*"]
   }
 
+  # Recurring to-do target inputs carry a private credential for Scheduler's firing timestamp.
+  statement {
+    sid       = "DenyReadingTaskSchedules"
+    effect    = "Deny"
+    actions   = ["scheduler:GetSchedule"]
+    resources = ["arn:aws:scheduler:${local.region}:${local.account}:schedule/${aws_scheduler_schedule_group.tasks.name}/*"]
+  }
+
   # New-repo requests are written only by the Lambda: a host-written one would skip its checks.
   # (The host role has no parameter writes and the boundary allows none; this keeps it that way.)
   statement {

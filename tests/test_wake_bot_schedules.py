@@ -142,7 +142,14 @@ class ScheduleStoreTest(unittest.TestCase):
                              schedule="cron(0 9 * * ? *)")
         task = {"id": "tabab", "platform": "telegram", "chat_id": 42, "user_id": "42", "profile_id": None,
                 "prompt": "Water the plants", "summary": "Daily", "kind": "todo", "nonce": nonce}
-        self.assertEqual(self.created(), self.expected(task, "cron(0 9 * * ? *)", "DISABLED", "Daily"))
+        expected = self.expected(task, "cron(0 9 * * ? *)", "DISABLED", "Daily")
+        timing = {"firing_key": "ab" * 32, "scheduled_time": "<aws.scheduler.scheduled-time>"}
+        expected["Target"]["Input"] = json.dumps({"scheduled_task": task, **timing})
+        self.assertEqual(self.created(), expected)
+        moved = dict(task, chat_id=-1009)
+        schedule_store.update("tabab", task=moved)
+        self.assertEqual(json.loads(self.sched.schedules["tabab"]["Target"]["Input"]),
+                         {"scheduled_task": moved, **timing})
 
     def test_followup_parameters(self):
         nonce = self.request(action="followup", prompt="Check mail", reason="Hotel reply", **{"in": "1d"})

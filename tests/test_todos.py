@@ -96,6 +96,8 @@ class TodoLambdaTest(unittest.TestCase):
         sent = self.fire_setup()
         tid = tasks.create(chat("7"), "42", "Water the plants", "Daily 09:00", "cron(0 9 * * ? *)",
                            enabled=True, kind="todo")
+        # Existing schedules carry only the stored task.
+        self.sched.schedules[tid]["Target"]["Input"] = json.dumps({"scheduled_task": self.stored(tid)})
         for minute in (0, 40):  # first try, then a Scheduler retry 40 min later
             self.now = datetime(2026, 11, 25, 9, minute, 3, tzinfo=LA)
             h.handle_scheduled({"id": tid})
@@ -195,6 +197,40 @@ class TodoCardTest(unittest.TestCase):
         self.assertEqual(len(self.cards.todos.open_in(FIRST)), 1)
         self.assertIn("To-dos: 1 open", self.message()["text"])
         self.assertEqual(self.bridge.marker.get("kind"), "task", "counts for the idle clock like a task")
+
+    def test_close_scheduler_firings_and_retry_deliver_two_cards(self):
+        lambda_test = TodoLambdaTest()
+        lambda_test.setUp()
+        self.addCleanup(lambda_test.doCleanups)
+        queued = lambda_test.fire_setup()
+        self.promote()
+
+        with mock.patch.object(tasks.settings_runtime, "values", return_value=(3, 20)):
+            tid = tasks.create(chat(FIRST), OWNER, "Water the plants", "Morning", "cron(0,3,15,30,45 9 * * ? *)",
+                               enabled=True, kind="todo")
+        event = json.loads(lambda_test.sched.schedules[tid]["Target"]["Input"])
+        self.assertEqual(event["scheduled_time"], "<aws.scheduler.scheduled-time>")
+
+        lambda_test.now = datetime(2026, 11, 25, 9, 0, 10, tzinfo=LA)
+        event["scheduled_time"] = "2026-11-25T17:00:00Z"
+        for invalid, reason in (({"firing_key": None}, "bad firing key"),
+                                ({"firing_key": "0" * 64}, "bad firing key"),
+                                ({"scheduled_time": "bogus"}, "bad scheduled time"),
+                                ({"scheduled_time": "2026-11-25T17:15:00Z"}, "not due")):
+            h.dispatch(event | invalid, None)
+            self.assertEqual(queued, [])
+            self.assertEqual(tasks.activity.RECORDED[-1]["details"]["reason"], reason)
+
+        for delivered, scheduled in ((0, 0), (3, 3), (44, 0)):
+            lambda_test.now = datetime(2026, 11, 25, 9, delivered, 10, tzinfo=LA)
+            h.dispatch(dict(event, scheduled_time=f"2026-11-25T17:{scheduled:02d}:00Z"), None)
+            self.assertNotIn(event["firing_key"], json.dumps(queued[-1]))
+            self.dispatch(queued[-1])
+        self.assertEqual(len(queued), 3)
+        self.assertEqual([body["todo"]["due"] for body in queued],
+                         ["2026-11-25T17:00:00Z", "2026-11-25T17:03:00Z", "2026-11-25T17:00:00Z"])
+        self.assertEqual(len(self.todo_cards()), 2)
+        self.assertEqual(len(self.cards.todos.open_in(FIRST)), 2)
 
     def test_clear_from_the_card_is_durable_and_repeat_unauthorized_and_cross_group_taps_are_harmless(self):
         self.promote()

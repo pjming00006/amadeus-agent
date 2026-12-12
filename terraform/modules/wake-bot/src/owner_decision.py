@@ -29,6 +29,10 @@ _switch = _fields("act", "mode", "n", "iat", "exp", "u")
 _route = _fields("act", "op", "kind", "agent", "account", "n", "iat", "exp", "u")
 
 
+def _email_card(token):
+    return _card(token) + ("\n" + token["card"] + "\n" + token["footer"] if "card" in token else "")
+
+
 def _route_command(token):
     # Older queued commands have no mode field.
     return _route(token) + ("\n" + token["mode"] if "mode" in token else "")
@@ -48,7 +52,7 @@ def _deploy(token):
 
 
 KINDS = {
-    "email": ("ra-email-approval/v1", _card),
+    "email": ("ra-email-approval/v1", _email_card),
     "drive": ("ra-drive-share/v1", _card),
     "app": ("ra-app-approval/v1", _card),
     "calendar": ("ra-calendar-event/v1", _card),

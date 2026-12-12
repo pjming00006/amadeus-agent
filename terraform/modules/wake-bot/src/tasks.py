@@ -59,11 +59,10 @@ is in that chat and posts a Confirm/Cancel card there (move_text); only the owne
 this Lambda rendered it, moves the schedule's target (retarget, the same rewrite as a migrated group's), to the chat
 the tapped card is in. Cancel changes nothing. Request and tap are activity events.
 
-Firing (fired, handler.handle_scheduled): the host's role may invoke this function too, so the event's
-task is never trusted. Only its id counts; the prompt, chat, user, profile and kind come from the stored
-schedule, which must exist, be enabled and due now (not_due); anything else is refused with an activity
-event (fire/refused, id and reason code only). One-time schedules are therefore kept until they fire
-and deleted right after (after_fire) or by prune.
+Firing (fired, handler.handle_scheduled): the host's role may invoke this function too. The prompt, chat,
+user, profile and kind come from the stored schedule, which must exist, be enabled and due now. New
+recurring to-dos authenticate the occurrence timestamp carried by Scheduler. Refusals record the id
+and reason code. One-time schedules are kept until they fire and deleted right after (after_fire) or by prune.
 
 Follow-ups are named f<hex> (tasks: t<hex>) and carry "kind": "followup". They are kept
 after they ran or were cancelled (cancel disables them), so the
@@ -547,8 +546,10 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
         task["origin_trace_id"] = origin_trace_id
-    schedule_store.create(schedule_store.Schedule(
-        id=task_id, expression=expression, timezone=zone_name, enabled=enabled, end=end, task=task), description=summary)
+    firing_key = pysecrets.token_hex(32) if kind == TODO and expression.startswith("cron(") else None
+    schedule_store.create(schedule_store.Schedule(id=task_id, expression=expression, timezone=zone_name,
+                                                  enabled=enabled, end=end, task=task, firing_key=firing_key),
+                          description=summary)
     return task_id
 
 
@@ -714,9 +715,8 @@ def prune(items, now=None):
 # --- A schedule firing (handler.handle_scheduled) -------------------------------------
 
 # The host's instance role may invoke this function (agent-tasks), so a {"scheduled_task": ...} event proves
-# nothing: anything on the host could send one with its own prompt and chat. Only the id counts; the task
-# that runs is the one stored with the schedule, which only this function writes (the host role can't
-# create or change schedules, chat.tf DenyChangingTaskSchedules). The schedule must also be active and due.
+# nothing: anything on the host could send one with its own prompt and chat. Run only the stored task,
+# which the host role cannot read or change in Scheduler. The schedule must also be active and due.
 FIRE_EARLY = timedelta(minutes=5)  # clock skew between Scheduler and this function
 FIRE_LATE = FOLLOWUP_RETRY_WINDOW + timedelta(minutes=10)  # Scheduler's retries + Lambda's async queue
 
@@ -748,9 +748,9 @@ def not_due(s, now):
     return None
 
 
-def fired(event_task, now=None):
-    """(task, None): the stored task to run for a schedule firing, or (None, reason) to refuse it. Only
-    event_task's id is used; reason is a fixed code (no prompt text)."""
+def fired(event_task, now=None, *, firing_key=None, scheduled_time=None):
+    """Return ((schedule, task, occurrence), None), or (None, fixed refusal reason). Only use the stored
+    task, and require the private key from the scheduler payload before accepting its timestamp."""
     task_id = event_task.get("id") if isinstance(event_task, dict) else None
     if not is_task_id(task_id):
         return None, "bad id"
@@ -764,8 +764,22 @@ def fired(event_task, now=None):
         return None, "id mismatch"
     if not s.enabled:
         return None, "not active"
-    reason = not_due(s, now or now_utc())
-    return (None, reason) if reason else ((s, t), None)
+    now = now or now_utc()
+    if s.firing_key is None:
+        reason = not_due(s, now)
+        return (None, reason) if reason else ((s, t, None), None)
+    if (not isinstance(firing_key, str) or not firing_key.isascii()
+            or not pysecrets.compare_digest(s.firing_key, firing_key)):
+        return None, "bad firing key"
+    try:
+        when = datetime.strptime(scheduled_time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None, "bad scheduled time"
+    if (not when - FIRE_EARLY <= utc(now) <= when + FIRE_LATE
+            or (s.created and when < utc(s.created).replace(second=0, microsecond=0))
+            or (s.end and when > utc(s.end))):
+        return None, "not due"
+    return (s, t, when), None
 
 
 def after_fire(s, t):
@@ -780,9 +794,7 @@ def after_fire(s, t):
 
 
 def occurrence_time(s, now=None):
-    """The scheduled time (aware, local) of the firing happening now: at()'s own time, or the latest cron firing
-    from FIRE_LATE ago to FIRE_EARLY ahead (a retry keeps the time of the firing it retries), else now to the
-    minute. The host keys a to-do's occurrence by it, so a retried or re-queued firing is never a second one."""
+    """For older scheduler payloads, use the at() time or the latest cron match in the firing window."""
     zone = schedule_zone(s)
     now = (now or now_utc()).astimezone(zone)
     expr = s.expression
@@ -798,9 +810,9 @@ def occurrence_time(s, now=None):
     return last or now.replace(second=0, microsecond=0)
 
 
-def todo_body(s, t, trace_id, now=None):
+def todo_body(s, t, trace_id, when=None):
     """The chat queue body for a to-do firing: no prompt to run, only the card's facts (host lib/chat/todos.py)."""
-    when = occurrence_time(s, now)
+    when = when or occurrence_time(s)
     return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "user_id": t.get("user_id"),
             "trace_id": trace_id,
             "todo": {"id": t["id"], "text": t.get("prompt") or "", "summary": t.get("summary") or "",

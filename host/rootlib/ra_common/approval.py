@@ -143,22 +143,25 @@ def load_approval_key(p, parent, private=False):
     return key
 
 
-def signing_input(domain, t):
+def signing_input(domain, t, extra=()):
     """What the Lambda signs for a tap: the tool's own first line (domain), so an approval for one tool can
     never pass for another's."""
-    return "\n".join([domain, t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+    return "\n".join([domain, t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"],
+                      *(t[name] for name in extra)]).encode()
 
 
-def check_token(token, key, now, domain, actions, again="ask the agent to make the request again"):
+def check_token(token, key, now, domain, actions, again="ask the agent to make the request again", *, extra=None):
     """The signed tap {"v", "id", "h", "a", "exp", "p", "u", "sig"} if it is well-formed, signed with key in
-    `domain`, for one of `actions` and not expired; Refused otherwise."""
+    `domain`, for one of `actions` and not expired. If any extension field is present, check and sign all of them."""
     shape = {"v": lambda v: v == 1, "id": REQUEST_ID.fullmatch, "h": REQUEST_HASH.fullmatch,
              "a": tuple(actions).__contains__, "exp": lambda v: type(v) is int, "p": HEX64, "u": USER_ID,
              "sig": HEX64}
+    extension = extra if extra and isinstance(token, dict) and token.keys() & extra.keys() else {}
+    shape.update(extension)
     if not (isinstance(token, dict) and set(token) == set(shape) and all(
             (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in shape.items())):
         raise Refused("not a well-formed approval")
-    if not signed.verify(key, signing_input(domain, token), token["sig"]):
+    if not signed.verify(key, signing_input(domain, token, extension), token["sig"]):
         raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
     if token["exp"] <= now:
         raise Refused(f"the approval expired; {again}")

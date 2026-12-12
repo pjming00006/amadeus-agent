@@ -224,6 +224,8 @@ ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl i
 DRAFT_ID = re.compile(r"[0-9a-f]{12}")
 ACTIONS = ("send", "allow", "discard")
 SIGNING_DOMAIN = "ra-email-approval/v1"  # the wake bot's owner_decision.py; /sendas taps: "ra-email-sendas/v1"
+CARD_FIELDS = {"card": re.compile(r"-?[1-9][0-9]{0,19}:[1-9][0-9]{0,19}").fullmatch,
+               "footer": lambda value: value == "" or approval.HEX64(value)}
 SENDAS_MODES = ("bot", "me")
 FROM_NEEDS_PROPOSE = ("--from only works with --propose (a draft the owner approves in Telegram); nothing was "
                       "sent. Mail that goes out without the owner's tap is always from the bot")
@@ -1291,9 +1293,17 @@ def apply_sendas(token, now=None):
 
 
 class DraftRateLimited(approval.RateLimited):
-    def __init__(self, reason, preview):
+    def __init__(self, reason, preview, digest, card, key):
         super().__init__(reason)
         self.preview = preview
+        self.footer = EMAIL_QUOTA_FOOTER + reason.removeprefix("rate limit: ")
+        self.retry_hash = (retry_card_hash(key, digest, card, hashlib.sha256(self.footer.encode()).hexdigest())
+                           if card else None)
+
+
+def retry_card_hash(key, digest, card, footer_hash):
+    """Authenticate the exact quota footer for this draft and this card."""
+    return signed.mac(key, "ra-email-quota-card/v1", f"{digest}\n{card}\n{footer_hash}")[:32]
 
 
 class PeerBudget(Refused):
@@ -1334,7 +1344,7 @@ def reserve_peer_send(meta, registry, peers, now):
         bucket.take(now)
 
 
-def take_draft(token, now, registry=None):
+def take_draft(token, now, registry, key):
     """Under the lock: the pending draft the token names, unchanged and matching what the owner saw,
     used up (renamed to <id>.used.json) before anything is sent. Returns (meta, raw bytes)."""
     did = token["id"]
@@ -1346,7 +1356,8 @@ def take_draft(token, now, registry=None):
             raise Refused(f"draft {did} isn't pending (expired or discarded)")
         meta = json.loads(read_private(draft_file(did)))
         h = approval.request_hash(meta)  # binds the sha256 of the exact message bytes too
-        if meta.get("id") != did or not signed.matches(h, token["h"]):
+        expected = retry_card_hash(key, h, token["card"], token["footer"]) if token.get("footer") else h
+        if meta.get("id") != did or not signed.matches(expected, token["h"]):
             raise Refused(f"draft {did} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"draft {did} expired")
@@ -1385,7 +1396,7 @@ def take_draft(token, now, registry=None):
             elif token["a"] != "discard":
                 take_send_slots(meta["external"], now)
         except approval.RateLimited as exc:
-            raise DraftRateLimited(str(exc), preview) from exc
+            raise DraftRateLimited(str(exc), preview, h, token.get("card"), key) from exc
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         used.pop("body", None)
         write_private(draft_file(did, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -1398,11 +1409,12 @@ def take_draft(token, now, registry=None):
 def apply_approval(token, now=None):
     """Verify a signed approval and carry it out. Returns the line for the owner."""
     now = int(time.time()) if now is None else now
-    token = approval.check_token(token, load_approval_key(), now, SIGNING_DOMAIN, ACTIONS,
-                                 again="ask the agent to propose the email again")
+    key = load_approval_key()
+    token = approval.check_token(token, key, now, SIGNING_DOMAIN, ACTIONS,
+                                 again="ask the agent to propose the email again", extra=CARD_FIELDS)
     trace(draft_id=token.get("id"))
     with Lock("mail-peers"):
-        return send_approved(token, now)
+        return send_approved(token, now, key)
 
 
 def peer_pauses():
@@ -1425,9 +1437,9 @@ def pause_after_send(thread, count, now):
     return f"\n⏳ Thread {thread} paused. Send /peer resume {thread}."
 
 
-def send_approved(token, now):
+def send_approved(token, now, key):
     registry = mail_registry() if token["a"] != "discard" else None
-    meta, h, raw = take_draft(token, now, registry)
+    meta, h, raw = take_draft(token, now, registry, key)
     peers = peer_recipients(registry, meta["to"] + meta.get("cc", [])) if registry else []
     rcpts, subject, did = meta["to"], meta["subject"], meta["id"]
     trace("email.discard" if token["a"] == "discard" else "email.send", via="telegram_approval",
@@ -1483,7 +1495,7 @@ def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
     code, failed, did, chat = 0, "❌ Email not sent", None, None
-    show, quota_preview = True, None
+    show, quota = True, None
     trace("email.approval")
     try:
         try:
@@ -1514,7 +1526,7 @@ def cmd_approval(stdin):
         outcome("approval-refused", [], "", reason="peer_budget", draft=did)
     except Refused as e:
         if isinstance(e, DraftRateLimited):
-            quota_preview = e.preview
+            quota = e
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
         try:
@@ -1524,17 +1536,17 @@ def cmd_approval(stdin):
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-    notified = quota_preview is None
+    notified = quota is None
     try:
-        if show and quota_preview is None:
+        if show and quota is None:
             invoke_bot({"email_notice": approval.with_chat(
                 {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     result = {"text": text, "ok": code == 0, "notified": notified}
-    if quota_preview is not None:
-        result.update(quota_refusal=True, preview=quota_preview,
-                      quota_footer=EMAIL_QUOTA_FOOTER + text.split("rate limit: ", 1)[-1])
+    if quota is not None:
+        result.update(quota_refusal=True, preview=quota.preview, quota_footer=quota.footer,
+                      quota_hash=quota.retry_hash)
     print(json.dumps(result, ensure_ascii=False))
     return code
 
