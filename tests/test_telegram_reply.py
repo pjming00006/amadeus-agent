@@ -18,7 +18,7 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from chat import telegram_files as tf  # noqa: E402
 from chat import telegram_reply as tr  # noqa: E402
 from support import FakeTelegram, notice_sender  # noqa: E402
@@ -224,7 +224,7 @@ class BridgeReplyTest(unittest.TestCase):
         self.assertTrue(text.endswith("like this?"))
 
     def test_quoted_slash_text_is_chat_not_a_command(self):
-        bridge = tb.Bridge(notice_sender(self.tg), None, "q", {USER}, {})
+        bridge = chat_bridge.Bridge(notice_sender(self.tg), None, "q", {USER}, {})
         body = {"chat_id": 1, "user_id": USER, "text": "explain", "reply_to": {"from": "bot", "text": "/new"}}
         bridge.dispatch({"MessageId": "m1", "ReceiptHandle": "r1", "Body": json.dumps(body),
                          "Attributes": {"SentTimestamp": "1"}})

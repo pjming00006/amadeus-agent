@@ -574,7 +574,7 @@ def cmd_reply(fn):
 #   BRIDGE_IF_UP  same, but only while the host runs; otherwise answered here: nothing queued, no wake
 # Anything else starting with "/" gets UNKNOWN right here. Plain text is chat: queued for the
 # bridge, which runs it in order (one agent turn at a time). The bridge's own table is COMMANDS
-# in host/lib/chat/telegram_bridge.py; the menu and /help text are in commands.py.
+# in host/lib/chat/bridge_controls.py; the menu and /help text are in commands.py.
 # tests/test_commands.py checks that all four agree.
 LAMBDA, BRIDGE, BRIDGE_IF_UP = "lambda", "bridge", "bridge-if-up"
 COMMANDS = {
@@ -799,7 +799,7 @@ CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conver
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "capabilities": re.compile(r"🤖 (?:Agents|Chat profile)"),
-    "fallback": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),       # telegram_bridge.offer_fallback
+    "fallback": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),       # turn_core.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
     **dict.fromkeys(CONVERSATION_NOTICE_VERBS, CONVERSATION_NOTICE_TITLE),  # chat_idle.card (silent fallback)

@@ -28,7 +28,7 @@ import accounts  # noqa: E402
 import agent_memory  # noqa: E402
 import usage_limits  # noqa: E402
 from chat import chat_reply  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 from gateway import model_gateway  # noqa: E402
 from tracing import tracing  # noqa: E402
 

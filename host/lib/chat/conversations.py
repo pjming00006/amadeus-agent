@@ -1,4 +1,4 @@
-"""Telegram chat conversations for the chat bridge (lib/chat/telegram_bridge.py): which conversation a
+"""Telegram chat conversations for the chat bridge (lib/chat/turn_core.py): which conversation a
 message belongs to, so replying to an old message continues that message's conversation.
 
 Chat state (one entry per Telegram chat in telegram-chats.json):

@@ -613,7 +613,7 @@ def task_of(body):
 
 
 def run(tb, notices, agents, msg, state, lock):
-    """The worker runs one decision turn (telegram_bridge.handle): resume the conversation with its pending
+    """The worker runs one decision turn (turn_core.handle): resume the conversation with its pending
     lines. Not resumable (gone, no session, agent unavailable): the lines stay for its next turn."""
     d = msg.get(KIND) if isinstance(msg.get(KIND), dict) else {}
     chat_id, cid, key = msg["chat_id"], d.get("conv_id"), str(msg["chat_id"])

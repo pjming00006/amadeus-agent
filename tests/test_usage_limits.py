@@ -15,7 +15,7 @@ import support
 from support import ROOT
 
 support.stub_boto3()
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
 
 TZ = "America/Los_Angeles"

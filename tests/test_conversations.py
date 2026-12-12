@@ -1,5 +1,5 @@
 """Offline tests for Telegram conversations (host/lib/chat/conversations.py, lib/chat/chat_idle.py,
-lib/chat/bridge_controls.py and their use in lib/chat/telegram_bridge.py): the registry + migration, the
+lib/chat/bridge_controls.py and their use in lib/chat/turn_core.py): the registry + migration, the
 message_id index, reply-to-switch with its notice and "stay" button, /here, /where, fallbacks,
 pruning, the idle notice, and the Lambda's new buttons. Fake Telegram, no network, no AWS.
 """
@@ -23,7 +23,7 @@ from chat.chat_history import handoff_prompt  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
 from chat import telegram_api  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from chat.telegram_format import size  # noqa: E402
 
 USER = "42"
@@ -267,7 +267,7 @@ class BridgeControlsTest(ConversationTestBase):
 
         self.enterContext(mock.patch.object(Change, "threaded", Change.run))
         super().setUp()
-        self.bridge = tb.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
         self.addCleanup(setattr, chat_idle, "minutes", chat_idle.minutes)
         chat_idle.minutes = lambda cfg=None: 30
         self.addCleanup(setattr, chat_idle, "nudge_tokens", chat_idle.nudge_tokens)
@@ -614,7 +614,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.bridge.idle_tick(t0 + 90 * 60)
         self.assertEqual((len(self.tg.sent), len(self.edits())), (n, 1), "one per idle period")
         # Persisted: a new bridge on the saved state doesn't resend.
-        bridge = tb.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, json.loads(tb.STATE_FILE.read_text()))
+        bridge = chat_bridge.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, json.loads(tb.STATE_FILE.read_text()))
         bridge.idle_tick(t0 + 120 * 60)
         self.assertEqual((len(self.tg.sent), len(self.edits())), (n, 1))
         # The next reply starts a new idle period: the old reply's button goes, the new reply gets one.

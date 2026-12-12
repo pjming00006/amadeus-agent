@@ -574,7 +574,7 @@ install_unit() {
   systemctl enable --now "$EVAL_PATH" >/dev/null
   # The chat bridge idles by itself when the wake bot isn't deployed. Restarting
   # it picks up new bridge code. On stop it lets running turns finish (up to 90 s,
-  # telegram_bridge.DRAIN_SECONDS; the unit's TimeoutStopSec covers it), then tells the
+  # bridge_workers.DRAIN_SECONDS; the unit's TimeoutStopSec covers it), then tells the
   # chats of any still running that their reply was interrupted.
   install_chat_units || return 1
   # Don't kill a running job: the worker exits by itself after the job when its code changed.

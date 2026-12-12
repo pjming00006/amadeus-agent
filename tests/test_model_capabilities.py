@@ -16,7 +16,7 @@ from test_chat_models import BridgeBase
 
 import host_config
 import model_capabilities as caps
-from chat import telegram_bridge as tb
+from chat import turn_core as tb
 from gateway import model_gateway
 from tracing import tracing
 

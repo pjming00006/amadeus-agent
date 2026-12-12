@@ -12,7 +12,7 @@ from unittest import mock
 import support
 import turn_replay
 from chat import owner_notice, telegram_api, telegram_notices, turn_channel
-from chat import telegram_bridge as tb
+from chat import turn_core as tb
 
 FIXTURE = json.loads((support.ROOT / "tests/fixtures/chat_turns.json").read_text())
 

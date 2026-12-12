@@ -22,7 +22,7 @@ import named_profiles
 import task_alerts
 from ra_common import agent_profiles, destinations
 support.stub_boto3()
-from chat import telegram_bridge as bridge  # noqa: E402
+from chat import turn_core as bridge  # noqa: E402
 from gateway import model_gateway  # noqa: E402
 from test_trace_analytics import HAVE_DBT, query, run_cli  # noqa: E402
 from tracing import tracing  # noqa: E402

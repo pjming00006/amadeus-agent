@@ -13,7 +13,7 @@ the environment:
     parent isn't an ancestor: it detached itself with setsid/nohup and its parent exited), so it still counts.
     Every process still under the bridge is left out: the bridge itself, its own calls (owner-tap relays,
     task-failure emails) and a concurrent turn (only ancestry decides those). For a read-only kind the bridge
-    runs the turn alone (lib/chat/telegram_bridge.py pick()); a follow-up's run may share the service with
+    runs the turn alone (lib/chat/bridge_workers.py pick()); a follow-up's run may share the service with
     another turn, so while one runs, any detached process there counts as part of it (no follow-up chains).
 A record counts only while its process lives: nobody ends it, so the agent can't either. ra-turn has no
 verb that removes a live one. Only the chat bridge itself can make one (begin(): the process that ran sudo is

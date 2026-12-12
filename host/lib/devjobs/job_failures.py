@@ -457,7 +457,7 @@ def resume(tb, notices, msg, job, origin, label, trace, state, lock, run):
 
 
 def run(tb, notices, agents, msg, state=None, lock=None, *, allowed=()):
-    """The worker runs one investigation or decision turn (telegram_bridge.handle)."""
+    """The worker runs one investigation or decision turn (turn_core.handle)."""
     job_id = str((msg.get(KIND) or {}).get("job") or "")
     decide = bool((msg.get(KIND) or {}).get("decide"))
     job = load(job_id)

@@ -16,7 +16,7 @@ ExecStart=/usr/bin/python3 @RA_ROOT@/lib/chat/telegram_bridge.py
 Restart=always
 RestartSec=30
 # Stop (deploy restart, power-off): SIGTERM goes to the bridge only, which lets its running agent turns
-# finish for up to 90 s (telegram_bridge.DRAIN_SECONDS, after its current 20 s SQS poll), tells the chats of any
+# finish for up to 90 s (bridge_workers.DRAIN_SECONDS, after its current 20 s SQS poll), tells the chats of any
 # still running and exits; whatever is left of the unit is killed then.
 KillMode=mixed
 TimeoutStopSec=130

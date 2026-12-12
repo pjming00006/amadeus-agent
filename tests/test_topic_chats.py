@@ -27,7 +27,7 @@ support.stub_boto3()
 from chat import chat_delivery  # noqa: E402
 from chat import chat_titles  # noqa: E402
 from chat import dev_chat  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 chats = eventbridge_schedules = h = tasks = twt = None
 
@@ -763,7 +763,7 @@ class DevChatTest(HostBase):
 
     def test_bridge_answers_devchat_with_the_groups_title(self):
         tg = FakeBotAPI({-1001: DEV})
-        bridge = tb.Bridge(notice_sender(tg), None, "q", {OWNER}, {})
+        bridge = chat_bridge.Bridge(notice_sender(tg), None, "q", {OWNER}, {})
 
         class Now:  # the handler's thread, run at once
             def __init__(self, target, args=(), daemon=None):

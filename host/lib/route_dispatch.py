@@ -2,7 +2,7 @@
 
 Callers: scheduled tasks, follow-ups, fresh email and failed-job investigations (lib/chat/unattended_turn.py),
 the first turn of a dev job (lib/devjobs/dev_job_routing.py), and Telegram chat turns and handoffs
-(lib/chat/telegram_bridge.py, lib/chat/chat_turn.py), which run only their chosen profile and offer the next one.
+(lib/chat/turn_core.py, lib/chat/chat_turn.py), which run only their chosen profile and offer the next one.
 
 One chain per entry: plan() for fresh work (pin > kind default > global chain), saved() for work derived from a
 saved job (its signed route_id + route_remaining). dispatch() checks each candidate, records route.resolve
