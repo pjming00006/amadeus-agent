@@ -27,12 +27,14 @@ import commands  # noqa: E402
 from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 h = None
+telegram_bot = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3.
-    global h
+    global h, telegram_bot
     import handler
+    import telegram_bot
     h = handler
 
 
@@ -86,7 +88,7 @@ class CommandTableTest(unittest.TestCase):
     def send(self, text):
         event = {"body": json.dumps({"message": {"message_id": 1, "chat": {"id": 7}, "from": {"id": 42},
                                                  "text": text}})}
-        r = h.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
+        r = telegram_bot.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
         return json.loads(r["body"]).get("text") if r["body"].startswith("{") else None
 
     def test_every_help_command_is_routed(self):

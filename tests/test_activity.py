@@ -41,6 +41,7 @@ from ra_common import activity, activity_event  # noqa: E402  (host/rootlib)
 import activity as lambda_activity  # noqa: E402  (the Lambda's src/activity.py)
 
 h = None  # the Lambda's handler, imported when a test runs (LambdaBase): other test modules import it with
+telegram_bot = None
 #           their own fake boto3 at load time, and a module-level import here would get in first
 
 UTC = datetime.timezone.utc
@@ -378,12 +379,13 @@ SAMPLES = {
 
 class LambdaBase(unittest.TestCase):
     def setUp(self):
-        global h
+        global h, telegram_bot
         import handler as h
+        import telegram_bot
         import telegram_cards
         self.tg, self.pushed = [], []
         support.LAMBDA_ACTIVITY.clear()
-        patches = [(h, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or {"ok": True}),
+        patches = [(telegram_bot, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or {"ok": True}),
                    (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),
@@ -484,7 +486,7 @@ class PushTest(LambdaBase):
 
     def test_a_task_confirm_tap_is_pushed_and_a_queue_error_breaks_nothing(self):
         with redirect_stdout(io.StringIO()):
-            h.handle_callback_query(tap(SAMPLES["task"]), {"x-telegram-bot-api-secret-token": "s"})
+            telegram_bot.handle_callback_query(tap(SAMPLES["task"]), {"x-telegram-bot-api-secret-token": "s"})
         self.assertTrue(self.pushed and all(p["activity_event"]["source"] == "task" for p in self.pushed))
         with mock.patch.object(h, "send_to_bridge", mock.Mock(side_effect=RuntimeError("queue down"))), \
                 redirect_stdout(io.StringIO()) as out:
@@ -501,7 +503,7 @@ class CallbackTest(LambdaBase):
     def test_refused_peer_tap_reaches_bridge_trace(self):
         from chat import chat_decisions
 
-        h.handle_callback_query(tap(SAMPLES["peer"]), {"x-telegram-bot-api-secret-token": "s"})
+        telegram_bot.handle_callback_query(tap(SAMPLES["peer"]), {"x-telegram-bot-api-secret-token": "s"})
         (body,) = self.pushed
         with mock.patch.object(chat_decisions.tracing, "write_action") as traced:
             chat_decisions.receive(mock.Mock(owner=OWNER), body)
@@ -515,7 +517,7 @@ class CallbackTest(LambdaBase):
         for prefix, data in SAMPLES.items():
             support.LAMBDA_ACTIVITY.clear()
             with self.subTest(prefix=prefix), redirect_stdout(io.StringIO()):
-                h.handle_callback_query(tap(data), {"x-telegram-bot-api-secret-token": "s"})
+                telegram_bot.handle_callback_query(tap(data), {"x-telegram-bot-api-secret-token": "s"})
                 source = h.CALLBACKS[prefix][1]
                 got = self.events()
                 self.assertTrue(got, "no activity recorded")
@@ -526,16 +528,16 @@ class CallbackTest(LambdaBase):
                 self.assertEqual([e["actor"] for e in got], ["system"])  # not the owner's tap
 
     def test_a_handler_that_records_nothing_gets_the_fallback(self):
-        quiet = {"chat": (lambda cq, headers: h.http(200, "ok"), "chat")}
+        quiet = {"chat": (lambda tap: h.http(200, "ok"), "chat")}
         with mock.patch.dict(h.CALLBACKS, quiet):
-            h.handle_callback_query(tap("chat:wait", user=42), {})
+            telegram_bot.handle_callback_query(tap("chat:wait", user=42), {})
         (e,) = self.events()
         self.assertEqual((e["source"], e["action"], e["outcome"], e["actor"], e["details"]),
                          ("chat", "tap", "noop", "owner", {"prefix": "chat"}))
 
     def test_unknown_prefix_goes_to_tasks_and_is_refused(self):
         with redirect_stdout(io.StringIO()):
-            h.handle_callback_query(tap("weird:1", user=42), {})
+            telegram_bot.handle_callback_query(tap("weird:1", user=42), {})
         (e,) = self.events()
         self.assertEqual((e["source"], e["outcome"]), ("task", "refused"))
 
@@ -544,11 +546,11 @@ class CallbackTest(LambdaBase):
         with mock.patch.object(email_approval, "approval_key", lambda: b"k" * 32), redirect_stdout(io.StringIO()):
             for data, label in ((f"email:d:{'a' * 12}:{'b' * 32}", "Discard"),
                                 (f"drive:s:{'c' * 12}:{'b' * 32}", "Share")):
-                h.handle_callback_query(tap(data, 42, markup=support.approval_markup(data)),
+                telegram_bot.handle_callback_query(tap(data, 42, markup=support.approval_markup(data)),
                                         {"x-telegram-bot-api-secret-token": "s"})
-            h.handle_callback_query(tap("chat:fallback:codex", 42, "⏳ Usage limit reached\nAgent: claude",
+            telegram_bot.handle_callback_query(tap("chat:fallback:codex", 42, "⏳ Usage limit reached\nAgent: claude",
                                         support.approval_markup("chat:fallback:codex", "Continue with codex")), {})
-            h.handle_callback_query(tap("chat:retry:ab12cd", 42, "🛠 Job ab12cd failed · Fix it\n\nWhy: …",
+            telegram_bot.handle_callback_query(tap("chat:retry:ab12cd", 42, "🛠 Job ab12cd failed · Fix it\n\nWhy: …",
                                         support.approval_markup("chat:retry:ab12cd", "Retry")), {})
         got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
         self.assertEqual(got, [("email", "discard", "discarded", "a" * 12, "owner"),
@@ -568,10 +570,10 @@ class CallbackTest(LambdaBase):
         data = "chat:retry:ab12cd"
         card = ("🛠 Job ab12cd failed · Fix it\n\nWhy: …", support.approval_markup(data, "Retry"))
         with mock.patch.object(h, "queue_for_bridge", broken), redirect_stdout(io.StringIO()):
-            r = h.handle_callback_query(tap(data, 42, *card), {})
+            r = telegram_bot.handle_callback_query(tap(data, 42, *card), {})
         self.assertEqual(r["body"], "ok")  # a toast only: the card and its Retry stay
         with mock.patch.object(h, "queue_for_bridge", lambda body: sent.append(body)):
-            h.handle_callback_query(tap(data, 42, *card), {})
+            telegram_bot.handle_callback_query(tap(data, 42, *card), {})
         got = [(e["action"], e["outcome"], e["details"].get("reason")) for e in self.events("chat")]
         self.assertEqual(got, [("retry_job", "failed", "OSError"), ("retry_job", "started", None)])
         self.assertEqual(len(sent), 1)
@@ -583,9 +585,9 @@ class CallbackTest(LambdaBase):
                 data = f"joblease:{kind}:ab12cd"
                 markup = support.approval_markup(data, "Release")
                 with mock.patch.object(h, "queue_for_bridge") as queue:
-                    h.handle_callback_query(tap(data, 42, "🛠 Job zz12cd lease", markup), {})
+                    telegram_bot.handle_callback_query(tap(data, 42, "🛠 Job zz12cd lease", markup), {})
                     queue.assert_not_called()
-                    h.handle_callback_query(tap(data, 42, title, markup), {})
+                    telegram_bot.handle_callback_query(tap(data, 42, title, markup), {})
                 (body,) = queue.call_args.args
                 self.assertEqual((body["command"], body["token"], body["release_kind"]),
                                  ("release_job", "ab12cd", kind))
@@ -596,10 +598,16 @@ class CallbackTest(LambdaBase):
                 self.assertEqual(accepted["details"]["trace_id"], body["trace_id"])
 
     def test_handle_telegram_routes_every_tap_through_the_table(self):
+        src = (ROOT / "terraform/modules/wake-bot/src/telegram_bot.py").read_text()
+        webhook = src[src.index("def handle_telegram("):src.index("def check_webhook_once(")]
+        self.assertIn("return handle_callback_query(", webhook)
+        adapter = src[src.index("def handle_callback_query("):src.index("def handle_telegram(")]
+        self.assertIn("return h.handle_tap(", adapter)
+        self.assertNotIn("startswith(", adapter)
         src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
-        body = src[src.index("def handle_telegram("):src.index("def command_name(")]
-        self.assertIn("handle_callback_query(", body)
-        self.assertNotIn("data.startswith(", body)
+        body = src[src.index("def handle_tap("):src.index("def queue_group_event(")]
+        self.assertIn("CALLBACKS.get(tap.kind", body)
+        self.assertNotIn("startswith(", body)
 
 
 class CommandTest(LambdaBase):
@@ -648,8 +656,8 @@ class CommandTest(LambdaBase):
                                                           "prompt": "p", "summary": "Daily digest",
                                                           "schedule": "cron(0 9 * * ? *)"}, None,
                                                          twt.NOW.timestamp()))
-            h.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
-            h.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
+            telegram_bot.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
+            telegram_bot.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
             tasks.handle_request({"action": "cancel", "id": "t0000"})
         got = [(e["action"], e["outcome"], e["actor"], e["subject"]) for e in self.events("task")]
         self.assertEqual(got, [("create", "proposed", "agent", "Daily digest"),
@@ -727,9 +735,9 @@ class BridgeCommandTest(LambdaBase):
         msg = {"message_id": 9, "date": 0, "chat": {"id": 42}, "from": {"id": int(OWNER)}, "text": text}
         if reply:
             msg["reply_to_message"] = {"message_id": 3, "from": {"id": 1, "is_bot": True}, "text": "earlier"}
-        with mock.patch.object(h, "matches_secret", lambda *a: True), mock.patch.object(h, "check_webhook_once",
+        with mock.patch.object(h, "matches_secret", lambda *a: True), mock.patch.object(telegram_bot, "check_webhook_once",
                                                                                          lambda: None):
-            return h.handle_telegram({"body": json.dumps({"update_id": 10, "message": msg})}, {})
+            return telegram_bot.handle_telegram({"body": json.dumps({"update_id": 10, "message": msg})}, {})
 
     def test_mail_commands_record_only_metadata(self):
         import email_approval

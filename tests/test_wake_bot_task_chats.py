@@ -7,6 +7,7 @@ import test_wake_bot_tasks as twt
 
 import chats  # noqa: E402
 import handler as h  # noqa: E402
+import telegram_bot  # noqa: E402
 
 chat = twt.chat
 
@@ -15,7 +16,7 @@ class ChatsTest(unittest.TestCase):
     def setUp(self):
         self.calls, self.answers = [], {}
         self.enterContext(mock.patch.object(h, "ALLOWED_USER_IDS", {"42", "7"}))
-        self.enterContext(mock.patch.object(h, "telegram_answer", self.answer))
+        self.enterContext(mock.patch.object(telegram_bot, "telegram_answer", self.answer))
 
     def answer(self, method, **kw):
         self.calls.append((method, kw["chat_id"], kw.get("user_id")))

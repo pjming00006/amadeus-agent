@@ -1,8 +1,9 @@
 """Wake bot: start/stop/inspect the agent host from a phone, and chat with it.
 
 Three entry points on one Lambda Function URL:
-  POST /telegram   Telegram webhook. Checked with the webhook secret header and an
-                   allowlist of Telegram user IDs. Every slash command is in the
+  POST /telegram   Telegram webhook: telegram_bot.py (the Telegram adapter: the Bot API client, the webhook
+                   secret header, update parsing, ALLOWED_UPDATES; none of that is here). The user is checked
+                   against an allowlist of Telegram user IDs. Every slash command is in the
                    COMMANDS table (answered here, or queued for the chat bridge on
                    the host, host/lib/chat/telegram_bridge.py); unknown ones are answered
                    here. Plain text is queued for the bridge, waking the host if
@@ -17,7 +18,8 @@ Three entry points on one Lambda Function URL:
                    Lambda-only secret; a push to main or an agent PR's change queues one coalesced
                    "pr_rescan" for the bridge (never wakes the host).
 
-Inline buttons (callback_query): every handler gets the neutral tap (cards.py; telegram_cards.parse).
+Inline buttons: the adapter parses a tap once (telegram_cards.parse) and hands the neutral cards.Tap to handle_tap,
+which routes it by its kind (CALLBACKS) and records the activity:
 "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up; Confirm/Cancel on a move card,
 task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
 "chat:...", "joblease:...", "jobdecision:...", "gcard:...", "todo:..." -> bridge_taps.py (the bridge's own buttons:
@@ -41,8 +43,6 @@ there. Anyone else's, anonymous ones and channels' are dropped. Not in the activ
 A group that became a supergroup (Telegram's service message with migrate_to_chat_id / migrate_from_chat_id, from
 anyone): tasks.chat_migrated moves its tasks to the new id once Telegram confirms it for the old id (activity log).
 Owner decisions (task/followup/repo/deploy/job events) are also pushed to the bridge by activity.push().
-ALLOWED_UPDATES is the update list Telegram sends us; ensure_webhook() re-registers it once per cold start when
-the webhook has an older list, so a new update type needs no manual `make telegram-setup`.
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py): only its id is used, the
@@ -52,7 +52,7 @@ Direct invocations (no URL):
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true, "wake_trace_id": ..., "origin_trace_id": ...}  async: start the host once it has
                             finished stopping
-  {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES (and
+  {"webhook_check": true}   async: make the webhook's allowed_updates match telegram_bot.ALLOWED_UPDATES (and
                             eventbridge_schedules.migrate_one_time: older one-time tasks kept until they fire)
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
@@ -83,8 +83,6 @@ Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 import json
 import os
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 
 import boto3
@@ -94,8 +92,7 @@ import cards
 from activity_event import valid_trace_id
 from commands import HELP
 from owner_decision import same
-from telegram_inbound import group_chat
-from tgfmt import kept_bold, notice, title_entities
+from tgfmt import notice
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -112,8 +109,6 @@ OPEN_URL = os.environ.get("OPEN_URL", "https://claude.ai/code")
 HOST_LABEL = os.environ.get("HOST_LABEL", "agent host")
 IDLE_STOP_MINUTES = int(os.environ.get("IDLE_STOP_MINUTES", "0") or 0)
 CHAT_QUEUE_URL = os.environ.get("CHAT_QUEUE_URL", "")
-# The update types Telegram sends to the webhook (scripts/wake-setup.sh registers the same list; a test checks).
-ALLOWED_UPDATES = ["message", "callback_query", "message_reaction", "my_chat_member"]
 
 ec2 = boto3.client("ec2")
 ssm = boto3.client("ssm")
@@ -125,7 +120,6 @@ _secret_read_at = {}  # name -> monotonic time of the SSM read behind _secrets[n
 _secret_rechecked = {}  # name -> monotonic time of the last re-read after a mismatch
 SECRET_TTL = 300  # a warm environment reads a secret again after 5 min: a rotated-out one stops working
 SECRET_RECHECK_SECONDS = 30  # at most one mismatch re-read per secret per 30 s: a flood can't drive SSM calls
-_webhook_checked = False  # ensure_webhook() asked for in this execution environment
 FUNCTION_ARN = ""  # set per invocation; scheduled tasks target this function
 
 
@@ -224,63 +218,10 @@ def do_sleep(via="telegram"):
     return notice("💤 Stopping host", ("Host", HOST_LABEL), "Open sessions end; your login and workspaces are kept.")
 
 
-# --- Telegram --------------------------------------------------------------
+# --- commands, taps and the bridge (platform-neutral; Telegram itself is telegram_bot.py) ----------------
 
 UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 STATE_EMOJI = {"stopped": "💤", "stopping": "💤", "pending": "⏳", "running": "🟢"}
-
-
-def telegram_api(method, **params):
-    token = secret("telegram-bot-token")
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        data=json.dumps(params).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    return json.loads(urllib.request.urlopen(req, timeout=10).read())
-
-
-def telegram_answer(method, **params):
-    """telegram_api, but a refusal (HTTP 4xx) comes back as Telegram's JSON answer ({"ok": false, "description",
-    "parameters": {"migrate_to_chat_id"}}) instead of raising. None when Telegram couldn't be reached."""
-    try:
-        return telegram_api(method, **params)
-    except urllib.error.HTTPError as e:
-        try:
-            answer = json.loads(e.read())
-        except Exception:  # noqa: BLE001
-            answer = None
-        return answer if isinstance(answer, dict) else {"ok": False, "error_code": e.code,
-                                                        "description": f"HTTP {e.code}"}
-    except Exception as e:  # noqa: BLE001
-        print(f"{method} failed: {e.__class__.__name__}")
-        return None
-
-
-def answer_callback(cq, text):
-    """Acknowledge a button tap (Telegram shows `text` as a toast; it allows 200 characters)."""
-    return telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
-
-
-def titled(text, extra):
-    """The system-message title (first line) in bold (tgfmt), unless the text has its own markup
-    (parse_mode / entities) or title=False."""
-    if extra.pop("title", True) and "parse_mode" not in extra and "entities" not in extra:
-        bold = title_entities(text)
-        if bold:
-            extra["entities"] = bold
-    return extra
-
-
-def webhook_call(method, **params):
-    """A Bot API call as the webhook's response body (no extra request, no bot token)."""
-    return http(200, json.dumps({"method": method, **params}), "application/json")
-
-
-def callback_parts(cq):
-    """A button tap -> (user_id as str, the message it was under (dict), that message's chat id or None)."""
-    msg = cq.get("message") or {}
-    return str((cq.get("from") or {}).get("id", "")), msg, (msg.get("chat") or {}).get("id")
 
 
 def who(user_id):
@@ -289,26 +230,10 @@ def who(user_id):
     return "owner" if str(user_id) in ALLOWED_USER_IDS else "system"
 
 
-def answer_ok(cq, text):
-    """Acknowledge a tap with a toast and nothing else (the message and its buttons stay)."""
-    answer_callback(cq, text)
-    return http(200, "ok")
-
-
-def append_result(chat_id, msg, result, **extra):
-    """Edit the tapped message to its text plus "\n\n<result>" (its bold title kept); without
-    reply_markup in extra that also removes its buttons, so they can't be tapped twice."""
-    return webhook_call("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
-                        entities=kept_bold(msg), text=f"{msg.get('text', '')}\n\n{result}", **extra)
-
-
-def chat_body(chat_id, user_id, msg, text, **extra):
-    """An SQS body for the bridge about the message a button was under, or about none (msg {}: a signed command).
-    A chat message's is inbound_rules.body."""
-    if group_chat(msg.get("chat")) and not msg.get("sender_chat"):
-        extra["group_interaction"] = True
-    return {"chat_id": chat_id, "user_id": user_id, "text": text,
-            "message_id": msg.get("message_id"), "date": msg.get("date"), **extra}
+def bridge_message(chat_id, user_id, text, message_id=None, date=None, /, **extra):
+    """An SQS body for the bridge: a chat, the user, a text and the message it is about (none for a signed command).
+    A button's is telegram_bot.chat_body, a chat message's inbound_rules.body."""
+    return {"chat_id": chat_id, "user_id": user_id, "text": text, "message_id": message_id, "date": date, **extra}
 
 
 def send_to_bridge(body):
@@ -317,16 +242,15 @@ def send_to_bridge(body):
 
 
 def callback_handler(module, name):
-    """A CALLBACKS entry, imported on first use: the handler `name` in `module` gets the neutral tap
-    (telegram_cards.parse: cards.py), for an owner card's buttons and the bridge's own (bridge_taps.py) alike."""
-    def run(cq, headers):
-        import telegram_cards
-        return getattr(__import__(module), name)(telegram_cards.parse(cq, headers))
+    """A CALLBACKS entry, imported on first use: the handler `name` in `module` gets the neutral tap (cards.py),
+    for an owner card's buttons and the bridge's own (bridge_taps.py) alike."""
+    def run(tap):
+        return getattr(__import__(module), name)(tap)
     return run
 
 
-# Every button prefix ("<prefix>:..." callback data), its handler and its activity source. Anything else goes
-# to tasks.handle_callback (it refuses what isn't "task:"). tests/test_activity.py taps each prefix and checks
+# Every button kind ("<kind>:..." action data), its handler and its activity source. Anything else goes
+# to tasks.handle_callback (it refuses what isn't "task:"). tests/test_activity.py taps each kind and checks
 # it records its own activity events.
 CALLBACKS = {
     "chat": (callback_handler("bridge_taps", "handle_chat_callback"), "chat"),
@@ -347,39 +271,37 @@ CALLBACKS = {
     "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
     "task": (callback_handler("tasks", "handle_callback"), "task"),
 }
+# Outcomes of a finished tap: one in a group is something the owner did there (observe_group).
+FINISHED = ("done", "started", "approved", "confirmed", "cancelled", "discarded", "noop", "sent")
 
 
-def handle_callback_query(cq, headers):
-    """Route a button tap by its prefix; a handler that recorded no activity gets a plain "tap" event."""
-    data = cq.get("data") or ""
-    prefix = data.split(":", 1)[0]
-    run, source = CALLBACKS.get(prefix, CALLBACKS["task"])
+def handle_tap(tap):
+    """Route a button tap (a cards.Tap from a chat adapter: telegram_bot.py) by its kind; a handler that recorded no
+    activity gets a plain "tap" event. The owner's finished tap in a group is observed (observe_group)."""
+    run, source = CALLBACKS.get(tap.kind, CALLBACKS["task"])
     activity.begin()
     try:
-        result = run(cq, headers)
-        if prefix not in ("gcard", "todo") and any(
-                e["action"] != "cancel_intent"
-                and e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled", "discarded", "noop", "sent")
-                for e in activity.RECORDED):
-            user_id, msg, _ = callback_parts(cq)
-            observe_group(msg, user_id, int(time.time()))
+        result = run(tap)
+        if tap.kind not in ("gcard", "todo") and any(
+                e["action"] != "cancel_intent" and e["outcome"] in FINISHED for e in activity.RECORDED):
+            observe_group(tap, int(time.time()))
         return result
     finally:
         if not activity.RECORDED:
-            activity.record(source, "tap", "noop", actor=who((cq.get("from") or {}).get("id", "")),
-                            subject="button tap (no detail recorded)", details={"prefix": prefix[:32]})
+            record_plain_tap(source, tap.kind, tap.actor)
 
 
-def handle_telegram(event, headers):
-    if not matches_secret(headers.get("x-telegram-bot-api-secret-token"), "telegram-webhook-secret"):
-        return http(401, "unauthorized")
-    check_webhook_once()
-    update = json.loads(body_of(event) or "{}")
-    if update.get("callback_query"):
-        return handle_callback_query(update["callback_query"], headers)
-    import inbound_rules
-    import telegram_inbound
-    return inbound_rules.handle(telegram_inbound.parse(update), headers)
+def record_plain_tap(source, kind, actor):
+    activity.record(source, "tap", "noop", actor=who(actor),
+                    subject="button tap (no detail recorded)", details={"prefix": kind[:32]})
+
+
+def unreadable_tap(kind, actor):
+    """A tap whose adapter couldn't build the cards.Tap (it raises next): the plain "tap" event handle_tap would have
+    recorded, under the source its kind routes to."""
+    _, source = CALLBACKS.get(kind, CALLBACKS["task"])
+    activity.begin()
+    record_plain_tap(source, kind, actor)
 
 
 def queue_group_event(kind, body, **details):
@@ -407,38 +329,12 @@ def queue_observation(body):
         print(f"group card: interaction not queued ({type(e).__name__})")
 
 
-def observe_group(msg, user_id, date):
-    """queue_observation for a button tap (a command's is inbound_rules.observe)."""
+def observe_group(tap, date):
+    """queue_observation for a button tap on a card in a group, not posted as a chat (a command's is
+    inbound_rules.observe)."""
     from email_approval import is_owner
-    chat = msg.get("chat")
-    if CHAT_QUEUE_URL and group_chat(chat) and not msg.get("sender_chat") and is_owner(user_id):
-        queue_observation({"chat_id": chat["id"], "user_id": user_id, "date": date, "update_id": None})
-
-
-def check_webhook_once():
-    """Ask (async) for ensure_webhook() once per execution environment. Only in a real Lambda."""
-    global _webhook_checked
-    if _webhook_checked or not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-        return
-    _webhook_checked = True
-    try:
-        invoke_self({"webhook_check": True})
-    except Exception as e:  # noqa: BLE001  (a reply to the owner matters more)
-        print(f"webhook check not started: {e!r}")
-
-
-def ensure_webhook():
-    """Re-register the webhook (same URL and secret) when Telegram's allowed_updates lacks one of
-    ALLOWED_UPDATES, e.g. message_reaction on an install set up before reactions. No drop_pending_updates:
-    nothing queued at Telegram is lost. -> True if it re-registered."""
-    info = telegram_api("getWebhookInfo").get("result") or {}
-    url, have = info.get("url") or "", info.get("allowed_updates")
-    if not url.endswith("/telegram") or (have and set(ALLOWED_UPDATES) <= set(have)):
-        return False
-    r = telegram_api("setWebhook", url=url, secret_token=secret("telegram-webhook-secret"),
-                     allowed_updates=ALLOWED_UPDATES)
-    print(f"webhook re-registered with allowed_updates {ALLOWED_UPDATES}: {r.get('ok')}")
-    return bool(r.get("ok"))
+    if CHAT_QUEUE_URL and tap.place == cards.GROUP and not tap.posted_as_chat and is_owner(tap.actor):
+        queue_observation({"chat_id": cards.bridge_chat(tap), "user_id": tap.actor, "date": date, "update_id": None})
 
 
 def command_name(text):
@@ -787,7 +683,8 @@ def dispatch(event, context):
         ensure_running(event.get("wake_trace_id"), via="queue", origin=event.get("origin_trace_id"))
         return None
     if "webhook_check" in event:
-        ensure_webhook()
+        import telegram_bot
+        telegram_bot.ensure_webhook()
         import eventbridge_schedules
         eventbridge_schedules.migrate_one_time()
         return None
@@ -853,7 +750,8 @@ def dispatch(event, context):
     path = event.get("rawPath", "/").rstrip("/")
     try:
         if path == "/telegram":
-            return handle_telegram(event, headers)
+            import telegram_bot
+            return telegram_bot.handle_telegram(event, headers)
         if path == "/shortcut":
             return handle_shortcut(event, headers)
         if path == "/github":

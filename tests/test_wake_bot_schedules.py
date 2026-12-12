@@ -21,6 +21,7 @@ import eventbridge_schedules  # noqa: E402
 import handler as h  # noqa: E402
 import schedule_store  # noqa: E402
 import tasks  # noqa: E402
+import telegram_bot  # noqa: E402
 
 LA = twt.LA
 GROUP = "bot-tasks"
@@ -79,7 +80,7 @@ class ScheduleStoreTest(unittest.TestCase):
                 (tasks, "TZ_NAME", "America/Los_Angeles"), (tasks, "now_utc", lambda: tasks.utc(self.now)),
                 (chats, "owner_in", lambda chat: True), (tasks.pysecrets, "token_hex", lambda n: "ab" * n),
                 (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
-                (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
+                (telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
                 (h, "send_to_bridge", self.queued.append), (h, "ensure_running", lambda *a, **kw: None)):
             self.enterContext(mock.patch.object(mod, k, v))
         self.enterContext(mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "42"}))
@@ -283,7 +284,7 @@ class ScheduleStoreTest(unittest.TestCase):
     def test_a_group_migration_moves_tasks_without_a_platform(self):
         def by_message():
             msg = {"message_id": 1, "date": 0, "chat": {"id": -5405, "type": "group"}, "migrate_to_chat_id": -1006}
-            h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+            telegram_bot.handle_telegram({"body": json.dumps({"message": msg})}, {})
 
         def by_report():
             out = tasks.handle_request({"action": "chat_gone", "kind": "task", "id": "t0002", "chat_id": "-5405",
@@ -291,9 +292,9 @@ class ScheduleStoreTest(unittest.TestCase):
             self.assertEqual((out["moved_to"], out["moved"]), ("-1006", ["t0002", "t0003"]))
 
         for migrate in (by_message, by_report):
-            with self.subTest(migrate.__name__), mock.patch.object(h, "telegram_api", self.migrated_api), \
+            with self.subTest(migrate.__name__), mock.patch.object(telegram_bot, "telegram_api", self.migrated_api), \
                     mock.patch.object(h, "matches_secret", lambda *a: True), \
-                    mock.patch.object(h, "check_webhook_once", lambda: None):
+                    mock.patch.object(telegram_bot, "check_webhook_once", lambda: None):
                 _, group, todo, _ = self.store_without_platform()
                 stored = dict(self.sched.schedules)
                 self.sched.writes.clear()

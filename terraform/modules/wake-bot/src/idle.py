@@ -2,7 +2,7 @@
 for the host's root-run ra-idle (docs/architecture/power.md "Keep-awake holds and idle settings").
 
 Only the owner may change them: a typed /idle reaches this through the webhook (secret and user allowlist checked by
-handler.handle_telegram; changes only from the owner, email_approval.is_owner), is signed with the approval key in
+telegram_bot.handle_telegram; changes only from the owner, email_approval.is_owner), is signed with the approval key in
 its own domain (COMMAND_DOMAIN) and queued for the host like a chat message (waking it); the chat bridge hands it to
 `sudo -n ra-idle --approval`, which checks the signature, expiry, nonce and order, then the bounds (the host's
 ra_common/awake.py is the only place that knows them), applies it and replies. This only checks the shape:
