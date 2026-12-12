@@ -71,18 +71,6 @@ IDLE_EVERY = 30  # s between idle checks
 OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
 SUMMARY_PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "chat-summary.md"
 SUMMARY_MAX_CHARS, SUMMARY_MAX_WORDS = 2400, 300
-SUMMARY_FAILED = {  # run_idle_summary's reason -> the Reason line of its failure notice
-    "summary_timeout": "the summary timed out",
-    "limited": "usage limit reached",
-    "provider_error": "provider error",
-    "empty_summary": "the summary came back empty",
-    "out_of_date": "out of date, a newer message came first",
-    "superseded": "a newer message or /new came first",
-    "timeout": "it waited too long behind earlier messages",
-    "profile_unavailable": "the profile is unavailable",
-    "stopping": "the chat bridge restarted",
-    "command_failed": "host error",
-}
 
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
@@ -141,8 +129,7 @@ class Controls:
         if outcome in ("ok", "noop"):
             return
         if action == "idle_summary":
-            text = notice("❌ No new conversation", ("Reason", SUMMARY_FAILED.get(reason, "the summary failed")),
-                          "The chat stays in the current conversation.")
+            text = chat_idle.summary_failed(reason)
         else:
             chat = self.chat_copy(body["chat_id"])
             dest = chat_selection.current(chat, self.tb.default_agent())
