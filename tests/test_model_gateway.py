@@ -24,6 +24,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import support  # noqa: F401  (host/lib on sys.path, RA_TRACES and the activity dir in temp dirs)
 from chat import gateway_budget_notice
@@ -700,15 +701,19 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         await self.call("deepseek-pro")
 
     async def test_cap_persists_across_gateway_restarts_and_resets_the_next_day(self):
+        pacific = ZoneInfo("America/Los_Angeles")
+        self.clock.return_value = datetime.datetime(2026, 12, 5, 15, 55, tzinfo=pacific)
         data = await self.call(metadata={"ra_budget_id": "spoof", "custom": "value"})
         self.assertEqual(data["metadata"], {"custom": "value"})
         await self.finish(data)
         self.assertEqual(self.write.call_args.args[0]["cost_usd"], 0.0001)
         self.logger = self.new_logger()
+        self.clock.return_value += datetime.timedelta(minutes=10)  # UTC midnight has passed.
         for _ in range(2):
             with self.assertRaises(RuntimeError):
                 await self.call()
-            self.error.assert_called_with(429, "daily model budget reached")
+            self.error.assert_called_with(429, "Model budget reached. Limit is $0.0001 per day in the installed time zone."
+                                               " Resets Sun Dec 06 00:00 PST.")
             event = self.write.call_args.args[0]
             self.assertEqual((event["alias"], event["reason"], event["trace_id"]),
                              ("luna", "daily_budget", "t_123456789abcdef0"))
@@ -716,9 +721,29 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         marker = gateway_budget.read(gateway_budget.notice_dir() / "2026-12-05.json")
         self.assertEqual(marker["alias"], "luna")
         self.assertEqual(marker["day"], "2026-12-05")
+        bridge = mock.Mock(owner="owner")
+        bridge.notices = support.notice_sender(bridge.tg)
+        bridge.tg.send.return_value = [42]
+        with mock.patch.object(gateway_budget_notice.host_config, "owner_tz_name", return_value=pacific.key):
+            gateway_budget_notice.tick(bridge, background=False)
+        self.assertIn("Resets: Sun Dec 06 00:00 PST", bridge.tg.send.call_args.args[1])
         await self.call("local-qwen")
-        self.clock.return_value += datetime.timedelta(days=1)
+        self.clock.return_value = datetime.datetime(2026, 12, 6, 0, 0, tzinfo=pacific)
         await self.call()
+
+    async def test_runtime_budget_changes_apply_to_new_calls_without_revoking_a_reservation(self):
+        self.logger.aliases["luna"]["runtime_limits"] = True
+        with mock.patch.object(gateway_hooks, "runtime_limit", return_value=1.0) as read:
+            admitted = await self.call()
+            read.return_value = 0.0
+            await self.finish(admitted)
+            with self.assertRaises(RuntimeError):
+                await self.call()
+            self.error.assert_called_with(429, "Model budget reached. Limit is $0 per day in the installed time zone.")
+            self.assertEqual(gateway_budget.read(gateway_budget.STATE_DIR / "luna.json")["spent"], 0.0001)
+            read.return_value = 2.0
+            await self.call()
+            self.assertEqual(read.call_count, 3)
 
     async def test_pending_call_serializes_admission_and_missing_usage_closes_the_day(self):
         data = await self.call(call_type="acompletion", stream=True)

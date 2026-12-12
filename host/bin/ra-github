@@ -141,7 +141,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import approval, files, google, instance_switches, owner_tz  # noqa: E402
+from ra_common import approval, files, google, instance_switches, owner_tz, user_settings  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import block_lines, one_line, untrusted_block  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
@@ -158,12 +158,12 @@ API_HOST = "api.github.com"
 PAT_PARAM, APP_ID_PARAM, APP_KEY_PARAM = "github-pr-token", "github-app-id", "github-app-private-key"
 # What the installation token asks for (only those the installation has; all read).
 APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents", "actions", "issues")
-RATE_LIMIT = 10           # runs per rolling minute
+RATE_LIMIT = user_settings.GITHUB_RATE           # runs per rolling minute
 TIMEOUT = 15              # seconds per GitHub request
-MAX_REQUESTS = 12         # GitHub requests per run (the token mint and a log hop included) ...
-REQUEST_CAPS = {"pr": 20, "checks": 20, "logs": 20}  # ... except for the verbs that also look up runs and jobs
-RESPONSE_LIMIT = 4 << 20  # bytes per response
-OUTPUT_LIMIT = 30000      # characters of untrusted data per run
+MAX_REQUESTS = user_settings.GITHUB_REQUESTS         # GitHub requests per run (the token mint and a log hop included) ...
+REQUEST_CAPS = dict.fromkeys(("pr", "checks", "logs"), user_settings.GITHUB_EXTENDED_REQUESTS)  # ... except for the verbs that also look up runs and jobs
+RESPONSE_LIMIT = user_settings.GITHUB_RESPONSE  # bytes per response
+OUTPUT_LIMIT = user_settings.GITHUB_OUTPUT      # characters of untrusted data per run
 BODY_LIMIT = 4000         # characters of a PR or issue body
 COMMENT_LIMIT = 1500      # characters per comment / review
 MAX_COMMENTS = 30         # newest comments shown per kind
@@ -179,9 +179,9 @@ MAX_ANNOTATED = 3         # failed check runs whose annotations are fetched (che
 MAX_ANNOTATIONS = 10      # annotations per check run
 SUMMARY_LIMIT = 800       # characters of a check run's output summary
 LOG_LINES, MAX_LOG_LINES = 150, 500   # log lines per job: default, hard cap
-MAX_LOGS = 3              # job logs per logs run
-LOG_LINE_LIMIT = 400      # characters per log line
-LOG_OUTPUT_LIMIT = 60000  # characters of untrusted data per logs run
+MAX_LOGS = user_settings.GITHUB_LOGS              # job logs per logs run
+LOG_LINE_LIMIT = user_settings.GITHUB_LOG_LINE      # characters per log line
+LOG_OUTPUT_LIMIT = user_settings.GITHUB_LOG_OUTPUT  # characters of untrusted data per logs run
 TEST_ARCHIVE_LIMIT = 256 << 10
 TEST_SUMMARY_LIMIT = 1 << 20
 # GitHub's job-log storage (the 302 target of /actions/jobs/<id>/logs; GitHub's docs and meta API list these hosts

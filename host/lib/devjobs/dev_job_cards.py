@@ -10,7 +10,11 @@ from devjobs.dev_job_leases import WHOLE_REPO, lease_of, needs_decision, scope_o
 from devjobs.dev_job_recovery import continues_label
 from chat.telegram_format import compact_duration, shorten
 
-MAX_ROUNDS = 3  # review rounds per job (dev_jobs.MAX_ROUNDS is this)
+MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
+
+
+def review_rounds(job):
+    return 1 if job.get("review_only") else job.get("review_rounds", MAX_ROUNDS)
 
 # One card per job: "<emoji> <times> · <id> · <state>", then the full title, then the PR. Times are local,
 # "HH:MM" today and "MM/DD HH:MM" on other days (per timestamp): queued "15:20", running "14:44 → started 16:20",
@@ -56,7 +60,7 @@ def job_state(job, now, position=None):
         if waiting_for_slot(job):
             state = "waiting for a free slot"
         if job.get("round"):
-            state += f" · review {job['round']}/{1 if job.get('review_only') else MAX_ROUNDS}"
+            state += f" · review {job['round']}/{review_rounds(job)}"
         return state
     if status == "queued":
         state = f"queued (#{position} in line)" if position else "queued"

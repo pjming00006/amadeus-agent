@@ -45,6 +45,12 @@ module "wake_bot" {
   agent_provider        = var.agent_provider
   reserved_concurrency  = var.wake_bot_reserved_concurrency
 
+  hosted_budget_defaults = {
+    for key, value in var.agent_settings : key => try(tonumber(value), 2)
+    if startswith(key, "model_gateway_daily_usd_")
+  }
+  gpu_runtime_default = try(tonumber(var.agent_settings.gpu_runtime_hours), 4)
+
   permissions_boundary = local.permissions_boundary
   # New private repos from Telegram (ra-repo): this account, default the owner of github_repo.
   github_owner         = local.github_owner

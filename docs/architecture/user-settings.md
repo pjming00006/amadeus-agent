@@ -21,3 +21,15 @@ The Telegram adapter checks the owner on commands and taps. A root-signed propos
 A signed Apply or Discard button binds the proposal, action and preview to the owner's private chat.
 Apply consumes the proposal in the same conditional write that updates the setting. Settings events
 record the setting name, outcome and trace IDs in activity without recording the values.
+
+Operational limits use the same registry and conditional settings write. Rolling counters stay
+with their tools and keep their original windows. Schedule, follow-up, repo and GPU admission use
+conditional leases in the settings prefix. Host approval proposals hold their existing
+file lock while fencing admission with the settings ETag. A settings reduction reads the pending
+count through a fixed SSM document on that host. The report contains a count and a request nonce.
+
+The isolated model gateway reads its current billed-alias limit through a read-only Unix socket.
+The socket service runs as the agent user and reads the shared settings with the host role. The GPU
+boot gets its cap from a parameter under its existing GPU-only SSM path. In-flight model requests
+settle against their original ledger reservation. Active dev jobs and GPU boots retain their
+admitted limit.

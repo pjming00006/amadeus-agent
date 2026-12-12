@@ -3,7 +3,7 @@
 tests/fixtures/wake_bot_inbound.json holds updates in the shape Telegram's Bot API documents (invented ids and
 names), each with what the Lambda did for it at main 8a2d711, before updates became neutral events: the full queued
 messages, the webhook's answer, the calls that wake the host, the confirmed-migration call and the activity events.
-Everything must stay equal, except that each queued message now also has "platform": "telegram".
+Each queued message now also has "platform": "telegram". Deliberate reply changes update the relevant fixture.
 """
 
 import itertools

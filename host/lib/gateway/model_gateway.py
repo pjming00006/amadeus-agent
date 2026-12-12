@@ -55,6 +55,8 @@ TRACE_DIR = tracing.BASE / "models"  # the gateway's events (root:ra-gateway 277
 SYSTEMD = pathlib.Path("/etc/systemd/system")
 UNIT = "ra-gateway.service"
 EGRESS_UNIT = "ra-gateway-egress.service"
+LIMITS_SOCKET = "ra-gateway-limits.socket"
+LIMITS_SERVICE = "ra-gateway-limits@.service"
 USER = "ra-gateway"  # runs LiteLLM
 EGRESS_USER = "ra-gateway-egress"  # runs the egress proxy (in USER's group: reads egress.json, writes traces)
 AGENT_GROUP = "agent"
@@ -279,7 +281,7 @@ def litellm_config(resolved):
 
 def hooks_config(resolved):
     """CONF_DIR/aliases.json, read by gateway_hooks.py: what each alias costs and why it can't be used."""
-    return {"aliases": {alias: {"backend": a["backend"], **a["pricing"], "error": a["error"],
+    return {"runtime_limits": True, "aliases": {alias: {"backend": a["backend"], **a["pricing"], "error": a["error"],
                                 "daily_budget_usd": a["daily_budget_usd"]}
                         for alias, a in resolved.items()}}
 
@@ -493,9 +495,10 @@ def disable():
     """agent_settings.model_gateway off: units stopped and removed, venv deleted; secrets and traces kept."""
     import shutil
     removed = False
-    for u in (UNIT, EGRESS_UNIT):
+    for u in (UNIT, EGRESS_UNIT, LIMITS_SOCKET, LIMITS_SERVICE):
         if (SYSTEMD / u).exists():
-            systemctl("disable", "--now", u)
+            if u != LIMITS_SERVICE:
+                systemctl("disable", "--now", u)
             (SYSTEMD / u).unlink(missing_ok=True)
             shutil.rmtree(SYSTEMD / f"{u}.d", ignore_errors=True)
             deploy_note("stopped", u)
@@ -531,6 +534,8 @@ def _install_locked(root):
     write_file(pending, "pending\n", 0o600)
     resolved, changed = write_runtime(settings, root)
     build, built = ensure_build(root)
+    limits_changed = write_file(SYSTEMD / LIMITS_SOCKET, unit_text(LIMITS_SOCKET, root), 0o644)
+    write_file(SYSTEMD / LIMITS_SERVICE, unit_text(LIMITS_SERVICE, root), 0o644)
     units_changed = write_file(SYSTEMD / UNIT, unit_text(UNIT, root), 0o644)
     egress_changed = write_file(SYSTEMD / EGRESS_UNIT, unit_text(EGRESS_UNIT, root), 0o644)
     units_changed |= write_dropin(build, resolved, root)
@@ -541,7 +546,8 @@ def _install_locked(root):
     if systemctl("daemon-reload").returncode:
         raise GatewayError("couldn't reload systemd")
     failed = False
-    for u, restart in ((EGRESS_UNIT, egress_changed or changed), (UNIT, built or units_changed or changed)):
+    for u, restart in ((LIMITS_SOCKET, limits_changed), (EGRESS_UNIT, egress_changed or changed),
+                       (UNIT, built or units_changed or changed)):
         systemctl("enable", u)
         was = active(u)
         if interrupted or restart or not was:
@@ -742,7 +748,7 @@ def cmd_status():
     if not enabled(settings):
         print("model gateway: off (agent_settings.model_gateway = \"on\" + deploy turns it on)")
         return 0
-    for u in (UNIT, EGRESS_UNIT):
+    for u in (UNIT, EGRESS_UNIT, LIMITS_SOCKET):
         mb = memory_mb(u)
         print(f"{u}: {systemctl('is-active', u).stdout.strip() or 'unknown'}" + (f", {mb} MB" if mb is not None else ""))
     err = probe()

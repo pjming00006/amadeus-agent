@@ -31,7 +31,10 @@ def record(action, outcome, actor, *, setting=None, request_id=None, trace_id=No
 
 
 def changed(key, value):
-    return f"✅ {REGISTRY[key].label} set to {value}"
+    spec = REGISTRY[key]
+    if spec.scope:
+        return notice("✅ Quota changed", ("Setting", key), ("Limit", f"{user_settings.display_value(value)} {spec.scope}"))
+    return f"✅ {spec.label} set to {value}"
 
 
 def verified_webhook(headers):
@@ -42,32 +45,43 @@ def verified_webhook(headers):
 
 def command(text, chat, user, date, update_id, headers):
     args = text.split()[1:]
-    action = "set" if args else "show"
+    show_limits = args == ["limits"]
+    action = "set" if args and not show_limits else "show"
     key = args[1] if len(args) == 3 and args[1] in REGISTRY else None
     outcome, reason = "done", None
     owner = approval.is_owner(user)
     if not owner:
         outcome, reason = "refused", "not_owner"
         reply = notice("⛔ Not authorized")
-    elif args and not verified_webhook(headers):
+    elif action == "set" and not verified_webhook(headers):
         record(action, "refused", h.who(user), setting=key, reason="unauthenticated")
         return h.http(401, "unauthorized")
     else:
         try:
             store = settings_runtime.store()
-            if not args:
-                reply = notice("⚙️ User settings", *((REGISTRY[name].label, f"{value} ({source})")
-                                                    for name, (value, source) in store.snapshot().items()))
+            if show_limits:
+                reply = notice("⚙️ Operational limits", "Editable quotas",
+                               "\n\n".join(user_settings.limit_lines(store.snapshot())) + "\n",
+                               "System ceilings (read-only)", "\n".join(user_settings.SYSTEM_CEILINGS),
+                               "Edit a quota with /settings set SETTING VALUE.")
+            elif not args:
+                value, source = store.effective("timezone")
+                reply = notice("⚙️ User settings", ("Time zone", f"{value} ({source})"),
+                               "See /settings limits for operational quotas.")
             else:
                 if len(args) != 3 or args[0] != "set":
-                    raise ValueError("Use /settings set timezone <IANA name>.")
+                    raise ValueError("Use /settings set SETTING VALUE. See /settings limits for quotas.")
                 if type(date) is not int or type(update_id) is not int:
                     raise ValueError("Send the settings command again.")
-                store.set(args[1], args[2], (date, update_id))
-                reply = changed(args[1], args[2])
+                value = user_settings.parse(args[1], args[2])
+                store.set(args[1], value, (date, update_id))
+                reply = changed(args[1], value)
+        except user_settings.CommitmentConflict as exc:
+            outcome, reason = "refused", "commitment_conflict"
+            reply = notice("❌ Settings not changed", ("Reason", str(exc)))
         except ValueError as exc:
             outcome, reason = "refused", "conflict" if isinstance(exc, user_settings.Conflict) else "invalid_command"
-            reply = (notice("❌ Settings not changed", ("Reason", str(exc))) if args
+            reply = (notice("❌ Settings not changed", ("Reason", str(exc))) if action == "set"
                      else notice("❌ Settings unavailable", ("Reason", UNAVAILABLE)))
         except STORE_ERRORS:
             outcome, reason = "failed", "storage_unavailable"
@@ -77,8 +91,9 @@ def command(text, chat, user, date, update_id, headers):
 
 
 def preview(key, proposal):
-    return notice("⚙️ Apply setting change?", ("Setting", REGISTRY[key].label),
-                  ("Current", proposal["current"]), ("Proposed", proposal["value"]))
+    spec = REGISTRY[key]
+    return notice("⚙️ Apply setting change?", ("Setting", key if spec.scope else spec.label),
+                  ("Scope", spec.scope), ("Current", proposal["current"]), ("Proposed", proposal["value"]))
 
 
 def button_token(action, key, proposal, chat):
@@ -155,9 +170,9 @@ def handle_callback(tap):
         record(action, outcome, h.who(user) if owner else "system", setting=key,
                request_id=tap.request_id if match else None,
                trace_id=trace_id, origin=proposal.get("trace_id"), reason=reason)
-        if outcome not in ("approved", "discarded"):
+        if outcome not in ("approved", "discarded") and reason != "commitment_conflict":
             return cards.ack(tap, text)
-        cards.toast(tap, text)
+        cards.toast(tap, text.splitlines()[0])
         return cards.finish(tap, text)
 
     if not owner or str(chat) != str(approval.owner_chat()):
@@ -174,10 +189,12 @@ def handle_callback(tap):
                 key, proposal = name, pending
                 break
         if (key is None or proposal["expires"] <= time.time()
-                or store.snapshot(state)[key][0] != proposal["current"]
+                or store.effective(key, state)[0] != proposal["current"]
                 or not valid_card(tap, key, proposal)):
             return finish("refused", "This settings card is no longer valid.", "invalid_card")
         store.decide(state, etag, key, action == "apply", int(time.time()))
+    except user_settings.CommitmentConflict as exc:
+        return finish("refused", notice("❌ Settings not changed", ("Reason", str(exc))), "commitment_conflict")
     except user_settings.Conflict:
         return finish("refused", "Settings changed. Open /settings to check the current value.", "conflict")
     except (*STORE_ERRORS, ValueError):

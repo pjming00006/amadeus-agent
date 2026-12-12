@@ -26,6 +26,9 @@ from host/lib, the one source ra-sandbox and the browser use too.
 """
 
 
+EMAIL_QUOTA_FOOTER = "❌ Email not sent · "
+
+
 class Refused(Exception):
     """A policy refusal (allowlist, limits, bad input): exit 3, nothing done."""
 

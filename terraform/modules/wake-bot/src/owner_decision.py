@@ -11,7 +11,7 @@ import json
 import re
 
 from destinations import PROFILE_COMMAND_DOMAIN, profile_command_payload
-from ra_common.user_settings import PROPOSAL_DOMAIN
+from ra_common.user_settings import ADMISSION_DOMAIN, COUNT_DOMAIN, PROPOSAL_DOMAIN
 
 DEPLOY_SIGNATURE = r"[A-Za-z0-9_-]{12}"
 HEX_SIGNATURE = r"[0-9a-f]{64}"
@@ -27,6 +27,10 @@ def _fields(*names):
 _card = _fields("id", "h", "a", "exp", "p", "u")
 _switch = _fields("act", "mode", "n", "iat", "exp", "u")
 _route = _fields("act", "op", "kind", "agent", "account", "n", "iat", "exp", "u")
+
+
+def _email_card(token):
+    return _card(token) + ("\n" + token["card"] + "\n" + token["footer"] if "card" in token else "")
 
 
 def _route_command(token):
@@ -48,7 +52,7 @@ def _deploy(token):
 
 
 KINDS = {
-    "email": ("ra-email-approval/v1", _card),
+    "email": ("ra-email-approval/v1", _email_card),
     "drive": ("ra-drive-share/v1", _card),
     "app": ("ra-app-approval/v1", _card),
     "calendar": ("ra-calendar-event/v1", _card),
@@ -64,6 +68,8 @@ KINDS = {
     "profiles_command": (PROFILE_COMMAND_DOMAIN, profile_command_payload),
     "task_request": ("ra-tasks-request/v1", _request),
     "gpu_request": ("ra-gpu-request/v1", _request),
+    "settings_count": (COUNT_DOMAIN, _request),
+    "settings_admission": (ADMISSION_DOMAIN, _request),
     "settings_request": (PROPOSAL_DOMAIN, _request),
     "settings_button": ("ra-settings-button/v1", _fields("id", "setting", "a", "exp", "p", "u")),
     "deploy": ("ra-deploy-button/v1", _deploy),

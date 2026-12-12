@@ -44,10 +44,13 @@ import cards
 from activity_event import valid_trace_id
 from chat.chat_delivery import note as delivery_note, with_note
 import handler as h
+import settings_runtime
+import tasks
+from ra_common import user_settings
 from email_approval import approval_route, is_owner, normalize, send_routed, tell_moved
 
 TOKEN_NAME = "github-repo-admin-token"
-PROPOSAL_TTL = 24 * 3600
+PROPOSAL_TTL = user_settings.APPROVAL_DAY
 MAX_PENDING = 5
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # same rule as NAME_RE in host/bin/ra-repo
 DESCRIPTION_MAX = 200
@@ -204,32 +207,43 @@ def handle_proposal(req):
             raise Refused("no Telegram user is allowlisted")
         if not admin_token():
             raise Refused("the owner hasn't stored the admin token yet (make github-repo-admin-token)")
-        waiting = pending()
-        if any(p.get("name", "").lower() == name.lower() for p in waiting):
-            raise Refused(f"a request for {name} is already waiting for the owner")
-        if len(waiting) >= MAX_PENDING:
-            raise Refused(f"{MAX_PENDING} requests are already waiting for the owner")
     except Refused as e:
         return {"ok": False, "error": str(e)}
-    p = {"v": 1, "id": secrets.token_hex(6), "owner": owner(), "name": name, "description": description,
-         "pubkey": pubkey, "exp": int(time.time()) + PROPOSAL_TTL}
-    origin_trace_id = valid_trace_id(req.get("origin_trace_id"))
-    if origin_trace_id:
-        p["origin_trace_id"] = origin_trace_id
-    if reason:
-        p["fallback_reason"] = reason
-    hp = proposal_hash(p)
-    card = cards.Card(chat, render(p), cards.actions("repo", [[(a, LABELS[a]) for a in ("c", "d")]], p["id"], hp))
-    r = send_routed(card, asked=asked, kind="repo", reason=reason, trace_id=origin_trace_id)
-    if not r.ok:
-        return {"ok": False, "error": f"Telegram refused the message: {r.error}"}
-    p["chat_id"], p["message_id"] = chat, r.message
     try:
-        h.ssm.put_parameter(Name=param(p["id"]), Value=json.dumps(p), Type="String", Overwrite=False)
-    except Exception as e:  # noqa: BLE001 (the buttons would point at nothing: take them away)
-        print(f"repo request {p['id']}: couldn't store it: {e!r}")
-        cards.clear_sent(chat, p["message_id"])
-        return {"ok": False, "error": "couldn't store the request"}
+        with settings_runtime.admission("repo"):
+            waiting = pending()
+            if any(p.get("name", "").lower() == name.lower() for p in waiting):
+                raise Refused(f"a request for {name} is already waiting for the owner")
+            limit, = settings_runtime.values("repo_pending")
+            if len(waiting) >= limit:
+                reset = user_settings.rolling_reset([item["exp"] for item in waiting], limit, 0)
+                shown = user_settings.local_reset(reset, tasks.tz())
+                detail = f" Next slot after {shown}." if shown else ""
+                detail = f"Repo creation limit is {limit} requests waiting at once.{detail}"
+                activity.record("repo", "propose", "refused", None, "agent",
+                                details={"reason": "pending_limit", "origin_trace_id": valid_trace_id(req.get("origin_trace_id"))})
+                return {"ok": False, "error": detail}
+            p = {"v": 1, "id": secrets.token_hex(6), "owner": owner(), "name": name, "description": description,
+                 "pubkey": pubkey, "exp": int(time.time()) + PROPOSAL_TTL}
+            origin_trace_id = valid_trace_id(req.get("origin_trace_id"))
+            if origin_trace_id:
+                p["origin_trace_id"] = origin_trace_id
+            if reason:
+                p["fallback_reason"] = reason
+            hp = proposal_hash(p)
+            card = cards.Card(chat, render(p), cards.actions("repo", [[(a, LABELS[a]) for a in ("c", "d")]], p["id"], hp))
+            r = send_routed(card, asked=asked, kind="repo", reason=reason, trace_id=origin_trace_id)
+            if not r.ok:
+                return {"ok": False, "error": f"Telegram refused the message: {r.error}"}
+            p["chat_id"], p["message_id"] = chat, r.message
+            try:
+                h.ssm.put_parameter(Name=param(p["id"]), Value=json.dumps(p), Type="String", Overwrite=False)
+            except Exception as e:  # noqa: BLE001 (the buttons would point at nothing: take them away)
+                print(f"repo request {p['id']}: couldn't store it: {e!r}")
+                cards.clear_sent(chat, p["message_id"])
+                return {"ok": False, "error": "couldn't store the request"}
+    except (Refused, ValueError) as e:
+        return {"ok": False, "error": str(e)}
     tell_moved(moved_from)
     print(f"repo request {p['id']} ({p['owner']}/{name}) shown to the owner in chat {chat}")
     return {"ok": True, "id": p["id"], "owner": p["owner"], "expires": p["exp"]}

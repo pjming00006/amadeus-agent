@@ -10,12 +10,13 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 
 import support
 from support import FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import chat_delivery, chat_titles  # noqa: E402
+from chat import chat_delivery, chat_titles, telegram_notices  # noqa: E402
 import task_alerts  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 
@@ -70,9 +71,9 @@ class AlertTest(unittest.TestCase):
         trace.update(outcome="ok", reason=None, error=None)
         return "s", "NO_UPDATE" if text == "quiet" else "all good", None
 
-    def task(self, text="run it", chat_id=1, state=None, **task):
+    def task(self, text="run it", chat_id=1, state=None, notices=None, **task):
         task = dict({"id": "t1", "summary": "Daily digest"}, **task)
-        tb.handle(notice_sender(self.tg), {USER}, {} if state is None else state,
+        tb.handle(notices or notice_sender(self.tg), {USER}, {} if state is None else state,
                   {"chat_id": chat_id, "user_id": USER, "text": text, "task": task})
 
     def body(self, i=-1):
@@ -309,12 +310,18 @@ class AlertTest(unittest.TestCase):
         self.addCleanup(setattr, task_alerts, "now_utc", task_alerts.now_utc)
         task_alerts.now_utc = lambda: clock[0]
         support.write_routes({"task": {"ref": "gemini", "mode": "none"}})
-        for i in range(7):
-            clock[0] += datetime.timedelta(minutes=10)
-            self.task(id=f"t{i}", profile_id="gemini")
+        notices = telegram_notices.TelegramNotices(self.tg, {"telegram_user_ids": [USER]})
+        with mock.patch.object(task_alerts.tracing, "write_action") as write_action:
+            for i in range(7):
+                clock[0] += datetime.timedelta(minutes=10)
+                self.task(id=f"t{i}", profile_id="gemini", notices=notices)
         self.assertEqual(len(self.emails), task_alerts.MAX_PER_DAY)
-        emailed = [f["emailed"] for f in task_alerts.load(task_alerts.ALERTS)["failures"]]
-        self.assertEqual(emailed, [True] * 5 + ["suppressed"] * 2)
+        failures = task_alerts.load(task_alerts.ALERTS)["failures"]
+        self.assertEqual([f["emailed"] for f in failures], [True] * 5 + ["suppressed"] * 2)
+        actions = [call.args for call in write_action.call_args_list
+                   if call.args[1] == "owner_notice.task_failure_email"]
+        self.assertEqual(actions, [("bridge", "owner_notice.task_failure_email", "ok", None, failures[5]["trace_id"])])
+        self.assertEqual([msg["chat_id"] for msg in self.tg.sent if "Task emails paused" in msg["text"]], [USER])
         clock[0] += datetime.timedelta(hours=24)
         self.task(id="t9", agent="gemini")
         self.assertEqual(len(self.emails), 6)

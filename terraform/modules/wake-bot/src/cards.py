@@ -165,7 +165,7 @@ def clear(tap):
     return _adapter().clear(tap)
 
 
-def bridge_body(tap, *, about_card=True, **extra):
+def bridge_body(tap, *, about_card=True, copy_buttons=False, **extra):
     """A chat-queue body for the host's bridge from the tap's chat and actor; about_card adds the card's own
-    message reference (for a reply to it)."""
-    return _adapter().bridge_body(tap, about_card=about_card, **extra)
+    message reference (for a reply to it). copy_buttons keeps its controls when it is edited for a retry."""
+    return _adapter().bridge_body(tap, about_card=about_card, copy_buttons=copy_buttons, **extra)

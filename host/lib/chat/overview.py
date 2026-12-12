@@ -171,8 +171,8 @@ def job_phase(job):
     if job.get("sync"):
         return "sync"
     if job.get("round"):
-        from devjobs.dev_job_cards import MAX_ROUNDS
-        return f"review {job['round']}/{MAX_ROUNDS}"
+        from devjobs.dev_job_cards import review_rounds
+        return f"review {job['round']}/{review_rounds(job)}"
     return "dev"
 
 

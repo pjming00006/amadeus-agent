@@ -100,9 +100,9 @@ Confirm, `--chat`, move and cancel work as for any task.
 
 When it fires, `handle_scheduled` queues `{"group_card_event": "todo_fire", "todo": {id, text, summary, due,
 recurring}}` instead of a prompt (`tasks.todo_body`), records `task fire started` with `kind: todo`, deletes a
-one-time schedule as usual and starts the host. `due` is the occurrence's scheduled time in UTC: `at()`'s own time,
-or the latest cron firing in the firing window, so a Scheduler retry keeps its time. The host's bridge delivers the
-card and keeps the occurrence until the owner clears it
+one-time schedule as usual and starts the host. `due` is the occurrence's scheduled time in UTC. A one-time
+to-do uses its `at()` time, and a new recurring to-do uses the timestamp sent by Scheduler. The host's bridge
+delivers the card and keeps the occurrence until the owner clears it
 ([Owner to-dos on the group card](telegram.md#owner-to-dos-on-the-group-card)). The delivered card is the run for
 the weekly report (`group_card.todo_card` with `fire`).
 
@@ -145,15 +145,20 @@ sequenceDiagram
   Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
 ```
 
-**Only the id counts.** The host's instance role may invoke the Lambda (`agent-tasks`), so a
-`{"scheduled_task": ...}` event proves nothing by itself. `handle_scheduled` uses only the event's id and runs
-the task stored in that schedule's target input (`tasks.fired`): prompt, chat, user, agent, account and kind.
+The host's instance role may invoke the Lambda (`agent-tasks`). `handle_scheduled` uses the event's id to
+load the task stored in that schedule's target input (`tasks.fired`), including the prompt, destination,
+user, agent, account and kind.
 It refuses (no message queued; a `task`/`followup` `fire` activity event with the id and a fixed reason code,
 never the prompt) when the id isn't `t<hex>`/`f<hex>`, the schedule isn't in the task group, isn't ENABLED
 (not confirmed or cancelled), or isn't due: an `at()` must be between 5 min before and 1 h 10 min after its
 time (Scheduler's retries), a `cron()` must have a firing time in that window (`rate()` isn't checked), and an
 `--until` must not be over. Only the Lambda writes schedules: the host role has no scheduler permissions,
-and `DenyChangingTaskSchedules` (wake-bot `chat.tf`) denies it create/update/delete on the group anyway.
+and wake-bot `chat.tf` explicitly denies it reads of schedule inputs and writes to schedules in the group.
+
+New recurring to-dos include a private key in their Scheduler target input. The Lambda requires that key
+before accepting Scheduler's occurrence timestamp within the allowed firing window. Retries carry the same
+timestamp, so the bridge can distinguish closely spaced occurrences and still send each card once.
+Recurring to-dos created before this change keep their existing time-based fallback.
 
 So the schedule must still exist when the Lambda runs: one-time tasks use `ActionAfterCompletion: NONE`
 (not DELETE, which may remove the schedule before the async invoke is handled), and the Lambda deletes a

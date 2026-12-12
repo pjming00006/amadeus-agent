@@ -314,6 +314,14 @@ def notice_text(text, tz="UTC"):
     if type(v.get("received")) is int:
         dt = datetime.datetime.fromtimestamp(v["received"], host_config.zone(tz))
         when = f"{dt:%a %b} {dt.day} {dt:%H:%M %Z}"
+    if kind == "quota" and type(v.get("limit")) is int:
+        title = {"automatic_mail": "Automatic mail paused", "mail_refusals": "Mail alerts paused"}.get(v.get("scope"))
+        if title:
+            from ra_common import user_settings
+            reset = v.get("reset")
+            return notice(f"⏳ {title}", ("Limit", f"{v['limit']} per rolling 24 h"),
+                          ("Resets", user_settings.local_reset(reset, host_config.zone(tz))
+                           if type(reset) in (int, float) else None))
     if kind == "archived":
         return f"📥 Archived: {v.get('subject') or '(no subject)'}"
     if kind == "dropped":
@@ -352,7 +360,10 @@ def send_notices(bridge, now):
         if not body:
             mark_done(name, now)
         else:
-            chat, fallback = target(bridge.notices, owner)
+            if json.loads(text).get("notice") == "quota":
+                chat, fallback = owner, None
+            else:
+                chat, fallback = target(bridge.notices, owner)
             if chat_delivery.send(bridge.notices, chat, body, owner, ("mail", name.split(".", 1)[0]),
                                   check_migration=private_group, fallback=fallback).ids:
                 mark_done(name, now)

@@ -165,6 +165,8 @@ def claim(job, locked=False):
             from devjobs import dev_job_gates as gates
             held = gates.held_leases(dj.list_jobs(), gates.load())
             job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
+            if not job.get("review_only"):
+                job["review_rounds"] = host_config.operational_limit("dev_review_rounds", dj.MAX_ROUNDS)
         ensure_job_trace(job)
         job.setdefault("lease", dj.leases.scope_of(job))
         dj.save_job(job)

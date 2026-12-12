@@ -59,11 +59,10 @@ is in that chat and posts a Confirm/Cancel card there (move_text); only the owne
 this Lambda rendered it, moves the schedule's target (retarget, the same rewrite as a migrated group's), to the chat
 the tapped card is in. Cancel changes nothing. Request and tap are activity events.
 
-Firing (fired, handler.handle_scheduled): the host's role may invoke this function too, so the event's
-task is never trusted. Only its id counts; the prompt, chat, user, profile and kind come from the stored
-schedule, which must exist, be enabled and due now (not_due); anything else is refused with an activity
-event (fire/refused, id and reason code only). One-time schedules are therefore kept until they fire
-and deleted right after (after_fire) or by prune.
+Firing (fired, handler.handle_scheduled): the host's role may invoke this function too. The prompt, chat,
+user, profile and kind come from the stored schedule, which must exist, be enabled and due now. New
+recurring to-dos authenticate the occurrence timestamp carried by Scheduler. Refusals record the id
+and reason code. One-time schedules are kept until they fire and deleted right after (after_fire) or by prune.
 
 Follow-ups are named f<hex> (tasks: t<hex>) and carry "kind": "followup". They are kept
 after they ran or were cancelled (cancel disables them), so the
@@ -82,8 +81,11 @@ function can work out, and the host dedupes occurrences by (task, scheduled time
 import os
 import re
 import secrets as pysecrets
+from calendar import monthrange
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -179,8 +181,10 @@ def at_expression(value):
     return f"at({when:%Y-%m-%dT%H:%M:00})"
 
 
-def validate_expression(expr):
+def validate_expression(expr, minimum=None, *, now=None, end=None):
     """Raise ValueError unless expr is a Scheduler expression we allow."""
+    if minimum is None:
+        minimum, = settings_runtime.values("tasks_min_interval")
     if re.fullmatch(r"at\(" + LOCAL_DT + OFFSET + r"\)", expr, re.I):
         raise not_utc_error()
     if re.fullmatch(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)", expr):
@@ -192,8 +196,8 @@ def validate_expression(expr):
     if m:
         n, unit = int(m[1]), m[2]
         minutes = n * {"m": 1, "h": 60, "d": 1440}[unit[0]]
-        if minutes < MIN_INTERVAL_MINUTES:
-            raise ValueError(f"Runs at most every {MIN_INTERVAL_MINUTES} minutes.")
+        if minutes < minimum:
+            raise ValueError(f"Recurring schedules need at least {minimum} minutes between runs.")
         if (n == 1) != (not unit.endswith("s")):
             raise ValueError("Use rate(1 hour) / rate(2 hours): singular only for 1.")
         return
@@ -202,10 +206,12 @@ def validate_expression(expr):
         fields = m[1].split()
         if len(fields) != 6:
             raise ValueError("cron needs 6 fields: minutes hours day-of-month month day-of-week year.")
-        if not re.fullmatch(r"\d{1,2}(,\d{1,2}){0,3}", fields[0]):
-            raise ValueError(f"cron minutes must be fixed numbers (at most 4 per hour, so every {MIN_INTERVAL_MINUTES}+ min).")
+        if not re.fullmatch(r"\d{1,2}(,\d{1,2})*", fields[0]):
+            raise ValueError("Use fixed numbers for cron minutes.")
         if "?" not in (fields[2], fields[4]):
             raise ValueError("cron needs '?' in either day-of-month or day-of-week.")
+        if cron_too_frequent(fields, minimum, now or now_local(), end):
+            raise ValueError(f"Recurring schedules need at least {minimum} minutes between runs.")
         return
     raise ValueError("Schedule must be at(YYYY-MM-DDThh:mm:ss), rate(N minutes|hours|days) or cron(6 fields).")
 
@@ -238,30 +244,175 @@ def _cron_field(spec, lo, hi, names=None):
         else:
             a = val(rng)
             b = hi if step else a
-        out.update(range(a, b + 1, int(step or 1)))
+        stride = int(step or 1)
+        if not (lo <= a <= hi and lo <= b <= hi and 1 <= stride):
+            raise ValueError("Cron field is outside its allowed range.")
+        if a > b and lo == 0 and hi == 23:
+            out.update((a + offset) % 24 for offset in range(0, 24 - a + b + 1, stride))
+        else:
+            out.update(range(a, b + 1, stride))
     return out
 
 
+def _cron_day_matcher(dom, dow):
+    """Compile Scheduler's day selector, including last, nearest weekday and nth weekday."""
+    if dow == "?":
+        if dom == "L":
+            return lambda day: day.day == monthrange(day.year, day.month)[1]
+        if match := re.fullmatch(r"(\d{1,2})W", dom):
+            target = int(match[1])
+            if not 1 <= target <= 31:
+                raise ValueError("Cron weekday is outside its allowed range.")
+
+            def nearest_weekday(day):
+                last = monthrange(day.year, day.month)[1]
+                if target > last or abs(day.day - target) > 2:
+                    return False
+                weekday = day.replace(day=target).weekday()
+                if weekday == 5:
+                    return day.day == target + (2 if target == 1 else -1)
+                if weekday == 6:
+                    return day.day == target + (-2 if target == last else 1)
+                return day.day == target
+
+            return nearest_weekday
+        days = _cron_field(dom, 1, 31)
+        return lambda day: days is None or day.day in days
+
+    def weekday(day):
+        return (day.weekday() + 1) % 7 + 1
+
+    if dow == "L":
+        dow = "7"
+    if match := re.fullmatch(r"([A-Z]{3}|[1-7])(L|#[1-5])", dow):
+        wanted, = _cron_field(match[1], 1, 7, CRON_DAYS)
+        selector = match[2]
+        if selector == "L":
+            return lambda day: weekday(day) == wanted and day.day + 7 > monthrange(day.year, day.month)[1]
+        ordinal = int(selector[1])
+        return lambda day: weekday(day) == wanted and (day.day - 1) // 7 + 1 == ordinal
+    days = _cron_field(dow, 1, 7, CRON_DAYS)
+    return lambda day: days is None or weekday(day) in days
+
+
+def _cron_parts(fields):
+    minutes = _cron_field(fields[0], 0, 59)
+    hours = _cron_field(fields[1], 0, 23)
+    times = sorted(h * 60 + m for h in (range(24) if hours is None else hours)
+                   for m in (range(60) if minutes is None else minutes))
+    if not times:
+        raise ValueError("Use valid cron hours and minutes.")
+    months = _cron_field(fields[3], 1, 12, MONTHS)
+    years = _cron_field(fields[5], 1970, 2199)
+    matches_day = _cron_day_matcher(fields[2].upper(), fields[4].upper())
+    return times, months, years, matches_day
+
+
+def _cron_days(day, last, months, years, matches_day):
+    while day <= last:
+        if ((months is None or day.month in months) and (years is None or day.year in years)
+                and matches_day(day)):
+            yield day
+        day += timedelta(days=1)
+
+
+@lru_cache(maxsize=32)
+def _cron_transitions(zone, first_year, last_year):
+    """Dates near an offset change, shared by schedule checks in the same zone."""
+    day = datetime(first_year, 1, 1, tzinfo=zone)
+    stop = datetime(last_year + 1, 1, 1, tzinfo=zone)
+    offset = day.utcoffset()
+    transitions = []
+    while day < stop:
+        next_day = day + timedelta(days=1)
+        next_offset = next_day.utcoffset()
+        if offset != next_offset:
+            transitions.append(day.date())
+        day, offset = next_day, next_offset
+    return transitions
+
+
+def _cron_occurrences(day, zone, times):
+    midnight = datetime.combine(day, datetime.min.time())
+    for minute in times:
+        clock = midnight + timedelta(minutes=minute)
+        # Scheduler skips missing times and runs once, at the second occurrence of a repeated time.
+        run = clock.replace(tzinfo=zone, fold=1).astimezone(timezone.utc)
+        if run.astimezone(zone).replace(tzinfo=None) == clock:
+            yield run
+
+
+def cron_too_frequent(fields, minimum, now, end=None):
+    times, months, years, matches_day = _cron_parts(fields)
+    zone = now.tzinfo
+    first = now.astimezone(timezone.utc)
+    first_day = now.date()
+    last_day = datetime(max(years) if years else 2199, 12, 31).date()
+    if end is not None:
+        last_day = min(last_day, end.astimezone(zone).date())
+        end = end.astimezone(timezone.utc)
+    if first_day > last_day:
+        return False
+
+    # If every wall-clock gap is safe, only offset changes can shorten a gap.
+    wall_gaps = [b - a for a, b in pairwise(times)] + [1440 + times[0] - times[-1]]
+    windows = [(first_day, last_day)]
+    if min(wall_gaps) >= minimum:
+        # Include enough neighboring dates for a one-day minimum even when the offset shifts by a day.
+        windows = [(max(first_day, day - timedelta(days=3)), min(last_day, day + timedelta(days=3)))
+                   for day in _cron_transitions(zone, first_day.year - 1, last_day.year)]
+    minimum = timedelta(minutes=minimum)
+    for start, stop in windows:
+        previous = None
+        for day in _cron_days(start, stop, months, years, matches_day):
+            for run in _cron_occurrences(day, zone, times):
+                if run <= first or (end is not None and run > end):
+                    continue
+                if previous is not None and run - previous < minimum:
+                    return True
+                previous = run
+    return False
+
+
+def limit_conflict(key, value):
+    now = now_local()
+    items = live(list_all(), now)
+    if key == "tasks_min_interval":
+        for schedule, task in items:
+            if is_followup(schedule, task) or is_one_time(schedule) or (schedule.end and schedule.end <= now):
+                continue
+            expr = schedule.expression
+            if expr.startswith("rate("):
+                amount, unit = expr[5:-1].split()
+                blocked = int(amount) * {"m": 1, "h": 60, "d": 1440}[unit[0]] < value
+            elif expr.startswith("cron("):
+                zone = schedule_zone(schedule)
+                blocked = cron_too_frequent(expr[5:-1].split(), value, now.astimezone(zone),
+                                            schedule.end.astimezone(zone) if schedule.end else None)
+            else:
+                raise ValueError("Unknown stored schedule expression.")
+            if blocked:
+                return f"Schedule {schedule.id} runs more often."
+        return None
+    followups = key == "followup_pending"
+    count = sum(is_followup(s, t) == followups for s, t in items)
+    return f"{count} {'follow-ups are waiting' if followups else 'schedules already exist'}." if count > value else None
+
+
 def next_cron(fields, now):
-    mins, hours = _cron_field(fields[0], 0, 59), _cron_field(fields[1], 0, 23)
-    dom, months = _cron_field(fields[2], 1, 31), _cron_field(fields[3], 1, 12, MONTHS)
-    dow, years = _cron_field(fields[4], 1, 7, CRON_DAYS), _cron_field(fields[5], 1970, 2199)
-    for i in range(400):
-        day = now.date() + timedelta(days=i)
-        if ((dom and day.day not in dom) or (months and day.month not in months)
-                or (dow and (day.weekday() + 1) % 7 + 1 not in dow) or (years and day.year not in years)):
-            continue
-        for hh in sorted(hours if hours is not None else range(24)):
-            for mm in sorted(mins if mins is not None else range(60)):
-                when = datetime(day.year, day.month, day.day, hh, mm, tzinfo=now.tzinfo)
-                if when > now:
-                    return when
+    times, months, years, matches_day = _cron_parts(fields)
+    last = min(now.date() + timedelta(days=399), datetime(2199, 12, 31).date())
+    first = now.astimezone(timezone.utc)
+    for day in _cron_days(now.date(), last, months, years, matches_day):
+        for run in _cron_occurrences(day, now.tzinfo, times):
+            if run > first:
+                return run.astimezone(now.tzinfo)
     return None
 
 
 def next_run(expr, now=None, *, zone=None):
     """Next time a schedule fires (local datetime), or None when it can't be worked out
-    here (rate(): counted from when it's switched on; unusual cron syntax)."""
+    here (rate(): counted from when it's switched on)."""
     zone = zone or tz()
     now = (now or now_local()).astimezone(zone)
     try:
@@ -341,7 +492,12 @@ def get(task_id):
     return s, s.task
 
 
-def create(destination, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
+def create(*args, **kwargs):
+    with settings_runtime.admission():
+        return _create(*args, **kwargs)
+
+
+def _create(destination, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
            profile_name=None, kind=None, nonce=None, origin_trace_id=None, preferences=None):
     """Store one schedule, the chat it delivers to (a chats.Destination) and its optional profile pin."""
     profile_id = task_profile_id(profile_id)
@@ -358,12 +514,19 @@ def create(destination, user_id, prompt, summary, expression, until=None, *, ena
         preferences = task_preferences.validate(preferences)
         if preferences and kind in (TODO, FOLLOWUP):
             raise ValueError("Execution settings are for scheduled agent tasks.")
-    validate_expression(expression)
+    zone_name = tz_name()
+    end = end_of_day_utc(until) if until else None
+    if kind == FOLLOWUP:
+        validate_expression(expression, minimum=0)
+    else:
+        minimum, capacity = settings_runtime.values("tasks_min_interval", "tasks_max")
+        validate_expression(expression, minimum=minimum, now=now_utc().astimezone(tz(zone_name)), end=end)
     if kind == TODO and (expression.startswith("rate(") or next_run(expression) is None):
         raise ValueError("A to-do needs a clock time: --at, or a cron() schedule (not rate()).")
     # Follow-ups have their own limits (create_followup) and don't take the owner's task slots.
-    if kind != FOLLOWUP and sum(not is_followup(s, t) for s, t in live(list_all())) >= MAX_TASKS:
-        raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
+    if kind != FOLLOWUP:
+        if sum(not is_followup(s, t) for s, t in live(list_all())) >= capacity:
+            raise ValueError(f"Task limit is {capacity} live schedules. Cancel a schedule or change the quota.")
 
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
     task = {"id": task_id, **chats.to_stored(destination), "user_id": str(user_id), "profile_id": profile_id,
@@ -383,9 +546,10 @@ def create(destination, user_id, prompt, summary, expression, until=None, *, ena
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
         task["origin_trace_id"] = origin_trace_id
-    schedule_store.create(schedule_store.Schedule(
-        id=task_id, expression=expression, timezone=tz_name(), enabled=enabled,
-        end=end_of_day_utc(until) if until else None, task=task), description=summary)
+    firing_key = pysecrets.token_hex(32) if kind == TODO and expression.startswith("cron(") else None
+    schedule_store.create(schedule_store.Schedule(id=task_id, expression=expression, timezone=zone_name,
+                                                  enabled=enabled, end=end, task=task, firing_key=firing_key),
+                          description=summary)
     return task_id
 
 
@@ -551,9 +715,8 @@ def prune(items, now=None):
 # --- A schedule firing (handler.handle_scheduled) -------------------------------------
 
 # The host's instance role may invoke this function (agent-tasks), so a {"scheduled_task": ...} event proves
-# nothing: anything on the host could send one with its own prompt and chat. Only the id counts; the task
-# that runs is the one stored with the schedule, which only this function writes (the host role can't
-# create or change schedules, chat.tf DenyChangingTaskSchedules). The schedule must also be active and due.
+# nothing: anything on the host could send one with its own prompt and chat. Run only the stored task,
+# which the host role cannot read or change in Scheduler. The schedule must also be active and due.
 FIRE_EARLY = timedelta(minutes=5)  # clock skew between Scheduler and this function
 FIRE_LATE = FOLLOWUP_RETRY_WINDOW + timedelta(minutes=10)  # Scheduler's retries + Lambda's async queue
 
@@ -579,15 +742,15 @@ def not_due(s, now):
         if when is None or not utc(when) - FIRE_EARLY <= utc(now) <= utc(when) + FIRE_LATE:
             return "not due"
     elif expr.startswith("cron("):
-        when = next_run(expr, now - FIRE_LATE, zone=zone)
+        when = next_run(expr, utc(now) - FIRE_LATE, zone=zone)
         if when is not None and utc(when) > utc(now) + FIRE_EARLY:
             return "not due"
     return None
 
 
-def fired(event_task, now=None):
-    """(task, None): the stored task to run for a schedule firing, or (None, reason) to refuse it. Only
-    event_task's id is used; reason is a fixed code (no prompt text)."""
+def fired(event_task, now=None, *, firing_key=None, scheduled_time=None):
+    """Return ((schedule, task, occurrence), None), or (None, fixed refusal reason). Only use the stored
+    task, and require the private key from the scheduler payload before accepting its timestamp."""
     task_id = event_task.get("id") if isinstance(event_task, dict) else None
     if not is_task_id(task_id):
         return None, "bad id"
@@ -601,8 +764,22 @@ def fired(event_task, now=None):
         return None, "id mismatch"
     if not s.enabled:
         return None, "not active"
-    reason = not_due(s, now or now_utc())
-    return (None, reason) if reason else ((s, t), None)
+    now = now or now_utc()
+    if s.firing_key is None:
+        reason = not_due(s, now)
+        return (None, reason) if reason else ((s, t, None), None)
+    if (not isinstance(firing_key, str) or not firing_key.isascii()
+            or not pysecrets.compare_digest(s.firing_key, firing_key)):
+        return None, "bad firing key"
+    try:
+        when = datetime.strptime(scheduled_time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None, "bad scheduled time"
+    if (not when - FIRE_EARLY <= utc(now) <= when + FIRE_LATE
+            or (s.created and when < utc(s.created).replace(second=0, microsecond=0))
+            or (s.end and when > utc(s.end))):
+        return None, "not due"
+    return (s, t, when), None
 
 
 def after_fire(s, t):
@@ -617,9 +794,7 @@ def after_fire(s, t):
 
 
 def occurrence_time(s, now=None):
-    """The scheduled time (aware, local) of the firing happening now: at()'s own time, or the latest cron firing
-    from FIRE_LATE ago to FIRE_EARLY ahead (a retry keeps the time of the firing it retries), else now to the
-    minute. The host keys a to-do's occurrence by it, so a retried or re-queued firing is never a second one."""
+    """For older scheduler payloads, use the at() time or the latest cron match in the firing window."""
     zone = schedule_zone(s)
     now = (now or now_utc()).astimezone(zone)
     expr = s.expression
@@ -627,7 +802,7 @@ def occurrence_time(s, now=None):
         when = next_run(expr, now, zone=zone)
         if when is not None:
             return when
-    last, when = None, next_run(expr, now - FIRE_LATE, zone=zone) if expr.startswith("cron(") else None
+    last, when = None, next_run(expr, utc(now) - FIRE_LATE, zone=zone) if expr.startswith("cron(") else None
     for _ in range(200):
         if when is None or utc(when) > utc(now) + FIRE_EARLY:
             break
@@ -635,9 +810,9 @@ def occurrence_time(s, now=None):
     return last or now.replace(second=0, microsecond=0)
 
 
-def todo_body(s, t, trace_id, now=None):
+def todo_body(s, t, trace_id, when=None):
     """The chat queue body for a to-do firing: no prompt to run, only the card's facts (host lib/chat/todos.py)."""
-    when = occurrence_time(s, now)
+    when = when or occurrence_time(s)
     return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "user_id": t.get("user_id"),
             "trace_id": trace_id,
             "todo": {"id": t["id"], "text": t.get("prompt") or "", "summary": t.get("summary") or "",
@@ -720,16 +895,21 @@ def create_followup(req):
                          "emoji count as 2).")
     expr, when = followup_time(req.get("in"), req.get("at"))
     now = now_local()
-    followups = [(s, t) for s, t in prune(list_all(), now) if is_followup(s, t)]
-    fallback = " Use `agent-tasks create` instead (the owner confirms it), or cancel one (`agent-tasks list`)."
-    if sum(pending_followup(s, now) for s, _ in followups) >= FOLLOWUP_MAX_PENDING:
-        raise ValueError(f"Already {FOLLOWUP_MAX_PENDING} follow-ups waiting (the most at once).{fallback}")
-    if sum(created_today(s, now) for s, _ in followups) >= FOLLOWUP_MAX_PER_DAY:
-        raise ValueError(f"Already {FOLLOWUP_MAX_PER_DAY} follow-ups set today (the most per day). "
-                         "Use `agent-tasks create` instead (the owner confirms it).")
-    task_id = create(dest, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
-                     kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
-                     profile_id=request_pin(req), profile_name=req.get("profile_name"), preferences=req.get("preferences"))
+    with settings_runtime.admission():
+        followups = [(s, t) for s, t in prune(list_all(), now) if is_followup(s, t)]
+        pending_limit, daily_limit = settings_runtime.values("followup_pending", "followup_daily")
+        fallback = " Use `agent-tasks create` instead (the owner confirms it), or cancel one (`agent-tasks list`)."
+        pending = [next_run(s.expression, now, zone=schedule_zone(s)) for s, _ in followups if pending_followup(s, now)]
+        if len(pending) >= pending_limit:
+            reset = sorted(pending)[len(pending) - pending_limit] if pending_limit else None
+            detail = f" Next slot after {reset.astimezone(tz()):%a %b %d %H:%M %Z}." if reset else ""
+            raise ValueError(f"Already {pending_limit} follow-ups waiting (the most at once).{detail}{fallback}")
+        if sum(created_today(s, now) for s, _ in followups) >= daily_limit:
+            raise ValueError(f"Already {daily_limit} follow-ups set today (the most per day). Capacity resets at local midnight. "
+                             "Use `agent-tasks create` instead (the owner confirms it).")
+        task_id = _create(dest, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
+                         kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
+                         profile_id=request_pin(req), profile_name=req.get("profile_name"), preferences=req.get("preferences"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).

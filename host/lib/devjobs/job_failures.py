@@ -68,6 +68,7 @@ from chat import conversations
 from chat import dev_chat
 from devjobs import dev_job_recovery
 import host_config  # same directory
+from ra_common import user_settings
 import idle_stop  # same directory
 from tracing import tracing, turn_record
 from chat import unattended_turn
@@ -152,7 +153,11 @@ def mark_done(job_id, ran, now=None, path=None):
 
 def ran_since(done, since):
     """Investigations run since `since` (decision turns don't count toward PER_DAY)."""
-    return sum(1 for k, e in done.items() if e.get("ran") and e["at"] > since and not k.endswith(DECIDE))
+    return len(investigation_times(done, since))
+
+
+def investigation_times(done, since):
+    return [e["at"] for k, e in done.items() if e.get("ran") and e["at"] > since and not k.endswith(DECIDE)]
 
 
 def load(job_id):
@@ -258,6 +263,7 @@ def tick(bridge, now=None):
 
 
 def _tick(bridge, now):
+    limit = None
     for key, job, decide in waiting(now):
         job_id = job["id"]
         mid = f"{KIND}:{key}"
@@ -267,13 +273,18 @@ def _tick(bridge, now):
             queued = sum(1 for i in bridge.pending.values()
                          if i["body"].get(KIND) and not i["body"][KIND].get("decide"))
         chat_id, chat_note = route_of(bridge, job)
-        if not decide and ran_since(load_done(), now - 86400) + queued >= PER_DAY:
+        if not decide and limit is None:
+            limit = host_config.operational_limit("dev_investigations", 0)
+        recent = investigation_times(load_done(), now - 86400) if not decide else []
+        if not decide and len(recent) + queued >= limit:
             mark_done(job_id, False, now)
-            log(f"job {job_id} failed: {PER_DAY} investigations in 24 h already, not investigated")
+            log(f"job {job_id} failed: {limit} investigations in 24 h already, not investigated")
             text = notice(f"🛠 Job {job_id} not investigated",
-                          ("Reason", f"{PER_DAY} investigations in the last 24 h already"),
+                          ("Limit", f"{limit} automatic investigations per rolling 24 h"),
+                          ("Resets", user_settings.local_reset(user_settings.rolling_reset(recent, limit - queued),
+                                                              host_config.zone(host_config.owner_tz_name()))),
                           "Ask about it in chat (/job for its log), or tap Retry.")
-            bridge.notices.send_dev(chat_id, text, bridge.owner, (KIND, job_id), chat_note,
+            bridge.notices.send_dev(bridge.owner, text, bridge.owner, (KIND, job_id), None,
                                     buttons=retry_buttons(job_id), trace_id=job.get("trace_id"))
             continue
         body = {"chat_id": chat_id, "user_id": bridge.owner,
@@ -363,7 +374,7 @@ def decision_prompt(job, resumed=False, tag=None):
     values = {"CONTEXT": "You queued this job earlier in this conversation.\n\n" if resumed else "",
               "JOB": job["id"], "TITLE": untrusted(job.get("title") or "-"), "REPO": job.get("repo") or "-",
               "LINK": job.get("pr_url") or job.get("compare_url") or "-", "ROUND": str(d.get("round") or 2),
-              "MAX": str(dev_job_cards.MAX_ROUNDS), "SINCE": d.get("since") or "-",
+              "MAX": str(dev_job_cards.review_rounds(job)), "SINCE": d.get("since") or "-",
               "FINDINGS": untrusted(findings[:FINDINGS_CHARS] or "-"), "TAG": tag}
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), DECISION_PROMPT.read_text())
 

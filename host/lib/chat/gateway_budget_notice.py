@@ -7,6 +7,7 @@ import host_config
 from chat import owner_notice
 from chat.telegram_format import notice
 from gateway import gateway_budget
+from ra_common import user_settings
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/gateway-budget-notice.json"
@@ -39,8 +40,14 @@ def send(bridge, marker):
         if day in delivered:
             return
         trace_id = tracing.valid_trace_id(marker.get("trace_id")) or tracing.new_trace_id()
-        text = notice("❌ Hosted requests paused", ("Model", alias), ("Date", day),
-                      ("Reason", "daily model budget reached"))
+        limit = marker.get("limit")
+        reason = (gateway_budget.cap_message(limit)
+                  if type(limit) in (float, int) else "Daily model budget reached.")
+        reset_at = marker.get("reset_at")
+        reset = (user_settings.local_reset(reset_at, host_config.zone(host_config.owner_tz_name()))
+                 if reset_at is not None else None)
+        text = notice("❌ Hosted requests paused", ("Model", alias), ("Date", day), ("Reason", reason),
+                      ("Resets", reset))
         sent = bridge.notices.send_text(owner_notice.Private(bridge.owner), text).ids
         tracing.write_action("bridge", "bridge.gateway_budget_notice", "ok" if sent else "error",
                              None if sent else "send_failed", trace_id, alias=alias)

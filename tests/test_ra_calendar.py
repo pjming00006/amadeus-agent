@@ -629,7 +629,7 @@ class ApprovalTest(RequestBase):
     def test_limits_and_expiry(self):
         for _ in range(rc.MAX_PENDING):
             self.propose("add", "--title", "X", "--start", D)
-        self.assertIn("already waiting", self.refused("add", "--title", "X", "--start", D))
+        self.assertIn("Calendar request limit is 10", self.refused("add", "--title", "X", "--start", D))
         later = time.time() + rc.REQUEST_TTL + 5
         with mock.patch.object(rc.time, "time", lambda: later):
             self.assertIn("no calendar requests", self.ok("--list-pending"))
