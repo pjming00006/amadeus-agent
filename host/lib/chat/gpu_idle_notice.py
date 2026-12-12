@@ -25,7 +25,7 @@ import time
 import host_config
 from chat import owner_notice
 from chat import gpu_wake
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from gateway import model_gateway
 from tracing import tracing
 

@@ -113,7 +113,8 @@ a helper (or a near-copy with a tweak) into a new file.
   time zone, `log()`, atomic JSON writes.
 - `host/lib/chat/owner_notice.py`: send host notices and files, edit messages and manage pins using logical
   destinations. Keep direct Telegram access in the adapter files listed in [Chat channels](docs/architecture/chat-channels.md#host-owner-notices).
-- `host/lib/chat/telegram_api.py` (Bot API client), `telegram_format.py` (Markdown -> Telegram HTML, `notice()`).
+- `host/lib/chat/notice_format.py`: platform-neutral notice text (`notice()`, `BUTTON`, `md_escape()`, `shorten()`).
+- `host/lib/chat/telegram_api.py` (Bot API client), `telegram_format.py` (Markdown -> Telegram HTML).
 - `host/lib/accounts.py`: provider/account env, and `provider_script`/`start_chat` for calling provider.sh.
 - `host/lib/chat/chat_turn.py`, `chat_reply.py`: running a chat turn and parsing provider_chat replies.
 - `host/lib/tracing/tracing.py`: trace ids and events. `host/lib/devjobs/github_auth.py`: GitHub identity and PR calls.

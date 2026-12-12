@@ -1,6 +1,6 @@
 """The compact /agent capability view, backed by the same reports as agent-capabilities."""
 
-from chat.telegram_format import notice
+from chat.notice_format import notice
 
 TITLE = "🤖 Profile capabilities"
 

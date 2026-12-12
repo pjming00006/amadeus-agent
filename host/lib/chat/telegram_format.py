@@ -16,9 +16,11 @@ import html
 import re
 import unicodedata
 
+from chat.notice_format import MD_SPECIAL
+
 PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
-BACKSLASH = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|~>])")
+BACKSLASH = re.compile(f"\\\\([{MD_SPECIAL}])")  # md_escape()'s escapes
 LINK = re.compile(r"\[([^\[\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
 # Ends before placeholders (\x00), CJK/fullwidth punctuation and trailing *_~ (so **https://…** is still bold).
 _NOT_URL = "\\s<>\"\\x00\u3000-\u303f\uff00-\uffef"
@@ -362,46 +364,12 @@ def to_html(text):
     return "\n\n".join(h for h, _ in chunks(text, limit=1 << 30))
 
 
-# --- System messages --------------------------------------------------------------
-# Everything the system itself sends (not the agents' replies) follows one format:
-#   <emoji> <Short title>          first line, bold (a "bold" message entity: nothing to escape)
-#   Label: value                   details, one per line, the same label names everywhere
-#   Free text                      (optional) one short sentence per line
-# Buttons are short English Title Case verbs without emoji (BUTTON); after a tap the message gets
-# "<emoji> <Result>" appended (✅ Confirmed, 🗑 Discarded...). The wake-bot Lambda can't import host
-# code: terraform/modules/wake-bot/src/tgfmt.py mirrors this section (keep the two in step).
+# --- System messages and cards ------------------------------------------------------
+# The neutral text (notice(), BUTTON, md_escape(), shorten()...) lives in notice_format.py; this part only
+# draws it for Telegram: a notice's first line is bold through a "bold" message entity (nothing to escape),
+# and a Markdown card (the pinned overview) becomes HTML with card_html().
 
-BUTTON = {
-    "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
-    "approve": "Approve",
-    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
-    "new_summary": "New + Summary",
-    "ignore": "Ignore", "capabilities": "View Capabilities",
-}
-
-
-def sync_button(number):
-    """The PR conflicts card's button for one PR (lib/devjobs/pr_sync.py)."""
-    return f"Sync #{number}"
-
-
-def continue_button(who):
-    """The usage-limit fallback offer's button (who: an agent label, kept as written)."""
-    return f"Continue with {who}"
-
-
-def notice(head, *lines):
-    """head ("<emoji> <Title>") + detail lines: strings, or (label, value) pairs shown as "Label: value".
-    None, "" and pairs whose value is None or "" are left out."""
-    out = [head]
-    for line in lines:
-        if isinstance(line, tuple):
-            label, value = line
-            if value not in (None, ""):
-                out.append(f"{label}: {value}")
-        elif line:
-            out.append(line)
-    return "\n".join(out)
+CARD_TOKEN = re.compile(f"{BACKSLASH.pattern}|\\*\\*")
 
 
 def title_entities(text):
@@ -411,42 +379,33 @@ def title_entities(text):
     return [{"type": "bold", "offset": 0, "length": n}] if n else []
 
 
-def md_escape(text):
-    """Literal text inside Markdown sent with markdown=True (e.g. a task's summary in a title)."""
-    return re.sub(r"([\\`*_{}\[\]()#+\-.!|~>])", r"\\\1", str(text))
+def card_html(text):
+    """A card's Markdown -> Telegram HTML: **bold** -> <b>, md_escape()'s backslash escapes -> the character,
+    everything else literal (HTML-escaped, line breaks kept). Unlike to_html(), nothing else is parsed, so
+    card_html(md_escape(x)) == html.escape(x, quote=False) for any x (to_html() reads `code` spans before
+    escapes and drops NUL). An unpaired ** stays as typed."""
+    text = str(text or "")
+    tokens = list(CARD_TOKEN.finditer(text))
+    pairs = sum(1 for m in tokens if not m.group(1)) // 2 * 2
+    out, pos, bold, seen = [], 0, False, 0
+    for m in tokens:
+        if m.group(1) is None:
+            seen += 1
+            if seen > pairs:
+                continue
+        out.append(esc(text[pos:m.start()]))
+        if m.group(1) is not None:
+            out.append(esc(m.group(1)))
+        else:
+            out.append("</b>" if bold else "<b>")
+            bold = not bold
+        pos = m.end()
+    out.append(esc(text[pos:]))
+    return "".join(out)
 
 
-# --- Lists (/jobs, /tasks) ------------------------------------------------------------
-# One card per item, cards separated by a blank line (docs/STYLE.md "Lists"). Titles are shown in full;
-# only very long ones are cut, at a word boundary. A list too long for one message is split between cards.
-
-TITLE_MAX = 200
-
-
-def shorten(text, limit=TITLE_MAX):
-    """text on one line; over `limit` characters it is cut at the last word boundary with "…"."""
-    text = " ".join(str(text or "").split())
-    if len(text) <= limit:
-        return text
-    cut = text[:limit].rsplit(" ", 1)[0] if " " in text[:limit] else text[:limit - 1]
-    return cut.rstrip(" ,;:·-") + "…"
-
-
-def compact_duration(seconds):
-    """"45s", "26m", "1h12m", "2d3h" (None for a missing or negative value)."""
-    if seconds is None or seconds < 0:
-        return None
-    s = int(seconds)
-    if s < 60:
-        return f"{s}s"
-    m = s // 60
-    if m < 60:
-        return f"{m}m"
-    h, m = divmod(m, 60)
-    if h < 24:
-        return f"{h}h{m}m" if m else f"{h}h"
-    d, h = divmod(h, 24)
-    return f"{d}d{h}h" if h else f"{d}d"
+# --- Lists ----------------------------------------------------------------------------
+# A list of cards (notice_format.py "Lists") too long for one Telegram message is split between cards.
 
 
 def split_messages(text, limit=4000):

@@ -21,7 +21,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
 from chat import dev_chat
-from chat.telegram_format import notice
+from chat.notice_format import notice
 import host_config
 from tracing import tracing, turn_record
 

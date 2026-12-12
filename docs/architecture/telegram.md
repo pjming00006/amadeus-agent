@@ -495,8 +495,9 @@ The rules (titles, labels, emoji meanings, buttons, times) are in [STYLE.md](../
 implements them.
 
 Everything the system itself sends (command answers, notices, approvals, task/deploy/dev-job updates, button
-results; not the agents' replies) is English and has one shape, defined in `telegram_format.py` ("System
-messages") and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/src/tgfmt.py`:
+results; not the agents' replies) is English and has one shape, defined in `notice_format.py` (platform-neutral:
+`notice()`, `BUTTON`, `md_escape()`, `shorten()`; `telegram_format.py` "System messages and cards" draws it for
+Telegram) and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/src/tgfmt.py`:
 
 - first line `<emoji> <Short title>` (e.g. `✅ Email sent`, `⏰ Follow-up set`, `❌ Deploy failed`), sent bold
   through a `bold` message entity (plain text otherwise, so nothing needs escaping);

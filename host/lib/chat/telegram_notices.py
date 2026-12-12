@@ -42,6 +42,11 @@ def _chat(destination):
     raise TypeError("expected a private or origin destination")
 
 
+def _card_html(text):
+    """A Markdown card as one HTML message: cut at the message limit like the overview always was."""
+    return telegram_format.card_html(text)[:TEXT_LIMIT]
+
+
 class TelegramNotices:
     """Bind the Telegram client at the entry point. Callers use logical destinations and delivery results."""
 
@@ -112,6 +117,20 @@ class TelegramNotices:
 
     def edit_text(self, destination, message_id, text, *, html=False, buttons=None):
         return self._client.edit_text(_chat(destination), message_id, text, html=html, buttons=buttons)
+
+    def render_card(self, text):
+        return telegram_format.card_html(text)
+
+    def send_card(self, destination, text, *, markdown=False):
+        if markdown:
+            return self.groups.send_card(_chat(destination), _card_html(text), html=True)
+        return self.groups.send_card(_chat(destination), text)
+
+    def edit_card(self, destination, message_id, text, *, markdown=False, buttons=None):
+        if markdown:
+            return self.groups.edit_card(_chat(destination), message_id, _card_html(text), html=True,
+                                         buttons=buttons)
+        return self.groups.edit_card(_chat(destination), message_id, text, buttons=buttons)
 
     def edit_notice(self, message, text):
         return self._client.edit(_chat(Origin(message.destination)), int(message.message_id), text)

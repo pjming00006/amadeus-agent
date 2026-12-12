@@ -34,7 +34,7 @@ import subprocess
 from datetime import datetime, timezone
 
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, extract_pr_body, format_findings, pr_body
-from chat.telegram_format import shorten
+from chat.notice_format import shorten
 from tracing import tracing
 
 # Branches a job may work on (new ones are named agent/<slug>-<id>; --continue takes only these).

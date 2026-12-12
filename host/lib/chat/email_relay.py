@@ -31,7 +31,7 @@ import re
 import subprocess
 
 from chat import owner_notice
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from tracing import tracing
 from host_config import log  # noqa: F401  (same directory)
 

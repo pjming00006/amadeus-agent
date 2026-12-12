@@ -20,7 +20,7 @@ import task_alerts
 from chat import chat_delivery, chat_selection, task_execution
 from chat.chat_turn import current_turn
 import task_preferences
-from chat.telegram_format import md_escape
+from chat.notice_format import md_escape
 from host_config import log
 from ra_common import destinations
 from tracing import tracing
