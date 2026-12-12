@@ -197,7 +197,8 @@ host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: 
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
 host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls; turns/ actions only
                             from the agent families in macros/action_families.sql) ->
-                            fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
+                            fct_traces -> mart_daily_agent_metrics; CI marts read ci.run from the files
+                            (macros/ci_runs.sql); hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/awake_holds.py     keep-awake holds of the host's own services (bridge: turns queued/running; jobs worker:

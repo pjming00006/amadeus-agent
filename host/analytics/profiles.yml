@@ -1,6 +1,9 @@
 # One target: the warehouse file on the data volume (not in the repo). Small limits for the
 # t4g.medium (4 GB RAM, shared with the agents): one thread, 256 MB for DuckDB, spill to disk next to it.
 # No extension downloads: json, parquet and icu are built into the duckdb wheel.
+# temp_directory goes in config_options (set once when the database opens), not settings (dbt-duckdb re-SETs
+# those on every new connection, and DuckDB refuses to switch it, even to the same path, once a query has
+# spilled: every later model then failed).
 remote_agent_traces:
   target: host
   outputs:
@@ -8,10 +11,11 @@ remote_agent_traces:
       type: duckdb
       path: "{{ env_var('RA_WAREHOUSE', '/srv/agent/traces/warehouse/warehouse.duckdb') }}"
       threads: 1
+      config_options:
+        temp_directory: "{{ env_var('RA_WAREHOUSE', '/srv/agent/traces/warehouse/warehouse.duckdb') }}.tmp"
       settings:
         memory_limit: "{{ env_var('RA_DUCKDB_MEMORY', '256MB') }}"
         threads: 1
         preserve_insertion_order: false
-        temp_directory: "{{ env_var('RA_WAREHOUSE', '/srv/agent/traces/warehouse/warehouse.duckdb') }}.tmp"
         autoinstall_known_extensions: false
         autoload_known_extensions: false

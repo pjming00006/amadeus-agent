@@ -376,7 +376,13 @@ flowchart LR
   `write_action` calls. Root action counts come only from the root-owned `actions/` directory.
   `counts_as_request` is true for root actions, the agent's own side effects (`tg`, `tasks`) and
   terminal job timing events and `bridge.scheduled` refusals. Staging drops rows without a parsable `ts`
-  or their key fields (provider/outcome, action/outcome).
+  or their key fields (provider/outcome, action/outcome). `stg_actions.meta` is NULL when the JSON is over
+  64 KiB (a `ci.run` with its test lists, ~0.5 MB): any JSON function on such a column parses a whole
+  2048-row vector of those documents at once.
+- **CI marts** (`mart_ci_runs`, `fct_ci_tests`, `mart_ci_tests`): read `ci.run` straight from `turns/`
+  with its meta typed in the JSON reader (`macros/ci_runs.sql`), which parses a bounded buffer at a time.
+  `mart_ci_runs` keeps one row per run without the per-test lists. `fct_ci_tests` unnests those lists from
+  the files, one row per run and case. See the [CI results guide](../setup/ci-results.md#query-results).
 - **`marts.fct_traces`** has one row per trace ID with a turn, a tool call or a `counts_as_request` action.
   It joins per-trace aggregates for usage, model calls, actions and tools. Housekeeping actions and
   model calls can enrich a trace. A model call alone creates no run. `outcome` is the last turn's
@@ -408,7 +414,13 @@ flowchart LR
   host/analytics/requirements.txt host/analytics/requirements.in`.
 - **Small box**: one dbt thread, DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
   `warehouse.duckdb.tmp`, `nice 10`; no extension downloads (json/icu/parquet are built in), no dbt
-  telemetry or version check. A build of a day of real traces: ~5 s, ~170 MB peak RSS.
+  telemetry or version check. The spill directory is a `config_options` entry, set once when the database
+  opens. dbt-duckdb re-runs every `settings` entry on each new connection, and DuckDB refuses to change
+  `temp_directory` once a query has spilled, so every later model failed.
+- **Measured** (2026-12-12, all 58 nodes): 15 days of real traces (36 MB of JSONL, 37 `ci.run`): ~8-9 s,
+  ~250 MB peak RSS for dbt and DuckDB together. With 20 times as many `ci.run` events (740, about 80 days at
+  the current rate): ~23 s, ~530 MB peak RSS. Most of that comes from `fct_ci_tests` (1.26M rows), which
+  spills to disk.
 - **Disk**: the venv ~190 MB in the agent's home; `/srv/agent/traces/warehouse/` (agent 0755, made by
   `agentctl install`, not pruned) holds `warehouse.duckdb` (a few MB for 90 days), dbt's `target/` (~2 MB)
   and `logs/` (capped at 1 MB per file). The dbt project in `/opt/remote-agent/analytics` is never written to.
