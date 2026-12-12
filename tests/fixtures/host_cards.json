@@ -1,0 +1,586 @@
+{
+ "recorded_from": "4f2dd6cbb72ab4a83d2c31ce2e1a8b8383f10352",
+ "cases": {
+  "overview send": [
+   [
+    "sendMessage",
+    {
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 4 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+1 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:00",
+     "disable_web_page_preview": true,
+     "disable_notification": true,
+     "parse_mode": "HTML"
+    }
+   ],
+   [
+    "pinChatMessage",
+    {
+     "chat_id": 42,
+     "message_id": 1001,
+     "disable_notification": true
+    }
+   ]
+  ],
+  "overview edit": [
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "parse_mode": "HTML",
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 5 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+2 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:04",
+     "disable_web_page_preview": true
+    }
+   ]
+  ],
+  "overview unchanged (no edit)": [],
+  "overview safety refresh repins": [
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "parse_mode": "HTML",
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 5 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+2 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:15",
+     "disable_web_page_preview": true
+    }
+   ],
+   [
+    "getChat",
+    {
+     "chat_id": 42
+    }
+   ]
+  ],
+  "overview deleted, sent again": [
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "parse_mode": "HTML",
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 6 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+3 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:20",
+     "disable_web_page_preview": true
+    }
+   ],
+   [
+    "sendMessage",
+    {
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 6 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+3 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:20",
+     "disable_web_page_preview": true,
+     "disable_notification": true,
+     "parse_mode": "HTML"
+    }
+   ],
+   [
+    "pinChatMessage",
+    {
+     "chat_id": 42,
+     "message_id": 1002,
+     "disable_notification": true
+    }
+   ]
+  ],
+  "overview over the message limit": [
+   [
+    "editMessageText",
+    {
+     "message_id": 1002,
+     "parse_mode": "HTML",
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 30 running · 4 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab01cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab02cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab03cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab04cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab05cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab06cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab07cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab08cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab09cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab10cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab11cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab12cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab13cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab14cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab15cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab16cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab17cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab18cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab19cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab20cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab21cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab22cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab23cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab24cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab25cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab26cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab27cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab28cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n▶️ ab29cd · review 2/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+1 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰",
+     "disable_web_page_preview": true
+    }
+   ]
+  ],
+  "overview empty": [
+   [
+    "editMessageText",
+    {
+     "message_id": 1002,
+     "parse_mode": "HTML",
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → nothing\n\n<b>Dev jobs</b> → none\n\n<b>Next 24 h</b> → no tasks\n\nUpdated 10:22",
+     "disable_web_page_preview": true
+    }
+   ]
+  ],
+  "overview edit refused": [
+   [
+    "editMessageText",
+    {
+     "message_id": 1002,
+     "parse_mode": "HTML",
+     "chat_id": 42,
+     "text": "📌 <b>Overview</b>\n\n<b>Waiting for you</b> → 11\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📁 Drive share · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📅 Calendar · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n🧾 App request · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📦 New repo · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n📧 Email · to a@b.c: &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~…\n⏰ Task t1a2b · Weekdays 09:00 · 每日 *新闻* _摘要_\n⏰ Task t3c4d · \\ | &gt; # - + . ! [a](b) {c} ~ _ * ` &lt; &amp; 中 ⚠️\n+3 more\n\n<b>Dev jobs</b> → 1 running · 4 queued\n▶️ ab00cd · review 1/3 · 26m · 数据 `迁移` &lt;测试&gt; &amp; __x__ &lt;Hi&gt; &amp; *bold* _it_ `code` 你好…\n⏳ q0aaaa · Job 0 ~~old~~ &lt;new&gt;\n⏳ q1aaaa · Job 1 ~~old~~ &lt;new&gt;\n⏳ q2aaaa · Job 2 ~~old~~ &lt;new&gt;\n+1 more queued\n\n<b>Next 24 h</b> → 10 tasks\n⏰ 11:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 12:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 13:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 14:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 15:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 16:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 17:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n⏰ 18:00 · t1a2b · 每日 &lt;Hi&gt; &amp; *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n+2 more\n\nUpdated 10:23",
+     "disable_web_page_preview": true
+    }
+   ]
+  ],
+  "overview off": [
+   [
+    "unpinChatMessage",
+    {
+     "chat_id": 42,
+     "message_id": 1002
+    }
+   ],
+   [
+    "(reply)",
+    "✅ Overview off\nUnpinned; it no longer updates.\n/overview on brings it back."
+   ]
+  ],
+  "group card first send": [
+   [
+    "getMe",
+    {}
+   ],
+   [
+    "getChatMember",
+    {
+     "chat_id": -401,
+     "user_id": 123
+    }
+   ],
+   [
+    "sendMessage",
+    {
+     "chat_id": -401,
+     "text": "📌 Conversation card\nWaiting for the current conversation.",
+     "disable_web_page_preview": true,
+     "disable_notification": true,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 20
+      }
+     ]
+    }
+   ],
+   [
+    "pinChatMessage",
+    {
+     "chat_id": -401,
+     "message_id": 1001,
+     "disable_notification": true
+    }
+   ],
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 23
+      }
+     ],
+     "chat_id": -401,
+     "text": "💬 Current conversation\nConversation: \"Trip 京都 <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) # 1. - + | > \\ 🙂\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Conversations",
+         "callback_data": "gcard:000000000003:conversations"
+        },
+        {
+         "text": "Usage",
+         "callback_data": "gcard:000000000003:usage"
+        },
+        {
+         "text": "To-dos",
+         "callback_data": "gcard:000000000003:todos"
+        }
+       ]
+      ]
+     }
+    }
+   ]
+  ],
+  "group card refresh": [
+   [
+    "getChatMember",
+    {
+     "chat_id": -401,
+     "user_id": 123
+    }
+   ],
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 23
+      }
+     ],
+     "chat_id": -401,
+     "text": "💬 Current conversation\nConversation: \"Renamed <&> `x` 東京\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Conversations",
+         "callback_data": "gcard:000000000003:conversations"
+        },
+        {
+         "text": "Usage",
+         "callback_data": "gcard:000000000003:usage"
+        },
+        {
+         "text": "To-dos",
+         "callback_data": "gcard:000000000003:todos"
+        }
+       ]
+      ]
+     }
+    }
+   ],
+   [
+    "getChat",
+    {
+     "chat_id": -401
+    }
+   ]
+  ],
+  "group card menu tap": [
+   [
+    "getChatMember",
+    {
+     "chat_id": -401,
+     "user_id": 123
+    }
+   ],
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 8
+      }
+     ],
+     "chat_id": -401,
+     "text": "📊 Usage\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\nPlan: test\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Back",
+         "callback_data": "gcard:000000000006:back"
+        }
+       ]
+      ]
+     }
+    }
+   ]
+  ],
+  "group card pause (/overview off)": [
+   [
+    "unpinChatMessage",
+    {
+     "chat_id": -401,
+     "message_id": 1001
+    }
+   ],
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 24
+      }
+     ],
+     "chat_id": -401,
+     "text": "📌 Conversation card off",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": []
+     }
+    }
+   ],
+   [
+    "sendMessage",
+    {
+     "chat_id": -401,
+     "text": "📌 Conversation card\nStatus: off\n/overview on or /overview off switches it.",
+     "disable_web_page_preview": true,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 20
+      }
+     ]
+    }
+   ]
+  ],
+  "group card back on": [
+   [
+    "getChatMember",
+    {
+     "chat_id": -401,
+     "user_id": 123
+    }
+   ],
+   [
+    "pinChatMessage",
+    {
+     "chat_id": -401,
+     "message_id": 1001,
+     "disable_notification": true
+    }
+   ],
+   [
+    "editMessageText",
+    {
+     "message_id": 1001,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 23
+      }
+     ],
+     "chat_id": -401,
+     "text": "💬 Current conversation\nConversation: \"Renamed <&> `x` 東京\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Conversations",
+         "callback_data": "gcard:000000000009:conversations"
+        },
+        {
+         "text": "Usage",
+         "callback_data": "gcard:000000000009:usage"
+        },
+        {
+         "text": "To-dos",
+         "callback_data": "gcard:000000000009:todos"
+        }
+       ]
+      ]
+     }
+    }
+   ],
+   [
+    "sendMessage",
+    {
+     "chat_id": -401,
+     "text": "📌 Conversation card\nStatus: on\n/overview on or /overview off switches it.",
+     "disable_web_page_preview": true,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 20
+      }
+     ]
+    }
+   ]
+  ],
+  "group card migration": [
+   [
+    "getChatMember",
+    {
+     "chat_id": -402,
+     "user_id": 123
+    }
+   ],
+   [
+    "sendMessage",
+    {
+     "chat_id": -402,
+     "text": "📌 Conversation card\nWaiting for the current conversation.",
+     "disable_web_page_preview": true,
+     "disable_notification": true,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 20
+      }
+     ]
+    }
+   ],
+   [
+    "pinChatMessage",
+    {
+     "chat_id": -402,
+     "message_id": 1004,
+     "disable_notification": true
+    }
+   ],
+   [
+    "editMessageText",
+    {
+     "message_id": 1004,
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 23
+      }
+     ],
+     "chat_id": -402,
+     "text": "💬 Current conversation\nConversation: \"Renamed <&> `x` 東京\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Conversations",
+         "callback_data": "gcard:00000000000c:conversations"
+        },
+        {
+         "text": "Usage",
+         "callback_data": "gcard:00000000000c:usage"
+        },
+        {
+         "text": "To-dos",
+         "callback_data": "gcard:00000000000c:todos"
+        }
+       ]
+      ]
+     }
+    }
+   ]
+  ],
+  "pr_sync conflicts card": [
+   [
+    "sendMessage",
+    {
+     "chat_id": 42,
+     "text": "⚠️ PR conflicts with main\nRepo: o/remote_agent\nBase: main 0123456\n\n#76 · Fix <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n  Conflicts: 3 files: a_b.py, c*d.md, <e>.txt\n  Validate: not run (conflicts)\n  Likely cause: PR #75 & <x>\n  Overlaps: #74, #73 (same files; likely another sync after this one)\n\n2 more conflicting PRs wait for their turn.\nSync merges main into the branch in a dev job, then reviews the merge.",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Sync #76",
+         "callback_data": "chat:sync:c0ffee01:76"
+        },
+        {
+         "text": "Ignore",
+         "callback_data": "chat:syncignore:c0ffee01"
+        }
+       ]
+      ]
+     },
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 25
+      }
+     ]
+    }
+   ]
+  ],
+  "job_failures decision card": [
+   [
+    "sendMessage",
+    {
+     "chat_id": 42,
+     "text": "🛠 Job ab12cd review 1\nLink: https://github.com/o/r/pull/76?a=1&b=<2>\nOpen findings\n· major: <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) # 1. - + | > \\ 🙂\n· minor: 设置 `x`\nNo recommendation: agent unavailable",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Continue",
+         "callback_data": "jobdecision:ab12cd:continue"
+        },
+        {
+         "text": "⭐ Accept",
+         "callback_data": "jobdecision:ab12cd:accept"
+        },
+        {
+         "text": "Stop",
+         "callback_data": "jobdecision:ab12cd:stop"
+        }
+       ]
+      ]
+     },
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 22
+      }
+     ]
+    }
+   ]
+  ],
+  "job_failures retry card": [
+   [
+    "sendMessage",
+    {
+     "chat_id": 42,
+     "text": "🛠 Job ab12cd not investigated\nLimit: 3 per day\nAsk about it in chat, or tap Retry.",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Retry",
+         "callback_data": "chat:retry:ab12cd"
+        }
+       ]
+      ]
+     },
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 30
+      }
+     ]
+    }
+   ]
+  ],
+  "dev_job_gates release card": [
+   [
+    "sendMessage",
+    {
+     "chat_id": 42,
+     "text": "🛠 Job cd34ef lease\nLease: held by PR #76\nRelease lets overlapping jobs start.",
+     "disable_web_page_preview": true,
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "Release",
+         "callback_data": "joblease:lease:cd34ef"
+        }
+       ]
+      ]
+     },
+     "entities": [
+      {
+       "type": "bold",
+       "offset": 0,
+       "length": 19
+      }
+     ]
+    }
+   ]
+  ]
+ }
+}
