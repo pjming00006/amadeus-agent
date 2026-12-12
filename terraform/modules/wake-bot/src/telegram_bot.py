@@ -3,7 +3,8 @@
 Bot API: telegram_api() calls a method with the bot token (raises on any failure); telegram_answer() is the same but
 a refusal (HTTP 4xx) comes back as Telegram's own JSON answer, and None when Telegram couldn't be reached.
 webhook_call() is a Bot API call as the webhook's response body instead (no extra request, no bot token).
-telegram_cards.py, telegram_chats.py and telegram_settings.py call these; handler.py has no Telegram code.
+telegram_cards.py, telegram_chats.py and telegram_settings.py call these; handler.py has no Bot API client or update
+parsing.
 
 Webhook: handle_telegram() checks the webhook secret header (401 otherwise), asks once per execution environment
 for ensure_webhook(), and then hands a message, reaction or membership change to inbound_rules (telegram_inbound
@@ -112,9 +113,15 @@ def chat_body(chat_id, user_id, msg, text, **extra):
 
 
 def handle_callback_query(cq, headers):
-    """A button tap -> the neutral cards.Tap (parsed once) -> handler.handle_tap."""
+    """A button tap -> the neutral cards.Tap (parsed once) -> handler.handle_tap. A tap that won't parse still gets
+    its plain "tap" activity event (handler.unreadable_tap), then the error goes on to dispatch's 200 "error"."""
     import telegram_cards
-    return h.handle_tap(telegram_cards.parse(cq, headers))
+    try:
+        tap = telegram_cards.parse(cq, headers)
+    except Exception:
+        h.unreadable_tap((cq.get("data") or "").split(":", 1)[0], (cq.get("from") or {}).get("id", ""))
+        raise
+    return h.handle_tap(tap)
 
 
 # --- webhook ------------------------------------------------------------------------------------------------

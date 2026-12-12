@@ -3,11 +3,13 @@ client and the webhook moved out of handler.py into telegram_bot.py.
 
 tests/fixtures/wake_bot_telegram.json holds one case per update: a request with the wrong secret, a message, two
 commands, one owner tap and one refusal per CALLBACKS prefix, group taps (one that queues the group observation,
-one under a card a chat posted, which doesn't), an unknown prefix, a handler that raises, and the async webhook
-check with an old and a current allowed_updates list. "main" is what the Lambda did for it at main 975f800, before
-the move. "log" lists every Bot API request and its answer, chat-queue body (the exact JSON sent), activity event,
-host start, self-invocation, deploy build, SSM and scheduler call, in order; "answer" is the Lambda's whole result.
-Both must stay equal: a change meant to alter what an update does edits its case.
+one under a card a chat posted, which doesn't), an unknown prefix, a handler that raises, a tap under a message the
+adapter can't parse (it still gets its plain "tap" event), and the async webhook check with an old and a current
+allowed_updates list. "main" is what the Lambda did for it at main 975f800, before
+the move. "log" lists every Bot API request (its HTTP method, headers and body exactly as sent) and its answer,
+chat-queue body (the exact JSON sent), activity event, host start, self-invocation, deploy build, SSM and scheduler
+call, in order; "answer" is the Lambda's whole result, its body the exact text returned. Both must stay equal: a
+change meant to alter what an update does edits its case.
 
 Owner taps for task and settings: the task card cancels a stored task; the settings card is a settings tap from the
 owner whose request is no longer pending (the store has none), so it ends at the handler's own check.
@@ -115,7 +117,9 @@ def run(update=None, event=None, headers=HOOK, host="running", queue=True, queue
             answer = {"ok": True, "result": True}
         else:
             answer = {"ok": True, "result": {"message_id": 9}}
-        log.append(["bot", method, json.loads(request.data), answer])
+        # Raw, as sent: the method, the headers urllib sends with it and the body bytes (decoded only to text).
+        log.append(["bot", method, request.get_method(), dict(request.header_items()), request.data.decode(),
+                    answer])
         return io.BytesIO(json.dumps(answer).encode())
 
     def send_message(QueueUrl, MessageBody):
@@ -167,8 +171,6 @@ def run(update=None, event=None, headers=HOOK, host="running", queue=True, queue
         if event is None:
             event = {"rawPath": "/telegram", "headers": headers, "body": json.dumps(update)}
         answer = h.handler(event, None)
-    if isinstance(answer, dict) and answer["headers"]["Content-Type"] == "application/json":
-        answer = dict(answer, body=json.loads(answer["body"]))
     return {"log": log, "answer": answer}
 
 
