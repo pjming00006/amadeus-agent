@@ -34,7 +34,9 @@ Which chat: chat_id is where the task delivers and where its Confirm card goes: 
 only for the activity log and the decision line back to that conversation). Both are in root's signature; the owner
 must be in the target chat and the card must arrive there, else nothing is created. Code here works on a
 chats.Destination (platform + opaque chat id) and asks the chats.py port about the chat; a stored task keeps
-"platform" and "chat_id" (no "platform", from before it existed: Telegram). A group's title is kept with the task
+"platform" and "chat_id" (no "platform", from before it existed: Telegram). A request's chat ids (chat_id, from_chat_id,
+sent_to, known) are on its "platform" (signed with the rest; none: Telegram), and a platform with no adapter is
+refused (require_platform). A group's title is kept with the task
 (chat_title, looked up at creation) so /tasks can say where each task delivers ("private" or the group's title, else
 the id). When the host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup:
 host lib/chat/chat_delivery.py), it sends the result to a migrated group's new id, else the owner's private chat, and
@@ -876,10 +878,10 @@ def create_followup(req):
         raise ValueError("This run was started by a follow-up, and follow-ups can't set more follow-ups "
                          "(no chains). Tell the owner instead, or use `agent-tasks create` if they asked "
                          "for a task (they confirm it in Telegram).")
-    dest, user_id = chats.parse(req.get("chat_id")), str(req.get("user_id", "")).strip()
+    dest, user_id = request_chat(req, "chat_id"), str(req.get("user_id", "")).strip()
     # Runs without a Confirm, so the FYI, its Cancel button and the results must reach the owner:
     # only an allowlisted user's private chat, never a chat the host names.
-    if dest not in chats.owner_chats() or user_id not in h.ALLOWED_USER_IDS:
+    if dest not in chats.owner_chats(request_platform(req)) or user_id not in h.ALLOWED_USER_IDS:
         raise ValueError("Follow-ups can only be set from the owner's private chat with the bot. "
                          "Use `agent-tasks create` instead (the owner confirms it).")
     reason = " ".join((req.get("reason") or "").split())
@@ -1114,8 +1116,30 @@ def handle_request(req):
 
 
 TASK_ID = re.compile(r"[tf][0-9a-f]{4}")
+CHAT_ACTIONS = ("create", FOLLOWUP, "edit", "move", "chats", "chat_gone")  # requests naming chats (chat ids, known)
 CONV_ID = re.compile(r"[0-9a-f]{8}")
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
+
+
+def request_platform(req):
+    """The chat platform of a request's chat ids (chat_id, from_chat_id, sent_to, known): its "platform" (signed
+    with the rest where the request is signed); none (an older host, the bridge's chat_gone) is DEFAULT_PLATFORM."""
+    platform = req.get("platform")
+    return chats.DEFAULT_PLATFORM if platform is None else platform
+
+
+def request_chat(req, key):
+    """The Destination a request names under key, on the request's platform; None when there isn't a well-formed
+    one (or the platform has no adapter)."""
+    return chats.parse(req.get(key), request_platform(req))
+
+
+def require_platform(req):
+    """Refuse a request on a chat platform the wake bot has no adapter for: nothing is done, nowhere else."""
+    platform = request_platform(req)
+    if not chats.supported(platform):
+        raise ValueError(f"No chat on platform {str(platform)[:40]!r}: the wake bot has no adapter for it, "
+                         "so nothing was done.")
 
 
 def request_origin(req):
@@ -1126,7 +1150,7 @@ def request_origin(req):
     out = {}
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
         out["conv"] = req["conv_id"]
-    target = chats.parse(req.get("chat_id"))
+    target = request_chat(req, "chat_id")
     asked_in = from_chat_of(req) if req.get("action") == "create" else None
     if asked_in and asked_in != target:
         out["chat"] = str(asked_in)
@@ -1180,7 +1204,9 @@ def run_request(req):
     try:
         action = req.get("action")
         if action in SIGNED_ACTIONS:
-            verify_signed(req)
+            verify_signed(req)  # first: a changed "platform" is a bad signature, not an unknown platform
+        if action in CHAT_ACTIONS:
+            require_platform(req)
         if action == "create":
             return create_request(req)
         if action == FOLLOWUP:
@@ -1233,8 +1259,8 @@ def chat_gone_request(req):
     a job or the dev chat (then the reporter itself gets the deliver event below). A chat the platform can't use either
     is recorded as gone (actor system); one it still knows (the bot may only have lost the right to post) as
     the agent's report. Nothing else changes."""
-    kind, rid, chat = req.get("kind"), str(req.get("id") or ""), chats.parse(req.get("chat_id"))
-    sent_to = chats.parse(req.get("sent_to"))
+    kind, rid, chat = req.get("kind"), str(req.get("id") or ""), request_chat(req, "chat_id")
+    sent_to = request_chat(req, "sent_to")
     if kind not in GONE_SOURCES or chat is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid) or \
             req.get("sent_to") and sent_to is None:
         raise ValueError("bad chat_gone request")
@@ -1290,9 +1316,10 @@ MOVE_MAX_AGE = 86400  # a move card older than this (by Telegram's date) can't b
 MAX_KNOWN_CHATS = 50
 
 
-def destination_in(value, missing="No current chat: `agent-tasks move` only works in a Telegram chat turn."):
-    """The destination a request names; ValueError (missing) when it has no well-formed one."""
-    dest = chats.parse(value)
+def destination_in(value, missing="No current chat: `agent-tasks move` only works in a chat turn.",
+                   platform=chats.DEFAULT_PLATFORM):
+    """The destination a request names (on its platform); ValueError (missing) when it has no well-formed one."""
+    dest = chats.parse(value, platform)
     if dest is None:
         raise ValueError(missing)
     return dest
@@ -1311,7 +1338,7 @@ def move_request(req):
     task_id = str(req.get("id") or "")
     if not TASK_ID.fullmatch(task_id):
         raise ValueError(f"bad task id {task_id!r}")
-    dest = destination_in(req.get("chat_id"))
+    dest = destination_in(req.get("chat_id"), platform=request_platform(req))
     try:
         s, t = get(task_id)
     except schedule_store.NotFound:
@@ -1405,8 +1432,9 @@ def chats_request(req):
     by_chat = {}
     for s, t in items:
         by_chat.setdefault(chats.from_stored(t), []).append(t)
-    known = [d for d in map(chats.parse, (req.get("known") or [])[:MAX_KNOWN_CHATS]) if d]
-    mine = chats.owner_chats()
+    platform = request_platform(req)
+    known = [d for d in (chats.parse(k, platform) for k in (req.get("known") or [])[:MAX_KNOWN_CHATS]) if d]
+    mine = chats.owner_chats(platform)
     dests = [d for d in dict.fromkeys([*mine, *by_chat, *known]) if str(d)]
     info = {}  # group -> chats.state(): one lookup per group
 
@@ -1420,7 +1448,7 @@ def chats_request(req):
     for dest in dict.fromkeys(moved.get(d, d) for d in dests):
         olds = [o for o, n in moved.items() if n == dest]
         tasks_here = by_chat.get(dest, []) + [t for o in olds for t in by_chat.get(o, [])]
-        entry = {"chat_id": str(dest), "tasks": len(tasks_here), "task_ids": [t.get("id") for t in tasks_here]}
+        entry = {"chat_id": str(dest), "platform": dest.platform, "tasks": len(tasks_here), "task_ids": [t.get("id") for t in tasks_here]}
         if chats.private(dest):
             if dest not in mine:
                 continue  # not a chat the owner has with the bot
@@ -1477,7 +1505,7 @@ def create_request(req):
     chat. With --chat (from_chat_id: the chat the agent was asked in) that is another chat the owner named; both
     are in root's signature, so neither changes afterwards. The owner must be in it and the card must arrive
     there, else nothing is created."""
-    dest = destination_in(req.get("chat_id"), "No chat to confirm in.")
+    dest = destination_in(req.get("chat_id"), "No chat to confirm in.", request_platform(req))
     elsewhere = from_chat_of(req) not in (None, dest)
     where = "that chat" if elsewhere else "this chat"
     if not chats.owner_in(dest):
@@ -1539,7 +1567,7 @@ def get_active_settings_task(task_id):
 
 def from_chat_of(req):
     """create --chat: the chat the agent was asked in, else None."""
-    return chats.parse(req.get("from_chat_id"))
+    return request_chat(req, "from_chat_id")
 
 
 # --- Telegram ----------------------------------------------------------------

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""tg-send: send a file to the owner's Telegram chat (the agent's way to hand back files).
+"""tg-send: send a file to the owner's chat (the agent's way to hand back files).
 
   tg-send FILE [--caption TEXT]
 
-Images (.jpg/.jpeg/.png/.webp up to 10 MB) go as a photo (sendPhoto), everything else as a
-document (sendDocument); at most 50 MB (the Bot API's upload limit). Runs as the calling user,
+The chat platform is RA_PLATFORM (set by the chat bridge with RA_CHAT_ID; none: telegram), and its
+notice adapter sends the file (chat.configured_notice_adapter). A platform with no notice adapter is
+refused (exit 3, nothing sent): never sent to another platform's chat instead. Telegram is the only
+adapter today: images (.jpg/.jpeg/.png/.webp up to 10 MB) go as a photo (sendPhoto), everything else
+as a document (sendDocument); at most 50 MB (the Bot API's upload limit). Runs as the calling user,
 no sudo: only files that user can read. Refused (exit 3, nothing sent): executables and scripts
 (ra-email's blocked extensions plus shell/Python/etc. scripts, files starting with "#!" or an
 executable header), obvious secrets (.env, credentials, private keys, ~/.ssh, ~/.aws,
 every agent CLI login and alt account dir (lib/accounts.py secret_paths), /srv/agent/secrets...), directories, devices.
 The list is lib/file_policy.py, shared with ra-drive's uploads.
 
-The chat is never chosen by the caller: it's the owner's private chat, RA_CHAT_ID (set by the
-chat bridge) only if it's one of the allowlisted telegram_user_ids in the /<name>/chat config,
-else the first allowlisted user. Bot token: the SSM parameter that config names.
-Prints one line; exit 0 sent, 1 failure (setup, network, Telegram error), 3 refused.
+The chat is never chosen by the caller: it's the owner's private chat, RA_CHAT_ID only if it's one
+of the allowlisted owners in the /<name>/chat config (Telegram: telegram_user_ids), else the first
+allowlisted owner. Bot token: the SSM parameter that config names.
+Prints one line; exit 0 sent, 1 failure (setup, network, chat platform error), 3 refused.
 """
 
 import argparse
@@ -27,11 +30,12 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import file_policy  # noqa: E402
 import host_config  # noqa: E402
-from chat import owner_notice, telegram_notices  # noqa: E402
+from chat import DEFAULT_PLATFORM, configured_notice_adapter, owner_notice  # noqa: E402
 from tracing import tracing  # noqa: E402
 
-MAX_BYTES = telegram_notices.MAX_BYTES
-MAX_CAPTION = telegram_notices.MAX_CAPTION
+DEFAULT_ADAPTER = configured_notice_adapter(DEFAULT_PLATFORM)
+MAX_BYTES = DEFAULT_ADAPTER.MAX_BYTES  # the default platform's limits (help text); send() uses its chat's adapter's
+MAX_CAPTION = DEFAULT_ADAPTER.MAX_CAPTION
 
 # The refusal list (executables, scripts, secrets by name and location) lives in lib/file_policy.py,
 # shared with ra-drive's uploads.
@@ -47,9 +51,10 @@ def check_name(path):
     return file_policy.check_name(path, HOME, "sent", SECRET_PATHS)
 
 
-def read_file(path):
-    """The file's bytes, read with the caller's own permissions (regular files only, <= MAX_BYTES).
-    Refuses executables (header or "#!" script)."""
+def read_file(path, adapter=DEFAULT_ADAPTER):
+    """The file's bytes, read with the caller's own permissions (regular files only, at most the chat
+    platform's upload limit). Refuses executables (header or "#!" script)."""
+    max_bytes = adapter.MAX_BYTES
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
     except OSError as e:
@@ -59,20 +64,30 @@ def read_file(path):
         os.close(fd)
         raise Refused(f"{path}: not a regular file (directory, device, FIFO or socket)")
     with os.fdopen(fd, "rb") as f:
-        if st.st_size > MAX_BYTES:
-            raise Refused(f"{path}: {st.st_size / (1024 * 1024):.1f} MB is over Telegram's "
-                          f"{MAX_BYTES // (1024 * 1024)} MB limit for bots")
+        if st.st_size > max_bytes:
+            raise Refused(f"{path}: {st.st_size / (1024 * 1024):.1f} MB is over {adapter.LABEL}'s "
+                          f"{max_bytes // (1024 * 1024)} MB limit for bots")
         if st.st_size == 0:
-            raise Refused(f"{path}: the file is empty (Telegram refuses empty files)")
-        data = f.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise Refused(f"{path}: over Telegram's {MAX_BYTES // (1024 * 1024)} MB limit for bots")
+            raise Refused(f"{path}: the file is empty ({adapter.LABEL} refuses empty files)")
+        data = f.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise Refused(f"{path}: over {adapter.LABEL}'s {max_bytes // (1024 * 1024)} MB limit for bots")
     file_policy.check_content(data, path)
     return data
 
 
 def size_text(n):
     return f"{n / (1024 * 1024):.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
+
+
+def chat_adapter(environ):
+    """-> (platform, notice adapter) of the turn's chat (RA_PLATFORM; none: the default). Refuses a platform
+    with no notice adapter: the file never goes to another platform's chat instead."""
+    platform = str(environ.get("RA_PLATFORM") or DEFAULT_PLATFORM)
+    adapter = configured_notice_adapter(platform)
+    if adapter is None:
+        raise Refused(f"can't send files to a {platform!r} chat (no notice adapter for that platform); nothing sent")
+    return platform, adapter
 
 
 def send(path_arg, caption=None, environ=None, meta=None):
@@ -82,20 +97,22 @@ def send(path_arg, caption=None, environ=None, meta=None):
         policy.require_telegram()
     except policy.SwitchError as exc:
         raise Refused(str(exc)) from None
+    host_config.env_file_defaults()  # before RA_CHAT_ID / RA_PLATFORM are read (sessions outside the bridge)
+    environ = os.environ if environ is None else environ
+    platform, adapter = chat_adapter(environ)
+    max_caption = adapter.MAX_CAPTION
     meta = {} if meta is None else meta
     ext = os.path.splitext(str(path_arg))[1].lower()
     meta.update(ext=ext if ext.isascii() and len(ext) <= 9 else None, caption_chars=len(caption or ""))
-    if caption and len(caption) > MAX_CAPTION:
-        raise Refused(f"the caption is {len(caption)} characters; Telegram allows {MAX_CAPTION}. "
+    if caption and len(caption) > max_caption:
+        raise Refused(f"the caption is {len(caption)} characters; {adapter.LABEL} allows {max_caption}. "
                       "Send the text as a message instead")
     path = pathlib.Path(os.path.expanduser(path_arg))
     real = check_name(path)
-    data = read_file(real)
-    host_config.env_file_defaults()
-    environ = os.environ if environ is None else environ
+    data = read_file(real, adapter)
     destination = owner_notice.Private(str(environ.get("RA_CHAT_ID") or ""))
-    kind = owner_notice.send_file(destination, path.name, data, caption=caption, meta=meta)
-    return f"sent {path.name} ({size_text(len(data))}) to the owner's Telegram chat as a {kind}"
+    kind = owner_notice.send_file(destination, path.name, data, caption=caption, meta=meta, platform=platform)
+    return f"sent {path.name} ({size_text(len(data))}) to the owner's {adapter.LABEL} chat as a {kind}"
 
 
 def main(argv=None):

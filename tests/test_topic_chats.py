@@ -565,7 +565,7 @@ class AgentTasksTest(HostBase):
         p = mock.patch.dict(os.environ)
         p.start()
         self.addCleanup(p.stop)
-        for k in ("RA_CHAT_ID", "RA_TASK_KIND", "RA_CONV_ID", "RA_TRACE_ID"):
+        for k in ("RA_CHAT_ID", "RA_PLATFORM", "RA_TASK_KIND", "RA_CONV_ID", "RA_TRACE_ID"):
             os.environ.pop(k, None)
 
     def test_move_goes_only_to_the_current_chat(self):
@@ -575,8 +575,8 @@ class AgentTasksTest(HostBase):
                                          b'{"ok": true, "id": "t1a2b"}')
         self.assertEqual(code, 0)
         stamp = {k: calls[0].pop(k) for k in ("v", "origin_kind", "exp", "nonce", "sig")}  # root's signature
-        self.assertEqual(calls, [{"action": "move", "id": "t1a2b", "chat_id": "-1001", "user_id": OWNER,
-                                  "conv_id": "a1b2c3d4", "trace_id": "t_0123456789abcdef"}])
+        self.assertEqual(calls, [{"action": "move", "platform": "telegram", "id": "t1a2b", "chat_id": "-1001",
+                                  "user_id": OWNER, "conv_id": "a1b2c3d4", "trace_id": "t_0123456789abcdef"}])
         self.assertEqual((stamp["v"], stamp["origin_kind"]), (1, None))
         ev = trace_events()[before:]
         self.assertEqual([(e["tool"], e["action"], e["outcome"], e["meta"], e["trace_id"]) for e in ev],
@@ -586,7 +586,7 @@ class AgentTasksTest(HostBase):
 
     def test_move_is_refused_without_a_chat_and_in_followups_and_read_only_turns(self):
         before = len(trace_events())
-        for env, why in (({}, "No current Telegram chat"),
+        for env, why in (({}, "No current chat"),
                          ({"RA_CHAT_ID": "-1001", "RA_TASK_KIND": "followup"}, "started by a follow-up"),
                          ({"RA_CHAT_ID": "-1001", "RA_TASK_KIND": "jobfail"}, "investigates a failed dev job")):
             code, calls, out = run_agent_tasks(["move", "t1a2b"], env)
@@ -606,6 +606,45 @@ class AgentTasksTest(HostBase):
         self.assertIn("-1002", calls[0]["known"])
         chats = json.loads(out)["chats"]
         self.assertEqual([c.get("current") for c in chats], [None, True])
+
+    def test_the_platform_goes_with_every_request(self):
+        # RA_PLATFORM with RA_CHAT_ID (the bridge sets both); none, or no chat (the first owner's): telegram.
+        for env in ({"RA_CHAT_ID": "-1001", "RA_PLATFORM": "telegram"}, {"RA_CHAT_ID": "-1001"},
+                    {"RA_PLATFORM": "slack"}, {}):
+            for argv in (["move", "t1a2b"], ["list"], ["cancel", "t1a2b"], ["chats"]):
+                if argv[0] == "move" and "RA_CHAT_ID" not in env:
+                    continue
+                code, calls, _ = run_agent_tasks(argv, env)
+                self.assertEqual((code, [c["platform"] for c in calls]), (0, ["telegram"]), (env, argv))
+        code, calls, _ = run_agent_tasks(["move", "t1a2b"], {"RA_CHAT_ID": "C0123", "RA_PLATFORM": "slack"})
+        self.assertEqual((calls[0]["platform"], calls[0]["chat_id"]), ("slack", "C0123"))  # signed with the rest
+
+    def test_chats_on_another_platform(self):
+        # The host's chat state is Telegram's: not sent as another platform's known chats. "current" needs the
+        # same platform as well as the same id.
+        chat_titles.STATE.write_text(json.dumps({"-1002": {"title": "Learning", "seen": 5}}))
+        answer = json.dumps({"ok": True, "chats": [{"chat_id": "-1002", "kind": "group"},
+                                                   {"chat_id": "-1002", "platform": "slack", "kind": "group"}]})
+        code, calls, out = run_agent_tasks(["chats"], {"RA_CHAT_ID": "-1002", "RA_PLATFORM": "slack"},
+                                           answer.encode())
+        self.assertEqual((code, calls[0]["platform"], calls[0]["known"]), (0, "slack", []))
+        self.assertEqual([c.get("current") for c in json.loads(out)["chats"]], [None, True])
+        code, calls, out = run_agent_tasks(["chats"], {"RA_CHAT_ID": "-1002", "RA_PLATFORM": "telegram"},
+                                           answer.encode())
+        self.assertIn("-1002", calls[0]["known"])
+        self.assertEqual([c.get("current") for c in json.loads(out)["chats"]], [True, None])
+
+    def test_create_chat_on_another_platform_is_refused(self):
+        listed = [dict(c, platform="slack") if c["chat_id"] == "-1003" else c for c in self.CHATS]
+
+        def answer(req):
+            return json.dumps({"ok": True, "chats": listed}).encode()
+
+        code, calls, out = run_agent_tasks(["create", "--at", "2026-12-01 20:30", "--summary", "Tue Dec 1, 20:30",
+                                            "--prompt", "Remind the owner", "--chat", "Reminders"],
+                                           {"RA_CHAT_ID": "-1001", "RA_PLATFORM": "telegram"}, answer)
+        self.assertEqual((code, [c["action"] for c in calls]), (1, ["chats"]))
+        self.assertIn("only names a chat on the same platform. Nothing created.", json.loads(out)["error"])
 
     CHATS = [{"chat_id": "42", "kind": "private", "title": None, "label": "private"},
              {"chat_id": "-1001", "kind": "group", "title": "Dev", "label": '"Dev"'},

@@ -11,14 +11,20 @@ Model:
 Stored form: a task keeps {"platform", "chat_id"} (to_stored / from_stored). chat_id has the platform's own value and
 type. A task stored before "platform" existed has none, which means DEFAULT_PLATFORM.
 
-Port (this module's functions; one adapter today, telegram_chats.py): parse a chat id, private, title, owner_chats,
-owner_in and state. Lookups never raise for a platform refusal. What to do with the answers (which tasks move, what
+Port (this module's functions; one adapter today, telegram_chats.py, in ADAPTERS): parse a chat id, private, title,
+owner_chats, owner_in and state. The adapter is picked by platform: parse's and owner_chats' argument (a request's
+"platform", none: DEFAULT_PLATFORM), a destination's own platform for the rest. A platform with no adapter has no
+chats: parse and owner_chats give none, and the lookups answer as for a chat nobody can reach (not private, no
+title, owner not in it, State with reachable None and an error), so it is refused, never sent to another platform.
+Lookups never raise for a platform refusal. What to do with the answers (which tasks move, what
 is recorded or refused) stays in tasks.py. The message that a group has a new id comes in as inbound.Moved.
 """
 
 from dataclasses import dataclass
+import importlib
 
 DEFAULT_PLATFORM = "telegram"
+ADAPTERS = {"telegram": "telegram_chats"}  # platform -> adapter module, imported lazily (it imports handler and this)
 
 
 @dataclass(frozen=True, eq=False)
@@ -56,36 +62,51 @@ def to_stored(destination):
     return {"platform": destination.platform, "chat_id": destination.chat_id}
 
 
-def _adapter():
-    import telegram_chats  # the only adapter; imported lazily (it imports handler and this module)
-    return telegram_chats
+def adapter(platform):
+    """The adapter module for a platform, or None when there is none."""
+    name = ADAPTERS.get(platform) if isinstance(platform, str) else None
+    return importlib.import_module(name) if name else None
 
 
-def parse(value):
-    """A chat id from a request, command or tap -> Destination, or None when it isn't a well-formed id."""
-    return _adapter().parse(value)
+def supported(platform):
+    """There is an adapter for this platform."""
+    return adapter(platform) is not None
+
+
+def parse(value, platform=DEFAULT_PLATFORM):
+    """A chat id from a request, command or tap on that platform -> Destination, or None when it isn't a well-formed
+    id or the platform has no adapter."""
+    a = adapter(platform)
+    return a.parse(value) if a else None
 
 
 def private(destination):
     """A one-person chat with the bot, not a group."""
-    return _adapter().private(destination)
+    a = adapter(destination.platform)
+    return a.private(destination) if a else False
 
 
 def title(destination):
     """A group's title; None for a private chat or when the platform doesn't say."""
-    return _adapter().title(destination)
+    a = adapter(destination.platform)
+    return a.title(destination) if a else None
 
 
-def owner_chats():
-    """The allowlisted users' private chats with the bot."""
-    return _adapter().owner_chats()
+def owner_chats(platform=DEFAULT_PLATFORM):
+    """The allowlisted users' private chats with the bot on that platform."""
+    a = adapter(platform)
+    return a.owner_chats() if a else []
 
 
 def owner_in(destination):
     """An allowlisted user can read this chat: their own private chat, or a group the platform says they're in."""
-    return _adapter().owner_in(destination)
+    a = adapter(destination.platform)
+    return a.owner_in(destination) if a else False
 
 
 def state(destination, *, follow=True):
     """The chat's State. follow=False: don't look for a replacement (moved_to stays None)."""
-    return _adapter().state(destination, follow=follow)
+    a = adapter(destination.platform)
+    if a is None:
+        return State(error=f"no chat adapter for platform {str(destination.platform)[:40]!r}")
+    return a.state(destination, follow=follow)
