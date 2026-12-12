@@ -37,8 +37,8 @@ WAKE_BOT_TELEGRAM = {"handler.py", "telegram_cards.py", "telegram_chats.py"}
 # Task rules use the neutral chat port (chats.py), never the Bot API client or Telegram's group-migration fields.
 WAKE_BOT_CHAT_RULES = {"chats.py", "tasks.py"}
 CHAT_FIELDS = re.compile(r"telegram_(?:answer|api|send)\b|migrate_(?:to|from)_chat_id")
-# Command answers and notices go out through the send port (cards.py). handler.py keeps webhook_call: the host's own
-# button handlers (chat, gcard, todo, joblease, sync) still use it.
+# Command answers and notices go out through the send port (cards.py). handler.py keeps webhook_call: its append_result
+# (telegram_cards.append_result, for the bridge's own buttons) still uses it.
 WAKE_BOT_SENDS = re.compile(r"\b(?:telegram_(?:reply|reply_parts|send)|webhook_call)\b")
 WAKE_BOT_SENDS_HANDLER = re.compile(r"\btelegram_(?:reply|reply_parts|send)\b")
 # Incoming events and their rules: Telegram's update fields and chat types stay in telegram_inbound.py. The queue
@@ -54,6 +54,11 @@ UPDATE_FIELDS = re.compile(
 WAKE_BOT_CARD_PRODUCERS = {"deploy.py", "email_approval.py", "repo_create.py", "task_settings.py",
                            "tasks.py", "telegram_settings.py"}
 CARD_FIELDS = re.compile(r"inline_keyboard|callback_data|reply_markup|\bentities\b")
+# The bridge's own buttons (chat, joblease, jobdecision, gcard, todo) are handled on the neutral cards.Tap: never the
+# platform's own tap (tap.raw), its update or card fields, or handler.py's Telegram calls.
+WAKE_BOT_TAP_HANDLERS = {"bridge_taps.py"}
+TAP_RAW = re.compile(
+    r"\.raw\b|\bh\.(?:telegram_\w+|webhook_call|answer_callback|answer_ok|append_result|callback_parts|chat_body)\b")
 # Wake-bot files that may import boto3: those that did before adapters were the rule (known debt), plus the schedule
 # store's adapter. New code calls cloud services through an adapter module.
 WAKE_BOT_BOTO3 = {"activity.py", "bill.py", "deploy.py", "eventbridge_schedules.py", "handler.py"}
@@ -197,6 +202,10 @@ class RepoTidyTest(unittest.TestCase):
                     self.assertNotRegex(code_only(source), sends, "answer commands and send notices through cards.py")
                 if path.name in WAKE_BOT_CHAT_RULES:
                     self.assertNotRegex(code_only(source), CHAT_FIELDS, "ask about chats through chats.py")
+                if path.name in WAKE_BOT_TAP_HANDLERS:
+                    code = code_only(source)
+                    for pattern in (TAP_RAW, CARD_FIELDS, UPDATE_FIELDS):
+                        self.assertNotRegex(code, pattern, "read the tap's neutral fields, answer through cards.py")
                 if path.name in WAKE_BOT_EVENT_RULES:
                     self.assertNotRegex(code_only(source), UPDATE_FIELDS, "read updates in telegram_inbound.py")
         # The check itself works: the adapter, which must read these fields, trips it.
@@ -204,6 +213,8 @@ class RepoTidyTest(unittest.TestCase):
         for sends in (WAKE_BOT_SENDS, WAKE_BOT_SENDS_HANDLER):
             self.assertRegex(code_only((WAKE_BOT / "telegram_cards.py").read_text()), sends)
         self.assertTrue(WAKE_BOT_EVENT_RULES <= {path.name for path in WAKE_BOT.glob("*.py")})
+        self.assertTrue(WAKE_BOT_TAP_HANDLERS <= {path.name for path in WAKE_BOT.glob("*.py")})
+        self.assertRegex(code_only((WAKE_BOT / "telegram_cards.py").read_text()), TAP_RAW)
         self.assertTrue(WAKE_BOT_CARD_PRODUCERS <= {path.name for path in WAKE_BOT.glob("*.py")})
 
     def test_wake_bot_boto3_stays_in_known_files(self):

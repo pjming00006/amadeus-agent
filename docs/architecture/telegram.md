@@ -375,12 +375,12 @@ flowchart TD
 ```
 
 The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
-`handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
+`handle_chat_callback` (`bridge_taps.py`, on the neutral `cards.Tap` like the other bridge buttons) queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
 them at once (`host/lib/chat/bridge_controls.py`).
 
 **Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
 message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
-`chat_button_ok` accepts a `chat:` tap only when the button carries the bridge's own label for that action
+`chat_button_ok` (`bridge_taps.py`: it reads the tap's labels and text, never Telegram's own fields) accepts a `chat:` tap only when the button carries the bridge's own label for that action
 (`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
 a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
 idle` (or, for New Conversation, an agent reply whose last line is the idle line `💤 Idle <n> min…`), `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
