@@ -52,7 +52,6 @@ Failures never touch chat turns: everything is caught, logged and traced (tool "
 overview.refresh, overview.on, overview.off; metadata only: counts, mode, reason codes).
 """
 
-import html
 import json
 import pathlib
 import re
@@ -61,8 +60,8 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import host_config  # same directory
-from chat.telegram_format import notice, shorten
-from ra_common.user_settings import CHAT_MESSAGE as TG_LIMIT  # = telegram_notices.TEXT_LIMIT, without the adapter
+from chat import owner_notice
+from chat.notice_format import md_escape, notice, shorten
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/overview.json"
@@ -179,7 +178,8 @@ def job_phase(job):
 # --- Rendering ---------------------------------------------------------------------------------------------
 
 def esc(text):
-    return html.escape(str(text or ""), quote=False)
+    """Literal text in the card's Markdown."""
+    return md_escape(str(text or ""))
 
 
 def short(text, limit=LINE_CHARS):
@@ -187,7 +187,7 @@ def short(text, limit=LINE_CHARS):
 
 
 def minutes(seconds):
-    from chat.telegram_format import compact_duration
+    from chat.notice_format import compact_duration
     return compact_duration(max(0, seconds))
 
 
@@ -197,10 +197,10 @@ def clock(when, now, zone):
 
 
 def section(label, value, lines, shown=None, total=None):
-    out = [f"<b>{esc(label)}</b> → {esc(value)}"] + lines[:shown]
+    out = [f"**{esc(label)}** → {esc(value)}"] + lines[:shown]
     extra = (total if total is not None else len(lines)) - (shown if shown is not None else len(lines))
     if shown is not None and extra > 0:
-        out.append(f"+{extra} more")
+        out.append(esc(f"+{extra} more"))
     return out
 
 
@@ -209,7 +209,8 @@ def plural(n, word):
 
 
 def render(data, now, zone):
-    """data (gather()) -> (html text, body). body is the text without the "Updated" line: the change check."""
+    """data (gather()) -> (Markdown text, body). body is the text without the "Updated" line: the change check.
+    Markdown: **bold** and esc()'d literal text only (the chat adapter draws it, e.g. telegram_format.card_html)."""
     waiting = []
     for a in data.get("approvals") or []:
         emoji, noun = APPROVALS[a["source"]]
@@ -217,8 +218,9 @@ def render(data, now, zone):
     for t in data.get("pending_tasks") or []:
         waiting.append(f"⏰ Task {esc(t.get('id'))} · {esc(short(t.get('summary')))}")
     for c in data.get("pr_cards") or []:
-        waiting.append(f"⚠️ PR #{esc(c['number'])} · {esc(c['repo'].split('/')[-1])} · {esc(short(c['title'], 40))}")
-    lines = ["📌 <b>Overview</b>", ""]
+        waiting.append(f"⚠️ PR {esc('#')}{esc(c['number'])} · {esc(c['repo'].split('/')[-1])} · "
+                       f"{esc(short(c['title'], 40))}")
+    lines = ["📌 **Overview**", ""]
     lines += section("Waiting for you", len(waiting) or "nothing", waiting, WAIT_SHOWN)
 
     running, queued = data.get("running") or [], data.get("queued") or []
@@ -235,17 +237,18 @@ def render(data, now, zone):
     if queued_lines:
         lines += queued_lines[:QUEUED_SHOWN]
         if len(queued_lines) > QUEUED_SHOWN:
-            lines.append(f"+{len(queued_lines) - QUEUED_SHOWN} more queued")
+            lines.append(esc(f"+{len(queued_lines) - QUEUED_SHOWN} more queued"))
 
     due = data.get("due") or []
     if data.get("tasks_error"):
-        lines += ["", "<b>Next 24 h</b> → tasks unavailable"]
+        lines += ["", "**Next 24 h** → tasks unavailable"]
     else:
-        due_lines = [f"⏰ {clock(w, now, zone)} · {esc(t.get('id'))} · {esc(short(t.get('summary')))}" for w, t in due]
+        due_lines = [f"⏰ {clock(w, now, zone)} · {esc(t.get('id'))} · {esc(short(t.get('summary')))}"
+                     for w, t in due]
         lines += [""] + section("Next 24 h", plural(len(due), "task") if due else "no tasks", due_lines, DUE_SHOWN)
     body = "\n".join(lines)
     text = f"{body}\n\nUpdated {now.astimezone(zone):%H:%M}"
-    return text[:TG_LIMIT], body
+    return text, body
 
 
 # --- The controller ----------------------------------------------------------------------------------------
@@ -419,7 +422,7 @@ class Overview:
         mode = "edit"
         pin_reason = None
         if mid:
-            answer = self.bridge.groups.edit_card(owner, mid, text, html=True)
+            answer = self.bridge.notices.edit_card(owner_notice.Origin(owner), mid, text, markdown=True)
             if answer.missing:
                 mid, mode = None, "recreate"
             elif not answer.ok:
@@ -445,7 +448,7 @@ class Overview:
 
     def create(self, owner, text):
         """Send and pin silently. Return the message ID and any pin failure code."""
-        answer = self.bridge.groups.send_card(owner, text, html=True)
+        answer = self.bridge.notices.send_card(owner_notice.Origin(owner), text, markdown=True)
         mid = int(answer.message.message_id) if answer.message else None
         if mid:
             pinned = self.bridge.groups.pin(owner, mid)

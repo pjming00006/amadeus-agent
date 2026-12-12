@@ -21,7 +21,7 @@ from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
 from chat import settings_barrier
 from chat.text_turn import InboundText
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from ra_common import Failed
 from tracing import tracing
 from host_config import log  # same directory

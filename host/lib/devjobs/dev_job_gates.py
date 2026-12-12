@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-from chat.telegram_format import BUTTON, notice
+from chat.notice_format import BUTTON, notice
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_cards import parse_time
 from devjobs.dev_job_decision import NEEDS_DECISION, deadline, pending

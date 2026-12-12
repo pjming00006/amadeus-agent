@@ -136,7 +136,7 @@ class EmailQuotaReached(RuntimeError):
 def email_limit_notice(notices, title, reason, action, trace_id, *, source):
     """Tell the configured owner that a background email was refused."""
     from chat import owner_notice
-    from chat.telegram_format import notice
+    from chat.notice_format import notice
 
     if not notices:
         tracing.write_action(source, action, "refused", "no_notice_channel", trace_id)
@@ -245,7 +245,7 @@ class Run:
         """The "❌ Not run" Telegram notice (lib/chat/chat_delivery.py: a gone chat's goes to the owner's), then the
         failure email."""
         from chat import chat_delivery  # lazy: the report doesn't need it
-        from chat.telegram_format import notice
+        from chat.notice_format import notice
         sent = chat_delivery.send(notices, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
                                   (self.kind, self.task_id), group_title=self.task.get("chat_title"),
                                   trace_id=(trace or {}).get("trace_id"))

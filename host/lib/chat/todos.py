@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 
 import host_config
-from chat.telegram_format import notice
+from chat.notice_format import notice
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/todos.json"
 KEEP_CLEARED_DAYS = 14

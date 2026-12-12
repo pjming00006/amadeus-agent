@@ -106,7 +106,7 @@ def profile_error(profile, reason, model=None):
         "cancellation_unverified": "The previous attempt's cancellation could not be verified.",
         "model_refused": model_refusal(model),
     }.get(reason, "The profile could not complete the reply.")
-    from chat.telegram_format import notice
+    from chat.notice_format import notice
 
     return notice("❌ Reply failed", ("Profile", profile), ("Reason", why))
 

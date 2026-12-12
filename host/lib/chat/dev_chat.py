@@ -42,7 +42,7 @@ from chat import owner_notice
 from chat import chat_delivery
 from chat import chat_titles
 import host_config  # same directory
-from chat.telegram_format import notice
+from chat.notice_format import notice
 from tracing import tracing
 
 if TYPE_CHECKING:

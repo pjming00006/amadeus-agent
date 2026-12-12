@@ -37,7 +37,8 @@ import time
 
 import host_config
 from chat import owner_notice
-from chat.telegram_format import BUTTON as BUTTONS, notice, size
+from chat.notice_format import BUTTON as BUTTONS, notice
+from chat.telegram_format import size
 from tracing import tracing
 
 MIN_CONTEXT_TOKENS = 50_000

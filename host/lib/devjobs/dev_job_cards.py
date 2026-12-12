@@ -9,7 +9,7 @@ import host_config  # same directory
 from devjobs.dev_job_decision import choice_text, pending
 from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
-from chat.telegram_format import compact_duration, shorten
+from chat.notice_format import compact_duration, shorten
 
 MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
 
