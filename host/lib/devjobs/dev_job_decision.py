@@ -10,6 +10,8 @@ import hashlib
 import json
 import time
 
+import host_config
+
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_git import JobError
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, add_followups, blocking_findings, finding_location
@@ -59,6 +61,15 @@ def attest(job):
 def choice_text(kind):
     first, second, last = CHOICES[kind]
     return f"{first}, {second} or {last}"
+
+
+def fix_turn_fields(job, session, rnd, stage, summary):
+    """Keep a compact report for the decision digest along with the fix turn's session."""
+    previous_job = rnd == 0 and stage not in ("dev_check", "sync_check")
+    entry = {"round": job["decision_round"] if previous_job else rnd, "stage": stage,
+             "summary": summary.strip()[:700], "previous_job": previous_job}
+    return {"dev_sessions": [*(job.get("dev_sessions") or []), session],
+            "fix_summaries": [*job.get("fix_summaries", []), entry]}
 
 
 def decision_kind(job, rnd, rounds):
@@ -158,6 +169,91 @@ def choice_problem(job, jobs, choice):
     if gates.pr_status(gates.load(), gates.pr_key(job)) in ("merged", "closed"):
         return "pr_closed", f"job {job['id']}'s PR is closed"
     return None
+
+
+def live_pr_status(job):
+    """Read the current PR state through the configured GitHub identity."""
+    from devjobs.dev_job_gates import github_status, pr_key
+
+    if not (key := pr_key(job)):
+        return "no_pr"
+    dj = _dj()
+    try:
+        repo = job.get("github_repo") or dj.github_repo(dj.WORKSPACE / key[0])
+        auth = dj.GitHubAuth(repo, host_config.log)
+        if auth.mode:
+            return github_status(dj.GitHub(auth, repo).get_pr(key[1]))
+    except Exception as e:  # noqa: BLE001 (a failed lookup must leave the choice unsubmitted)
+        host_config.log(f"job {job['id']}: couldn't verify PR state ({type(e).__name__})")
+    return None
+
+
+def refresh_closed_pr(job_id, trace_id):
+    """A tap on a PR cached as closed: ask GitHub and save the answer, so a reopened PR accepts the choice.
+    -> the live state when it was read, else None."""
+    from devjobs import dev_job_gates as gates
+
+    dj = _dj()
+    try:
+        job = dj.load_job(job_id)
+    except (FileNotFoundError, ValueError):
+        return None
+    key = gates.pr_key(job)
+    if gates.pr_status(gates.load(), key) != "closed":
+        return None
+    status = live_pr_status(job)
+    if status in ("open", "closed", "merged"):
+        gates.record_pr_states(key[0], {key[1]: status}, time.time(), trace_id or job.get("trace_id"))
+    return status
+
+
+def submit(job_id, choice, *, trace_id=None, verify_pr=False):
+    """Sign and queue the owner's choice. Return (outcome, reason, message)."""
+    dj = _dj()
+    job = None
+
+    def result(outcome, reason, message=None):
+        dj.job_action(job or {"id": job_id}, "decide", outcome, reason, choice=choice)
+        return outcome, reason, message
+
+    if not dj.ID_RE.fullmatch(job_id):
+        return result("refused", "invalid_id", "not a job ID")
+
+    def check():
+        nonlocal job
+        try:
+            job = dj.load_job(job_id)
+        except FileNotFoundError:
+            return "not_found", "no such job"
+        if problem := choice_problem(job, dj.list_jobs(), choice):
+            return problem
+        if decision_path(job_id).exists():
+            return "already_submitted", f"a decision for job {job_id} is already pending"
+        return None
+
+    live = refresh_closed_pr(job_id, trace_id) if verify_pr else None
+    if problem := check():
+        return result("refused", *problem)
+    if verify_pr:
+        status = live or live_pr_status(job)
+        if status in ("merged", "closed"):
+            return result("refused", "pr_closed", f"job {job_id}'s PR is closed")
+        if status is None:
+            return result("error", "pr_unverified", "GitHub couldn't confirm the PR is open.")
+    stamp, problem, refused = turn_record.sign("decision", {"job": job_id, "choice": choice},
+                                               trace_id=trace_id or tracing.valid_trace_id(job.get("trace_id")))
+    if problem:
+        return result("refused" if refused else "error", "root_refused" if refused else "root_unavailable",
+                      f"the decision wasn't recorded: root didn't sign it ({problem})")
+    try:
+        with job_claim_lock():
+            if problem := check():  # the worker may have taken a decision while root was signing
+                return result("refused", *problem)
+            host_config.write_json(decision_path(job_id), stamp)
+    except OSError:
+        result("error", "write_failed")
+        raise
+    return result("ok", None)
 
 
 def finding_line(f):

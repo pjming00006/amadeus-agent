@@ -603,11 +603,12 @@ class FakeTelegram:
         self.__dict__.setdefault("edits", []).append((chat_id, message_id, text))
         return True
 
-    def edit_text(self, chat_id, message_id, text, html=False, buttons=None):
+    def edit_text(self, chat_id, message_id, text, html=False, buttons=None, *, entities=None):
         """telegram_api.Telegram.edit_text: recorded in .text_edits (created on first use) as a dict of its
         arguments; refused (False) while .edit_ok is False."""
         self.__dict__.setdefault("text_edits", []).append(
-            {"chat_id": chat_id, "message_id": message_id, "text": text, "html": html, "buttons": buttons})
+            {"chat_id": chat_id, "message_id": message_id, "text": text, "html": html, "buttons": buttons,
+             **({"entities": entities} if entities is not None else {})})
         return self.__dict__.get("edit_ok", True)
 
     def edit_buttons(self, chat_id, message_id, buttons=None):

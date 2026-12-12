@@ -5,7 +5,9 @@ from unittest import mock
 
 import support  # noqa: F401
 
-from chat import chat_delivery, chat_titles, dev_chat, owner_notice, telegram_api, telegram_groups, telegram_notices  # noqa: E402
+from chat import (  # noqa: E402
+    chat_delivery, chat_titles, dev_chat, owner_notice, telegram_api, telegram_format, telegram_groups, telegram_notices,
+)
 from chat.text_turn import Destination, MessageRef  # noqa: E402
 
 TRACE = "t_" + "a" * 16
@@ -30,6 +32,27 @@ class OwnerNoticeTest(unittest.TestCase):
                 with self.assertRaises(owner_notice.DeliveryError):
                     self.channel.send_text(owner_notice.Origin(address), "Update")
             self.client.call.assert_not_called()
+
+    def test_command_card_keeps_buttons_and_title_together_and_removes_buttons_on_edit(self):
+        title = "🛠 Job abc123 needs a decision"
+        text = f"**{title}**\n\n" + "< & " * 1250
+        button = owner_notice.CommandButton("+1 Round", "decide_job", "abc123:more1")
+        sent = self.channel.send_text(owner_notice.Private(42), text, buttons=[button], markdown=True)
+        self.assertEqual(self.client.call.call_count, 1)
+        params = self.client.call.call_args.kwargs
+        self.assertIn(title, params["text"].splitlines()[0])
+        self.assertEqual(params["reply_markup"], {"inline_keyboard": [
+            [{"text": "+1 Round", "callback_data": "jobdecision:abc123:more1"}]]})
+
+        card = f"{title}\nPR"
+        entities = [{"type": "bold", "offset": 0, "length": telegram_format.size(title)},
+                    {"type": "text_link", "offset": telegram_format.size(title) + 1, "length": 2,
+                     "url": "https://github.com/owner/repo/pull/7"}]
+        footer = "✅ +1 Round (09:30)"
+        self.assertTrue(self.channel.finish_card(sent.messages[0], card, footer, presentation=entities))
+        self.client.call.assert_called_with("editMessageText", chat_id=42, message_id=7, text=f"{card}\n\n{footer}",
+                                            disable_web_page_preview=True, entities=entities,
+                                            reply_markup={"inline_keyboard": []})
 
     @staticmethod
     def group(chat, title):

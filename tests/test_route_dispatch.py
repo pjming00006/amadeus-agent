@@ -75,13 +75,17 @@ def email_entry(tg):
     mail_turns.run(tb, notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "mail": batch})
 
 
-def jobfail_entry(tg):
+def jobfail_entry(tg, *, decide=False):
     job = {"id": "abc123", "repo": "r", "task": "Fix the loop.", "title": "Fix the loop", "agent": "claude",
            "account": "main", "chat_id": OWNER, "status": "failed", "created": dev_jobs.now_iso(),
            "finished": dev_jobs.now_iso(), "error": "usage limit", "route_id": CHAIN[0], "route_mode": "down",
            "route_remaining": CHAIN[1:]}
+    if decide:
+        job.update(status="done", verdict="needs_decision", decision={"kind": "final", "state": "waiting", "round": 3,
+                                                                    "findings": ["The loop ends too early."]})
     dev_jobs.save_job(job)
-    job_failures.run(tb, notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"]}})
+    job_failures.run(tb, notice_sender(tg), AGENTS,
+                     {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"], "decide": decide}})
 
 
 def dev_entry(test):
@@ -120,15 +124,17 @@ ENTRIES = {
     "followup": lambda test: unattended(task_entry("followup")),
     "email": lambda test: unattended(email_entry),
     "jobfail": lambda test: unattended(jobfail_entry),
+    "decision": lambda test: unattended(lambda tg: jobfail_entry(tg, decide=True)),
     "dev": dev_entry,
 }
 
 # Every call of the dispatcher or its chain builders in host/: (file, enclosing function, call) -> entry.
 # "chat" runs only the chat's chosen profile and offers the next one (the owner taps Continue), by design.
 CALL_SITES = {
-    ("lib/chat/unattended_turn.py", "dispatch", "route_dispatch.dispatch"): ("task", "followup", "email", "jobfail"),
+    ("lib/chat/unattended_turn.py", "dispatch", "route_dispatch.dispatch"): ("task", "followup", "email", "jobfail", "decision"),
     ("lib/chat/unattended_turn.py", "run_task", "route_dispatch.plan"): ("task", "followup"),
     ("lib/chat/mail_turns.py", "run", "route_dispatch.plan"): ("email",),
+    ("lib/devjobs/job_failures.py", "run_decision", "route_dispatch.plan"): ("decision",),
     ("lib/devjobs/job_failures.py", "run", "route_dispatch.saved"): ("jobfail",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.saved"): ("dev",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.dispatch"): ("dev",),

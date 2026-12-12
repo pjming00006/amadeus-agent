@@ -9,7 +9,7 @@ review, ends the job "needs attention", never "ready to merge".
 
 from chat.telegram_format import shorten
 from devjobs.dev_job_cards import followups_line, review_rounds
-from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines
+from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines, fix_turn_fields
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
 from devjobs.dev_job_recovery import continued_comment, continued_review_prompt, merge_conflicts
 from devjobs.dev_job_sync import NeedsAttention, files_line
@@ -238,7 +238,10 @@ class JobSteps:
         ask = self.fix_prompt(rnd, dev_dir, self.base_ref, self.branch, summary, result)
         self.phase = ("fix", rnd)
         fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)
-        self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
+        # Keep the fix report before the full PR description for the decision digest.
+        body = extract_pr_body(summary)
+        fix = summary.rpartition(body)[0].strip() if body else summary.strip()
+        self.update(**fix_turn_fields(job, fix_session, rnd, "review", fix or body or ""))
         self.note(f"dev fix {rnd}:\n{summary}")
         self.turn_check("fix", rnd, head)
         self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary)

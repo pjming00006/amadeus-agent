@@ -11,8 +11,9 @@ with the conversation.
 - `/routes reset KIND` clears a kind default. `/routes reset chain` or `/routes set chain empty` gives
   background work a one-profile chain containing the host default.
 
-The kinds are `task`, `followup`, `email` and `dev`. The kind's fallback mode applies to both pins
-and defaults. Auto starts at the top and walks the chain.
+The kinds are `task`, `followup`, `email`, `dev` and `decision`. The `decision` route starts on
+`deepseek-flash` with `down` fallback by default. The kind's fallback mode applies to both pins and defaults.
+Auto starts at the top and walks the chain.
 
 - `down` (default) continues below the starting profile, or from the top if it's off the chain.
 - `top` starts at the top and skips the starting profile.

@@ -34,8 +34,8 @@ by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/chat/dev_c
 dev-chat.json`); `/devchat off` clears it, `/devchat` shows it. While it's set, job progress and results (the
 Runner's notices and the worker's restart sweep), PR conflicts cards (after each job and at bridge start), the
 pre-merge check status and the failed-job investigation turn go there instead of the job's chat (the origin
-conversation is resumed only when it's in that chat). Decision turns try the origin conversation in its own
-chat first. The file is the agent user's, so `dev_chat.route()` asks
+conversation is resumed only when it's in that chat). Decision cards start a fresh conversation in the
+origin chat first (below). The file is the agent user's, so `dev_chat.route()` asks
 `getChatMember` whether the owner is in that chat first:
 - a member: the dev chat (cached 1 h);
 - `left` or `kicked`: not used (cached 1 h); the message goes to the job's chat with one line under its title,
@@ -525,12 +525,25 @@ allowed review end a new job or continuation with a final decision. Sync and rev
 
 - The finished job records `needs_decision`, the kind, the time and compact blocking findings for each
   review round. The worker removes the worktrees and frees the slot. The PR holds the job's file scope.
-- The worker spools one read-only decision turn with the kind and findings. The bridge first tries the
-  conversation that queued the job, then the failed-job route. See `lib/prompts/job-decision.md`.
+- The worker spools one read-only decision turn with the kind and findings. The bridge runs it as a fresh
+  conversation on the `decision` route (default `deepseek-flash`, `down` fallback; `/routes`), never by
+  resuming the origin conversation. The prompt (`lib/prompts/job-decision.md`) gets the review history and
+  each fix summary, including check fixes after a dev turn, a fix turn or a base merge. The reply becomes a
+  card with one button per choice; the agent's recommendation is starred. Replies to the card resume that
+  conversation. When no profile answers, or a dispatched turn fails without a replay-safe result, the
+  bridge sends a plain card with the open findings and unmarked buttons instead.
+- The card goes to the chat that queued the job when the owner is still in it (checked again, uncached,
+  before the turn), else through the dev chat route. When the origin chat refuses the send, the card goes
+  to the dev chat only if a fresh `getChatMember` says the owner is in it; otherwise it goes to the
+  owner's private chat. Each delivery records `bridge.job_decision_card` (`rerouted` when it moved).
 - The worker's main process attests a digest of the reviewed target, task and findings with
   `ra-turn attest decision` before showing a choice. Root keeps it under the existing secrets directory.
-  When the owner answers in chat, `agent-dev decide ID CHOICE` leaves a signed submission in
-  `jobs/<id>.decision`. `ra-turn check decision` verifies it against that digest, records the choice
+  A typed choice (the agent runs `agent-dev decide ID CHOICE`) and a button tap (the wake bot passes
+  the owner's tap to the bridge as a `decide_job` command) both go through `dev_job_decision.submit()`,
+  which checks the choice, has root sign it and leaves the signed submission in `jobs/<id>.decision`.
+  A tap also reads the PR state from GitHub first: a PR cached as closed is checked again and the fresh
+  state saved (a reopened PR takes the tap), a closed PR marks the card out of date, and a failed lookup
+  keeps the buttons. The tapped card is edited to show the outcome and loses its buttons. `ra-turn check decision` verifies it against that digest, records the choice
   once and returns the signed submission time.
 - Early choices are `continue`, `accept` and `stop`. Final choices are `more3`, `more1` and
   `release`. The continuation choices queue a job on the same PR with the corresponding review budget.

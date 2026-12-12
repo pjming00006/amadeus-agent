@@ -70,7 +70,7 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
     selected, (session, reply, limit), trace = result
     if trace.get("outcome") == "aborted":
         return
-    agent, account, model = selected.agent, selected.destination.account, selected.settings.effective_alias
+    agent, account = selected.agent, selected.destination.account
     if limit is not None:
         return run.not_run(notices, chat_id, label, tb.limit_note(selected.label(), limit),
                            *reasons, "The route stopped after dispatch.", trace=trace)
@@ -91,11 +91,16 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
     if sent.reason and hasattr(run, "chat_gone"):
         run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
+    park_reply(tb, state, lock, sent, task, selected, session, prompt, reply)
+
+
+def park_reply(tb, state, lock, sent, task, selected, session, prompt, reply):
     if session and sent.ids and state is not None:
         with lock:
             task = dict(task, run_profile_id=selected.candidate.id)
-            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
-                                      reply, sent.ids, tb.timezone_name(), model=model)
+            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, selected.agent,
+                                      selected.destination.account, session, prompt, reply, sent.ids,
+                                      tb.timezone_name(), model=selected.settings.effective_alias)
             tb.save_state(state)
 
 
