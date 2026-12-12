@@ -16,9 +16,11 @@ import html
 import re
 import unicodedata
 
+from chat.notice_format import MD_SPECIAL
+
 PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
-BACKSLASH = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|~>])")
+BACKSLASH = re.compile(f"\\\\([{MD_SPECIAL}])")  # md_escape()'s escapes
 LINK = re.compile(r"\[([^\[\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
 # Ends before placeholders (\x00), CJK/fullwidth punctuation and trailing *_~ (so **https://…** is still bold).
 _NOT_URL = "\\s<>\"\\x00\u3000-\u303f\uff00-\uffef"
@@ -367,7 +369,7 @@ def to_html(text):
 # draws it for Telegram: a notice's first line is bold through a "bold" message entity (nothing to escape),
 # and a Markdown card (the pinned overview) becomes HTML with card_html().
 
-CARD_TOKEN = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|~>])|\*\*")
+CARD_TOKEN = re.compile(f"{BACKSLASH.pattern}|\\*\\*")
 
 
 def title_entities(text):

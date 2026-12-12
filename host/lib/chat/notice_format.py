@@ -14,6 +14,10 @@ terraform/modules/wake-bot/src/tgfmt.py mirrors this module (keep the two in ste
 
 import re
 
+# The characters md_escape() puts a backslash before (a regex character class body). Chat adapters that render the
+# Markdown read the same set back (Telegram: telegram_format.BACKSLASH).
+MD_SPECIAL = r"\\`*_{}\[\]()#+\-.!|~>"
+
 # --- System messages --------------------------------------------------------------
 
 BUTTON = {
@@ -51,7 +55,7 @@ def notice(head, *lines):
 
 def md_escape(text):
     """Literal text inside Markdown sent with markdown=True (e.g. a task's summary in a title)."""
-    return re.sub(r"([\\`*_{}\[\]()#+\-.!|~>])", r"\\\1", str(text))
+    return re.sub(f"([{MD_SPECIAL}])", r"\\\1", str(text))
 
 
 # --- Lists (/jobs, /tasks) ------------------------------------------------------------
