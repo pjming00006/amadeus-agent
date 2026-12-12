@@ -44,8 +44,9 @@ Rules:
   still exists), so you don't need to set a follow-up for it.
 
 A job can end with blocking findings and need an owner decision. Sync and review-only jobs skip this step.
-A read-only turn explains the findings and choices in the original conversation when available, with the
-usual dev route as a fallback.
+A read-only turn sends a decision card in a fresh conversation in the original chat, with the dev
+chat route as a fallback. The `decision` route defaults to `deepseek-flash`. The owner can tap a
+choice or reply to the card to ask questions. Taps submit the choice directly.
 
 - **Early**, after review round 2 of a new job with another round available. `continue` queues one fix and
   review round. `accept` records the findings as PR follow-ups. `stop` releases the files and leaves the PR open.

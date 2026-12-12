@@ -16,7 +16,8 @@ import support
 from support import FakeGitHub, live_turn
 
 support.stub_boto3()
-from chat import dev_chat  # noqa: E402
+from chat import dev_chat, turn_core  # noqa: E402
+import route_dispatch  # noqa: E402
 from devjobs import dev_jobs, dev_job_decision, dev_job_gates, dev_job_steps, dev_job_sync, dev_job_worker, job_failures  # noqa: E402
 import ra_common.activity  # noqa: E402
 from ra_common import Refused, signed, turn  # noqa: E402
@@ -64,7 +65,7 @@ class DecisionLifecycleTest(JobHarness):
         self.enterContext(mock.patch.object(dev_jobs, "merge_conflicts", return_value=[]))
         self.enterContext(mock.patch.object(dev_job_steps, "merge_conflicts", return_value=[]))
         self.replies = [("dev-1", PR_BODY.format(what="first try")), ("rev-1", REVIEW_CHANGES),
-                        ("dev-2", PR_BODY.format(what="fixed")), ("rev-1", REVIEW_RARE)]
+                        ("dev-2", "Fixed the loop.\n\n" + PR_BODY.format(what="fixed")), ("rev-1", REVIEW_RARE)]
 
     def fake_git(self, cwd, *args, check=True):
         if args[:3] == ("rev-parse", "--verify", "--quiet") and args[3].startswith("refs/heads/"):
@@ -108,6 +109,7 @@ class DecisionLifecycleTest(JobHarness):
         self.assertEqual([r["round"] for r in d["history"]], [1, 2])
         self.assertNotEqual(d["history"][0]["findings"], d["findings"])
         self.assertEqual(d["history"][1]["findings"], d["findings"])
+        self.assertEqual(before["fix_summaries"], [{"round": 1, "summary": "Fixed the loop.", "previous_job": False}])
         self.assertEqual(dev_jobs.running_jobs(dev_jobs.list_jobs()), [])
         self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), {}), [before])
         self.assertIn("needs decision (early) · waiting 0h 0m", agent_dev("show", JOB))
@@ -563,25 +565,28 @@ class DecisionTurnTest(BridgeBase):
             self.bridge.state[self.ORIGIN_CHAT] = self.bridge.state.pop(OWNER)
         return {"chat_id": self.ORIGIN_CHAT, "origin": {"conv_id": self.CONV, "agent": "codex", "account": "main"}}
 
-    def test_resumes_the_origin_conversation_instead_of_using_the_dev_chat(self):
-        self.decision_job(**self.set_up_dev_chat())
+    def test_starts_a_fresh_conversation_in_the_origin_chat(self):
+        self.decision_job(route_id="codex-main", route_mode="none", **self.set_up_dev_chat())
+        self.enterContext(mock.patch.object(turn_core, "chat_agents", return_value=["claude", "codex", "deepseek"]))
+        self.enterContext(mock.patch.object(turn_core.accounts, "logged_in", return_value=True))
         job_failures.tick(self.bridge, self.now)
         turn = self.work_once()
         (call,) = self.calls
         self.assertEqual(turn.key, self.ORIGIN_CHAT)
-        self.assertEqual((call["chat"], call["agent"], call["conv_id"], call["session"]),
-                         (self.ORIGIN_CHAT, "codex", self.CONV, "s-orig"))
+        self.assertEqual((call["chat"], call["agent"], call["session"]), (self.ORIGIN_CHAT, "deepseek", None))
         (sent,) = self.tg.sent
         self.assertEqual(sent["chat_id"], self.ORIGIN_CHAT)
-        self.assertEqual(self.bridge.state[self.ORIGIN_CHAT]["msgs"][str(sent["ids"][0])][0], self.CONV)
+        cid = self.bridge.state[self.ORIGIN_CHAT]["msgs"][str(sent["ids"][0])][0]
+        self.assertNotEqual(cid, self.CONV)
+        self.assertEqual(self.bridge.state[self.ORIGIN_CHAT]["convs"][cid]["session"], "deepseek-new")
 
-    def test_missing_origin_conversation_uses_dev_chat(self):
+    def test_missing_origin_conversation_still_uses_origin_chat(self):
         self.decision_job(**self.set_up_dev_chat(conversation=False))
         job_failures.tick(self.bridge, self.now)
         self.work_once()
         (call,) = self.calls
-        self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
-        self.assertEqual(self.tg.sent[0]["chat_id"], self.DEV_CHAT)
+        self.assertEqual((call["chat"], call["session"]), (self.ORIGIN_CHAT, None))
+        self.assertEqual(self.tg.sent[0]["chat_id"], self.ORIGIN_CHAT)
 
     def test_origin_group_the_owner_left_uses_dev_chat(self):
         self.decision_job(**self.set_up_dev_chat(origin_member="left"))
@@ -590,7 +595,7 @@ class DecisionTurnTest(BridgeBase):
         (call,) = self.calls
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
 
-    def test_origin_membership_is_checked_again_before_resuming(self):
+    def test_origin_membership_is_checked_again_before_the_turn(self):
         self.decision_job(**self.set_up_dev_chat())
         job_failures.tick(self.bridge, self.now)
         self.tg.answers["getChatMember"] = lambda params: {
@@ -601,15 +606,6 @@ class DecisionTurnTest(BridgeBase):
         (call,) = self.calls
         self.assertEqual((call["chat"], call["session"]), (self.DEV_CHAT, None))
 
-    def test_failed_resume_uses_dev_chat(self):
-        self.decision_job(**self.set_up_dev_chat())
-        self.replies = [(None, "The session is gone.", "error")]
-        job_failures.tick(self.bridge, self.now)
-        self.work_once()
-        self.assertEqual([(call["chat"], call["session"]) for call in self.calls],
-                         [(self.ORIGIN_CHAT, "s-orig"), (self.DEV_CHAT, None)])
-        self.assertEqual([sent["chat_id"] for sent in self.tg.sent], [self.DEV_CHAT])
-
     def test_failed_job_still_uses_dev_chat(self):
         self.failed(**self.set_up_dev_chat())
         job_failures.tick(self.bridge, self.now)
@@ -619,52 +615,158 @@ class DecisionTurnTest(BridgeBase):
         self.assertTrue(self.tg.sent[0]["buttons"], "Retry remains available")
 
     def decision_job(self, kind="early", **kw):
+        finding = "major · rare · R7 · host/x.py:9: loop ends early"
         job = failed_job(JOB, status="done", verdict="needs_decision", pr_url="https://github.com/o/r/pull/7",
+                         fix_summaries=[{"round": 1, "summary": "Added a missing check."}],
                          decision={"state": "waiting", "kind": kind, "since": dev_jobs.now_iso(), "round": 2,
-                                   "findings": ["major · rare · R7 · host/x.py:9: loop ends early"]}, **kw)
+                                   "findings": [finding], "history": [{"round": 1, "findings": ["Missing check."]},
+                                                                     {"round": 2, "findings": [finding]}]}, **kw)
         job_failures.report_decision(job, now=self.now)
         return job
 
-    def test_one_read_only_turn_with_the_findings(self):
+    def test_one_read_only_card_reply_and_followup_in_its_session(self):
         self.decision_job()
         self.chat_with()
         job_failures.tick(self.bridge, self.now)
         job_failures.tick(self.bridge, self.now + 20)
         self.assertEqual(len(self.bridge.pending), 1)
+        sections = ("**What the job builds**", "**Earlier rounds**", "**Open now**", "**Recommendation**")
+        reply = ("**What the job builds**\nFix the loop.\n**Earlier rounds**\nThe missing check was added.\n"
+                 "**Open now**\nThe loop ends early.\nOne case exits too soon.\n"
+                 "**Recommendation**\nContinue to fix the early exit.\nDECISION: continue")
+        self.replies = [("card-session", reply, "ok")]
         self.work_once()
         (call,) = self.calls
-        self.assertEqual(call["task_kind"], "jobfail", "root records it read-only: agent-dev decide is refused")
-        self.assertEqual((call["trace"]["entry"], call["trace"]["task_id"]), ("jobfail", f"jobdecide-{JOB}"))
-        for want in (f"Background dev job {JOB} ended", "major · rare · R7 · host/x.py:9: loop ends early",
-                     f"agent-dev decide {JOB} CHOICE", "**accept**", "4 h",
-                     "https://github.com/o/r/pull/7"):
+        self.assertEqual(call["task_kind"], "jobfail")
+        self.assertEqual((call["trace"]["entry"], call["trace"]["task_id"]), ("decision", f"jobdecide-{JOB}"))
+        for want in (*sections, f"Background dev job {JOB} ended", "Missing check.", "Added a missing check.",
+                     "major · rare · R7 · host/x.py:9: loop ends early", "Brief:",
+                     f"agent-dev decide {JOB} CHOICE", "**accept**", "4 h", "https://github.com/o/r/pull/7"):
             self.assertIn(want, call["text"])
-        sent = self.tg.sent[0]
-        self.assertTrue(sent["text"].startswith(f"**🛠 Job {JOB} needs a decision · Fix the loop**"))
-        self.assertFalse(sent.get("buttons"), "no Retry button")
+        (sent,) = self.tg.sent
+        for want in sections:
+            self.assertIn(want, sent["text"])
+        self.assertNotIn("DECISION:", sent["text"])
+        self.assertEqual(sent["buttons"], [("⭐ Continue", f"jobdecision:{JOB}:continue"),
+                                          ("Accept", f"jobdecision:{JOB}:accept"), ("Stop", f"jobdecision:{JOB}:stop")])
+        self.assertEqual(support.agent_actions("bridge.job_decision_card")[-1]["outcome"], "ok")
         job_failures.tick(self.bridge, self.now + 120)
         self.assertEqual(self.bridge.pending, {}, "once per decision")
+
+        turn_core.handle(support.notice_sender(self.tg), self.bridge.allowed, self.bridge.state,
+                         {"chat_id": OWNER, "user_id": OWNER, "text": "What will the fix change?",
+                          "reply_to": {"message_id": sent["ids"][0]}})
+        self.assertEqual(self.calls[-1]["session"], "card-session")
+        self.assertIsNone(self.calls[-1]["task_kind"])
 
     def test_final_turn_presents_final_choices_after_timeout(self):
         job = self.decision_job(kind="final")
         job["decision"]["state"] = "timeout"
         dev_jobs.save_job(job)
-        self.chat_with()
+        self.replies = [("card", "Open findings remain.\nDECISION: more1", "ok")]
         job_failures.tick(self.bridge, self.now)
         self.work_once()
         (call,) = self.calls
         for want in ("final decision", "**more3**", "**more1**", "**release**", "already released by timeout: yes"):
             self.assertIn(want, call["text"])
         self.assertNotIn("**accept**", call["text"])
+        self.assertEqual(self.tg.sent[0]["buttons"], [("+3 Rounds", f"jobdecision:{JOB}:more3"),
+                                                     ("⭐ +1 Round", f"jobdecision:{JOB}:more1"),
+                                                     ("Release", f"jobdecision:{JOB}:release")])
 
-    def test_final_fallback_lists_only_final_choices(self):
-        job = self.decision_job(kind="final")
-        run = job_failures.Run(job, chat=OWNER, decide=True)
-        with mock.patch.object(job_failures.chat_delivery, "send") as send:
-            run.not_run(None, OWNER, "Job needs a decision", "Usage limit reached")
-        message = send.call_args.args[2]
-        self.assertIn("more3, more1 or release", message)
-        self.assertNotIn("continue, accept or stop", message)
+    def test_owner_tap_queues_one_round_and_second_tap_marks_card_stale(self):
+        support.add_wake_bot_src()
+        import handler
+
+        job = self.decision_job(kind="final", pr_number=7, github_repo="o/r", review_commit=CHECKED_HEAD,
+                                decision_findings=[{"file": "host/x.py", "line": 9, "issue": "loop ends early"}],
+                                trace_id="t_0123456789abcdef")
+        self.assertIsNone(dev_job_decision.attest(job))
+        self.replies = [("card", "Open findings remain.\nDECISION: more1", "ok")]
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        (card,) = self.tg.sent
+        label, data = card["buttons"][1]
+        cq = {"id": "tap", "from": {"id": int(OWNER)}, "data": data, "message": {
+            "message_id": card["ids"][0], "chat": {"id": int(OWNER), "type": "private"},
+            "text": card["text"], "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data}]]},
+        }}
+        self.bridge.sqs = support.SQSDeletes()
+
+        def tap(number, callback=cq):
+            with mock.patch.object(handler, "send_to_bridge") as send, \
+                    mock.patch.object(handler, "answer_callback"), mock.patch.object(handler, "wake_for_bridge"), \
+                    mock.patch.object(handler, "ALLOWED_USER_IDS", {OWNER, "99"}), \
+                    mock.patch.object(handler, "CHAT_QUEUE_URL", "q"), \
+                    mock.patch.object(handler, "allowed_user_ids", return_value=[OWNER, "99"]):
+                handler.handle_callback_query(callback, {})
+            commands = [call.args[0] for call in send.call_args_list if call.args[0].get("command") == "decide_job"]
+            if not commands:
+                return None
+            (body,) = commands
+            with mock.patch("chat.bridge_controls.threading.Thread") as thread:
+                thread.side_effect = lambda *, target, daemon: mock.Mock(start=target)
+                self.bridge.dispatch({"MessageId": str(number), "ReceiptHandle": str(number), "Body": json.dumps(body)})
+            return body["trace_id"]
+
+        with mock.patch.object(dev_job_gates, "pr_status", return_value="closed"):
+            closed_trace = tap("closed")
+        self.assertTrue(closed_trace)
+        self.assertIn("⚠️ Card out of date: job abcdef's PR is closed", self.tg.edits[-1][2])
+        self.assertFalse(dev_job_decision.decision_path(JOB).exists())
+
+        trace_id = tap(1)
+        self.assertTrue(trace_id)
+        event = next(e for e in support.LAMBDA_ACTIVITY if e["details"].get("trace_id") == trace_id
+                     and e["action"] == "decide")
+        self.assertEqual((event["actor"], event["outcome"], event["details"]["choice"]), ("owner", "started", "more1"))
+        tap_event = support.agent_actions("bridge.decide_job")[-1]
+        self.assertEqual((tap_event["trace_id"], tap_event["outcome"]), (trace_id, "ok"))
+        edit_event = support.agent_actions("bridge.job_decision_card_edit")[-1]
+        self.assertEqual((edit_event["trace_id"], edit_event["outcome"]), (trace_id, "ok"))
+        chat_id, mid, text = self.tg.edits[-1]
+        self.assertEqual((str(chat_id), mid), (OWNER, card["ids"][0]))
+        self.assertRegex(text.splitlines()[-1], r"✅ \+1 Round \(\d{2}:\d{2}\)")
+        decided, _ = dev_job_decision.apply_submission(JOB)
+        child = dev_jobs.load_job(decided["decision"]["continuation_id"])
+        self.assertEqual((child["status"], child["max_rounds"], child["continuation_of"]), ("queued", 1, JOB))
+        self.assertEqual(len(self.calls), 1, "the tap never runs another agent turn")
+
+        trace_id = tap(2)
+        self.assertIn("⚠️ Card out of date: decide on the newer job", self.tg.edits[-1][2])
+        tap_event = support.agent_actions("bridge.decide_job")[-1]
+        self.assertEqual((tap_event["trace_id"], tap_event["outcome"]), (trace_id, "refused"))
+        self.assertEqual(len(dev_jobs.list_jobs()), 2)
+
+        self.assertIsNone(tap(3, dict(cq, **{"from": {"id": 99}})))
+        wrong = dict(cq["message"], reply_markup={"inline_keyboard": [[{"text": "Release", "callback_data": data}]]})
+        self.assertIsNone(tap(4, dict(cq, message=wrong)))
+
+    def test_exhausted_decision_route_sends_the_plain_digest(self):
+        self.decision_job(kind="final")
+        self.replies = [(None, "API error containing private details", "error"), ("empty", "", "ok")]
+        self.enterContext(mock.patch.object(turn_core, "chat_agents", return_value=["claude", "deepseek"]))
+        self.enterContext(mock.patch.object(turn_core.accounts, "logged_in", return_value=True))
+        self.enterContext(mock.patch.object(route_dispatch.job_routes, "load", return_value={"rules": {}}))
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        self.assertEqual([call["agent"] for call in self.calls], ["deepseek", "claude"])
+        (sent,) = self.tg.sent
+        self.assertFalse(sent["markdown"])
+        for want in ("Fix the loop", "https://github.com/o/r/pull/7", "loop ends early",
+                     "No recommendation: agent unavailable"):
+            self.assertIn(want, sent["text"])
+        self.assertNotIn("private details", sent["text"])
+        self.assertEqual([label for label, _ in sent["buttons"]], ["+3 Rounds", "+1 Round", "Release"])
+        self.assertTrue(support.agent_actions("route.exhausted"))
+        self.assertTrue(support.agent_actions("bridge.job_decision_card")[-1]["meta"]["fallback"])
+
+    def test_missing_or_wrong_kind_recommendations_leave_buttons_unmarked(self):
+        for reply in ("Open findings remain.", "Open findings remain.\nDECISION: more1",
+                      "Open findings remain.\n**DECISION: continue**"):
+            text, recommended = job_failures.card_reply(reply, "early")
+            self.assertEqual(text, "Open findings remain.")
+            self.assertIsNone(recommended)
 
     def test_not_run_once_the_job_stopped_waiting(self):
         self.decision_job()

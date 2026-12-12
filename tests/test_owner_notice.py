@@ -31,6 +31,21 @@ class OwnerNoticeTest(unittest.TestCase):
                     self.channel.send_text(owner_notice.Origin(address), "Update")
             self.client.call.assert_not_called()
 
+    def test_command_card_keeps_buttons_and_title_together_and_removes_buttons_on_edit(self):
+        title = "🛠 Job abc123 needs a decision"
+        text = f"**{title}**\n\n" + "< & " * 1250
+        button = owner_notice.CommandButton("+1 Round", "decide_job", "abc123:more1")
+        sent = self.channel.send_text(owner_notice.Private(42), text, buttons=[button], markdown=True)
+        self.assertEqual(self.client.call.call_count, 1)
+        params = self.client.call.call_args.kwargs
+        self.assertIn(title, params["text"].splitlines()[0])
+        self.assertEqual(params["reply_markup"], {"inline_keyboard": [
+            [{"text": "+1 Round", "callback_data": "jobdecision:abc123:more1"}]]})
+
+        self.assertTrue(self.channel.edit_notice(sent.messages[0], title + "\n\n✅ +1 Round (09:30)"))
+        self.assertEqual(self.client.call.call_args.args, ("editMessageText",))
+        self.assertEqual(self.client.call.call_args.kwargs["reply_markup"], {"inline_keyboard": []})
+
     @staticmethod
     def group(chat, title):
         return {"ok": True, "result": {"id": chat, "title": title, "type": "supergroup"}}

@@ -299,11 +299,11 @@ def new_rule(agent, account, dest=None):
 
 
 def status_lines(state):
-    chain, rules = state.get("chain"), state["rules"]
+    chain = state.get("chain")
     registry = routing_registry()
     out = [f"Global chain: {routes.chain_text(chain, registry)}"]
     for kind in routes.KINDS:
-        rule = rules.get(kind)
+        rule = routes.effective_rule(state, kind)
         mode = (rule or {}).get("mode", "down")
         out.append(f"{routes.LABELS[kind]}: {routes.rule_text(rule, registry)} · Fallback: {mode}")
     out.append(f"Telegram chats: current profile · Fallback: {routes.chat_fallback_text(state)}")
@@ -332,7 +332,7 @@ def apply_change(op, kind, agent, account, at, by, via, mode=""):
     else:
         for k in (routes.RULE_KINDS if kind == "all" else (kind,)):
             state["rules"].pop(k, None)
-        target = "default"
+        target = routes.rule_text(routes.effective_rule(state, kind))
     state["changed"] = max(state["changed"], int(at))
     save_rules(state)
     metadata = ({"chain": state.get("chain")} if kind == destinations.CHAIN
@@ -682,7 +682,7 @@ def render_preview(meta, h):
             new = (meta.get("profile_route_label") or meta.get("route_label")
                    or routes.rule_text(new_rule(meta["agent"], meta["account"])))
         else:
-            new = "default"
+            new = routes.rule_text(routes.effective_rule({"rules": {}}, meta["kind"]))
     if "mode" in meta and meta["kind"] != destinations.CHAT:
         default = "default (down if ranked, top if off-list)" if meta["v"] < 3 else "down"
         extra.append(f"Fallback: {meta['mode'] or default}")
@@ -722,7 +722,7 @@ def propose(op, kind, agent, account, now, profile_args=(), mode="", owner_reque
             change = profile_change(op, profile_args, model, review_model)
         else:
             state = load_rules()
-            current = state["rules"].get(kind)
+            current = routes.effective_rule(state, kind)
             was = (current or {}).get("mode", "down") if kind == destinations.CHAT else routes.rule_text(current, routing_registry())
             if dest:
                 agent, account = dest.ref.id, ""

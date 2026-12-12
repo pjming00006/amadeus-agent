@@ -147,7 +147,7 @@ def plan(kind, default_agent, *, pin=None, state=None, root=None, registry=None)
         raise ValueError(f"unknown routing kind {kind!r}")
     state = load() if state is None else state
     root = root or RA_ROOT
-    rule = state["rules"].get(kind) if kind in KINDS else None
+    rule = routes.effective_rule(state, kind)
     mode = (rule or {}).get("mode", "down")
     chain = state.get("chain")
     if not chain:
@@ -320,7 +320,7 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
         sel = candidates[0]
         why = problem(sel, agents, check_login, root)
         rank = f" · rank {chain.index(sel.candidate.id) + 1}" if chain and sel.candidate.id in chain else ""
-        mode = (state["rules"].get(kind) or {}).get("mode", "down")
+        mode = sel.mode
         sandbox = agent_profiles.sandbox_label(sel.agent, sel.destination.sandbox, settings) if sel.destination else ""
         out.append(f"{LABELS[kind]}: {sel.label()}{rank}{sandbox} · Fallback: {mode} · " +
                    (f"⚠️ {why}" if why else "ready"))

@@ -10,6 +10,8 @@ import hashlib
 import json
 import time
 
+import host_config
+
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_git import JobError
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, add_followups, blocking_findings, finding_location
@@ -158,6 +160,48 @@ def choice_problem(job, jobs, choice):
     if gates.pr_status(gates.load(), gates.pr_key(job)) in ("merged", "closed"):
         return "pr_closed", f"job {job['id']}'s PR is closed"
     return None
+
+
+def submit(job_id, choice, *, trace_id=None):
+    """Sign and queue the owner's choice. Return (outcome, reason, message)."""
+    dj = _dj()
+    job = None
+
+    def result(outcome, reason, message=None):
+        dj.job_action(job or {"id": job_id}, "decide", outcome, reason, choice=choice)
+        return outcome, reason, message
+
+    if not dj.ID_RE.fullmatch(job_id):
+        return result("refused", "invalid_id", "not a job ID")
+
+    def check():
+        nonlocal job
+        try:
+            job = dj.load_job(job_id)
+        except FileNotFoundError:
+            return "not_found", "no such job"
+        if problem := choice_problem(job, dj.list_jobs(), choice):
+            return problem
+        if decision_path(job_id).exists():
+            return "already_submitted", f"a decision for job {job_id} is already pending"
+        return None
+
+    if problem := check():
+        return result("refused", *problem)
+    stamp, problem, refused = turn_record.sign("decision", {"job": job_id, "choice": choice},
+                                               trace_id=trace_id or tracing.valid_trace_id(job.get("trace_id")))
+    if problem:
+        return result("refused" if refused else "error", "root_refused" if refused else "root_unavailable",
+                      f"the decision wasn't recorded: root didn't sign it ({problem})")
+    try:
+        with job_claim_lock():
+            if problem := check():  # the worker may have taken a decision while root was signing
+                return result("refused", *problem)
+            host_config.write_json(decision_path(job_id), stamp)
+    except OSError:
+        result("error", "write_failed")
+        raise
+    return result("ok", None)
 
 
 def finding_line(f):

@@ -213,7 +213,7 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
-                            also a finished job's decision turn (report_decision, same routing, no Retry)
+                            also a finished job's decision card (report_decision, fresh decision route and choice buttons)
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND)
