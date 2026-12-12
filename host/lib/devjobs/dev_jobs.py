@@ -695,17 +695,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             pr_details = runner.verify_pr("final") if published_approval else None
             followups = runner.publish_followups(pr_details)
             if verdict == NEEDS_DECISION:
-                rnd = job["round"]
-                kind = decisions.decision_kind(job, rnd, dev_job_cards.review_rounds(job))
-                history = job["review_history"]
-                data = {"state": "waiting", "kind": kind, "round": rnd, "since": now_iso(),
-                        "findings": history[-1]["findings"], "history": history}
-                found = blocking_findings(result)
-                point = dict(job, decision=data, decision_findings=found, github_repo=runner.gh_repo(),
-                             followups=followups)
-                if problem := decisions.attest(point):
-                    job_action(job, "decision", "error", "attestation_failed", kind=kind, round=rnd)
-                    raise JobError(f"Could not record the review point ({problem}).")
+                decision_point = decisions.prepare_decision(runner, result, followups)
     except NeedsAttention as e:
         runner.finish_needs_attention(e)
     except Cancelled:
@@ -757,15 +747,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             # Free the branch before publishing the decision, so its continuation can check it out.
             remove_checkouts(job, runner.note)
             cleaned = True
-            job.pop("review_history")
-            finish_job(job, "done", "ok", NEEDS_DECISION, verdict=verdict, followups=followups,
-                       decision=data, decision_findings=found, github_repo=point["github_repo"])
-            job_action(job, "decision", "ok", "waiting", kind=kind, round=rnd, findings=len(found))
-            job_failures.report_decision(job, runner.note)
-            runner.tell("waiting for decision", ("Findings", len(found)), ("Link", target),
-                        ("Choices", decisions.choice_text(kind)),
-                        f"Files are released after {decisions.DECISION_TIMEOUT // 3600} h. You can still decide later.",
-                        emoji="⚠️", terminal=True)
+            decisions.finish_decision(runner, decision_point, target)
             return
         finish_job(job, "done", "ok", verdict=verdict, followups=followups)
         followups_detail = dev_job_cards.followups_line(job)

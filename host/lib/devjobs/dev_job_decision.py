@@ -11,8 +11,9 @@ import json
 import time
 
 from devjobs import dev_job_leases as leases
+from devjobs.dev_job_git import JobError
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, add_followups, blocking_findings, finding_location
-from devjobs.job_queue import job_action, job_claim_lock
+from devjobs.job_queue import finish_job, job_action, job_claim_lock
 from tracing import tracing, turn_record
 
 DECISION_TIMEOUT = 4 * 3600
@@ -68,6 +69,42 @@ def decision_kind(job, rnd, rounds):
     if rnd == 2 and not job.get("continues"):
         return "early"
     return None
+
+
+def prepare_decision(runner, result, followups):
+    """Attest the review point before the runner removes its worktrees."""
+    from devjobs.dev_job_cards import review_rounds
+
+    job = runner.job
+    rnd = job["round"]
+    kind = decision_kind(job, rnd, review_rounds(job))
+    history = job["review_history"]
+    data = {"state": "waiting", "kind": kind, "round": rnd, "since": _dj().now_iso(),
+            "findings": history[-1]["findings"], "history": history}
+    point = dict(job, decision=data, decision_findings=blocking_findings(result), github_repo=runner.gh_repo(),
+                 followups=followups)
+    if problem := attest(point):
+        job_action(job, "decision", "error", "attestation_failed", kind=kind, round=rnd)
+        raise JobError(f"Could not record the review point ({problem}).")
+    return point
+
+
+def finish_decision(runner, point, target):
+    """Publish the waiting decision after the runner frees the branch."""
+    from devjobs import job_failures
+
+    job = runner.job
+    data = point["decision"]
+    found = point["decision_findings"]
+    job.pop("review_history")
+    finish_job(job, "done", "ok", NEEDS_DECISION, verdict=NEEDS_DECISION, followups=point["followups"],
+               decision=data, decision_findings=found, github_repo=point["github_repo"])
+    job_action(job, "decision", "ok", "waiting", kind=data["kind"], round=data["round"], findings=len(found))
+    job_failures.report_decision(job, runner.note)
+    runner.tell("waiting for decision", ("Findings", len(found)), ("Link", target),
+                ("Choices", choice_text(data["kind"])),
+                f"Files are released after {DECISION_TIMEOUT // 3600} h. You can still decide later.",
+                emoji="⚠️", terminal=True)
 
 
 def pending(job):
