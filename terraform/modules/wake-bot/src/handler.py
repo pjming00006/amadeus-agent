@@ -2,7 +2,7 @@
 
 Three entry points on one Lambda Function URL:
   POST /telegram   Telegram webhook: telegram_bot.py (the Telegram adapter: the Bot API client, the webhook
-                   secret header, ALLOWED_UPDATES; this module has no Telegram code). The user is checked
+                   secret header, update parsing, ALLOWED_UPDATES; none of that is here). The user is checked
                    against an allowlist of Telegram user IDs. Every slash command is in the
                    COMMANDS table (answered here, or queued for the chat bridge on
                    the host, host/lib/chat/telegram_bridge.py); unknown ones are answered
@@ -288,8 +288,20 @@ def handle_tap(tap):
         return result
     finally:
         if not activity.RECORDED:
-            activity.record(source, "tap", "noop", actor=who(tap.actor),
-                            subject="button tap (no detail recorded)", details={"prefix": tap.kind[:32]})
+            record_plain_tap(source, tap.kind, tap.actor)
+
+
+def record_plain_tap(source, kind, actor):
+    activity.record(source, "tap", "noop", actor=who(actor),
+                    subject="button tap (no detail recorded)", details={"prefix": kind[:32]})
+
+
+def unreadable_tap(kind, actor):
+    """A tap whose adapter couldn't build the cards.Tap (it raises next): the plain "tap" event handle_tap would have
+    recorded, under the source its kind routes to."""
+    _, source = CALLBACKS.get(kind, CALLBACKS["task"])
+    activity.begin()
+    record_plain_tap(source, kind, actor)
 
 
 def queue_group_event(kind, body, **details):
