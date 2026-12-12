@@ -125,7 +125,7 @@ def imports(source, module):
 # size(); notices and buttons come from notice_format).
 NEUTRAL_BRIDGE = {"chat_bridge.py", "turn_core.py"}
 TELEGRAM_SHARED = {"telegram_format"}
-# The chat id rule: only the chat_kind port imports it (and Telegram's own modules); everything else asks the port.
+# The chat id rule: only the chat_kind port imports it; everything else, Telegram's own modules too, asks the port.
 CHAT_ID_RULE_MODULE = "telegram_chat_ids"
 CHAT_ID_PORT = "chat/chat_kind.py"
 # The two pinned cards build neutral text (Markdown, notice()) and send it through the notice port
@@ -250,8 +250,6 @@ class RepoTidyTest(unittest.TestCase):
                                                     and "python" in p.read_text(errors="replace").split("\n", 1)[0])
         importers = []
         for path in files:
-            if path.name.startswith("telegram_"):
-                continue
             if CHAT_ID_RULE_MODULE in imported_modules(path.read_text()):
                 importers.append(str(path.relative_to(ROOT)))
         self.assertEqual(importers, ["host/lib/" + CHAT_ID_PORT])
