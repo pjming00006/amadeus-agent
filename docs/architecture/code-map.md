@@ -87,6 +87,7 @@ wake-bot/src/cards.py           Send port for owner cards, command replies and n
 wake-bot/src/telegram_cards.py  Telegram adapter for the send port: buttons, taps, replies, long-answer split, group check, moved notice
 wake-bot/src/bridge_taps.py     The bridge's own buttons (chat, joblease, jobdecision, gcard, todo) on the neutral tap: checks, queue, wake
 wake-bot/src/chats.py           Task destinations: platform + opaque chat id, their stored form and the chat-lookup port
+                                (adapter picked by platform; none for a platform without one)
 wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, a replaced group's new id
 wake-bot/src/inbound.py         Incoming chat events: message, reaction, bot membership, group with a new id
 wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, command or chat, what is queued, recorded, refused
@@ -278,8 +279,9 @@ host/lib/mcp_host/mcp_registry.py    loads + validates the registry; mcp_runtime
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
 host/lib/mcp_host/mcp_runtime.py    installs, runs and probes local MCP servers
 host/lib/mcp_host/mcp_sync.py       registers shared MCP servers in provider accounts
-host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
-                            except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel)
+host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until the owner's Confirm;
+                            except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel);
+                            every request carries the turn's chat platform (RA_PLATFORM, default telegram)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/activity           on the host, no sudo: the owner's activity log, read-only (every approval, tap and
                             Telegram command, deploy results): this host's root-written half + the Lambda's
@@ -341,7 +343,8 @@ host/lib/devjobs/job_queue.py       queues signed jobs and serializes claims and
 host/lib/devjobs/pr_sync.py         manages sync cards for open PRs with merge conflicts
 host/lib/devjobs/pr_validate.py     runs and reports pre-merge checks for open PRs
 host/lib/devjobs/ci_results.py      records GitHub validate attempts (main pushes and manual runs) and host pre-merge checks
-host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
+host/bin/tg-send            agent sends a file to the owner's chat through RA_PLATFORM's notice adapter (Telegram today;
+                            no sudo; refuses scripts, secrets, >50 MB, a platform with no adapter)
 host/bin/site-ladder        agent's web-ladder memory: get/record/list/forget per site (no sudo; action events, metadata)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned

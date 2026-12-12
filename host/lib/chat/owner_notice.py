@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from threading import Event
 from typing import TYPE_CHECKING, Protocol
 
-from chat import configured_notice_adapter
+from chat import DEFAULT_PLATFORM, configured_notice_adapter
 from chat.text_turn import Destination, MessageRef
 
 if TYPE_CHECKING:
@@ -139,6 +139,10 @@ def worker_channel() -> tuple[NoticeChannel | None, str | None]:
     return configured_notice_adapter().worker_channel()
 
 
-def send_file(destination: DirectTarget, name: str, data: bytes, *, caption=None, meta=None) -> str:
-    """Send file bytes already cleared by the caller's file policy."""
-    return configured_notice_adapter().send_configured_file(destination, name, data, caption=caption, meta=meta)
+def send_file(destination: DirectTarget, name: str, data: bytes, *, caption=None, meta=None,
+              platform=DEFAULT_PLATFORM) -> str:
+    """Send file bytes already cleared by the caller's file policy, through that chat platform's adapter."""
+    adapter = configured_notice_adapter(platform)
+    if adapter is None:  # never another platform's chat instead
+        raise DeliveryError(f"no notice adapter for chat platform {platform!r}")
+    return adapter.send_configured_file(destination, name, data, caption=caption, meta=meta)

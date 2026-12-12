@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""agent-tasks: let the agent schedule, list and cancel tasks for the Telegram user.
+"""agent-tasks: let the agent schedule, list and cancel tasks for the owner, in the owner's chats.
 
 Any agent with a shell tool can run it (see host/lib/prompts/host-tools/tasks.md, which the
 agent reads before it uses this; the chat bridge's instructions point there). It asks the wake-bot Lambda to do the work;
-new tasks are created disabled and only start after the user taps Confirm in
-Telegram. The exception is `followup`: a bounded one-time check-back (15 min..7 days
+new tasks are created disabled and only start after the owner taps Confirm in
+the chat. The exception is `followup`: a bounded one-time check-back (15 min..7 days
 ahead, 5 waiting, 10/day, owner's private chat only) that is active at once; the owner
 gets an FYI with a Cancel button.
 
@@ -59,7 +59,10 @@ Use --profile NAME_OR_ID to pin a task or follow-up. Otherwise it uses the routi
 Use edit --clear-profile to clear a pin.
 
 Prints JSON. Chat and user come from RA_CHAT_ID / RA_USER_ID (set by the bridge),
-falling back to the first allowlisted Telegram user.
+falling back to the first allowlisted owner (telegram_user_ids). The chat's platform is RA_PLATFORM (set by the
+bridge with RA_CHAT_ID; none: telegram): every request to the Lambda carries it as "platform", and the Lambda
+reads chat_id / from_chat_id / known in that platform (chats.parse). For create, followup, move and edit it is
+part of what root signs, so it can't be changed afterwards either. --chat only targets a chat on the same platform.
 """
 
 import argparse
@@ -72,7 +75,7 @@ import sys
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import named_profiles
-from chat import chat_kind, chat_titles, task_execution  # noqa: E402
+from chat import DEFAULT_PLATFORM, chat_kind, chat_titles, task_execution  # noqa: E402
 import host_config  # noqa: E402
 import task_preferences  # noqa: E402
 from tracing import tracing  # noqa: E402
@@ -87,14 +90,30 @@ NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more 
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
 NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks. Suggest it to the owner instead."
 SIGNED = ("create", "followup", "move", "edit")  # ra_common.signed.SIGNED_ACTIONS
-NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
-           "so it only works in a Telegram turn.")
+NO_CHAT = ("No current chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
+           "so it only works in a chat turn.")
 TASK_SANDBOXED = ("`agent-tasks` ran inside the agent sandbox because it did not match the one-plain-command rule. "
                   "Rerun it as one plain command without quote concatenation. Use --prompt-file for long text.")
 
 
+def turn_platform():
+    """The platform of this turn's chat: RA_PLATFORM with RA_CHAT_ID (the bridge sets both), else the default (the
+    fallback chat, the first allowlisted owner, is a Telegram chat)."""
+    return (os.environ.get("RA_PLATFORM") if os.environ.get("RA_CHAT_ID") else None) or DEFAULT_PLATFORM
+
+
+def chat_platform(chat):
+    """A chat from the Lambda's chat list -> its platform (an older Lambda lists none: telegram)."""
+    return str(chat.get("platform") or DEFAULT_PLATFORM)
+
+
+def platform_known(platform):
+    """known_chats() for a request in this platform: the host's chat state is Telegram's, so none for another."""
+    return known_chats() if platform == "telegram" else []
+
+
 def known_chats(state_file=None):
-    """Group ids this host has seen: the bridge's chat state and chat_titles' cache (a hint for the Lambda). A
+    """Telegram group ids this host has seen: the bridge's chat state and chat_titles' cache (a hint for the Lambda). A
     migrated group's new id comes along with its old one (the Lambda folds them, tasks.chats_request)."""
     state_file = state_file or pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
     try:
@@ -179,12 +198,13 @@ def learn_migrations(chats, migrated=None):
     return out
 
 
-def resolve_target(value, cfg, user_id):
+def resolve_target(value, cfg, user_id, platform=DEFAULT_PLATFORM):
     """--chat VALUE -> (chat dict with chat_id + label, None) or (None, problem), from the Lambda's chat list
-    (the same one `agent-tasks chats` prints)."""
+    (the same one `agent-tasks chats` prints) for this platform. A chat on another platform is refused: the
+    request has one platform, for chat_id and from_chat_id alike."""
     lam = host_config.aws_client("lambda")
-    r = lam.invoke(FunctionName=cfg["function_name"],
-                   Payload=json.dumps({"task_request": {"action": "chats", "known": known_chats()}}).encode())
+    req = {"action": "chats", "known": platform_known(platform), "platform": platform}
+    r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
     if not (isinstance(out, dict) and out.get("ok") and isinstance(out.get("chats"), list)):
         why = out.get("error") if isinstance(out, dict) else None
@@ -192,6 +212,9 @@ def resolve_target(value, cfg, user_id):
     chat, problem = match_chat(value, learn_migrations(out["chats"]), user_id, chat_titles.migrations())
     if problem:
         return None, problem + " Nothing created."
+    if chat_platform(chat) != platform:
+        return None, (f"{chat_line(chat)} is a {chat_platform(chat)} chat and this turn's chat is on {platform}: "
+                      "--chat only names a chat on the same platform. Nothing created.")
     return dict(chat, chat_id=str(chat["chat_id"]), label=chat.get("label") or str(chat["chat_id"])), None
 
 
@@ -264,7 +287,7 @@ def main():
     host_config.env_file_defaults()
     p = argparse.ArgumentParser(prog="agent-tasks", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="action", required=True)
-    c = sub.add_parser("create", help="schedule a task (the user confirms in Telegram)")
+    c = sub.add_parser("create", help="schedule a task (the owner confirms in the chat)")
     preference_arguments(c)
     edit = sub.add_parser("edit", help="change the profile or execution settings for a task (owner confirms)")
     edit.add_argument("id")
@@ -342,8 +365,9 @@ def main():
     users = host_config.chat_users(cfg)
     chat_id = os.environ.get("RA_CHAT_ID") or (users[0] if users else None)
     user_id = os.environ.get("RA_USER_ID") or (users[0] if users else "")
+    platform = turn_platform()
 
-    req = {"action": a.action}
+    req = {"action": a.action, "platform": platform}  # the platform of every chat id in the request
     profile = getattr(a, "profile", None)
     selected_profile = None
     if profile is not None:
@@ -371,10 +395,10 @@ def main():
             req["preferences"] = preferences
     if a.action == "create":
         if not chat_id:
-            sys.exit("no Telegram chat to confirm in (telegram_user_ids is empty)")
+            sys.exit("no chat to confirm in (no owner configured: telegram_user_ids is empty)")
         target = None
         if a.chat is not None:
-            target, problem = resolve_target(a.chat, cfg, user_id)
+            target, problem = resolve_target(a.chat, cfg, user_id, platform)
             if problem:
                 return refuse(a.action, problem, "unknown_chat")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
@@ -386,7 +410,7 @@ def main():
             req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
     elif a.action == "followup":
         if not chat_id:
-            sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
+            sys.exit("no chat to tell (no owner configured: telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
                    **{"in": a.in_})
     elif a.action == "edit":
@@ -399,7 +423,7 @@ def main():
             return refuse(a.action, NO_CHAT, "no_chat")
         req.update(id=a.id, chat_id=here, user_id=user_id)
     elif a.action == "chats":
-        req["known"] = known_chats()
+        req["known"] = platform_known(platform)
     if a.action in SIGNED and os.environ.get("RA_CONV_ID"):
         req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
 
@@ -430,7 +454,8 @@ def main():
     if a.action == "chats" and isinstance(out, dict):
         out["chats"] = learn_migrations(out.get("chats") or [])
         for c in out.get("chats") or []:
-            if isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or ""):
+            if (isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or "")
+                    and chat_platform(c) == platform):
                 c["current"] = True
     trace(a.action, out, to_chat=req.get("chat_id") if req.get("from_chat_id") else None, kind=req.get("kind"))
     print(json.dumps(out, indent=1))

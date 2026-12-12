@@ -78,7 +78,7 @@ sys.modules.setdefault("ra_common.sandbox_net", _sandbox_net)
 ra_common.sandbox_net = _sandbox_net
 
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
-             "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND", "RA_AGENT"):
+             "RA_CHAT_ID", "RA_PLATFORM", "RA_CONV_ID", "RA_TASK_KIND", "RA_AGENT"):
     os.environ.pop(_var, None)
 
 # Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/devjobs/dev_jobs.py
