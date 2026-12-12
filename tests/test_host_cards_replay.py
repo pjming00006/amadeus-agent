@@ -19,6 +19,7 @@ trace actions and the saved card state, not only the Bot API calls.
 """
 
 import contextlib
+import dataclasses
 import json
 import os
 import pathlib
@@ -266,6 +267,7 @@ def record():
 
 MOVED = {"ok": False, "error_code": 400, "description": "Bad Request: group chat was upgraded to a supergroup chat",
          "parameters": {"migrate_to_chat_id": SECOND}}
+NO_RIGHTS = {"ok": False, "error_code": 400, "description": "Bad Request: not enough rights to send text messages"}
 
 
 @contextlib.contextmanager
@@ -323,8 +325,9 @@ def overview_more(saved_state=None):
 
 
 def card_state(cards):
-    return {key: {k: st.get(k) for k in ("mid", "pinned", "sending", "moved")}
-            for key, st in sorted(cards.cards.items())}
+    """The card state as saved in group-cards.json (not only in memory)."""
+    saved = json.loads(cards.path.read_text()) if cards.path.exists() else {}
+    return {key: {k: st.get(k) for k in ("mid", "pinned", "sending", "moved")} for key, st in sorted(saved.items())}
 
 
 def card_more():
@@ -361,6 +364,18 @@ def card_more():
             cards.due.clear()
             cards.work()
         cases["group card send refused: the group moved"] = {
+            "refused": refused, "after": {**taken(client, actions), "state": card_state(cards)}}
+
+    with card_world() as (client, bridge, cards, dispatch, event, serial), traced() as actions:
+        bridge.state[str(FIRST)] = dict(conversation)
+        client.refuse = {"sendMessage": NO_RIGHTS}
+        event("membership", present=True)
+        refused = {**taken(client, actions), "state": card_state(cards)}
+        client.refuse = {}
+        cards.checked.clear()
+        cards.due.clear()
+        cards.work()
+        cases["group card send refused for good: sent again"] = {
             "refused": refused, "after": {**taken(client, actions), "state": card_state(cards)}}
     return cases
 
@@ -445,8 +460,25 @@ class MoreSameAsBeforeTest(unittest.TestCase):
         for name in ("group card edit refused: the group moved", "group card send refused: the group moved"):
             case = cases[name]
             self.assertEqual(case["refused"]["state"][str(FIRST)]["moved"], str(SECOND), name)
-            self.assertFalse(case["refused"]["state"][str(FIRST)]["sending"], name)
             self.assertTrue(any(p.get("chat_id") == SECOND for _, p in case["after"]["requests"]), name)
+        again = cases["group card send refused for good: sent again"]
+        self.assertEqual(methods(again["refused"])[-1], "sendMessage")
+        self.assertIs(again["refused"]["state"][str(FIRST)]["sending"], False, "a definite refusal is saved as such")
+        self.assertIn(["sendMessage", FIRST], [[m, p.get("chat_id")] for m, p in again["after"]["requests"]])
+
+    def test_a_lost_definite_refusal_would_show(self):
+        """If the port dropped definitively_refused, the saved send would stay unconfirmed and nothing be sent."""
+        fixture = json.loads(MORE_PATH.read_text())
+        saved = fixture["cases"]["overview first safety refresh on saved state"]["saved_state"]
+        real = TelegramNotices.send_card
+
+        def lossy(self, *args, **kw):
+            return dataclasses.replace(real(self, *args, **kw), definitively_refused=False)
+
+        with mock.patch.object(TelegramNotices, "send_card", lossy):
+            now = json.loads(json.dumps(record_more(saved)))
+        name = "group card send refused for good: sent again"
+        self.assertNotEqual(now["cases"][name], fixture["cases"][name])
 
 
 if __name__ == "__main__":

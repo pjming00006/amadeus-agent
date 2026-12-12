@@ -167,9 +167,10 @@ on a made-up platform, and compares every Telegram request with a recording from
 
 The pinned overview (`overview.py`) and the group conversation cards (`group_cards.py`) build neutral text (the
 overview as Markdown: `**bold**` and `md_escape()`'d text; the group cards with `notice()`) and send and edit it with
-the notice port's `send_card` / `edit_card`: one unsplit, silent message and its exact result, for pinning. Only
-`telegram_notices.py` implements them (Telegram: `telegram_format.card_html`, `TelegramGroups`); pins and chat lookups
-still use `TelegramGroups`. The queue and the mail cards still assume Telegram. Slack keeps its own turn loop.
+the notice port's `send_card` / `edit_card`: one unsplit, silent message and its exact result, for pinning.
+`render_card` gives a card as the platform draws it; the overview uses it to recognise a body saved as HTML before
+the card became Markdown. Only `telegram_notices.py` implements them (Telegram: `telegram_format.card_html`,
+`TelegramGroups`); pins and chat lookups still use `TelegramGroups`. The queue and the mail cards still assume Telegram. Slack keeps its own turn loop.
 
 ## Wake-bot owner cards
 

@@ -487,6 +487,149 @@
      }
     }
    }
+  },
+  "group card send refused for good: sent again": {
+   "refused": {
+    "requests": [
+     [
+      "getMe",
+      {}
+     ],
+     [
+      "getChatMember",
+      {
+       "chat_id": -401,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -401,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.membership",
+      "ok",
+      "changed",
+      {}
+     ],
+     [
+      "bridge",
+      "group_card.refresh",
+      "error",
+      "send_failed",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": null,
+      "pinned": false,
+      "sending": false,
+      "moved": null
+     }
+    }
+   },
+   "after": {
+    "requests": [
+     [
+      "getChatMember",
+      {
+       "chat_id": -401,
+       "user_id": 123
+      }
+     ],
+     [
+      "sendMessage",
+      {
+       "chat_id": -401,
+       "text": "📌 Conversation card\nWaiting for the current conversation.",
+       "disable_web_page_preview": true,
+       "disable_notification": true,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 20
+        }
+       ]
+      }
+     ],
+     [
+      "pinChatMessage",
+      {
+       "chat_id": -401,
+       "message_id": 1001,
+       "disable_notification": true
+      }
+     ],
+     [
+      "editMessageText",
+      {
+       "message_id": 1001,
+       "entities": [
+        {
+         "type": "bold",
+         "offset": 0,
+         "length": 23
+        }
+       ],
+       "chat_id": -401,
+       "text": "💬 Current conversation\nConversation: \"Trip\"\nProfile: codex-main\nUsage: cached · Sun Dec 6 07:13 PST\n5-hour: 24% used, resets Sun Dec 6 09:13 PST (in about 2 h)",
+       "disable_web_page_preview": true,
+       "reply_markup": {
+        "inline_keyboard": [
+         [
+          {
+           "text": "Conversations",
+           "callback_data": "gcard:000000000004:conversations"
+          },
+          {
+           "text": "Usage",
+           "callback_data": "gcard:000000000004:usage"
+          },
+          {
+           "text": "To-dos",
+           "callback_data": "gcard:000000000004:todos"
+          }
+         ]
+        ]
+       }
+      }
+     ]
+    ],
+    "actions": [
+     [
+      "bridge",
+      "group_card.refresh",
+      "ok",
+      "updated",
+      {}
+     ]
+    ],
+    "state": {
+     "-401": {
+      "mid": 1001,
+      "pinned": true,
+      "sending": false,
+      "moved": null
+     }
+    }
+   }
   }
  }
 }
