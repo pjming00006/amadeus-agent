@@ -69,6 +69,11 @@ WAKE_BOT_SCHEDULE_RULES = {"schedule_store.py", "task_settings.py", "tasks.py"}
 SCHEDULER_NAMES = re.compile(r"ScheduleExpression|EndDate|CreationDate|LastModificationDate|ActionAfterCompletion|"
                              r"GroupName|ResourceNotFoundException|ValidationException|\b(?:ENABLED|DISABLED)\b|\bsched\b|"
                              r"\b(?:create|update|delete|get|list)_schedules?\b")
+# Group or private chat: neutral host code asks chat.chat_kind; only the Telegram adapters know its id rule (a group's
+# id starts with "-"). These files parse command-line flags, not chat ids.
+# A group check by hand: startswith("-"), or a regex that starts "-" then digits ("-[0-9]", "-\d"; not "-?[0-9]").
+CHAT_ID_RULE = re.compile(r"""\.startswith\(\s*['"]-['"]|['"]\^?-(\[0-9\]|\\\\?d)""")
+CHAT_ID_RULE_OK = {"mcp_host/mcp_registry.py", "tracing/tracing.py"}
 CLIENT_METHODS = {"send", "call", "edit", "edit_text", "edit_buttons", "upload", "download", "typing_while", "_message"}
 
 
@@ -116,10 +121,13 @@ def imports(source, module):
 
 
 # The neutral turn core and queue loop: a second chat platform reuses them. They import no Telegram adapter module;
-# the Telegram-named helper they still share with the Telegram code is listed in TELEGRAM_SHARED (chat_idle.py's
+# the Telegram-named helpers they still share with the Telegram code are listed in TELEGRAM_SHARED (chat_idle.py's
 # size(); notices and buttons come from notice_format).
 NEUTRAL_BRIDGE = {"chat_bridge.py", "turn_core.py"}
 TELEGRAM_SHARED = {"telegram_format"}
+# The chat id rule: only the chat_kind port imports it; everything else, Telegram's own modules too, asks the port.
+CHAT_ID_RULE_MODULE = "telegram_chat_ids"
+CHAT_ID_PORT = "chat/chat_kind.py"
 # The two pinned cards build neutral text (Markdown, notice()) and send it through the notice port
 # (owner_notice.NoticeChannel.send_card/edit_card); the Telegram adapter draws it.
 NEUTRAL_CARDS = {"overview.py", "group_cards.py"}
@@ -216,6 +224,35 @@ class RepoTidyTest(unittest.TestCase):
             with self.subTest(file=path.relative_to(LIB)):
                 self.assertFalse(imports(path.read_text(), "telegram_bridge") or "telegram_bridge" in set(
                     imported_modules(path.read_text())), "import the module that owns the name")
+
+    def test_group_checks_ask_the_chat_kind_port(self):
+        for path in sorted(LIB.rglob("*.py")):
+            name = path.relative_to(LIB).as_posix()
+            if path.name.startswith("telegram_") or name in CHAT_ID_RULE_OK:
+                continue
+            with self.subTest(file=name):
+                self.assertNotRegex(code_only(path.read_text()), CHAT_ID_RULE,
+                                    "ask chat.chat_kind whether a chat is a group or private")
+        for source in ('ok = str(chat).startswith("-")', "x.startswith( '-' )", 're.fullmatch(r"-[0-9]+", v)',
+                       r're.match(r"^-\d+$", v)'):
+            with self.subTest(source=source):
+                self.assertRegex(code_only(source), CHAT_ID_RULE)
+        for source in ('CHAT_ID = re.compile(r"-?[0-9]{1,20}")', 'x.lstrip("-")', 'f"{a}-{b}"'):
+            with self.subTest(source=source):
+                self.assertNotRegex(code_only(source), CHAT_ID_RULE)
+        for name in CHAT_ID_RULE_OK:
+            self.assertTrue((LIB / name).is_file(), f"remove {name} from CHAT_ID_RULE_OK")
+
+    def test_only_the_port_imports_the_chat_id_rule(self):
+        """Neutral code asks chat.chat_kind; importing telegram_chat_ids itself would skip the port."""
+        files = sorted(LIB.rglob("*.py")) + sorted(p for p in (ROOT / "host/bin").iterdir()
+                                                    if p.is_file() and p.read_text(errors="replace").startswith("#!")
+                                                    and "python" in p.read_text(errors="replace").split("\n", 1)[0])
+        importers = []
+        for path in files:
+            if CHAT_ID_RULE_MODULE in imported_modules(path.read_text()):
+                importers.append(str(path.relative_to(ROOT)))
+        self.assertEqual(importers, ["host/lib/" + CHAT_ID_PORT])
 
     def test_raw_client_names_are_found(self):
         for source in ("def handle(tg, msg): ...", "self.tg.send(1, 'x')", "from chat.telegram_api import Telegram as T",

@@ -65,7 +65,7 @@ from collections import deque
 from datetime import datetime, timezone
 
 import named_profiles
-from chat import chat_delivery, chat_elsewhere, chat_selection
+from chat import chat_delivery, chat_elsewhere, chat_kind, chat_selection
 from chat import chat_reactions, owner_notice
 from chat.notice_format import notice
 from chat import conversations
@@ -588,7 +588,7 @@ def queue_wake(bridge, st, where, key, now):
         return False
     asked = str(st["reqs"][key].get("chat") or "")
     fallback = (chat_delivery.Fallback(asked, "check_failed")
-                if asked.startswith("-") and chat_key == str(bridge.owner) else None)
+                if chat_kind.is_group(asked) and chat_key == str(bridge.owner) else None)
     st["wakes"] = recent + [[now, conv]]
     seen_activity = bridge.activity()  # outside the lock: runs provider.sh
     with bridge.cond:

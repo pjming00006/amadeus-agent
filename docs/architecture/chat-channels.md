@@ -267,6 +267,33 @@ and the chat lookups are the port `terraform/modules/wake-bot/src/chats.py`.
 - **Still Telegram only.** A task's queue message and the signed `agent-tasks` request carry a bare `chat_id`.
   A second platform would need `platform` there too, and an adapter chosen by it.
 
+## Group or private chat
+
+Whether a chat is a group, a private chat or neither is the platform's rule. Neutral code asks a port
+and never reads the id itself.
+
+- **Host port.** `host/lib/chat/chat_kind.py`. `is_group(chat_id)` is the loose check the bridge
+  always used (the id starts like a group's). `is_group_text(text)` is the same for callers that only
+  ever have text: like the str method it replaces, it raises on an int or `None` (`mail_turns.resume`,
+  `job_failures.can_use_origin`). `is_group_int(value)` is for a queued body's int id
+  (`group_cards.group_id`) and compares the sign, so an int of any size works. `is_private(chat_id)`.
+  `group_id(value)` is the well-formed group id as text, else `None`, for stored ids (`chat_titles`,
+  `dev_chat`, `agent-tasks chats`). `saved_group_id(text)` is the strict form for the saved mail chat
+  (`mail_turns.group`): `-` and ASCII digits only.
+- **Telegram rule.** `host/lib/chat/telegram_chat_ids.py`: a group's id starts with `-`, a private
+  chat's is all digits. `chat_kind` uses it today. Another platform's ids (Slack's `C0123`) are neither
+  a group nor private under it. Only `chat_kind` imports it; the neutral turn core loads it through
+  the port, which `tests/test_neutral_bridge.py` allows at run time only.
+- **Wake bot.** The adapters decide and hand the answer on: `telegram_inbound.py` sets the event's
+  `group`, `telegram_cards.py` sets a tap's `place`, `telegram_chats.py` answers for task destinations.
+  `handler.py`, `inbound_rules.py` and `bridge_taps.py` read those fields only.
+- **Still Telegram only.** `bridge_controls.chat_ref` and the turn worker turn a chat key back into
+  Telegram's int id (`lstrip("-")`). `ra-mail` is a root tool and can't import `host/lib`, so its
+  resume line keeps its own `-` check.
+- `tests/test_repo_tidy.py` keeps `startswith("-")` and regexes that start with `-` and digits out of
+  `host/lib` outside the `telegram_*` modules and two files that parse command-line flags, and checks
+  that only `chat_kind` imports the Telegram rule.
+
 ## Telegram feature inventory and Slack v1
 
 **Do** ships in the pilot. **Degrade** ships a smaller form. **Later** leaves the corresponding

@@ -16,7 +16,7 @@ import job_routes
 import idle_stop
 import usage_limits
 from chat import owner_notice
-from chat import chat_delivery, chat_selection, conversations, todos
+from chat import chat_delivery, chat_kind, chat_selection, conversations, todos
 from chat.notice_format import notice
 from tracing import tracing
 
@@ -31,7 +31,8 @@ OFF = notice("📌 Conversation card off")
 
 
 def group_id(value):
-    return type(value) is int and value < 0
+    """A queued body's group id: an int (as the platform adapter queues it) that is a group's."""
+    return chat_kind.is_group_int(value)
 
 
 def order(body):
