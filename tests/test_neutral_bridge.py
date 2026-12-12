@@ -33,7 +33,7 @@ class NoTelegram(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoTelegram())
 import support  # noqa: E402
-from chat import chat_bridge, chat_idle, owner_notice, telegram_files, turn_channel, turn_core  # noqa: E402
+from chat import chat_bridge, chat_files, chat_idle, owner_notice, turn_channel, turn_core  # noqa: E402
 import host_config, job_routes  # noqa: E402
 
 assert chat_bridge.Bridge.tb is turn_core
@@ -91,7 +91,7 @@ turn_core.agent_features = lambda agent, model=None, **_: set()
 job_routes.load = lambda: {"rules": {}}
 job_routes.problem = lambda *args, **kwargs: None
 host_config.chat_fallback = lambda *args: []
-telegram_files.FILES_DIR = home / "files"
+chat_files.FILES_DIR = home / "files"
 chat_idle.minutes = lambda cfg=None: 30
 chat_idle.nudge_tokens = lambda cfg=None: 120_000
 

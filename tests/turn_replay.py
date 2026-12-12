@@ -28,7 +28,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from chat import chat_album, chat_idle, settings_barrier, telegram_api, telegram_files  # noqa: E402
+from chat import chat_album, chat_files, chat_idle, settings_barrier, telegram_api  # noqa: E402
 from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 BASELINE = "cefb68333552e1e472e94b5637541c3bf96c369f"
@@ -443,7 +443,7 @@ def offline(home, run_agent, urlopen):
              agent_features=lambda agent, model=None, **_: CAN_READ[agent])
         swap(tb.job_routes, load=lambda: {"rules": {}}, problem=lambda *args, **kwargs: None)
         swap(tb.host_config, chat_fallback=lambda *args: ["codex"])
-        swap(telegram_files, FILES_DIR=pathlib.Path(home) / "files", local_now=lambda tz_name: WHEN)
+        swap(chat_files, FILES_DIR=pathlib.Path(home) / "files", local_now=lambda tz_name: WHEN)
         swap(telegram_api.urllib.request, urlopen=urlopen)
         swap(chat_idle, minutes=lambda cfg=None: 30, nudge_tokens=lambda cfg=None: 120_000)
         swap(chat_album, ALBUM_WAIT=0.05)

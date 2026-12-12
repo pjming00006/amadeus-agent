@@ -497,7 +497,7 @@ class MailActionTest(trm.Base):
 class TgSendActionTest(unittest.TestCase):
     def test_refusal_is_traced_by_the_agent(self):
         clear_traces()
-        tg = support.point_traces(__import__("test_telegram_files").tg_send)
+        tg = support.point_traces(__import__("test_chat_files").tg_send)
         with tempfile.TemporaryDirectory() as tmp:
             p = pathlib.Path(tmp) / "deploy-secret.sh"
             p.write_text("#!/bin/sh\n")

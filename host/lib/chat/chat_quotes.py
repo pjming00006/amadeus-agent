@@ -1,4 +1,4 @@
-"""Telegram replies/quotes, for the chat bridge.
+"""Chat platform replies/quotes (Telegram for now), for the chat bridge.
 
 When the owner replies to (or quotes part of) a message, the wake-bot Lambda adds "reply_to" to
 the SQS body (reply_of() in its handler.py): {"from": "bot"|"owner"|"other", "name", "text",

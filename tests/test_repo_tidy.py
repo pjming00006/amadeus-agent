@@ -21,8 +21,8 @@ TELEGRAM_ADAPTERS = {
     "telegram_notices.py",
 }
 # The code that runs an agent turn talks to a turn_channel.TurnChannel. telegram_bridge.main() makes the Telegram one.
-TURN_MODULES = {"bridge_workers.py", "chat_bridge.py", "chat_turn.py", "telegram_bridge.py", "telegram_files.py",
-                "telegram_reply.py", "turn_core.py",
+TURN_MODULES = {"bridge_workers.py", "chat_bridge.py", "chat_files.py", "chat_quotes.py", "chat_turn.py",
+                "telegram_bridge.py", "turn_core.py",
                 "turn_channel.py", "unattended_turn.py"}
 RAW_CLIENT = {"tg", "Telegram", "TelegramNotices", "telegram_api", "telegram_client", "telegram_notices"}
 BOT_API = re.compile(
@@ -109,9 +109,9 @@ def imports(source, module):
 
 
 # The neutral turn core and queue loop: a second chat platform reuses them. They import no Telegram adapter module;
-# the Telegram-named helpers they still share with the Telegram code are listed in TELEGRAM_SHARED.
+# the Telegram-named helper they still share with the Telegram code is listed in TELEGRAM_SHARED.
 NEUTRAL_BRIDGE = {"chat_bridge.py", "turn_core.py"}
-TELEGRAM_SHARED = {"telegram_files", "telegram_format", "telegram_reply"}
+TELEGRAM_SHARED = {"telegram_format"}
 
 
 def imported_modules(source):

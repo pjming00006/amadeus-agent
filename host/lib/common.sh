@@ -33,7 +33,7 @@ memory_dir() {
   fi
 }
 
-# Files the owner sends in Telegram (lib/chat/telegram_files.py FILES_DIR: ~/files/YYYY-MM-DD/).
+# Files the owner sends in chat, e.g. Telegram (lib/chat/chat_files.py FILES_DIR: ~/files/YYYY-MM-DD/).
 # Agents may delete them when the owner asks, so sandboxed CLIs need it writable.
 files_dir() {
   printf '%s' "$HOME/files"

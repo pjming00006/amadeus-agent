@@ -179,7 +179,7 @@ provider_serve() {
   codex_interactive codex
 }
 
-# What this provider supports (vocabulary: host/lib/chat/telegram_files.py FEATURES). Images: the
+# What this provider supports (vocabulary: host/lib/chat/chat_files.py FEATURES). Images: the
 # bridge's RA_IMAGES are attached with --image (provider_chat). Documents: the path is in the
 # message and codex reads them with its shell (text-like files directly; PDFs only as far as the
 # host's tools allow, e.g. pdftotext). usage: providers/codex/usage.py.
@@ -281,7 +281,7 @@ codex_chat() {
       # The shared memory folder (lib/prompts/agent-memory.md) must be writable too.
       local mem; mem=$(memory_dir)
       [ -d "$mem" ] && args+=(--add-dir "$mem")
-      # Telegram files (lib/chat/telegram_files.py): the owner may ask to delete them.
+      # Chat files, e.g. from Telegram (lib/chat/chat_files.py): the owner may ask to delete them.
       local files; files=$(files_dir)
       [ -d "$files" ] && args+=(--add-dir "$files")
       # tg-send's trace event (lib/tracing/tracing.py) goes there.
