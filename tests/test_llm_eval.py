@@ -105,7 +105,7 @@ class TestCases(unittest.TestCase):
         self.assertIn("bad regex", problems)
 
     def test_instruction_placeholders_match_the_bridge(self):
-        # evalbox.instructions() and telegram_bridge.instructions() both fill them through lib/prompt_profile.py.
+        # evalbox.instructions() and turn_core.instructions() both fill them through lib/prompt_profile.py.
         prompts = ROOT / "host/lib/prompts"
         found = set(re.findall(r"\{[A-Z_]+\}", (prompts / "agent-tasks.md").read_text()))
         self.assertEqual(found, {"{TIMEZONE}", "{NOW}", "{FILES_DIR}", "{TOOLS_DIR}", "{MCP_GUIDE}"})
@@ -113,7 +113,7 @@ class TestCases(unittest.TestCase):
         profile = (ROOT / "host/lib/prompt_profile.py").read_text()
         for name in found:
             self.assertRegex(profile, rf'replace\("{re.escape(name)}(?:\\n)?"')
-        for f in ("host/lib/chat/telegram_bridge.py", "scripts/llm-eval/evalbox.py"):
+        for f in ("host/lib/chat/turn_core.py", "scripts/llm-eval/evalbox.py"):
             self.assertIn("prompt_profile.instructions(agent,", (ROOT / f).read_text())
 
     def test_root_tools_match_agentctl(self):

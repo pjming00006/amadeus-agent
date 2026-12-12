@@ -25,7 +25,7 @@ support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
 import idle_stop  # noqa: E402
 from devjobs import job_failures  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from tracing import tracing  # noqa: E402
 from test_dev_jobs_sessions import JobHarness  # noqa: E402
 
@@ -184,7 +184,7 @@ class BridgeBase(Isolated):
         self.marker = self.tmp / "last-turn.json"
         self.now = int(time.time())
         idle_stop.write_marker(self.marker, {"kind": "chat", "at": self.now - 600})
-        self.bridge = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
@@ -254,7 +254,7 @@ class BridgeTest(BridgeBase):
         self.assertEqual(idle_stop.read_marker(self.marker)["kind"], "task", "the task idle clock applies")
 
         job_failures.tick(self.bridge, self.now + 120)  # done: never again, also after a restart
-        again = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
+        again = chat_bridge.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
         job_failures.tick(again, self.now + 120)
         self.assertEqual((self.bridge.pending, again.pending), ({}, {}))
         self.assertEqual(spooled(), [])

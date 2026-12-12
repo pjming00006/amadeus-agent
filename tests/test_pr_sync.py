@@ -534,9 +534,9 @@ class WhenTest(unittest.TestCase):
         self.assertNotIn("pr_sync.scan", (support.ROOT / "host/lib/devjobs/dev_jobs.py").read_text())
 
     def test_bridge_start_checks_but_never_its_loop_or_a_timer(self):
-        from chat import telegram_bridge as tb
-        self.assertIn("pr_sync.scan_all", inspect.getsource(tb.main))
-        for fn in (tb.Bridge.run, tb.Bridge.poll, tb.Bridge.idle_tick):
+        from chat import chat_bridge, telegram_bridge
+        self.assertIn("pr_sync.scan_all", inspect.getsource(telegram_bridge.main))
+        for fn in (chat_bridge.Bridge.run, chat_bridge.Bridge.poll, chat_bridge.Bridge.idle_tick):
             self.assertNotIn("pr_sync", inspect.getsource(fn))
         systemd = support.ROOT / "host/systemd"
         for unit in systemd.glob("*"):
@@ -557,11 +557,11 @@ class WhenTest(unittest.TestCase):
 
 class BridgeTest(unittest.TestCase):
     def setUp(self):
-        from chat import telegram_bridge as tb
+        from chat import chat_bridge
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.tg, self.sqs = FakeTelegram(), support.SQSDeletes()
-        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {"42"}, {}, marker_path=self.tmp / "m.json", owner=42)
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {"42"}, {}, marker_path=self.tmp / "m.json", owner=42)
 
     def dispatch(self, body, mid="m1"):
         self.bridge.dispatch({"MessageId": mid, "ReceiptHandle": f"h-{mid}", "Body": json.dumps(body),

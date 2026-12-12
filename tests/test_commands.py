@@ -2,7 +2,7 @@
 
   commands.MENU / commands.HELP   bot menu (setMyCommands, made by scripts/wake-setup.sh) and /help
   handler.COMMANDS                where the Lambda routes each command
-  telegram_bridge.COMMANDS        what the host's chat bridge answers
+  bridge_controls.COMMANDS        what the host's chat bridge answers
 
 Fake SQS/Telegram/EC2. No network, no AWS.
 """
@@ -24,7 +24,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 import commands  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 h = None
 
@@ -104,7 +104,7 @@ class CommandTableTest(unittest.TestCase):
             self.assertIn(where, (h.LAMBDA, h.BRIDGE, h.BRIDGE_IF_UP))
             self.assertEqual(callable(run), where == h.LAMBDA, c)
         for c, how in tb.COMMANDS.items():
-            self.assertTrue(callable(getattr(tb.Bridge, f"cmd_{how}", None)), c)
+            self.assertTrue(callable(getattr(chat_bridge.Bridge, f"cmd_{how}", None)), c)
 
     def test_unknown_command_answered_by_the_lambda(self):
         self.assertEqual(self.send("/frobnicate"), h.UNKNOWN)

@@ -1,11 +1,11 @@
-"""The chat bridge's workers (a mixin of lib/chat/telegram_bridge.py's Bridge): MAX_TURNS threads that run agent
+"""The chat bridge's workers (a mixin of lib/chat/chat_bridge.py's Bridge): MAX_TURNS threads that run agent
 turns, different chats at the same time, one chat's turns one at a time and in order.
 
 pick() chooses what a free worker starts (with bridge.cond held):
   - one lane per chat (its chat id): a chat's turns of every kind run one at a time, in SentTimestamp order;
     a newer message never passes an older one of the same chat;
   - at most MAX_TURNS turns at once, across all chats (one constant: raise it when the host has the memory);
-  - task-kind turns (scheduled tasks, follow-ups, mail, jobfail and decision turns: telegram_bridge.turn_kind)
+  - task-kind turns (scheduled tasks, follow-ups, mail, jobfail and decision turns: turn_core.turn_kind)
     use at most TASK_TURNS of them, so the last slot is always there for an owner's chat;
   - a read-only turn (turn_record.READ_ONLY: a failed job's investigation) runs alone: root treats every
     process of the bridge's service as part of it (ra_common/turn.py), so it starts only when nothing else
@@ -17,7 +17,8 @@ the turn trace event gets queue_ms / slot_wait_ms / concurrency even for unatten
 drain() (SIGTERM: a deploy restarts the bridge, or a power-off): nothing new starts (waiting messages stay in SQS
 for the next bridge), running turns get DRAIN_SECONDS to finish (the unit's KillMode=mixed leaves provider_chat
 alone meanwhile), then each chat whose turn still runs gets "⚠️ Reply interrupted" and its chat turn is stopped.
-Bridge functions (handle, turn_kind) are reached through self.tb, so tests that patch them there patch them here.
+Turn core functions (handle, turn_kind) are reached through self.tb (lib/chat/turn_core.py), so tests that patch
+them there patch them here.
 """
 
 import threading

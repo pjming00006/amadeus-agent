@@ -4,12 +4,12 @@ The contract for a provider that runs on the self-hosted model (providers/local,
   - its provider_features prints the word FEATURE ("local-model") next to the others (lib/chat/telegram_files.py
     ignores words it doesn't show in /agent);
   - before every bridge turn of that agent (chat, scheduled task, follow-up, mail turn, job investigation: all go
-    through telegram_bridge.run_agent), ensure_ready() checks the box with `sudo -n ra-gpu status --json`. When
+    through turn_core.run_agent), ensure_ready() checks the box with `sudo -n ra-gpu status --json`. When
     it isn't healthy, the owner gets one short notice (WARMING), then the bridge runs `sudo -n ra-gpu start
     --wait --json` (up to WAIT_MINUTES) and the turn goes on. If it doesn't get healthy, the provider isn't called:
     the bridge answers as provider_chat does when its model is down ("unavailable": unavailable(why); outcome
     "error", reason "unavailable"), so the turn goes to the chat_fallback exactly like the provider's own
-    fallback (chat, scheduled task, follow-up, mail turn: lib/chat/telegram_bridge.py, unattended_turn.py);
+    fallback (chat, scheduled task, follow-up, mail turn: lib/chat/turn_core.py, unattended_turn.py);
   - provider_chat gets RA_GPU_READY=1 when the bridge saw the box healthy (or woke it, or there is no box) and
     then skips its own wake. When the bridge couldn't tell (no ra-gpu, no answer), and for callers outside the
     bridge (dev jobs, Remote Control: no notice), the provider runs `sudo -n ra-gpu start --wait` itself before

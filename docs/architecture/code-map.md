@@ -121,7 +121,9 @@ host/lib/chat/slack_state.py     SQLite mention dedupe, thread context and deliv
 host/lib/chat/json_http.py       fixed-host HTTPS JSON requests for Slack and the text model
 host/providers/openai_text/completions.py  stateless text inference for the Slack pilot
 host/systemd/remote-agent-slack.service   opt-in always-on Slack service and private state
-host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
+host/lib/chat/telegram_bridge.py Telegram chat bridge startup: config checks, the Telegram channel, then the queue loop
+host/lib/chat/chat_bridge.py    platform-neutral queue loop (Bridge): SQS poll, dispatch, delete; ticks the chat features
+host/lib/chat/turn_core.py      platform-neutral turn core: chat state, run_agent, handle, chat_turn, fallback offer, tasks
 host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
 host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results

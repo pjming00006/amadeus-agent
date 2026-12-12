@@ -1,4 +1,4 @@
-"""Telegram albums for the chat bridge (lib/chat/telegram_bridge.py).
+"""Telegram albums for the chat bridge (lib/chat/chat_bridge.py, lib/chat/turn_core.py).
 
 Telegram sends an album (several photos or documents in one message) as one update per item,
 all with the same media_group_id; the wake-bot Lambda queues each separately and passes that

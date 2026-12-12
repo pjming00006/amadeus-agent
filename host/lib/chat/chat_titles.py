@@ -1,7 +1,7 @@
 """Which Telegram chat a turn is in, for the agent: "private" or a group's title (getChat, cached).
 
 Every agent turn the bridge runs (chat, scheduled task, follow-up, forwarded mail, failed-job check, decision)
-starts with a "[Chat: …]" line under its "[Now: …]" line (telegram_bridge._run_agent), so the agent can say
+starts with a "[Chat: …]" line under its "[Now: …]" line (turn_core._run_agent), so the agent can say
 "you're in <title>" and suggest a better-fitting topic group before `agent-tasks create`.
 
   [Chat: private]                    the owner's private chat with the bot (a positive id: the user's)

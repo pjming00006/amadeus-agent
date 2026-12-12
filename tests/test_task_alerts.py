@@ -18,7 +18,7 @@ from support import FakeTelegram, notice_sender
 support.stub_boto3()
 from chat import chat_delivery, chat_titles, telegram_notices  # noqa: E402
 import task_alerts  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 
 USER = "42"
 LABELS = ["Task", "Summary", "Kind", "Schedule", "Scheduled for", "Started", "Profile", "Fallback",

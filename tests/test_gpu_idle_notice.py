@@ -15,7 +15,7 @@ from support import notice_sender, FakeTelegram
 
 support.stub_boto3()
 from chat import gpu_idle_notice as gin  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, telegram_bridge  # noqa: E402
 
 T0 = 1_800_000_000.0
 
@@ -132,9 +132,9 @@ class GpuIdleNoticeTest(unittest.TestCase):
         self.assertEqual(gin.last_call(["local-qwen"], T0 + 6 * 60), round(T0, 3))
 
     def test_the_bridge_ticks_it(self):
-        self.assertIn("gpu_idle_notice", tb.Bridge.run.__code__.co_names + tuple(
-            n for c in tb.Bridge.run.__code__.co_consts if isinstance(c, types.CodeType) for n in c.co_names))
-        self.assertIn("gpu_idle_notice.start(bridge)", pathlib.Path(tb.__file__).read_text())
+        self.assertIn("gpu_idle_notice", chat_bridge.Bridge.run.__code__.co_names + tuple(
+            n for c in chat_bridge.Bridge.run.__code__.co_consts if isinstance(c, types.CodeType) for n in c.co_names))
+        self.assertIn("gpu_idle_notice.start(bridge)", pathlib.Path(telegram_bridge.__file__).read_text())
 
 
 if __name__ == "__main__":

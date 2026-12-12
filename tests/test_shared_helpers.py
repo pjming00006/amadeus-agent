@@ -1,7 +1,7 @@
 """The shared helpers that replaced copy-pasted code, and checks that the copies don't come back.
 
 Host side: host_config.secure_parameter / bot_token / chat_users, accounts.provider_script /
-start_chat (every Python call into provider.sh), telegram_bridge.commit_turn and
+start_chat (every Python call into provider.sh), turn_core.commit_turn and
 Bridge.add_pending, email_relay.stderr_tail.
 Wake bot: handler.ssm_value, matches_secret, allowed_user_ids, callback_parts, answer_ok,
 chat_body, send_to_bridge, webhook_call, append_result.
@@ -27,7 +27,7 @@ support.stub_boto3()
 import accounts  # noqa: E402
 from chat import email_relay  # noqa: E402
 import host_config  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, telegram_bridge, turn_core as tb  # noqa: E402
 
 h = None
 
@@ -54,10 +54,10 @@ class HostConfigSecretsTest(unittest.TestCase):
             host_config.secure_parameter("/missing", ssm)
 
     def test_bridge_config_none_when_not_deployed(self):
-        with mock.patch.object(tb, "ssm", FakeSSM({})):
-            self.assertIsNone(tb.load_chat_config())
-        with mock.patch.object(tb, "ssm", FakeSSM({f"/{host_config.ra_name()}/chat": '{"queue_url": "q"}'})):
-            self.assertEqual(tb.load_chat_config(), {"queue_url": "q"})
+        with mock.patch.object(telegram_bridge, "ssm", FakeSSM({})):
+            self.assertIsNone(telegram_bridge.load_chat_config())
+        with mock.patch.object(telegram_bridge, "ssm", FakeSSM({f"/{host_config.ra_name()}/chat": '{"queue_url": "q"}'})):
+            self.assertEqual(telegram_bridge.load_chat_config(), {"queue_url": "q"})
 
     def test_one_place_reads_the_bot_token(self):
         for path in sorted(LIB.glob("**/*.py")) + [ROOT / "host/bin/tg-send"]:
@@ -137,7 +137,7 @@ class CommitTurnTest(unittest.TestCase):
         self.assertEqual((state["1"]["session"], state["1"]["profile_id"]), ("s2", "codex-alt"))
 
     def test_add_pending_wakes_the_worker(self):
-        bridge = tb.Bridge(notice_sender(types.SimpleNamespace()), None, "q", set(), {})
+        bridge = chat_bridge.Bridge(notice_sender(types.SimpleNamespace()), None, "q", set(), {})
         bridge.add_pending("m1", "r1", 5, {"chat_id": 1, "text": "x"})
         item = bridge.pending["m1"]
         self.assertEqual((item["handle"], item["sent"], item["body"]), ("r1", 5, {"chat_id": 1, "text": "x"}))

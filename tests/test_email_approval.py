@@ -1,6 +1,6 @@
 """Offline tests for emails to people off the ra-email allowlist: drafts (host/bin/ra-email), the owner's
 Telegram tap signed by the wake bot (terraform/modules/wake-bot/src/email_approval.py) and the chat
-bridge's hand-over (host/lib/chat/telegram_bridge.py). No network, no AWS, no root needed.
+bridge's hand-over (host/lib/chat/chat_bridge.py). No network, no AWS, no root needed.
 
 The end-to-end tests wire the real pieces together: ra-email's invoke_bot calls the Lambda's handlers
 directly, the fake Telegram records the proposal text, a tap on it is signed by the Lambda, and the
@@ -32,7 +32,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 import commands  # noqa: E402
 from chat import email_relay  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 ea = h = None  # the Lambda's modules: imported in setUp, after discovery (test_wake_bot_deploy brings its own boto3)
 
@@ -1235,7 +1235,7 @@ class SendAsBridgeTest(unittest.TestCase):
 
     def test_dispatch(self):
         seen = []
-        bridge = tb.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
+        bridge = chat_bridge.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
                            types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
                            "q", {"42"}, {})
         with mock.patch.object(email_relay, "run_sendas_status", lambda tg, body: seen.append("status")):
@@ -1592,7 +1592,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_dispatch_hands_approvals_over_not_to_the_agent(self):
         seen = []
-        bridge = tb.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
+        bridge = chat_bridge.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
                            types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
                            "q", {"42"}, {})
         with mock.patch.object(email_relay, "run_email_approval", lambda tg, body: seen.append(body["email_approval"])):
