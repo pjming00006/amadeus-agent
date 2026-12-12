@@ -13,6 +13,8 @@ from chat.text_turn import Destination, MessageRef
 from chat.turn_channel import Answer
 
 
+PLATFORM = "telegram"  # chat.configured_notice_adapter(PLATFORM) is this module
+LABEL = "Telegram"  # the platform's name in messages (tg-send's limits and result line)
 MAX_BYTES = user_settings.CHAT_FILE
 MAX_PHOTO_BYTES = user_settings.CHAT_PHOTO
 MAX_CAPTION = user_settings.CHAT_CAPTION
@@ -50,8 +52,8 @@ def _card_html(text):
 class TelegramNotices:
     """Bind the Telegram client at the entry point. Callers use logical destinations and delivery results."""
 
-    platform = "telegram"
-    label = "Telegram"
+    platform = PLATFORM
+    label = LABEL
     download_limit = DOWNLOAD_LIMIT
 
     def __init__(self, client, config=None):

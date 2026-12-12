@@ -107,7 +107,9 @@ a separate capability tied to an enrolled issuer. Support for buttons alone gran
 Use `chat.owner_notice` for synchronous host chat delivery.
 
 - `owner_notice.py` defines logical destinations, delivery results and the `NoticeChannel`
-  protocol. The worker and file entry points select the configured adapter.
+  protocol. The worker entry point selects the configured adapter. The file entry point selects
+  the adapter of the turn's platform (`chat.configured_notice_adapter(platform)`, see
+  [How the agent's tools learn the platform](#how-the-agents-tools-learn-the-platform)).
 - `telegram_notices.py` binds the Telegram bot and implements text delivery, edits, typing and
   file uploads. A Slack notice adapter would implement the same protocol in `slack_notices.py`
   and keep Slack channel and thread checks there.
@@ -282,8 +284,41 @@ and the chat lookups are the port `terraform/modules/wake-bot/src/chats.py`.
 - **Stored form.** New and rewritten tasks carry `"platform": "telegram"` next to `chat_id`. The Lambda
   sets it. A task without `platform` is a Telegram task, so older schedules run unchanged. `chat_id`
   keeps its name, value and type, so earlier Lambda code can read new tasks after a rollback.
-- **Still Telegram only.** A task's queue message and the signed `agent-tasks` request carry a bare `chat_id`.
-  A second platform would need `platform` there too, and an adapter chosen by it.
+- **Adapter by platform.** `chats.parse(value, platform)` and `chats.owner_chats(platform)` pick the adapter
+  by the platform given (default `telegram`). The other port functions use the destination's own platform.
+  A platform with no adapter has no chats: `parse` returns `None`, `owner_chats` an empty list, and the
+  lookups answer as for a chat nobody can reach.
+- **Still Telegram only.** A task's queue message carries a bare `chat_id`. The signed `agent-tasks`
+  request carries `platform` (next section).
+
+### How the agent's tools learn the platform
+
+The agent's tools get the chat from the turn's environment and pass its platform along with the id.
+
+1. **Turn.** `turn_core._run_agent` sets `RA_PLATFORM` next to `RA_CHAT_ID`: the platform of the
+   bridge's channel (`telegram` for the Telegram bridge, and when no bridge set one). A turn without
+   a chat leaves `RA_PLATFORM` unset. The Slack pilot (`slack_bridge.py`) doesn't run agent turns or tools.
+   sudo keeps `RA_PLATFORM` for the root tools with `RA_CHAT_ID`. Nothing root-side reads it yet:
+   approval cards (`approval.py`), `agent-dev` and `ra-email` still use a bare Telegram chat id.
+2. **agent-tasks.** Every request to the wake-bot Lambda carries `"platform"`: `RA_PLATFORM` when
+   `RA_CHAT_ID` is set, else `telegram` (the fallback chat is the first allowlisted Telegram owner).
+   For `create`, `followup`, `move` and `edit` it is part of what root signs, so a changed platform is a
+   bad signature. `known` (the groups the host's bridge has seen) is sent only for `telegram`, because
+   that state is Telegram's. `--chat` takes the target's platform from the chat list, refuses a chat on
+   another platform, and marks `current` only when the id and the platform match.
+3. **Lambda.** `tasks.py` reads every chat id in a request (`chat_id`, `from_chat_id`, `sent_to`, `known`)
+   on the request's `platform`. A request without one is `telegram`: older hosts and the bridge's
+   `chat_gone` reports. A request that names chats on a platform with no adapter is refused, naming the
+   platform, after the signature check and before anything is looked up or sent. The chat list
+   (`agent-tasks chats`) gives each chat's `platform`.
+4. **tg-send.** It builds the destination from `RA_PLATFORM` and `RA_CHAT_ID` and sends through
+   `chat.configured_notice_adapter(platform)`. A platform with no notice adapter is refused with exit 3
+   and nothing is sent. It never falls back to Telegram. The upload and caption limits and the
+   platform's name in messages come from the adapter. The owner-only rule is the adapter's, as before.
+
+`tests/test_tools_platform_replay.py` records each `agent-tasks` request, the Lambda's answers and
+`tg-send`'s destination from before this change. The only difference since then is the `platform` field.
+`tests/test_chat_platform.py` covers requests without a platform, platforms with no adapter and the signature.
 
 ## Group or private chat
 
