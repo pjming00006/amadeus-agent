@@ -227,5 +227,18 @@
     "p": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "u": "42",
     "sig": "dHQz7urnR6vG"
+  },
+  "settings_admission": {
+    "key": "routing",
+    "issued": 1700000000,
+    "trace_id": "t_12345678",
+    "sig": "bb0891d11ff0580d4816524b75314efc4a32cc5b5195e50d06852553e70d1db2"
+  },
+  "settings_count": {
+    "key": "routing",
+    "issued": 1700000000,
+    "nonce": "fedcba0123456789fedcba0123456789",
+    "count": 2,
+    "sig": "af5c5882bef5d33033233aeea39e8c508989483e5b57899736ce5562c06bf5ac"
   }
 }

@@ -2,6 +2,9 @@
 """Show runtime user settings or ask the owner to approve a change."""
 
 import os
+import json
+import re
+import runpy
 import secrets
 import stat
 import sys
@@ -74,20 +77,60 @@ from ra_common import Failed, Refused, approval, signed, trace, turn, user_setti
 
 ENV_FILE = "/etc/remote-agent/env"
 SECRETS_DIR = "/srv/agent/secrets"
-USAGE = "Usage: sudo ra-settings show | sudo ra-settings propose SETTING VALUE"
+USAGE = "Usage: sudo ra-settings show [limits] | sudo ra-settings propose SETTING VALUE"
+
+
+def report_commitments(scope, nonce):
+    """Internal SSM command. Count expiry metadata under the same lock as admission."""
+    tools = {"email": ("email", "email-pending"), "drive": ("drive", "drive-pending"),
+             "calendar": ("calendar", None), "app": ("app", "pending"),
+             "home_line": ("homeline", None), "routing": ("routes", None)}
+    if scope not in tools or not re.fullmatch("[0-9a-f]{32}", nonce):
+        raise Refused("Invalid commitment count request.")
+    trace.trace("settings.check_commitments", setting=f"{scope}_pending")
+    tool, lock_name = tools[scope]
+    entry = runpy.run_path(f"/usr/local/bin/ra-{tool}")
+    lock = entry["Lock"](lock_name) if lock_name else entry["lock"]()
+    count = 0
+    with lock:
+        now = time.time()
+        directory = entry["pending_dir"]()
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if re.fullmatch(r"[0-9a-f]{12}\.json", name):
+                record = json.loads(entry["read_private"](os.path.join(directory, name)))
+                if record["expires"] > now:
+                    count += 1
+    secret = approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"), SECRETS_DIR)
+    request = {"key": scope, "nonce": nonce, "count": count, "issued": int(time.time())}
+    request["sig"] = signed.mac(secret, user_settings.COUNT_DOMAIN, signed.canonical(request))
+    approval.invoke_bot({"settings_commitment_count": request}, ENV_FILE)
 
 
 def run(argv):
     if os.geteuid() != 0:
         raise Refused("Run this tool with sudo.")
-    if argv == ["show"]:
+    if len(argv) == 3 and argv[0] == "--report-commitments":
+        if os.environ.get("SUDO_UID") not in (None, "0"):
+            raise Refused("The commitment check runs through Systems Manager.")
+        report_commitments(*argv[1:])
+        return
+    if argv in (["show"], ["show", "limits"]):
         trace.trace("settings.show")
         try:
-            settings = user_settings.host_store(*approval.aws(ENV_FILE)).snapshot()
+            store = user_settings.host_store(*approval.aws(ENV_FILE))
+            settings = store.snapshot() if argv[1:] else {"timezone": store.effective("timezone")}
         except Exception:  # noqa: BLE001 (present one fixed storage error)
             raise Failed("Settings storage is unavailable.") from None
-        print(" · ".join(f"{user_settings.REGISTRY[key].label}: {value} ({source})"
-                         for key, (value, source) in settings.items()))
+        if argv[1:]:
+            print("Editable quotas\n" + "\n\n".join(user_settings.limit_lines(settings)))
+            print("\nSystem ceilings (read-only)\n" + "\n".join(user_settings.SYSTEM_CEILINGS))
+        else:
+            value, source = settings["timezone"]
+            print(f"Time zone: {value} ({source})")
         return
     if len(argv) != 3 or argv[0] != "propose":
         raise Refused(USAGE)
@@ -95,7 +138,7 @@ def run(argv):
     trace.trace("settings.propose", setting=key if key in user_settings.REGISTRY else None)
     turn.refuse_side_effect("ra-settings propose")
     try:
-        value = user_settings.validate(key, raw)
+        value = user_settings.parse(key, raw)
     except ValueError as exc:
         raise Refused(str(exc)) from None
     secret = approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"), SECRETS_DIR)
@@ -104,7 +147,9 @@ def run(argv):
     trace.trace(request_id=request["id"])
     request["sig"] = signed.mac(secret, user_settings.PROPOSAL_DOMAIN, signed.canonical(request))
     approval.invoke_bot({"settings_proposal": request}, ENV_FILE)
-    print(f"⏳ Waiting for your approval to set {user_settings.REGISTRY[key].label.lower()} to {value}.")
+    spec = user_settings.REGISTRY[key]
+    shown = f"{user_settings.display_value(value)} {spec.scope}" if spec.scope else value
+    print(f"⏳ Waiting for your approval to set {key} to {shown}.")
 
 
 def main(argv=None):
@@ -117,7 +162,7 @@ def main(argv=None):
     except Refused as e:
         code, reason = 3, "refused"
         print(f"ra-settings: refused: {e}", file=sys.stderr)
-    except (Failed, OSError) as e:
+    except (Failed, OSError, ValueError, KeyError, TypeError) as e:
         code, reason = 1, "request_failed"
         print(f"ra-settings: {e}", file=sys.stderr)
     finally:

@@ -77,7 +77,8 @@ host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
 host/bin/ra-settings             Show runtime settings or propose an owner-approved change
 host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host
-wake-bot/src/settings_runtime.py  Load a fresh settings snapshot per Lambda invocation
+wake-bot/src/settings_runtime.py  Read owner settings and guard schedule, repo and GPU admission
+wake-bot/src/settings_host.py     Fence host proposal admission and read signed pending counts
 wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
 wake-bot/src/cards.py           Send port for owner cards, command replies and notices: the neutral card and tap model
 wake-bot/src/telegram_cards.py  Telegram adapter for the send port: buttons, taps, replies, long-answer split, group check, moved notice
@@ -250,6 +251,7 @@ host/lib/gateway/           model_gateway.py (root: install from agentctl, confi
 host/lib/gateway/__init__.py        model gateway package
 host/lib/gateway/egress.py         runs the gateway's hostname-allowlist proxy
 host/lib/gateway/gateway_budget.py records daily hosted-model spend
+host/lib/gateway/gateway_limits.py serves hosted budgets over the gateway settings socket
 host/lib/gateway/gateway_hooks.py handles client authentication, routing and model call tracing in LiteLLM
 host/lib/gateway/gateway_pricing.py pricing schedules shared by metering and spend reports
 host/lib/gateway/model_gateway.py  installs the gateway and reports its status

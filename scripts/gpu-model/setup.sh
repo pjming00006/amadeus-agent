@@ -45,7 +45,7 @@ done
 
 log "packages"
 apt-get update -q
-apt-get install -y -q python3-venv python3-dev build-essential ubuntu-drivers-common curl nginx
+apt-get install -y -q python3-venv python3-dev python3-boto3 build-essential ubuntu-drivers-common curl nginx
 
 reboot=0
 major=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 || true)

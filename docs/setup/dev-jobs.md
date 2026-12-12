@@ -26,7 +26,7 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    It fixes and pushes, then the reviewer checks the fixes and changed code. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
-   At most **3 review rounds** and **120 minutes** per job. If review round 2 still has blocking findings,
+   The default is **3 review rounds** and the time limit is **120 minutes** per job. Change the review round quota in `/settings limits`. If review round 2 still has blocking findings and another round is available,
    the job pauses (`needs decision`). The agent explains the findings in the conversation that queued it
    if it can still resume there. Otherwise it uses the dev chat or the usual chat fallback. Answer
    there with **continue** (one more fix and review round), **accept** (done, "accepted with follow-ups": the

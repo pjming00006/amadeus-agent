@@ -275,6 +275,29 @@ class IdleStopTest(unittest.TestCase):
         self.assertEqual(m["vllm:prompt_tokens_total"], 100.0)
         self.assertNotIn("http_requests_total", m)
 
+    def test_guest_holds_its_boot_cap_and_uses_local_settings_when_offline(self):
+        cap = 1.5
+        with (mock.patch.object(gpu_idle, "boot_info", return_value=("boot", 1000)),
+              mock.patch.object(gpu_idle.time, "time", return_value=1060),
+              mock.patch.object(gpu_idle, "read_metrics", return_value=quiet()),
+              mock.patch.object(gpu_idle, "held", return_value=False),
+              mock.patch.object(gpu_idle.gpu_settings, "load", return_value=self.settings),
+              mock.patch.object(gpu_idle, "load_state", return_value={}) as previous,
+              mock.patch.object(gpu_idle, "save_state") as save,
+              mock.patch.object(gpu_idle, "admitted_cap", return_value=cap) as read):
+            gpu_idle.main()
+            state = save.call_args.args[0]
+            self.assertEqual(state["cap_hours"], cap)
+            previous.return_value = state
+            read.return_value = 0.5
+            gpu_idle.main()
+            self.assertEqual(save.call_args.args[0]["cap_hours"], cap)
+            read.assert_called_once_with(1000)
+            previous.return_value = {}
+            read.return_value = None
+            gpu_idle.main()
+            self.assertNotIn("cap_hours", save.call_args.args[0])
+
     def test_no_requests_powers_off_after_idle_minutes_but_never_in_the_grace(self):
         _, reason, minute = self.run_minutes({}, 1, 60, quiet())
         self.assertEqual((reason, minute), ("idle", 10))

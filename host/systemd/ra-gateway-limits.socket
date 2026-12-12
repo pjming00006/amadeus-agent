@@ -1,0 +1,13 @@
+[Unit]
+Description=Model gateway operational limits
+
+[Socket]
+ListenStream=/run/ra-gateway-limits.sock
+SocketUser=ra-gateway
+SocketMode=0600
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

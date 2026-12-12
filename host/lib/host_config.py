@@ -317,12 +317,18 @@ def owner_settings_store():
     return user_settings.host_store(boto3, env.get("AWS_REGION"), ra_name(env))
 
 
+def operational_limit(key, fallback=None):
+    from ra_common import user_settings
+
+    return user_settings.host_value(key, owner_settings_store, fallback)
+
+
 def owner_tz_name(cfg=None):
     """Read the runtime zone once per turn, with the installed zone as the offline fallback."""
     def read():
         fallback = (cfg or {}).get("timezone")
         try:
-            return owner_settings_store().snapshot()["timezone"][0]
+            return owner_settings_store().effective("timezone")[0]
         except Exception:  # noqa: BLE001 (offline callers can still format local times)
             return fallback if owner_tz.valid(fallback) else owner_tz.installed()
 
@@ -379,7 +385,7 @@ def main(argv=None):
             name = seed
         else:
             try:
-                name = store.snapshot()["timezone"][0]
+                name = store.effective("timezone")[0]
             except Exception:  # noqa: BLE001 (keep the previous snapshot if runtime storage is offline)
                 name = owner_tz.installed()
         path = owner_tz.INSTALLED_TZ

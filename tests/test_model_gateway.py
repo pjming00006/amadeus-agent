@@ -708,7 +708,7 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             with self.assertRaises(RuntimeError):
                 await self.call()
-            self.error.assert_called_with(429, "daily model budget reached")
+            self.error.assert_called_with(429, "Model budget reached. Limit is $0.0001 per UTC day.")
             event = self.write.call_args.args[0]
             self.assertEqual((event["alias"], event["reason"], event["trace_id"]),
                              ("luna", "daily_budget", "t_123456789abcdef0"))
@@ -719,6 +719,20 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         await self.call("local-qwen")
         self.clock.return_value += datetime.timedelta(days=1)
         await self.call()
+
+    async def test_runtime_budget_changes_apply_to_new_calls_without_revoking_a_reservation(self):
+        self.logger.aliases["luna"]["runtime_limits"] = True
+        with mock.patch.object(gateway_hooks, "runtime_limit", return_value=1.0) as read:
+            admitted = await self.call()
+            read.return_value = 0.0
+            await self.finish(admitted)
+            with self.assertRaises(RuntimeError):
+                await self.call()
+            self.error.assert_called_with(429, "Model budget reached. Limit is $0 per UTC day.")
+            self.assertEqual(gateway_budget.read(gateway_budget.STATE_DIR / "luna.json")["spent"], 0.0001)
+            read.return_value = 2.0
+            await self.call()
+            self.assertEqual(read.call_count, 3)
 
     async def test_pending_call_serializes_admission_and_missing_usage_closes_the_day(self):
         data = await self.call(call_type="acompletion", stream=True)

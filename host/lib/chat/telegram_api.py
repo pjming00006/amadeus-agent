@@ -8,8 +8,9 @@ import urllib.request
 
 from chat import telegram_format
 from host_config import log  # noqa: F401  (same directory)
+from ra_common.user_settings import CHAT_MESSAGE
 
-TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
+TG_LIMIT = CHAT_MESSAGE  # Telegram caps messages at 4096 characters
 UNAVAILABLE_TEXT = ("chat not found", "bot was kicked", "bot is not a member", "chat was deleted", "bot was blocked",
                     "user is deactivated")
 # A send can also fail while the chat still exists.

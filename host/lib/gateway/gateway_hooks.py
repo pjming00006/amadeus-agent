@@ -13,12 +13,14 @@ The event and check logic is plain Python (tests/test_model_gateway.py runs it w
 and the HTTP exception come from LiteLLM, imported lazily.
 """
 
+import asyncio
 import datetime
 import hmac
 import json
 import math
 import os
 import pathlib
+import socket
 import sys
 
 _LIB = pathlib.Path(__file__).resolve().parent.parent
@@ -60,11 +62,28 @@ CLASS_REASONS = (("timeout", "timeout"), ("connect", "unreachable"), ("ratelimit
 
 # --- pure helpers --------------------------------------------------------------------------------
 
+def runtime_limit(alias):
+    """The service behind the socket can read settings without exposing AWS access to LiteLLM."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reader:
+        reader.settimeout(8)
+        reader.connect("/run/ra-gateway-limits.sock")
+        with reader.makefile("rb") as response:
+            value = json.loads(response.readline(4096))[alias]
+    if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+        raise ValueError("Invalid model budget.")
+    return value
+
+
 def load_aliases(path=None):
     try:
         v = json.loads(pathlib.Path(path or ALIASES_FILE).read_text())
         a = v.get("aliases") if isinstance(v, dict) else None
-        return a if isinstance(a, dict) else {}
+        if not isinstance(a, dict):
+            return {}
+        for config in a.values():
+            if v.get("runtime_limits") and isinstance(config, dict):
+                config["runtime_limits"] = True
+        return a
     except (OSError, ValueError):
         return {}
 
@@ -345,18 +364,23 @@ class GatewayLogger(_base()):
                        model, self.aliases, tid, attempt)
             try:
                 now = tracing.now()
+                if self.aliases[model].get("runtime_limits"):
+                    limit = await asyncio.to_thread(runtime_limit, model)
                 request_id, reason = gateway_budget.admit(model, limit, now)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 print(f"gateway budget: {type(e).__name__}", file=sys.stderr)
                 reason = "budget_unavailable"
             if reason == gateway_budget.CAP_REASON:
                 try:
-                    gateway_budget.flag_notice(now.date().isoformat(), model, tid)
+                    gateway_budget.flag_notice(now.date().isoformat(), model, tid, limit)
                 except (OSError, ValueError, AttributeError) as e:
                     print(f"gateway budget notice: {type(e).__name__}", file=sys.stderr)
             if reason:
                 status = 503 if reason == "budget_unavailable" else 429
-                refuse((status, reason, BUDGET_MESSAGES[reason]), model, self.aliases, tid, attempt)
+                message = BUDGET_MESSAGES[reason]
+                if reason == gateway_budget.CAP_REASON:
+                    message = f"Model budget reached. Limit is ${limit:g} per UTC day."
+                refuse((status, reason, message), model, self.aliases, tid, attempt)
             meta.update(ra_budget_id=request_id, ra_budget_alias=model)
         return data
 

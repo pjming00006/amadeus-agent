@@ -13,6 +13,8 @@ Actions (GPU_INSTANCE_ID only; none when the box is off in Terraform):
 The activity log line and the trace event are ra-gpu's (root, on the host); this side only prints a log line.
 """
 
+import json
+import math
 import os
 import re
 import time
@@ -20,6 +22,7 @@ import time
 import email_approval
 import handler as h
 import owner_decision
+import settings_runtime
 
 ACTIONS = ("status", "start", "stop")
 REQUEST_TTL = 300  # ra_common.signed.GPU_TTL
@@ -58,6 +61,27 @@ def describe(iid):
             "reason_code": str((i.get("StateReason") or {}).get("Code") or "")[:80]}
 
 
+def start(iid, runtime):
+    with settings_runtime.admission("gpu"):
+        out = describe(iid)
+        if out["state"] == "stopping":
+            return dict(out, ok=False, error="The GPU box is still stopping. Try again in a minute.")
+        if out["state"] != "stopped":
+            return dict(out, ok=True, changed=False)
+        cap, = settings_runtime.values("gpu_runtime_hours")
+        if runtime is not None and (type(runtime) not in (int, float) or not math.isfinite(runtime) or runtime < 0):
+            return dict(out, ok=False, error="The GPU runtime check is invalid.")
+        if cap > 0 and runtime is not None and runtime >= cap:
+            return dict(out, ok=False, error=f"The GPU box reached its {cap:g} h limit in the past 24 h.")
+        parameter = os.environ.get("GPU_RUNTIME_PARAMETER")
+        if parameter:
+            # Give this boot its admitted cap before starting EC2. The guest keeps it throughout that boot.
+            h.ssm.put_parameter(Name=parameter, Type="String", Overwrite=True,
+                                Value=json.dumps({"hours": cap, "issued": int(time.time())}))
+        h.ec2.start_instances(InstanceIds=[iid])
+        return dict(out, ok=True, state="pending", changed=True)
+
+
 def handle_request(req, now=None):
     try:
         body = verify(req, now)
@@ -69,17 +93,18 @@ def handle_request(req, now=None):
         return {"ok": False, "error": "no GPU model box (gpu_model_enabled is false)"}
     action = body["action"]
     try:
-        out = describe(iid)
-        changed = False
         if action == "start":
-            if out["state"] == "stopping":
-                return dict(out, ok=False, error="the box is still stopping; try again in a minute")
-            if out["state"] == "stopped":
-                h.ec2.start_instances(InstanceIds=[iid])
-                changed, out["state"] = True, "pending"
-        elif action == "stop" and out["state"] in ("pending", "running"):
-            h.ec2.stop_instances(InstanceIds=[iid])
-            changed, out["state"] = True, "stopping"
+            out = start(iid, body.get("runtime"))
+            if not out["ok"]:
+                return out
+            changed = out["changed"]
+        else:
+            out, changed = describe(iid), False
+            if action == "stop" and out["state"] in ("pending", "running"):
+                h.ec2.stop_instances(InstanceIds=[iid])
+                changed, out["state"] = True, "stopping"
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     except Exception as e:  # noqa: BLE001
         print(f"gpu_request {action} failed: {e!r}")
         return {"ok": False, "error": f"EC2 call failed ({e.__class__.__name__})"}

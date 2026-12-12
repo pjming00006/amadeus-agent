@@ -453,12 +453,12 @@ class ProposeTest(EmailBase):
         self.assertEqual(ra.pending_drafts(), [])
 
     def test_pending_cap(self):
-        with mock.patch.object(ra, "MAX_PENDING", 2):
+        with mock.patch.object(ra.approval, "quota_admission", return_value=(2, 30)):
             self.propose()
             self.propose()
             code, _, err = self.main("--to", HOTEL, "--subject", "x", "--body", "y")
         self.assertEqual(code, 3)
-        self.assertIn("already waiting", err)
+        self.assertIn("Email draft limit is 2", err)
 
     def test_list_and_discard_by_agent(self):
         did, _, _ = self.propose()
@@ -594,7 +594,7 @@ class ApprovalTest(EmailBase):
         self.assertFalse(result["notified"])
 
     def test_external_daily_cap(self):
-        with mock.patch.object(ra, "MAX_EXTERNAL_PER_DAY", 1):
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
             for i in range(2):
                 did, dh, text = self.propose()
                 code, result, _ = self.approve(self.token(did, dh, text))
@@ -675,12 +675,17 @@ class HistoryTest(EmailBase):
         self.assertIn("Status: sent", status)
         self.assertNotIn("refused", status)
 
-    def test_approved_but_over_the_daily_limit_is_failed(self):
+    def test_over_the_daily_limit_leaves_the_draft_available_to_retry(self):
         did, dh, text = self.propose()
         ra.write_private(ra.path("email-external-sent.json"), json.dumps([time.time()]))
-        with mock.patch.object(ra, "MAX_EXTERNAL_PER_DAY", 1):
-            self.assertEqual(self.approve(self.token(did, dh, text))[0], 3)
-        self.assertRegex(self.history(), rf"{did} · failed .*reason .*emails to people off the allowlist")
+        with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
+            code, result, _ = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 3)
+        self.assertIn("emails to people off the allowlist", result["text"])
+        self.assertTrue(result["quota_refusal"])
+        self.assertEqual([draft["id"] for draft in ra.pending_drafts()], [did])
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.assertIn("Status: sent", self.main("--status", did)[1])
 
     def test_direct_sends_and_count(self):
         for i in range(3):
@@ -1332,9 +1337,8 @@ class LambdaTest(EmailBase):
         self.assertEqual(tok["p"], ra.approval.preview_sha("the preview"))
         ra.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS)  # the host accepts the Lambda's signature
         self.assertAlmostEqual(tok["exp"], time.time() + ra.approval.APPROVAL_TTL, delta=60)
-        out = json.loads(r["body"])
-        self.assertEqual(out["method"], "editMessageReplyMarkup")
-        self.assertEqual(out["reply_markup"], {"inline_keyboard": []})
+        self.assertEqual(r["statusCode"], 200)
+        self.assertTrue(body["keep_approval"])
 
     def test_non_owner_and_bad_data_rejected(self):
         for data, user in [(f"email:s:{'a' * 12}:{'b' * 32}", 99), ("email:x:aaaaaaaaaaaa:" + "b" * 32, 42),

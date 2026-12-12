@@ -190,18 +190,18 @@ def run_task(tb, notices, agents, msg, task, state=None, lock=None, queued=None)
         except ValueError:
             agent = tb.default_agent()
             alerts = task_alerts.Run(task, kind, agent, None, tb.timezone_name(), queued,
-                                     owner=msg.get("user_id"))
+                                     owner=msg.get("user_id"), notices=notices)
             scheduled_refusal(trace, "invalid_settings")
             return alerts.not_run(notices, chat_id, label, "The stored task settings are invalid.", trace=trace)
     try:
         pin = task_pin(task)
         candidates = route_dispatch.plan(kind, tb.default_agent(), pin=pin)
     except job_routes.RouteError as e:
-        alerts = task_alerts.Run(task, kind, tb.default_agent(), None, tb.timezone_name(), queued, owner=msg.get("user_id"))
+        alerts = task_alerts.Run(task, kind, tb.default_agent(), None, tb.timezone_name(), queued, owner=msg.get("user_id"), notices=notices)
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=trace["task_id"])
         return alerts.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
     sel = candidates[0]
     account = sel.destination.account if sel.destination else None
     task = dict(task, profile_id=pin)
-    alerts = task_alerts.Run(task, kind, sel.agent, account, tb.timezone_name(), queued, owner=msg.get("user_id"))
+    alerts = task_alerts.Run(task, kind, sel.agent, account, tb.timezone_name(), queued, owner=msg.get("user_id"), notices=notices)
     return run(tb, notices, agents, msg, alerts, label, prompt, trace, task, kind, state, lock, candidates=candidates)
