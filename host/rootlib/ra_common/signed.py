@@ -16,7 +16,8 @@ can't read either), each in its own signing domain:
         keeps its own copy of what it signed (kept_copy()); the bridge's Retry tap rebuilds a failed job from
         that copy (`sudo ra-turn verify job`, check_retry()), never from the agent-owned job file alone.
   decision  agent-dev decide signs the owner's choice for a finished job. The worker checks the signature
-        for that job and takes each nonce once. Refused in the same turns as a job.
+        against the worker-attested review point. Only the same acceptance can resume.
+        Refused in the same turns as a job.
   gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
         a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
         signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
@@ -39,7 +40,6 @@ DURABLE_JOB_DOMAIN = "ra-dev-job/v2"
 GPU_DOMAIN = "ra-gpu-request/v1"
 DECISION_DOMAIN = "ra-dev-decision/v1"
 DECISIONS = ("continue", "accept", "stop", "more3", "more1", "release")
-DECISION_MAX_AGE = 25 * 3600  # age of a submission; a fresh decision can be submitted after lease expiry
 GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
 TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
@@ -47,6 +47,7 @@ JOB_MAX_AGE = 14 * 86400  # legacy v1 stamps only
 SIGNED_ACTIONS = ("create", "followup", "move", "edit")
 NO_CHAIN_ACTIONS = ("followup", "move", "edit")
 MAX_REQUEST = 256 * 1024
+GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})").fullmatch
 HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
 NONCE = re.compile(r"[0-9a-f]{32}").fullmatch
 JOB_ID = re.compile(r"[a-z0-9]{6}").fullmatch
@@ -251,7 +252,7 @@ def sign_decision(key, req, kind, now, nonce=None):
 def check_decision(key, req, now, seen):
     """The runner's check of decision req["decision"] for finished job req["job"], which began waiting at
     req["since"] (epoch s). -> (job id, choice, nonce). Refused for a bad or reused signature, another job's
-    decision, or one signed before the job began waiting or too long ago."""
+    decision, or a signature timestamp outside the decision point's lifetime."""
     stamp, jid, since = req.get("decision"), req.get("job"), req.get("since")
     if not (isinstance(jid, str) and JOB_ID(jid)) or type(since) is not int:
         raise Refused("the check needs the job's id and when it began waiting")
@@ -264,8 +265,8 @@ def check_decision(key, req, now, seen):
         raise Refused("the decision is for another job")
     if not (isinstance(stamp["nonce"], str) and NONCE(stamp["nonce"])) or type(stamp["iat"]) is not int:
         raise Refused("the decision's stamp is malformed")
-    if stamp["iat"] < since - 60 or stamp["iat"] > now + 60 or stamp["iat"] <= now - DECISION_MAX_AGE:
-        raise Refused("the decision was signed before the job began waiting, or has expired")
+    if stamp["iat"] < since or stamp["iat"] > now + 60:
+        raise Refused("the decision was signed before the job began waiting or is dated in the future")
     if stamp["nonce"] in seen:
         raise Refused("this decision was already used (a decision counts once)")
     return jid, stamp["choice"], stamp["nonce"]

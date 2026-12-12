@@ -6,6 +6,7 @@ its PR's lease for four hours. The scheduler checks signed submissions and
 expires holds before claiming queued work. Expiry leaves the choice open.
 """
 
+import hashlib
 import json
 import time
 
@@ -15,6 +16,7 @@ from devjobs.job_queue import job_action, job_claim_lock
 from tracing import tracing, turn_record
 
 DECISION_TIMEOUT = 4 * 3600
+ACCEPT_RETRY = 60
 NEEDS_DECISION = "needs_decision"
 ACCEPTED = "accepted"
 CHOICES = {"early": ("continue", "accept", "stop"), "final": ("more3", "more1", "release")}
@@ -29,6 +31,28 @@ def _dj():
 
 def decision_path(job_id):
     return _dj().JOBS_DIR / f"{job_id}.decision"
+
+
+def review_snapshot(job):
+    """All inputs to acceptance and continuation, kept separate from mutable decision state."""
+    fields = ("id", "repo", "github_repo", "branch", "base", "pr_number", "pr_url", "compare_url",
+              "review_commit", "decision_findings", "task", "title", "agent", "account", "chat_id", "origin",
+              "trace_id", "lease", "scope", "keep_hold", "continues", "review_rounds", "followups")
+    return {**{key: job.get(key) for key in fields}, **_dj().route_fields(job),
+            "decision": {key: job["decision"][key] for key in ("kind", "round", "since", "findings", "history")}}
+
+
+def attestation(snapshot):
+    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+    return {"job": snapshot["id"], "digest": digest}
+
+
+def attest(job):
+    from devjobs.dev_job_cards import parse_time
+
+    req = attestation(review_snapshot(job))
+    req["since"] = int(parse_time(job["decision"]["since"]).timestamp())
+    return turn_record.attest_decision(req, trace_id=job["trace_id"])
 
 
 def choice_text(kind):
@@ -49,17 +73,16 @@ def decision_kind(job, rnd, rounds):
 def pending(job):
     d = job.get("decision")
     return (job.get("status") == "done" and job.get("verdict") == NEEDS_DECISION and isinstance(d, dict)
-            and d.get("kind") in CHOICES and d.get("state") in ("waiting", "timeout"))
+            and d.get("kind") in tuple(CHOICES) and d.get("state") in ("waiting", "timeout"))
 
 
 def deadline(job):
     from devjobs.dev_job_cards import parse_time
 
-    d = job.get("decision") or {}
-    since = parse_time(d.get("since"))
-    if pending(job) and d["state"] == "waiting" and since:
-        return since.timestamp() + DECISION_TIMEOUT
-    return None
+    if not pending(job) or job["decision"]["state"] != "waiting":
+        return None
+    since = parse_time(job["decision"].get("since"))
+    return since.timestamp() + DECISION_TIMEOUT if since else None
 
 
 def newer_continuation(job, jobs):
@@ -88,7 +111,7 @@ def choice_problem(job, jobs, choice):
         return "newer_job", f"decide on the newer job {newer['id']}"
     if not pending(job):
         d = job.get("decision")
-        if d and d.get("state") not in ("waiting", "timeout"):
+        if isinstance(d, dict) and d.get("state") not in ("waiting", "timeout"):
             return "already_decided", f"job {job['id']} already has a decision"
         return "not_waiting", f"job {job['id']} isn't waiting for a decision"
     kind = job["decision"]["kind"]
@@ -123,45 +146,73 @@ def accepted_comment(job, rnd, findings):
     return "\n".join(lines)
 
 
-def accept(job):
-    """Publish acceptance for the reviewed head. A retry can reuse an already posted comment."""
+def publish_acceptance(runner, snapshot):
+    """Publish the accepted findings after the branch passes the final check."""
+    job, gh, number = runner.job, runner.gh, runner.pr_number
+    findings = snapshot["decision_findings"]
+    if not number:
+        return (snapshot["followups"] or 0) + len(findings)
+    pr = runner.verify_pr("final")
+    body = pr.get("body") or ""
+    updated = add_followups(body, findings, keep_existing=True)
+    if updated != body and not runner.patch_pr_body(gh, number, updated, stage="accept"):
+        raise OSError("Could not update the PR follow-ups")
+    comment = accepted_comment(snapshot, snapshot["decision"]["round"], findings)
+    try:
+        if not gh.has_review(number, comment):
+            gh.comment(number, comment, commit_id=job["review_commit"])
+    except Exception:  # noqa: BLE001  (GitHub transport or auth error)
+        job_action(job, "comment", "error", "github_error", stage="accept", pr=number)
+        raise
+    job_action(job, "comment", "ok", stage="accept", pr=number)
+    return sum(line.startswith("- ") for line in updated.partition(FOLLOWUPS_SECTION)[2].splitlines())
+
+
+def accept(snapshot, checked, tg=None, default_chat=None):
+    """Reopen the attested target and run the shared final check, including on compare links."""
     dj = _dj()
-    findings = job["decision_findings"]
-    if number := job.get("pr_number"):
-        repo_dir = dj.WORKSPACE / job["repo"]
-        repo = dj.github_repo(repo_dir)
-        auth = dj.GitHubAuth(repo, dj.log)
-        if not auth.mode:
-            raise ValueError("GitHub credentials are needed to accept this PR")
-        gh = dj.GitHub(auth, repo)
-        pr = gh.get_pr(number)
-        if (pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != job.get("base")
-                or (pr.get("head") or {}).get("sha") != job.get("review_commit")):
-            raise ValueError("the PR changed since the review. Review its latest commit")
-        dj.git(repo_dir, "fetch", "--quiet", "origin")
-        if dj.merge_conflicts(repo_dir, f"origin/{job['base']}", job["review_commit"]) != []:
-            raise ValueError("the reviewed commit could not be verified to merge cleanly. Sync the PR first")
-        body = pr.get("body") or ""
-        updated = add_followups(body, findings, keep_existing=True)
-        if updated != body:
-            try:
-                gh.update_pr_body(number, updated)
-            except Exception:  # noqa: BLE001 (GitHub transport or auth error)
-                job_action(job, "update_pr_body", "error", "github_error", stage="accept", pr=number)
-                raise
-            job_action(job, "update_pr_body", "ok", stage="accept", pr=number)
-        comment = accepted_comment(job, job["decision"]["round"], findings)
+    job = dict(snapshot)
+    job["round"] = snapshot["decision"]["round"]
+    runner = dj.Runner(job, tg, job.get("chat_id") or default_chat, default_chat, persist=False)
+    previous = snapshot["review_commit"]
+    # Keep working during a long sync or merge review. The decision itself has no active marker.
+    try:
+        dj.leases.mark_active(dj.JOBS_DIR, job["id"])
+        branch = snapshot["branch"]
+        expected = checked.get("head")
+        target = {"branch": branch, "pr": snapshot["pr_number"]}
+        pr = runner.prepare(target, expected_repo=snapshot["github_repo"])
+        if pr:
+            runner.record_pr(pr)
+            runner.verify_pr("accept", pr)
+        remote = runner._git(runner.dev_dir, "rev-parse", f"refs/remotes/origin/{branch}")
+        head = runner._git(runner.dev_dir, "rev-parse", "HEAD")
+        if (runner.base != snapshot["base"] or remote not in (previous, expected)
+                or head not in (remote, expected) or (pr and pr["head"]["sha"] != remote)):
+            raise dj.JobError("The reviewed branch or PR changed. Continue the PR to review its latest commit.")
+        restore = head
         try:
-            if not gh.has_review(number, comment):
-                gh.comment(number, comment, commit_id=job["review_commit"])
-        except Exception:  # noqa: BLE001 (GitHub transport or auth error)
-            job_action(job, "comment", "error", "github_error", stage="accept", pr=number)
-            raise
-        job_action(job, "comment", "ok", stage="accept", pr=number)
-        job["followups"] = sum(line.startswith("- ") for line in updated.partition(FOLLOWUPS_SECTION)[2].splitlines())
-    else:
-        job["followups"] = (job.get("followups") or 0) + len(findings)
-    job["verdict"] = ACCEPTED
+            if runner.final_check(publish=False):
+                head = runner._git(runner.dev_dir, "rev-parse", "HEAD")
+                req = dict(attestation(snapshot), head=head)
+                if problem := turn_record.attest_decision(req, trace_id=job["trace_id"]):
+                    raise OSError(f"Could not record the checked merge ({problem})")
+                restore = head
+        finally:
+            if runner._git(runner.dev_dir, "rev-parse", "HEAD") != restore:
+                runner._git(runner.dev_dir, "reset", "--quiet", "--hard", restore)
+        if head != remote:
+            runner.push_branch(runner.dev_dir, branch, "accept", head=head)
+        job["review_commit"] = head
+        return publish_acceptance(runner, snapshot), head
+    finally:
+        try:
+            if runner.repo_dir is not None:
+                runner.cleanup()
+            else:
+                runner.logf.close()
+        finally:
+            dj.leases.unmark_active(dj.JOBS_DIR, job["id"])
 
 
 def queue_more(job, rounds):
@@ -172,7 +223,7 @@ def queue_more(job, rounds):
     child = dj.new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), dj.job_account(job),
                        job.get("chat_id"), origin=job.get("origin"), continues=target,
                        scope=leases.lease_of(job), keep_hold=job.get("keep_hold"), max_rounds=rounds,
-                       continuation_of=job["id"], decision_commit=job["review_commit"],
+                       continuation_of=job["id"], decision_commit=job["review_commit"], decision_repo=job["github_repo"],
                        decision_round=job["decision"]["round"], initial_findings=job["decision_findings"],
                        **dj.route_fields(job))
     dj.queue_job(child, trace_id=job["trace_id"], locked=True)
@@ -180,29 +231,33 @@ def queue_more(job, rounds):
     return child["id"]
 
 
+def expire_one(job):
+    expired = dict(job["decision"], state="timeout", files_released=True)
+    _dj().save_job(dict(job, decision=expired))
+    job["decision"] = expired
+    job_action(job, "decision", "ok", "timeout", round=expired["round"])
+    if job.get("pr_number"):
+        job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger="decision_timeout")
+
+
 def expire(jobs, now=None):
     """Release due decision holds under the claim lock, including after the host wakes."""
-    dj = _dj()
     now = time.time() if now is None else now
     for job in jobs:
         due = deadline(job)
         if due is None or due > now:
             continue
-        expired = dict(job["decision"], state="timeout", files_released=True)
         try:
-            dj.save_job(dict(job, decision=expired))
+            expire_one(job)
         except OSError as error:
-            job_action(job, "decision", "error", "timeout_write_failed", round=expired["round"])
-            dj.log(f"job {job['id']} decision expiry: {error!r}")
+            job_action(job, "decision", "error", "timeout_write_failed", round=job["decision"]["round"])
+            _dj().log(f"job {job['id']} decision expiry: {error!r}")
             continue
-        job["decision"] = expired
-        job_action(job, "decision", "ok", "timeout", round=expired["round"])
         yield job
 
 
-def apply_submission(job_id):
-    """Take one checked choice, then return (job, lines) for the worker to notify."""
-    from devjobs.dev_job_cards import parse_time
+def apply_submission(job_id, *, can_accept=True, dispatch_accept=None, tg=None, default_chat=None):
+    """Check the submission before using the review record or touching the PR."""
     from devjobs.dev_job_gates import held_leases, load
 
     dj = _dj()
@@ -216,57 +271,123 @@ def apply_submission(job_id):
             path.unlink(missing_ok=True)
             job_action({"id": job_id}, "decision", "refused", "not_found")
             return None
-        d = job.get("decision") or {}
+        d = job["decision"] if isinstance(job.get("decision"), dict) else {}
         try:
             with path.open(encoding="utf-8") as file:
                 stamp = json.loads(file.read(4096))
         except (OSError, ValueError):
             stamp = None
-        since = parse_time(d.get("since"))
         choice = stamp.get("choice") if isinstance(stamp, dict) else None
-        problem = choice_problem(job, jobs, choice)
-        if not problem and since:
-            out, why, refused = turn_record.check_decision({"job": job_id, "since": int(since.timestamp()),
-                                                           "decision": stamp},
-                                                          trace_id=tracing.valid_trace_id(job.get("trace_id")))
-            if not out or out.get("job") != job_id or out.get("choice") != choice:
-                problem = ("root_refused" if refused else "root_unavailable",
-                           why or "root could not verify the decision")
-        elif not problem:
-            problem = ("invalid_record", "the decision record has no valid start time")
+        resuming = d.get("state") == "accepting" and choice == "accept"
+        if resuming and (not can_accept or d.get("retry_at", 0) > time.time()):
+            return None
+        problem = None if resuming else choice_problem(job, jobs, choice)
+        if not problem:
+            try:
+                snapshot = review_snapshot(job)
+            except KeyError:
+                problem = ("invalid_record", "the saved review point is incomplete")
+            else:
+                req = dict(attestation(snapshot), decision=stamp)
+                out, why, refused = turn_record.check_decision(req, trace_id=tracing.valid_trace_id(job.get("trace_id")))
+                if not out or out.get("job") != job_id or out.get("choice") != choice or type(out.get("iat")) is not int:
+                    problem = ("root_refused" if refused else "root_unavailable",
+                               why or "root could not verify the decision")
         if problem:
-            path.unlink(missing_ok=True)
+            if problem[0] != "root_unavailable":
+                path.unlink(missing_ok=True)
             job_action(job, "decision", "error" if problem[0] == "root_unavailable" else "refused", problem[0])
             return job, ("❌ Decision not taken", ("Reason", problem[1]))
 
+        due = deadline(job)
+        late = due is not None and out["iat"] >= due
+        if late:
+            expire_one(job)
+            d = job["decision"]
         held = job in held_leases(jobs, load())
-        child = None
-        try:
-            if choice in MORE_ROUNDS:
-                child = queue_more(job, MORE_ROUNDS[choice])
-                d["state"] = "continued"
-                d["continuation_id"] = child
-            elif choice == "accept":
-                accept(job)
-                d["state"] = ACCEPTED
-            else:
-                d.update(state="stopped", files_released=True)
-                job["verdict"] = "changes"
-            d.update(choice=choice, decided=dj.now_iso())
-            dj.save_job(job)
-        except Exception as error:  # noqa: BLE001  (filesystem, signing or GitHub)
-            job_action(job, "decision", "error", "apply_failed", choice=choice)
-            dj.log(f"job {job_id} decision: {error!r}")
-            return job, ("❌ Decision not completed", ("Reason", str(error)[:300]),
-                         "Show the job before trying again.")
-        finally:
-            path.unlink(missing_ok=True)
-        job_action(job, "decision", "ok", choice, round=d["round"],
-                   waited_ms=max(0, int((time.time() - since.timestamp()) * 1000)))
-        if held and (choice == "accept" or d["state"] == "stopped"):
-            job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger="owner")
-        if child:
-            return job, ("🛠 Continuation queued", ("Continuation", child), ("Review rounds", MORE_ROUNDS[choice]))
         if choice == "accept":
-            return job, ("✅ Accepted with follow-ups", ("Link", job.get("pr_url")))
-        return job, ("🚫 Files released", ("Link", job.get("pr_url")))
+            if not resuming:
+                d.update(state="accepting", choice=choice, decided=dj.now_iso())
+                dj.save_job(job)
+            if not can_accept:
+                return None
+        else:
+            try:
+                if choice in MORE_ROUNDS:
+                    child = queue_more(snapshot, MORE_ROUNDS[choice])
+                    d.update(state="continued", continuation_id=child)
+                    title = ("🛠 Continuation queued", ("Continuation", child), ("Review rounds", MORE_ROUNDS[choice]))
+                else:
+                    d.update(state="stopped", files_released=True)
+                    job["verdict"] = "changes"
+                    title = ("🚫 Files released", ("Link", job.get("pr_url")))
+                if late and choice in MORE_ROUNDS:
+                    title += ("The previous hold expired before this choice.",)
+                d.update(choice=choice, decided=dj.now_iso())
+                dj.save_job(job)
+            except Exception as error:  # noqa: BLE001  (filesystem or signing)
+                job_action(job, "decision", "error", "apply_failed", choice=choice)
+                dj.log(f"job {job_id} decision: {error!r}")
+                return job, ("❌ Decision not completed", ("Reason", str(error)[:300]))
+            finally:
+                path.unlink(missing_ok=True)
+            return applied(job, held, title)
+
+    # The final check can take agent turns and acquire lease or PR locks.
+    def complete():
+        return finish_acceptance(job, snapshot, out, held, path, tg, default_chat)
+
+    return dispatch_accept(job, complete) if dispatch_accept else complete()
+
+
+def applied(job, held, title):
+    d = job["decision"]
+    job_action(job, "decision", "ok", d["choice"], round=d["round"])
+    if held and d["state"] in (ACCEPTED, "stopped"):
+        job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger="owner")
+    return job, title
+
+
+def finish_acceptance(job, snapshot, checked, held, path, tg, default_chat):
+    from devjobs.dev_job_sync import NeedsAttention
+
+    dj = _dj()
+    d = job["decision"]
+    try:
+        followups, head = checked.get("followups"), checked.get("head")
+        if followups is None:
+            followups, head = accept(snapshot, checked, tg, default_chat)
+            req = dict(attestation(snapshot), head=head, followups=followups)
+            if problem := turn_record.attest_decision(req, trace_id=job["trace_id"]):
+                raise OSError(f"Could not record the completed acceptance ({problem})")
+    except (dj.JobError, NeedsAttention, leases.PRHeld) as error:
+        # A changed target or a failed merge review requires a new review. The choice stays taken.
+        if getattr(error, "reason", None) != "pr_lookup":
+            d["state"] = "accept_failed"
+            job.update(verdict="needs attention", attention=str(error)[:300])
+            dj.save_job(job)
+            path.unlink(missing_ok=True)
+            job_action(job, "decision", "error", "accept_needs_attention")
+            return job, ("❌ Acceptance needs attention", ("Reason", job["attention"]))
+        return retry_acceptance(job, error)
+    except Exception as error:  # noqa: BLE001  (filesystem, signing or GitHub transport)
+        return retry_acceptance(job, error)
+
+    d.pop("retry_at", None)
+    d["state"] = ACCEPTED
+    job.update(verdict=ACCEPTED, followups=followups, accepted_head=head)
+    dj.save_job(job)
+    path.unlink(missing_ok=True)
+    return applied(job, held, ("✅ Accepted with follow-ups", ("Link", job.get("pr_url") or job.get("compare_url"))))
+
+
+def retry_acceptance(job, error):
+    d = job["decision"]
+    first = "retry_at" not in d
+    d["retry_at"] = time.time() + ACCEPT_RETRY
+    _dj().save_job(job)
+    job_action(job, "decision", "error", "accept_retry")
+    _dj().log(f"job {job['id']} acceptance: {error!r}")
+    if first:
+        return job, ("⏳ Acceptance will retry", ("Reason", str(error)[:300]))
+    return None

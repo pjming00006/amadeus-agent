@@ -403,8 +403,9 @@ class Run:
     def not_run(self, notices, chat_id, label, reason, *extra, trace=None):
         if self.decide:
             jid = self.job["id"]
+            choices = dev_job_decision.choice_text(self.job["decision"]["kind"])
             text = notice(label, "❌ Not explained", ("Reason", reason), *extra,
-                          f"Ask about it in chat (/job {jid} for its log), then say continue, accept or stop.")
+                          f"Ask about it in chat (/job {jid} for its log), then say {choices}.")
         else:
             text = notice(label, "❌ Not investigated", ("Reason", reason), *extra,
                           "Ask about it in chat (/job for its log), or tap Retry.")

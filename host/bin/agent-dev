@@ -37,7 +37,7 @@ PR doesn't inherit it.
 
 --keep-hold: if the job ends unresolved, its PR's lease is never auto-released (agent_settings
 dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approval or the owner's Release.
-A continuation keeps the earlier job's choice unless overridden. Early and final decisions always release after 4 h.
+A continuation keeps the earlier job's choice unless overridden. Unanswered decisions release their files after 4 h.
 
 decide answers a finished job that needs an owner's decision. Early choices are continue, accept or stop.
 Final choices are more3, more1 or release. The worker checks the root-signed choice before acting.

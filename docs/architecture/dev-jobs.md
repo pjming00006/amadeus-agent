@@ -527,17 +527,22 @@ allowed review end a new job or continuation with a final decision. Sync and rev
   review round. The worker removes the worktrees and frees the slot. The PR holds the job's file scope.
 - The worker spools one read-only decision turn with the kind and findings. The bridge first tries the
   conversation that queued the job, then the failed-job route. See `lib/prompts/job-decision.md`.
-- The owner answers in chat. `agent-dev decide ID CHOICE` leaves a root-signed submission in
-  `jobs/<id>.decision`. The worker's scheduler checks it with `ra-turn check decision` before taking
-  the choice. Root checks the job ran and the submission was signed for it, consumes the nonce and
-  records the choice in the activity log.
+- The worker's main process attests a digest of the reviewed target, task and findings with
+  `ra-turn attest decision` before showing a choice. Root keeps it under the existing secrets directory.
+  When the owner answers in chat, `agent-dev decide ID CHOICE` leaves a signed submission in
+  `jobs/<id>.decision`. `ra-turn check decision` verifies it against that digest, records the choice
+  once and returns the signed submission time.
 - Early choices are `continue`, `accept` and `stop`. Final choices are `more3`, `more1` and
   `release`. The continuation choices queue a job on the same PR with the corresponding review budget.
   It starts with a fix for the last review's findings, then uses the normal continuation review path.
-  It keeps the scope and queues ahead of new jobs. Acceptance records PR follow-ups and releases the
-  lease. Stop and release leave the PR open and release the lease.
+  It keeps the scope and queues ahead of new jobs. Acceptance runs the shared final merge check on the
+  reviewed branch, including when it only has a compare link. When the base has moved and conflicts,
+  it reviews the merge resolution before publishing the checked head. Root records the accepted choice
+  and the worker retries that choice if GitHub publication is interrupted. It records PR follow-ups
+  and releases the lease. Stop and release leave the PR open and release the lease.
 - The worker releases the files after 4 h of wall time. This overrides the general lease auto-release
-  setting, including `--keep-hold`, and applies on startup after a sleep or restart. The job can still
+  setting, including `--keep-hold`, and applies on startup after a sleep or restart. A submission signed
+  before expiry keeps its hold. A later submission takes effect after the old hold is released. The job can still
   take one decision while the PR is open and has no newer continuation. A queued job waiting for this
   lease can hold the host awake until release. The decision itself holds no worker slot or running marker.
 - `dev_job.decision` records waiting, timeout and the outcome of taking a choice. Submission is traced

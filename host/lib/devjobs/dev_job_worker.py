@@ -191,7 +191,26 @@ def main():
     threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
     recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
-    threads, restart = {}, False
+    threads, acceptance, restart = {}, None, False
+
+    def dispatch_accept(job, complete):
+        """Keep checking decision deadlines while the acceptance runs its final check."""
+        nonlocal acceptance
+
+        def run():
+            try:
+                if result := complete():
+                    source, (title, *lines) = result
+                    send_decision(source, tg, default_chat, title, *lines)
+            except OSError as error:
+                dj.job_action(job, "decision", "error", "acceptance_io_failed")
+                dj.log(f"job {job['id']} acceptance: {error!r}")
+            finally:
+                AWAKE.set()
+
+        acceptance = threading.Thread(target=run, name="accept-decision", daemon=True)
+        acceptance.start()
+
     AWAKE.set()
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
     last_start = time.monotonic() - dj.leases.START_GAP
@@ -202,14 +221,18 @@ def main():
                 AWAKE.set()
                 # A deploy doesn't restart this worker mid-job; pick up new code once NO job runs.
                 restart = restart or dj.code_hash() != started_with
-        if restart and not threads:
+        if acceptance and not acceptance.is_alive():
+            acceptance = None
+            restart = restart or dj.code_hash() != started_with
+        if restart and not threads and not acceptance:
             dj.log("new code deployed; exiting so systemd restarts the worker")
             return 0
         for path in dj.JOBS_DIR.glob("*.decision"):
             if not dj.ID_RE.fullmatch(path.stem):
                 continue
             try:
-                result = decisions.apply_submission(path.stem)
+                result = decisions.apply_submission(path.stem, can_accept=not (threads or acceptance or restart),
+                                                    dispatch_accept=dispatch_accept, tg=tg, default_chat=default_chat)
             except OSError as error:
                 dj.job_action({"id": path.stem}, "decision", "error", "submission_io_failed")
                 dj.log(f"job {path.stem} decision submission: {error!r}")
@@ -224,15 +247,14 @@ def main():
             jobs = dj.list_jobs(rejected=rejected)
             expired = list(decisions.expire(jobs))
             released = auto_release(jobs)
-            start, _ = dj.startable(jobs, mem_mb) if not restart else ([], {})
+            start, _ = dj.startable(jobs, mem_mb) if not (restart or acceptance) else ([], {})
             job = start[0] if start else None
             refused = job and not dj.root_checked(job, tg, default_chat, True)
             claimed = job and not refused and dj.claim(job, locked=True)
         for source in expired:
-            if source.get("pr_number"):
-                dj.job_action(source, "lease", "ok", "release", pr=source["pr_number"], trigger="decision_timeout")
-            send_decision(source, tg, default_chat, "⏳ Decision window ended",
-                          f"Files released after {decisions.DECISION_TIMEOUT // 3600} h. You can still decide.")
+            if not decisions.newer_continuation(source, jobs):
+                send_decision(source, tg, default_chat, "⏳ Decision window ended",
+                              f"Files released after {decisions.DECISION_TIMEOUT // 3600} h. You can still decide.")
         if expired:
             AWAKE.set()
         announce(released, tg, default_chat)  # after the lock: a chat send mustn't hold up the queue

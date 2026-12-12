@@ -61,7 +61,7 @@ class ReviewSteps:
             changed_paths = paths.split("\0")[:-1]
         return policy, policy.select(changed_paths)
 
-    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None):
+    def review_turn(self, rnd, ask, *, base_ref=None, changed_paths=None, publish=True):
         """Run a review in the existing session and post its verdict."""
         where = "the merge review" if rnd == "merge" else f"round {rnd}"
         base_ref = base_ref or self.base_ref
@@ -108,7 +108,8 @@ class ReviewSteps:
         if not found:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
-        self.post_review(rnd, result, commit)
+        if publish:
+            self.post_review(rnd, result, commit)
         if incomplete:
             raise NeedsAttention("The reviewer missed part of the diff.", unread_files=result["unread_files"])
         return result

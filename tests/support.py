@@ -235,23 +235,41 @@ def _migrate_job(checkpoint, trace_id=None):
 
 
 turn_record.migrate_job = _migrate_job
-USED_DECISIONS = {}  # nonce -> when root's check took it (the root-only dev-jobs-decisions.json)
+DECISION_POINTS = {}
+
+
+def _attest_decision(req, trace_id=None):
+    ROOT_CALLS.append(("attest_decision", trace_id))
+    if "head" in req:
+        point = DECISION_POINTS[req["job"]]
+        point.update({key: req[key] for key in ("head", "followups") if key in req})
+    else:
+        DECISION_POINTS[req["job"]] = dict(req)
+    return None
 
 
 def _check_decision(req, run=None, trace_id=None):
     import time
     ROOT_CALLS.append(("check_decision", trace_id))
-    now = int(time.time())
-    try:
-        jid, choice, nonce = ra_common.signed.check_decision(SIGN_KEY, req, now, USED_DECISIONS)
-    except ra_common.Refused as e:
-        return None, str(e), True
-    USED_DECISIONS[nonce] = now
-    return {"job": jid, "choice": choice}, None, False
+    point = DECISION_POINTS.get(req["job"])
+    if not point or req["digest"] != point["digest"]:
+        return None, "the saved review point changed", True
+    stamp = req["decision"]
+    if existing := point.get("decision"):
+        if existing["choice"] != "accept" or existing != stamp:
+            return None, "this decision was already used", True
+    else:
+        try:
+            ra_common.signed.check_decision(SIGN_KEY, dict(req, since=point["since"]), int(time.time()), {})
+        except ra_common.Refused as e:
+            return None, str(e), True
+        point["decision"] = stamp
+    return {"job": req["job"], "choice": stamp["choice"], "iat": stamp["iat"],
+            "head": point.get("head"), "followups": point.get("followups")}, None, False
 
 
+turn_record.attest_decision = _attest_decision
 turn_record.check_decision = _check_decision
-
 
 
 def agent_actions(action):

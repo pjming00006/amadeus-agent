@@ -213,7 +213,7 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
-                            also a paused job's decision turn (report_decision, same routing, no Retry)
+                            also a finished job's decision turn (report_decision, same routing, no Retry)
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND)
@@ -400,8 +400,8 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             signs agent-tasks create/followup/move/edit (the Lambda requires it, origin_kind from root)
                             and new dev jobs only for turns that may ask, never for a process detached from its
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
-                            rebuilds from it); `sign decision` / `check decision` authorize a finished job's owner
-                            choice; the bridge kills a turn's detached leftovers at its end
+                            rebuilds from it); `attest decision` binds a finished job's review point before
+                            `sign decision` / `check decision` take the owner's choice; the bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start
                             [--wait]/stop; root signs the request the wake-bot Lambda needs, src/gpu.py, signed.py
