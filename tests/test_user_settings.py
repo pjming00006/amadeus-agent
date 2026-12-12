@@ -6,6 +6,7 @@ import io
 import json
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError
 
@@ -129,13 +130,13 @@ class SettingsTest(unittest.TestCase):
     def test_host_reads_gpu_install_default_only_under_its_own_project(self):
         descriptor = {"bucket": "test-settings", "gpu_runtime_default_parameter": "/other/gpu-model/runtime-default"}
         ssm = support.FakeSSM({"/test/user-settings": json.dumps(descriptor),
-                               "/test/gpu-model/runtime-default": "2.5"})
+                               "/test/gpu-model/runtime-default": "0.5"})
         aws = mock.Mock()
         aws.client.side_effect = lambda service, **kwargs: {"ssm": ssm, "s3": self.objects}[service]
 
         store = user_settings.host_store(aws, "us-west-2", "test")
 
-        self.assertEqual(store.effective("gpu_runtime_hours"), (2.5, "default"))
+        self.assertEqual(store.effective("gpu_runtime_hours"), (0.5, "default"))
         self.assertEqual(ssm.calls, [("/test/user-settings", {}), ("/test/gpu-model/runtime-default", {})])
 
     def tool(self, *argv):
@@ -250,6 +251,66 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(self.store().effective("tasks_max"), (3, "stored"))
             self.assertEqual(len(records), 3)
 
+    def test_last_day_schedule_can_be_created_and_cadence_tightened(self):
+        from chats import parse
+
+        expr = "cron(0,50 0,23 L * ? *)"
+        now = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        records = []
+
+        def create(schedule, description):
+            records.append((schedule, schedule.task))
+
+        with (mock.patch.object(tasks, "now_utc", return_value=now),
+              mock.patch.object(tasks, "list_all", return_value=records),
+              mock.patch.object(tasks.schedule_store, "list_ids", return_value=[]),
+              mock.patch.object(tasks.schedule_store, "create", side_effect=create)):
+            task_id = tasks.create(parse("42"), "42", "Run", "Last day", expr, enabled=True)
+            self.assertEqual(records[0][0].id, task_id)
+            self.assertIn("Limit: 30 minutes", self.command("/settings set tasks_min_interval 30"))
+        self.assertEqual(self.store().effective("tasks_min_interval"), (30, "stored"))
+
+    def test_spring_forward_cadence_blocks_direct_and_proposed_settings(self):
+        from schedule_store import Schedule
+
+        expr = "cron(0,45 1,3 * * ? *)"
+        zone = ZoneInfo("America/Los_Angeles")
+        now = datetime(2026, 3, 7, 12, tzinfo=zone)
+        records = []
+        schedule = Schedule(id="tabcd", expression=expr, enabled=True, timezone=zone.key)
+        tasks.validate_expression(expr, minimum=15, now=now)
+        with self.assertRaisesRegex(ValueError, "at least 30 minutes"):
+            tasks.validate_expression(expr, minimum=30, now=now)
+        with (mock.patch.object(tasks, "now_utc", return_value=now.astimezone(timezone.utc)),
+              mock.patch.object(tasks, "list_all", return_value=records)):
+            code, _, err = self.tool("propose", "tasks_min_interval", "30")
+            self.assertEqual(code, 0, err)
+            card = self.sent[-1][1]
+            records.append((schedule, {}))
+            self.assertIn("Schedule tabcd runs more often", self.command("/settings set tasks_min_interval 30"))
+            self.assertIn("Schedule tabcd runs more often", json.loads(self.tap(card)["body"])["text"])
+            self.assertEqual(self.store().effective("tasks_min_interval"), (15, "default"))
+
+    def test_cron_skips_missing_time_and_uses_second_repeated_time(self):
+        zone = ZoneInfo("America/Los_Angeles")
+        spring = datetime(2026, 3, 8, 0, tzinfo=zone)
+        self.assertEqual(tasks.next_run("cron(30 2 * * ? *)", spring, zone=zone).day, 9)
+        fall = datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)
+        repeated = tasks.next_run("cron(30 1 * * ? *)", fall, zone=zone)
+        self.assertEqual(repeated.fold, 1)
+        self.assertEqual(repeated.hour, 1)
+        self.assertEqual(repeated.minute, 30)
+
+    def test_limits_views_show_the_effective_gpu_install_override(self):
+        import os
+
+        parameter = "/test/gpu-model/runtime-default"
+        for raw, shown in (("0.5", "0.5 hours"), ("0.0", "0 hours")):
+            with (self.subTest(raw=raw), mock.patch.dict(os.environ, {"GPU_RUNTIME_DEFAULT_PARAMETER": parameter}),
+                  mock.patch.object(handler, "ssm", support.FakeSSM({parameter: raw}))):
+                self.assertIn(shown, self.command("/settings limits"))
+                self.assertIn(shown, self.tool("show", "limits")[1])
+
     def test_host_proposal_fence_refuses_a_stale_reduction(self):
         import settings_host
         from ra_common import signed
@@ -289,9 +350,11 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("3 waiting at once", out)
         self.assertIn("10 proposals per rolling 24 h", out)
         self.assertIn("owner's local calendar day", out)
-        self.assertIn("per UTC calendar day, per alias", out)
+        self.assertIn("per calendar day in the installed time zone, per alias", out)
         self.assertIn("System ceilings (read-only)", out)
-        self.assertIn("GitHub logs", self.command("/settings limits"))
+        chat = self.command("/settings limits")
+        self.assertIn("GitHub logs", chat)
+        self.assertIn("per calendar day in the installed time zone, per alias", chat)
         self.assertIn("Unknown setting", self.command("/settings set github_rate 99"))
         self.assertIn("whole number", self.command("/settings set email_total 2.5"))
         self.assertIn("Use a number", self.command("/settings set model_gateway_daily_usd_luna nan"))

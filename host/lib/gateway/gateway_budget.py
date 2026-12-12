@@ -69,9 +69,14 @@ def notice_dir():
     return tracing.base_dir() / "models" / ".budget-notices"
 
 
-def flag_notice(day, alias, trace_id, limit=None):
+def cap_message(limit):
+    return f"Model budget reached. Limit is ${limit:g} per day in the installed time zone."
+
+
+def flag_notice(day, alias, trace_id, limit=None, *, reset_at=None):
     """Publish the first cap refusal of the day to the bridge, with metadata only."""
     with locked():
         path = notice_dir() / f"{day}.json"
         if not path.exists():
-            host_config.write_json(path, {"day": day, "alias": alias, "trace_id": trace_id, "limit": limit})
+            host_config.write_json(path, {"day": day, "alias": alias, "trace_id": trace_id,
+                                         "limit": limit, "reset_at": reset_at})

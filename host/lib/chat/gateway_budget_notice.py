@@ -1,6 +1,5 @@
 """Send the first daily gateway budget refusal to the owner's private chat."""
 
-from datetime import datetime, timedelta, timezone
 import pathlib
 import threading
 
@@ -42,15 +41,11 @@ def send(bridge, marker):
             return
         trace_id = tracing.valid_trace_id(marker.get("trace_id")) or tracing.new_trace_id()
         limit = marker.get("limit")
-        reason = (f"Model budget reached. Limit is ${limit:g} per UTC day."
-                  if type(limit) in (float, int) else "daily model budget reached")
-        reset = None
-        if limit:
-            try:
-                midnight = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(days=1)
-                reset = user_settings.local_reset(midnight.timestamp(), host_config.zone(host_config.owner_tz_name()))
-            except ValueError:
-                pass
+        reason = (gateway_budget.cap_message(limit)
+                  if type(limit) in (float, int) else "Daily model budget reached.")
+        reset_at = marker.get("reset_at")
+        reset = (user_settings.local_reset(reset_at, host_config.zone(host_config.owner_tz_name()))
+                 if reset_at is not None else None)
         text = notice("❌ Hosted requests paused", ("Model", alias), ("Date", day), ("Reason", reason),
                       ("Resets", reset))
         sent = bridge.notices.send_text(owner_notice.Private(bridge.owner), text).ids

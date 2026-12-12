@@ -182,7 +182,7 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import Failed, Refused, user_settings  # noqa: E402
+from ra_common import EMAIL_QUOTA_FOOTER, Failed, Refused, user_settings  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, correspondents, delegations, files, google, history, signed  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
@@ -1290,6 +1290,12 @@ def apply_sendas(token, now=None):
     return text
 
 
+class DraftRateLimited(approval.RateLimited):
+    def __init__(self, reason, preview):
+        super().__init__(reason)
+        self.preview = preview
+
+
 class PeerBudget(Refused):
     def __init__(self, name, limit):
         super().__init__(f"{name} reached the limit of {limit} sends in 24 hours. The draft stays pending.")
@@ -1344,7 +1350,8 @@ def take_draft(token, now, registry=None):
             raise Refused(f"draft {did} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"draft {did} expired")
-        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        preview = render_preview(meta, h)
+        if not signed.matches(approval.preview_sha(preview), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
         link_request_trace(meta)
         why = sender_still_set_up(meta) if token["a"] != "discard" else None
@@ -1370,11 +1377,15 @@ def take_draft(token, now, registry=None):
                     e.receive["subject_id"] == "ra" for e in peers) else None
                 if thread in paused or correspondents.trips(SECRETS_DIR, thread, now) > correspondents.LOOP_TRIPS:
                     raise Refused(f"thread {thread} is paused. Resume it before tapping Send.")
-                reserve_peer_send(meta, registry, peers, now)
             elif registry.owner and registry.owner.address not in meta["to"] + meta.get("cc", []):
                 raise Refused("the owner copy changed; ask the agent to propose the email again")
-        if token["a"] != "discard" and not peers:
-            take_send_slots(meta["external"], now)
+        try:
+            if peers:
+                reserve_peer_send(meta, registry, peers, now)
+            elif token["a"] != "discard":
+                take_send_slots(meta["external"], now)
+        except approval.RateLimited as exc:
+            raise DraftRateLimited(str(exc), preview) from exc
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         used.pop("body", None)
         write_private(draft_file(did, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -1472,7 +1483,7 @@ def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
     code, failed, did, chat = 0, "❌ Email not sent", None, None
-    show, quota_refusal = True, False
+    show, quota_preview = True, None
     trace("email.approval")
     try:
         try:
@@ -1502,7 +1513,8 @@ def cmd_approval(stdin):
         trace("email.send", outcome="refused", reason="peer_budget", draft_id=did)
         outcome("approval-refused", [], "", reason="peer_budget", draft=did)
     except Refused as e:
-        quota_refusal = isinstance(e, approval.RateLimited)
+        if isinstance(e, DraftRateLimited):
+            quota_preview = e.preview
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
         try:
@@ -1512,16 +1524,17 @@ def cmd_approval(stdin):
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-    notified = not quota_refusal
+    notified = quota_preview is None
     try:
-        if show and not quota_refusal:
+        if show and quota_preview is None:
             invoke_bot({"email_notice": approval.with_chat(
                 {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     result = {"text": text, "ok": code == 0, "notified": notified}
-    if quota_refusal:
-        result["quota_refusal"] = True
+    if quota_preview is not None:
+        result.update(quota_refusal=True, preview=quota_preview,
+                      quota_footer=EMAIL_QUOTA_FOOTER + text.split("rate limit: ", 1)[-1])
     print(json.dumps(result, ensure_ascii=False))
     return code
 

@@ -23,6 +23,6 @@ prevent lowering the task quota to three. Apply checks again in case more work w
 the card was posted. Recent usage remains in its original window. Running dev jobs and GPU boots
 keep the limits they started with.
 
-The GPU setup command publishes a positive local `DAILY_CAP_HOURS` override as the install
-default. A saved Settings value takes precedence for later starts. If the GPU box cannot read its
+The GPU setup command publishes a local `DAILY_CAP_HOURS` override, including zero to disable the cap, as the
+install default. A saved Settings value takes precedence for later starts. If the GPU box cannot read its
 boot cap, its local idle and runtime checks still run.

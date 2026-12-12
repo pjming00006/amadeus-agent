@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from datetime import timedelta
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import support
@@ -21,6 +22,7 @@ import support
 support.stub_boto3()
 import task_alerts  # noqa: E402
 from tracing import task_report  # noqa: E402
+from chat import owner_notice  # noqa: E402
 import task_schedule as ts  # noqa: E402
 from tracing import tracing  # noqa: E402
 
@@ -176,9 +178,30 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(task_report.main(["--now", NOW.isoformat()]), 0)
         self.assertEqual(len(out), 1)
         subject, body, options = out[0]
-        self.assertEqual(options, {"html": True})
+        self.assertTrue(options["html"])
+        self.assertTrue(tracing.valid_trace_id(options["trace_id"]))
         self.assertIn("<strong>Runs</strong> → 0 (GitHub 0, host 0)", body)
         return subject, html.unescape(body.split("</div>", 1)[0].removeprefix("<div>").replace("<br>", ""))
+
+    def test_quota_blocked_timer_notifies_owner_without_a_turn(self):
+        reason = "20 emails per 24 hours already. Next slot after Mon Nov 30 11:00 PST."
+        notices = mock.Mock()
+        notices.send_text.return_value.ids = [42]
+        with (mock.patch.object(task_alerts, "list_tasks", return_value=[]),
+              mock.patch.object(task_alerts, "send_email", side_effect=task_alerts.EmailQuotaReached(reason)) as mail,
+              mock.patch.object(owner_notice, "worker_channel", return_value=(notices, "42")),
+              mock.patch.object(tracing, "write_action") as action,
+              mock.patch.object(tracing, "write_turn") as turn):
+            self.assertEqual(task_report.main(["--no-wait"]), 0)
+        notices.send_text.assert_called_once()
+        destination, body = notices.send_text.call_args.args
+        self.assertEqual(destination, owner_notice.Private(None))
+        self.assertIn(reason, body)
+        self.assertNotIn("Scheduled tasks weekly:", body)
+        trace_id = mail.call_args.kwargs["trace_id"]
+        self.assertEqual(notices.send_text.call_args.kwargs["trace_id"], trace_id)
+        action.assert_called_once_with("task_report", "owner_notice.task_report_email", "ok", None, trace_id)
+        turn.assert_not_called()
 
     def test_week_window(self):
         for now in (NOW, at(30, 0, 1), datetime.datetime(2026, 12, 1, 15, tzinfo=LA), at(29, 23)):

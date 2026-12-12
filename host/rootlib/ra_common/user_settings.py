@@ -62,10 +62,10 @@ for tool, label, pending, daily in (
 HOSTED_ALIASES = ("luna", "deepseek-flash", "deepseek-pro")
 for alias in HOSTED_ALIASES:
     key = f"model_gateway_daily_usd_{alias}"
-    REGISTRY[key] = quota(alias, 2.0, 0, 1000, "USD per UTC calendar day, per alias", source=key)
+    REGISTRY[key] = quota(alias, 2.0, 0, 1000, "USD per calendar day in the installed time zone, per alias", source=key)
 
 REGISTRY.update({
-    "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot", source="gpu_runtime_hours"),
+    "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)", source="gpu_runtime_hours"),
     "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
     "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
     "dev_review_rounds": quota("Dev review rounds", 3, 1, 10, "per new dev job; review-only jobs get one"),
@@ -223,7 +223,7 @@ def gpu_install_cap(get_parameter):
     value = float(raw)
     if not math.isfinite(value) or value < 0:
         raise ValueError("Invalid installed GPU runtime limit.")
-    return value or None
+    return value
 
 
 class Store:
