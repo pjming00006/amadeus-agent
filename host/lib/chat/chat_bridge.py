@@ -1,6 +1,6 @@
-"""The chat bridge's queue loop (Bridge): long-polls the SQS queue the chat webhook fills, answers commands and
-buttons at once (lib/chat/bridge_controls.py) and runs agent turns on worker threads (lib/chat/bridge_workers.py)
-through lib/chat/turn_core.py. Platform-neutral: it takes a turn_channel.TurnChannel; lib/chat/telegram_bridge.py
+"""The chat bridge's queue loop (Bridge): long-polls the SQS queue the chat webhook fills, answers commands at once
+(lib/chat/bridge_controls.py), hands host button taps to lib/chat/bridge_buttons.py and runs agent turns on worker
+threads (lib/chat/bridge_workers.py) through lib/chat/turn_core.py. Platform-neutral: it takes a turn_channel.TurnChannel; lib/chat/telegram_bridge.py
 builds the Telegram one and starts the loop.
 """
 
@@ -12,7 +12,7 @@ import time
 import host_config  # same directory
 import idle_stop
 from chat.settings_barrier import SettingsBarrier
-from chat import chat_album, chat_decisions, group_cards, overview
+from chat import bridge_buttons, chat_album, chat_decisions, group_cards, overview
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, mail_turns, turn_core
 from chat.bridge_controls import Controls, command_name
 from chat.bridge_workers import Workers
@@ -176,16 +176,7 @@ class Bridge(Controls, Workers):
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if (body.get("command") in ("idle_summary", "fallback")
-                and str(body.get("user_id")) in self.allowed):
-            self.queue_setting_turn(body, mid, receipt, sent)
-            return
-        if body.get("command") in self.BUTTONS:  # buttons: answered now
-            if (str(body.get("user_id")) in self.allowed
-                    and body["command"] in ("go", "stay", "idle_new")):
-                self.start_setting(body, sent, body["command"], lambda: self.button(body, mid, receipt, sent), receipt)
-            else:
-                self.button(body, mid, receipt, sent)
+        if bridge_buttons.handle(self, body, mid, receipt, sent):  # host buttons: answered now or queued as a turn
             return
         if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption
             body = dict(body, text="".join(text.split(None, 1)[1:]), here=True)
