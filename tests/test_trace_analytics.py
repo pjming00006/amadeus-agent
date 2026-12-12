@@ -1,9 +1,11 @@
 """Offline tests for trace analytics (host/analytics dbt project, lib/tracing/trace_analytics.py).
 
 Always run: the report text (bold label -> value lines, no tables), the pinned + hash-locked
-requirements, an idempotent install, dbt's environment and the agentctl wiring.
+requirements, an idempotent install, dbt's environment, the agentctl wiring and where the profile sets
+the spill directory.
 With the analytics venv installed (the host after a deploy, or RA_ANALYTICS_VENV): dbt build on a
-small fixture dataset, the fct/mart numbers, a missing tools/ (and actions/) dir, and no traces at all.
+small fixture dataset, the fct/mart numbers, a missing tools/ (and actions/) dir, no traces at all,
+CI results with real-sized test lists in the default memory, and a new connection after a spill.
 CI has no dbt, so those skip there.
 """
 
@@ -899,3 +901,84 @@ class CiModelsTest(unittest.TestCase):
                                f"where source = 'github' and test_id = '{CASE}' order by days")
             self.assertEqual(rows, [{"days": 7, "failures": 2, "flaky_count": 1, "p50_s": 3.0, "max_s": 3.0},
                                     {"days": 30, "failures": 3, "flaky_count": 1, "p50_s": 3.0, "max_s": 3.0}])
+
+    def test_large_test_lists_build_in_the_default_memory(self):
+        # Each ci.run carries every test id and duration (~0.5 MB here, like the real ones). Parsing that meta
+        # per key, sorting it in the dedupe window or copying the lists into every test row took >256 MB.
+        cases = [f"test_big.T.test_case_{i:05d}" for i in range(9000)]
+        stamp = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).isoformat()
+        stamp = stamp.replace("+00:00", "Z")
+        tests = {"v": 2, "ran": len(cases), "passed": len(cases), "failed": [], "errors": [], "skipped": 0,
+                 "duration_s": 9.0, "passed_tests": cases, "durations": {c: 0.001 for c in cases},
+                 "slowest": [{"id": cases[0], "s": 0.001}]}
+        runs = 30
+        events = [{"v": 1, "type": "action", "action": "ci.run", "outcome": "ok", "trace_id": tracing.new_trace_id(),
+                   "ts": stamp, "meta": {"source": "host", "repo": "owner/repo", "pr": n, "head_sha": f"{n:040x}",
+                                         "base_sha": "b" * 40, "workflow": "validate", "job": "validate",
+                                         "conclusion": "success", "summary_status": "ok", "tests": tests}}
+                  for n in range(runs)]
+        with tempfile.TemporaryDirectory() as base:
+            write_fixture(base, fixture={f"turns/{stamp[:10]}.jsonl": events})
+            self.assertGreater((pathlib.Path(base) / f"turns/{stamp[:10]}.jsonl").stat().st_size, 15_000_000)
+            env = dict(os.environ)
+            env.pop("RA_DUCKDB_MEMORY", None)
+            with mock.patch.dict(os.environ, env, clear=True):
+                built = run_cli(base, "build")
+            self.assertEqual(built.returncode, 0, built.stdout[-3000:] + built.stderr[-3000:])
+            self.assertEqual(query(base, "select count(*) as n, count(slowest) as timed from marts.mart_ci_runs"),
+                             [{"n": runs, "timed": runs}])
+            columns = {r["column_name"] for r in query(base, "select column_name from information_schema.columns "
+                                                              "where table_name = 'mart_ci_runs'")}
+            self.assertFalse(columns & {"passed_tests", "failed_tests", "errored_tests", "test_durations"}, columns)
+            self.assertEqual(query(base, "select count(*) as n, count_if(duration_s is not null) as timed "
+                                         "from marts.fct_ci_tests"), [{"n": runs * len(cases), "timed": runs * len(cases)}])
+            self.assertEqual(query(base, "select count(meta) as kept from staging.stg_actions where action = 'ci.run'"),
+                             [{"kept": 0}])
+
+
+PROFILES = ROOT / "host/analytics/profiles.yml"
+
+# What dbt-duckdb (1.11) does with the profile: config_options when it opens the database, every `settings`
+# entry as a SET on each new connection (environments initialize_cursor). Here after a query that spilled.
+SPILL_THEN_NEW_CONNECTION = r"""
+import duckdb, os, re, sys, yaml
+profiles, db = sys.argv[1], sys.argv[2]
+out = yaml.safe_load(open(profiles))["remote_agent_traces"]["outputs"]["host"]
+def render(value):
+    value = re.sub(r"\{\{ env_var\('RA_WAREHOUSE'[^}]*\}\}", db, str(value))
+    return re.sub(r"\{\{ env_var\('RA_DUCKDB_MEMORY'[^}]*\}\}", "256MB", value)
+con = duckdb.connect(db, config={k: render(v) for k, v in (out.get("config_options") or {}).items()})
+def connection():
+    cur = con.cursor()
+    for key, value in out["settings"].items():
+        cur.execute(f"SET {key} = '{render(value)}'")
+    return cur
+cur = connection()
+cur.execute("SET memory_limit = '32MB'")
+cur.execute("create table t as select i, md5(i::varchar) as s from range(2000000) r(i) order by s")
+temp = con.execute("select current_setting('temp_directory')").fetchone()[0]
+print("spilled" if os.path.isdir(temp) else "no spill", temp)
+connection().execute("select count(*) from t").fetchone()
+print("next connection ok")
+"""
+
+
+class ProfileTest(unittest.TestCase):
+    def test_temp_directory_is_set_once_per_database(self):
+        import yaml
+        out = yaml.safe_load(PROFILES.read_text())["remote_agent_traces"]["outputs"]["host"]
+        # dbt-duckdb re-SETs `settings` on every connection, and DuckDB refuses to switch temp_directory
+        # after a spill, so every model after the first spill failed.
+        self.assertNotIn("temp_directory", out["settings"])
+        self.assertTrue(out["config_options"]["temp_directory"].endswith(".duckdb') }}.tmp"))
+        self.assertEqual(out["settings"]["memory_limit"], "{{ env_var('RA_DUCKDB_MEMORY', '256MB') }}")
+
+    @unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+    def test_a_spill_does_not_break_the_next_connection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", SPILL_THEN_NEW_CONNECTION,
+                                str(PROFILES), str(pathlib.Path(tmp) / "warehouse.duckdb")],
+                               capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertIn("spilled", p.stdout)
+        self.assertIn("next connection ok", p.stdout)

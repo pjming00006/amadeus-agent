@@ -1,13 +1,27 @@
 -- Include untimed suite fixture failures. A case reported in both failure lists counts once per run.
-with observations as (
-  select r.run_key, test_id,
-    map_extract_value(r.test_durations, test_id) as duration_s,
-    list_contains(r.passed_tests, test_id) as passed,
-    coalesce(list_contains(r.failed_tests, test_id), false) as failed,
-    coalesce(list_contains(r.errored_tests, test_id), false) as errored
-  from {{ ref('mart_ci_runs') }} r,
-  unnest(list_distinct(list_concat(map_keys(r.test_durations), r.failed_tests, r.errored_tests))) tests(test_id)
-  where r.summary_status = 'ok'
+-- The test ids come from the files one event at a time (macros/ci_runs.sql), not from mart_ci_runs' lists:
+-- a lateral unnest over those copied every run's full lists into each of its test rows (GBs per build).
+with entries as (
+  select trace_id, recorded_at, passed_tests is not null as passed_known,
+    unnest(list_concat(
+      list_transform(map_entries(test_durations), lambda x: {'test_id': x.key, 'list': 'durations', 'duration_s': x.value}),
+      list_transform(failed_tests, lambda x: {'test_id': x, 'list': 'failed', 'duration_s': null::double}),
+      list_transform(errored_tests, lambda x: {'test_id': x, 'list': 'errors', 'duration_s': null::double}),
+      list_transform(passed_tests, lambda x: {'test_id': x, 'list': 'passed', 'duration_s': null::double})
+    ), recursive := true)
+  from ({{ ci_run_test_lists() }}) lists
+), observations as (
+  select r.run_key, e.test_id,
+    -- A map key appears once per run, so this is the run's duration for the case or NULL.
+    max(e.duration_s) as duration_s,
+    case when bool_or(e.passed_known) then bool_or(e.list = 'passed') end as passed,
+    bool_or(e.list = 'failed') as failed,
+    bool_or(e.list = 'errors') as errored
+  from entries e
+  join {{ ref('mart_ci_runs') }} r using (trace_id, recorded_at)
+  where r.summary_status = 'ok' and e.test_id is not null
+  group by r.run_key, e.test_id
+  having bool_or(e.list <> 'passed')
 )
 select r.run_key, r.repo, r.source, r.completed_at, t.test_id, t.duration_s, t.failed, t.errored,
   -- Only an explicit successful case on a passing attempt demonstrates recovery.
