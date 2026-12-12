@@ -228,10 +228,8 @@ def continued_review_prompt(job, branch, pr_number, summary, last_comment, round
 class ContinueSteps:
     """Check out a continued job and find or open its PR before review."""
 
-    def checkout_continued(self, repo_dir, gh, base, dev_dir):
-        """A continued job's worktree on the existing branch (job["continues"]); returns (branch, open PR or None).
-        Refuses anything but an agent/* branch of this repo that is on origin."""
-        cont = self.job["continues"]  # Retry verifies this against the signed queue record.
+    def checkout_continued(self, repo_dir, gh, base, dev_dir, cont, *, exact_branch=False):
+        """Check out an existing branch on origin. Return the branch and its open PR, if named."""
         pr = None
         branch = cont.get("branch")
         if cont.get("pr"):
@@ -243,7 +241,7 @@ class ContinueSteps:
                 self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
             if (pr.get("head", {}).get("repo") or {}).get("full_name") != gh.repo:
                 self.fail(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
-            if self.job.get("continuation_of") and branch != pr["head"]["ref"]:
+            if (exact_branch or self.job.get("continuation_of")) and branch != pr["head"]["ref"]:
                 self.fail(f"PR #{cont['pr']} has a different branch.", reason="pr_head_changed")
             branch = pr["head"]["ref"]
         try:

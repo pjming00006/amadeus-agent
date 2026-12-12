@@ -15,9 +15,9 @@ sign(what, obj): `sudo ra-turn sign task|job|decision` -> root's signed request 
 dev_jobs.queue_job, agent-dev decide); check_decision(req): `sudo ra-turn check decision` (the dev-job worker);
 check_job(job): `sudo ra-turn check job` (the dev-job runner, before it runs a job); verify_job(job): `sudo ra-turn
 verify job` (the bridge's Retry tap: root's own copy of the failed job, when its record wasn't changed);
-All return
-(result, problem, refused): refused is True when root said no (exit 3), not when it couldn't be asked. trace_id:
+These return (result, problem, refused): refused is True when root said no (exit 3), not when it couldn't be asked. trace_id:
 passed to root as RA_TRACE_ID (sudo keeps it), so root's action event joins the job's trace.
+attest_decision(req) writes the worker's review point or acceptance checkpoint and returns a problem or None.
 
 kill_strays(): the bridge, after every turn: kills the agent user's processes left in the bridge's service that are
 no longer under the bridge (a turn's child that detached itself, e.g. `setsid nohup ... &`), so nothing a turn
@@ -163,8 +163,14 @@ def check_job(job, run=None, trace_id=None):
 
 def check_decision(req, run=None, trace_id=None):
     """Root checks the owner's signed decision for a finished job (`sudo ra-turn check decision`, the runner only).
-    req: {"job", "since", "decision"}. -> ({"job", "choice"}, None, False) or (None, problem, refused)."""
+    req: {"job", "digest", "decision"}. The verified response includes the submission time and any checked head."""
     return _json_answer(*_root(["check", "decision"], req, run, trace_id))
+
+
+def attest_decision(req, trace_id=None):
+    """Keep the worker's review digest or its checked acceptance head in root-owned storage."""
+    _, problem, _ = _root(["attest", "decision"], req, trace_id=trace_id)
+    return problem
 
 
 def sign_continuation(job, trace_id=None):

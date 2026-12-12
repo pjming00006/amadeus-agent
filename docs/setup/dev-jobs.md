@@ -74,7 +74,9 @@ findings in the conversation that queued the job, or through the dev chat route.
 - **Early** means a new job finished review round 2 with blocking findings and had another round
   available. Choose `continue` to queue one fix and review round, `accept` to record the findings
   as PR follow-ups, or `stop` to release the files and leave the PR open. Acceptance checks that the
-  reviewed commit is still current and merges cleanly.
+  reviewed commit is still current. If the base moved and now conflicts, the worker syncs the branch
+  and reviews the resolution before recording acceptance. If GitHub publication is interrupted, the
+  worker retries the same acceptance.
 - **Final** means the last allowed review of a new job or continuation still had blocking findings.
   Choose `more3` or `more1` to queue up to three or one fix and review rounds, or `release` to
   release the files and leave the PR open. A continuation can end with another final decision.
