@@ -118,12 +118,14 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
         try:
             origin = owner_notice.Origin(chat_id)
             message_id = body.get("message_id")
-            if quota_result and message_id and body.get("card_buttons") and quota_result.get("preview"):
+            if quota_result and message_id and body.get("card_buttons") and quota_result.get("quota_hash"):
                 footer = quota_result["quota_footer"]
+                digest = quota_result["quota_hash"]
                 card = "\n".join(filter(None, (quota_result["preview"], body.get("routing_footer"), footer)))
+                buttons = [[(label, cb.rsplit(":", 1)[0] + ":" + digest) for label, cb in row]
+                           for row in body["card_buttons"]]
                 try:
-                    edited = body.get("retry_footer") == footer or notices.edit_text(
-                        origin, message_id, card, buttons=body["card_buttons"])
+                    edited = token["h"] == digest or notices.edit_text(origin, message_id, card, buttons=buttons)
                 except Exception:  # noqa: BLE001 (reply if the card is no longer editable)
                     edited = False
                 if edited:

@@ -982,21 +982,20 @@ def ensure_running(trace_id=None, via="schedule", origin=None):
         queued_wake_event(trace_id, via, "noop", "already_starting_or_running", origin_trace_id=origin)
 
 
-def handle_scheduled(event_task):
+def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     """EventBridge Scheduler fired a task: queue its prompt, then make sure the host runs.
 
-    The host's role may invoke this function too, so event_task is not trusted: only its id is used, and the
-    task that runs is the stored schedule's (tasks.fired: in the task group, active, due now). Anything else
-    is refused: logged and recorded (id + reason code), nothing queued."""
+    The host's role may invoke this function too. Use the stored task and authenticate Scheduler's
+    occurrence time before using it (tasks.fired). Refusals are recorded with an id and reason code."""
     import eventbridge_schedules
     import tasks
-    found, reason = tasks.fired(event_task)
+    found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
     if found is None:
         print(f"refused scheduled task: {reason}")
         tasks.refused_fire(event_task, reason)
         eventbridge_schedules.migrate_one_time()
         return
-    s, task = found
+    s, task, occurrence = found
     trace_id = activity.new_trace_id()
     kind = "followup" if task.get("kind") == "followup" else "task"
     origin_trace_id = task.get("origin_trace_id")
@@ -1005,7 +1004,7 @@ def handle_scheduled(event_task):
         # A to-do runs no agent: the host's bridge sends its card and keeps the occurrence (lib/chat/todos.py).
         details["kind"] = "todo"
         try:
-            send_to_bridge(tasks.todo_body(s, task, trace_id))
+            send_to_bridge(tasks.todo_body(s, task, trace_id, occurrence))
         except Exception:
             activity.record(kind, "fire", "failed", task["id"], "system", details=dict(details, reason="dispatch_failed"))
             raise
@@ -1108,7 +1107,8 @@ def dispatch(event, context):
         eventbridge_schedules.migrate_one_time()
         return None
     if "scheduled_task" in event:
-        handle_scheduled(event["scheduled_task"])
+        handle_scheduled(event["scheduled_task"], firing_key=event.get("firing_key"),
+                         scheduled_time=event.get("scheduled_time"))
         return None
     if "task_request" in event:
         import tasks

@@ -244,13 +244,11 @@ def handle_notice(req, kind="email"):
     return {"ok": result.ok}
 
 
-def queue_signed(tap, queue, token, toast, *, kind=None, trace_id=None, keep=False, retry_footer=None, routing_footer=None):
+def queue_signed(tap, queue, token, toast, *, kind=None, trace_id=None, keep=False, routing_footer=None):
     """Queue a signed token for the host like a chat message (waking it) under body key queue
     (email_approval, drive_approval, ...), acknowledge the tap and remove the card's buttons:
     unless root may allow another tap (keep=True)."""
     body = cards.bridge_body(tap, copy_buttons=kind == "email", **{queue: token})
-    if retry_footer:
-        body["retry_footer"] = retry_footer
     if routing_footer:
         body["routing_footer"] = routing_footer
     if keep:
@@ -304,7 +302,7 @@ def handle_callback(tap, kind="email"):
         return cards.ack(tap, "Not allowed.")
     # The tapped button must carry the label handle_proposal gives that action: with the bot token the agent
     # could put "Discard" on a send/share/approve button, or a button on a message of its own.
-    if (not text or tap.markup != cards.PLAIN
+    if (not text or tap.markup != cards.PLAIN or (kind == "email" and (type(tap.message) is not int or tap.message <= 0))
             or not tap.label_is(*filter(None, (k["labels"][tap.action], k.get("old_labels", {}).get(tap.action))))):
         print(f"{kind} callback on a message that can't be a preview")
         record("refused", "not the request's own preview")
@@ -332,13 +330,17 @@ def handle_callback(tap, kind="email"):
             routing_footer, text = footer, preview  # Root still compares the entire original preview.
     token = {"v": 1, "id": rid, "h": tap.token, "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
+    if kind == "email":
+        # Root requires a card-specific MAC on the buttons before accepting a quota footer.
+        token.update(card=f"{chat_id}:{tap.message}",
+                     footer=hashlib.sha256(retry_footer.encode()).hexdigest() if retry_footer else "")
     token["sig"] = owner_decision.sign(kind, key, token)
     print(f"{kind} request {rid}: {action} approved by {user_id}")
     # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
     keep = kind in ("peer", "email")
     toast = "Checking the draft…" if kind == "email" and action != "discard" else k["results"][action]
     return queue_signed(tap, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep,
-                        retry_footer=retry_footer, routing_footer=routing_footer if kind == "email" else None)
+                        routing_footer=routing_footer if kind == "email" else None)
 
 
 def handle_peer_callback(tap):
