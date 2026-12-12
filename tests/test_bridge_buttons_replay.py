@@ -58,7 +58,7 @@ def plain(value):
 class FakeBridge(chat_bridge.Bridge):
     """Bridge.dispatch and Bridge.button as they are; every call they make records itself in self.log."""
 
-    def __init__(self):  # noqa: D107 (no SQS, state or workers)
+    def __init__(self):  # no SQS, state or workers
         self.log = []
         self.cond = threading.Condition()
         self.done, self.pending = set(), {}

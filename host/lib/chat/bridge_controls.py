@@ -30,9 +30,8 @@ buttons and the idle notice.
   {"command": "pr_rescan"}  the GitHub webhook (no user, from the Lambda): unattended() hands it to
                         lib/devjobs/pr_sync.py request_rescan (own thread); never a turn, a reply or owner activity
 
-The Lambda turns the button taps into {"command": "stay"|"idle_new"|"idle_summary"|"go"|"retry_job"|"sync_pr"|"sync_ignore",
-"token": ...}
-queue messages.
+The Lambda turns the button taps into {"command": <action>, "token": ...} queue messages; lib/chat/bridge_buttons.py
+routes them (its ACTIONS table) to the handlers here and in lib/devjobs.
 Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the turn core (lib/chat/turn_core.py), so
 tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
 """
@@ -47,6 +46,7 @@ import named_profiles
 import accounts  # same directory
 import host_config
 from chat.settings_barrier import current_change, unchanged
+from chat import bridge_buttons
 from chat import owner_notice
 from chat import capability_card
 from chat import chat_decisions
@@ -60,7 +60,7 @@ from chat import dev_chat
 from chat import group_cards
 from chat.chat_turn import run_with_typing
 from chat import overview
-from devjobs import ci_results, dev_job_gates, job_failures
+from devjobs import ci_results, dev_job_gates
 from devjobs import pr_sync
 from ra_common import Failed, Refused
 from tracing import tracing
@@ -104,8 +104,6 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
-    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore",
-               "capabilities", "release_job", "decide_job")
 
     def start_setting(self, body, sent, action, operation, receipt):
         key = str(body["chat_id"])
@@ -553,7 +551,7 @@ class Controls:
             return chat_decisions.receive(self, body)
         pr_sync.request_rescan(body.get("repo"), self.notices, getattr(self, "owner", None), body.get("trace_id"))
 
-    # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----
+    # Buttons (lib/chat/bridge_buttons.py routes the taps; these are the handlers it calls) ----
 
     def waiting(self, key, after=None, *, before=None, notice_token=None):
         """A chat turn is running or waiting, optionally after a timestamp. With cond held."""
@@ -569,52 +567,8 @@ class Controls:
                    and in_range(i["sent"] or 0) for i in self.pending.values())
 
     def button(self, body, mid, receipt, sent):
-        action = body.get("command")
-        if action != "decide_job":
-            self.delete(receipt)
-        trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
-        body = dict(body, trace_id=trace_id)
-        user_id = str(body.get("user_id"))
-        if user_id not in self.allowed or (action == "decide_job" and user_id != str(self.owner)):
-            if action == "decide_job":
-                self.delete(receipt)
-            tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
-            log(f"ignored a button from user {body.get('user_id')}")
-            return
-        if action == "capabilities":
-            self.control(body, action, self.show_capabilities, body)
-        elif action == "stay":
-            return self.control(body, action, self.tap_stay, body, mid, sent)
-        elif action == "go":
-            return self.control(body, action, self.switch_to, body["chat_id"], str(body.get("token") or ""))
-        elif action == "retry_job":
-            def retry(job):
-                try:
-                    return job_failures.retry(job, trace_id=trace_id)
-                except Exception:
-                    tracing.write_action("bridge", "bridge.retry_job", "error", "retry_failed", trace_id)
-                    raise
-
-            threading.Thread(target=self.answer, args=(body["chat_id"], "retry", retry,
-                                                       str(body.get("token") or "")), daemon=True).start()
-        elif action == "decide_job":
-            def decide():
-                self.control(body, action, job_failures.tap_decision, self.notices, body)
-                self.delete(receipt)  # keep the queued tap until its command has run
-
-            threading.Thread(target=decide, daemon=True).start()
-        elif action == "release_job":
-            self.answer(body["chat_id"], "release", dev_job_gates.request_release,
-                        str(body.get("token") or ""), body.get("release_kind"), trace_id)
-        elif body.get("command") == "sync_pr":
-            threading.Thread(target=self.answer, args=(body["chat_id"], "sync", pr_sync.tap,
-                                                       str(body.get("token") or ""), body["chat_id"]),
-                             daemon=True).start()
-        elif body.get("command") == "sync_ignore":  # the Lambda already said "Ignored": no reply
-            threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.notices, getattr(self, "owner", None)),
-                             daemon=True).start()
-        else:
-            return self.control(body, action, self.tap_idle_new, body, mid, sent)
+        """The button step of a host button tap, without the settings barrier (lib/chat/bridge_buttons.py)."""
+        return bridge_buttons.tap(self, body, mid, receipt, sent)
 
     def tap_stay(self, body, mid, sent):
         """Back to the conversation a reply-switch left; the switched turn is stopped (unless it's
