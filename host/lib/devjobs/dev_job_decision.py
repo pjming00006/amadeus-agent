@@ -65,7 +65,7 @@ def choice_text(kind):
 
 def fix_turn_fields(job, session, rnd, stage, summary):
     """Keep a compact report for the decision digest along with the fix turn's session."""
-    previous_job = rnd == 0 and stage != "dev_check"
+    previous_job = rnd == 0 and stage not in ("dev_check", "sync_check")
     entry = {"round": job["decision_round"] if previous_job else rnd, "stage": stage,
              "summary": summary.strip()[:700], "previous_job": previous_job}
     return {"dev_sessions": [*(job.get("dev_sessions") or []), session],
@@ -188,6 +188,25 @@ def live_pr_status(job):
     return None
 
 
+def refresh_closed_pr(job_id, trace_id):
+    """A tap on a PR cached as closed: ask GitHub and save the answer, so a reopened PR accepts the choice.
+    -> the live state when it was read, else None."""
+    from devjobs import dev_job_gates as gates
+
+    dj = _dj()
+    try:
+        job = dj.load_job(job_id)
+    except (FileNotFoundError, ValueError):
+        return None
+    key = gates.pr_key(job)
+    if gates.pr_status(gates.load(), key) != "closed":
+        return None
+    status = live_pr_status(job)
+    if status in ("open", "closed", "merged"):
+        gates.record_pr_states(key[0], {key[1]: status}, time.time(), trace_id or job.get("trace_id"))
+    return status
+
+
 def submit(job_id, choice, *, trace_id=None, verify_pr=False):
     """Sign and queue the owner's choice. Return (outcome, reason, message)."""
     dj = _dj()
@@ -212,10 +231,11 @@ def submit(job_id, choice, *, trace_id=None, verify_pr=False):
             return "already_submitted", f"a decision for job {job_id} is already pending"
         return None
 
+    live = refresh_closed_pr(job_id, trace_id) if verify_pr else None
     if problem := check():
         return result("refused", *problem)
     if verify_pr:
-        status = live_pr_status(job)
+        status = live or live_pr_status(job)
         if status in ("merged", "closed"):
             return result("refused", "pr_closed", f"job {job_id}'s PR is closed")
         if status is None:

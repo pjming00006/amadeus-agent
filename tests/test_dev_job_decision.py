@@ -623,6 +623,21 @@ class DecisionTurnTest(BridgeBase):
                           "reply_to": {"message_id": card["ids"][0]}})
         self.assertEqual(self.calls[-1]["session"], "card-session")
 
+    def test_card_goes_private_when_a_fresh_check_finds_the_owner_left_the_dev_chat(self):
+        self.decision_job(**self.set_up_dev_chat())
+        self.tg.refuse[self.ORIGIN_CHAT] = self.tg.GONE
+        self.replies = [("card-session", "Open findings remain.\nDECISION: continue", "ok")]
+        job_failures.tick(self.bridge, self.now)
+        self.assertTrue(dev_chat._checked[(self.DEV_CHAT, OWNER)][1], "the cached answer says member")
+        self.tg.answers["getChatMember"] = lambda params: {
+            "ok": True,
+            "result": {"status": "member" if str(params["chat_id"]) == self.ORIGIN_CHAT else "left"},
+        }
+        self.work_once()
+        self.assertNotIn(self.DEV_CHAT, [str(m["chat_id"]) for m in self.tg.sent])
+        self.assertEqual(str(self.tg.sent[-1]["chat_id"]), OWNER)
+        self.assertTrue(self.tg.sent[-1]["ids"])
+
     def test_plain_card_also_uses_dev_chat_when_origin_send_is_refused(self):
         self.decision_job(**self.set_up_dev_chat())
         self.tg.refuse[self.ORIGIN_CHAT] = self.tg.GONE
@@ -760,9 +775,14 @@ class DecisionTurnTest(BridgeBase):
             self.assertIn("GitHub couldn't confirm the PR is open", self.tg.sent[-1]["text"])
             self.assertFalse(dev_job_decision.decision_path(JOB).exists())
             self.assertEqual(len(self.tg.text_edits), 2, "keep the buttons after a temporary lookup failure")
+            # A reopened PR still cached as closed: the tap asks GitHub and saves the fresh state.
+            dev_job_gates._path().parent.mkdir(parents=True, exist_ok=True)
+            dev_job_gates._path().write_text(json.dumps({"prs": {job["repo"]: {"7": "closed"}},
+                                                         "observed": {job["repo"]: {"7": 1}}}))
             with mock.patch.object(FakeGitHub, "prs", {7: {"state": "open"}}):
                 trace_id = tap(1)
         self.assertTrue(trace_id)
+        self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), (job["repo"], 7)), "open")
         event = next(e for e in support.LAMBDA_ACTIVITY if e["details"].get("trace_id") == trace_id
                      and e["action"] == "decide")
         self.assertEqual((event["actor"], event["outcome"], event["details"]["choice"]), ("owner", "started", "more1"))

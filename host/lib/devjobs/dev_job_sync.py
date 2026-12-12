@@ -322,7 +322,7 @@ class SyncSteps:
                         output=tail(out, CHECK_OUTPUT_CHARS))
         self.phase = ("sync", rnd)
         session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
-        self.update(dev_sessions=(self.job.get("dev_sessions") or []) + [session])
+        self.update(**fix_turn_fields(self.job, session, rnd, "sync_check", reply))
         self.note(f"check fix:\n{reply}")
         self.merge_left_clean(conflicts, "the check fix turn", reply)
         ok, out = self.run_check(cmd, rnd, 2, "sync")
