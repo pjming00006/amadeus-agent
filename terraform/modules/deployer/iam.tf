@@ -183,6 +183,7 @@ data "aws_iam_policy_document" "deploy" {
     actions = [
       "ssm:CreateDocument", "ssm:UpdateDocument", "ssm:UpdateDocumentDefaultVersion", "ssm:DeleteDocument",
       "ssm:GetDocument", "ssm:DescribeDocument", "ssm:ListDocumentVersions",
+      "ssm:DescribeDocumentPermission", "ssm:ModifyDocumentPermission",
       "ssm:AddTagsToResource", "ssm:RemoveTagsFromResource", "ssm:ListTagsForResource",
     ]
     resources = ["arn:aws:ssm:${local.region}:${local.account}:document/${local.p}-wake-settings-count"]
