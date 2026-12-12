@@ -862,7 +862,7 @@ def main():
     import host_status  # same directory
     from chat.telegram_api import Telegram
     from chat.telegram_notices import TelegramNotices
-    bridge = Bridge(TelegramNotices(Telegram(token)), sqs, cfg["queue_url"],
+    bridge = Bridge(TelegramNotices(Telegram(token), cfg), sqs, cfg["queue_url"],
                     set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None), keep_awake=True)

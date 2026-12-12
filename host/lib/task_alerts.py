@@ -298,7 +298,7 @@ class Run:
             host_config.write_json(ALERTS, state, indent=1)
         sent = self.notices.send_text(owner_notice.Private(None),
                                       notice("⏳ Task emails paused", ("Reason", reason)), trace_id=trace_id)
-        tracing.write_action("bridge", "task.failure_email_notice", "ok" if sent.ids else "error",
+        tracing.write_action("bridge", "owner_notice.task_failure_email", "ok" if sent.ids else "error",
                              None if sent.ids else "send_failed", trace_id)
 
     def info(self):

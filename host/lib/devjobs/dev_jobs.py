@@ -21,8 +21,7 @@ A job (queued with bin/agent-dev):
   5. on "changes", a NEW dev session (fix round N) gets a self-contained prompt: the task, the
      reviewer's findings, the commits and diffstat so far and the previous PR description; it reads
      the branch with git, commits fixes, and the branch is pushed again with an updated PR
-     description; back to 4. At most MAX_ROUNDS reviews. When review round 2 still has blocking
-     findings, the job first waits for the owner's continue / accept / stop (lib/devjobs/dev_job_decision.py).
+     description; back to 4. Later fixes may need the owner's decision (lib/devjobs/dev_job_decision.py).
      A fresh session, not a resumed one: a resumed dev session re-reads its whole first-round context (~170k tokens) on every step, which
      made fix rounds cost more than the first round. The reviewer keeps resuming its own session
      (small context, and it remembers its earlier findings).

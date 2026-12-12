@@ -126,6 +126,18 @@ class SettingsTest(unittest.TestCase):
         self.assertRegex(ev["details"]["trace_id"], r"^t_[0-9a-f]+$")
         self.assertNotIn("Asia/Tokyo", json.dumps(ev))
 
+    def test_host_reads_gpu_install_default_only_under_its_own_project(self):
+        descriptor = {"bucket": "test-settings", "gpu_runtime_default_parameter": "/other/gpu-model/runtime-default"}
+        ssm = support.FakeSSM({"/test/user-settings": json.dumps(descriptor),
+                               "/test/gpu-model/runtime-default": "2.5"})
+        aws = mock.Mock()
+        aws.client.side_effect = lambda service, **kwargs: {"ssm": ssm, "s3": self.objects}[service]
+
+        store = user_settings.host_store(aws, "us-west-2", "test")
+
+        self.assertEqual(store.effective("gpu_runtime_hours"), (2.5, "default"))
+        self.assertEqual(ssm.calls, [("/test/user-settings", {}), ("/test/gpu-model/runtime-default", {})])
+
     def tool(self, *argv):
         root = support.load_tool("ra-settings")
 
