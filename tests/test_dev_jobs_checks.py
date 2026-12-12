@@ -114,6 +114,10 @@ class RepoCheckAfterSyncTest(JobTest):
             self.assertIn(text, fix_ask)
         self.assertIn("Background dev job", fix_env["RA_INSTRUCTIONS"])  # the dev rules
         self.assertEqual(job["dev_sessions"], ["s1", "s2", "s3"])  # a fresh session for the fix turn
+        self.assertEqual(job["fix_summaries"], [{"round": 1, "stage": "sync_check", "previous_job": False,
+                                                 "summary": "Fixed check.txt in 1234567."}])
+        digest = job_failures.decision_prompt(dict(job, decision={"kind": "early", "round": 2, "state": "waiting"}))
+        self.assertIn("Check fix after merging the base before review 1\nFixed check.txt in 1234567.", digest)
         self.assertIn("`make validate` passed after a fix turn", self.calls[3][0])
         log = self.job_log()
         self.assertRegex(log, r"run 1\): failed in \d+ min \d+ s\n")

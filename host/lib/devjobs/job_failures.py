@@ -380,6 +380,7 @@ def decision_prompt(job, tag=None):
         stage = fix.get("stage")
         heading = (f"Check fix after review {fix['round']}{where}" if stage == "fix_check" else
                    "Check fix after the first dev turn" if stage == "dev_check" else
+                   f"Check fix after merging the base before review {fix['round']}" if stage == "sync_check" else
                    f"Fix after review {fix['round']}{where}")
         fixes.append(f"{heading}\n{fix['summary']}")
     choices = ("**continue** (one fix and review round), **accept** (record PR follow-ups), or "
@@ -445,6 +446,9 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
         def alternate(text, **options):
             backup, note = notices.dev_route(owner, owner)
             if str(backup) in (str(owner), str(chat)):
+                return None
+            # The route may rely on a cached answer. Only a fresh positive check sends the card to a group.
+            if dev_chat.owner_in(notices.groups, backup, owner, follow_migration=False, cached=False) is not True:
                 return None
             return notices.send_dev(backup, text, owner, run.what, note, trace_id=trace["trace_id"], **options)
 
