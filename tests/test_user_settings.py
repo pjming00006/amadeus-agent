@@ -18,7 +18,7 @@ import activity  # noqa: E402
 import eventbridge_schedules  # noqa: E402
 import handler  # noqa: E402
 import host_config  # noqa: E402
-from chat import telegram_bridge  # noqa: E402
+from chat import turn_core  # noqa: E402
 from ra_common import approval, owner_tz, user_settings  # noqa: E402
 import settings_runtime  # noqa: E402
 import tasks  # noqa: E402
@@ -396,12 +396,12 @@ class SettingsTest(unittest.TestCase):
         with (mock.patch.object(eventbridge_schedules, "sched", sched),
               mock.patch.object(tasks, "now_utc", return_value=instant),
               mock.patch.object(host_config, "owner_settings_store", side_effect=self.store),
-              mock.patch.object(telegram_bridge, "_runtime_settings", True),
+              mock.patch.object(turn_core, "_runtime_settings", True),
               host_config.turn_settings()):
             self.command("/every day 09:00: maintenance")
-            self.assertIn("America/Los_Angeles]", telegram_bridge.with_now("Hello"))
+            self.assertIn("America/Los_Angeles]", turn_core.with_now("Hello"))
             self.tap(self.proposal("Asia/Tokyo"))
-            self.assertIn("America/Los_Angeles]", telegram_bridge.with_now("Still in this turn"))
+            self.assertIn("America/Los_Angeles]", turn_core.with_now("Still in this turn"))
             reads = self.objects.gets
             self.command("/at tomorrow 09:00: reminder")
             self.assertEqual(self.objects.gets - reads, 2)  # one timezone snapshot and one admission read
@@ -414,8 +414,8 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(recurring["ScheduleExpressionTimezone"], "Asia/Tokyo")
             self.assertIsNone(tasks.not_due(eventbridge_schedules.record(old), datetime(2026, 12, 11, 17, tzinfo=timezone.utc)))
         with (mock.patch.object(host_config, "owner_settings_store", side_effect=self.store),
-              mock.patch.object(telegram_bridge, "_runtime_settings", True), host_config.turn_settings()):
-            self.assertIn("Asia/Tokyo]", telegram_bridge.with_now("Next turn"))
+              mock.patch.object(turn_core, "_runtime_settings", True), host_config.turn_settings()):
+            self.assertIn("Asia/Tokyo]", turn_core.with_now("Next turn"))
         with (mock.patch.object(owner_tz, "_known", {}),
               mock.patch.object(user_settings, "host_store", side_effect=lambda *args: self.store()),
               mock.patch.object(approval, "aws", return_value=(None, None, None))):

@@ -52,7 +52,7 @@ SAFE_PATH = "/usr/bin:/bin"
 
 
 def instructions(agent, now_text, timezone, files_dir, memory_dir, tools_dir=None):
-    """RA_INSTRUCTIONS as telegram_bridge.instructions() builds it (the same lib/prompt_profile.py call: the
+    """RA_INSTRUCTIONS as turn_core.instructions() builds it (the same lib/prompt_profile.py call: the
     local provider's lean prompt too), with the eval's fixed clock, scratch files dir and synthetic memory;
     tools_dir: the sandbox's copy of the host tool files, named instead of lib/prompts/host-tools."""
     text = prompt_profile.instructions(agent, timezone, now_text, files_dir)
@@ -70,7 +70,7 @@ def instructions(agent, now_text, timezone, files_dir, memory_dir, tools_dir=Non
 
 
 def now_text(now):
-    """telegram_bridge.now_text()'s format."""
+    """turn_core.now_text()'s format."""
     return now.strftime("%A %Y-%m-%d %H:%M")
 
 

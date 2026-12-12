@@ -1,5 +1,5 @@
 """One unattended agent turn in the bridge (nobody is there to tap a button): a scheduled task or
-follow-up (telegram_bridge.run_task), a forwarded-email turn (lib/chat/mail_turns.py) or a failed dev job's
+follow-up (turn_core.run_task), a forwarded-email turn (lib/chat/mail_turns.py) or a failed dev job's
 investigation in a fresh conversation (lib/devjobs/job_failures.py).
 
 Fresh email, scheduled tasks, follow-ups and investigations walk an ordered candidate chain through the shared

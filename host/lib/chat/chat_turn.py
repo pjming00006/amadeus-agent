@@ -1,4 +1,4 @@
-"""The chat bridge's running turns (lib/chat/telegram_bridge.py): lets /new on the main thread stop
+"""The chat bridge's running turns (lib/chat/turn_core.py): lets /new on the main thread stop
 a worker's provider_chat (its whole process group) and throw its result away; collect() waits
 for its output and gives up on a killed one. Each worker thread knows its turn (current_turn()),
 so calls that don't pass it along (unattended turns) still trace its queue wait."""

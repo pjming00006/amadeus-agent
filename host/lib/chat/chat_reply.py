@@ -1,10 +1,10 @@
-"""What the bridge makes of a provider_chat reply (host/lib/chat/telegram_bridge.py re-exports these).
+"""What the bridge makes of a provider_chat reply (host/lib/chat/turn_core.py re-exports these).
 
 parse_reply: provider_chat's JSON line (or raw output when the CLI failed early) -> (session id,
 reply text without echoed chat metadata, limit or None). limit: {"resets"} for a usage limit, or
 {"resets": None, "unavailable": "<plain reason>"} when the provider couldn't reach its model (provider_chat's
 "unavailable", e.g. providers/local: the gateway is off or the GPU box didn't start). Both go to the
-fallback; an unavailable one in a chat without asking (lib/chat/telegram_bridge.py chat_turn).
+fallback; an unavailable one in a chat without asking (lib/chat/turn_core.py chat_turn).
 
 NO_UPDATE: a scheduled run (task or agent-tasks follow-up) whose whole reply is NO_UPDATE has
 nothing worth telling the owner; the bridge logs it and sends nothing (lib/prompts/agent-tasks.md).

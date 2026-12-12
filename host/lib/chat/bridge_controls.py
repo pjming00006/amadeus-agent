@@ -1,4 +1,4 @@
-"""The chat bridge's main-thread controls (a mixin of lib/chat/telegram_bridge.py's Bridge): slash commands
+"""The chat bridge's main-thread controls (a mixin of lib/chat/chat_bridge.py's Bridge): slash commands
 answered at once (/new, /agent, /host, /usage, /jobs..., /here, /where, /chats), the conversation
 buttons and the idle notice.
 
@@ -33,7 +33,7 @@ buttons and the idle notice.
 The Lambda turns the button taps into {"command": "stay"|"idle_new"|"idle_summary"|"go"|"retry_job"|"sync_pr"|"sync_ignore",
 "token": ...}
 queue messages.
-Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the bridge module, so
+Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the turn core (lib/chat/turn_core.py), so
 tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
 """
 

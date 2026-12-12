@@ -19,7 +19,9 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME)
   lib/host_config.py    shared Python helpers (config.json, chat_fallback, /etc/remote-agent/env, boto3 clients,
                         the /<name>/chat config, time zone, atomic JSON writes, log)
-  lib/chat/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  lib/chat/telegram_bridge.py  Telegram chat bridge startup (SQS → agent → Bot API)
+  lib/chat/chat_bridge.py    the bridge's platform-neutral queue loop
+  lib/chat/turn_core.py      the bridge's platform-neutral turn core (state, run_agent, handle)
   lib/chat/chat_turn.py      the bridge's running agent turn (so /new can stop it)
   lib/chat/chat_selection.py  each chat's profile selection and readiness
   lib/chat/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)

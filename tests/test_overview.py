@@ -18,7 +18,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 from chat import chat_decisions  # noqa: E402
 from chat import overview  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from devjobs import dev_jobs, pr_sync  # noqa: E402
 import ra_common.activity as activity  # noqa: E402
 
@@ -285,7 +285,7 @@ class TickTest(Paths):
         self.assertEqual([k["safety"] for k in self.started], [True, False, False, False, True])
 
     def test_bridge_hooks(self):
-        bridge = tb.Bridge(support.notice_sender(self.tg), None, "q", {OWNER}, {}, owner=OWNER)
+        bridge = chat_bridge.Bridge(support.notice_sender(self.tg), None, "q", {OWNER}, {}, owner=OWNER)
         overview.tick(bridge)
         self.assertEqual(self.started, [], "a bridge without start() has no overview (tests, no chat config)")
         overview.start(bridge)
@@ -320,7 +320,7 @@ class ToggleTest(Paths):
                                ("overview.set", "refused", "bad_option")])
 
     def test_bridge_answers_overview(self):
-        bridge = tb.Bridge(support.notice_sender(self.tg), None, "q", {OWNER}, {}, owner=OWNER)
+        bridge = chat_bridge.Bridge(support.notice_sender(self.tg), None, "q", {OWNER}, {}, owner=OWNER)
 
         class Now:  # the handler's thread, run at once
             def __init__(self, target, args=(), daemon=None):

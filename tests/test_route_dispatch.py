@@ -19,7 +19,7 @@ from support import ROOT, FakeTelegram
 support.stub_boto3()
 import job_routes  # noqa: E402
 import route_dispatch  # noqa: E402
-from chat import mail_turns, telegram_bridge as tb  # noqa: E402
+from chat import mail_turns, turn_core as tb  # noqa: E402
 from devjobs import dev_job_routing, dev_jobs, job_failures  # noqa: E402
 
 OWNER = "42"

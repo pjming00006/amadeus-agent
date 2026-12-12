@@ -20,7 +20,7 @@ support.stub_boto3()
 import idle_stop  # noqa: E402
 import job_routes  # noqa: E402
 from chat import mail_turns  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from support import FakeTelegram  # noqa: E402
 
 OWNER = "42"
@@ -140,7 +140,7 @@ class BridgeTest(Base):
         self.tg = FakeTelegram(ids=True)
         self.marker = support.MAIL_TURNS / "last-turn.json"
         idle_stop.write_marker(self.marker, {"kind": "chat", "at": NOW - 600})
-        self.bridge = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
@@ -315,7 +315,7 @@ class BridgeTest(Base):
 
         mail_turns.tick(self.bridge, NOW + 120)  # done: never queued again, also after a restart
         self.assertEqual(self.bridge.pending, {})
-        again = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
+        again = chat_bridge.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, owner=OWNER)
         mail_turns.tick(again, NOW + 120)
         self.assertEqual(again.pending, {})
 

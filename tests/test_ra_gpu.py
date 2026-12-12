@@ -561,7 +561,7 @@ class GpuWakeTest(unittest.TestCase):
         self.assertNotIn("local-model", telegram_files.parse_features("images local-model"))  # not an /agent column
 
     def test_bridge_reports_unavailable_when_the_box_doesnt_start(self):
-        from chat import telegram_bridge as tb
+        from chat import turn_core as tb
         why = "the GPU box didn't start: it stopped while the model loaded"
         with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent, model=None: True), \
                 mock.patch.object(tb.gpu_wake, "ensure_ready",
@@ -573,7 +573,7 @@ class GpuWakeTest(unittest.TestCase):
         self.assertEqual((outcome, reason), ("error", "unavailable"), "same reason as the provider's own fallback")
 
     def test_bridge_passes_gpu_ready_only_when_it_knows(self):
-        from chat import telegram_bridge as tb
+        from chat import turn_core as tb
         for answer, ready in (((True, None), "1"), ((False, None), None)):
             seen = {}
 

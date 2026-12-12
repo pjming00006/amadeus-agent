@@ -1,4 +1,4 @@
-"""Email approvals for the chat bridge (host/lib/chat/telegram_bridge.py).
+"""Email approvals for the chat bridge (host/lib/chat/chat_bridge.py).
 
 A tap on Send / Discard under an ra-email draft reaches the wake-bot Lambda, which signs it and queues
 {"email_approval": {...}, "chat_id": ...}. The bridge hands it to root-run `sudo -n ra-email --approval`

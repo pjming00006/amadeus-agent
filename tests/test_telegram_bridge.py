@@ -1,4 +1,4 @@
-"""Offline tests for host/lib/chat/telegram_bridge.py: fake SQS and Telegram, no network, no AWS.
+"""Offline tests for host/lib/chat/chat_bridge.py and turn_core.py: fake SQS and Telegram, no network, no AWS.
 
 Run: make test   (or: python -m unittest discover -s tests)
 """
@@ -19,7 +19,7 @@ from support import FakeTelegram
 # The bridge creates boto3 clients at import time; a stub keeps the test offline.
 support.stub_boto3()
 from chat import telegram_api
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import bridge_workers, chat_bridge, turn_core as tb  # noqa: E402
 from chat.telegram_notices import TelegramNotices  # noqa: E402
 
 USER = "42"
@@ -99,7 +99,7 @@ class BridgeTest(unittest.TestCase):
             }
 
         self.enterContext(patch.object(tb.named_profiles, "registry", side_effect=registry))
-        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
                                 activity=lambda: 0, owner=USER)
         self.bridge.start()
 
@@ -284,7 +284,7 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("second")
         self.pump(lambda: self.bridge.pending)
         # "Crash": a new bridge on the same queue; the old worker's in-flight turn is lost.
-        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
         self.bridge.start()
         self.pump(lambda: "second" in self.agent_log and "reply to second" in self.tg.texts())
         self.assertEqual(self.agent_log.count("first"), 1, "a started turn must not be replayed")
@@ -398,7 +398,7 @@ class BridgeTest(unittest.TestCase):
             }
 
         self.enterContext(patch.object(tb.named_profiles, "registry", side_effect=registry))
-        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
                                 activity=lambda: 0, owner=USER)
         self.assertEqual(self.marker()["kind"], "chat")
         self.bridge.start()
@@ -717,7 +717,7 @@ class SchedulerTest(unittest.TestCase):
     turn alone. No workers: pending and running are set by hand."""
 
     def setUp(self):
-        self.bridge = tb.Bridge(notice_sender(FakeTelegram()), None, "q", {USER}, {})
+        self.bridge = chat_bridge.Bridge(notice_sender(FakeTelegram()), None, "q", {USER}, {})
         self.seq = 0
 
     def add(self, chat, **body):
@@ -730,7 +730,7 @@ class SchedulerTest(unittest.TestCase):
 
     def run_one(self, chat, kind="chat", body=None):
         turn = tb.Turn(str(chat), kind, self.bridge.lock, 0, body or {})
-        turn.exclusive = tb.exclusive(body or {})
+        turn.exclusive = bridge_workers.exclusive(body or {})
         self.bridge.running[str(chat)] = turn
         return turn
 
@@ -758,7 +758,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertIsNone(self.pick(), "chat 1's task is first in its lane and has to wait: so does its chat")
 
     def test_cap(self):
-        self.assertEqual(tb.MAX_TURNS, 2)
+        self.assertEqual(bridge_workers.MAX_TURNS, 2)
         self.run_one(1)
         self.run_one(2)
         self.add(3, text="c")
@@ -827,7 +827,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.running, self.peak, self.log, self.aborted, self.queues = set(), 0, [], [], {}
         self.release = threading.Event()
         self.sqs, self.tg = FakeSQS(), FakeTelegram()
-        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
         self.bridge.start()
         self.addCleanup(self.release.set)
 

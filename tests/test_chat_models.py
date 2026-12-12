@@ -27,9 +27,9 @@ from support import ROOT, FakeTelegram
 support.stub_boto3()
 import accounts  # noqa: E402
 import host_config  # noqa: E402
-from chat import chat_idle, settings_barrier  # noqa: E402
+from chat import chat_idle, email_relay, settings_barrier  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from chat import telegram_files as tf  # noqa: E402
 from ra_common import agent_profiles, destinations  # noqa: E402
 from test_conversations import FakeBridgeSQS  # noqa: E402
@@ -105,7 +105,7 @@ class BridgeBase(ConfigMixin, unittest.TestCase):
         chat_idle.nudge_tokens = lambda cfg=None: 0
         self.tg = FakeTelegram(ids=True)
         self.state = {}
-        self.bridge = tb.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), FakeBridgeSQS(), "q", {USER}, self.state, owner=USER)
         self.seq = 0
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None,
@@ -368,7 +368,7 @@ class SettingsBarrierTest(BridgeBase):
 
     def test_signed_route_approval_uses_same_barrier(self):
         entered = threading.Event()
-        apply = tb.email_relay.run_routes_approval
+        apply = email_relay.run_routes_approval
 
         def runner(*_args, **_kwargs):
             entered.set()
@@ -378,7 +378,7 @@ class SettingsBarrierTest(BridgeBase):
             return subprocess.CompletedProcess([], 0, b'{"ok":true,"text":"Routing changed"}', b"")
 
         self.addCleanup(support.write_routes, {})
-        with mock.patch.object(tb.email_relay, "run_routes_approval",
+        with mock.patch.object(email_relay, "run_routes_approval",
                                side_effect=lambda *args, **kw: apply(*args, runner=runner, **kw)):
             self.ingest("", routes_approval={"a": "approve"})
             self.assertTrue(entered.wait(1))

@@ -181,31 +181,31 @@ class MigratedSourcesTest(TempDir):
         self.fail("condition not reached")
 
     def test_bridge_holds_while_turns_are_queued_or_running(self):
-        from chat import telegram_bridge as tb
+        from chat import chat_bridge
         calls = []
         bridge = types.SimpleNamespace(keep_awake=True, awake_busy=None, awake_at=0.0, cond=threading.Condition(),
                                        pending={}, running={})
         real_sync = awake_holds.sync
         with mock.patch.object(awake_holds, "sync",
                                lambda s, w: calls.append((s, dict(w))) or real_sync(s, w, d=self.holds)):
-            tb.Bridge.awake_tick(bridge)  # nothing waits: no hold
+            chat_bridge.Bridge.awake_tick(bridge)  # nothing waits: no hold
             bridge.pending["m1"] = {}
-            tb.Bridge.awake_tick(bridge)
+            chat_bridge.Bridge.awake_tick(bridge)
             self.assertEqual([(h["source"], h["key"]) for h in awake.holds(self.holds)], [("bridge", "turns")])
-            tb.Bridge.awake_tick(bridge)  # unchanged and fresh: no rewrite
+            chat_bridge.Bridge.awake_tick(bridge)  # unchanged and fresh: no rewrite
             bridge.pending.clear()
             bridge.running["lane"] = object()
-            tb.Bridge.awake_tick(bridge)  # still busy, not due: same hold
+            chat_bridge.Bridge.awake_tick(bridge)  # still busy, not due: same hold
             bridge.running.clear()
-            tb.Bridge.awake_tick(bridge)
+            chat_bridge.Bridge.awake_tick(bridge)
         self.assertEqual(awake.holds(self.holds), [])
         self.assertEqual(calls, [("bridge", {}), ("bridge", {"turns": "chat turns queued or running"}), ("bridge", {})])
 
     def test_bridge_without_keep_awake_writes_nothing(self):
-        from chat import telegram_bridge as tb
+        from chat import chat_bridge
         bridge = types.SimpleNamespace(keep_awake=False)
         with mock.patch.object(awake_holds, "sync", side_effect=AssertionError("no hold in tests")):
-            tb.Bridge.awake_tick(bridge)
+            chat_bridge.Bridge.awake_tick(bridge)
 
 
 class SettingsTest(TempDir):

@@ -618,7 +618,7 @@ class DetachedTest(unittest.TestCase):
 
     def test_the_bridge_kills_strays_after_every_turn(self):
         support.stub_boto3()
-        from chat import telegram_bridge as tb
+        from chat import turn_core as tb
         calls = []
         with mock.patch.object(tb, "_run_agent", lambda *a, **k: ((None, "x", None), "error", "start_failed", "")), \
                 mock.patch.object(tb.turn_record, "kill_strays", lambda trace_id=None: calls.append(trace_id)):

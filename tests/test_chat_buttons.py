@@ -1,5 +1,5 @@
 """Offline tests for the wake bot's check of the bridge's chat: buttons (handler.chat_button_ok): the cards the
-host really renders (lib/chat/conversations.py, chat_idle.py, telegram_bridge.py, job_failures.py, pr_sync.py) pass,
+host really renders (lib/chat/conversations.py, chat_idle.py, turn_core.py, job_failures.py, pr_sync.py) pass,
 with their real button labels; the same data under another label or message doesn't (an agent's look-alike).
 """
 
@@ -19,7 +19,7 @@ from chat import chat_idle  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 from devjobs import job_failures  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 
 h = None
 

@@ -26,7 +26,7 @@ from support import ROOT
 
 support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 import test_ra_app as tra  # noqa: E402
 import test_ra_drive as trd  # noqa: E402  (module, not names: its tests aren't collected twice)
 import test_ra_email as tre  # noqa: E402

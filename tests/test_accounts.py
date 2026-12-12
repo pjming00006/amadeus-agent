@@ -28,7 +28,7 @@ import accounts  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import email_relay, turn_core as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
 
 
@@ -735,7 +735,7 @@ class DevJobAccountTest(TempHome):
                     with mock.patch.dict(os.environ, env):
                         self.assertTrue(self.real_logged_in("local", "main"))
                         tg = FakeTelegram()
-                        tb.email_relay.run_routes_status(notice_sender(tg), {"chat_id": 42}, agents=["local", "codex"])
+                        email_relay.run_routes_status(notice_sender(tg), {"chat_id": 42}, agents=["local", "codex"])
                         job, _ = self.start_plain()
                         selected = self.launch(job)
                     readiness = "ready" if expected == "local" else "⚠️ login or gateway isn't ready"

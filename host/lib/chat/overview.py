@@ -62,7 +62,7 @@ from datetime import datetime, timedelta, timezone
 
 import host_config  # same directory
 from chat.telegram_format import notice, shorten
-from chat.telegram_notices import TEXT_LIMIT as TG_LIMIT
+from ra_common.user_settings import CHAT_MESSAGE as TG_LIMIT  # = telegram_notices.TEXT_LIMIT, without the adapter
 from tracing import tracing
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/overview.json"
