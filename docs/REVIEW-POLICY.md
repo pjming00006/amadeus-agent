@@ -175,7 +175,7 @@ requirement for a particular rare condition applies to that finding alone.
         "host/bin/ra-mail", "host/bin/ra-repo", "host/bin/tg-send", "host/lib/host_config.py",
         "host/lib/chat/slack_api.py", "host/lib/chat/slack_bridge.py", "host/lib/chat/telegram_api.py",
         "host/lib/chat/telegram_bridge.py", "host/lib/chat/chat_bridge.py",
-        "host/lib/chat/turn_core.py", "host/lib/chat/telegram_files.py", "host/lib/chat/email_relay.py",
+        "host/lib/chat/turn_core.py", "host/lib/chat/chat_files.py", "host/lib/chat/email_relay.py",
         "host/lib/devjobs/github_auth.py", "host/lib/devjobs/ci_results.py", "host/lib/devjobs/dev_jobs.py",
         "host/lib/devjobs/dev_job_review.py", "host/lib/devjobs/pr_sync.py", "host/lib/devjobs/pr_validate.py",
         "host/rootlib/ra_common/approval.py", "host/rootlib/ra_common/google.py",

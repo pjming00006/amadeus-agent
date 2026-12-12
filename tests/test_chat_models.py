@@ -30,7 +30,7 @@ import host_config  # noqa: E402
 from chat import chat_idle, email_relay, settings_barrier  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
 from chat import chat_bridge, turn_core as tb  # noqa: E402
-from chat import telegram_files as tf  # noqa: E402
+from chat import chat_files as tf  # noqa: E402
 from ra_common import agent_profiles, destinations  # noqa: E402
 from test_conversations import FakeBridgeSQS  # noqa: E402
 from test_local_provider import HAVE_SHELL  # noqa: E402

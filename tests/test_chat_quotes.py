@@ -1,5 +1,5 @@
 """Offline tests for Telegram replies/quotes: the Lambda's quote ("reply_to" in the SQS body)
-and lib/chat/telegram_reply.py's with_reply() prefix on the agent's prompt. Fake SQS/Telegram; no network.
+and lib/chat/chat_quotes.py's with_reply() prefix on the agent's prompt. Fake SQS/Telegram; no network.
 """
 
 import json
@@ -19,8 +19,8 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 from chat import chat_bridge, turn_core as tb  # noqa: E402
-from chat import telegram_files as tf  # noqa: E402
-from chat import telegram_reply as tr  # noqa: E402
+from chat import chat_files as tf  # noqa: E402
+from chat import chat_quotes as tr  # noqa: E402
 from support import FakeTelegram, notice_sender  # noqa: E402
 
 USER = "42"

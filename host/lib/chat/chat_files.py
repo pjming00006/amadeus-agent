@@ -1,6 +1,6 @@
-"""Files the owner sends in Telegram (photos, documents), for the chat bridge.
+"""Files the owner sends on a chat platform (photos, documents; Telegram for now), for the chat bridge.
 
-The wake-bot Lambda queues only a file's Telegram file_id and metadata ("file" in the SQS
+The wake-bot Lambda queues only a file's platform file_id (Telegram's) and metadata ("file" in the SQS
 body: kind, file_id, name, mime, size). The bridge downloads it here through the turn channel into
 persistent storage, ~/files/YYYY-MM-DD/<sanitised name> (dirs 0700, files 0600, owned by the
 agent user; no automatic cleanup: the owner asks the agent to delete files), and hands the
@@ -49,7 +49,7 @@ def local_now(tz_name):
 # --- Names -------------------------------------------------------------------
 
 def sanitize_name(name, fallback="file"):
-    """A safe single path component from a Telegram file name: no directories ("../x", "a/b",
+    """A safe single path component from a chat platform's file name (e.g. Telegram's): no directories ("../x", "a/b",
     "C:\\x" keep only the last part), no control/bidi/odd characters, no leading dot (hidden
     files, "..") and at most MAX_NAME_BYTES bytes, extension kept. Empty -> fallback."""
     name = unicodedata.normalize("NFC", str(name or ""))
@@ -78,7 +78,7 @@ def split_ext(name):
 
 
 def default_name(file, when):
-    """Name for a file Telegram gave none (photos are always nameless): photo-HHMMSS.jpg."""
+    """Name for a file the chat platform gave none (Telegram photos are always nameless): photo-HHMMSS.jpg."""
     kind = "photo" if file.get("kind") == "photo" else "document"
     ext = ".jpg" if kind == "photo" else (mimetypes.guess_extension(file.get("mime") or "") or "")
     return f"{kind}-{when.strftime('%H%M%S')}{ext}"
@@ -264,7 +264,7 @@ def save_many(channel, msg, files, when):
 
 
 def receive_many(channel, msg, files, caption, agent, agents, features_of, when):
-    """receive() for several files at once (a Telegram album, merged by the bridge): saves every
+    """receive() for several files at once (an album, e.g. Telegram's, merged by the bridge): saves every
     one, tells the owner about each that failed or that the agent can't read, and returns ONE
     message listing the rest (shared caption), or (None, None) when none is left for the agent."""
     text, images, _ = prepare_saved(channel, msg, save_many(channel, msg, files, when), caption,

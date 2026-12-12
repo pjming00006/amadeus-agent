@@ -199,7 +199,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(chat["session"], "resumed")
 
     def test_text_from_unknown_user_never_crosses_the_text_turn_boundary(self):
-        with patch.object(tb.telegram_reply, "inbound_text", wraps=tb.telegram_reply.inbound_text) as normalize:
+        with patch.object(tb.chat_quotes, "inbound_text", wraps=tb.chat_quotes.inbound_text) as normalize:
             self.sqs.send("hello", user_id="999", chat_id=-1001234, group_interaction=True)
             self.pump(lambda: not self.sqs.messages and self.idle())
         normalize.assert_not_called()
@@ -692,9 +692,9 @@ class InstructionsTest(unittest.TestCase):
         for k, v in {"TIMEZONE": "Asia/Shanghai"}.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
-        orig = tb.telegram_files.FILES_DIR
-        self.addCleanup(setattr, tb.telegram_files, "FILES_DIR", orig)
-        tb.telegram_files.FILES_DIR = files
+        orig = tb.chat_files.FILES_DIR
+        self.addCleanup(setattr, tb.chat_files, "FILES_DIR", orig)
+        tb.chat_files.FILES_DIR = files
         text = tb.instructions()
         self.assertNotRegex(text, r"\{[A-Z_]+\}")
         self.assertIn("Asia/Shanghai", text)

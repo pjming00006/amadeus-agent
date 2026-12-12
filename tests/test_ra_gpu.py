@@ -555,10 +555,10 @@ class GpuWakeTest(unittest.TestCase):
         self.assertEqual((ev["outcome"], ev["reason"]), ("error", "error"))
 
     def test_feature_word(self):
-        from chat import telegram_files
-        self.assertEqual(telegram_files.parse_features("images local-model", known=(self.gw.FEATURE,)),
+        from chat import chat_files
+        self.assertEqual(chat_files.parse_features("images local-model", known=(self.gw.FEATURE,)),
                          {"local-model"})
-        self.assertNotIn("local-model", telegram_files.parse_features("images local-model"))  # not an /agent column
+        self.assertNotIn("local-model", chat_files.parse_features("images local-model"))  # not an /agent column
 
     def test_bridge_reports_unavailable_when_the_box_doesnt_start(self):
         from chat import turn_core as tb
