@@ -472,8 +472,10 @@ scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the h
                             the auto fallback, never a crash loop), benchmark.py, push.sh (laptop: over SSM; logs),
                             pins.py (laptop: model manifests in models/, vllm-requirements.txt + FlashInfer kernels);
                             docs/architecture/gpu-model-server.md
-terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
-                            callback_parts, webhook_call); owner cards, command replies and notices go through cards.py
+terraform/modules/wake-bot/src/  Lambda: handler.py is the platform-neutral entry (dispatch, commands, handle_tap
+                            routes a cards.Tap by kind through CALLBACKS); telegram_bot.py is its Telegram adapter (Bot
+                            API client telegram_api/telegram_answer, POST /telegram: webhook secret, ALLOWED_UPDATES and
+                            ensure_webhook, answer_callback, webhook_call); owner cards, command replies and notices go through cards.py
                             (telegram_cards.py renders them and parses taps; bridge_taps.py handles the bridge's own buttons), task chat lookups through chats.py (telegram_chats.py);
                             incoming messages become inbound.py events (telegram_inbound.py) for inbound_rules.py;
                             the chat queue (send_to_bridge) and SSM (ssm_value, secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;

@@ -8,6 +8,13 @@ One bot does everything. Every slash command is in one table per component: the 
 command in `/help` is routed and that the two tables agree. Unknown commands get "Unknown command, send
 /help" from the Lambda straight away.
 
+In the Lambda, `telegram_bot.py` is the Telegram adapter for the webhook: the Bot API client, the webhook secret
+check and `ALLOWED_UPDATES`. It parses an update once and hands a neutral event to `inbound_rules.py`
+(`telegram_inbound.py` parses it) or a button tap, as a `cards.Tap` (`telegram_cards.parse`), to
+`handler.handle_tap`, which routes it by kind (`CALLBACKS`). `handler.py` has no Telegram transport or update
+parsing (no Bot API client, webhook or raw update fields); the card port (`cards.py`) still picks the Telegram
+adapter, `telegram_cards.py`, for card sends and `cards.bridge_chat`.
+
 ```mermaid
 flowchart TB
   in["Telegram update<br/>(webhook to /telegram)"] --> auth{"secret header OK<br/>and user on allowlist?"}
@@ -226,7 +233,7 @@ characters, so a usage-limit handoff still shows what the owner asked.
 
 ### Emoji reactions
 
-The webhook's `allowed_updates` (`ALLOWED_UPDATES` in the Lambda's `handler.py`, same list in
+The webhook's `allowed_updates` (`ALLOWED_UPDATES` in the Lambda's `telegram_bot.py`, same list in
 `scripts/wake-setup.sh`) includes `message_reaction`. The Lambda (`telegram_inbound.reaction()`, `inbound_rules.handle_reaction()`) takes only an allowlisted
 user's reactions, in their private chat (chat type `private`, chat id = that user id) or in a `group` /
 `supergroup` (allowed by the user, like messages; the bridge keeps only chats it knows). Anonymous reactions
@@ -247,7 +254,7 @@ The same per-conversation list also carries the owner's decisions on the agent's
 reach the agent](#owner-decisions-reach-the-agent)), with the same cap and expiry.
 
 Existing installs: the Lambda checks the webhook once per cold start (async `{"webhook_check": true}`,
-`getWebhookInfo`) and re-registers it with the same URL and secret when `allowed_updates` lacks a type, so a
+`telegram_bot.ensure_webhook`: `getWebhookInfo`) and re-registers it with the same URL and secret when `allowed_updates` lacks a type, so a
 deploy of the Lambda is enough.
 
 Groups: Telegram sends `message_reaction` updates only to a bot that is an **administrator** of the chat (Bot

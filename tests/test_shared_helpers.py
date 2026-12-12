@@ -3,8 +3,8 @@
 Host side: host_config.secure_parameter / bot_token / chat_users, accounts.provider_script /
 start_chat (every Python call into provider.sh), turn_core.commit_turn and
 Bridge.add_pending, email_relay.stderr_tail.
-Wake bot: handler.ssm_value, matches_secret, allowed_user_ids, callback_parts, answer_ok,
-chat_body, send_to_bridge, webhook_call, append_result.
+Wake bot: handler.ssm_value, matches_secret, allowed_user_ids, send_to_bridge; telegram_bot.callback_parts,
+answer_ok, chat_body, webhook_call, append_result.
 Fake SSM/SQS/Telegram. No network, no AWS.
 """
 
@@ -30,12 +30,14 @@ import host_config  # noqa: E402
 from chat import chat_bridge, telegram_bridge, turn_core as tb  # noqa: E402
 
 h = None
+telegram_bot = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3.
-    global h
+    global h, telegram_bot
     import handler
+    import telegram_bot
     h = handler
 
 
@@ -161,7 +163,7 @@ class WakeBotHelpersTest(unittest.TestCase):
         patches = [(h, "ssm", self.ssm), (h, "_secrets", {}), (h, "_secret_read_at", {}), (h, "_secret_rechecked", {}),
                    (h, "_clock", lambda: self.now), (h, "SECRETS_PREFIX", "/bot/secrets"), (h, "CHAT_QUEUE_URL", "https://sqs/q"),
                    (h, "sqs", types.SimpleNamespace(send_message=lambda **kw: self.queued.append(kw))),
-                   (h, "telegram_api", lambda method, **kw: self.api.append((method, kw)) or {"ok": True})]
+                   (telegram_bot, "telegram_api", lambda method, **kw: self.api.append((method, kw)) or {"ok": True})]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
             p.start()
@@ -206,14 +208,14 @@ class WakeBotHelpersTest(unittest.TestCase):
 
     def test_callback_parts_and_answer_ok(self):
         cq = {"id": "c1", "from": {"id": 42}, "message": {"message_id": 5, "chat": {"id": 7}, "text": "t"}}
-        self.assertEqual(h.callback_parts(cq), ("42", cq["message"], 7))
-        self.assertEqual(h.callback_parts({}), ("", {}, None))
-        self.assertEqual(h.answer_ok(cq, "Not allowed."), h.http(200, "ok"))
+        self.assertEqual(telegram_bot.callback_parts(cq), ("42", cq["message"], 7))
+        self.assertEqual(telegram_bot.callback_parts({}), ("", {}, None))
+        self.assertEqual(telegram_bot.answer_ok(cq, "Not allowed."), h.http(200, "ok"))
         self.assertEqual(self.api, [("answerCallbackQuery", {"callback_query_id": "c1", "text": "Not allowed."})])
 
     def test_bridge_bodies(self):
         msg = {"message_id": 5, "date": 100}
-        self.assertEqual(h.chat_body(7, "42", msg, "hi", command="fallback"),
+        self.assertEqual(telegram_bot.chat_body(7, "42", msg, "hi", command="fallback"),
                          {"chat_id": 7, "user_id": "42", "text": "hi", "message_id": 5, "date": 100,
                           "command": "fallback"})
         h.send_to_bridge({"a": 1})
@@ -223,7 +225,7 @@ class WakeBotHelpersTest(unittest.TestCase):
         import telegram_cards
         bold = {"type": "bold", "offset": 0, "length": 8}
         msg = {"message_id": 5, "text": "Question", "entities": [bold, {"type": "url", "offset": 0, "length": 1}]}
-        r = h.append_result(7, msg, "Done.")
+        r = telegram_bot.append_result(7, msg, "Done.")
         self.assertEqual(r["headers"]["Content-Type"], "application/json")
         self.assertEqual(json.loads(r["body"]), {"method": "editMessageText", "chat_id": 7, "message_id": 5,
                                                  "entities": [bold], "text": "Question\n\nDone."})
@@ -237,12 +239,13 @@ class WakeBotHelpersTest(unittest.TestCase):
         self.assertEqual(self.api[-1][1]["entities"], [{"type": "bold", "offset": 0, "length": 6}])
 
     def test_callbacks_use_the_shared_helpers(self):
-        # Each copy-pasted line now lives only in its helper in handler.py.
-        for name in ("deploy.py", "email_approval.py", "tasks.py", "handler.py"):
+        # Each copy-pasted line now lives only in its helper in handler.py (callback_parts: telegram_bot.py).
+        for name in ("deploy.py", "email_approval.py", "tasks.py", "handler.py", "telegram_bot.py"):
             text = (support.WAKE_BOT_SRC / name).read_text()
             want = 1 if name == "handler.py" else 0
             with self.subTest(file=name):
-                self.assertEqual(text.count('str((cq.get("from")'), want, "use h.callback_parts")
+                self.assertEqual(text.count('str((cq.get("from")'), int(name == "telegram_bot.py"),
+                                 "use telegram_bot.callback_parts")
                 self.assertEqual(text.count("sqs.send_message("), want, "use h.send_to_bridge")
                 self.assertEqual(text.count("ssm.get_parameter("), want, "use h.ssm_value")
 

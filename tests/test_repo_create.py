@@ -39,9 +39,10 @@ rc = h = None  # the Lambda's modules: imported in setUp (test_wake_bot_deploy b
 
 
 def lambda_modules():
-    global rc, h
+    global rc, h, telegram_bot
     import handler
     import repo_create
+    import telegram_bot
     rc, h = repo_create, handler
 
 
@@ -115,7 +116,7 @@ class Base(unittest.TestCase):
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{rc.TOKEN_NAME}": TOKEN,
                             f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
         self.gh = FakeGitHub()
-        patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
+        patches = [(telegram_bot, "telegram_api", self.api), (h, "ssm", self.ssm),
                    (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
                    (h, "wake_for_bridge", lambda origin=None: None), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG}), (rc, "http_open", self.gh)]
@@ -151,7 +152,7 @@ class Base(unittest.TestCase):
             msg["entities"] = entities
         cq = {"id": "q1", "from": {"id": user}, "data": data, "message": msg}
         h._secrets["telegram-webhook-secret"] = "s"
-        r = h.handle_telegram({"body": json.dumps({"callback_query": cq})},
+        r = telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
                               {"x-telegram-bot-api-secret-token": secret})
         return json.loads(r["body"]) if r.get("headers", {}).get("Content-Type") == "application/json" else r
 

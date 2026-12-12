@@ -7,7 +7,7 @@ events/YYYY/MM/DD/: this function may only put objects there, the host role may 
 the agent on the host sees what the owner did but can't add, change or delete a record. Writes are best
 effort by default. Task cancellation requires a durable intent before changing the schedule.
 
-handler.handle_telegram calls begin() before a button's handler and checks RECORDED after it: a tap that
+handler.handle_tap calls begin() before a button's handler and checks RECORDED after it: a tap that
 recorded nothing gets a plain "tap" event, so a new button can't go unlogged (tests/test_activity.py also
 fails for a callback prefix without its own records).
 

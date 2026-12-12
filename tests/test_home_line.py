@@ -897,12 +897,13 @@ class SpoolApprovalTest(RootBase):
         self.as_root()
         import email_approval
         import handler
-        self.ea, self.h = email_approval, handler
+        import telegram_bot
+        self.ea, self.h, self.tb = email_approval, handler, telegram_bot
         self.api = support.FakeBotAPI()
         self.queued = []
         ssm = FakeSSM({f"{handler.SECRETS_PREFIX}/{email_approval.KEY_NAME}": KEY,
                        f"{handler.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
-        for mod, k, v in [(handler, "telegram_api", self.api), (handler, "ssm", ssm),
+        for mod, k, v in [(telegram_bot, "telegram_api", self.api), (handler, "ssm", ssm),
                           (handler, "queue_for_bridge", lambda body: self.queued.append(body)),
                           (handler, "CHAT_QUEUE_URL", "q"), (handler, "ALLOWED_USER_IDS", {OWNER_TG})]:
             p = mock.patch.object(mod, k, v)
@@ -932,7 +933,7 @@ class SpoolApprovalTest(RootBase):
               "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
                           "reply_markup": support.approval_markup(data)}}
         self.h._secrets["telegram-webhook-secret"] = "s"
-        return self.h.handle_telegram({"body": json.dumps({"callback_query": cq})},
+        return self.tb.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                       {"x-telegram-bot-api-secret-token": "s"})
 
     def test_uses_go_to_the_activity_log_and_junk_is_dropped(self):

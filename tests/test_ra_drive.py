@@ -603,9 +603,10 @@ ea = h = None
 
 
 def lambda_modules():
-    global ea, h
+    global ea, h, telegram_bot
     import email_approval
     import handler
+    import telegram_bot
     ea, h = email_approval, handler
 
 
@@ -616,7 +617,7 @@ class ShareBase(Base):
         self.api = support.FakeBotAPI()
         self.tg, self.queued = self.api.calls, []
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY, f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
-        for mod, k, v in [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
+        for mod, k, v in [(telegram_bot, "telegram_api", self.api), (h, "ssm", self.ssm),
                           (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
                           (h, "wake_for_bridge", lambda origin=None: None), (h, "CHAT_QUEUE_URL", "q"),
                           (h, "ALLOWED_USER_IDS", {OWNER_TG})]:
@@ -649,7 +650,7 @@ class ShareBase(Base):
               "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
                           "reply_markup": support.approval_markup(data) if markup is None else markup}}
         h._secrets["telegram-webhook-secret"] = "s"
-        return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
+        return telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                  {"x-telegram-bot-api-secret-token": secret})
 
     def token(self, rid, rh, text, action="share", exp=None, signing_kind="drive"):

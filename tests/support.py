@@ -641,7 +641,7 @@ class SQSDeletes:
 
 
 class FakeBotAPI:
-    """The wake-bot Lambda's handler.telegram_api(method, **params): every call recorded in .calls as
+    """The wake-bot Lambda's telegram_bot.telegram_api(method, **params): every call recorded in .calls as
     (method, params); sendMessage answers with message ids 1, 2, ... (the call count). Group chats for the
     approval routing (email_approval.approval_chat): groups = {chat_id: [member user ids]} (the bot is one more
     member); getChatMember / getChatMemberCount on any other chat fail like Telegram's "chat not found"."""

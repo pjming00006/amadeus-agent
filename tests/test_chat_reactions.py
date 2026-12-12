@@ -30,12 +30,14 @@ from chat import chat_bridge, turn_core as tb  # noqa: E402
 USER = "42"
 DAY = 86400
 h = None
+telegram_bot = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3.
-    global h
+    global h, telegram_bot
     import handler
+    import telegram_bot
     h = handler
 
 
@@ -57,7 +59,7 @@ class LambdaReactionTest(unittest.TestCase):
         update = {"message_reaction": {"chat": chat or {"id": 42, "type": "private"}, "message_id": 9,
                                        "user": {"id": user}, "date": 1700000000,
                                        "old_reaction": list(old), "new_reaction": list(new)}}
-        return h.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "s3cret"})
+        return telegram_bot.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "s3cret"})
 
     def test_emoji_queued_without_wake_or_answer(self):
         r = self.react([{"type": "emoji", "emoji": "👍"}])
@@ -94,13 +96,13 @@ class LambdaReactionTest(unittest.TestCase):
         update = {"message_reaction": {"chat": {"id": -100, "type": "supergroup"}, "message_id": 9,
                                        "actor_chat": {"id": -100, "type": "supergroup"}, "date": 1700000000,
                                        "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}]}}
-        h.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "s3cret"})
+        telegram_bot.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "s3cret"})
         self.assertEqual(self.queued, [])
 
     def test_wrong_secret_refused(self):
         update = {"message_reaction": {"chat": {"id": 42, "type": "private"}, "message_id": 9, "user": {"id": 42},
                                        "new_reaction": [{"type": "emoji", "emoji": "👍"}]}}
-        r = h.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "nope"})
+        r = telegram_bot.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "nope"})
         self.assertEqual(r["statusCode"], 401)
         self.assertEqual(self.queued, [])
 
@@ -109,9 +111,9 @@ class WebhookCheckTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.info = {}
-        for k, v in {"secret": lambda name: "s3cret", "telegram_api": self.api}.items():
-            self.addCleanup(setattr, h, k, getattr(h, k))
-            setattr(h, k, v)
+        for mod, k, v in ((h, "secret", lambda name: "s3cret"), (telegram_bot, "telegram_api", self.api)):
+            self.addCleanup(setattr, mod, k, getattr(mod, k))
+            setattr(mod, k, v)
 
     def api(self, method, **params):
         self.calls.append((method, params))
@@ -119,40 +121,40 @@ class WebhookCheckTest(unittest.TestCase):
 
     def test_old_list_is_re_registered_with_same_url_and_secret(self):
         self.info = {"url": "https://x.lambda-url.aws/telegram", "allowed_updates": ["message", "callback_query"]}
-        self.assertTrue(h.ensure_webhook())
+        self.assertTrue(telegram_bot.ensure_webhook())
         method, params = self.calls[-1]
         self.assertEqual(method, "setWebhook")
         self.assertEqual(params, {"url": "https://x.lambda-url.aws/telegram", "secret_token": "s3cret",
-                                  "allowed_updates": h.ALLOWED_UPDATES})
+                                  "allowed_updates": telegram_bot.ALLOWED_UPDATES})
         self.assertNotIn("drop_pending_updates", params)
 
     def test_current_list_left_alone(self):
-        self.info = {"url": "https://x/telegram", "allowed_updates": list(h.ALLOWED_UPDATES)}
-        self.assertFalse(h.ensure_webhook())
+        self.info = {"url": "https://x/telegram", "allowed_updates": list(telegram_bot.ALLOWED_UPDATES)}
+        self.assertFalse(telegram_bot.ensure_webhook())
         self.assertEqual([m for m, _ in self.calls], ["getWebhookInfo"])
 
     def test_no_webhook_left_alone(self):
         self.info = {"url": ""}
-        self.assertFalse(h.ensure_webhook())
+        self.assertFalse(telegram_bot.ensure_webhook())
 
     def test_once_per_environment_and_only_in_lambda(self):
         invoked = []
         self.addCleanup(setattr, h, "invoke_self", h.invoke_self)
-        self.addCleanup(setattr, h, "_webhook_checked", h._webhook_checked)
+        self.addCleanup(setattr, telegram_bot, "_webhook_checked", telegram_bot._webhook_checked)
         h.invoke_self = invoked.append
-        h._webhook_checked = False
-        h.check_webhook_once()
+        telegram_bot._webhook_checked = False
+        telegram_bot.check_webhook_once()
         self.assertEqual(invoked, [], "not outside a Lambda")
         os.environ["AWS_LAMBDA_FUNCTION_NAME"] = "bot"
         self.addCleanup(os.environ.pop, "AWS_LAMBDA_FUNCTION_NAME")
-        h.check_webhook_once()
-        h.check_webhook_once()
+        telegram_bot.check_webhook_once()
+        telegram_bot.check_webhook_once()
         self.assertEqual(invoked, [{"webhook_check": True}])
 
     def test_setup_script_registers_the_same_list(self):
         script = (ROOT / "scripts/wake-setup.sh").read_text()
         listed = re.search(r'"allowed_updates":(\[[^\]]*\])', script).group(1)
-        self.assertEqual(json.loads(listed), h.ALLOWED_UPDATES)
+        self.assertEqual(json.loads(listed), telegram_bot.ALLOWED_UPDATES)
 
 
 class BridgeReactionTest(unittest.TestCase):

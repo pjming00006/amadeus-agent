@@ -11,9 +11,11 @@ Model (no chat-platform field names):
           shown_at (the platform's send time, if any), labels (the labels shown on every button carrying the
           tapped action) and markup (PLAIN, TITLED or FORMATTED: any formatting other than the title and the
           platform's automatic links), place (PRIVATE: a one-to-one chat with the bot, GROUP, OTHER, or "" when the
-          adapter can't tell where the card is) and formatting (the platform's own formatting of the text, opaque:
-          passed back to the host unread). data is the exact action string, including malformed actions. Producers keep
-          their own checks (owner, preview binding, label, expiry, signature) on these fields.
+          adapter can't tell where the card is), formatting (the platform's own formatting of the text, opaque:
+          passed back to the host unread) and posted_as_chat (the card's message is shown as sent by a chat, such as
+          a group's anonymous admin or a channel, not by a user or the bot). data is the exact action string,
+          including malformed actions. Producers keep their own checks (owner, preview binding, label, expiry,
+          signature) on these fields.
 
 Port (this module's functions; one adapter today, telegram_cards.py): send / try_send / reply a card, answer a
 command with plain text (answer; answer_long when it may not fit one message), edit or clear a card already sent,
@@ -76,6 +78,7 @@ class Tap:
     place: str = ""
     formatting: object = field(default=None, repr=False, compare=False)
     raw: object = field(default=None, repr=False, compare=False)  # the adapter's own context, never read here
+    posted_as_chat: bool = False
 
     def label_is(self, *accepted):
         """The tapped button (and any other button carrying the same action) shows one of the accepted labels."""

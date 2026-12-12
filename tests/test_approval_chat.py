@@ -17,9 +17,10 @@ ea = h = tg_cards = None
 
 
 def lambda_modules():
-    global ea, h, tg_cards
+    global ea, h, tg_cards, telegram_bot
     import email_approval
     import handler
+    import telegram_bot
     import telegram_cards
     ea, h, tg_cards = email_approval, handler, telegram_cards
 
@@ -49,8 +50,8 @@ class RoutingTest(unittest.TestCase):
     def setUp(self):
         lambda_modules()
         self.api = support.FakeBotAPI(dict(GROUPS))
-        for k, v in (("telegram_api", self.api), ("ALLOWED_USER_IDS", {OWNER_TG})):
-            p = mock.patch.object(h, k, v)
+        for mod, k, v in ((telegram_bot, "telegram_api", self.api), (h, "ALLOWED_USER_IDS", {OWNER_TG})):
+            p = mock.patch.object(mod, k, v)
             p.start()
             self.addCleanup(p.stop)
         env = mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": OWNER_TG})
@@ -77,7 +78,7 @@ class RoutingTest(unittest.TestCase):
                 return {"ok": False, "parameters": {"migrate_to_chat_id": -1009}}
             return original(method, **params)
 
-        with mock.patch.object(h, "telegram_api", migrated), mock.patch.object(ea.activity, "record") as record:
+        with mock.patch.object(telegram_bot, "telegram_api", migrated), mock.patch.object(ea.activity, "record") as record:
             for kind in ("email", "drive", "calendar", "app"):
                 self.assertTrue(ea.handle_notice({"chat": GROUP, "text": "Outcome\nDetail"}, kind)["ok"])
                 chat, text = original.sent()[-1]
@@ -147,7 +148,7 @@ class RoutingTest(unittest.TestCase):
     def test_failed_checks_fall_back(self):
         def broken(method, **params):
             raise OSError("HTTP Error 400")
-        with mock.patch.object(h, "telegram_api", broken):
+        with mock.patch.object(telegram_bot, "telegram_api", broken):
             self.assertEqual(ea.approval_chat(GROUP), (OWNER, None))
         with mock.patch.object(self.api, "groups", {GROUP: [OWNER, 7, 8]}):
             self.assertEqual(ea.approval_chat(GROUP), (OWNER, GROUP))
@@ -204,7 +205,7 @@ class CalendarRoutingTest(RequestBase):
               "message": {"message_id": 5, "chat": {"id": chat}, "text": params["text"],
                           "reply_markup": support.approval_markup(data)}}
         h._secrets["telegram-webhook-secret"] = "s"
-        h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
+        telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
         body = self.queued[-1]
         self.assertEqual(body["chat_id"], chat)
         code, result, err = self.approve(body["calendar_approval"])

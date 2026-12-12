@@ -18,6 +18,7 @@ import activity  # noqa: E402
 import eventbridge_schedules  # noqa: E402
 import handler  # noqa: E402
 import host_config  # noqa: E402
+import telegram_bot  # noqa: E402
 from chat import turn_core  # noqa: E402
 from ra_common import approval, owner_tz, user_settings  # noqa: E402
 import settings_runtime  # noqa: E402
@@ -79,10 +80,10 @@ class SettingsTest(unittest.TestCase):
             mock.patch.object(activity, "s3", return_value=self.objects),
             mock.patch.object(activity, "write", side_effect=support.LAMBDA_ACTIVITY.append),
             mock.patch.object(handler, "matches_secret", side_effect=lambda value, name: value == "test-secret"),
-            mock.patch.object(handler, "check_webhook_once"),
+            mock.patch.object(telegram_bot, "check_webhook_once"),
             mock.patch.object(handler, "allowed_user_ids", return_value=["42", "99"]),
             mock.patch.object(handler, "ALLOWED_USER_IDS", {"42", "99"}),
-            mock.patch.object(handler, "telegram_api", side_effect=self.telegram),
+            mock.patch.object(telegram_bot, "telegram_api", side_effect=self.telegram),
             mock.patch.object(telegram_settings.approval, "approval_key", return_value=support.SIGN_KEY),
             mock.patch.object(telegram_cards, "webhook_secret_now", return_value="test-secret"),
             mock.patch.dict("os.environ", {"TIMEZONE": "America/Los_Angeles"}),

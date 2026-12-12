@@ -27,12 +27,14 @@ USER = "42"
 BOT = {"id": 999, "is_bot": True, "first_name": "Bot"}
 OWNER = {"id": 42, "is_bot": False, "first_name": "Me"}
 h = None
+telegram_bot = None
 
 
 def setUpModule():
     # Imported here, after discovery: test_wake_bot_deploy imports handler with its own fake boto3.
-    global h
+    global h, telegram_bot
     import handler
+    import telegram_bot
     h = handler
 
 
@@ -51,7 +53,7 @@ class LambdaReplyTest(unittest.TestCase):
 
     def send(self, **fields):
         msg = {"message_id": 5, "date": 1, "chat": {"id": 7}, "from": OWNER, **fields}
-        r = h.handle_telegram({"body": json.dumps({"message": msg})}, {"x-telegram-bot-api-secret-token": "s3cret"})
+        r = telegram_bot.handle_telegram({"body": json.dumps({"message": msg})}, {"x-telegram-bot-api-secret-token": "s3cret"})
         return json.loads(r["body"]).get("text") if r["body"].startswith("{") else None
 
     def test_reply_to_bot_text(self):

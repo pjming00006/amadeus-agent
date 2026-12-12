@@ -721,6 +721,7 @@ class DecisionTurnTest(BridgeBase):
         support.add_wake_bot_src()
         with mock.patch.dict(os.environ, {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets"}):
             import handler
+            import telegram_bot
 
         job = self.decision_job(kind="final", pr_number=7, github_repo="o/r", review_commit=CHECKED_HEAD,
                                 decision_findings=[{"file": "host/x.py", "line": 9, "issue": "loop ends early"}],
@@ -742,11 +743,11 @@ class DecisionTurnTest(BridgeBase):
 
         def tap(number, callback=cq):
             with mock.patch.object(handler, "send_to_bridge") as send, \
-                    mock.patch.object(handler, "answer_callback"), mock.patch.object(handler, "wake_for_bridge"), \
+                    mock.patch.object(telegram_bot, "answer_callback"), mock.patch.object(handler, "wake_for_bridge"), \
                     mock.patch.object(handler, "ALLOWED_USER_IDS", {OWNER, "99"}), \
                     mock.patch.object(handler, "CHAT_QUEUE_URL", "q"), \
                     mock.patch.object(handler, "allowed_user_ids", return_value=[OWNER, "99"]):
-                handler.handle_callback_query(callback, {})
+                telegram_bot.handle_callback_query(callback, {})
             commands = [call.args[0] for call in send.call_args_list if call.args[0].get("command") == "decide_job"]
             if not commands:
                 return None

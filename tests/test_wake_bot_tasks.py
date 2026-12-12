@@ -24,6 +24,7 @@ import chats  # noqa: E402
 import eventbridge_schedules  # noqa: E402
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
+import telegram_bot  # noqa: E402
 import telegram_cards  # noqa: E402
 from chat import email_relay  # noqa: E402
 from ra_common.agent_profiles import Profile  # noqa: E402
@@ -87,7 +88,7 @@ class TasksTest(unittest.TestCase):
         patches = [(eventbridge_schedules, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                    (tasks, "now_local", lambda: self.now),
                    (tasks, "now_utc", lambda: tasks.utc(self.now)),
-                   (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
+                   (telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
                    # root's signatures (ra_common.signed) check with the test key; the owner is in these chats
                    (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
                    (chats, "owner_in", lambda chat: str(chat) in ("7", "42", "-1009"))]
@@ -96,12 +97,12 @@ class TasksTest(unittest.TestCase):
             setattr(mod, k, v)
 
     def test_answer_callback_is_the_one_toast_helper(self):
-        # handler.answer_callback: every module's button acks go through it (Telegram caps toasts at 200).
-        h.answer_callback({"id": "cq1"}, "x" * 300)
+        # telegram_bot.answer_callback: every module's button acks go through it (Telegram caps toasts at 200).
+        telegram_bot.answer_callback({"id": "cq1"}, "x" * 300)
         self.assertEqual(self.sent, [("answerCallbackQuery", {"callback_query_id": "cq1", "text": "x" * 190})])
-        for name in ("tasks.py", "deploy.py", "email_approval.py", "handler.py"):
+        for name in ("tasks.py", "deploy.py", "email_approval.py", "handler.py", "telegram_bot.py"):
             src = (support.WAKE_BOT_SRC / name).read_text()
-            self.assertEqual(src.count('"answerCallbackQuery"'), 1 if name == "handler.py" else 0, name)
+            self.assertEqual(src.count('"answerCallbackQuery"'), 1 if name == "telegram_bot.py" else 0, name)
 
     # --- local times, no UTC ---
 
@@ -312,15 +313,15 @@ class TasksTest(unittest.TestCase):
     # --- which chat a task delivers to; the host's chat_gone report ---
 
     def bot_api(self, chats):
-        """h.telegram_api with getChat answers: chats = {chat id: the answer}; sendMessage etc. as setUp's."""
+        """telegram_bot.telegram_api with getChat answers: chats = {chat id: the answer}; sendMessage etc. as setUp's."""
         def api(method, **kw):
             self.sent.append((method, kw))
             if method == "getChat":
                 return chats.get(kw["chat_id"]) or {"ok": False, "error_code": 400,
                                                     "description": "Bad Request: chat not found"}
             return {"ok": True, "result": {"message_id": len(self.sent)}}
-        self.addCleanup(setattr, h, "telegram_api", h.telegram_api)
-        h.telegram_api = api
+        self.addCleanup(setattr, telegram_bot, "telegram_api", telegram_bot.telegram_api)
+        telegram_bot.telegram_api = api
 
     TRIP = {"ok": True, "result": {"id": -1009, "type": "group", "title": "Trip  planning\n"}}
     MIGRATED = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1001234},
@@ -669,7 +670,7 @@ class TasksTest(unittest.TestCase):
         def boom(method, **kw):
             raise OSError("HTTP Error 429: Too Many Requests")
         for fake in (boom, lambda method, **kw: {"ok": False, "description": "chat not found"}):
-            h.telegram_api = fake
+            telegram_bot.telegram_api = fake
             out = self.followup()
             self.assertFalse(out["ok"])
             self.assertIn("Couldn't tell the owner", out["error"])
@@ -903,7 +904,7 @@ class TasksTest(unittest.TestCase):
         s, t = tasks.get(tid)
         pending, _ = tasks.task_settings.read(s, t)
         rejected = {"ok": False, "error_code": 403}
-        with mock.patch.object(h, "telegram_api", return_value=rejected):
+        with mock.patch.object(telegram_bot, "telegram_api", return_value=rejected):
             failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
         self.assertEqual(failed, {"ok": False, "error": "Telegram could not post the confirmation card."})
         restored, _ = tasks.task_settings.read(s, t)
@@ -914,15 +915,15 @@ class TasksTest(unittest.TestCase):
 
         # A successful newer request can land while the failed request is still sending its card.
         approved = {"turn_timeout_seconds": 90}
-        send = h.telegram_api
+        send = telegram_bot.telegram_api
         newer = []
 
         def reject_after_newer(*args, **kwargs):
-            with mock.patch.object(h, "telegram_api", side_effect=send):
+            with mock.patch.object(telegram_bot, "telegram_api", side_effect=send):
                 newer.append(propose(approved))
             return rejected
 
-        with mock.patch.object(h, "telegram_api", side_effect=reject_after_newer):
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=reject_after_newer):
             failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
         self.assertFalse(failed["ok"])
         second, = newer

@@ -374,7 +374,7 @@ def cmd_peer(text, chat_id, user_id, date, update_id):
         return cards.answer(chat_id, notice("❓ Unknown /peer option",
                             "Use /peer status, /peer off NAME|all, /peer on NAME or /peer resume RA-123."))
     try:
-        note = h.queue_for_bridge(h.chat_body(chat_id, user_id, {}, "", **body))
+        note = h.queue_for_bridge(h.bridge_message(chat_id, user_id, "", **body))
     except Exception as e:  # noqa: BLE001
         activity.record("peer", op, "failed", actor=h.who(user_id), details={"reason": e.__class__.__name__})
         return cards.answer(chat_id, notice("❌ Mail request failed"))
