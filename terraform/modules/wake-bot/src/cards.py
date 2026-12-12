@@ -20,7 +20,8 @@ command with plain text (answer; answer_long when it may not fit one message), e
 route an approval to a checked group or the private chat (and tell a group its request moved), parse a tap, check it
 came through the authenticated channel, and answer it (toast, finish the card with a result line, clear its
 buttons). The bridge's own buttons (bridge_taps.py) answer with append_result (their cards keep the platform's own
-link handling) and hand the tap to the host's chat queue (bridge_body; bridge_chat for a body built by hand). Delivery is synchronous: nothing here queues or retries.
+link handling) and hand the tap to the host's chat queue (bridge_body; bridge_chat for a body built by hand).
+Delivery is synchronous: nothing here queues or retries.
 docs/architecture/chat-channels.md "Wake-bot owner cards" says what another chat adapter must provide.
 """
 

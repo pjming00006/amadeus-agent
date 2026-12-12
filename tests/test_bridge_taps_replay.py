@@ -68,7 +68,8 @@ def run(cq, host="running", queue=True, queue_error=False):
                "allowed_user_ids": lambda: ["42", "43"], "HOST_LABEL": "agent host",
                "secret": {"telegram-webhook-secret": "s3cret", "telegram-bot-token": "T0KEN"}.get,
                "recheck_secret": lambda name: None, "sqs": types.SimpleNamespace(send_message=send_message),
-               "ec2": ec2, "instance": instance, "invoke_self": lambda payload: log.append(["invoke", payload])}
+               "INSTANCE_ID": "i-test", "ec2": ec2, "instance": instance,
+               "invoke_self": lambda payload: log.append(["invoke", payload])}
     with mock.patch.multiple(h, **patches), mock.patch.object(h.activity, "new_trace_id", lambda: next(ids)), \
             mock.patch.object(h.activity, "write", lambda event: log.append(["activity", event])), \
             mock.patch.object(activity_event, "now_ts", lambda: "2026-12-12T04:30:00Z"), \

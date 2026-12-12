@@ -14,8 +14,9 @@ that carries the same callback data (the agent holds the bot token, so it could 
 a message of its own: producers check labels and text). Its markup is PLAIN when the message has only Telegram's
 automatic entities, TITLED when it also has exactly the bold title, else FORMATTED (spoilers, hidden links and
 the like can disguise text). Its place is GROUP, PRIVATE or OTHER from the tapped message's chat type ("" with
-no chat), and its formatting is the message's entities, kept opaque for append_result(). authentic() re-reads the webhook secret from SSM and compares it with the request's
-header (a rotated secret takes effect at once, unlike the per-environment cache the webhook entry uses).
+no chat), and its formatting is the message's entities, kept opaque for append_result(). authentic() re-reads the
+webhook secret from SSM and compares it with the request's header (a rotated secret takes effect at once, unlike the
+per-environment cache the webhook entry uses).
 
 Routing: route() is the owner-only group check for approvals (getChatMember, getChatMemberCount): a group is used
 only when the owner is in it and it has no one else but the bot; otherwise the owner's private chat (a private
