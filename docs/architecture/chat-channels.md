@@ -20,7 +20,8 @@ and Telegram webhook have their own deployment lifecycle.
 Checked against `main` at `a6ca1a4`. Telegram updates go to the wake-bot Lambda
 (`terraform/modules/wake-bot/src/handler.py`). The Lambda authenticates the webhook,
 handles some commands and taps itself, and queues host work in SQS.
-`host/lib/chat/telegram_bridge.py` long polls SQS, runs turns and replies via the Bot API.
+`host/lib/chat/telegram_bridge.py` starts the bridge with the Telegram channel. Its queue loop
+(`chat_bridge.py`) long polls SQS, and the turn core (`turn_core.py`) runs turns and replies through that channel.
 Telegram assumptions also reach conversation state, delivery routes, dev-job cards, root
 tools and `tg-send`. See [Telegram message routing](telegram.md) and the [code map](code-map.md).
 
@@ -143,7 +144,7 @@ Root-tool approval cards still go through the wake bot (see Wake-bot owner cards
 
 ## Turn channel
 
-An agent turn talks to one `turn_channel.TurnChannel`. The bridge's `main` makes the Telegram one
+An agent turn talks to one `turn_channel.TurnChannel`. `telegram_bridge.main` makes the Telegram one
 (`telegram_notices.TelegramNotices`) at startup, and the worker passes it to every turn. A channel provides:
 
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
@@ -156,7 +157,11 @@ An agent turn talks to one `turn_channel.TurnChannel`. The bridge's `main` makes
 - **`platform` and `label`.** The platform of the turn's `Destination`, and its name in messages to the owner.
 
 Chat, message and file ids belong to the platform. Turn code saves them and hands them back unread.
-`tests/test_repo_tidy.py` keeps the Telegram client out of the turn modules. `tests/test_turn_channel.py` runs turns
+The turn core (`turn_core.py`) and the queue loop (`chat_bridge.py`) are platform-neutral: only
+`telegram_bridge.py` builds the Telegram client. They still share `telegram_format.py`, `telegram_files.py` and
+`telegram_reply.py` with the Telegram code.
+`tests/test_repo_tidy.py` keeps the Telegram client out of the turn modules and the Telegram adapter modules out
+of the core and the loop. `tests/test_turn_channel.py` runs turns
 on a made-up platform, and compares every Telegram request with a recording from before this channel existed.
 
 The queue, the pinned cards, the overview and the mail cards still assume Telegram. Slack keeps its own turn loop.
@@ -267,7 +272,7 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
   and Summarize actions for later (`telegram_reply.py`, `chat_selection.py`,
   `conversations.py`, `bridge_controls.py`, `chat_idle.py`).
 - **Later** → Owner DMs, help, reset, model selection and provider fallback
-  (`telegram_bridge.py`, `bridge_controls.py`, `capability_card.py`, `chat_turn.py`).
+  (`turn_core.py`, `bridge_controls.py`, `capability_card.py`, `chat_turn.py`).
 - **Degrade** → Use allowlisted channels and threads for topic groups. Stop shared delivery
   if permission is lost. Telegram tracks group membership, pin rights, migration and stale
   events and resolves titles and private fallbacks (`handler.py`, `chat_titles.py`,
@@ -311,7 +316,7 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
   `gpu_wake.py`, `gpu_idle_notice.py`).
 
 Inventory paths are under `terraform/modules/wake-bot/src/` or `host/lib/chat/` unless
-qualified. The command tables in `handler.py` and `telegram_bridge.py` and the callback
+qualified. The command tables in `handler.py` and `bridge_controls.py` and the callback
 table in `handler.py` are the coverage lists for commands and actions.
 
 ## Approval trust
@@ -494,8 +499,8 @@ conversations, pending cards and existing queue payloads. Paths for future adapt
 are proposed.
 
 1. **Telegram through the chat contract.** Extract the core and Telegram adapter behind the
-   current entry point. Main paths are `host/lib/chat/telegram_bridge.py`, `telegram_*.py`,
-   `bridge_workers.py`, `conversations.py` and wake-bot `handler.py`. Done when old
+   current entry point. Main paths are `host/lib/chat/telegram_bridge.py`, `turn_core.py`, `chat_bridge.py`,
+   `telegram_*.py`, `bridge_workers.py`, `conversations.py` and wake-bot `handler.py`. Done when old
    messages, callbacks, saved conversations and wakes still take the same routes and reply.
 2. **Capability-based delivery.** Route messages and cards through capability declarations.
    Main paths are `host/lib/chat/chat_delivery.py`, the card modules and chat API wrappers.

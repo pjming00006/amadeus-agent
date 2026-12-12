@@ -28,7 +28,7 @@ from test_chat_decisions import GROUP, OWNER, Base
 from chat import chat_decisions as cd  # noqa: E402
 from chat import chat_elsewhere as ce  # noqa: E402
 from chat import chat_titles  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 from ra_common import activity_event  # noqa: E402
 from tracing import tracing  # noqa: E402
 

@@ -28,8 +28,8 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from chat import chat_idle, settings_barrier, telegram_api, telegram_files  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_album, chat_idle, settings_barrier, telegram_api, telegram_files  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 BASELINE = "cefb68333552e1e472e94b5637541c3bf96c369f"
 OWNER, GROUP = 42, -1001234
@@ -55,7 +55,7 @@ class Host:
         self.typing, self.chat_runs = {}, {}
         self.message_id, self.sent = 1000, 0
         self.changed = threading.Condition()
-        self.bridge = tb.Bridge(wire(telegram_api.Telegram(TOKEN)), self, "q", {str(OWNER)}, {}, owner=str(OWNER))
+        self.bridge = chat_bridge.Bridge(wire(telegram_api.Telegram(TOKEN)), self, "q", {str(OWNER)}, {}, owner=str(OWNER))
         self.bridge.start()
 
     # The queue: the bridge's SQS client.
@@ -105,7 +105,7 @@ class Host:
             self.requests.append(request)
             self.changed.notify_all()
 
-    # The provider: telegram_bridge._run_agent.
+    # The provider: turn_core._run_agent.
     def run_agent(self, agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None,
                   conv_id=None, model=None, **_):
         self.runs.append({"agent": agent, "session": session, "chat_id": chat_id, "user_id": user_id, "prompt": text,
@@ -446,7 +446,7 @@ def offline(home, run_agent, urlopen):
         swap(telegram_files, FILES_DIR=pathlib.Path(home) / "files", local_now=lambda tz_name: WHEN)
         swap(telegram_api.urllib.request, urlopen=urlopen)
         swap(chat_idle, minutes=lambda cfg=None: 30, nudge_tokens=lambda cfg=None: 120_000)
-        swap(tb.chat_album, ALBUM_WAIT=0.05)
+        swap(chat_album, ALBUM_WAIT=0.05)
         # Settings changes run on the test's thread, so their messages have a fixed place in the order.
         swap(settings_barrier.Change, threaded=settings_barrier.Change.run)
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

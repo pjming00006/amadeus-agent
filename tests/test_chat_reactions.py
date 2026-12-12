@@ -25,7 +25,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 from chat import chat_reactions as cr  # noqa: E402
 from chat import conversations as cv  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 
 USER = "42"
 DAY = 86400
@@ -177,7 +177,7 @@ class BridgeReactionTest(unittest.TestCase):
         self.tg = FakeTelegram(ids=True)
         self.state = {}
         self.sqs = support.SQSDeletes()
-        self.bridge = tb.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, self.state)
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, self.state)
         self.seq = 0
 
     def fake_agent(self, agent, session, text, *a, **k):

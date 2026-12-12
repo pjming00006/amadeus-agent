@@ -12,7 +12,7 @@ from support import LIB, ROOT
 MAX_LIB_LINES = 800
 # Already over the limit when the check was added: capped at that size, so they can only shrink.
 # Drop the entry once the file is split below MAX_LIB_LINES.
-GRANDFATHERED = {"chat/telegram_bridge.py": 904}
+GRANDFATHERED = {}
 TELEGRAM_ADAPTERS = {
     "telegram_api.py",
     "telegram_bridge.py",
@@ -21,7 +21,8 @@ TELEGRAM_ADAPTERS = {
     "telegram_notices.py",
 }
 # The code that runs an agent turn talks to a turn_channel.TurnChannel. telegram_bridge.main() makes the Telegram one.
-TURN_MODULES = {"bridge_workers.py", "chat_turn.py", "telegram_bridge.py", "telegram_files.py", "telegram_reply.py",
+TURN_MODULES = {"bridge_workers.py", "chat_bridge.py", "chat_turn.py", "telegram_bridge.py", "telegram_files.py",
+                "telegram_reply.py", "turn_core.py",
                 "turn_channel.py", "unattended_turn.py"}
 RAW_CLIENT = {"tg", "Telegram", "TelegramNotices", "telegram_api", "telegram_client", "telegram_notices"}
 BOT_API = re.compile(
@@ -107,6 +108,23 @@ def imports(source, module):
     return False
 
 
+# The neutral turn core and queue loop: a second chat platform reuses them. They import no Telegram adapter module;
+# the Telegram-named helpers they still share with the Telegram code are listed in TELEGRAM_SHARED.
+NEUTRAL_BRIDGE = {"chat_bridge.py", "turn_core.py"}
+TELEGRAM_SHARED = {"telegram_files", "telegram_format", "telegram_reply"}
+
+
+def imported_modules(source):
+    """The last part of every module source imports, at any level (from chat import x -> x)."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            yield from (alias.name.rsplit(".", 1)[-1] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            yield (node.module or "").rsplit(".", 1)[-1]
+            if node.module == "chat":
+                yield from (alias.name for alias in node.names)
+
+
 def code_only(source):
     """The source without comments and docstrings."""
     tree = ast.parse(source)
@@ -141,6 +159,24 @@ class RepoTidyTest(unittest.TestCase):
                 self.assertEqual(sorted(made), ["Telegram", "TelegramNotices"], "startup makes one channel")
             with self.subTest(file=name):
                 self.assertEqual(list(raw_client_names(tree)), [], "use the turn channel (chat.turn_channel)")
+
+    def test_core_and_loop_import_no_telegram_adapter(self):
+        for name in sorted(NEUTRAL_BRIDGE):
+            with self.subTest(file=name):
+                found = {m for m in imported_modules((LIB / "chat" / name).read_text()) if "telegram" in m.lower()}
+                self.assertLessEqual(found, TELEGRAM_SHARED, "only telegram_bridge.py builds the Telegram client")
+        self.assertEqual(set(imported_modules("from chat import telegram_api\nfrom chat.telegram_notices import X")),
+                         {"chat", "telegram_api", "telegram_notices"})
+
+    def test_telegram_bridge_is_only_startup(self):
+        tree = ast.parse((LIB / "chat/telegram_bridge.py").read_text())
+        defined = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+        self.assertEqual(defined, {"load_chat_config", "main"},
+                         "turn code goes in turn_core.py, the loop in chat_bridge.py")
+        for path in sorted(LIB.rglob("*.py")):
+            with self.subTest(file=path.relative_to(LIB)):
+                self.assertFalse(imports(path.read_text(), "telegram_bridge") or "telegram_bridge" in set(
+                    imported_modules(path.read_text())), "import the module that owns the name")
 
     def test_raw_client_names_are_found(self):
         for source in ("def handle(tg, msg): ...", "self.tg.send(1, 'x')", "from chat.telegram_api import Telegram as T",

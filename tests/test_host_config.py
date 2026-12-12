@@ -20,7 +20,7 @@ support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
 import host_config  # noqa: E402
 import host_status  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 from ra_common import trace  # noqa: E402
 from tracing import tracing  # noqa: E402
 

@@ -35,7 +35,7 @@ support.stub_boto3()
 from chat import chat_decisions as cd  # noqa: E402
 from chat import chat_reactions as cr  # noqa: E402
 import idle_stop  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from ra_common import activity, activity_event  # noqa: E402
 
 OWNER = "42"
@@ -71,7 +71,7 @@ class Base(unittest.TestCase):
             setattr(mod, k, v)
         self.tg = FakeTelegram(ids=True)
         self.marker = self.tmp / "last-turn.json"
-        self.bridge = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
                                 activity=lambda: 0, owner=OWNER)
         self.now = int(time.time())
         self.chat = self.chat_with()
@@ -201,7 +201,7 @@ class PassiveTest(Base):
         prompt = self.say("what now?", conv="0f1a2b3c")
         self.assertRegex(prompt, r"^\[\d\d:\d\d owner discarded email draft d1e2f3a4b5c6: '[^']+'\]\n\nwhat now\?$")
         self.tick(20)
-        again = tb.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, self.bridge.state, owner=OWNER)
+        again = chat_bridge.Bridge(notice_sender(self.tg), types.SimpleNamespace(), "q", {OWNER}, self.bridge.state, owner=OWNER)
         cd.tick(again, self.now + 40, force_remote=True)  # a restart reads the same events again
         self.assertEqual(self.say("and?"), "and?")
 

@@ -24,7 +24,7 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge, turn_core as tb  # noqa: E402
 from chat import telegram_files as tf  # noqa: E402
 from chat import chat_album  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, provider_call  # noqa: E402
@@ -330,7 +330,7 @@ class BridgeFileTest(unittest.TestCase):
         self.assertTrue(self.tg.texts()[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.texts()[0])
 
     def test_caption_slash_goes_to_the_worker_not_the_command_table(self):
-        bridge = tb.Bridge(notice_sender(self.tg), None, "q", {USER}, self.state)
+        bridge = chat_bridge.Bridge(notice_sender(self.tg), None, "q", {USER}, self.state)
         body = {"chat_id": 1, "user_id": USER, "text": "/new", "file": {"kind": "photo", "file_id": "p"}}
         bridge.dispatch({"MessageId": "m1", "ReceiptHandle": "r1", "Body": json.dumps(body),
                          "Attributes": {"SentTimestamp": "1"}})
@@ -350,7 +350,7 @@ class AlbumTest(unittest.TestCase):
         self.tg.files.update({"p2": b"\xff\xd8two", "p3": b"\xff\xd8three"})
         self.deleted = []
         sqs = types.SimpleNamespace(delete_message=lambda QueueUrl, ReceiptHandle: self.deleted.append(ReceiptHandle))
-        self.bridge = tb.Bridge(notice_sender(self.tg), sqs, "q", {USER}, self.state)
+        self.bridge = chat_bridge.Bridge(notice_sender(self.tg), sqs, "q", {USER}, self.state)
 
     def queue(self, n, file_id, caption="", group="g1", sent=None, **extra):
         body = {"chat_id": 1, "user_id": USER, "text": caption, "message_id": 10 + n,

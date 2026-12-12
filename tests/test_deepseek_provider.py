@@ -29,7 +29,7 @@ import prompt_profile  # noqa: E402
 import skills  # noqa: E402
 import usage_limits  # noqa: E402
 from chat import chat_reply  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 from cli_guard import names as guarded_names  # noqa: E402
 from mcp_host import mcp_registry, mcp_sync  # noqa: E402
 from test_local_provider import EVENTS_OK, HAVE_SHELL, GatewayChatHarness  # noqa: E402

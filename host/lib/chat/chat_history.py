@@ -1,4 +1,4 @@
-"""Rolling chat history for the Telegram bridge's usage-limit fallback (lib/chat/telegram_bridge.py):
+"""Rolling chat history for the Telegram bridge's usage-limit fallback (lib/chat/turn_core.py):
 each chat keeps its last HISTORY_MAX messages, each truncated, so a fallback agent can take over."""
 
 from chat import chat_selection

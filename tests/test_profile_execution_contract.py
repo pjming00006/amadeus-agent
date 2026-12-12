@@ -178,7 +178,7 @@ class ProfileDispatchTest(unittest.TestCase):
 
         support.stub_boto3()
         import model_capabilities
-        from chat import mail_turns, telegram_bridge as bridge
+        from chat import mail_turns, turn_core as bridge
         from ra_common import destinations
         from tracing import tracing
 
@@ -234,7 +234,7 @@ class ProfileDispatchTest(unittest.TestCase):
         from types import SimpleNamespace
 
         support.stub_boto3()
-        from chat import telegram_bridge as bridge
+        from chat import turn_core as bridge
         from ra_common import destinations
         from tracing import tracing
 
@@ -287,7 +287,7 @@ class ProfileDispatchTest(unittest.TestCase):
         from types import SimpleNamespace
 
         support.stub_boto3()
-        from chat import telegram_bridge as bridge
+        from chat import turn_core as bridge
         from ra_common import destinations
         from tracing import tracing
 
@@ -346,7 +346,7 @@ class ProfileDispatchTest(unittest.TestCase):
         if not HAVE_DBT:
             self.skipTest("requires the installed dbt analytics runtime")
         support.stub_boto3()
-        from chat import telegram_bridge as bridge
+        from chat import turn_core as bridge
         from gateway import gateway_hooks
         from ra_common import destinations
         from tracing import tracing

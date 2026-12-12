@@ -23,7 +23,7 @@ import task_alerts
 from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import chat_turn, telegram_bridge as tb  # noqa: E402
+from chat import chat_turn, turn_core as tb  # noqa: E402
 from chat.chat_turn import set_current_turn  # noqa: E402
 from tracing import tracing  # noqa: E402
 

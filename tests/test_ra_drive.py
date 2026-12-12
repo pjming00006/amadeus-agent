@@ -36,7 +36,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 support.stub_boto3()
 from chat import email_relay  # noqa: E402
 import file_policy  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import chat_bridge  # noqa: E402
 
 IS_ROOT = os.geteuid() == 0
 NOBODY = 65534
@@ -891,7 +891,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_dispatch_hands_drive_approvals_over(self):
         seen = []
-        bridge = tb.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
+        bridge = chat_bridge.Bridge(notice_sender(types.SimpleNamespace(send=lambda *a, **k: None)),
                            types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
                            "q", {"42"}, {})
         with mock.patch.object(email_relay, "run_drive_approval", lambda tg, body: seen.append("drive")):

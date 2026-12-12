@@ -102,7 +102,7 @@ A provider whose agent runs on the self-hosted model prints `local-model` in its
 isn't an `/agent` column). The `local` provider ([local-provider.md](local-provider.md)) prints it exactly while
 its alias is self-hosted (`local-qwen`, from the gateway client file's `self_hosted` list; not `luna`). Then,
 before every bridge turn of that agent (chat, scheduled task, follow-up, mail turn, job investigation: all go
-through `telegram_bridge.run_agent`), `lib/chat/gpu_wake.py`:
+through `turn_core.run_agent`), `lib/chat/gpu_wake.py`:
 
 1. It runs `sudo -n ra-gpu status --json`. Healthy or no box: the turn runs with `RA_GPU_READY=1`. No answer
    (no ra-gpu, an error): the turn runs without it, and the provider wakes the box itself (below).

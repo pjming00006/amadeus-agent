@@ -346,7 +346,7 @@ class OwnerCommandTest(RaRoutesBase):
         self.assertFalse(self.command("/routes set dev codex sideways")[0])
 
     def test_signed_local_alias_route_dispatches_fresh_mail(self):
-        from chat import mail_turns, telegram_bridge as bridge
+        from chat import mail_turns, turn_core as bridge
         from tracing import tracing
 
         for command in ("/routes set chain claude-alt local-luna", "/routes set email local-luna"):

@@ -6,7 +6,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 flowchart TB
   subgraph systemd["systemd units (installed by agentctl install)"]
     svc["remote-agent.service<br/>tmux → agentctl serve"]
-    chat["remote-agent-chat.service<br/>python3 lib/chat/telegram_bridge.py"]
+    chat["remote-agent-chat.service<br/>python3 lib/chat/telegram_bridge.py<br/>(loop: chat_bridge.py, turns: turn_core.py)"]
     jobs["remote-agent-jobs.service<br/>python3 lib/devjobs/dev_jobs.py"]
     timer["remote-agent-idle.timer (5 min)<br/>agentctl idle-check"]
   end

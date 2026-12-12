@@ -22,7 +22,7 @@ import support
 support.stub_boto3()
 import agent_memory  # noqa: E402
 import prompt_profile  # noqa: E402
-from chat import telegram_bridge as tb  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 
 ROOT = support.ROOT
 

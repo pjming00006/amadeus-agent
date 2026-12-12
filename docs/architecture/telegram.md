@@ -4,7 +4,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 One bot does everything. Every slash command is in one table per component: the Lambda's `COMMANDS`
 (`handler.py`: answered there, queued for the bridge, or queued only while the host runs) and the bridge's
-`COMMANDS` (`telegram_bridge.py`: all answered on arrival). `tests/test_wake_bot_tasks.py` checks that every
+`COMMANDS` (`bridge_controls.py`: all answered on arrival). `tests/test_wake_bot_tasks.py` checks that every
 command in `/help` is routed and that the two tables agree. Unknown commands get "Unknown command, send
 /help" from the Lambda straight away.
 
@@ -63,8 +63,8 @@ sequenceDiagram
   T-->>U: answer
 ```
 
-Inside the bridge, a main loop keeps commands fast while agent turns run (up to 30 min each), and two workers
-run turns of different chats at the same time:
+Inside the bridge (queue loop: `chat_bridge.py`; turns: `turn_core.py`), a main loop keeps commands fast while
+agent turns run (up to 30 min each), and two workers run turns of different chats at the same time:
 
 ```mermaid
 flowchart LR
@@ -123,7 +123,7 @@ flowchart LR
 - Waiting messages stay in SQS (not deleted) and are re-received every 60 s visibility timeout; the bridge
   matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
   still run. A message is deleted just before its turn starts, so a crash mid-turn never replays it.
-- **Concurrency** (`Bridge.pick`, `telegram_bridge.MAX_TURNS`): each chat is one lane. A chat's turns of every
+- **Concurrency** (`Bridge.pick`, `bridge_workers.MAX_TURNS`): each chat is one lane. A chat's turns of every
   kind (messages, taps, its scheduled tasks) run one at a time in SentTimestamp order, and a newer message never
   passes an older one of the same chat; different chats run at the same time, at most `MAX_TURNS` (2) turns in
   all (one constant: 3 is a one-line change once memory allows). Task-kind turns (scheduled tasks, follow-ups,
@@ -194,7 +194,7 @@ flowchart LR
   `provider_chat` in `RA_IMAGES` (codex attaches them with `--image`; Claude opens the path with Read).
   Both CLIs get `--add-dir ~/files` so they can read and delete there.
   `agent-tasks.md` names the folder by absolute path (`{FILES_DIR}`, filled in from `telegram_files.FILES_DIR`
-  by `telegram_bridge.instructions()`) and tells agents to look there first (newest day first) when the owner
+  by `turn_core.instructions()`) and tells agents to look there first (newest day first) when the owner
   mentions an earlier file without a path, not in the working directory.
 - **Outbound:** `tg-send` runs as the agent user (no sudo): only files it can read, ≤ 50 MB, never
   executables/scripts (ra-email's blocked list plus shell/Python, `#!` or executable headers) or obvious
