@@ -4,8 +4,8 @@ client and the webhook moved out of handler.py into telegram_bot.py.
 tests/fixtures/wake_bot_telegram.json holds one case per update: a request with the wrong secret, a message, two
 commands, one owner tap and one refusal per CALLBACKS prefix, group taps (one that queues the group observation,
 one under a card a chat posted, which doesn't), an unknown prefix, a handler that raises, a tap under a message the
-adapter can't parse (it still gets its plain "tap" event), and the async webhook check with an old and a current
-allowed_updates list. "main" is what the Lambda did for it at main 975f800, before
+adapter can't parse (it still gets its plain "tap" event), a tap whose callback data isn't text (rejected before any
+activity), and the async webhook check with an old and a current allowed_updates list. "main" is what the Lambda did for it at main 975f800, before
 the move. "log" lists every Bot API request (its HTTP method, headers and body exactly as sent) and its answer,
 chat-queue body (the exact JSON sent), activity event, host start, self-invocation, deploy build, SSM and scheduler
 call, in order; "answer" is the Lambda's whole result, its body the exact text returned. Both must stay equal: a
@@ -192,7 +192,7 @@ class SameAsBeforeTest(unittest.TestCase):
         cases = json.loads(FIXTURE.read_text())
         taps = [c for c in cases if "callback_query" in (c.get("update") or {})]
         for prefix in h.CALLBACKS:
-            mine = [c for c in taps if c["update"]["callback_query"]["data"].split(":", 1)[0] == prefix]
+            mine = [c for c in taps if str(c["update"]["callback_query"]["data"]).split(":", 1)[0] == prefix]
             actors = {e[1]["actor"] for c in mine for e in c["main"]["log"] if e[0] == "activity"}
             outcomes = {e[1]["outcome"] for c in mine for e in c["main"]["log"] if e[0] == "activity"}
             with self.subTest(prefix):
