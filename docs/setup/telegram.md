@@ -113,7 +113,8 @@ when the provider doesn't report enough metrics, as with Codex.
 
 - **New Conversation** starts fresh on the same agent and account.
 - **New + Summary** asks the current agent for a short summary. The first message you send in the new
-  conversation gets it as context. If the summary fails, the bot tells you and starts fresh.
+  conversation gets it as context. If the summary fails, the bot tells you why and the chat stays in the
+  current conversation.
 
 Reply to an old message to return to its conversation after using either button.
 

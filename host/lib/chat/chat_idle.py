@@ -255,3 +255,22 @@ def nudge(notices, state, key, turn, save, chat_id, conv, trace_id):
                 else:
                     conv_state["context_nudge"] = previous
                 save(state)
+
+
+SUMMARY_FAILED = {  # Controls.run_idle_summary's reason -> the Reason line of its failure notice
+    "summary_timeout": "the summary timed out",
+    "limited": "usage limit reached",
+    "provider_error": "provider error",
+    "empty_summary": "the summary came back empty",
+    "out_of_date": "out of date, a newer message came first",
+    "timeout": "it waited too long behind earlier messages",
+    "profile_unavailable": "the profile is unavailable",
+    "stopping": "the chat bridge restarted",
+    "command_failed": "host error",
+}
+
+
+def summary_failed(reason):
+    """The notice for a New + Summary tap that didn't start a new conversation."""
+    return notice("❌ No new conversation", ("Reason", SUMMARY_FAILED.get(reason, "the summary failed")),
+                  "The chat stays in the current conversation.")
