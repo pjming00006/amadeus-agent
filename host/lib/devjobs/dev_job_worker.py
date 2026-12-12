@@ -4,10 +4,9 @@ Every 5 s: reap finished job threads; pick the first queued job dev_jobs.startab
 leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), have root check it
 (job_queue.root_checked), claim it (status running, lease, running marker) and run it in its own thread (spawn).
 One start per pass, so the next pass sees its lease and, a minute later, its memory. At start, before any queued job,
-recover_jobs() fails the jobs a restart interrupted, except a job waiting for the owner's decision: root checks it
-again and it waits again in its own thread (lib/devjobs/dev_job_decision.py "Worker restart"). A keep_awake thread keeps one
-keep-awake hold per running job (lib/awake_holds.py) for agentctl idle-check, none for a job waiting for the
-owner's decision. After a deploy it starts no new job and exits once no job runs (a waiting one counts),
+recover_jobs() fails interrupted running jobs. The scheduler takes signed decisions on finished jobs and
+expires their held leases before starting queued work. The keep-awake thread covers running jobs and queued
+jobs waiting for a scheduled lease release. After a deploy the worker exits once no job runs,
 so systemd restarts it with the new code.
 
 Everything goes through the dev_jobs module (dj.*), so tests patch one place.
@@ -19,7 +18,7 @@ import threading
 import time
 
 import awake_holds
-from devjobs.dev_job_leases import needs_decision
+from devjobs import dev_job_decision as decisions
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
 
@@ -47,7 +46,6 @@ def recover_interrupted(job, tg, default_chat, reason, error):
     dj = _dj()
     job.pop("waiting", None)
     job.pop("checkpoint", None)
-    dj.pause_path(job["id"]).unlink(missing_ok=True)
     dj.finish_job(job, "failed", "error", reason, error=error)
     if reason == "worker_restart":
         dj.remove_checkouts(job)  # run_job's finally already cleans up when its thread unwinds
@@ -60,12 +58,12 @@ def recover_interrupted(job, tg, default_chat, reason, error):
                             trace_id=job.get("trace_id"), **buttons)
 
 
-def spawn(job, tg, default_chat, resume=None):
-    """Run the job in its own thread (resume: dev_jobs.run_job's). -> the thread."""
+def spawn(job, tg, default_chat):
+    """Run the job in its own thread."""
     dj = _dj()
     def target():
         try:
-            dj.run_job(job, tg, default_chat, **({"resume": resume} if resume is not None else {}))
+            dj.run_job(job, tg, default_chat)
         except BaseException as e:  # noqa: BLE001  (run_job catches the job's errors; this is a last resort)
             dj.log(f"job {job.get('id')}: worker thread died: {e!r}")
             try:
@@ -85,22 +83,17 @@ def spawn(job, tg, default_chat, resume=None):
 
 
 def keep_awake(stop=None):
-    """One keep-awake hold per running job (source "devjob", key = job id, from the jobs/active markers), except a
-    job waiting for the owner's decision (dev_job_leases.needs_decision: it would hold the host up for nothing; a
-    worker restart resumes it), and one per pending lease auto-release a queued job waits for (source "dev-jobs",
-    key = the PR, until the release time plus a few minutes: dev_job_gates.awake_wanted), refreshed every
-    awake_holds.EVERY s or when AWAKE is set (also on every decision state change: Runner.update);
-    agentctl idle-check counts them. A thread of main()."""
+    """Refresh holds for running jobs and for scheduled lease releases with queued waiters."""
     dj = _dj()
     while not (stop and stop.is_set()):
         AWAKE.clear()
         try:
             jobs = dj.list_jobs()
-        except Exception as e:  # noqa: BLE001 (can't tell which jobs wait: every running job holds)
+        except Exception as e:  # noqa: BLE001 (retry the lease scan on the next pass)
             dj.log(f"keep-awake holds: job list: {e!r}")
             jobs = None
         try:
-            awake_holds.sync("devjob", {jid: "dev job running" for jid in awake_job_ids(dj.active_ids(), jobs)})
+            awake_holds.sync("devjob", {jid: "dev job running" for jid in dj.active_ids()})
         except Exception as e:  # noqa: BLE001 (never end the thread: the next pass retries)
             dj.log(f"keep-awake holds: {e!r}")
         try:
@@ -110,13 +103,6 @@ def keep_awake(stop=None):
         except Exception as e:  # noqa: BLE001
             dj.log(f"keep-awake holds for lease auto-release: {e!r}")
         AWAKE.wait(awake_holds.EVERY)
-
-
-def awake_job_ids(active, jobs):
-    """The running jobs (marker ids) that hold the host awake: all but those waiting for the owner's decision.
-    jobs None (the list couldn't be read): all of them."""
-    waiting = {j.get("id") for j in jobs or () if needs_decision(j)}
-    return [jid for jid in active if jid not in waiting]
 
 
 def auto_release(jobs):
@@ -146,36 +132,18 @@ def announce(released, tg, default_chat):
         AWAKE.set()  # drop the keep-awake hold now
 
 
-def resume_problem(job):
-    """Root's check of a job that waited for a decision (`sudo ra-turn resume job`). -> (pause start, None) or
-    (None, problem). The job's task becomes root's copy."""
-    out, problem, refused = turn_record.resume_job(job, trace_id=job.get("trace_id"))
-    body = out.get("job") if out else None
-    since = out.get("since") if out else None
-    if problem or not isinstance(body, dict) or body.get("id") != job["id"] or type(since) is not int:
-        _dj().job_action(job, "decision", "refused" if refused else "error",
-                         "root_refused" if refused else "root_unavailable", stage="resume")
-        return None, problem or "root's answer was for another job"
-    job["task"] = body["task"]
-    return since, None
+def send_decision(job, tg, default_chat, title, *lines):
+    dj = _dj()
+    if tg:
+        msg = dj.notice(title, ("Job", job["id"]), *lines)
+        dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"],
+                         trace_id=job.get("trace_id"))
 
 
 def recover_jobs(jobs, tg, default_chat):
-    """Fail the jobs a restart interrupted, convert authenticated legacy PR waits, and return [(job, pause start)]
-    for the jobs that wait for a decision again (main() starts them before any queued job)."""
+    """Fail interrupted jobs and convert authenticated legacy PR waits."""
     dj = _dj()
-    resumed = []
     for job in dj.running_jobs(jobs):
-        state = dj.leases.decision_state(job)
-        if state in ("waiting", "slot_wait") and "checkpoint" not in job and "waiting" not in job:
-            since, problem = resume_problem(job)
-            if since is not None:
-                resumed.append((job, since))
-                continue
-            recover_interrupted(job, tg, default_chat, "worker_restart",
-                                f"the job worker restarted while the job waited for a decision, and root refused "
-                                f"to let it wait again: {problem}")
-            continue
         checkpoint = job.get("checkpoint")
         waiting = job.get("waiting")
         target = waiting.get("pr") if isinstance(waiting, dict) else None
@@ -195,7 +163,6 @@ def recover_jobs(jobs, tg, default_chat):
         recover_interrupted(job, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
     if problem := turn_record.migrate_job({}):
         dj.log(f"could not remove the legacy job digests: {problem}")
-    return resumed
 
 
 def legacy_checkpoint_problem(job):
@@ -222,11 +189,9 @@ def main():
     tg, default_chat = dj.notice_channel()
     rejected = set()
     threading.Thread(target=keep_awake, name="keep-awake", daemon=True).start()
-    resumed = recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
+    recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
     threads, restart = {}, False
-    for job, since in resumed:  # run_job's claim marks it active again
-        threads[job["id"]] = dj.spawn(job, tg, default_chat, resume=since)
     AWAKE.set()
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
     last_start = time.monotonic() - dj.leases.START_GAP
@@ -240,15 +205,36 @@ def main():
         if restart and not threads:
             dj.log("new code deployed; exiting so systemd restarts the worker")
             return 0
+        for path in dj.JOBS_DIR.glob("*.decision"):
+            if not dj.ID_RE.fullmatch(path.stem):
+                continue
+            try:
+                result = decisions.apply_submission(path.stem)
+            except OSError as error:
+                dj.job_action({"id": path.stem}, "decision", "error", "submission_io_failed")
+                dj.log(f"job {path.stem} decision submission: {error!r}")
+                continue
+            if result:
+                source, (title, *lines) = result
+                send_decision(source, tg, default_chat, title, *lines)
+                AWAKE.set()
         settled = time.monotonic() - last_start >= dj.leases.START_GAP
         mem_mb = dj.leases.mem_available_mb() if settled else None
         with dj.leases.LOCK, job_claim_lock():
             jobs = dj.list_jobs(rejected=rejected)
+            expired = list(decisions.expire(jobs))
             released = auto_release(jobs)
             start, _ = dj.startable(jobs, mem_mb) if not restart else ([], {})
             job = start[0] if start else None
             refused = job and not dj.root_checked(job, tg, default_chat, True)
             claimed = job and not refused and dj.claim(job, locked=True)
+        for source in expired:
+            if source.get("pr_number"):
+                dj.job_action(source, "lease", "ok", "release", pr=source["pr_number"], trigger="decision_timeout")
+            send_decision(source, tg, default_chat, "⏳ Decision window ended",
+                          f"Files released after {decisions.DECISION_TIMEOUT // 3600} h. You can still decide.")
+        if expired:
+            AWAKE.set()
         announce(released, tg, default_chat)  # after the lock: a chat send mustn't hold up the queue
         if refused:
             continue

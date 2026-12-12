@@ -22,7 +22,6 @@ from contextlib import ExitStack, contextmanager, nullcontext
 
 from chat import dev_chat
 from chat.telegram_format import notice
-from devjobs.dev_job_cards import parse_time
 import host_config
 from tracing import tracing, turn_record
 
@@ -80,6 +79,8 @@ def finish_job(job, status, outcome, reason=None, **updates):
 
 
 def _elapsed_ms(job, start, end):
+    from devjobs.dev_job_cards import parse_time
+
     started = parse_time(job.get(start))
     finished = parse_time(job.get(end))
     if started is None or finished is None or finished < started:
@@ -166,7 +167,9 @@ def claim(job, locked=False):
             held = gates.held_leases(dj.list_jobs(), gates.load())
             job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
             if not job.get("review_only"):
-                job["review_rounds"] = host_config.operational_limit("dev_review_rounds", dj.MAX_ROUNDS)
+                budget = job.get("max_rounds")
+                job["review_rounds"] = budget if budget in (1, 3) else host_config.operational_limit(
+                    "dev_review_rounds", dj.MAX_ROUNDS)
         ensure_job_trace(job)
         job.setdefault("lease", dj.leases.scope_of(job))
         dj.save_job(job)
@@ -176,10 +179,10 @@ def claim(job, locked=False):
     return True
 
 
-def queue_job(job, trace_id=None, *, publish_continuation=None):
+def queue_job(job, trace_id=None, *, publish_continuation=None, locked=False):
     """Have root sign the new job record, then save it. ValueError when root didn't sign it. trace_id: the queuing
     trace (a tap's own id), else this turn's RA_TRACE_ID. A continuation is signed before publishing its branch
-    and enters the queue only after publication succeeds."""
+    and enters the queue only after publication succeeds. locked: the caller already holds the claim lock."""
     origin = tracing.valid_trace_id(trace_id) or tracing.current_trace_id()
     if origin:
         job["origin_trace_id"] = origin
@@ -197,7 +200,7 @@ def queue_job(job, trace_id=None, *, publish_continuation=None):
     if publish_continuation is not None:
         publish_continuation()
     try:
-        with job_claim_lock() if job.get("after") else nullcontext():
+        with nullcontext() if locked else job_claim_lock():
             _dj().save_job(job)
     except OSError:
         job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)

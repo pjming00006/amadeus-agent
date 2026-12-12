@@ -6,7 +6,7 @@
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
-  agent-dev decide ID continue|accept|stop
+  agent-dev decide ID continue|accept|stop|more3|more1|release
 
 NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
@@ -37,13 +37,11 @@ PR doesn't inherit it.
 
 --keep-hold: if the job ends unresolved, its PR's lease is never auto-released (agent_settings
 dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approval or the owner's Release.
-A continuation of the PR keeps the earlier job's choice unless it passes --keep-hold or --no-keep-hold.
+A continuation keeps the earlier job's choice unless overridden. Early and final decisions always release after 4 h.
 
-decide answers a job that waits for the owner after review round 2 ("needs decision";
-lib/devjobs/dev_job_decision.py). Continue waits for a free slot, then runs fix round 2 and review round 3.
-Accept ends the job with the findings recorded as PR follow-ups. Stop ends it with findings left. Run the
-command only when the owner asks in chat. Root signs the decision (`sudo ra-turn sign decision`, refused
-where queuing a job is) and the job has root check it before it acts on it.
+decide answers a finished job that needs an owner's decision. Early choices are continue, accept or stop.
+Final choices are more3, more1 or release. The worker checks the root-signed choice before acting.
+Files are released after 4 h and the choice stays open. Run decide only when the owner asks in chat.
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
@@ -63,6 +61,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 from devjobs import dev_jobs as dj  # noqa: E402
+from devjobs import dev_job_decision as decisions  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs.job_queue import job_claim_lock  # noqa: E402
 import host_config  # noqa: E402
@@ -72,7 +71,7 @@ import route_dispatch  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
 
-NO_JOBFAIL = ("error: this turn investigates a failed job or explains a paused one: it can't start, cancel or "
+NO_JOBFAIL = ("error: this turn investigates a failed job or explains a decision: it can't start, cancel or "
               "decide jobs. Suggest it to the owner instead.")
 
 
@@ -155,7 +154,7 @@ def cmd_start(a):
           f"/jobs lists jobs, /stopjob {job_id} cancels.")
 
 def cmd_decide(a):
-    """The owner's decision for a job waiting after review round 2 (module docstring)."""
+    """Submit the owner's choice for a finished job."""
     def refuse(reason, message, job=None):
         dj.job_action(job or {"id": a.id}, "decide", "refused", reason, choice=a.choice)
         sys.exit(f"error: {message}")
@@ -165,10 +164,9 @@ def cmd_decide(a):
             job = dj.load_job(a.id)
         except FileNotFoundError:
             refuse("not_found", "no such job")
-        if not leases.needs_decision(job):
-            refuse("not_waiting", f"job {a.id} isn't waiting for a decision (it is {job.get('status')}); "
-                   "agent-dev show it for its state", job)
-        if dj.decision_path(a.id).exists():
+        if problem := decisions.choice_problem(job, dj.list_jobs(), a.choice):
+            refuse(*problem, job)
+        if decisions.decision_path(a.id).exists():
             refuse("already_submitted", f"a decision for job {a.id} is already pending", job)
         return job
 
@@ -184,12 +182,12 @@ def cmd_decide(a):
     try:
         with job_claim_lock():
             waiting_job()  # the worker may have taken a decision while root was signing
-            host_config.write_json(dj.decision_path(a.id), stamp)
+            host_config.write_json(decisions.decision_path(a.id), stamp)
     except OSError:
         dj.job_action(job, "decide", "error", "write_failed", choice=a.choice)
         raise
     dj.job_action(job, "decide", "ok", choice=a.choice)
-    print(f"Decision for job {a.id}: {a.choice}. The job takes it within a minute; progress comes in chat.")
+    print(f"Decision for job {a.id}: {a.choice}. The worker will apply it and report the result in chat.")
 
 
 def main():
@@ -217,7 +215,7 @@ def main():
         sub.add_parser(name).add_argument("id")
     d = sub.add_parser("decide", help="the owner's decision for a job that needs one")
     d.add_argument("id")
-    d.add_argument("choice", choices=dj.DECISIONS)
+    d.add_argument("choice", choices=tuple(choice for group in decisions.CHOICES.values() for choice in group))
     a = ap.parse_args()
     if getattr(a, "old_route", None) is not None:
         s.error("--agent and --account were removed. Use --profile NAME_OR_ID.")

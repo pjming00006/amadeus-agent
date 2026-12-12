@@ -1,65 +1,29 @@
-"""The owner's decision after review round 2 (lib/devjobs/dev_job_steps.py review_rounds).
+"""Owner decisions on finished dev jobs.
 
-Review loops don't cut scope on their own, so when review round DECISION_ROUND (2) of a new job still has
-blocking findings, the job doesn't start fix round 2. It pauses for the owner instead:
-
-- the job stays "running" with its lease, branch and worktrees, and job["decision"] = {"state": "waiting",
-  "since", "round", "findings"} (compact lines, findings_lines()); cards show "needs decision". The job deadline
-  stops while it waits. The wait frees a parallel slot (dev_job_leases.blocked) and keeps the lease.
-- root keeps when the pause began, the reviewed commit and the PR (`sudo ra-turn pause job`, once per job): the
-  24 h window runs on root's wall clock, so time while the host is off counts. The runner saves what a new worker
-  needs in JOBS_DIR/<id>.pause (save_pause(): the round's review result, the last dev summary, follow-ups, carried
-  diff pieces, the job time left). If root can't record the pause, the job still waits, but a worker restart fails it.
-- one read-only decision turn explains the findings and the three choices (lib/devjobs/job_failures.py).
-  The bridge tries the conversation that queued the job first, with the investigation route as a fallback.
-- the owner answers in chat; the agent runs `agent-dev decide ID continue|accept|stop`. The CLI has root sign
-  the decision (`sudo ra-turn sign decision`) and leaves it in JOBS_DIR/<id>.decision. The waiting job has root
-  check it (`sudo ra-turn check decision`: this job, signed after the pause began, each one once;
-  ra_common/signed.py). The scheduler defers queued jobs while a submitted continue is being checked.
-  The worker saves a verified choice before deleting the file. A refusal clears the file and the job keeps waiting.
-- continue: reclaim a slot before any queued job, then run fix round 2 and review round 3. While all slots are
-  taken, the job stays cancellable in state "slot_wait" with its lease and its deadline paused. The decision
-  timeout ends once the choice is taken. accept: the job ends "done", verdict ACCEPTED, the
-  findings go into a PR comment and the PR's follow-ups, after the same final check an approval gets.
-  stop, or no decision within TIMEOUT: the job ends "findings left", as after round 3.
-
-Continuation jobs (agent-dev start --continue) and sync jobs never pause.
-
-Worker restart (dev_job_worker.recover_jobs, before any queued job starts): a job in state "waiting" or "slot_wait"
-has root check it again (`sudo ra-turn resume job`: its stamp, the fields root signed, its branch, that root saw
-the pause, and that its reviewed commit and PR are the ones the runner gave root at the pause). Root's answer gives
-the task text and the pause start; the agent-owned record and .pause file never stand in for those, and the
-resumed round's verdict is always "changes" (load_pause refuses any other). The job then waits again in its own
-thread with the same id, lease, branch, PR and round (Runner.resume): the worktree must be on the job branch at the
-reviewed commit and the PR open with that head, or the job fails with the reason. No second decision turn: one
-notice says it still waits. A "slot_wait" job's continue was used, so it waits for a new decision and the notice
-asks again. A window that ended while the host was off ends
-the job with findings left. A job in any other state, or one root refuses, fails as before.
-Trace: dev_job.decision (pause, resume, slot_wait if needed, then the choice or "timeout", waited_ms, findings count;
-error/refused root_unavailable/root_refused with stage pause when root didn't keep the pause), dev_job.decide (the
-CLI).
+New jobs can stop early after round 2. The last allowed review of a new job or
+continuation can leave a final decision. A done job keeps the review history and
+its PR's lease for four hours. The scheduler checks signed submissions and
+expires holds before claiming queued work. Expiry leaves the choice open.
 """
 
 import json
 import time
 
-import host_config
-
 from devjobs import dev_job_leases as leases
-from devjobs.dev_job_pr import blocking_findings, finding_location
+from devjobs.dev_job_pr import FOLLOWUPS_SECTION, add_followups, blocking_findings, finding_location
 from devjobs.job_queue import job_action, job_claim_lock
 from tracing import tracing, turn_record
 
-DECISION_ROUND = 2
-TIMEOUT = 24 * 3600
-POLL = 10
-CHOICES = ("continue", "accept", "stop")
-ACCEPTED = "accepted"  # the job's verdict after "accept"
+DECISION_TIMEOUT = 4 * 3600
+NEEDS_DECISION = "needs_decision"
+ACCEPTED = "accepted"
+CHOICES = {"early": ("continue", "accept", "stop"), "final": ("more3", "more1", "release")}
+MORE_ROUNDS = {"continue": 1, "more1": 1, "more3": 3}
 MAX_FINDINGS, LINE_CHARS = 20, 300
 
 
 def _dj():
-    from devjobs import dev_jobs  # lazily: dev_jobs imports this module
+    from devjobs import dev_jobs
     return dev_jobs
 
 
@@ -67,47 +31,77 @@ def decision_path(job_id):
     return _dj().JOBS_DIR / f"{job_id}.decision"
 
 
-def pause_path(job_id):
-    return _dj().JOBS_DIR / f"{job_id}.pause"
+def choice_text(kind):
+    first, second, last = CHOICES[kind]
+    return f"{first}, {second} or {last}"
 
 
-def load_pause(job_id):
-    """What save_pause() kept for a paused job, or None when it is missing or malformed."""
-    try:
-        saved = json.loads(pause_path(job_id).read_text())
-    except (OSError, ValueError):
+def decision_kind(job, rnd, rounds):
+    if job.get("sync") or job.get("review_only"):
         return None
-    result = saved.get("result") if isinstance(saved, dict) else None
-    # A job pauses only after a "changes" verdict; the agent-owned file never turns it into another one.
-    if (saved and saved.get("job") == job_id and saved.get("round") == DECISION_ROUND and isinstance(result, dict)
-            and result.get("verdict") == "changes"
-            and isinstance(result.get("findings"), list) and isinstance(saved.get("summary"), str)
-            and isinstance(saved.get("followups"), list) and isinstance(saved.get("unread_patches"), list)
-            and isinstance(saved.get("deadline_left"), (int, float))):
-        return saved
+    if rnd == rounds:
+        return "final"
+    if rnd == 2 and not job.get("continues"):
+        return "early"
     return None
 
 
-def read_stamp(path):
-    with path.open(encoding="utf-8") as file:
-        return json.loads(file.read(4096))
+def pending(job):
+    d = job.get("decision")
+    return (job.get("status") == "done" and job.get("verdict") == NEEDS_DECISION and isinstance(d, dict)
+            and d.get("kind") in CHOICES and d.get("state") in ("waiting", "timeout"))
 
 
-def has_slot_priority(job):
-    """A submitted continue can delay queued claims. Only root verification lets the job resume."""
-    if leases.waiting_for_slot(job):
-        return True
-    if not leases.needs_decision(job):
-        return False
-    try:
-        stamp = read_stamp(decision_path(job["id"]))
-    except (OSError, ValueError):
-        return False
-    return isinstance(stamp, dict) and stamp.get("job") == job["id"] and stamp.get("choice") == "continue"
+def deadline(job):
+    from devjobs.dev_job_cards import parse_time
+
+    d = job.get("decision") or {}
+    since = parse_time(d.get("since"))
+    if pending(job) and d["state"] == "waiting" and since:
+        return since.timestamp() + DECISION_TIMEOUT
+    return None
+
+
+def newer_continuation(job, jobs):
+    """An explicit child or another continuation of this PR queued after this job."""
+    created = job.get("created", "")
+    for other in reversed(jobs):
+        if other["id"] in (job["id"], job.get("continuation_of")):
+            continue
+        if not other.get("continues") or other.get("sync") or not leases.same_pr(job, other):
+            continue
+        if other.get("continuation_of") == job["id"] or other.get("created", "") > created:
+            return other
+        if other.get("created") == created:
+            # Creation times are stored to the second. Ready or running work on this
+            # PR, or a later recorded lease decision, breaks a tie.
+            if (other.get("status") in ("queued", "running")
+                    or other.get("lease_decided_at", 0) > job.get("lease_decided_at", 0)):
+                return other
+    return None
+
+
+def choice_problem(job, jobs, choice):
+    """Check both at submission and when taking the signed choice."""
+    newer = newer_continuation(job, jobs)
+    if newer:
+        return "newer_job", f"decide on the newer job {newer['id']}"
+    if not pending(job):
+        d = job.get("decision")
+        if d and d.get("state") not in ("waiting", "timeout"):
+            return "already_decided", f"job {job['id']} already has a decision"
+        return "not_waiting", f"job {job['id']} isn't waiting for a decision"
+    kind = job["decision"]["kind"]
+    if choice not in CHOICES[kind]:
+        return "wrong_choice", f"job {job['id']} needs a {kind} choice ({choice_text(kind)})"
+    from devjobs import dev_job_gates as gates
+    if gates.pr_status(gates.load(), gates.pr_key(job)) in ("merged", "closed"):
+        return "pr_closed", f"job {job['id']}'s PR is closed"
+    return None
 
 
 def finding_line(f):
-    """One finding in one line: "major · normal · rule-id · file:line: issue"."""
+    """One finding per line, for the decision turn and job record."""
     trigger = "rare" if f.get("trigger") in ("rare", "owner_only_rare") else "normal"
     parts = [str(f.get("severity") or "?"), trigger] + ([str(f["rule"])] if f.get("rule") else [])
     text = " ".join(f"{finding_location(f)}: {f.get('issue', '')}".split())
@@ -123,221 +117,156 @@ def findings_lines(result):
 
 
 def accepted_comment(job, rnd, findings):
-    lines = [f"**Dev job {job['id']}: accepted with follow-ups**", "",
-             f"The owner accepted this change after review round {rnd}. Open findings, left as follow-ups:", ""]
+    lines = [f"**Dev job {job['id']} accepted with follow-ups**", "",
+             f"The owner accepted this change after review round {rnd}. The open findings are follow-ups.", ""]
     lines += ["- " + " ".join(f"{finding_location(f)}: {f.get('issue', '')}".split()) for f in findings]
     return "\n".join(lines)
 
 
-class DecisionSteps:
-    def needs_decision(self, rnd):
-        """True when this review round's blocking findings wait for the owner (module docstring)."""
-        return rnd == DECISION_ROUND and not self.job.get("continues") and not self.job.get("sync")
-
-    def await_decision(self, rnd, result):
-        """Pause for the decision, then wait_decision(). -> "continue", "accept", "stop" or "timeout"."""
-        from devjobs import job_failures
-        job = self.job
-        lines = findings_lines(result)
-        path = decision_path(job["id"])
-        kept = self.root_pause()
-        since = kept if kept is not None else int(time.time())
-        with job_claim_lock():
-            path.unlink(missing_ok=True)  # only a decision made from now on counts
-            self.update(decision={"state": "waiting", "since": _dj().now_iso(), "since_epoch": since, "round": rnd,
-                                  "findings": lines})
-        if kept is not None:
-            self.save_pause(rnd, result)
-        job_action(job, "decision", "ok", "pause", round=rnd, findings=len(blocking_findings(result)))
-        self.tell(f"review {rnd} has findings", ("Findings", len(blocking_findings(result))),
-                  "Waiting for your decision: continue, accept or stop. The agent explains the findings in chat.",
-                  f"No decision in {TIMEOUT // 3600} h ends it with findings left.", emoji="⚠️")
-        job_failures.report_decision(job, self.note)
-        return self.wait_decision(rnd, since)
-
-    def root_pause(self):
-        """Root's start of the pause (module docstring), or None when root didn't keep it."""
-        job = self.job
-        out, problem, refused = turn_record.pause_job(job["id"], job.get("review_commit"), self.pr_number,
-                                                      trace_id=tracing.valid_trace_id(job.get("trace_id")))
-        since = out.get("since") if out and out.get("job") == job["id"] else None
-        if type(since) is int:
-            return since
-        job_action(job, "decision", "refused" if refused else "error",
-                   "root_refused" if refused else "root_unavailable", stage="pause")
-        self.note(f"root didn't keep the pause ({problem or 'answered for another job'}); "
-                  "a worker restart fails this job")
-        return None
-
-    def save_pause(self, rnd, result):
-        """What a new worker needs to go on after a restart (load_pause, Runner.resume)."""
-        saved = {"job": self.job["id"], "round": rnd, "result": result, "summary": self.summary or "",
-                 "first_review_commit": self.first_review_commit, "followups": self.followup_findings,
-                 "unread_patches": [[patch, list(files)] for patch, files in self.unread_patches],
-                 "deadline_left": max(0, int(self.deadline - time.monotonic()))}
-        try:
-            host_config.write_json(pause_path(self.job["id"]), saved, unique_temp=True)
-        except (OSError, TypeError, ValueError) as e:
-            pause_path(self.job["id"]).unlink(missing_ok=True)
-            job_action(self.job, "decision", "error", "state_write_failed", stage="pause")
-            self.note(f"couldn't save the paused state ({e.__class__.__name__}); a worker restart fails this job")
-
-    def restore_pause(self, saved):
-        """Runner.resume: the in-memory state save_pause() kept."""
-        self.summary, self.result = saved["summary"], saved["result"]
-        self.first_review_commit = saved.get("first_review_commit")
-        self.followup_findings = list(saved["followups"])
-        self.unread_patches = [(patch, list(files)) for patch, files in saved["unread_patches"]]
-        self.deadline = time.monotonic() + min(max(saved["deadline_left"], 0), _dj().JOB_TIMEOUT)
-
-    def resume(self, since):
-        """Wait again for the owner's decision after a worker restart (module docstring). since: root's start of the
-        pause. -> (verdict, review) as Runner.run()."""
-        dj, job = _dj(), self.job
-        saved = load_pause(job["id"])
-        if not saved or (job.get("decision") or {}).get("round") != saved["round"]:
-            raise dj.JobError("the job's saved review from before the restart is missing or unreadable")
+def accept(job):
+    """Publish acceptance for the reviewed head. A retry can reuse an already posted comment."""
+    dj = _dj()
+    findings = job["decision_findings"]
+    if number := job.get("pr_number"):
         repo_dir = dj.WORKSPACE / job["repo"]
-        if not (repo_dir / ".git").exists():
-            raise dj.JobError(f"no git repo at {repo_dir}")
-        gh_repo = dj.github_repo(repo_dir)
-        root = dj.WORKTREES / job["id"]
-        self.repo_dir, self.dev_dir, self.review_dir = repo_dir, root / "dev", root / "review"
-        self.base, self.branch, self.pr_number = job["base"], job["branch"], job.get("pr_number")
-        self.base_ref = f"origin/{self.base}"
-        auth = dj.GitHubAuth(gh_repo, self.note)
-        self.gh = dj.GitHub(auth, gh_repo) if auth.mode else None
-        self.dev_rules = dj.load_rules(dj.DEV_RULES_FILE, branch=self.branch, repo=gh_repo)
-        self.restore_pause(saved)
-        self.restore_route()
-        self.check_paused_checkout()
-        return self.review_rounds(saved["round"], self.summary, paused=(self.result, since))
-
-    def check_paused_checkout(self):
-        """Before a resumed job waits again: its worktree is on the job branch at the reviewed commit, and its PR is
-        open on the same base with that head (verify_pr). Else the job fails with the reason."""
-        dj, job = _dj(), self.job
-        commit, problem = job.get("review_commit"), None
-        if not self.dev_dir.is_dir():
-            problem, reason = "The job's worktree is gone.", "worktree_missing"
-        else:
+        repo = dj.github_repo(repo_dir)
+        auth = dj.GitHubAuth(repo, dj.log)
+        if not auth.mode:
+            raise ValueError("GitHub credentials are needed to accept this PR")
+        gh = dj.GitHub(auth, repo)
+        pr = gh.get_pr(number)
+        if (pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != job.get("base")
+                or (pr.get("head") or {}).get("sha") != job.get("review_commit")):
+            raise ValueError("the PR changed since the review. Review its latest commit")
+        dj.git(repo_dir, "fetch", "--quiet", "origin")
+        if dj.merge_conflicts(repo_dir, f"origin/{job['base']}", job["review_commit"]) != []:
+            raise ValueError("the reviewed commit could not be verified to merge cleanly. Sync the PR first")
+        body = pr.get("body") or ""
+        updated = add_followups(body, findings, keep_existing=True)
+        if updated != body:
             try:
-                branch = dj.git(self.dev_dir, "symbolic-ref", "--short", "HEAD")
-                head = dj.git(self.dev_dir, "rev-parse", "HEAD")
-            except dj.JobError:
-                branch = head = None
-            if branch != self.branch:
-                problem, reason = f"The job's worktree is no longer on {self.branch}.", "branch_changed"
-            elif not commit or head != commit:
-                problem, reason = "The job's worktree moved off the reviewed commit.", "head_changed"
-        if problem:
-            job_action(job, "decision", "refused", reason, stage="resume")
-            self.fail(problem)
-        if self.pr_number:
-            if not self.gh:
-                job_action(job, "decision", "refused", "no_github_identity", stage="resume")
-                self.fail(f"PR #{self.pr_number} can't be checked without GitHub credentials.", reason="pr_lookup")
-            self.verify_pr("resume")
-
-    def resume_decision(self, rnd, since):
-        """After a worker restart: wait again for the decision (module docstring). The record's state only says
-        what to tell the owner: only a decision root checks moves the job on."""
-        job = self.job
-        was = (job.get("decision") or {}).get("state")
-        with job_claim_lock():
-            self.update(decision=dict(job["decision"], state="waiting"))
-        job_action(job, "decision", "ok", "resume", round=rnd, was=was)
-        left = since + TIMEOUT - time.time()
-        if left > 0:
-            hours = f"{left / 3600:.0f} h" if left >= 3600 else f"{max(left // 60, 1):.0f} min"
-            if was == "slot_wait":
-                self.tell("needs your decision again", "The job worker restarted before the job got a free slot.",
-                          "Your continue was used up. Decide again: continue, accept or stop.",
-                          f"No decision in {hours} ends it with findings left.", emoji="⚠️")
-            else:
-                self.tell("still waits for a decision", "The job worker restarted. The job kept its place.",
-                          f"No decision in {hours} ends it with findings left.", emoji="⏳")
-        return self.wait_decision(rnd, since)
-
-    def wait_decision(self, rnd, since):
-        """Wait for a checked decision, then a slot if continuing. since: when the pause began (epoch s, wall
-        clock). -> "continue", "accept", "stop" or "timeout"."""
-        job = self.job
-        path = decision_path(job["id"])
-        started = time.monotonic()
-        choice = None
+                gh.update_pr_body(number, updated)
+            except Exception:  # noqa: BLE001 (GitHub transport or auth error)
+                job_action(job, "update_pr_body", "error", "github_error", stage="accept", pr=number)
+                raise
+            job_action(job, "update_pr_body", "ok", stage="accept", pr=number)
+        comment = accepted_comment(job, job["decision"]["round"], findings)
         try:
-            while choice is None:
-                picked = self.poll_decision(path, since)
-                if picked == "continue":
-                    self.await_slot(rnd)
-                choice = picked
-                if not choice:
-                    time.sleep(POLL)
-        finally:
-            waited = time.monotonic() - started
-            self.deadline += waited
-            if choice is None:
-                with job_claim_lock():
-                    self.update(decision=dict(job["decision"], state="cancelled", decided=_dj().now_iso()))
-                    path.unlink(missing_ok=True)
-        job_action(job, "decision", "ok", choice, round=rnd, waited_ms=int(waited * 1000))
-        self.note(f"decision after review {rnd}: {choice}")
-        return choice
+            if not gh.has_review(number, comment):
+                gh.comment(number, comment, commit_id=job["review_commit"])
+        except Exception:  # noqa: BLE001 (GitHub transport or auth error)
+            job_action(job, "comment", "error", "github_error", stage="accept", pr=number)
+            raise
+        job_action(job, "comment", "ok", stage="accept", pr=number)
+        job["followups"] = sum(line.startswith("- ") for line in updated.partition(FOLLOWUPS_SECTION)[2].splitlines())
+    else:
+        job["followups"] = (job.get("followups") or 0) + len(findings)
+    job["verdict"] = ACCEPTED
 
-    def await_slot(self, rnd):
-        """Reclaim a slot under the same locks as the worker's queued-job claim."""
-        dj, job = _dj(), self.job
-        first_wait = True
-        while True:
-            with leases.LOCK, job_claim_lock():
-                self.check_cancel()
-                running = dj.running_jobs(dj.list_jobs())
-                if leases.slots_in_use(running) < leases.max_parallel():
-                    self.update(decision=dict(job["decision"], state="continue"))
-                    return
-            if first_wait:
-                job_action(job, "decision", "ok", "slot_wait", round=rnd)
-                first_wait = False
-            time.sleep(POLL)
 
-    def poll_decision(self, path, since):
-        """Read a submission or expire the pause under the same lock used to submit it."""
-        job = self.job
-        with job_claim_lock():
-            self.check_cancel()
-            try:
-                stamp = read_stamp(path)
-            except FileNotFoundError:
-                if time.time() - since <= TIMEOUT:
-                    return None
-                self.update(decision=dict(job["decision"], state="timeout", decided=_dj().now_iso()))
-                return "timeout"
-            except (OSError, ValueError):
-                stamp = None
-        # Leave the submission visible to the scheduler while root checks it.
-        out, problem, refused = turn_record.check_decision({"job": job["id"], "since": since, "decision": stamp},
-                                                          trace_id=tracing.valid_trace_id(job.get("trace_id")))
-        choice = out.get("choice") if not problem and out.get("job") == job["id"] else None
-        with job_claim_lock():
-            self.check_cancel()
-            if choice in CHOICES:
-                state = "slot_wait" if choice == "continue" else choice
-                self.update(decision=dict(job["decision"], state=state, decided=_dj().now_iso()))
-            path.unlink(missing_ok=True)
-        if choice not in CHOICES:
-            job_action(job, "decision", "refused" if refused else "error",
-                       "root_refused" if refused else "root_unavailable")
-            self.tell("decision not taken", ("Reason", (problem or "root answered for another job")[:300]),
-                      "The job still waits. Run agent-dev decide again.", emoji="❌")
+def queue_more(job, rounds):
+    dj = _dj()
+    target = {"branch": job["branch"]}
+    if job.get("pr_number"):
+        target["pr"] = job["pr_number"]
+    child = dj.new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), dj.job_account(job),
+                       job.get("chat_id"), origin=job.get("origin"), continues=target,
+                       scope=leases.lease_of(job), keep_hold=job.get("keep_hold"), max_rounds=rounds,
+                       continuation_of=job["id"], decision_commit=job["review_commit"],
+                       decision_round=job["decision"]["round"], initial_findings=job["decision_findings"],
+                       **dj.route_fields(job))
+    dj.queue_job(child, trace_id=job["trace_id"], locked=True)
+    job_action(child, "queue", "ok", "owner_decision", origin_trace_id=job["trace_id"])
+    return child["id"]
+
+
+def expire(jobs, now=None):
+    """Release due decision holds under the claim lock, including after the host wakes."""
+    dj = _dj()
+    now = time.time() if now is None else now
+    for job in jobs:
+        due = deadline(job)
+        if due is None or due > now:
+            continue
+        expired = dict(job["decision"], state="timeout", files_released=True)
+        try:
+            dj.save_job(dict(job, decision=expired))
+        except OSError as error:
+            job_action(job, "decision", "error", "timeout_write_failed", round=expired["round"])
+            dj.log(f"job {job['id']} decision expiry: {error!r}")
+            continue
+        job["decision"] = expired
+        job_action(job, "decision", "ok", "timeout", round=expired["round"])
+        yield job
+
+
+def apply_submission(job_id):
+    """Take one checked choice, then return (job, lines) for the worker to notify."""
+    from devjobs.dev_job_cards import parse_time
+    from devjobs.dev_job_gates import held_leases, load
+
+    dj = _dj()
+    path = decision_path(job_id)
+    with job_claim_lock():
+        if not path.exists():
             return None
-        return choice
+        jobs = dj.list_jobs()
+        job = next((j for j in jobs if j["id"] == job_id), None)
+        if not job:
+            path.unlink(missing_ok=True)
+            job_action({"id": job_id}, "decision", "refused", "not_found")
+            return None
+        d = job.get("decision") or {}
+        try:
+            with path.open(encoding="utf-8") as file:
+                stamp = json.loads(file.read(4096))
+        except (OSError, ValueError):
+            stamp = None
+        since = parse_time(d.get("since"))
+        choice = stamp.get("choice") if isinstance(stamp, dict) else None
+        problem = choice_problem(job, jobs, choice)
+        if not problem and since:
+            out, why, refused = turn_record.check_decision({"job": job_id, "since": int(since.timestamp()),
+                                                           "decision": stamp},
+                                                          trace_id=tracing.valid_trace_id(job.get("trace_id")))
+            if not out or out.get("job") != job_id or out.get("choice") != choice:
+                problem = ("root_refused" if refused else "root_unavailable",
+                           why or "root could not verify the decision")
+        elif not problem:
+            problem = ("invalid_record", "the decision record has no valid start time")
+        if problem:
+            path.unlink(missing_ok=True)
+            job_action(job, "decision", "error" if problem[0] == "root_unavailable" else "refused", problem[0])
+            return job, ("❌ Decision not taken", ("Reason", problem[1]))
 
-    def accept_findings(self, rnd, result):
-        """accept: the open findings become this PR's follow-ups (description and one comment)."""
-        found = blocking_findings(result)
-        for f in found:
-            if f not in self.followup_findings:
-                self.followup_findings.append(f)
-        if self.pr_number:
-            self.pr_comment(self.pr_number, accepted_comment(self.job, rnd, found), stage="accept")
+        held = job in held_leases(jobs, load())
+        child = None
+        try:
+            if choice in MORE_ROUNDS:
+                child = queue_more(job, MORE_ROUNDS[choice])
+                d["state"] = "continued"
+                d["continuation_id"] = child
+            elif choice == "accept":
+                accept(job)
+                d["state"] = ACCEPTED
+            else:
+                d.update(state="stopped", files_released=True)
+                job["verdict"] = "changes"
+            d.update(choice=choice, decided=dj.now_iso())
+            dj.save_job(job)
+        except Exception as error:  # noqa: BLE001  (filesystem, signing or GitHub)
+            job_action(job, "decision", "error", "apply_failed", choice=choice)
+            dj.log(f"job {job_id} decision: {error!r}")
+            return job, ("❌ Decision not completed", ("Reason", str(error)[:300]),
+                         "Show the job before trying again.")
+        finally:
+            path.unlink(missing_ok=True)
+        job_action(job, "decision", "ok", choice, round=d["round"],
+                   waited_ms=max(0, int((time.time() - since.timestamp()) * 1000)))
+        if held and (choice == "accept" or d["state"] == "stopped"):
+            job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger="owner")
+        if child:
+            return job, ("🛠 Continuation queued", ("Continuation", child), ("Review rounds", MORE_ROUNDS[choice]))
+        if choice == "accept":
+            return job, ("✅ Accepted with follow-ups", ("Link", job.get("pr_url")))
+        return job, ("🚫 Files released", ("Link", job.get("pr_url")))

@@ -342,28 +342,15 @@ class MarkerTest(JobsDirTest):
             dev_job_worker.keep_awake(stop)
         return sorted(h["key"] for h in host_config.awake().holds(str(holds)) if h["source"] == "devjob")
 
-    def test_a_job_waiting_for_a_decision_holds_no_keep_awake_but_still_runs(self):
+    def test_a_finished_job_with_a_decision_has_no_running_hold(self):
         jobs_dir, holds = self.tmp / "jobs", self.tmp / "holds"
-        waiting = job("wait01", "running", decision={"state": "waiting", "round": 2, "findings": []})
-        dev_jobs.save_job(waiting)
-        leases.mark_active(jobs_dir, "wait01")
-        # (a) the waiting job alone: no devjob hold, so the idle check (holds only) sees nothing.
+        dev_jobs.save_job(job("wait01", "done", verdict="needs_decision", decision={"state": "waiting"}))
         self.assertEqual(self.keep_awake_pass(holds), [])
-        # (b) another running job still keeps the host awake.
         dev_jobs.save_job(job("run001", "running", repo="other"))
         leases.mark_active(jobs_dir, "run001")
         self.assertEqual(self.keep_awake_pass(holds), ["run001"])
-        # (d) the deploy rule and leases still treat the waiting job as running.
         self.assertEqual(self.shell_fn("host/bin/agentctl", "running_jobs", "running_jobs").stdout.split(),
-                         ["run001", "wait01"])
-        self.assertEqual(leases.blocked(job("next01"), dev_jobs.running_jobs(dev_jobs.list_jobs()), 2, 9999, 0),
-                         "lease overlap with wait01 in ra")
-        # (c) once the owner decides, the job holds the host again until it ends.
-        for state in ("slot_wait", "continue", "accept", "stop"):
-            dev_jobs.save_job(dict(waiting, decision=dict(waiting["decision"], state=state)))
-            self.assertEqual(self.keep_awake_pass(holds), ["run001", "wait01"], state)
-        leases.unmark_active(jobs_dir, "wait01")
-        self.assertEqual(self.keep_awake_pass(holds), ["run001"])
+                         ["run001"])
 
     def test_keep_awake_holds_every_running_job_when_the_job_list_fails(self):
         leases.mark_active(self.tmp / "jobs", "wait01")
