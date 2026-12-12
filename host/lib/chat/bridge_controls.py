@@ -126,14 +126,16 @@ class Controls:
     def setting_report(self, body, action, outcome, reason):
         trace_id = body.get("trace_id") or tracing.new_trace_id()
         tracing.write_action("bridge", "chat.settings", outcome, reason, trace_id, control=action)
-        if outcome in ("ok", "noop"):
-            return
-        chat = self.chat_copy(body["chat_id"])
-        dest = chat_selection.current(chat, self.tb.default_agent())
-        label = dest.label if dest else chat_selection.profile_id(chat, self.tb.default_agent())
+        if outcome in ("ok", "noop") or (action, reason) == ("idle_summary", "superseded"):
+            return  # superseded: /new, stay or go took over and sent its own notice
+        if action == "idle_summary":
+            text = chat_idle.summary_failed(reason)
+        else:
+            chat = self.chat_copy(body["chat_id"])
+            dest = chat_selection.current(chat, self.tb.default_agent())
+            text = notice(unchanged(dest.label if dest else chat_selection.profile_id(chat, self.tb.default_agent())))
         try:
-            self.notices.send_text(owner_notice.Origin(body["chat_id"]), notice(unchanged(label)),
-                                   reply_to=body.get("message_id"))
+            self.notices.send_text(owner_notice.Origin(body["chat_id"]), text, reply_to=body.get("message_id"))
         except Exception as e:  # noqa: BLE001
             log(f"couldn't send settings result: {type(e).__name__}")
 
@@ -711,7 +713,7 @@ class Controls:
         except ValueError:
             record("refused", "profile_unavailable")
             return "refused", "profile_unavailable"
-        if change.expired:
+        if not change.release():  # from here only the turn timeout ends it (newer taps, /new still win)
             record("error", "timeout")
             return "error", "timeout"
         summary, reason = "", "provider_error"
@@ -721,6 +723,8 @@ class Controls:
                                                    **options)
             if limit is not None:
                 reason = "limited"
+            elif trace.get("reason") == "timeout":
+                reason = "summary_timeout"
             elif trace.get("outcome") == "ok":
                 summary = reply.strip()
                 reason = "empty_summary"
@@ -731,19 +735,21 @@ class Controls:
         if end < len(summary):
             summary = summary[:end].rstrip() + "…"
         with self.lock, self.cond:
-            if turn.aborted or change.expired or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
-                reason = "timeout" if change.expired else "superseded"
+            if turn.aborted or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
+                reason = "stopping" if turn.abort_reason == "stopping" else "superseded"
                 record("refused", reason)
                 return "refused", reason
+            if not summary:  # the chat stays where it is; setting_report says why
+                record("error", reason)
+                return "error", reason
             previous = self.state[key]
-            parked = dict(previous, session=resumed) if summary and resumed else previous
+            parked = dict(previous, session=resumed) if resumed else previous
             fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
             tb.save_chat(self.state, key, fresh, change=change)
             turn.committed = True
-        record("ok" if summary else "error", None if summary else reason)
+        record("ok")
         self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
-                                    ("Your next message gets the previous conversation's summary." if summary else
-                                     "The summary failed. This conversation starts fresh."),
+                                    "Your next message gets the previous conversation's summary.",
                                     "Reply to an old message to go back to it."))
 
     def idle_tick(self, t=None):
