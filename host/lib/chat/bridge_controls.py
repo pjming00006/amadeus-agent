@@ -126,8 +126,8 @@ class Controls:
     def setting_report(self, body, action, outcome, reason):
         trace_id = body.get("trace_id") or tracing.new_trace_id()
         tracing.write_action("bridge", "chat.settings", outcome, reason, trace_id, control=action)
-        if outcome in ("ok", "noop"):
-            return
+        if outcome in ("ok", "noop") or (action, reason) == ("idle_summary", "superseded"):
+            return  # superseded: /new, stay or go took over and sent its own notice
         if action == "idle_summary":
             text = chat_idle.summary_failed(reason)
         else:
