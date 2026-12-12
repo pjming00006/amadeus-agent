@@ -2,10 +2,11 @@
 
 tests/fixtures/bridge_buttons.json holds one case per tap: each button command the Lambda queues (stay, idle_new,
 idle_summary, fallback, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities) and one unknown
-command, from the owner, another allowed user and someone not allowed, with and without a trace id and a token. For
-each it lists, in order, what the bridge did at main e144ba1, before the routing moved into one table: queue deletes,
-the settings barrier (start_setting, queue_setting_turn), control() and answer() calls, threads started (target and
-arguments), the handlers and dev-job, PR sync and trace calls they made, and anything queued as a turn. Two entries
+command, from the owner, another allowed user and someone not allowed, with and without a trace id and a token,
+and once each with a scheduled task's "task" or a "file" in the body. For each it lists, in order, what the bridge
+did at main e144ba1, before the routing moved into one table: queue deletes, the settings barrier (start_setting,
+queue_setting_turn), control() and answer() calls, threads started (target and arguments), the handlers and dev-job,
+PR sync and trace calls they made, owner activity, and anything queued as a turn. Two entries
 per tap: "dispatch" runs the queue loop (Bridge.dispatch), "direct" the button step alone (Bridge.button), as
 tests and the reply-switch re-run call it. Threads run their target at once; the bridge's own handlers (tap_stay,
 switch_to, tap_idle_new, show_capabilities) and the barrier are fakes that record their call and run the operation.
@@ -77,6 +78,10 @@ class FakeBridge(chat_bridge.Bridge):
 
     def mark(self, marker):
         self.note("mark")
+
+    def activity(self):
+        self.note("activity")
+        return 0
 
     def enqueue(self, mid, item):
         self.note("enqueue", mid, item.get("handle"), item.get("sent"), item.get("body"))
@@ -188,6 +193,11 @@ def cases():
             body["card_text"] = "card"
         name = f"{command}/{who}/{'trace' if trace else 'no-trace'}/{token or 'no-token'}"
         yield name, body
+    for command, (who, user), extra in itertools.product(COMMANDS, USERS.items(), ("task", "file")):
+        # A button command in a scheduled task's body or with a file: dispatch reads these before the buttons.
+        body = {"chat_id": int(OWNER), "user_id": int(user), "command": command, "message_id": 5, "trace_id": TRACE,
+                "token": "tok1", extra: {"id": "t1"} if extra == "task" else {"file_id": "f1", "name": "a.txt"}}
+        yield f"{command}/{who}/trace/tok1/{extra}", body
 
 
 def replay(name, body):
@@ -236,7 +246,7 @@ class BridgeButtonsReplay(unittest.TestCase):
         """Each handler, refusal and barrier shows up somewhere: a fake nobody calls checks nothing."""
         seen = {event[0] for entries in json.loads(FIXTURE.read_text()).values()
                 for events in entries.values() for event in events}
-        for kind in ("delete", "mark", "enqueue", "start_setting", "queue_setting_turn", "control", "answer",
+        for kind in ("delete", "mark", "activity", "enqueue", "start_setting", "queue_setting_turn", "control", "answer",
                      "answer_error", "thread", "tap_stay", "switch_to", "tap_idle_new", "show_capabilities",
                      "job_failures.retry", "job_failures.tap_decision", "dev_job_gates.request_release",
                      "pr_sync.tap", "pr_sync.ignore", "trace"):

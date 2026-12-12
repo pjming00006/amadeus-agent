@@ -598,5 +598,293 @@
  "unknown_tap/stranger/no-trace/no-token": {
   "dispatch": [["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "user_id": 99}]],
   "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.unknown_tap", "refused", "not_allowed", "t_0000000000000001"], {}]]
+ },
+ "stay/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["start_setting", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, 1000, "stay", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "stay", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "stay", ["ok", null]]]
+ },
+ "stay/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["start_setting", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, 1000, "stay", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "stay", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "stay", ["ok", null]]]
+ },
+ "stay/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["start_setting", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, 1000, "stay", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "stay", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "stay", ["ok", null]]]
+ },
+ "stay/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["start_setting", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, 1000, "stay", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "stay", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "stay", "<tap_stay>", [{"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_stay", {"chat_id": 42, "command": "stay", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "stay", ["ok", null]]]
+ },
+ "stay/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.stay", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.stay", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "stay/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.stay", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.stay", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "idle_new/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["start_setting", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, 1000, "idle_new", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]]
+ },
+ "idle_new/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["start_setting", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, 1000, "idle_new", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]]
+ },
+ "idle_new/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["start_setting", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, 1000, "idle_new", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]]
+ },
+ "idle_new/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["start_setting", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, 1000, "idle_new", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "idle_new", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_new", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "idle_new", ["refused", "out_of_date"]]]
+ },
+ "idle_new/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.idle_new", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.idle_new", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "idle_new/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.idle_new", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.idle_new", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "idle_summary/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["queue_setting_turn", {"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "idle_summary", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "idle_summary", ["refused", "out_of_date"]]]
+ },
+ "idle_summary/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["queue_setting_turn", {"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "idle_summary", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "idle_summary", ["refused", "out_of_date"]]]
+ },
+ "idle_summary/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["queue_setting_turn", {"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "idle_summary", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_summary", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "idle_summary", ["refused", "out_of_date"]]]
+ },
+ "idle_summary/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["queue_setting_turn", {"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "idle_summary", "<tap_idle_new>", [{"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "idle_summary", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "idle_summary", ["refused", "out_of_date"]]]
+ },
+ "idle_summary/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.idle_summary", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.idle_summary", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "idle_summary/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.idle_summary", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.idle_summary", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "fallback/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["queue_setting_turn", {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "fallback", "<tap_idle_new>", [{"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "fallback", ["refused", "out_of_date"]]]
+ },
+ "fallback/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["queue_setting_turn", {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "fallback", "<tap_idle_new>", [{"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "fallback", ["refused", "out_of_date"]]]
+ },
+ "fallback/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["queue_setting_turn", {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "fallback", "<tap_idle_new>", [{"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "fallback", ["refused", "out_of_date"]]]
+ },
+ "fallback/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["queue_setting_turn", {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", "r1", 1000]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "fallback", "<tap_idle_new>", [{"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "fallback", ["refused", "out_of_date"]]]
+ },
+ "fallback/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "fallback", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 99}], ["mark"]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.fallback", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "fallback/stranger/trace/tok1/file": {
+  "dispatch": [["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "fallback", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 99}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.fallback", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "go/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["start_setting", {"chat_id": 42, "command": "go", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, 1000, "go", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]]
+ },
+ "go/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["start_setting", {"chat_id": 42, "command": "go", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, 1000, "go", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]]
+ },
+ "go/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["start_setting", {"chat_id": 42, "command": "go", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, 1000, "go", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]]
+ },
+ "go/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["start_setting", {"chat_id": 42, "command": "go", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, 1000, "go", "r1"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "go", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "go", "<switch_to>", [42, "tok1"]], ["switch_to", 42, "tok1", null, null], ["control_result", "go", ["ok", null]]]
+ },
+ "go/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.go", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.go", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "go/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.go", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.go", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "retry_job/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]]
+ },
+ "retry_job/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]]
+ },
+ "retry_job/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]]
+ },
+ "retry_job/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "retry", "<retry>", "tok1"], true], ["answer", 42, "retry", "<retry>", ["tok1"]], ["job_failures.retry", "tok1", "t_0123456789abcdef"], ["answer_text", "retry", "retried"]]
+ },
+ "retry_job/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "retry_job/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.retry_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "decide_job/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
+  "direct": [["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
+ },
+ "decide_job/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]],
+  "direct": [["thread", "<decide>", [], true], ["control", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "decide_job", "<tap_decision>", ["<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["job_failures.tap_decision", "<notices>", {"chat_id": 42, "command": "decide_job", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "decide_job", ["ok", null]], ["delete", "r1"]]
+ },
+ "decide_job/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "decide_job/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "decide_job/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "decide_job/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.decide_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "release_job/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]],
+  "direct": [["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]]
+ },
+ "release_job/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]],
+  "direct": [["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]]
+ },
+ "release_job/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]],
+  "direct": [["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]]
+ },
+ "release_job/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]],
+  "direct": [["delete", "r1"], ["answer", 42, "release", "<request_release>", ["tok1", null, "t_0123456789abcdef"]], ["dev_job_gates.request_release", "tok1", null, "t_0123456789abcdef"], ["answer_text", "release", "released"]]
+ },
+ "release_job/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.release_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.release_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "release_job/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.release_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.release_job", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "sync_pr/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]]
+ },
+ "sync_pr/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]]
+ },
+ "sync_pr/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]]
+ },
+ "sync_pr/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]],
+  "direct": [["delete", "r1"], ["thread", "<answer>", [42, "sync", "<sync_tap>", "tok1", 42], true], ["answer", 42, "sync", "<sync_tap>", ["tok1", 42]], ["pr_sync.tap", "tok1", 42], ["answer_text", "sync", "synced"]]
+ },
+ "sync_pr/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.sync_pr", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.sync_pr", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "sync_pr/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.sync_pr", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.sync_pr", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "sync_ignore/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]],
+  "direct": [["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]]
+ },
+ "sync_ignore/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]],
+  "direct": [["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]]
+ },
+ "sync_ignore/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]],
+  "direct": [["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]]
+ },
+ "sync_ignore/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]],
+  "direct": [["delete", "r1"], ["thread", "<sync_ignore>", ["tok1", "<notices>", "42"], true], ["pr_sync.ignore", "tok1", "<notices>", "42"]]
+ },
+ "sync_ignore/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.sync_ignore", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.sync_ignore", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "sync_ignore/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.sync_ignore", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.sync_ignore", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "capabilities/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "capabilities", null]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "capabilities", null]]
+ },
+ "capabilities/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "capabilities", null]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["control_result", "capabilities", null]]
+ },
+ "capabilities/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}], ["control_result", "capabilities", null]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}], ["control_result", "capabilities", null]]
+ },
+ "capabilities/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}], ["control_result", "capabilities", null]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "capabilities", "<show_capabilities>", [{"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}]], ["show_capabilities", {"chat_id": 42, "command": "capabilities", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}], ["control_result", "capabilities", null]]
+ },
+ "capabilities/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["delete", "r1"], ["trace", ["bridge", "bridge.capabilities", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.capabilities", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "capabilities/stranger/trace/tok1/file": {
+  "dispatch": [["delete", "r1"], ["trace", ["bridge", "bridge.capabilities", "refused", "not_allowed", "t_0123456789abcdef"], {}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.capabilities", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "unknown_tap/owner/trace/tok1/task": {
+  "dispatch": [["activity"], ["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}], ["mark"]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "unknown_tap", "<tap_idle_new>", [{"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "unknown_tap", ["refused", "out_of_date"]]]
+ },
+ "unknown_tap/owner/trace/tok1/file": {
+  "dispatch": [["mark"], ["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "unknown_tap", "<tap_idle_new>", [{"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 42}, "m1", 1000], ["control_result", "unknown_tap", ["refused", "out_of_date"]]]
+ },
+ "unknown_tap/other/trace/tok1/task": {
+  "dispatch": [["activity"], ["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}], ["mark"]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "unknown_tap", "<tap_idle_new>", [{"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "unknown_tap", ["refused", "out_of_date"]]]
+ },
+ "unknown_tap/other/trace/tok1/file": {
+  "dispatch": [["mark"], ["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}]],
+  "direct": [["delete", "r1"], ["control", {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "unknown_tap", "<tap_idle_new>", [{"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000]], ["tap_idle_new", {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 77}, "m1", 1000], ["control_result", "unknown_tap", ["refused", "out_of_date"]]]
+ },
+ "unknown_tap/stranger/trace/tok1/task": {
+  "dispatch": [["activity"], ["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "message_id": 5, "task": {"id": "t1"}, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 99}], ["mark"]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.unknown_tap", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
+ },
+ "unknown_tap/stranger/trace/tok1/file": {
+  "dispatch": [["enqueue", "m1", "r1", 1000, {"chat_id": 42, "command": "unknown_tap", "file": {"file_id": "f1", "name": "a.txt"}, "message_id": 5, "token": "tok1", "trace_id": "t_0123456789abcdef", "user_id": 99}]],
+  "direct": [["delete", "r1"], ["trace", ["bridge", "bridge.unknown_tap", "refused", "not_allowed", "t_0123456789abcdef"], {}]]
  }
 }
