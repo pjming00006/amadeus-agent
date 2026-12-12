@@ -8,12 +8,14 @@
 -- counts_as_request includes root actions, agent side effects (tg-send, agent-tasks, ra-sandbox), terminal
 -- job timing and scheduled refusals. Bridge and runner housekeeping alone does not count as a request, nor do
 -- idle stop, GPU stop observation and memory backup.
--- meta stays JSON; the few keys the marts use get columns.
+-- meta stays JSON; the few keys the marts use get columns. A meta over 64 KiB (a ci.run's test lists: mart_ci_runs
+-- reads those from the files itself) becomes NULL, checked by byte length without parsing: every JSON
+-- function on it would parse whole 2048-row vectors of such documents at once and run out of memory.
 {% set cols = trace_base_columns() -%}
 {%- do cols.update({'writer': 'VARCHAR', 'tool': 'VARCHAR', 'action': 'VARCHAR', 'outcome': 'VARCHAR',
                     'reason': 'VARCHAR', 'meta': 'JSON'}) %}
 
-with raw as (
+with raw_all as (
   select * replace ('root' as writer) from {{ read_traces('actions', cols) }}
   union all by name
   select * replace ('agent' as writer)
@@ -21,6 +23,8 @@ with raw as (
   where split_part(action, '.', 1) in (
     {%- for f in agent_action_families() %}'{{ f }}'{{ ", " if not loop.last }}{% endfor -%}
   )
+), raw as (
+  select * replace (case when strlen(meta::varchar) <= 65536 then meta end as meta) from raw_all
 )
 
 select

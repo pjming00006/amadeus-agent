@@ -57,7 +57,8 @@ With the repository hook, the subscription stays in the repository's **Webhooks*
 
 `sudo agentctl traces build` refreshes `marts.mart_ci_runs`, `marts.fct_ci_tests` and
 `marts.mart_ci_tests`. Use `sudo agentctl traces sql` to filter runs by repo, PR or head SHA.
-The run mart deduplicates webhook deliveries by repo, run ID and attempt. The test mart reports failures,
+The run mart deduplicates webhook deliveries by repo, run ID and attempt. It has no per-test lists:
+`marts.fct_ci_tests` has one row per run and test case. The test mart reports failures,
 flaky counts, median and maximum seconds by repo, source, test ID and 7- or 30-day window.
 
 A failed GitHub attempt is flaky if a higher attempt of that run passes on the same SHA. A host check needs
