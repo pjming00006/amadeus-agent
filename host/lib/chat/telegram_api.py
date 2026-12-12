@@ -158,14 +158,15 @@ class Telegram:
         answer = self.call("editMessageText", **params)
         return bool(answer and answer.get("ok"))
 
-    def edit_text(self, chat_id, message_id, text, html=False, buttons=None):
-        """Replace a message's text as it was sent (html: parse_mode HTML, else plain) with these buttons
-        (default: none). Keeps formatting only when the caller passes it the way it was sent (send(sent=...)).
+    def edit_text(self, chat_id, message_id, text, html=False, buttons=None, *, entities=None):
+        """Replace text and buttons (default: none), with HTML or the original message entities.
         -> True when Telegram took it."""
         params = self._message(chat_id, text, buttons=buttons)
         params["message_id"] = message_id
         if not buttons:
             params["reply_markup"] = {"inline_keyboard": []}
+        if entities:
+            params["entities"] = entities
         answer = self.call("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
         return bool(answer and answer.get("ok"))
 

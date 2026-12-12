@@ -9,10 +9,10 @@ from ra_common import Failed, destinations
 
 ROUTES_DIR = "/srv/agent/routing"
 ROUTES_FILE = os.path.join(ROUTES_DIR, "routes.json")
-KINDS = ("email", "task", "followup", "dev")
+KINDS = ("email", "task", "followup", "dev", "decision")
 RULE_KINDS = (*KINDS, destinations.CHAT)
 LABELS = {"email": "Fresh email turns", "task": "Scheduled tasks", "followup": "Follow-ups",
-          "dev": "New dev jobs", "chain": "Global chain", "chat": "Telegram chats"}
+          "dev": "New dev jobs", "decision": "Dev job decisions", "chain": "Global chain", "chat": "Telegram chats"}
 ACCOUNTS = ("main", "alt")  # lib/accounts.py ACCOUNTS
 DEFAULT_ACCOUNT = "main"
 AGENT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -22,6 +22,14 @@ MAX_FILE = 16 * 1024
 ACCOUNT_ENV = re.compile(r"^ACCOUNT_ENV=[A-Za-z0-9_]+\s*$", re.M)
 NO_DEV_JOBS = re.compile(r"^DEV_JOBS=no\s*$", re.M)
 CHAT = re.compile(r"^provider_chat\(\)", re.M)
+
+
+def effective_rule(state, kind):
+    """Read an override or the built-in rule for this kind."""
+    rule = state["rules"].get(kind)
+    if rule is None and kind == "decision":
+        return {"ref": "deepseek-flash", "mode": "down"}
+    return rule
 
 
 def clean_rule(r, kind=None):

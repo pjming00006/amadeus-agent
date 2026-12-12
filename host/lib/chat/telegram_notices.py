@@ -5,8 +5,8 @@ import os
 
 import host_config
 from ra_common import user_settings
-from chat import telegram_api
-from chat.owner_notice import Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
+from chat import telegram_api, telegram_format
+from chat.owner_notice import CommandButton, Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
 from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
 from chat.text_turn import Destination, MessageRef
@@ -73,6 +73,15 @@ class TelegramNotices:
             destination = configured_private(self._config)
         chat = _chat(destination)
         errors = []
+        if buttons and isinstance(buttons[0], CommandButton):
+            prefixes = {"decide_job": "jobdecision"}
+            options["buttons"] = [(button.label, f"{prefixes[button.command]}:{button.token}") for button in buttons]
+            # Keep the title and buttons on the same message, with space for the tap result.
+            card_limit = TEXT_LIMIT - 350
+            if markdown and len(telegram_format.chunks(text, card_limit)) > 1:
+                options["markdown"] = False
+            if telegram_format.size(text) > card_limit:
+                text = text.encode("utf-16-le")[:2 * (card_limit - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
         ids = self._client.send(chat, text, errors=errors, **options)
         gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
@@ -106,6 +115,11 @@ class TelegramNotices:
 
     def edit_notice(self, message, text):
         return self._client.edit(_chat(Origin(message.destination)), int(message.message_id), text)
+
+    def finish_card(self, message, text, footer, *, presentation=None):
+        """Append the outcome and clear buttons, preserving formatting from the tapped message."""
+        return self._client.edit_text(_chat(Origin(message.destination)), int(message.message_id),
+                                      f"{text}\n\n{footer}", entities=presentation)
 
     def message_ref(self, destination, message_id):
         """Restore a reference from a previously saved chat and message ID."""

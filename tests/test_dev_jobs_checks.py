@@ -28,7 +28,7 @@ import support
 from support import ROOT
 
 support.stub_boto3()
-from devjobs import dev_job_diff, dev_job_pr  # noqa: E402
+from devjobs import dev_job_diff, dev_job_pr, job_failures  # noqa: E402
 from devjobs import dev_job_sync  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, jsonl, provider_call  # noqa: E402
@@ -114,6 +114,10 @@ class RepoCheckAfterSyncTest(JobTest):
             self.assertIn(text, fix_ask)
         self.assertIn("Background dev job", fix_env["RA_INSTRUCTIONS"])  # the dev rules
         self.assertEqual(job["dev_sessions"], ["s1", "s2", "s3"])  # a fresh session for the fix turn
+        self.assertEqual(job["fix_summaries"], [{"round": 1, "stage": "sync_check", "previous_job": False,
+                                                 "summary": "Fixed check.txt in 1234567."}])
+        digest = job_failures.decision_prompt(dict(job, decision={"kind": "early", "round": 2, "state": "waiting"}))
+        self.assertIn("Check fix after merging the base before review 1\nFixed check.txt in 1234567.", digest)
         self.assertIn("`make validate` passed after a fix turn", self.calls[3][0])
         log = self.job_log()
         self.assertRegex(log, r"run 1\): failed in \d+ min \d+ s\n")
@@ -263,6 +267,8 @@ class RepoCheckAfterDevTurnTest(JobTest):
         self.assertNotIn("merge commit", fix_ask)
         self.assertIn("Background dev job", fix_env["RA_INSTRUCTIONS"])  # the dev rules
         self.assertEqual(job["dev_sessions"], ["s1", "s2"])  # a fresh session for the check fix turn
+        self.assertEqual(job["fix_summaries"], [{"round": 0, "stage": "dev_check", "previous_job": False,
+                                                 "summary": "Fixed check.txt in 1234567."}])
         self.assertIn(self.CHECK_LINE + "`make validate` passed after a check fix turn", self.calls[2][0])
         events = checks("dev")
         self.assertEqual([(e["outcome"], e["reason"], e["meta"]["attempt"]) for e in events],
@@ -295,6 +301,12 @@ class RepoCheckAfterDevTurnTest(JobTest):
                          [("error", "1", 1), ("ok", "1", 2)])
         self.assertEqual(len(checks("dev")), 1)
         self.assertEqual(self.sh(self.origin, "show", f"{job['branch']}:check.txt"), "ok")
+        review, check = job["fix_summaries"]
+        self.assertEqual((review["round"], review["stage"]), (1, "review"))
+        self.assertEqual(check, {"round": 1, "stage": "fix_check", "previous_job": False,
+                                 "summary": "Fixed check.txt."})
+        digest = job_failures.decision_prompt(dict(job, decision={"kind": "early", "round": 2, "state": "waiting"}))
+        self.assertIn("Check fix after review 1\nFixed check.txt.", digest)
 
     def test_fix_turn_without_commits_is_not_checked_again(self):
         self.steps = [self.dev(), REVIEW_CHANGES, PR_BODY.format(what="described"), REVIEW_APPROVE]

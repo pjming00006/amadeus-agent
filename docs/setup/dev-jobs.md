@@ -68,8 +68,13 @@ Queue one complete feature per job. For a request with several separable feature
 
 #### Owner decisions
 
-The job ends and frees its worker slot when it needs a decision. The agent explains the open
-findings in the conversation that queued the job, or through the dev chat route.
+The job ends and frees its worker slot when it needs a decision. A new conversation in the chat
+that queued the job gets a card with the review history, open findings and a recommendation.
+If that chat is unavailable, the card goes through the dev chat route. The `decision` route
+starts on `deepseek-flash` by default and can fall back through the global chain. Use
+`/routes set decision PROFILE [down|top|none]` to change it. If the route runs out of profiles
+or a dispatched turn fails without a replay-safe result, the card still shows the open findings
+and buttons.
 
 - **Early** means a new job finished review round 2 with blocking findings and had another round
   available. Choose `continue` to queue one fix and review round, `accept` to record the findings
@@ -82,9 +87,10 @@ findings in the conversation that queued the job, or through the dev chat route.
   release the files and leave the PR open. A continuation can end with another final decision.
 - Sync and review-only jobs skip these decisions.
 
-Reply in chat and the agent runs `agent-dev decide JOB_ID CHOICE`. A continuation starts with the
-open findings, runs ahead of new jobs and uses the PR's held files. Once a newer continuation
-exists, use its job ID for decisions.
+Tap a choice on the card to submit it. The star marks the agent's recommendation. Reply to the card
+to ask a question in the same conversation or type your choice for the agent to submit using
+`agent-dev decide JOB_ID CHOICE`. A continuation starts with the open findings, runs ahead of new
+jobs and uses the PR's held files. Once a newer continuation exists, use its card or job ID.
 
 `agent-dev list` and `agent-dev show` show the kind and time spent waiting. After **4 h** the worker
 releases the files, including for a job started with `--keep-hold`. You can still decide after the

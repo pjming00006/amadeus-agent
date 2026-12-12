@@ -142,8 +142,8 @@ def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=
 
 
 def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=None, fallback=None,
-         group_title=None, trace_id=None, report_what=None, **kw):
-    """Send to the selected chat, or use the existing migration and private fallback routes."""
+         group_title=None, trace_id=None, report_what=None, alternate=None, **kw):
+    """Send to the selected chat, following migrations and trying an alternate route before private fallback."""
     import host_config
     from chat.owner_notice import Origin  # host-only; the wake-bot Lambda ships this module without it
     from chat import chat_titles
@@ -165,6 +165,16 @@ def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=No
             return replace(moved, reason=reason, moved_to=new, asked=str(chat_id))
         if moved.failure:
             reason = moved.failure.reason
+        elif alternate:
+            # The migrated send may already have landed. Only a definite refusal can reroute the card.
+            return replace(moved, asked=str(chat_id))
+    if alternate:
+        fallback = Fallback(str(chat_id), gone.code, group_title)
+        line = fallback_note(what, fallback)
+        rerouted = alternate(with_note(text, line, kw.get("markdown")), **kw)
+        if rerouted is not None:
+            report(report_what or what, str(chat_id), reason, sent_to=rerouted.chat_id if rerouted.ids else None)
+            return replace(rerouted, asked=str(chat_id), fell_back=True)
     if not owner or str(owner) == str(chat_id):
         report(report_what or what, str(chat_id), reason)
         return replace(sent, ids=[], reason=reason, asked=str(chat_id))

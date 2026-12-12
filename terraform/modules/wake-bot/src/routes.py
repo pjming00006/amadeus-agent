@@ -12,12 +12,12 @@ import owner_decision
 from email_approval import APPROVAL_TTL, approval_key, is_owner
 from tgfmt import notice
 
-KINDS = ("email", "task", "followup", "dev")
+KINDS = ("email", "task", "followup", "dev", "decision")
 RULE_KINDS = (*KINDS, destinations.CHAT)
 USAGE = ("/routes, /routes set KIND PROFILE [down|top|none], /routes set chat down|top|none, "
          "/routes reset KIND|chat|all, /routes set chain PROFILE …|empty, /routes reset chain")
 CHAIN_LINE = "Use /profiles to find names and IDs."
-KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs)."
+KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs), decision (dev job decisions)."
 
 
 def parse(text):

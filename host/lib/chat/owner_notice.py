@@ -43,6 +43,14 @@ class NamedGroup:
 
 
 @dataclass(frozen=True)
+class CommandButton:
+    """A card button that sends a neutral command and its token to the bridge."""
+    label: str
+    command: str
+    token: str
+
+
+@dataclass(frozen=True)
 class SendFailure:
     reason: str
     code: str
@@ -81,6 +89,8 @@ class NoticeChannel(Protocol):
                   buttons=None, markdown=False, silent=False, title=None) -> Delivery: ...
 
     def edit_notice(self, message: MessageRef, text: str) -> bool: ...
+
+    def finish_card(self, message: MessageRef, text: str, footer: str, *, presentation=None) -> bool: ...
 
     def edit_text(self, destination: DirectTarget, message_id, text: str, *, html=False, buttons=None) -> bool: ...
 

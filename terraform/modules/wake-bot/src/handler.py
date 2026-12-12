@@ -334,6 +334,7 @@ def callback_handler(module, name):
 CALLBACKS = {
     "chat": (callback_handler(None, "handle_chat_callback"), "chat"),
     "joblease": (callback_handler(None, "handle_job_release_callback"), "job"),
+    "jobdecision": (callback_handler(None, "handle_job_decision_callback"), "job"),
     "gcard": (callback_handler(None, "handle_group_card_callback"), "chat"),
     "todo": (callback_handler(None, "handle_todo_callback"), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback"), "deploy"),
@@ -894,6 +895,59 @@ def handle_job_release_callback(cq):
     activity.record("job", action, "started", jid, actor, subject, details)
     answer_callback(cq, "Release requested")
     return append_result(chat_id, msg, "⏳ Release requested" + (f"\n{note}" if note else ""))
+
+
+# Match the visible action on the card before accepting its callback token.
+JOB_DECISION_LABELS = {"continue": "Continue", "accept": "Accept", "stop": "Stop",
+                       "more3": "+3 Rounds", "more1": "+1 Round", "release": "Release"}
+
+
+def handle_job_decision_callback(cq):
+    import telegram_cards
+    from email_approval import is_owner
+
+    user_id, msg, chat_id = callback_parts(cq)
+    data = cq.get("data") or ""
+    match = re.fullmatch(r"jobdecision:([a-z0-9]{6}):([a-z0-9]+)", data)
+    jid, choice = match.groups() if match else (None, None)
+    label = JOB_DECISION_LABELS.get(choice)
+    owner = is_owner(user_id) and user_id in ALLOWED_USER_IDS
+    trace_id = activity.new_trace_id()
+
+    def record(outcome, reason=None):
+        details = {"trace_id": trace_id, **({"choice": choice} if label else {})}
+        if reason:
+            details["reason"] = reason
+        activity.record("job", "decide", outcome, jid, who(user_id) if owner else "system", details=details)
+
+    if not owner or not label or not chat_id or not msg.get("message_id"):
+        record("refused", "not_allowed")
+        return answer_ok(cq, "Not allowed.")
+    text = msg.get("text") or ""
+    first = text.split("\n", 1)[0].strip("*")
+    title = f"🛠 Job {jid} needs a decision"
+    labels = telegram_cards.tapped_labels(msg, data)
+    if (first != title and not first.startswith(title + " · ")) or not labels or any(
+            button not in (label, f"⭐ {label}") for button in labels):
+        record("refused", "wrong_card")
+        return answer_ok(cq, NOT_OWN_CARD)
+    if not CHAT_QUEUE_URL:
+        record("failed", "not_setup")
+        return answer_ok(cq, "Telegram chat isn't set up.")
+    body = chat_body(chat_id, user_id, msg, "", command="decide_job", token=f"{jid}:{choice}",
+                     card_text=text, card_presentation=msg.get("entities"), trace_id=trace_id)
+    try:
+        send_to_bridge(body)
+    except Exception:  # noqa: BLE001 (keep the buttons so the owner can retry)
+        record("failed", "queue_failed")
+        return answer_ok(cq, "❌ Decision request failed. Try again.")
+    record("started")
+    try:
+        note = wake_for_bridge(trace_id)
+    except Exception:  # noqa: BLE001 (the choice is already queued)
+        record("failed", "wake_failed")
+        return answer_ok(cq, "Decision queued. The host couldn't start.")
+    return answer_ok(cq, note or "Decision requested")
 
 
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")

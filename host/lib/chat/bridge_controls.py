@@ -103,7 +103,8 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
-    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities", "release_job")
+    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore",
+               "capabilities", "release_job", "decide_job")
 
     def start_setting(self, body, sent, action, operation, receipt):
         key = str(body["chat_id"])
@@ -566,10 +567,14 @@ class Controls:
 
     def button(self, body, mid, receipt, sent):
         action = body.get("command")
-        self.delete(receipt)
+        if action != "decide_job":
+            self.delete(receipt)
         trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         body = dict(body, trace_id=trace_id)
-        if str(body.get("user_id")) not in self.allowed:
+        user_id = str(body.get("user_id"))
+        if user_id not in self.allowed or (action == "decide_job" and user_id != str(self.owner)):
+            if action == "decide_job":
+                self.delete(receipt)
             tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
             log(f"ignored a button from user {body.get('user_id')}")
             return
@@ -589,6 +594,12 @@ class Controls:
 
             threading.Thread(target=self.answer, args=(body["chat_id"], "retry", retry,
                                                        str(body.get("token") or "")), daemon=True).start()
+        elif action == "decide_job":
+            def decide():
+                self.control(body, action, job_failures.tap_decision, self.notices, body)
+                self.delete(receipt)  # keep the queued tap until its command has run
+
+            threading.Thread(target=decide, daemon=True).start()
         elif action == "release_job":
             self.answer(body["chat_id"], "release", dev_job_gates.request_release,
                         str(body.get("token") or ""), body.get("release_kind"), trace_id)
