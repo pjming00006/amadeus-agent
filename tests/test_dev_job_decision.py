@@ -487,7 +487,10 @@ class RaTurnDecisionTest(unittest.TestCase):
         self.now = int(time.time())
 
     def ra_turn(self, argv, obj, worker=False):
+        # Outside the chat bridge's service (cgroup None), so turn.detached() is False wherever the suite runs: from
+        # inside remote-agent-chat.service (pr-validate) a real cgroup lookup would refuse everything as detached.
         with mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                mock.patch.object(turn, "proc_cgroup", lambda pid, proc=None: None), \
                 mock.patch.object(turn, "unit_main_pid", return_value=123), \
                 mock.patch.object(turn, "sudo_caller", return_value=123 if worker else 456), \
                 mock.patch.object(self.rt, "checked_jobs", return_value={JOB: self.now}), \
