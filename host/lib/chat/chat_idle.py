@@ -263,7 +263,6 @@ SUMMARY_FAILED = {  # Controls.run_idle_summary's reason -> the Reason line of i
     "provider_error": "provider error",
     "empty_summary": "the summary came back empty",
     "out_of_date": "out of date, a newer message came first",
-    "superseded": "a newer message or /new came first",
     "timeout": "it waited too long behind earlier messages",
     "profile_unavailable": "the profile is unavailable",
     "stopping": "the chat bridge restarted",
