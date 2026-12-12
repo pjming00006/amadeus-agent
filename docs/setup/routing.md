@@ -11,14 +11,16 @@ with the conversation.
 - `/routes reset KIND` clears a kind default. `/routes reset chain` or `/routes set chain empty` gives
   background work a one-profile chain containing the host default.
 
-The kinds are `task`, `followup`, `email` and `dev`. The kind's fallback mode applies to both pins
-and defaults. Auto starts at the top and walks the chain.
+The kinds are `task`, `followup`, `email`, `dev` and `decision`. The `decision` route starts on
+`deepseek-flash` with `down` fallback by default. The kind's fallback mode applies to both pins and defaults.
+Auto starts at the top and walks the chain.
 
 - `down` (default) continues below the starting profile, or from the top if it's off the chain.
 - `top` starts at the top and skips the starting profile.
 - `none` stops after the starting profile and reports why.
 
-Fallback requires a refusal before any tools ran or output was produced. The owner can set routes directly
+Fallback requires a refusal before any tools ran or output was produced. Read-only decision turns can
+also try the next profile when a provider fails to produce a reply. The owner can set routes directly
 or approve an agent's `sudo ra-routes propose KIND PROFILE [down|top|none]` proposal.
 
 `/routes` shows the sandbox level for Codex-family route defaults, built-ins and saved profiles. To change a

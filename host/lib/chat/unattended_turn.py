@@ -70,7 +70,7 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
     selected, (session, reply, limit), trace = result
     if trace.get("outcome") == "aborted":
         return
-    agent, account, model = selected.agent, selected.destination.account, selected.settings.effective_alias
+    agent, account = selected.agent, selected.destination.account
     if limit is not None:
         return run.not_run(notices, chat_id, label, tb.limit_note(selected.label(), limit),
                            *reasons, "The route stopped after dispatch.", trace=trace)
@@ -91,17 +91,23 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
     if sent.reason and hasattr(run, "chat_gone"):
         run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
+    park_reply(tb, state, lock, sent, task, selected, session, prompt, reply)
+
+
+def park_reply(tb, state, lock, sent, task, selected, session, prompt, reply):
     if session and sent.ids and state is not None:
         with lock:
             task = dict(task, run_profile_id=selected.candidate.id)
-            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
-                                      reply, sent.ids, tb.timezone_name(), model=model)
+            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, selected.agent,
+                                      selected.destination.account, session, prompt, reply, sent.ids,
+                                      tb.timezone_name(), model=selected.settings.effective_alias)
             tb.save_state(state)
 
 
-def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
+def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates, *, require_reply=False):
     """Walk the plan through route_dispatch. -> ((selection, run_agent result, attempt trace), notice lines), or
-    (None, notice lines) when no candidate ran to the end. Scheduled work checks for cancellation before a replay."""
+    (None, notice lines) when no candidate ran to the end. Scheduled work checks for cancellation before a replay.
+    require_reply lets a read-only decision explanation try the next route after a missing reply."""
     turn = current_turn()
     last_rejection = None
 
@@ -132,7 +138,7 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
         result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=account,
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
-        limit = result[2]
+        session, reply, limit = result
         value = (sel, result, attempt)
         outcome = attempt.get("outcome") or ("error" if limit else "ok")
         if guarded and attempt.get("reason") == "cancellation_unverified":
@@ -153,6 +159,9 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
             if replay_check:
                 last_rejection = value, step.reasons.copy()
             return route_dispatch.Attempt(value, retry=retry, note=tb.limit_note(sel.label(), limit))
+        if require_reply and task_kind == "jobfail":
+            if limit is not None or outcome != "ok" or not session or not (reply or "").strip() or tb.no_update(reply):
+                return route_dispatch.Attempt(value, retry="read_only_reply_unavailable")
         reason = "replay_unverified" if limit else attempt.get("reason") or "completed"
         if cancelled is None:
             reason = "cancellation_unverified"

@@ -43,6 +43,14 @@ class NamedGroup:
 
 
 @dataclass(frozen=True)
+class CommandButton:
+    """A card button that sends a neutral command and its token to the bridge."""
+    label: str
+    command: str
+    token: str
+
+
+@dataclass(frozen=True)
 class SendFailure:
     reason: str
     code: str

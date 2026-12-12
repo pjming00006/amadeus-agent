@@ -238,7 +238,13 @@ class JobSteps:
         ask = self.fix_prompt(rnd, dev_dir, self.base_ref, self.branch, summary, result)
         self.phase = ("fix", rnd)
         fix_session, summary = self.agent_turn(None, ask, dev_dir, self.dev_rules)
-        self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
+        # Keep the fix report before the full PR description for the decision digest.
+        body = extract_pr_body(summary)
+        fix = summary.rpartition(body)[0].strip() if body else summary.strip()
+        entry = {"round": rnd or job["decision_round"], "summary": (fix or body or "")[:700],
+                 "previous_job": rnd == 0}
+        self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session],
+                    fix_summaries=[*job.get("fix_summaries", []), entry])
         self.note(f"dev fix {rnd}:\n{summary}")
         self.turn_check("fix", rnd, head)
         self.publish_fix(dev_dir, self.branch, head, self.gh, self.pr_number, summary)
