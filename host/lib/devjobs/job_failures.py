@@ -430,6 +430,7 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
     chat, owner = msg["chat_id"], msg.get("user_id")
     run = Run(job, owner, msg.get("delivery_fallback"), chat, decide=True)
     prompt_text = decision_prompt(job)
+    transcript_prompt = f"{label}\n\n{job.get('task') or ''}"
     outcome = "refused"
     try:
         candidates = route_dispatch.plan("decision", tb.default_agent())
@@ -466,12 +467,12 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
         sent = unattended_turn.send(tb, notices, chat, label, None, agent, reply, account,
                                     decision_buttons(job, recommendation), owner, run.what, **delivery)
         conv_id = unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
-        unattended_turn.record_result(notices, chat, "decision", trace, prompt_text, agent=agent,
+        unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
                                       profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
     else:
         sent = chat_delivery.send(notices, chat, plain_decision_card(job, label), owner, run.what,
                                   buttons=decision_buttons(job), **delivery)
-        unattended_turn.record_result(notices, chat, "decision", trace, prompt_text, outcome=outcome,
+        unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, outcome=outcome,
                                       agent=selected.agent if selected else None,
                                       profile_id=selected.candidate.id if selected and selected.candidate else None)
     tracing.write_action("bridge", "bridge.job_decision_card", "ok" if sent.ids else "error",

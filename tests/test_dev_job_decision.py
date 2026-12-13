@@ -16,7 +16,7 @@ import support
 from support import FakeGitHub, live_turn
 
 support.stub_boto3()
-from chat import dev_chat, turn_core  # noqa: E402
+from chat import dev_chat, transcript_record, turn_core  # noqa: E402
 import route_dispatch  # noqa: E402
 from devjobs import dev_jobs, dev_job_decision, dev_job_gates, dev_job_steps, dev_job_sync, dev_job_worker, job_failures  # noqa: E402
 import ra_common.activity  # noqa: E402
@@ -719,6 +719,26 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual(self.tg.sent[0]["buttons"], [("+3 Rounds", f"jobdecision:{JOB}:more3"),
                                                      ("⭐ +1 Round", f"jobdecision:{JOB}:more1"),
                                                      ("Release", f"jobdecision:{JOB}:release")])
+
+    def test_decision_transcript_uses_owner_task_without_diagnostics(self):
+        job = self.decision_job()
+        diagnostics = ("CHECK_OUTPUT_SENTINEL", "REVIEW_FINDING_SENTINEL")
+        job["fix_summaries"][0]["summary"] += f"\n{diagnostics[0]}"
+        job["decision"]["history"][0]["findings"].append(diagnostics[1])
+        dev_jobs.save_job(job)
+        self.replies = [("card", "Fix the exit condition.\nDECISION: continue", "ok")]
+        job_failures.tick(self.bridge, self.now)
+        with mock.patch.object(transcript_record, "_append", return_value=0) as append:
+            self.work_once()
+        append.assert_called_once()
+        record = json.loads(append.call_args.args[0])
+        self.assertEqual(record["kind"], "decision")
+        self.assertEqual(record["outcome"], "ok")
+        self.assertIn(job["task"], record["user_text"])
+        self.assertIn(JOB, record["user_text"])
+        for text in diagnostics:
+            self.assertIn(text, self.calls[0]["text"])
+            self.assertNotIn(text, record["user_text"])
 
     def test_owner_tap_queues_one_round_and_second_tap_marks_card_stale(self):
         support.add_wake_bot_src()
