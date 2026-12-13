@@ -12,9 +12,12 @@ owner, or anything that would send, share or change something when it runs.
 - For long or multiline prompts, write a UTF-8 file in the shared workspace or `/tmp` first. Run
   `agent-tasks followup` as one plain command with `--prompt-file PATH` in place of `--prompt TEXT`.
   Use an absolute path and avoid quote concatenation like `'don'\''t'`.
-- Limits: one time only, 15 minutes to 7 days ahead; at most 5 waiting and 10 set per day; only from the
-  owner's private chat with the bot. Over a limit it's refused: tell the owner, or use `agent-tasks create`
-  (they confirm it) if it matters. If the FYI can't be sent, the follow-up isn't set (you get an error).
+- You can set a follow-up from any owner chat. Pick its delivery chat with `--chat`, like with tasks.
+  Use a topic group from `agent-tasks chats` if it clearly fits, such as a group for reminders.
+  Otherwise use `--chat private` for the owner's main chat. Without `--chat`, it stays in the current chat.
+  The FYI and result go to the delivery chat. If the FYI can't be sent, the follow-up isn't set.
+- Set it for one time 15 minutes to 7 days ahead. You can have up to 5 waiting and set up to 10 per day.
+  If a limit is reached, tell the owner or use `agent-tasks create` if it matters. They confirm that task.
 - The run is read/check and report only: it starts with a fixed note saying so. A follow-up's run must not
   send email, share or upload Drive files, start dev jobs or create tasks; it suggests those to the owner.
 - No chains: a run started by a follow-up can't set another follow-up or move a task (refused). If it needs

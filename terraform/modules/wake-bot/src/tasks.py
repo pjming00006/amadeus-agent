@@ -29,16 +29,17 @@ them (`sudo ra-turn sign task`, ra_common/signed.py). Root signs nothing for a f
 investigation turn, no followup or move for a follow-up's run, and puts its own record of the turn in
 origin_kind; the agent user can invoke this function directly, so nothing else would stop it.
 
-Which chat: chat_id is where the task delivers and where its Confirm card goes: the chat it was created in, or with
-`agent-tasks create --chat` another chat the owner named (create_request; the asking chat comes along as from_chat_id,
-only for the activity log and the decision line back to that conversation). Both are in root's signature; the owner
-must be in the target chat and the card must arrive there, else nothing is created. Code here works on a
-chats.Destination (platform + opaque chat id) and asks the chats.py port about the chat; a stored task keeps
-"platform" and "chat_id" (no "platform", from before it existed: Telegram). A request's chat ids (chat_id, from_chat_id,
-sent_to, known) are on its "platform" (signed with the rest; none: Telegram), and a platform with no adapter is
-refused (require_platform). A group's title is kept with the task
-(chat_title, looked up at creation) so /tasks can say where each task delivers ("private" or the group's title, else
-the id). When the host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup:
+Which chat: tasks and follow-ups deliver to chat_id, which defaults to the asking chat. With
+`agent-tasks create --chat` or `agent-tasks followup --chat`, the request can choose another owner chat.
+The asking chat comes along as from_chat_id for the activity log and decision line. Root signs both IDs.
+The owner must be in the target chat and the Confirm or FYI card must arrive there for the schedule to be set.
+Code here works on a chats.Destination (platform + opaque chat id) and asks the chats.py port about the chat.
+A stored task keeps "platform" and "chat_id" (no "platform", from before it existed: Telegram).
+A request's "platform" applies to all of its chat IDs (chat_id, from_chat_id, sent_to, known) and is included
+when root signs the request. Requests without a platform use Telegram. require_platform refuses a platform
+with no adapter. A group's title is kept with the task (chat_title, looked up at creation) so /tasks can say
+where each task delivers ("private" or the group's title, else the id). When the host's bridge can't send
+there any more (group deleted, bot removed, group migrated to a supergroup:
 host lib/chat/chat_delivery.py), it sends the result to a migrated group's new id, else the owner's private chat, and
 reports {"action": "chat_gone"} here (chat_gone_request): the platform's own answer (chats.state) decides what
 happened. A confirmed migration moves EVERY live task and follow-up on the old id to the new one at once
@@ -903,18 +904,18 @@ def followup_time(in_value=None, at_value=None, now=None):
 
 
 def create_followup(req):
-    """agent-tasks followup: ENABLED at once (bounded instead of confirmed), FYI + Cancel to Telegram. req is
-    root-signed (verify_signed), so its origin_kind is root's record of the asking turn, not the client's word."""
+    """Enable a bounded follow-up at once and send FYI + Cancel to its delivery chat.
+
+    The signed origin_kind comes from root's record of the asking turn.
+    """
     if req.get("origin_kind") == FOLLOWUP:
         raise ValueError("This run was started by a follow-up, and follow-ups can't set more follow-ups "
                          "(no chains). Tell the owner instead, or use `agent-tasks create` if they asked "
                          "for a task (they confirm it in Telegram).")
-    dest, user_id = request_chat(req, "chat_id"), str(req.get("user_id", "")).strip()
-    # Runs without a Confirm, so the FYI, its Cancel button and the results must reach the owner:
-    # only an allowlisted user's private chat, never a chat the host names.
-    if dest not in chats.owner_chats(request_platform(req)) or user_id not in h.ALLOWED_USER_IDS:
-        raise ValueError("Follow-ups can only be set from the owner's private chat with the bot. "
-                         "Use `agent-tasks create` instead (the owner confirms it).")
+    dest = destination_in(req.get("chat_id"), "A follow-up needs an owner chat.", request_platform(req))
+    user_id = str(req.get("user_id", "")).strip()
+    if user_id not in h.ALLOWED_USER_IDS or not chats.owner_in(dest):
+        raise ValueError("Choose a chat that the owner and bot are in. See `agent-tasks chats`.")
     reason = " ".join((req.get("reason") or "").split())
     if not reason:
         raise ValueError("A follow-up needs --reason (what you're checking back on, shown to the owner).")
@@ -1265,13 +1266,13 @@ def require_platform(req):
 def request_origin(req):
     """The asking chat conversation for the activity log ("conv", "chat", "account"), so the host's chat bridge
     can tell that conversation about the owner's Confirm/Cancel (host/lib/chat/chat_decisions.py). Well-formed
-    values only; a routing hint, nothing more. A create --chat asked in one chat (from_chat_id) for another
-    (chat_id): "chat" is the asking one, "to" the target's id and "to_title" its title (metadata only)."""
+    values only. For a --chat request, "chat" comes from from_chat_id, "to" from chat_id, and "to_title"
+    from the target chat's title."""
     out = {}
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
         out["conv"] = req["conv_id"]
     target = request_chat(req, "chat_id")
-    asked_in = from_chat_of(req) if req.get("action") in ("create", CHECKIN) else None
+    asked_in = from_chat_of(req) if req.get("action") in ("create", *BOUNDED_KINDS) else None
     if asked_in and asked_in != target:
         out["chat"] = str(asked_in)
         if target:
@@ -1695,7 +1696,7 @@ def get_active_settings_task(task_id):
 
 
 def from_chat_of(req):
-    """create --chat: the chat the agent was asked in, else None."""
+    """The asking chat for a request targeting another chat, else None."""
     return request_chat(req, "from_chat_id")
 
 
