@@ -156,7 +156,9 @@ commands (a `/here` caption too), host buttons, reactions, approvals and group c
 included (it names its platform but no chat), are dropped the same way (reason `main_channel_only`). A message with
 no chat and no platform is the main channel's. Its chats' state names their platform from the turn's first commit,
 before its reply is sent, so the idle notices (main channel) leave them alone. Delivery and its `chat_gone` report
-use the turn's channel and platform; stopping tells a running turn on its own channel. A channel provides:
+use the turn's channel and platform; stopping tells a running turn on its own channel. The agent's `[Chat: …]` line
+is Telegram's (`chat_titles`: group titles, their cache and lookups) only for a Telegram turn; another platform's
+chat is named by platform and id (`turn_core.chat_line`), never looked up on Telegram. A channel provides:
 
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
   notices, fallback offers and file errors are sent this way.
@@ -330,8 +332,9 @@ The agent's tools get the chat from the turn's environment and pass its platform
    granted by `host_telegram_access` (see [Instance switches](instance-switches.md)). With that off, a platform
    that passes `require_channel` still can't reach any of them.
 3. **Lambda.** `tasks.py` reads every chat id in a request (`chat_id`, `from_chat_id`, `sent_to`, `known`)
-   on the request's `platform`. A request without one is `telegram`: older hosts and the bridge's
-   `chat_gone` reports. A request that names chats on a platform with no adapter is refused, naming the
+   on the request's `platform`. A request without one is `telegram`: older hosts, and the bridge's
+   `chat_gone` reports for a Telegram send (`chat_delivery.report` names the platform only for another
+   channel's). A request that names chats on a platform with no adapter is refused, naming the
    platform, after the signature check and before anything is looked up or sent. The chat list
    (`agent-tasks chats`) gives each chat's `platform`.
 4. **tg-send.** It builds the destination from `RA_PLATFORM` and `RA_CHAT_ID` and sends through

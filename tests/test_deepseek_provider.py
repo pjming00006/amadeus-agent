@@ -269,7 +269,7 @@ exit 3
                 mock.patch.object(named_profiles, "load", return_value=catalog), \
                 mock.patch.object(accounts, "logged_in", return_value=True), \
                 mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
-                mock.patch.object(tb, "with_now", side_effect=lambda text, _: text), \
+                mock.patch.object(tb, "with_now", side_effect=lambda text, *_: text), \
                 mock.patch.object(tb, "instructions", return_value=""), \
                 mock.patch.object(tb.turn_record, "kill_strays"), ThreadPoolExecutor(max_workers=2) as pool:
             def run(profile):

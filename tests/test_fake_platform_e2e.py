@@ -53,7 +53,7 @@ import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
 from chat import chat_bridge  # noqa: E402
-from chat import chat_idle, telegram_api, telegram_notices, turn_core as tb  # noqa: E402
+from chat import chat_idle, chat_titles, telegram_api, telegram_notices, turn_core as tb  # noqa: E402
 
 import fakechat  # noqa: E402
 import turn_replay  # noqa: E402
@@ -739,6 +739,27 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         with mock.patch.object(chat_idle, "minutes", lambda: 1):
             self.bridge.idle_tick(time.time() + 86400)
         self.assertEqual(other.messages, [])
+        self.assert_nothing_reached_telegram()
+
+    def test_another_channels_turn_never_looks_its_chat_up_on_telegram(self):
+        """A bridge with Telegram's group client installed (as telegram_bridge.main does) and a fakechat channel: a
+        fakechat turn in a chat whose id looks like a Telegram group's ("-123") names the chat by platform and id in
+        the prompt, with no Telegram lookup and nothing in Telegram's title cache."""
+        groups = mock.Mock()
+        chat_titles.set_client(groups)
+        self.addCleanup(chat_titles.set_client, None)
+        self.world.add_room("-123", "Ops", {self.owner})
+        self.open_bridge([TelegramStandIn(fakechat.World(self.owner, self.others)), fakechat.Channel(self.world)])
+        self.queue_body(chat_id="-123", platform="fakechat", user_id=self.owner, message_id="m0",
+                        date=int(time.time()), text="hi")
+        self.run_bridge("the fakechat turn in -123")
+        [prompt] = self.agent.prompts
+        self.assertEqual(prompt.split("\n")[1], "[Chat: fakechat chat -123]")
+        self.assertEqual(groups.mock_calls, [])
+        self.assertIsNone(chat_titles.cached_title("-123"))
+        self.assertNotIn("-123", chat_titles.known())
+        [shown] = self.world.in_chat("-123", "host")
+        self.assertIn("Hello from the agent.", shown.text)
         self.assert_nothing_reached_telegram()
 
     def test_drain_tells_a_turn_on_its_own_channel(self):
