@@ -325,7 +325,10 @@ The agent's tools get the chat from the turn's environment and pass its platform
    `channels.<platform>: false`); Telegram keeps its switch and its message. The install file has switches for
    `telegram` and `slack` only and refuses any other name, so another platform is on until it gets one.
    `agentctl install` still removes `agent-tasks` from `PATH` while Telegram is switched off, since only the
-   Telegram bridge runs agent turns today.
+   Telegram bridge runs agent turns today. The check also only gates the host's own clients: the AWS access they
+   need (the shared chat parameter, the chat queue and invoking the wake-bot Lambda) is still Telegram's,
+   granted by `host_telegram_access` (see [Instance switches](instance-switches.md)). With that off, a platform
+   that passes `require_channel` still can't reach any of them.
 3. **Lambda.** `tasks.py` reads every chat id in a request (`chat_id`, `from_chat_id`, `sent_to`, `known`)
    on the request's `platform`. A request without one is `telegram`: older hosts and the bridge's
    `chat_gone` reports. A request that names chats on a platform with no adapter is refused, naming the

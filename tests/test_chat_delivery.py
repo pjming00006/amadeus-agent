@@ -168,7 +168,8 @@ class DeliveryTest(unittest.TestCase):
                         sent = chat_delivery.send(notice_sender(tg), chat, body, OWNER, ("mail", "t1"))
                         self.assertTrue(sent.fell_back)
                     report.assert_called_once_with(("mail", "t1"), str(chat), FakeTelegram.GONE["description"],
-                                                   sent_to=OWNER, notice_only=False, daily_fallback=True)
+                                                   sent_to=OWNER, notice_only=False, daily_fallback=True,
+                                                   platform="telegram")
                 self.assertEqual([s["chat_id"] for s in tg.sent], [chat, OWNER, chat, OWNER])
                 for message in tg.sent[1::2]:
                     self.assertEqual(message["text"].count("↪️ Sent here:"), 1)
@@ -182,9 +183,10 @@ class DeliveryTest(unittest.TestCase):
             sent = chat_delivery.send(notice_sender(tg), -5, "Task", OWNER, ("task", "t1"))
         self.assertTrue(sent.fell_back)
         self.assertEqual(report.call_args_list, [
-            mock.call(("mail", "mail1"), "-5", "check_failed", sent_to=OWNER, notice_only=True, daily_fallback=True),
+            mock.call(("mail", "mail1"), "-5", "check_failed", sent_to=OWNER, notice_only=True, daily_fallback=True,
+                  platform="telegram"),
             mock.call(("task", "t1"), "-5", FakeTelegram.GONE["description"], sent_to=OWNER, notice_only=False,
-                      daily_fallback=True),
+                      daily_fallback=True, platform="telegram"),
         ])
 
 

@@ -26,7 +26,7 @@ import time
 
 import awake_holds  # same directory
 import idle_stop
-from chat import owner_notice
+from chat import DEFAULT_PLATFORM, channel_platform, owner_notice
 from chat import chat_album, chat_decisions, mail_turns
 from chat.bridge_controls import record_queued_here
 from devjobs import job_failures
@@ -261,10 +261,9 @@ class Workers:
                 turn.abort("stopping")
             try:
                 channel = getattr(turn, "channel", None) or self.channel_of(turn.body or {}) or self.notices
-                if channel is self.notices:
-                    chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
-                else:  # another platform's chat id is its own text
-                    chat = (turn.body or {}).get("chat_id", turn.key)
+                chat = (turn.body or {}).get("chat_id", turn.key)  # the queued id, as the platform gave it
+                if channel_platform(channel) == DEFAULT_PLATFORM and str(chat).lstrip("-").isdigit():
+                    chat = int(chat)  # Telegram's chat ids are numbers
                 text = notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
                               "while this was running.", INTERRUPTED[turn.kind])
                 channel.send_text(owner_notice.Origin(chat), text,
