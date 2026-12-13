@@ -87,12 +87,14 @@ class TelegramCalled(AssertionError):
 
 
 TELEGRAM = []  # every Telegram send path the code under test reached (step h), recorded before it raises
+SENT = []      # the same calls with their arguments: (name, args, kwargs)
 NETWORK = []   # every socket call it made (step h), recorded before it raises
 
 
 def telegram_raises(name):
     def run(*args, **kwargs):
         TELEGRAM.append(name)
+        SENT.append((name, args, kwargs))
         raise TelegramCalled(f"{name} was called")
     return run
 
@@ -277,14 +279,31 @@ RESOLVER = ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr",
 INTERNET = (socket.AF_INET, socket.AF_INET6)
 
 
+def refuse_internet(where, family, fileno):
+    """The one check of both socket boundaries: a new internet socket (or the default family, AF_INET) is recorded
+    and refused before the real constructor runs, so no socket is opened; a local one (AF_UNIX) is allowed."""
+    if fileno is None and (family == -1 or family in INTERNET):
+        NETWORK.append(f"{where}({'AF_INET6' if family == socket.AF_INET6 else 'AF_INET'})")
+        raise TelegramCalled("an internet socket was created")
+
+
 def no_internet_sockets(real_init):
-    """socket.socket.__init__ that refuses (and records) a new internet socket; a local one (AF_UNIX) is made."""
+    """socket.socket.__init__ behind refuse_internet."""
     def init(sock, family=-1, type=-1, proto=-1, fileno=None):
-        if fileno is None and (family == -1 or family in INTERNET):  # -1: socket.socket's default, AF_INET
-            NETWORK.append("socket(AF_INET)" if family in (-1, socket.AF_INET) else "socket(AF_INET6)")
-            raise TelegramCalled("an internet socket was created")
+        refuse_internet("socket", family, fileno)
         real_init(sock, family, type, proto, fileno)
     return init
+
+
+def no_internet_raw_sockets(base):
+    """_socket.socket (socket.SocketType), the C type socket.socket is built on, behind refuse_internet. socket.py's
+    own __init__ calls _socket.socket.__init__ on a socket.socket, so this one calls base's explicitly."""
+    class Socket(base):
+        def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
+            refuse_internet("_socket.socket", family, fileno)
+            base.__init__(self, family, type, proto, fileno)
+    Socket.__name__ = Socket.__qualname__ = base.__name__
+    return Socket
 
 
 def guard_transport(stack):
@@ -292,16 +311,31 @@ def guard_transport(stack):
     every call to the system resolver (socket's and _socket's) raises, recorded first: step h asserts the records
     are empty, so a call the code under test catches still fails the check."""
     TELEGRAM.clear()
+    SENT.clear()
     NETWORK.clear()
     for target, name in telegram_send_paths():
         stack.enter_context(mock.patch.object(target, name, telegram_raises(f"{target.__name__}.{name}")))
     stack.enter_context(mock.patch.object(socket.socket, "__init__", no_internet_sockets(socket.socket.__init__)))
+    raw = no_internet_raw_sockets(_socket.socket)
+    stack.enter_context(mock.patch.object(_socket, "socket", raw))
+    stack.enter_context(mock.patch.object(socket, "SocketType", raw))
     for name in SOCKET_CALLS:
         stack.enter_context(mock.patch.object(socket.socket, name, no_network(name)))
     for module in (socket, _socket):
         for name in ("create_connection", *RESOLVER):
             if hasattr(module, name):
                 stack.enter_context(mock.patch.object(module, name, no_network(f"{module.__name__}.{name}")))
+
+
+def open_sockets():
+    """The process's open socket descriptors (Linux /proc)."""
+    fds = pathlib.Path("/proc/self/fd")
+    found = set()
+    for fd in fds.iterdir():
+        with contextlib.suppress(OSError):
+            if os.readlink(fd).startswith("socket:"):
+                found.add(fd.name)
+    return found
 
 
 class OtherChannel(fakechat.Channel):
@@ -520,20 +554,27 @@ class FakePlatformTest(Fixture, unittest.TestCase):
                     lambda: socket.gethostbyname("example.invalid"),
                     lambda: socket.getaddrinfo("example.invalid", 443),
                     lambda: _socket.gethostbyname("example.invalid"),
+                    lambda: _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM),
+                    lambda: _socket.socket(),
+                    lambda: socket.SocketType(socket.AF_INET6, socket.SOCK_STREAM),
                 ]
                 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as local:  # local sockets can be made
                     calls.append(lambda: local.sendto(b"x", "/nonexistent"))
+                    before = open_sockets()
                     for call in calls:
                         try:
                             call()
                         except TelegramCalled:
                             pass
+                    self.assertEqual(open_sockets(), before, "a refused socket was opened anyway")
                 telegram, network = list(TELEGRAM), list(NETWORK)
         resolver.assert_not_called()
         self.assertEqual(telegram, ["telegram_bot.webhook_call", "telegram_bot.telegram_api", "urllib.request.urlopen",
                                     "telegram_cards.reply"])
         self.assertEqual(network, ["socket(AF_INET)", "socket(AF_INET)", "socket(AF_INET6)", "socket.create_connection",
-                                   "socket.gethostbyname", "socket.getaddrinfo", "_socket.gethostbyname", "sendto"])
+                                   "socket.gethostbyname", "socket.getaddrinfo", "_socket.gethostbyname",
+                                   "_socket.socket(AF_INET)", "_socket.socket(AF_INET)", "_socket.socket(AF_INET6)",
+                                   "sendto"])
         TELEGRAM.clear()
         NETWORK.clear()
 
@@ -628,17 +669,19 @@ class CouplingTest(Fixture, unittest.TestCase):
     # a) a user who isn't allowed, and the note that the host is starting: answered on Telegram
 
     def stranger_says_hello(self):
-        """-> the Telegram paths the Lambda reached (it raises at the first), [] if it answered without Telegram."""
+        """-> the Telegram calls the Lambda made, with their arguments (it raises at the first), [] if it answered
+        without Telegram."""
         self.world.add_room(self.world.dm(STRANGER), None, {STRANGER})  # their own chat with the bot
         try:
             self.say("hello", user=STRANGER)
         except TelegramCalled:
             pass
         self.assertEqual(self.chat_bodies(), [])
-        return list(TELEGRAM)
+        return list(SENT)
 
     def hello_while_host_starts(self):
-        """-> the Telegram paths the Lambda reached (it raises at the first), [] if it answered without Telegram."""
+        """-> the Telegram calls the Lambda made, with their arguments (it raises at the first), [] if it answered
+        without Telegram."""
         self.ec2.state = "pending"
         try:
             self.say("hello")
@@ -646,30 +689,43 @@ class CouplingTest(Fixture, unittest.TestCase):
             pass
         [body] = self.chat_bodies()
         self.assertEqual((body["platform"], body["chat_id"], body["text"]), ("fakechat", self.world.dm(), "hello"))
-        return list(TELEGRAM)
+        return list(SENT)
 
     @staticmethod
-    def is_answered_on_telegram(reached):
-        return reached == ["telegram_cards.reply"]
+    def is_answered_on_telegram(sent, chat, title):
+        """One telegram_cards.reply: the notice titled `title` to the bare chat id `chat` (no platform)."""
+        if [name for name, _, _ in sent] != ["telegram_cards.reply"]:
+            return False
+        (card,), kwargs = sent[0][1], sent[0][2]
+        return (not kwargs and isinstance(card, cards.Card) and card.destination == chat
+                and card.text.splitlines()[0] == title)
+
+    def is_refusal(self, sent):
+        return self.is_answered_on_telegram(sent, self.world.dm(STRANGER), "⛔ Not authorized")
+
+    def is_waking_note(self, sent):
+        return self.is_answered_on_telegram(sent, self.world.dm(), "⏳ Host starting")
 
     def test_refusal_today(self):
-        self.assertTrue(self.is_answered_on_telegram(self.stranger_says_hello()), COUPLINGS["refusal"])
+        sent = self.stranger_says_hello()
+        self.assertTrue(self.is_refusal(sent), f"{COUPLINGS['refusal']}: {sent}")
         TELEGRAM.clear()
 
     @coupling("refusal")
     def test_refusal(self):
-        if self.is_answered_on_telegram(self.stranger_says_hello()):
+        if self.is_refusal(self.stranger_says_hello()):
             raise CouplingSymptom(COUPLINGS["refusal"])
         self.assertEqual(TELEGRAM, [])
         self.assertIn("Not authorized", self.world.in_chat(self.world.dm(STRANGER), "lambda")[-1].text)
 
     def test_waking_note_today(self):
-        self.assertTrue(self.is_answered_on_telegram(self.hello_while_host_starts()), COUPLINGS["waking_note"])
+        sent = self.hello_while_host_starts()
+        self.assertTrue(self.is_waking_note(sent), f"{COUPLINGS['waking_note']}: {sent}")
         TELEGRAM.clear()
 
     @coupling("waking_note")
     def test_waking_note(self):
-        if self.is_answered_on_telegram(self.hello_while_host_starts()):
+        if self.is_waking_note(self.hello_while_host_starts()):
             raise CouplingSymptom(COUPLINGS["waking_note"])
         self.assertEqual(TELEGRAM, [])
         self.assertIn("Host starting", self.world.in_chat(self.world.dm(), "lambda")[-1].text)
