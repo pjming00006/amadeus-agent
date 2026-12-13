@@ -1,5 +1,5 @@
-"""Host button taps: one platform-neutral entry for the buttons on the chat bridge's own cards (conversation notices,
-/chats, dev-job and PR sync cards, the /agent card).
+"""Host button taps: one platform-neutral entry for the buttons on the chat bridge's own messages (every agent answer,
+conversation notices, /chats, dev-job and PR sync cards, the /agent card).
 
 A tap is a dict body: {"command": <action>, "chat_id", "user_id", "token", "trace_id", ...}. The Lambda queues it
 for Telegram taps (terraform/modules/wake-bot/src/bridge_taps.py; the queue loop in lib/chat/chat_bridge.py hands
@@ -16,15 +16,19 @@ ACTIONS is the one table. Per action:
   call       (bridge, Tap) -> (fn, *args): what runs
   via        "control" (bridge.control: traced with the action's name), "answer" (bridge.answer: fn's text is sent
              to the chat under `name`) or None (fn itself)
-  barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, idle_new: they change
+  barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, new: they change
              the chat's conversation), "turn" queues it in the chat's turn lane through bridge.queue_setting_turn
-             (idle_summary, fallback: they run an agent turn), None runs it now
+             (new_summary, fallback: they run an agent turn), None runs it now
   thread     run on its own short-lived thread (GitHub calls, dev-job commands)
   owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
   delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
              restart before it ran sees the tap again)
   button     False for fallback: a tap from someone not allowed is no button tap (the loop goes on with it)
-A command not in the table runs as idle_new in tap() (handle() leaves it to the loop).
+  reply      the BUTTON name of its label when the button goes on every agent answer (reply_buttons(): new,
+             new_summary). Such a button carries no state: a tap acts on the chat as it is when the bridge handles
+             it. Adding one: an entry here with reply set, its callback data in the chat adapter
+             (telegram_notices.CALLBACK_DATA) and its verb in the Lambda (bridge_taps.REPLY_VERBS).
+A command not in the table runs as new in tap() (handle() leaves it to the loop).
 
 Refusals: a user not in bridge.allowed, or decide_job from anyone but the owner, is ignored with a
 bridge.<action> refused not_allowed trace. A body without a valid trace id gets a new one.
@@ -34,6 +38,8 @@ import threading
 from dataclasses import dataclass
 from typing import Callable
 
+from chat.notice_format import BUTTON
+from chat.owner_notice import CommandButton
 from devjobs import dev_job_gates, job_failures, pr_sync
 from host_config import log
 from tracing import tracing
@@ -67,10 +73,11 @@ class Action:
     owner_only: bool = False
     delete: str = FIRST
     button: bool = True
+    reply: str | None = None
 
 
-def idle_new(bridge, t):
-    return bridge.tap_idle_new, t.body, t.mid, t.sent
+def new(bridge, t):
+    return bridge.tap_new, t.body, t.mid, t.sent
 
 
 def retry_job(bridge, t):
@@ -86,9 +93,9 @@ def retry_job(bridge, t):
 
 ACTIONS = {
     "stay": Action(lambda b, t: (b.tap_stay, t.body, t.mid, t.sent), barrier=SETTING),
-    "idle_new": Action(idle_new, barrier=SETTING),
-    "idle_summary": Action(idle_new, barrier=TURN),
-    "fallback": Action(idle_new, barrier=TURN, button=False),
+    "new": Action(new, barrier=SETTING, reply="new_conversation"),
+    "new_summary": Action(new, barrier=TURN, reply="new_summary"),  # Controls.run_new_summary, in the chat's lane
+    "fallback": Action(new, barrier=TURN, button=False),
     "go": Action(lambda b, t: (b.switch_to, t.body["chat_id"], t.token), barrier=SETTING),
     "retry_job": Action(retry_job, via="answer", name="retry", thread=True),
     "decide_job": Action(lambda b, t: (job_failures.tap_decision, b.notices, t.body), name="decide", thread=True,
@@ -102,6 +109,11 @@ ACTIONS = {
     "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
 }
 BUTTONS = tuple(action for action, spec in ACTIONS.items() if spec.button)
+
+
+def reply_buttons():
+    """The buttons on the last part of every agent answer, in table order: neutral commands without a token."""
+    return [CommandButton(BUTTON[spec.reply], action, "") for action, spec in ACTIONS.items() if spec.reply]
 
 
 def handle(bridge, body, mid, receipt, sent):
@@ -126,7 +138,7 @@ def handle(bridge, body, mid, receipt, sent):
 def tap(bridge, body, mid, receipt, sent):
     """The button step: refusals, then the action. Returns its control() result where the barrier needs it."""
     action = body.get("command")
-    spec = ACTIONS.get(action) or ACTIONS["idle_new"]
+    spec = ACTIONS.get(action) or ACTIONS["new"]
     if spec.delete == FIRST:
         bridge.delete(receipt)
     trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()

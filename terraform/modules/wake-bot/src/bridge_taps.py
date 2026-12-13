@@ -2,8 +2,8 @@
 
 Five button prefixes, each taken as a neutral cards.Tap (telegram_cards.parse makes it; CALLBACKS in handler.py
 routes it here):
-  chat:...         handle_chat_callback: usage-limit fallback and Wait, reply-switch Stay in Previous, idle New
-                   Conversation / New + Summary, a /chats number, a failed dev job's Retry; chat:capabilities
+  chat:...         handle_chat_callback: New Conversation / New + Summary on every agent answer, usage-limit fallback
+                   and Wait, reply-switch Stay in Previous, a /chats number, a failed dev job's Retry; chat:capabilities
                    (handle_capabilities_callback) and the PR conflicts card's Sync #N / Ignore (handle_sync_callback)
   joblease:...     handle_job_release_callback: Release on a job's lease or dependencies card
   jobdecision:...  handle_job_decision_callback: Continue / Accept / Stop / +N Rounds / Release on a finished job
@@ -12,7 +12,8 @@ routes it here):
 
 Each handler checks who tapped (the allowlist, and the owner where the card is theirs alone), where (the place:
 private chat or group), the action's own pattern and, for chat, joblease and jobdecision, that the button's label
-and the card's first line are the bridge's own (chat_button_ok). The agent holds the bot token, so it could put this
+and the card's first line are the bridge's own (chat_button_ok; the reply buttons, on any agent answer, by their
+label alone). The agent holds the bot token, so it could put this
 data under a look-alike button or card. Then it hands the tap to the bridge on the chat queue (cards.bridge_body),
 waking the host where the tap needs it, records it in the activity log and answers through the cards.py ops only
 (toast, ack, append_result, clear). Refusals answer "Not allowed." or NOT_OWN_CARD, and change nothing.
@@ -32,22 +33,35 @@ from tgfmt import BUTTON
 
 NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
 CARD_OUT_OF_DATE = "Card out of date. Nothing was queued; a new card comes if a PR still conflicts."
-CONVERSATION_NOTICE_VERBS = ("idlenew", "idlesummary")
-CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conversation")
+# The stateless buttons on every agent answer (host lib/chat/bridge_buttons.py reply_buttons(), drawn by
+# telegram_notices.CALLBACK_DATA): verb -> (the bridge command, its BUTTON name, the activity action, the toast).
+REPLY_VERBS = {
+    "new": ("new", "new_conversation", "new_conversation", "🆕 Starting a new conversation…"),
+    "newsum": ("new_summary", "new_summary", "new_with_summary", "⏳ Summarizing the conversation…"),
+}
+REPLY_DATA = re.compile(r"chat:(new|newsum)")
+
+
+def reply_data(command):
+    """The tap data this Lambda takes for a reply button's bridge command ("new", "new_summary"): what a platform's
+    adapter parses that button's tap to (Telegram: the callback data host telegram_notices.CALLBACK_DATA draws)."""
+    return next(f"chat:{verb}" for verb, spec in REPLY_VERBS.items() if spec[0] == command)
+
+
+# The idle notice's own buttons before every answer had the pair (they carried a one-time token): out of date.
+OLD_NOTICE_DATA = re.compile(r"chat:(?:idlenew|idlesummary):[0-9a-f]{1,16}")
+BUTTON_OUT_OF_DATE = "⚠️ Button out of date. Nothing changed."
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "capabilities": re.compile(r"🤖 (?:Agents|Chat profile)"),
     "fallback": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),       # turn_core.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
-    **dict.fromkeys(CONVERSATION_NOTICE_VERBS, CONVERSATION_NOTICE_TITLE),  # chat_idle.card (silent fallback)
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
     "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
-# A notice appended to an agent reply (host lib/chat/chat_idle.py line()).
-CONVERSATION_NOTICE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?|💬 Long conversation · context ~\d+k tokens per call")
-CHAT_DATA = re.compile(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|idlesummary|go):([0-9a-f]{1,16})|"
+CHAT_DATA = re.compile(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|go):([0-9a-f]{1,16})|"
                        r"(retry):([a-z0-9]{6}))")
 ROUTED_FALLBACK_DATA = re.compile(r"(chat:fallback:[a-z0-9_-]{1,32}):([0-9a-f]{8})")
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
@@ -66,17 +80,10 @@ def msg_button(tap):
     return f"number {tap.labels[0]}" if tap.labels else "it"
 
 
-def notice_on_reply(tap):
-    """The tapped card is an agent reply carrying a conversation notice as its last line."""
-    text = tap.text
-    return isinstance(text, str) and bool(CONVERSATION_NOTICE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
-
-
 def chat_button_ok(tap, verb, arg):
     """The tapped chat: button is one the bridge made: its label says what it does (the bridge's BUTTON
     names) and it sits under that card (its first line; a job's Retry under that job's failure message;
-    a PR's Sync under the card that lists it; New Conversation also under an agent reply whose last line is the
-    idle line). With the bot token the agent could put chat: data under a
+    a PR's Sync under the card that lists it). With the bot token the agent could put chat: data under a
     look-alike button or message ("Got it" that queues a sync job and is logged as the owner's choice),
     as for the email and deploy buttons. Not a MAC: the bridge runs as the agent's user, so no key there
     would be secret from it; the agent can still copy a whole card, and then the owner sees what it does."""
@@ -86,8 +93,6 @@ def chat_button_ok(tap, verb, arg):
     first = text.split("\n", 1)[0]
     if verb == "retry":
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
-    elif verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(tap):
-        title_ok = True
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
     if verb == "sync":
@@ -102,25 +107,63 @@ def chat_button_ok(tap, verb, arg):
         else:
             want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
     else:
-        want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
-                "idlesummary": BUTTON["new_summary"],
+        want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"],
                 "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
 
+def handle_reply_callback(tap):
+    """New Conversation (chat:new) / New + Summary (chat:newsum) on every agent answer and the idle card: queue
+    {"command": "new" | "new_summary"} with the chat, user and a new trace id. No state in the button: the bridge acts
+    on whatever conversation is current when it handles the tap. Accepted from an allowed user, in a chat, under the
+    bridge's own label for that verb (BUTTON names): the agent can't make a look-alike do anything else, and a copy
+    only starts a new conversation, as /new would. The answer keeps its text and buttons; the result is a toast."""
+    user_id = tap.actor
+    verb = REPLY_DATA.fullmatch(tap.data)[1]
+    command, label, action, result = REPLY_VERBS[verb]
+    trace_id = activity.new_trace_id()
+
+    def record(outcome, subject="", **why):
+        activity.record("chat", action, outcome, None, h.who(user_id), subject, {"trace_id": trace_id, **why})
+
+    if user_id not in h.ALLOWED_USER_IDS or not tap.place:
+        record("refused", "Not allowed")
+        return cards.ack(tap, "Not allowed.")
+    if not tap.label_is(BUTTON[label]):
+        print(f"chat callback {tap.data} under a label that isn't the bridge's")
+        record("refused", "not the bridge's own button")
+        return cards.ack(tap, NOT_OWN_CARD)
+    if not h.CHAT_QUEUE_URL:
+        record("failed", reason="chat not set up")
+        return cards.ack(tap, "⚠️ Telegram chat isn't set up")
+    try:
+        note = h.queue_for_bridge(dict(cards.bridge_body(tap, command=command), trace_id=trace_id))
+    except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
+        print(f"chat callback {tap.data}: not queued: {e!r}")
+        record("failed", reason=e.__class__.__name__)
+        return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
+    record("started")  # handed to the bridge, which does it on the chat as it is then
+    return cards.ack(tap, result + (f" {note.splitlines()[0]}" if note else ""))
+
+
 def handle_chat_callback(tap):
     """Buttons the bridge puts under its messages:
+    chat:new, chat:newsum  handle_reply_callback (every agent answer)
+    chat:idlenew:..., chat:idlesummary:...  the idle notice's old token buttons: refused as out of date
     chat:fallback:<agent>[:<offer>]  queue a command to continue with the offered agent or destination
     chat:wait              just acknowledge; the user sends the message again later
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
-    chat:idlenew:<token>   (conversation notice) queue {"command": "idle_new"}: start fresh, same agent + account
-    chat:idlesummary:<token> queue {"command": "idle_summary"}: summarize before starting fresh
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
     chat:capabilities      handle_capabilities_callback
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
     The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
     data = tap.data
+    if REPLY_DATA.fullmatch(data):
+        return handle_reply_callback(tap)
+    if OLD_NOTICE_DATA.fullmatch(data) and tap.actor in h.ALLOWED_USER_IDS and tap.place:
+        activity.record("chat", "tap", "refused", actor=h.who(tap.actor), subject="out of date")
+        return cards.ack(tap, BUTTON_OUT_OF_DATE)
     if data == "chat:capabilities":
         return handle_capabilities_callback(tap)
     if data.startswith(("chat:sync:", "chat:syncignore:")):
@@ -137,8 +180,7 @@ def handle_chat_callback(tap):
         print(f"chat callback {data} on a message that isn't the bridge's own card")
         activity.record("chat", "tap", "refused", actor=h.who(user_id), subject="not the bridge's own card")
         return cards.ack(tap, NOT_OWN_CARD)
-    action = {"idlenew": "new_conversation", "idlesummary": "new_with_summary",
-              "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
+    action = {"retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
 
     trace_id = activity.new_trace_id() if m[1] or verb else None
     profile = next((line.removeprefix("Next profile: ") for line in (tap.text or "").splitlines()
@@ -155,8 +197,7 @@ def handle_chat_callback(tap):
         result = "⚠️ Telegram chat isn't set up"
     elif m[1] or verb:
         body = (cards.bridge_body(tap, token=token,
-                                  command={"idlenew": "idle_new", "idlesummary": "idle_summary",
-                                           "retry": "retry_job"}.get(verb, verb)) if verb else
+                                  command={"retry": "retry_job"}.get(verb, verb)) if verb else
                 cards.bridge_body(tap, command="fallback", agent=m[2]))
         body["trace_id"] = trace_id
         if routed:
@@ -169,16 +210,10 @@ def handle_chat_callback(tap):
             return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
         record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(tap)}…",
-                  "idlesummary": "⏳ Summarizing the conversation…",
-                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {profile}…"}.get(
-                      verb, "🆕 Starting a new conversation…")
+                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {profile}…"}[verb]
     else:
         record("done")
         result = "⏳ Waiting: send your message again after the reset"
-    if verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(tap):
-        # Preserve the agent reply's formatting. Remove its buttons and show the result as a toast.
-        cards.toast(tap, result + (f" {note.splitlines()[0]}" if note else ""))
-        return cards.clear(tap)
     cards.toast(tap, result)
     return cards.append_result(tap, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 

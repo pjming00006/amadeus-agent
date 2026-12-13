@@ -3,19 +3,17 @@
 A conversation's every turn re-reads all of its context, and after a long pause the provider's
 prompt cache has expired, so a new topic sent into an old conversation costs the most. When the
 chat's current conversation has had no new owner message for chat_idle_notice_minutes (agent_settings,
-default 30, 0 = off) after the agent's last reply, the bridge shows ONE notice per idle period with a
-"New Conversation" button (chat:idlenew:<token>, same as /new).
+default 30, 0 = off) after the agent's last reply, the bridge shows ONE notice per idle period.
 Size nudges use the same delivery and state immediately after a reply crosses a new threshold.
-Both notices offer "New + Summary" (chat:idlesummary:<token>).
 
-The notice must not ring the owner's phone, and a new message does even when silent (banner, badge). So it
-is attached to the agent's last reply instead: that message (conversations "reply_msg") gets an idle line
-appended ("💤 Idle 35 min · context ~170k · last reply $0.62", line()) and the button, by editMessageText,
-which notifies nobody. Only when that can't be done (no known message, the reply is older than EDIT_MAX,
-the text would get too long, or Telegram refuses the edit) is it a silent new message ("💤 Conversation
-idle" card, due()). The Lambda accepts the button under either (handler.chat_button_ok). Once the notice
-is out of date (a reply, an owner message, /new), the next idle_tick removes the edited reply's button
-(stale_edit; the idle line stays); a tap before that is refused as out of date anyway.
+The notices have no buttons of their own: every agent answer already carries the stateless "New Conversation" and
+"New + Summary" pair on its last part (lib/chat/bridge_buttons.py reply_buttons(); a tap acts on the chat as it is
+when the bridge handles it). The notice must not ring the owner's phone, and a new message does even when silent
+(banner, badge). So it is attached to the agent's last reply instead: that message (conversations "reply_msg") gets
+an idle line appended ("💤 Idle 35 min · context ~170k · last reply $0.62", line()) by editMessageText, which
+notifies nobody; the edit sends the same pair again, so the reply keeps it. Only when that can't be done (no known
+message, the reply is older than EDIT_MAX, the text would get too long, or Telegram refuses the edit) is it a silent
+new message ("💤 Conversation idle" card, due()) with the same pair.
 
 Skipped: no session yet, a turn running or waiting for that chat, or the last turn's context
 under MIN_CONTEXT_TOKENS. The numbers come from the last turn's "metrics" (provider_chat, see
@@ -23,21 +21,18 @@ lib/tracing/tracing.py); unknown ones are left out. State in the chat (survives 
   last_reply (conversation)   epoch of the agent's last reply; a new one starts a new idle period
   ctx (conversation)          {"tokens", "cost"} of the last turn
   reply_msg (chat)            the last reply's last part as sent (lib/chat/conversations.py reply_sent)
-  idle (chat)                 {"at", "conv", "reply"(, "msg")}: the notice shown for that conversation's
-                              last_reply (msg: the reply it was attached to); a tap is current only while
-                              at, conv and reply still match
+  idle (chat)                 {"at", "conv", "reply"}: the notice shown for that conversation's last_reply
   context_nudge (conversation)  last threshold reached by a size notice
   owner_sent (chat)           the owner's latest chat message (ms): no notice is due after it until
-                              the next answered reply, and a tap after it is out of date
+                              the next answered reply
 """
 
 import html
-import secrets
 import time
 
 import host_config
 from chat import owner_notice
-from chat.notice_format import BUTTON as BUTTONS, notice
+from chat.notice_format import notice
 from chat.telegram_format import size
 from tracing import tracing
 
@@ -45,7 +40,6 @@ MIN_CONTEXT_TOKENS = 50_000
 CONTEXT_LINE_TOKENS = 80_000
 NUDGE_STEP_TOKENS = 80_000
 START_GRACE = 90  # s after the bridge starts: a message that woke the host arrives first
-BUTTON = BUTTONS["new_conversation"]
 EDIT_MAX = 48 * 3600  # s: older replies get the silent new message instead of an edit
 TEXT_MAX = 4096  # Telegram's limit for an edited text (UTF-16 units)
 
@@ -166,59 +160,22 @@ def edit_target(chat, info, t):
     return rm["id"], text, bool(rm.get("html"))
 
 
-def mark(chat, t, msg=None, token=None):
-    """Record the notice before publishing its buttons. Old idle notices use their timestamp as the token."""
+def mark(chat, t):
+    """Record the notice for the conversation's last reply: one per idle period."""
     chat["idle"] = {"at": t, "conv": chat.get("conv_id"), "reply": chat.get("last_reply")}
-    if token:
-        chat["idle"]["token"] = token
-    if msg:
-        chat["idle"]["msg"] = msg
-    return str(token or t)
 
 
-def buttons(token):
-    return [(BUTTON, f"chat:idlenew:{token}"), (BUTTONS["new_summary"], f"chat:idlesummary:{token}")]
-
-
-def stale_edit(chat):
-    """The reply an out-of-date notice was attached to (a reply, an owner message or /new since): its
-    message_id, once (dropped from the state), so the bridge removes its button. Else None."""
-    sent = chat.get("idle") or {}
-    if not sent.get("msg"):
-        return None
-    return None if tap_current(chat, sent.get("token", sent.get("at")), False) else sent.pop("msg")
-
-
-def tap_current(chat, token, busy):
-    """A "New conversation" tap still matches the chat: same notice, same conversation, no reply
-    since, no owner message since (even an unanswered one), nothing running or waiting, no /new since."""
-    sent = (chat or {}).get("idle") or {}
-    return bool(sent and token and not busy and str(sent.get("token", sent.get("at"))) == str(token)
-                and sent.get("conv") == chat.get("conv_id") and sent.get("reply") == chat.get("last_reply")
-                and not owner_wrote_since(chat, sent.get("reply"))
-                and (chat.get("new_at") or 0) <= (sent.get("at") or 0) * 1000)
-
-
-def show(notices, state, key, lock, save, chat_id, info, target, token, trace_id, threshold=None):
-    """Edit the reply or send a silent card. Record only delivery metadata."""
+def show(notices, chat_id, info, target, trace_id, threshold=None):
+    """Edit the reply (keeping its button pair) or send a silent card with the pair. Record only delivery metadata."""
     mid, text, how = target
     action = "chat.context_nudge" if threshold is not None else "chat.idle_notice"
     meta = {"tokens": info["tokens"], "threshold": threshold} if threshold is not None else {}
-    keyboard = buttons(token)
+    from chat import bridge_buttons  # not at import: bridge_buttons -> devjobs -> chat_turn -> this module
+
+    keyboard = bridge_buttons.reply_buttons()
     if mid and notices.edit_text(owner_notice.Origin(chat_id), mid, text, html=how, buttons=keyboard):
-        if threshold is not None:  # /new can run while Telegram handles a worker's edit
-            with lock:
-                current = tap_current(state.get(key) or {}, token, False)
-            if not current:
-                notices.edit_buttons(owner_notice.Origin(chat_id), mid)
         tracing.write_action("bridge", action, "ok", None, trace_id, mode="edit", **meta)
         return True
-    if mid:
-        with lock:
-            sent = (state.get(key) or {}).get("idle") or {}
-            if str(sent.get("token", sent.get("at"))) == token and sent.get("msg") == mid:
-                sent.pop("msg")
-                save(state)
     ids = notices.send_text(owner_notice.Origin(chat_id), card(info), buttons=keyboard, silent=True).ids
     ok = ids is None or bool(ids)
     tracing.write_action("bridge", action, "ok" if ok else "error", "edit_failed" if mid else how,
@@ -238,15 +195,11 @@ def nudge(notices, state, key, turn, save, chat_id, conv, trace_id):
             return
         t, info = time.time(), dict(chat["ctx"])
         target = edit_target(chat, info, t)
-        stale = stale_edit(chat)
         previous = chat.get("context_nudge")
-        token = mark(chat, t, target[0], secrets.token_hex(8))
-        turn.nudge_token = token
+        mark(chat, t)
         chat["context_nudge"] = threshold
         save(state)
-    if stale:
-        notices.edit_buttons(owner_notice.Origin(chat_id), stale)
-    if not show(notices, state, key, turn.lock, save, chat_id, info, target, token, trace_id, threshold):
+    if not show(notices, chat_id, info, target, trace_id, threshold):
         with turn.lock:
             conv_state = chat if chat.get("conv_id") == conv else (chat.get("convs") or {}).get(conv)
             if conv_state is not None and conv_state.get("context_nudge") == threshold:
@@ -257,12 +210,11 @@ def nudge(notices, state, key, turn, save, chat_id, conv, trace_id):
                 save(state)
 
 
-SUMMARY_FAILED = {  # Controls.run_idle_summary's reason -> the Reason line of its failure notice
+SUMMARY_FAILED = {  # Controls.run_new_summary's reason -> the Reason line of its failure notice
     "summary_timeout": "the summary timed out",
     "limited": "usage limit reached",
     "provider_error": "provider error",
     "empty_summary": "the summary came back empty",
-    "out_of_date": "out of date, a newer message came first",
     "timeout": "it waited too long behind earlier messages",
     "profile_unavailable": "the profile is unavailable",
     "stopping": "the chat bridge restarted",
@@ -272,5 +224,7 @@ SUMMARY_FAILED = {  # Controls.run_idle_summary's reason -> the Reason line of i
 
 def summary_failed(reason):
     """The notice for a New + Summary tap that didn't start a new conversation."""
+    if reason == "no_session":
+        return notice("❌ Nothing to summarize")
     return notice("❌ No new conversation", ("Reason", SUMMARY_FAILED.get(reason, "the summary failed")),
                   "The chat stays in the current conversation.")

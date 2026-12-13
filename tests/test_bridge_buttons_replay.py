@@ -1,15 +1,17 @@
 """Host button taps on the chat queue: what the chat bridge does with each, from the queue message to every call.
 
-tests/fixtures/bridge_buttons.json holds one case per tap: each button command the Lambda queues (stay, idle_new,
-idle_summary, fallback, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities) and one unknown
-command, from the owner, another allowed user and someone not allowed, with and without a trace id and a token,
+tests/fixtures/bridge_buttons.json holds one case per tap: each button command the Lambda queues (stay, new,
+new_summary, fallback, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities) and one unknown
+command (the idle notice's old idle_new / idle_summary are unknown now: the Lambda no longer queues them), from the owner, another allowed user and someone not allowed, with and without a trace id and a token,
 and once each with a scheduled task's "task" or a "file" in the body. For each it lists, in order, what the bridge
-did at main e144ba1, before the routing moved into one table: queue deletes, the settings barrier (start_setting,
+did at main e144ba1, before the routing moved into one table (the new and new_summary rows replaced idle_new and
+idle_summary, and the handler fake's name changed in fallback's and the unknown command's direct rows, when the
+answer's stateless buttons replaced the idle notice's token buttons): queue deletes, the settings barrier (start_setting,
 queue_setting_turn), control() and answer() calls, threads started (target and arguments), the handlers and dev-job,
 PR sync and trace calls they made, owner activity, and anything queued as a turn. Two entries
 per tap: "dispatch" runs the queue loop (Bridge.dispatch), "direct" the button step alone (Bridge.button), as
 tests and the reply-switch re-run call it. Threads run their target at once; the bridge's own handlers (tap_stay,
-switch_to, tap_idle_new, show_capabilities) and the barrier are fakes that record their call and run the operation.
+switch_to, tap_new, show_capabilities) and the barrier are fakes that record their call and run the operation.
 Both must stay equal: a change meant to alter what a tap does edits its case.
 
 Record: RECORD_BRIDGE_BUTTONS=1 make test T=tests/test_bridge_buttons_replay.py (writes the fixture, then fails).
@@ -31,7 +33,7 @@ from tracing import tracing
 
 FIXTURE = support.ROOT / "tests/fixtures/bridge_buttons.json"
 OWNER, OTHER, STRANGER = "42", "77", "99"
-COMMANDS = ("stay", "idle_new", "idle_summary", "fallback", "go", "retry_job", "decide_job", "release_job",
+COMMANDS = ("stay", "new", "new_summary", "fallback", "go", "retry_job", "decide_job", "release_job",
             "sync_pr", "sync_ignore", "capabilities", "unknown_tap")
 USERS = {"owner": OWNER, "other": OTHER, "stranger": STRANGER}
 TRACE = "t_0123456789abcdef"
@@ -116,9 +118,9 @@ class FakeBridge(chat_bridge.Bridge):
         self.note("switch_to", chat_id, cid, menu, change)
         return "ok", None
 
-    def tap_idle_new(self, body, mid, sent):
-        self.note("tap_idle_new", body, mid, sent)
-        return "refused", "out_of_date"
+    def tap_new(self, body, mid, sent):
+        self.note("tap_new", body, mid, sent)
+        return "refused", "out_of_date"  # as the old fake answered: rows that only renamed it stay otherwise equal
 
     def show_capabilities(self, body):
         self.note("show_capabilities", body)
@@ -247,7 +249,7 @@ class BridgeButtonsReplay(unittest.TestCase):
         seen = {event[0] for entries in json.loads(FIXTURE.read_text()).values()
                 for events in entries.values() for event in events}
         for kind in ("delete", "mark", "activity", "enqueue", "start_setting", "queue_setting_turn", "control", "answer",
-                     "answer_error", "thread", "tap_stay", "switch_to", "tap_idle_new", "show_capabilities",
+                     "answer_error", "thread", "tap_stay", "switch_to", "tap_new", "show_capabilities",
                      "job_failures.retry", "job_failures.tap_decision", "dev_job_gates.request_release",
                      "pr_sync.tap", "pr_sync.ignore", "trace"):
             self.assertIn(kind, seen)

@@ -105,6 +105,7 @@ from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import owner_notice, task_execution, transcript_record, unattended_turn
 from chat.notice_format import BUTTON, continue_button, notice
+from chat import bridge_buttons
 from chat.bridge_controls import COMMANDS, command_name  # noqa: F401
 from chat.chat_quotes import send_turn_reply
 from chat.text_turn import InboundText
@@ -571,7 +572,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 offer_fallback(channel, msg, label, limit, note=fallback_note)
         else:
             display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
-            ids, parts = send_turn_reply(channel, msg, display, inbound)
+            ids, parts = send_turn_reply(channel, msg, display, inbound, buttons=answer_buttons(channel, failed))
         outcome = transcript_record.reply_outcome(trace, limited=limit is not None, delivered=bool(ids))
         conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
         conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts)
@@ -583,6 +584,15 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             record(outcome, transcript_record.delivered_text(parts, display) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
+
+
+def answer_buttons(channel, failed):
+    """The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py) for a chat turn's answer. None
+    on an error reply, and on another platform's channel than the main one: host button taps are the main channel's
+    only (chat_bridge.turn_only), so a tap there would be refused."""
+    if failed or channel_platform(channel) != channel_platform(NOTICES or channel):
+        return None
+    return bridge_buttons.reply_buttons()
 
 
 def other_channel_platform():

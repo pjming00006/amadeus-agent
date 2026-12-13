@@ -221,8 +221,8 @@ class Workers:
     def dispatch_turn(self, body, turn):
         """Dispatch a turn and record the terminal outcome of a queued /here."""
         try:
-            if body.get("command") == "idle_summary":
-                return self.run_idle_summary(body, turn)
+            if body.get("command") == "new_summary":
+                return self.run_new_summary(body, turn)
             turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)
             result = self.tb.handle(turn.channel, self.allowed, self.state, body, turn)
         except Exception as e:  # noqa: BLE001
