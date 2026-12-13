@@ -95,7 +95,7 @@ from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_s
 from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
-from chat import DEFAULT_PLATFORM, gpu_wake
+from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
 import host_config  # same directory
 import job_routes
 from devjobs import job_failures
@@ -168,12 +168,18 @@ def now_text(tz_name=None):
     return chat_files.local_now(tz_name or timezone_name()).strftime("%A %Y-%m-%d %H:%M")
 
 
-NOTICES = None  # the bridge's notice sender (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
+NOTICES = None  # the bridge's main channel (Bridge sets it): side notices of a run_agent outside a bridge turn
+
+
+def turn_channel():
+    """The channel of the turn this worker thread runs (Bridge.dispatch_turn sets Turn.channel: its body's platform's),
+    else the bridge's main one: where run_agent's side notices (gpu_wake's) go."""
+    return getattr(current_turn(), "channel", None) or NOTICES
 
 
 def turn_platform():
-    """The chat platform of the turns this bridge runs (its channel's), for RA_PLATFORM."""
-    return getattr(NOTICES, "platform", None) or DEFAULT_PLATFORM
+    """The chat platform of the turn being run (its channel's), for RA_PLATFORM."""
+    return channel_platform(turn_channel())
 
 
 def agent_features(agent, model=None, *, timeout=10):  # optional provider_features, as a set; model: the conversation's
@@ -188,12 +194,22 @@ def instructions(agent=None):
     return agent_memory.with_memory(agent, text) if agent else text
 
 
-def with_now(text, chat_id=None):
-    """Every message to an agent starts with a fresh "[Now: …]" line, then "[Chat: …]" (lib/chat/chat_titles.py).
+def with_now(text, chat_id=None, platform=DEFAULT_PLATFORM):
+    """Every message to an agent starts with a fresh "[Now: …]" line, then "[Chat: …]" (chat_line).
     RA_INSTRUCTIONS has {NOW} too, but some CLIs apply instructions only when a conversation starts (codex's
     developer_instructions): on a resumed one the agent would see when it began and get "today" wrong."""
     tz_name = timezone_name()
-    return f"[Now: {now_text(tz_name)} {tz_name}]\n" + chat_titles.context_line(chat_id, end="\n") + text
+    return f"[Now: {now_text(tz_name)} {tz_name}]\n" + chat_line(chat_id, platform) + text
+
+
+def chat_line(chat_id, platform=DEFAULT_PLATFORM):
+    """'[Chat: …]\n' for the agent's message, '' with no chat. Group titles, their cache and lookups, and the
+    private/group rule are Telegram's (lib/chat/chat_titles.py): another platform's chat is named by its platform and
+    id only, never looked up or cached as a Telegram chat."""
+    if platform == DEFAULT_PLATFORM:
+        return chat_titles.context_line(chat_id, end="\n")
+    chat = chat_titles.clean(chat_id)
+    return f"[Chat: {platform} chat {chat}]\n" if chat else ""
 
 
 @host_config.turn_settings()
@@ -257,7 +273,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
-    down = gpu_wake.before_turn(RA_ROOT, agent, NOTICES, chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    down = gpu_wake.before_turn(RA_ROOT, agent, turn_channel(), chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
@@ -272,7 +288,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         return start_failure(agent, e, unattended, ordered and not task_kind)
     if turn:
         turn.started(p)
-    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id)
+    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id, turn_platform())
     if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
         return blocked
     out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
@@ -535,8 +551,22 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                               label, limit, fallback_note, trace["trace_id"], inbound=inbound)
 
 
+def other_channel_platform():
+    """The platform of this turn's channel when it isn't the bridge's main one (None otherwise): a chat of another
+    channel names it in its state, so the main channel's idle notices leave it alone (Bridge.mark_platform)."""
+    channel = turn_channel()
+    return channel_platform(channel) if channel is not NOTICES else None
+
+
 def commit_turn(state, key, turn, agent, account, session, what, update):
-    return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, what, update, save_state)
+    platform = other_channel_platform()
+
+    def marked(chat):  # saved with the session it commits, before any reply is sent
+        update(chat)
+        if platform:
+            chat["platform"] = platform
+    return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, what,
+                                     marked if platform else update, save_state)
 
 
 def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):

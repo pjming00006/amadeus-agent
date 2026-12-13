@@ -255,20 +255,22 @@ class ScheduleStoreTest(unittest.TestCase):
         return stored
 
     def test_tasks_without_a_platform_fire_to_the_same_chat(self):
+        """A task without a platform fires as a Telegram one: its queue body (a to-do's card event too) names
+        telegram."""
         private, group, todo, followup = self.store_without_platform()
         self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
         with mock.patch.object(activity, "new_trace_id", lambda: "trace"):
             for task in (private, group, todo, followup):
                 h.handle_scheduled(task)
         self.assertEqual(self.queued, [
-            {"chat_id": 42, "user_id": "42", "text": "Digest", "trace_id": "trace",
+            {"chat_id": 42, "platform": "telegram", "user_id": "42", "text": "Digest", "trace_id": "trace",
              "task": {"id": "t0001", "profile_id": None, "summary": "Daily", "kind": "task"}},
-            {"chat_id": -5405, "user_id": "42", "text": "News", "trace_id": "trace",
+            {"chat_id": -5405, "platform": "telegram", "user_id": "42", "text": "News", "trace_id": "trace",
              "task": {"id": "t0002", "profile_id": None, "chat_title": "Trips", "summary": "Daily", "kind": "task"}},
-            {"group_card_event": "todo_fire", "chat_id": -5405, "user_id": "42", "trace_id": "trace",
+            {"group_card_event": "todo_fire", "chat_id": -5405, "platform": "telegram", "user_id": "42", "trace_id": "trace",
              "todo": {"id": "t0003", "text": "Plants", "summary": "Daily", "chat_title": "Trips",
                       "due": "2026-11-25T04:30:00Z", "recurring": True}},
-            {"chat_id": 42, "user_id": "42", "text": tasks.FOLLOWUP_PREAMBLE + "look", "trace_id": "trace",
+            {"chat_id": 42, "platform": "telegram", "user_id": "42", "text": tasks.FOLLOWUP_PREAMBLE + "look", "trace_id": "trace",
              "task": {"id": "f0004", "profile_id": None, "summary": "Follow-up: x", "kind": "followup"}}])
         self.assertEqual([type(m["chat_id"]) for m in self.queued], [int] * 4)
         self.assertEqual(self.sched.writes, [], "nothing is rewritten")

@@ -87,6 +87,7 @@ import unicodedata
 
 import activity
 import cards
+import chats
 import handler as h
 import owner_decision
 from activity_event import valid_trace_id
@@ -136,17 +137,25 @@ def approval_key():
     return key if len(key) >= 32 else None
 
 
-def owner_chat():
-    """The first allowlisted Telegram user (a private chat's ID is the user's ID)."""
+def owner_id():
+    """The owner: the first allowlisted user id, as opaque text (any platform's), or None."""
     ids = h.allowed_user_ids()
-    return int(ids[0]) if ids else None
+    return ids[0] if ids else None
+
+
+def owner_chat():
+    """The owner's private Telegram chat, as the Telegram adapter names it (a private chat's ID is the user's ID),
+    for the approvals that answer a bare Telegram chat id. None when there is no owner or the owner's id isn't a
+    Telegram id."""
+    destination = chats.parse(owner_id(), chats.DEFAULT_PLATFORM)
+    return destination.chat_id if destination else None
 
 
 def is_owner(user_id):
     """Whether a tap (or a signed command) comes from the owner: approvals are theirs alone, not any allowlisted
-    user's (the owner's decision of 2026-12-02)."""
-    owner = owner_chat()
-    return owner is not None and str(user_id) == str(owner)
+    user's (the owner's decision of 2026-12-02). Ids compare as text, on every platform."""
+    owner = owner_id()
+    return owner is not None and str(user_id) == owner
 
 
 def approval_route(asked):

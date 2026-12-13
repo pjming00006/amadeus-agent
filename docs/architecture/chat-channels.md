@@ -146,8 +146,19 @@ Root-tool approval cards still go through the wake bot (see Wake-bot owner cards
 
 ## Turn channel
 
-An agent turn talks to one `turn_channel.TurnChannel`. `telegram_bridge.main` makes the Telegram one
-(`telegram_notices.TelegramNotices`) at startup, and the worker passes it to every turn. A channel provides:
+An agent turn talks to one `turn_channel.TurnChannel`. The bridge (`chat_bridge.Bridge`) keeps its channels by
+platform; `telegram_bridge.main` gives it one, the Telegram channel (`telegram_notices.TelegramNotices`). The worker
+passes each turn the channel of its queue message's `platform` (none: `telegram`). The first channel is the main
+one, where the bridge's own notices go. A message for a platform with no channel on this host is never answered on
+another platform: it is deleted from the queue with a traced refusal (`bridge.platform`, reason `no_channel`). Another
+channel than the main one only runs turns (chat messages, files whatever their caption says, and scheduled tasks):
+commands (a `/here` caption too), host buttons, reactions, approvals and group cards from it, a group migration
+included (it names its platform but no chat), are dropped the same way (reason `main_channel_only`). A message with
+no chat and no platform is the main channel's. Its chats' state names their platform from the turn's first commit,
+before its reply is sent, so the idle notices (main channel) leave them alone. Delivery and its `chat_gone` report
+use the turn's channel and platform; stopping tells a running turn on its own channel. The agent's `[Chat: …]` line
+is Telegram's (`chat_titles`: group titles, their cache and lookups) only for a Telegram turn; another platform's
+chat is named by platform and id (`turn_core.chat_line`), never looked up on Telegram. A channel provides:
 
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
   notices, fallback offers and file errors are sent this way.
@@ -265,7 +276,7 @@ hands the event to the rules.
 - **Queue fields.** A message keeps `chat_id`, `user_id`, `text`, `message_id` and `date`, with `file`,
   `media_group_id`, `reply_to`, `update_id`, `group_interaction` and `trace_id` when they apply. Reactions keep
   `reaction`, and group events keep `group_card_event`. All of them now also carry `"platform": "telegram"`.
-  The host doesn't read it yet.
+  The host's bridge picks its channel by it ([Turn channel](#turn-channel)).
 - **Another platform's adapter would provide** a check that the request really comes from the platform, done before
   parsing. It would also provide an actor and destination for each event, a group flag, an order number that increases
   within the same second, file references the host can download, and the platform's download limit.
@@ -292,15 +303,17 @@ and the chat lookups are the port `terraform/modules/wake-bot/src/chats.py`.
   by the platform given (default `telegram`). The other port functions use the destination's own platform.
   A platform with no adapter has no chats: `parse` returns `None`, `owner_chats` an empty list, and the
   lookups answer as for a chat nobody can reach.
-- **Still Telegram only.** A task's queue message carries a bare `chat_id`. The signed `agent-tasks`
-  request carries `platform` (next section).
+- **Queue message.** A fired task's or to-do's queue message carries its stored destination's `platform` next to
+  `chat_id` (a task without one: `telegram`), so the host runs it on that platform's channel (a to-do's card only
+  on the main one). The signed
+  `agent-tasks` request carries `platform` too (next section).
 
 ### How the agent's tools learn the platform
 
 The agent's tools get the chat from the turn's environment and pass its platform along with the id.
 
 1. **Turn.** `turn_core._run_agent` sets `RA_PLATFORM` next to `RA_CHAT_ID`: the platform of the
-   bridge's channel (`telegram` for the Telegram bridge, and when no bridge set one). A turn without
+   turn's channel (the one its queue message names; `telegram` when no bridge set one). A turn without
    a chat leaves `RA_PLATFORM` unset. The Slack pilot (`slack_bridge.py`) doesn't run agent turns or tools.
    sudo keeps `RA_PLATFORM` for the root tools with `RA_CHAT_ID`. Nothing root-side reads it yet:
    approval cards (`approval.py`), `agent-dev` and `ra-email` still use a bare Telegram chat id.
@@ -309,10 +322,19 @@ The agent's tools get the chat from the turn's environment and pass its platform
    For `create`, `followup`, `move` and `edit` it is part of what root signs, so a changed platform is a
    bad signature. `known` (the groups the host's bridge has seen) is sent only for `telegram`, because
    that state is Telegram's. `--chat` takes the target's platform from the chat list, refuses a chat on
-   another platform, and marks `current` only when the id and the platform match.
+   another platform, and marks `current` only when the id and the platform match. Before it asks the Lambda it
+   checks that the request's platform is switched on (`instance_switches.require_channel`: off only on an explicit
+   `channels.<platform>: false`); Telegram keeps its switch and its message. The install file has switches for
+   `telegram` and `slack` only and refuses any other name, so another platform is on until it gets one.
+   `agentctl install` still removes `agent-tasks` from `PATH` while Telegram is switched off, since only the
+   Telegram bridge runs agent turns today. The check also only gates the host's own clients: the AWS access they
+   need (the shared chat parameter, the chat queue and invoking the wake-bot Lambda) is still Telegram's,
+   granted by `host_telegram_access` (see [Instance switches](instance-switches.md)). With that off, a platform
+   that passes `require_channel` still can't reach any of them.
 3. **Lambda.** `tasks.py` reads every chat id in a request (`chat_id`, `from_chat_id`, `sent_to`, `known`)
-   on the request's `platform`. A request without one is `telegram`: older hosts and the bridge's
-   `chat_gone` reports. A request that names chats on a platform with no adapter is refused, naming the
+   on the request's `platform`. A request without one is `telegram`: older hosts, and the bridge's
+   `chat_gone` reports for a Telegram send (`chat_delivery.report` names the platform only for another
+   channel's). A request that names chats on a platform with no adapter is refused, naming the
    platform, after the signature check and before anything is looked up or sent. The chat list
    (`agent-tasks chats`) gives each chat's `platform`.
 4. **tg-send.** It builds the destination from `RA_PLATFORM` and `RA_CHAT_ID` and sends through
@@ -344,37 +366,27 @@ owner's tap, the task firing, the unattended turn and its result in the chat. A 
    cards (returning `owner_notice.CardResult` with a `MessageRef` scoped to the platform), edit, typing, message
    references, downloads (`fakechat.Channel`). The bridge also reads `channel.groups` (Telegram's group and
    pin helper; None is accepted).
+5. **Bridge (host).** `telegram_bridge.main` would hand `chat_bridge.Bridge` the new channel after the Telegram one;
+   the bridge runs a message on the channel of its `platform`.
 
-The agent's tools need nothing new: the turn sets `RA_PLATFORM` and `agent-tasks` signs it into its requests.
+The agent's tools need nothing new: the turn sets `RA_PLATFORM` and `agent-tasks` signs it into its requests (a
+platform with no switch is on).
 
-## Couplings left
+The test's steps a to h are the done check (`FakePlatformTest`, and `TextOwnerTest` for an owner whose id isn't a
+number). Neutral code keeps chat and user ids as opaque text; only the Telegram adapter turns them into numbers
+(the owner's private chat in `email_approval.owner_chat`).
 
-What still only works through Telegram (file:line on `main` at c3b6552, and the step it blocks). Each has two tests
-in `tests/test_fake_platform_e2e.py`: `test_<name>_today` asserts the exact symptom it causes now, and `test_<name>`
-asserts what the step should do and is expected to fail with that symptom only (any other failure fails it). Fixing
-one fails the first and makes the second an unexpected success: then move the step into the done check.
-
-- **A fired task's queue body names no platform** (step f, `firing_platform`). `handler.py:601-608`
-  (`handle_scheduled`) queues the task's bare `chat_id`.
-- **The host bridge delivers on its one channel** (step f, `bridge_one_channel`). `chat_bridge.py:68` gives the
-  bridge one channel, and the body's platform isn't read: a body naming fakechat, taken by a bridge on another
-  platform, is answered on that platform. The done check's result reaches fakechat only because its bridge runs
-  fakechat.
-- **The owner must have a numeric id** (step e, `owner`). `email_approval.py:142` (`owner_chat`) is `int()` of the
-  first allowlisted id, and that one list (`ALLOWED_USER_IDS`) is shared by every platform. With text ids
-  (`U-ann`) the message, turn, task and card all work; the owner's Confirm tap raises.
-- **A message from someone not allowed is answered on Telegram** (step a, `refusal`). `inbound_rules.py:47` answers
-  the bare chat id, which the card port reads as a Telegram chat.
-- **The note that the host is starting is answered on Telegram** (step a, `waking_note`). `inbound_rules.py:97`,
-  the same way; the message itself is queued with its platform.
-- **`agent-tasks` stops when Telegram is switched off** (step c, `switch`). `host/bin/agent-tasks:332` calls
-  `policy.require_telegram()` for every platform, before it asks the Lambda.
+## Still Telegram only
 
 Not steps of the test, but Telegram only too:
 
 - The host's notice adapters: `chat.configured_notice_adapter` (`host/lib/chat/__init__.py:11`) knows only Telegram,
   so the bridge and `tg-send` have no other platform to run.
-- `agent-tasks` without `RA_CHAT_ID` falls back to the first `telegram_user_ids` owner (`host/bin/agent-tasks:366`).
+- `agent-tasks` without `RA_CHAT_ID` falls back to the first `telegram_user_ids` owner (`host/bin/agent-tasks:367`).
+- One allowlist (`ALLOWED_USER_IDS`) for every platform; its first id is the owner on all of them.
+- The bridge's state is keyed by the bare chat id, so two platforms' chats with the same id text would share a
+  conversation; only the main channel's chats get idle notices, and a button on a turn's own notice (the context
+  nudge, a fallback offer) only works on the main channel.
 - `cards.Tap.private` (the `private` property in `cards.py`) is Telegram's rule that a private chat's id is the user's id (used by
   email approvals).
 - The wake bot's slash commands and approvals answer a bare chat id (`email_approval.py`, `homeline.py`, `idle.py`,

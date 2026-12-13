@@ -26,7 +26,7 @@ import time
 
 import awake_holds  # same directory
 import idle_stop
-from chat import owner_notice
+from chat import DEFAULT_PLATFORM, channel_platform, owner_notice
 from chat import chat_album, chat_decisions, mail_turns
 from chat.bridge_controls import record_queued_here
 from devjobs import job_failures
@@ -222,10 +222,14 @@ class Workers:
         try:
             if body.get("command") == "idle_summary":
                 return self.run_idle_summary(body, turn)
-            result = self.tb.handle(self.notices, self.allowed, self.state, body, turn)
+            turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)
+            result = self.tb.handle(turn.channel, self.allowed, self.state, body, turn)
         except Exception as e:  # noqa: BLE001
             log(f"error handling message: {e!r}")
             result = "error", "command_failed"
+        finally:  # turn_core.commit_turn marks it when it commits; this covers a chat a turn wrote otherwise
+            if getattr(turn, "channel", None) not in (None, self.notices):
+                self.mark_platform(turn.key, turn.channel.platform)
         if body.get("queued_here") is not True:
             return result
         if result is None:  # provider and fallback outcomes are in the turn events
@@ -256,11 +260,14 @@ class Workers:
             if turn.kind == "chat":
                 turn.abort("stopping")
             try:
-                chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
+                channel = getattr(turn, "channel", None) or self.channel_of(turn.body or {}) or self.notices
+                chat = (turn.body or {}).get("chat_id", turn.key)  # the queued id, as the platform gave it
+                if channel_platform(channel) == DEFAULT_PLATFORM and str(chat).lstrip("-").isdigit():
+                    chat = int(chat)  # Telegram's chat ids are numbers
                 text = notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
                               "while this was running.", INTERRUPTED[turn.kind])
-                self.notices.send_text(owner_notice.Origin(chat), text,
-                                       reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
+                channel.send_text(owner_notice.Origin(chat), text,
+                                  reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
             except Exception as e:  # noqa: BLE001
                 log(f"couldn't send the interrupted notice to chat {turn.key}: {e!r}")
         tracing.write_action("bridge", "bridge.drain", "ok", "interrupted" if left else None, trace_id=tracing.new_trace_id(),

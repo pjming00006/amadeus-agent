@@ -549,7 +549,7 @@ def run_agent_tasks(argv, env, answer=b'{"ok": true}'):
             return {"Payload": io.BytesIO(answer(req) if callable(answer) else answer)}
 
     cfg = {"telegram_user_ids": [OWNER], "function_name": "bot"}
-    with mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+    with mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
             mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
             mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
             mock.patch.object(agent_tasks.turn_record, "current", lambda: None), \

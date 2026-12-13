@@ -89,6 +89,7 @@ import boto3
 
 import activity
 import cards
+import chats
 from activity_event import valid_trace_id
 from commands import HELP
 from owner_decision import same
@@ -599,7 +600,8 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
         state, _ = tasks.task_settings.read(s, task) if kind == "task" else ({}, None)
         preferences = tasks.task_settings.effective(s, task, state) if kind == "task" else {}
         send_to_bridge({
-            "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
+            "chat_id": task["chat_id"], "platform": chats.from_stored(task).platform, "user_id": task.get("user_id"),
+            "text": task["prompt"], "trace_id": trace_id,
             "task": {"id": task["id"], **tasks.task_settings.routing(task, state),
                      **({"chat_title": task["chat_title"]} if task.get("chat_title") else {}),
                      **({"preferences": preferences} if preferences else {}),

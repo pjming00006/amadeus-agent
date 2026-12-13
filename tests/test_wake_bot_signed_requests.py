@@ -376,7 +376,7 @@ class AgentSideTest(unittest.TestCase):
         cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
         with (live_turn(kind) if kind else mock.patch.object(turn, "KINDS", turn.KINDS)), \
                 mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
-                mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+                mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
                 mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
                 mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
                 mock.patch.object(agent_tasks.turn_record, "current",

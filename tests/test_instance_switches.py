@@ -83,6 +83,27 @@ class SwitchPolicyTest(unittest.TestCase):
                     read(*args)
             client.assert_not_called()
             root_aws.assert_not_called()
+        # The check is per platform: Telegram off doesn't stop another platform's clients.
+        for platform in ("slack", "fakechat"):
+            instance_switches.require_channel(platform)
+        with self.assertRaisesRegex(instance_switches.SwitchError, "^Telegram is disabled on this install$"):
+            instance_switches.require_channel("telegram")
+
+    def test_channel_check_reads_the_installed_switches(self):
+        """The per-platform check on a validated install file: each platform's own switch decides; a platform with
+        no switch there (only telegram and slack have one) is on; the file can't name another platform."""
+        self.write(telegram=False, slack=True)
+        for platform in ("slack", "fakechat"):
+            instance_switches.require_channel(platform)
+        with self.assertRaisesRegex(instance_switches.SwitchError, "^Telegram is disabled on this install$"):
+            instance_switches.require_channel("telegram")
+        self.write(telegram=True, slack=False)
+        instance_switches.require_channel("telegram")
+        with self.assertRaisesRegex(instance_switches.SwitchError, "^Slack is disabled on this install$"):
+            instance_switches.require_channel("slack")
+        self.write(telegram=True, fakechat=False)
+        with self.assertRaisesRegex(instance_switches.SwitchError, "Unknown switch 'channels.fakechat'"):
+            instance_switches.require_channel("fakechat")
 
     def test_memory_policy_controls_full_and_lean_prompts(self):
         for enabled, backup in ((True, True), (True, False), (False, False)):

@@ -282,10 +282,11 @@ def aws_client(service):
     return boto3.client(service, region_name=os.environ.get("AWS_REGION") or None)
 
 
-def chat_config(ssm=None):
+def chat_config(ssm=None, platform="telegram"):
     """The /<name>/chat config (wake-bot Terraform) as a dict. Raises what boto3 raises (e.g.
-    ParameterNotFound when the wake bot isn't deployed)."""
-    instance_policy().require_telegram()
+    ParameterNotFound when the wake bot isn't deployed). platform: the chat platform the caller works for, whose
+    switch must be on (agent-tasks: the request's)."""
+    instance_policy().require_channel(platform)
     ssm = ssm or aws_client("ssm")
     return json.loads(ssm.get_parameter(Name=f"/{ra_name()}/chat")["Parameter"]["Value"])
 

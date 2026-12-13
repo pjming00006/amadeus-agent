@@ -266,11 +266,24 @@ def load_channels():
     return channels(_load_config())
 
 
+CHANNEL_LABELS = {"telegram": "Telegram", "slack": "Slack"}  # a platform's name in the refusal
+
+
+def require_channel(platform):
+    """Block host-side clients of a chat platform on that platform's explicit opt-out (channels.<platform>: false).
+    The legacy Telegram flag only stops the bridge."""
+    if not channel_clients_enabled(platform):
+        label = CHANNEL_LABELS.get(platform) or str(platform)[:40]
+        raise SwitchError(f"{label} is disabled on this install")
+
+
+def channel_clients_enabled(platform):
+    return (load() or {}).get("channels", {}).get(platform) is not False
+
+
 def require_telegram():
-    """Block host-side clients on explicit opt-out. The legacy flag only stops the bridge."""
-    if not telegram_clients_enabled():
-        raise SwitchError("Telegram is disabled on this install")
+    require_channel("telegram")
 
 
 def telegram_clients_enabled():
-    return (load() or {}).get("channels", {}).get("telegram") is not False
+    return channel_clients_enabled("telegram")
