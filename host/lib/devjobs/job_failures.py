@@ -349,7 +349,7 @@ def untrusted(text):
                      for line in str(text).splitlines()) or "-"
 
 
-def prompt(job, resumed=False, tag=None):
+def prompt(job, resumed=False, tag=None, *, include_log=True):
     """The agent's prompt (lib/prompts/job-failure.md filled in from the job record). Title, error, task and log tail go
     into an untrusted-data block with a fresh random tag (like ra-calendar's): they hold the dev and review
     agents' output, which can quote PR comments or CI output."""
@@ -361,7 +361,8 @@ def prompt(job, resumed=False, tag=None):
               "PROFILE": dev_job_cards.profile_label(job),
               "CREATED": job.get("created") or "-", "FINISHED": job.get("finished") or "-",
               "ERROR": untrusted(str(job.get("error") or "-")[:ERROR_CHARS]),
-              "TASK": untrusted(str(job.get("task") or "")[:TASK_CHARS]), "LOG": untrusted(tail(job)),
+              "TASK": untrusted(str(job.get("task") or "")[:TASK_CHARS]),
+              "LOG": untrusted(tail(job)) if include_log else "[omitted]",
               "TAG": tag}
     # One pass over the template: a value with "{TAG}" (or any placeholder) in it stays as it is.
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), PROMPT.read_text())
@@ -429,18 +430,23 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
     chat, owner = msg["chat_id"], msg.get("user_id")
     run = Run(job, owner, msg.get("delivery_fallback"), chat, decide=True)
     prompt_text = decision_prompt(job)
+    outcome = "refused"
     try:
         candidates = route_dispatch.plan("decision", tb.default_agent())
         result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
     except job_routes.RouteError:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=task["id"])
         result = None
+        outcome = "error"
     selected, session, reply, recommendation = None, None, "", None
     if result:
         selected, (session, raw_reply, limit), trace = result
         # The provider may already have used tools. Only replay-safe refusals advance the route.
         if trace.get("outcome") == "ok" and limit is None and session and raw_reply and not tb.no_update(raw_reply):
             reply, recommendation = card_reply(raw_reply, job["decision"]["kind"])
+        outcome = "refused" if limit is not None else trace.get("outcome") or "refused"
+        if outcome == "ok" and not reply:
+            outcome = "no_update" if tb.no_update(raw_reply) else "error"
     delivery = dict(fallback=run.delivery_fallback, trace_id=trace["trace_id"], group_title=run.group_title,
                     report_what=(KIND, job["id"]))
     if msg.get("decision_backup"):
@@ -459,10 +465,15 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
         agent, account = selected.agent, selected.destination.account
         sent = unattended_turn.send(tb, notices, chat, label, None, agent, reply, account,
                                     decision_buttons(job, recommendation), owner, run.what, **delivery)
-        unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
+        conv_id = unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
+        unattended_turn.record_result(notices, chat, "decision", trace, prompt_text, agent=agent,
+                                      profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
     else:
         sent = chat_delivery.send(notices, chat, plain_decision_card(job, label), owner, run.what,
                                   buttons=decision_buttons(job), **delivery)
+        unattended_turn.record_result(notices, chat, "decision", trace, prompt_text, outcome=outcome,
+                                      agent=selected.agent if selected else None,
+                                      profile_id=selected.candidate.id if selected and selected.candidate else None)
     tracing.write_action("bridge", "bridge.job_decision_card", "ok" if sent.ids else "error",
                          None if sent.ids else "delivery_failed", trace["trace_id"],
                          fallback=not bool(reply), rerouted=sent.fell_back)
@@ -548,19 +559,27 @@ def resume(tb, notices, msg, job, origin, label, trace, state, lock, run):
     text = prompt(job, resumed=True)
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=KIND, conv_id=cid, model=model, **options)
+
+    def record(outcome=None, sent=None, conv_id=cid):
+        unattended_turn.record_result(notices, chat_id, KIND, trace, prompt(job, resumed=True, include_log=False),
+                                      agent=agent, profile_id=profile_id, conv_id=conv_id,
+                                      sent=sent, reply=reply, outcome=outcome)
+
     if limit is not None or trace.get("outcome") == "error" or not new_session:
+        record(trace.get("outcome") if trace.get("outcome") in ("aborted", "refused") else "error")
         log(f"job {job['id']}: couldn't resume conversation {cid} ({'usage limit' if limit else 'error'}); "
             "investigating in a fresh one")
         return False
     if tb.no_update(reply):
+        record("no_update")
         log(f"job {job['id']}: {tb.NO_UPDATE}, nothing sent")
         return True
     sent = unattended_turn.send(tb, notices, chat_id, label, None, agent, reply, account, run.buttons,
                                 msg.get("user_id"), run.what, fallback=run.delivery_fallback,
                                 trace_id=trace["trace_id"], group_title=run.group_title, report_what=(KIND, job["id"]))
-    unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, dict(task(job), run_profile_id=profile_id),
-                                 agent, account, new_session, text,
-                                 reply)
+    parked = unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, dict(task(job), run_profile_id=profile_id),
+                                         agent, account, new_session, text, reply)
+    record(sent=sent, conv_id=parked or cid)
     return True
 
 
@@ -594,11 +613,13 @@ def run(tb, notices, agents, msg, state=None, lock=None, *, allowed=()):
         candidates = route_dispatch.saved(job, KIND, tb.default_agent())
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
-        return r.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
+        result = r.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
+        unattended_turn.record_result(notices, chat_id, KIND, trace, prompt(job, include_log=False), outcome="error")
+        return result
     log(f"investigating failed job {job_id} on {candidates[0].label()} "
         "in a fresh conversation")
     unattended_turn.run(tb, notices, agents, msg, r, label, prompt(job), trace, t, KIND,
-                        state, lock, buttons=r.buttons, candidates=candidates)
+                        state, lock, buttons=r.buttons, candidates=candidates, transcript_prompt=prompt(job, include_log=False))
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------
