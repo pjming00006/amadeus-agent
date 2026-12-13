@@ -11,9 +11,11 @@ One process holds both sides (the Lambda's src/ and the host's lib/ have no modu
   (support._sign), and its lambda:Invoke goes to handler.handler,
 - the activity bucket (S3 from test_tools_platform_replay), as the replay tests fake it.
 
-test_message_to_result's steps (a-h) are the plan's done check. Each test_coupling_* is a step that can only pass
-through Telegram code today: expectedFailure, its reason in COUPLINGS (also listed in docs/architecture/
-chat-channels.md, "Couplings left"). When one starts passing, unittest reports an unexpected success: move it out.
+test_message_to_result's steps (a-h) are the plan's done check. Each coupling in COUPLINGS (also listed in
+docs/architecture/chat-channels.md, "Couplings left") is a step that can only pass through Telegram code today, and has
+two tests: test_<name>_today, an ordinary test that runs the step's prerequisites and asserts the exact symptom the
+coupling causes now, and test_<name>, an expectedFailure that asserts what the step should do. Fixing a coupling makes
+the first fail (the symptom is gone) and the second an unexpected success: move the step into the done check then.
 """
 
 import contextlib
@@ -29,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -50,23 +53,27 @@ import telegram_bot  # noqa: E402
 import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
-from chat import chat_album, chat_bridge, chat_files, chat_idle, settings_barrier  # noqa: E402
+from chat import chat_bridge  # noqa: E402
 from chat import telegram_api, telegram_notices, turn_core as tb  # noqa: E402
 
 import fakechat  # noqa: E402
+import turn_replay  # noqa: E402
 from test_tools_platform_replay import S3, agent_tasks  # noqa: E402
 
 OWNER, OTHER, STRANGER = "7001", "7002", "7999"  # digits: the owner check still int()s the id (COUPLINGS["owner"])
 WAIT = 20
 
-# file:line of what each expected failure waits on, and the step it blocks.
+# file:line (on main c3b6552) of what each coupling waits on, and the step it blocks.
 COUPLINGS = {
-    "firing_platform": "f) the firing names no platform: handler.py:602 queues a task's bare chat_id, and the host "
-                       "bridge has one channel (chat_bridge.py:68), so a fired task goes to whichever platform the "
-                       "bridge runs, not its own",
+    "firing_platform": "f) a fired task's queue body names no platform: handler.py:601-608 queues the task's bare "
+                       "chat_id, so the host can't tell which platform the task belongs to",
+    "bridge_one_channel": "f) the host bridge has one channel (chat_bridge.py:68): a fired task is delivered on "
+                          "whichever platform the bridge runs, whatever platform its body names",
     "owner": "e) only a numeric owner id can confirm: email_approval.py:142 owner_chat() is int(ALLOWED_USER_IDS[0])",
-    "refusal": "a) a message from a user who isn't allowed is answered on Telegram: inbound_rules.py:47 (and the "
-               "waking note at :97) answers the bare chat id, which cards.py reads as a Telegram chat",
+    "refusal": "a) a message from a user who isn't allowed is answered on Telegram: inbound_rules.py:47 answers the "
+               "bare chat id, which cards.py reads as a Telegram chat",
+    "waking_note": "a) the waking note (host not running yet) is answered on Telegram: inbound_rules.py:97 answers "
+                   "the bare chat id, which cards.py reads as a Telegram chat",
     "switch": "c) agent-tasks refuses every platform when Telegram is switched off: host/bin/agent-tasks:332 "
               "policy.require_telegram()",
 }
@@ -76,7 +83,8 @@ class TelegramCalled(AssertionError):
     pass
 
 
-TELEGRAM = []  # every Telegram send path the code under test reached (step h)
+TELEGRAM = []  # every Telegram send path the code under test reached (step h), recorded before it raises
+NETWORK = []   # every socket call it made (step h), recorded before it raises
 
 
 def telegram_raises(name):
@@ -86,8 +94,11 @@ def telegram_raises(name):
     return run
 
 
-def no_network(*args, **kwargs):
-    raise TelegramCalled("a socket was opened")
+def no_network(name):
+    def run(*args, **kwargs):
+        NETWORK.append(name)
+        raise TelegramCalled(f"socket {name} was called")
+    return run
 
 
 class Clock:
@@ -165,8 +176,13 @@ class Queue:
 
 
 class EC2:
+    """The host's state as the Lambda sees it (running, unless a test says otherwise)."""
+
+    def __init__(self):
+        self.state = "running"
+
     def describe_instances(self, InstanceIds):
-        return {"Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]}
+        return {"Reservations": [{"Instances": [{"State": {"Name": self.state}}]}]}
 
 
 class Lambda:
@@ -226,7 +242,7 @@ class Agent:
         return "Hello from the agent."
 
     def agent_tasks(self, env, *argv):
-        cfg = {"telegram_user_ids": [OWNER], "function_name": "wake-bot"}
+        cfg = {"telegram_user_ids": [self.world.owner], "function_name": "wake-bot"}
         out = io.StringIO()
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(agent_tasks.host_config, "chat_config", lambda *a: cfg), \
@@ -241,8 +257,10 @@ class Agent:
 
 
 def telegram_send_paths():
-    """(target, attribute) of every Telegram send path, on both sides."""
-    paths = [(telegram_bot, "telegram_api"), (telegram_api.urllib.request, "urlopen"), (urllib.request, "urlopen")]
+    """(target, attribute) of every Telegram send path, on both sides: the Bot API calls, the webhook response
+    that carries one (telegram_bot.webhook_call), urlopen, and every function of the Telegram adapters."""
+    paths = [(telegram_bot, "telegram_api"), (telegram_bot, "webhook_call"), (urllib.request, "urlopen")]
+    assert telegram_api.urllib.request is urllib.request and telegram_bot.urllib.request is urllib.request
     for module in (telegram_cards, telegram_chats):
         paths += [(module, name) for name, f in vars(module).items()
                   if inspect.isfunction(f) and f.__module__ == module.__name__]
@@ -251,52 +269,70 @@ def telegram_send_paths():
     return paths
 
 
-class FakePlatformTest(unittest.TestCase):
-    maxDiff = None
+SOCKET_CALLS = ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg", "sendfile")
+
+
+def guard_transport(stack):
+    """Every Telegram send path and every socket call raises for the life of stack, recorded first: step h asserts
+    the records are empty, so a call the code under test catches still fails the check."""
+    TELEGRAM.clear()
+    NETWORK.clear()
+    for target, name in telegram_send_paths():
+        stack.enter_context(mock.patch.object(target, name, telegram_raises(f"{target.__name__}.{name}")))
+    for name in SOCKET_CALLS:
+        stack.enter_context(mock.patch.object(socket.socket, name, no_network(name)))
+    for name in ("create_connection", "getaddrinfo"):
+        stack.enter_context(mock.patch.object(socket, name, no_network(name)))
+
+
+class OtherChannel(fakechat.Channel):
+    """A second made-up platform for the host bridge (its own World): where a turn goes when the bridge runs on it."""
+
+    platform, label = "otherchat", "Otherchat"
+
+
+class Fixture:
+    """The Lambda and the host bridge in one process, on fakechat, with the agent scripted (see the module's doc)."""
+
+    owner, others = OWNER, (OTHER,)
 
     def setUp(self):
-        TELEGRAM.clear()
         self.clock = Clock()
-        self.world = fakechat.World(OWNER, (OTHER,), clock=lambda: self.clock.now().timestamp())
+        self.world = fakechat.World(self.owner, self.others, clock=lambda: self.clock.now().timestamp())
         self.webhook = fakechat.Webhook(self.world)
-        self.store, self.queue, self.agent = Store(self.clock), Queue(), Agent(self.world)
-        stack = contextlib.ExitStack()
+        self.store, self.queue, self.agent, self.ec2 = Store(self.clock), Queue(), Agent(self.world), EC2()
+        stack = self.stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.home = stack.enter_context(tempfile.TemporaryDirectory())
 
         def swap(target, **values):
             stack.enter_context(mock.patch.multiple(target, **values))
 
-        for target, name in telegram_send_paths():
-            stack.enter_context(mock.patch.object(target, name, telegram_raises(f"{target.__name__}.{name}")))
-        swap(socket.socket, connect=no_network, connect_ex=no_network)
-        swap(socket, create_connection=no_network)
+        guard_transport(stack)
         # The Lambda.
         self.world.install(stack)
-        stack.enter_context(mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{OWNER},{OTHER}"}))
-        swap(h, ALLOWED_USER_IDS={OWNER, OTHER}, CHAT_QUEUE_URL="q", sqs=self.queue, ec2=EC2())
+        allowed = {self.owner, *self.others}
+        stack.enter_context(mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": ",".join([self.owner, *self.others])}))
+        swap(h, ALLOWED_USER_IDS=allowed, CHAT_QUEUE_URL="q", sqs=self.queue, ec2=self.ec2)
         swap(schedule_store, _adapter=lambda: self.store)
         swap(eventbridge_schedules, migrate_one_time=lambda *a, **k: None)
         swap(tasks, TZ_NAME="UTC", now_utc=self.clock.now, now_local=self.clock.now)
         swap(tasks.email_approval, approval_key=lambda: support.SIGN_KEY)
         swap(tasks.activity, BUCKET="test", s3=mock.Mock(return_value=S3()))
-        # The host: turn_replay.offline's settings, and the agent behind the real _run_agent.
-        swap(tb, STATE_FILE=pathlib.Path(self.home) / "chats.json", chat_agents=lambda: ["claude"],
-             default_agent=lambda: "claude", timezone_name=lambda: "UTC",
-             agent_features=lambda agent, model=None, **_: set(), instructions=lambda *a, **k: "")
-        swap(tb.job_routes, load=lambda: {"rules": {}}, problem=lambda *args, **kwargs: None)
-        swap(tb.host_config, chat_fallback=lambda *args: [])
+        # The host: turn_replay.offline's settings with the real turn_core._run_agent, and the agent behind
+        # accounts.start_chat (the guard above already blocks the Bot API's urlopen).
+        self.log = io.StringIO()  # the bridge's log lines: shown when a wait times out
+        stack.enter_context(turn_replay.offline(self.home, None, None, log=self.log))
+        swap(tb, instructions=lambda *a, **k: "")
         swap(tb.gpu_wake, before_turn=lambda *a, **k: None)
         swap(tb.accounts, saved_gateway_work=lambda *a, **k: False, start_chat=self.agent.start)
-        swap(chat_files, FILES_DIR=pathlib.Path(self.home) / "files")
-        swap(chat_idle, minutes=lambda cfg=None: 30, nudge_tokens=lambda cfg=None: 120_000)
-        swap(chat_album, ALBUM_WAIT=0.05)
-        swap(settings_barrier.Change, threaded=settings_barrier.Change.run)
-        self.log = io.StringIO()  # the bridge's log lines: shown when a wait times out
-        stack.enter_context(contextlib.redirect_stdout(self.log))
-        self.channel = fakechat.Channel(self.world)
         stack.enter_context(mock.patch.object(tb, "NOTICES", tb.NOTICES))  # Bridge sets it
-        self.bridge = chat_bridge.Bridge(self.channel, self.queue, "q", {OWNER, OTHER}, {}, owner=OWNER)
+        self.open_bridge(fakechat.Channel(self.world))
+
+    def open_bridge(self, channel):
+        """The host's bridge on channel (a turn_channel.TurnChannel), started."""
+        self.channel = channel
+        self.bridge = chat_bridge.Bridge(channel, self.queue, "q", {self.owner, *self.others}, {}, owner=self.owner)
         self.bridge.start()
 
     # Driving it.
@@ -325,14 +361,15 @@ class FakePlatformTest(unittest.TestCase):
         """What the Lambda queued for the bridge, its activity events left out."""
         return [b for b in self.queue.bodies if "activity_event" not in b]
 
-    def say(self, text, user=OWNER, chat=None):
-        """The user writes in the chat; the Lambda takes the platform's event (fakechat.Webhook)."""
+    def say(self, text, user=None, chat=None):
+        """The user (the owner by default) writes in the chat; the Lambda takes the platform's event."""
+        user = user or self.owner
         chat = chat or self.world.dm(user)
         sent = self.world.show(chat, user, "text", text)
         return self.webhook.handle({"user": user, "chat": chat, "text": text, "id": sent.id, "date": sent.at})
 
-    def tap(self, message, label, user=OWNER):
-        return self.webhook.handle({"tap": self.world.tap(message, label, user)})
+    def tap(self, message, label, user=None):
+        return self.webhook.handle({"tap": self.world.tap(message, label, user or self.owner)})
 
     def fire(self, task_id):
         """EventBridge Scheduler's invocation at the task's time."""
@@ -357,7 +394,20 @@ class FakePlatformTest(unittest.TestCase):
         self.assertEqual(len(self.cards_shown()), before[2] + 1)
         return body, self.agent.requests[-1], self.cards_shown()[-1]
 
-    # The done check.
+    def confirmed_task(self):
+        """A task created in the chat and confirmed by the owner. -> its id."""
+        _, _, card = self.ask_for_reminder()
+        task_id = self.agent.tool_out[-1]["id"]
+        self.tap(card.id, tasks.BUTTON["confirm"])
+        self.assertTrue(self.store.get(task_id).enabled)
+        return task_id
+
+    def assert_nothing_reached_telegram(self):
+        self.assertEqual((TELEGRAM, NETWORK, self.world.unsupported), ([], [], []))
+
+
+class FakePlatformTest(Fixture, unittest.TestCase):
+    maxDiff = None
 
     def test_message_to_result(self):
         dm = self.world.dm()
@@ -402,6 +452,7 @@ class FakePlatformTest(unittest.TestCase):
         self.assertEqual(card.results, [f"✅ Confirmed: /cancel {task_id} stops it"])
 
         # f) it fires: handler.handle_scheduled -> the queue -> the bridge's unattended turn -> the fake chat
+        # (the bridge here runs on fakechat only; COUPLINGS "firing_platform" and "bridge_one_channel" are the rest)
         self.fire(task_id)
         fired = self.chat_bodies()[-1]
         self.assertEqual((fired["chat_id"], fired["task"]["id"]), (dm, task_id))
@@ -421,45 +472,210 @@ class FakePlatformTest(unittest.TestCase):
         self.assertNotIn(task2, self.store.items)
         self.assertEqual((card2.buttons_removed, card2.results), (True, ["🗑 Cancelled"]))
 
-        # h) nothing reached a Telegram send path or the network, and the fake was asked for nothing it lacks
-        self.assertEqual(TELEGRAM, [])
-        self.assertEqual(self.world.unsupported, [])
+        # h) nothing reached a Telegram send path or a socket, even caught, and the fake was asked for nothing it lacks
+        self.assert_nothing_reached_telegram()
 
-    # Couplings left: each is a step that can only pass through Telegram code today.
-
-    @unittest.expectedFailure
-    def test_coupling_firing_names_its_platform(self):
-        _, _, card = self.ask_for_reminder()
-        self.tap(card.id, tasks.BUTTON["confirm"])
-        self.fire(self.agent.tool_out[0]["id"])
-        self.assertEqual(self.chat_bodies()[-1]["task"]["id"], self.agent.tool_out[0]["id"])
-        self.assertEqual(self.chat_bodies()[-1].get("platform"), "fakechat", COUPLINGS["firing_platform"])
-
-    @unittest.expectedFailure
-    def test_coupling_owner_with_a_platform_id(self):
-        _, _, card = self.ask_for_reminder()
-        with mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "U-ann"}):
+    def test_the_guard_records_calls_the_code_catches(self):
+        """Step h's records: a Telegram path or socket call that production code catches is still recorded."""
+        for call in (lambda: telegram_bot.webhook_call("sendMessage", chat_id=1, text="x"),
+                     lambda: telegram_bot.telegram_api("sendMessage", chat_id=1, text="x"),
+                     lambda: urllib.request.urlopen("https://example.invalid/"),
+                     lambda: telegram_cards.reply(cards.Card(1, "x"))):
             try:
-                self.tap(card.id, tasks.BUTTON["confirm"], "U-ann")
-            except ValueError as e:
-                self.fail(f"{COUPLINGS['owner']}: {e}")
-        self.assertTrue(self.store.get(self.agent.tool_out[0]["id"]).enabled, COUPLINGS["owner"])
+                call()
+            except TelegramCalled:
+                pass
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            for call in (lambda: udp.sendto(b"x", ("192.0.2.1", 9)), lambda: udp.connect(("192.0.2.1", 9)),
+                         lambda: socket.create_connection(("192.0.2.1", 9))):
+                try:
+                    call()
+                except TelegramCalled:
+                    pass
+        self.assertEqual(TELEGRAM, ["telegram_bot.webhook_call", "telegram_bot.telegram_api", "urllib.request.urlopen",
+                                    "telegram_cards.reply"])
+        self.assertEqual(NETWORK, ["sendto", "connect", "create_connection"])
+        TELEGRAM.clear()
+        NETWORK.clear()
+
+
+class CouplingTest(Fixture, unittest.TestCase):
+    """Couplings left: for each, the symptom today (an ordinary test) and the step it blocks (an expected failure)."""
+
+    maxDiff = None
+
+    # f) the fired task's queue body
+
+    def fired_body(self):
+        task_id = self.confirmed_task()
+        self.fire(task_id)
+        fired = self.chat_bodies()[-1]
+        self.assertEqual((fired["task"]["id"], fired["chat_id"]), (task_id, self.world.dm()))
+        return fired
+
+    def test_firing_platform_today(self):
+        self.assertNotIn("platform", self.fired_body(), COUPLINGS["firing_platform"])
 
     @unittest.expectedFailure
-    def test_coupling_refusal_answered_on_telegram(self):
+    def test_firing_platform(self):
+        self.assertEqual(self.fired_body().get("platform"), "fakechat", COUPLINGS["firing_platform"])
+
+    # f) the host delivers a fired task on its own channel, whatever platform its body names
+
+    def deliver_on_otherchat(self):
+        """A task's firing, with its body naming fakechat (as handler.py would once it does), taken by a bridge that
+        runs on otherchat. -> (what fakechat shows, what otherchat shows), from the host."""
+        task_id = self.confirmed_task()
+        self.fire(task_id)
+        [waiting] = [m for m in self.queue.waiting if "activity_event" not in json.loads(m["Body"])]
+        body = json.loads(waiting["Body"])
+        self.assertEqual(body["task"]["id"], task_id)
+        waiting["Body"] = json.dumps(dict(body, platform="fakechat"))
+        other = fakechat.World(self.owner, self.others)
+        self.open_bridge(OtherChannel(other))
+        before = len(self.world.in_chat(self.world.dm(), "host"))
+        self.run_bridge("the task's turn on the otherchat bridge")
+        self.assertEqual(self.agent.envs[-1]["RA_TASK_KIND"], "task")
+        return self.world.in_chat(self.world.dm(), "host")[before:], other.in_chat(other.dm(), "host")
+
+    def test_bridge_one_channel_today(self):
+        on_fakechat, on_otherchat = self.deliver_on_otherchat()
+        self.assertEqual(on_fakechat, [], COUPLINGS["bridge_one_channel"])
+        self.assertIn("The build is green.", on_otherchat[-1].text, COUPLINGS["bridge_one_channel"])
+
+    @unittest.expectedFailure
+    def test_bridge_one_channel(self):
+        on_fakechat, on_otherchat = self.deliver_on_otherchat()
+        self.assertEqual(on_otherchat, [], COUPLINGS["bridge_one_channel"])
+        self.assertIn("The build is green.", on_fakechat[-1].text, COUPLINGS["bridge_one_channel"])
+
+    # a) a user who isn't allowed
+
+    def stranger_says_hello(self):
+        """-> the Telegram path the Lambda reached, or None if it answered without Telegram."""
         self.world.add_room(self.world.dm(STRANGER), None, {STRANGER})  # their own chat with the bot
         try:
             self.say("hello", user=STRANGER)
-        except (TelegramCalled, cards.NoAdapter) as e:
-            self.fail(f"{COUPLINGS['refusal']}: {e}")
-        self.assertIn("Not authorized", self.world.in_chat(self.world.dm(STRANGER), "lambda")[-1].text)
+        except TelegramCalled:
+            return TELEGRAM[-1]
+        finally:
+            self.assertEqual(self.chat_bodies(), [])
+        return None
+
+    def test_refusal_today(self):
+        self.assertEqual(self.stranger_says_hello(), "telegram_cards.reply", COUPLINGS["refusal"])
+        self.assertEqual(TELEGRAM, ["telegram_cards.reply"])
+        TELEGRAM.clear()
 
     @unittest.expectedFailure
-    def test_coupling_agent_tasks_needs_telegram_switched_on(self):
-        env = {"RA_CHAT_ID": self.world.dm(), "RA_PLATFORM": "fakechat", "RA_USER_ID": OWNER}
+    def test_refusal(self):
+        self.assertIsNone(self.stranger_says_hello(), COUPLINGS["refusal"])
+        self.assertIn("Not authorized", self.world.in_chat(self.world.dm(STRANGER), "lambda")[-1].text)
+
+    # a) the note that the host is starting
+
+    def hello_while_host_starts(self):
+        """-> the Telegram path the Lambda reached, or None if it answered without Telegram."""
+        self.ec2.state = "pending"
+        try:
+            self.say("hello")
+        except TelegramCalled:
+            return TELEGRAM[-1]
+        finally:
+            [body] = self.chat_bodies()
+            self.assertEqual((body["platform"], body["chat_id"]), ("fakechat", self.world.dm()))
+        return None
+
+    def test_waking_note_today(self):
+        self.assertEqual(self.hello_while_host_starts(), "telegram_cards.reply", COUPLINGS["waking_note"])
+        self.assertEqual(TELEGRAM, ["telegram_cards.reply"])
+        TELEGRAM.clear()
+
+    @unittest.expectedFailure
+    def test_waking_note(self):
+        self.assertIsNone(self.hello_while_host_starts(), COUPLINGS["waking_note"])
+        self.assertIn("Host starting", self.world.in_chat(self.world.dm(), "lambda")[-1].text)
+
+    # c) agent-tasks with Telegram switched off
+
+    def agent_tasks_without_telegram(self):
+        env = {"RA_CHAT_ID": self.world.dm(), "RA_PLATFORM": "fakechat", "RA_USER_ID": self.owner}
         with mock.patch.object(instance_switches, "load", lambda: {"channels": {"telegram": False}}):
-            out = self.agent.agent_tasks(env, "list")
+            return self.agent.agent_tasks(env, "list")
+
+    def test_switch_today(self):
+        out = self.agent_tasks_without_telegram()
+        self.assertEqual(out, {"ok": False, "error": "Telegram is disabled on this install"}, COUPLINGS["switch"])
+        self.assertEqual(self.agent.requests, [], "refused before asking the Lambda")
+
+    @unittest.expectedFailure
+    def test_switch(self):
+        out = self.agent_tasks_without_telegram()
         self.assertTrue(out["ok"], f"{COUPLINGS['switch']}: {out}")
+
+
+class TextOwnerTest(Fixture, unittest.TestCase):
+    """The same install with platform user ids that aren't numbers (owner U-ann): COUPLINGS["owner"]."""
+
+    owner, others = "U-ann", ("U-bob",)
+
+    def owner_confirms(self):
+        """The owner creates a task in the chat and taps Confirm. -> (the error the tap raised or None, the task)."""
+        _, req, card = self.ask_for_reminder()
+        self.assertEqual((req["platform"], req["chat_id"]), ("fakechat", self.world.dm()))
+        task_id = self.agent.tool_out[-1]["id"]
+        self.assertFalse(self.store.get(task_id).enabled)
+        try:
+            self.tap(card.id, tasks.BUTTON["confirm"])
+        except ValueError as e:
+            return e, self.store.get(task_id)
+        return None, self.store.get(task_id)
+
+    def test_owner_today(self):
+        error, task = self.owner_confirms()
+        self.assertIsInstance(error, ValueError, COUPLINGS["owner"])
+        self.assertIn("invalid literal for int() with base 10: 'U-ann'", str(error))
+        last = traceback.extract_tb(error.__traceback__)[-1]
+        self.assertEqual((pathlib.Path(last.filename).name, last.name), ("email_approval.py", "owner_chat"))
+        self.assertFalse(task.enabled)
+
+    @unittest.expectedFailure
+    def test_owner(self):
+        error, task = self.owner_confirms()
+        self.assertIsNone(error, COUPLINGS["owner"])
+        self.assertTrue(task.enabled)
+
+
+class FakechatChannelTest(unittest.TestCase):
+    """The host-side fake records cards and their edits, with references scoped to fakechat."""
+
+    def test_cards_and_edits(self):
+        from chat import owner_notice
+        from chat.text_turn import MessageRef
+
+        world = fakechat.World(OWNER)
+        channel = fakechat.Channel(world)
+        sent = channel.send_card(world.dm(), "**Overview**")
+        dest = channel.destination(world.dm())
+        self.assertEqual(sent, owner_notice.CardResult(ok=True, message=MessageRef(dest, "m1"), moved_to=None,
+                                                       missing=False, definitively_refused=False,
+                                                       recheck_permission=False, description=None))
+        self.assertEqual(dest.platform, "fakechat")
+        edited = channel.edit_card(dest, "m1", "**Overview** v2", buttons=[["Open"]])
+        self.assertEqual((edited.ok, edited.message), (True, sent.message))
+        self.assertTrue(channel.edit_notice(sent.message, "**Overview** v3"))
+        self.assertTrue(channel.finish_card(sent.message, "Done", "by you"))
+        shown = world.message("m1")
+        self.assertEqual((shown.kind, shown.by, shown.text, shown.actions, shown.buttons_removed),
+                         ("card", "host", "Done\n\nby you", (["Open"],), True))
+        self.assertEqual(channel.render_card("**x**"), "**x**")
+        missing = channel.edit_card(dest, "m9", "x")
+        self.assertEqual((missing.ok, missing.missing, missing.definitively_refused), (False, True, True))
+        refused = channel.send_card("dm-nobody", "x")
+        self.assertEqual((refused.ok, refused.message, refused.description), (False, None, "fakechat has no chat 'dm-nobody'"))
+        with self.assertRaises(AssertionError):
+            channel.send_card(OtherChannel(world).destination(world.dm()), "x")  # another platform's chat
+        self.assertEqual(world.unsupported, [])
 
 
 class CardAdapterTest(unittest.TestCase):

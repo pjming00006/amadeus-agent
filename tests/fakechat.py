@@ -12,7 +12,9 @@ Wake-bot Lambda side (World.install() puts the adapters in the ports' tables):
 - World.tap(message, label, actor): a tap on a shown card's action -> the cards.Tap the platform's event would parse to.
 
 Host side:
-- Channel: a turn_channel.TurnChannel (owner_notice.NoticeChannel included) showing texts, answers and edits.
+- Channel: a turn_channel.TurnChannel (owner_notice.NoticeChannel included) showing texts, answers, cards and their
+  edits, with references scoped to the platform. Its platform is a class attribute, so a test can make a second
+  platform from it (the e2e test's "otherchat").
 
 Ids are opaque text: chats "dm-<user>" (one-to-one) and "room-..." (groups), messages "m1", "m2", ... User ids are
 text too (the e2e test uses digits only because the owner check still int()s them). Anything a step needs and the fake
@@ -71,6 +73,10 @@ class World:
 
     def message(self, message_id):
         return next(m for m in self.messages if m.id == message_id)
+
+    def find(self, chat, message_id):
+        """The message shown in chat with that id, or None."""
+        return next((m for m in self.messages if m.chat == chat and m.id == message_id), None)
 
     def in_chat(self, chat, by=None):
         return [m for m in self.messages if m.chat == chat and (by is None or m.by == by)]
@@ -227,7 +233,9 @@ class Cards:
 
 
 class Channel:
-    """The host's turn_channel.TurnChannel for fakechat: what the bridge sends is shown in the World."""
+    """The host's turn_channel.TurnChannel for fakechat: what the bridge sends is shown in the World. Texts, answers and
+    notices are shown by "host"; cards (send_card, edit_card, finish_card) too, as kind "card", and every send returns
+    references scoped to this platform (text_turn.MessageRef, owner_notice.CardResult)."""
 
     platform, label, download_limit = PLATFORM, LABEL, 1024 * 1024
     groups = None  # Telegram's group and pin helper (TelegramGroups): fakechat has none
@@ -235,23 +243,22 @@ class Channel:
     def __init__(self, world):
         self.world = world
 
-    @staticmethod
-    def chat(destination):
+    def chat(self, destination):
         from chat import owner_notice
         from chat.text_turn import Destination
 
         chat = destination.chat if isinstance(destination, owner_notice.Origin) else destination
         if isinstance(chat, Destination):
-            assert chat.platform == PLATFORM, chat
+            assert chat.platform == self.platform, chat
             chat = chat.chat_id
         if not isinstance(chat, str):
-            raise TypeError(f"not a fakechat destination: {destination!r}")
+            raise TypeError(f"not a {self.platform} destination: {destination!r}")
         return chat
 
     def destination(self, chat):
         from chat.text_turn import Destination
 
-        return Destination("fake-install", PLATFORM, chat)
+        return Destination("fake-install", self.platform, chat)
 
     def send_text(self, destination, text, *, trace_id=None, reply_to=None, buttons=None, markdown=False,
                   silent=False, title=None):
@@ -276,6 +283,47 @@ class Channel:
         self.world.message(message_id).buttons_removed = True
         return True
 
+    # Cards: one unsplit message each, edited in place.
+
+    def render_card(self, text):
+        return text  # fakechat shows Markdown as it is
+
+    def card_result(self, chat, shown=None, error=None):
+        from chat import owner_notice
+        from chat.text_turn import MessageRef
+
+        ref = MessageRef(self.destination(chat), shown.id) if shown else None
+        return owner_notice.CardResult(ok=shown is not None, message=ref, moved_to=None, missing=error is not None,
+                                       definitively_refused=error is not None, recheck_permission=False,
+                                       description=error)
+
+    def send_card(self, destination, text, *, markdown=False):
+        chat = self.chat(destination)
+        try:
+            return self.card_result(chat, self.world.show(chat, "host", "card", text))
+        except LookupError as e:
+            return self.card_result(chat, error=str(e))
+
+    def edit_card(self, destination, message_id, text, *, markdown=False, buttons=None):
+        chat = self.chat(destination)
+        shown = self.world.find(chat, str(message_id))
+        if shown is None:
+            return self.card_result(chat, error="message not found")
+        shown.text, shown.actions = text, tuple(buttons or ())
+        return self.card_result(chat, shown)
+
+    def edit_notice(self, message, text):
+        shown = self.world.find(self.chat(message.destination), message.message_id)
+        if shown is not None:
+            shown.text = text
+        return shown is not None
+
+    def finish_card(self, message, text, footer, *, presentation=None):
+        shown = self.world.find(self.chat(message.destination), message.message_id)
+        if shown is not None:
+            shown.text, shown.buttons_removed = f"{text}\n\n{footer}", True
+        return shown is not None
+
     def typing_while(self, destination, stop):
         stop.wait()
 
@@ -287,7 +335,7 @@ class Channel:
     def download(self, file_id, out):
         raise ValueError("fakechat has no files")
 
-    def __getattr__(self, name):  # send_card, edit_card, render_card, send_file, send_dev, dev_route, ...
+    def __getattr__(self, name):  # send_file, send_dev, dev_route, ...
         if name.startswith("__"):
             raise AttributeError(name)
         return lambda *args, **kwargs: self.world.not_done(f"channel.{name}")
