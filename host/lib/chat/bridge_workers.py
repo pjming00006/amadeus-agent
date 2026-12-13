@@ -21,6 +21,7 @@ Turn core functions (handle, turn_kind) are reached through self.tb (lib/chat/tu
 them there patch them here.
 """
 
+import json
 import threading
 import time
 
@@ -32,12 +33,13 @@ from chat.bridge_controls import record_queued_here
 from devjobs import job_failures
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
-from host_config import log  # same directory
+from host_config import log, write_json  # same directory
 from chat.notice_format import notice
 
 MAX_TURNS = 2  # agent turns at once, across all chats (4 GB host: 2 chats + a dev job + Chromium)
 TASK_TURNS = max(1, MAX_TURNS - 1)  # task-kind turns at once: the last slot is always free for an owner chat
 DRAIN_SECONDS = 90  # on SIGTERM (deploy, power-off): how long running turns get to finish (unit: TimeoutStopSec)
+CHECKIN_RECEIPT_TTL = 2 * 86400  # covers the 1-day SQS retention and Scheduler's retry window
 
 
 def lane(body):
@@ -134,15 +136,53 @@ class Workers:
             item.get("settings_waited") and lane(item["body"]) == key and item["sent"] < sent
             for item in self.pending.values())
 
+    def claim_checkin(self, body):
+        """Reserve a check-in occurrence before acknowledging SQS. Call with cond held."""
+        task = body.get("task") or {}
+        if task.get("kind") != "checkin":
+            return True
+        occurrence = tracing.valid_trace_id(task.get("occurrence_id"))
+        trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+        if not occurrence:
+            tracing.write_action("bridge", "checkin.dispatch", "refused", "missing_occurrence", trace_id)
+            return False
+        path = self.tb.STATE_FILE.with_name("checkin-occurrences.json")
+        try:
+            receipts = json.loads(path.read_text())
+        except FileNotFoundError:
+            receipts = {}
+        if not isinstance(receipts, dict):
+            raise ValueError("check-in receipts must be a mapping")
+        if occurrence in receipts:
+            tracing.write_action("bridge", "checkin.dispatch", "noop", "already_taken", trace_id)
+            return False
+        now = int(time.time())
+        receipts = {key: taken for key, taken in receipts.items() if taken > now - CHECKIN_RECEIPT_TTL}
+        receipts[occurrence] = now
+        write_json(path, receipts)
+        return True
+
     def next_message(self):
         """Blocks until pick() allows a pending message; takes it as a running Turn in its lane."""
         with self.cond:
             while True:
                 mid = self.pick()
-                if mid is not None:
+                if mid is None:
+                    self.cond.wait()
+                    continue
+                item = self.pending.pop(mid)
+                try:
+                    claimed = self.claim_checkin(item["body"])
+                except (OSError, ValueError) as e:
+                    # Keep the SQS message available for redelivery after a write failure.
+                    log(f"couldn't record check-in receipt: {e!r}")
+                    tracing.write_action("bridge", "checkin.dispatch", "failed", "receipt_unavailable",
+                                         tracing.valid_trace_id(item["body"].get("trace_id")))
+                    continue
+                if claimed:
                     break
-                self.cond.wait()
-            item = self.pending.pop(mid)
+                self.done.append(mid)
+                self.delete(item["handle"])
             self.done.append(mid)
             body, now = item["body"], time.monotonic()
             turn = Turn(lane(body), self.tb.turn_kind(body), self.lock, item["sent"], body)

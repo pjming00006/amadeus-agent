@@ -17,7 +17,7 @@ RULE_KINDS = (*KINDS, destinations.CHAT)
 USAGE = ("/routes, /routes set KIND PROFILE [down|top|none], /routes set chat down|top|none, "
          "/routes reset KIND|chat|all, /routes set chain PROFILE …|empty, /routes reset chain")
 CHAIN_LINE = "Use /profiles to find names and IDs."
-KINDS_LINE = "Kinds: email, task, followup, checkin, dev, decision."
+KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs), decision (dev job decisions)."
 
 
 def parse(text):

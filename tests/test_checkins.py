@@ -11,6 +11,8 @@ import test_wake_bot_tasks as wake
 from ra_common import Refused, signed
 from tracing import turn_record
 
+import routes
+
 tasks = wake.tasks
 
 
@@ -137,6 +139,21 @@ class CheckinAdmissionTest(unittest.TestCase):
         self.assertEqual([event["request_id"] for event in intents], [task_id, second["id"]])
         self.assertIn(f"cancel-intent-{task_id}-", tasks.activity.event_key(intents[0]))
 
+    def test_cancel_at_due_time_prevents_dispatch(self):
+        task_id = self.create(**{"in": "20m"})["id"]
+        s, t = tasks.get(task_id)
+        self.now += timedelta(minutes=20)
+        scheduled = tasks.utc(self.now).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertTrue(tasks.handle_request({"action": "cancel", "id": task_id})["ok"])
+        wake.h.handle_scheduled(t, firing_key=s.firing_key, scheduled_time=scheduled)
+        self.assertFalse(any("task" in call.args[0] for call in wake.h.send_to_bridge.call_args_list))
+        wake.h.ensure_running.assert_not_called()
+
+    def test_routes_command_recognizes_checkin(self):
+        self.assertEqual(routes.parse("/routes set checkin claude-main down"),
+                         ("set", "checkin", "claude-main", "", "down"))
+        self.assertEqual(routes.parse("/routes reset checkin"), ("reset", "checkin", "", "", ""))
+
     def test_fired_slots_count_for_the_rest_of_the_day(self):
         first = self.create(**{"in": "20m"})
         self.assertTrue(self.create(**{"in": "35m"})["ok"])
@@ -154,6 +171,19 @@ class CheckinAdmissionTest(unittest.TestCase):
         tasks.handle_request({"action": "list"})
         self.assertNotIn(first["id"], self.schedule.schedules)
 
+    def test_claimed_slot_counts_after_the_retry_window(self):
+        first = self.create(**{"in": "20m"})
+        self.assertTrue(self.create(**{"in": "2h"})["ok"])
+        self.now += timedelta(minutes=20)
+        s, t = tasks.get(first["id"])
+        scheduled = tasks.utc(self.now).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with mock.patch.object(tasks, "finish_checkin_dispatch", side_effect=RuntimeError("scheduler unavailable")), \
+                self.assertRaisesRegex(RuntimeError, "scheduler unavailable"):
+            wake.h.handle_scheduled(t, firing_key=s.firing_key, scheduled_time=scheduled)
+        wake.h.send_to_bridge.assert_called_once()
+        self.now += tasks.FIRE_LATE + timedelta(minutes=1)
+        self.assertIn("2026-11-25", self.create(at="2026-11-24 21:00")["error"])
+
 
 class CheckinTurnTest(fake.Fixture, unittest.TestCase):
     def fire_checkin(self, schedule):
@@ -161,6 +191,88 @@ class CheckinTurnTest(fake.Fixture, unittest.TestCase):
         self.clock.jump(when + timedelta(seconds=5))
         fake.h.handler({"scheduled_task": {"id": schedule.id}, "firing_key": schedule.firing_key,
                         "scheduled_time": tasks.utc(when).strftime("%Y-%m-%dT%H:%M:%SZ")}, None)
+
+    def checkin_in_private(self):
+        env = {"RA_PLATFORM": "fakechat", "RA_USER_ID": self.owner, "RA_CHAT_ID": self.world.dm()}
+        out = self.agent.agent_tasks(env, "checkin", "--in", "20m", "--topic", "Dentist",
+                                     "--prompt", "Ask how the dentist went.")
+        self.assertTrue(out["ok"], out)
+        return self.store.get(out["id"])
+
+    def test_queue_retry_after_scheduler_update_fails_delivers_once_across_restart(self):
+        s = self.checkin_in_private()
+        update = self.store.update
+
+        def fail_after_queue(schedule_id, *, enabled=None, task=None):
+            if task and task.get("fired"):
+                raise RuntimeError("scheduler failed after enqueue")
+            update(schedule_id, enabled=enabled, task=task)
+
+        with mock.patch.object(self.store, "update", side_effect=fail_after_queue), \
+                mock.patch.object(fake.h, "ensure_running", wraps=fake.h.ensure_running) as wake_host, \
+                mock.patch.object(fake.h, "invoke_self") as retry, \
+                self.assertRaisesRegex(RuntimeError, "after enqueue"):
+            self.fire_checkin(s)
+
+        [first] = self.chat_bodies()
+        wake_host.assert_called_once_with(origin=first["trace_id"])
+        out = tasks.handle_request({"action": "cancel", "id": s.id})
+        self.assertFalse(out["ok"])
+        self.assertIn("already started dispatching", out["error"])
+        # A stale group migration must leave the recorded occurrence intact.
+        self.world.add_room("room-new", "Appointments", {self.owner})
+        self.assertIsNone(tasks.retarget(s.id, s.task, tasks.chats.parse("room-new", "fakechat")))
+        self.run_bridge("the first check-in")
+        self.assertEqual(self.agent.turns, 1)
+        self.bridge.drain()
+        self.open_bridge(fake.fakechat.Channel(self.world))
+        retry.assert_called_once()
+        fake.h.handler(retry.call_args.args[0], None)
+        _, second = self.chat_bodies()
+        self.assertEqual(first["task"]["occurrence_id"], second["task"]["occurrence_id"])
+        with mock.patch.object(fake.tb.tracing, "write_action", wraps=fake.tb.tracing.write_action) as actions:
+            self.run_bridge("the duplicate check-in receipt")
+        self.assertEqual(self.agent.turns, 1)
+        self.assertEqual(len(self.world.in_chat(self.world.dm(), "host")), 1)
+        actions.assert_any_call("bridge", "checkin.dispatch", "noop", "already_taken", second["trace_id"])
+
+    def test_failed_wake_retries_without_enqueueing_again(self):
+        s = self.checkin_in_private()
+        self.ec2.state = "stopped"
+        with mock.patch.object(self.ec2, "start_instances", create=True,
+                               side_effect=[RuntimeError("start failed"), {}]) as start, \
+                mock.patch.object(fake.h, "invoke_self") as retry:
+            with self.assertRaisesRegex(RuntimeError, "start failed"):
+                self.fire_checkin(s)
+            self.assertTrue(self.store.get(s.id).task["fired"])
+            self.assertFalse(self.store.get(s.id).enabled)
+            self.assertIn("already queued", tasks.handle_request({"action": "cancel", "id": s.id})["error"])
+            fake.h.handle_scheduled({"id": s.id})
+            start.assert_called_once()
+            retry.assert_called_once()
+            fake.h.handler(retry.call_args.args[0], None)
+        self.assertEqual(start.call_count, 2)
+        [queued] = self.chat_bodies()
+        self.assertEqual(queued["task"]["id"], s.id)
+        self.assertTrue(any(event["request_id"] == s.id and event["details"].get("reason") == "retry_queued"
+                            for event in tasks.activity.RECORDED))
+
+    def test_retry_is_bounded(self):
+        s = self.checkin_in_private()
+        self.ec2.state = "stopped"
+        with mock.patch.object(self.ec2, "start_instances", create=True, side_effect=RuntimeError("start failed")), \
+                mock.patch.object(fake.h, "invoke_self") as retry:
+            with self.assertRaisesRegex(RuntimeError, "start failed"):
+                self.fire_checkin(s)
+            for attempt in (1, 2):
+                event = retry.call_args.args[0]
+                self.assertEqual(event["checkin_retry"], attempt)
+                retry.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "start failed"):
+                    fake.h.handler(event, None)
+            retry.assert_not_called()
+        [queued] = self.chat_bodies()
+        self.assertEqual(queued["task"]["id"], s.id)
 
     def test_group_create_list_fire_and_continue(self):
         group = "room-dentist"
