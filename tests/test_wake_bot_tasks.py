@@ -692,12 +692,11 @@ class TasksTest(unittest.TestCase):
             self.assertIn("Couldn't tell the owner", out["error"])
             self.assertEqual(self.sched.schedules, {}, "never left active without the FYI")
 
-    def test_followup_only_from_the_owners_private_chat(self):
-        for chat, user in (("7", "42"), ("-1001", "42"), ("43", "43"), ("42", "43"), ("", "42")):
+    def test_followup_requires_an_allowlisted_user_and_owner_chat(self):
+        for chat, user in (("8", "42"), ("-1001", "42"), ("43", "43"), ("42", "43"), ("", "42")):
             out = self.followup(chat_id=chat, user_id=user)
             self.assertFalse(out["ok"], (chat, user))
-            self.assertIn("owner's private chat", out["error"])
-            self.assertIn("agent-tasks create", out["error"])
+            self.assertIn("owner", out["error"])
         self.assertEqual((self.sched.schedules, self.sent), ({}, []))
 
     def tap(self, data):

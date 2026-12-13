@@ -59,9 +59,11 @@ See [Group conversation card](group-cards.md#to-dos).
 
 **Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
 replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25
-09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. They're bounded instead: one time only, 15 minutes to
-7 days ahead, at most 5 waiting and 10 a day; the run may only read/check and report (no email, Drive
-shares, dev jobs or new tasks: it suggests those to you), and it can't set another follow-up (no chains).
+09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. The card and result go to the current chat
+by default. Use `--chat` to pick another group you're in or use `--chat private`.
+Follow-ups run once, 15 minutes to 7 days ahead, with at most 5 waiting and 10 set per day. A run can
+read, check and report. It can suggest email, Drive shares, dev jobs or new tasks, and it can't set
+another follow-up.
 Over a limit the agent falls back to a normal task you confirm. Follow-ups show in `/tasks` as
 "Follow-up: …"; `/cancel ID` works too.
 

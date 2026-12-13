@@ -65,8 +65,9 @@ it, so it's bounded instead, all in `tasks.py` (`create_followup`):
 - **At most 5 waiting, 10 created per local day;** reason ≤ 200 and prompt ≤ 2,000 characters (UTF-16, as
   Telegram counts). Over a limit it's refused with an error pointing at `agent-tasks create` (Confirm).
   Follow-ups don't take any of the 20 task slots, so they never block your `/at`, `/every` or a confirmed task.
-- **Owner's private chat only:** `chat_id` and `user_id` must both be allowlisted (a private chat's ID is
-  the user's), so the FYI, the Cancel button and the run's reply can't go to a chat the host names.
+- **Owner chats.** The user must be allowlisted and the owner must be in the delivery chat. The FYI, Cancel
+  button and reply go to the asking chat by default. Use `--chat` to choose another chat, with the same names
+  and IDs as `agent-tasks create --chat`.
 - **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
   "⏰ Follow-up set" (Task, Next run, Profile, Reason) plus the **whole** prompt, with a Cancel button
   (`task:del:f…`; `task:on:f…` is refused). If that message fails (Telegram error, timeout, `ok: false`),
@@ -322,7 +323,8 @@ ambiguous. Unknown or ambiguous: an error
   event's `chat` is the asking chat (so that conversation gets the owner's decision line,
   `host/lib/chat/chat_decisions.py`), plus `to` (the target's id) and `to_title`; the CLI's trace action adds
   `to_chat` (the id), and its reply a `note` ("Confirm card sent to "Reminders"") for the asking chat. No prompt
-  text in either. Follow-ups have no `--chat` (they stay in the owner's private chat).
+  text in either. `agent-tasks followup --chat` uses the same destination resolution, membership check and signed
+  chat fields. The follow-up posts its FYI with Cancel in the delivery chat.
 
 If the agent hits its usage limit, the run retries on the first logged-in `chat_fallback` agent and the
 reply says so: `⏰ t1a2b · Weekdays 09:00 (claude hit its limit, ran on codex)` then `[codex] …`. If there's

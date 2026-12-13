@@ -2176,12 +2176,31 @@
    ],
    "answers": [
     {
-     "ok": false,
-     "error": "Follow-ups can only be set from the owner's private chat with the bot. Use `agent-tasks create` instead (the owner confirms it)."
+     "ok": true,
+     "id": "f0004",
+     "kind": "followup",
+     "state": "active (the owner was told and can cancel it)",
+     "schedule": "at(2026-11-26T18:28:00)",
+     "timezone": "America/Los_Angeles",
+     "next_run": "Thu Nov 26 18:28 PST (in 2d)",
+     "profile": "default"
     }
    ],
-   "bot": [],
-   "exit": 1
+   "bot": [
+    [
+     "getChatMember",
+     -1009
+    ],
+    [
+     "getChat",
+     -1009
+    ],
+    [
+     "sendMessage",
+     -1009
+    ]
+   ],
+   "exit": 0
   },
   {
    "case": "followup/unset",
