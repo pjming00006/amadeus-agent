@@ -82,14 +82,19 @@ def channel_platform(channel):
 
 
 def turn_only(body):
-    """A body another (not the main) channel may run: a chat message or a scheduled task's run, which become an
-    agent turn on that channel. Commands, host buttons, reactions, approvals and group cards are the main
-    channel's."""
+    """A body another (not the main) channel may run: a chat message (a file's caption too, even one that starts with
+    "/": dispatch never reads a caption as a command) or a scheduled task's run, which become an agent turn on that
+    channel. Commands (a /here caption included), host buttons, reactions, approvals, group cards and group
+    lifecycle events are the main channel's."""
     if body.get("task"):
         return True
+    if (body.get("command") or email_relay.wanted(body)
+            or {"group_card_event", "reaction", chat_decisions.PUSH_KEY} & body.keys()):
+        return False
     text = (body.get("text") or "").strip()
-    return not (text.startswith("/") or body.get("command") or email_relay.wanted(body)
-                or {"group_card_event", "reaction", chat_decisions.PUSH_KEY} & body.keys())
+    if not text.startswith("/"):
+        return True
+    return bool(body.get("file")) and command_name(text) != "here"  # as dispatch reads it
 
 
 class Bridge(Controls, Workers):
@@ -241,9 +246,10 @@ class Bridge(Controls, Workers):
                 self.mark(idle_stop.on_task_queued(self.marker, task.get("id"), activity, int(time.time())))
 
     def channel_of(self, body):
-        """The channel a queued body is answered on: its platform's (None: no channel for it here); the main
-        channel for a body without a chat."""
-        if not isinstance(body, dict) or "chat_id" not in body:
+        """The channel a queued body is answered on: its platform's (None: no channel for it here). A body that
+        names no chat and no platform (the Lambda's activity events, PR rescans, CI runs) is the main channel's; a
+        group event without a chat_id (a migration) still belongs to the platform it names."""
+        if not isinstance(body, dict) or not {"chat_id", "platform", "group_card_event"} & body.keys():
             return self.notices
         platform = body_platform(body)
         if platform == channel_platform(self.notices):
