@@ -107,11 +107,7 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
         return notice_result
     where = f"Profile: {selected.label()}" if trace.get("outcome") == "error" else f"Ran on {selected.label()}."
     note = "\n".join((where, *reasons))
-    if task_kind == "checkin" and trace.get("outcome") == "ok" and (not (reply or "").strip() or tb.no_update(reply)):
-        reply = f"How did it go? ({md_escape(task['summary'])})"
-        tracing.write_action("bridge", "bridge.checkin_question", "ok", "default_question", trace["trace_id"],
-                             task_id=trace["task_id"])
-    elif tb.no_update(reply):
+    if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         record(trace["outcome"] if trace.get("outcome") in ("error", "refused") else "no_update")
         return

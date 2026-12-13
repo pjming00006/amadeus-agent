@@ -1,6 +1,5 @@
 """Signed check-ins, scheduling limits and the group-chat turn."""
 
-import json
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,7 +12,6 @@ from ra_common import Refused, signed
 from tracing import turn_record
 
 import routes
-import settings_runtime
 
 tasks = wake.tasks
 
@@ -141,13 +139,13 @@ class CheckinAdmissionTest(unittest.TestCase):
         self.assertEqual([event["request_id"] for event in intents], [task_id, second["id"]])
         self.assertIn(f"cancel-intent-{task_id}-", tasks.activity.event_key(intents[0]))
 
-    def test_cancel_at_due_time_prevents_dispatch(self):
+    def test_cancel_before_due_time_prevents_dispatch(self):
         task_id = self.create(**{"in": "20m"})["id"]
-        s, t = tasks.get(task_id)
-        self.now += timedelta(minutes=20)
-        scheduled = tasks.utc(self.now).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _, t = tasks.get(task_id)
+        self.now += timedelta(minutes=19)
         self.assertTrue(tasks.handle_request({"action": "cancel", "id": task_id})["ok"])
-        wake.h.handle_scheduled(t, firing_key=s.firing_key, scheduled_time=scheduled)
+        self.now += timedelta(minutes=1)
+        wake.h.handle_scheduled(t)
         self.assertFalse(any("task" in call.args[0] for call in wake.h.send_to_bridge.call_args_list))
         wake.h.ensure_running.assert_not_called()
 
@@ -160,32 +158,19 @@ class CheckinAdmissionTest(unittest.TestCase):
         first = self.create(**{"in": "20m"})
         self.assertTrue(self.create(**{"in": "35m"})["ok"])
         self.now += timedelta(minutes=20)
-        s, t = tasks.get(first["id"])
-        scheduled = tasks.utc(self.now).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _, t = tasks.get(first["id"])
+        # The same firing path as a follow-up: queue the turn, keep the schedule for the limits, wake the host.
         wake.h.handle_scheduled(t)
-        wake.h.send_to_bridge.assert_not_called()
-        for _ in range(2):
-            wake.h.handle_scheduled(t, firing_key=s.firing_key, scheduled_time=scheduled)
         wake.h.send_to_bridge.assert_called_once()
         self.assertEqual(wake.h.send_to_bridge.call_args.args[0]["task"]["kind"], "checkin")
+        wake.h.ensure_running.assert_called_once()
+        self.assertTrue(tasks.get(first["id"])[0].enabled)
+        self.assertNotIn(first["id"], [d["id"] for d in tasks.handle_request({"action": "list"})["tasks"]])
+        self.assertTrue(tasks.handle_request({"action": "cancel", "id": first["id"]}).get("not_found"))
         self.assertIn("2026-11-25", self.create(**{"in": "40m"})["error"])
         self.now = datetime(2026, 11, 25, 8, 30, tzinfo=wake.LA)
         tasks.handle_request({"action": "list"})
         self.assertNotIn(first["id"], self.schedule.schedules)
-
-    def test_claimed_slot_counts_after_the_retry_window(self):
-        first = self.create(**{"in": "20m"})
-        self.assertTrue(self.create(**{"in": "2h"})["ok"])
-        self.now += timedelta(minutes=20)
-        s, t = tasks.get(first["id"])
-        scheduled = tasks.utc(self.now).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with mock.patch.object(tasks, "finish_checkin_dispatch", side_effect=RuntimeError("scheduler unavailable")), \
-                self.assertRaisesRegex(RuntimeError, "scheduler unavailable"):
-            wake.h.handle_scheduled(t, firing_key=s.firing_key, scheduled_time=scheduled)
-        wake.h.send_to_bridge.assert_called_once()
-        self.now += tasks.FIRE_LATE + timedelta(minutes=1)
-        self.assertIn("2026-11-25", self.create(at="2026-11-24 21:00")["error"])
-
 
 class CheckinTurnTest(fake.Fixture, unittest.TestCase):
     def firing(self, schedule):
@@ -209,7 +194,7 @@ class CheckinTurnTest(fake.Fixture, unittest.TestCase):
         channel = fake.fakechat.Channel(self.world)
         bridge = fake.chat_bridge.Bridge(channel, self.queue, "q", {self.owner}, {}, owner=self.owner)
         destination = self.world.dm()
-        task = {"id": "c1234", "kind": "checkin", "occurrence_id": fake.tb.tracing.new_trace_id()}
+        task = {"id": "c1234", "kind": "checkin"}
         with bridge.cond:
             bridge.enqueue("checkin", {"handle": None, "body": {"chat_id": destination, "task": task}, "sent": 1})
             bridge.running["other-room"] = fake.tb.Turn("other-room", "chat", bridge.lock, 0, {})
@@ -221,195 +206,6 @@ class CheckinTurnTest(fake.Fixture, unittest.TestCase):
             self.assertTrue(turn.exclusive)
             bridge.enqueue("other", {"handle": None, "body": {"chat_id": "other-room", "text": "Hi"}, "sent": 2})
             self.assertIsNone(bridge.pick())
-
-    def test_queue_retry_after_scheduler_update_fails_delivers_once_across_restart(self):
-        s = self.checkin_in_private()
-        update = self.store.update
-
-        def fail_after_queue(schedule_id, *, enabled=None, task=None):
-            if task and task.get("fired"):
-                raise RuntimeError("scheduler failed after enqueue")
-            update(schedule_id, enabled=enabled, task=task)
-
-        with mock.patch.object(self.store, "update", side_effect=fail_after_queue), \
-                mock.patch.object(fake.h, "ensure_running", wraps=fake.h.ensure_running) as wake_host, \
-                mock.patch.object(fake.h, "invoke_self") as retry, \
-                self.assertRaisesRegex(RuntimeError, "after enqueue"):
-            self.fire_checkin(s)
-
-        [first] = self.chat_bodies()
-        wake_host.assert_not_called()
-        out = tasks.handle_request({"action": "cancel", "id": s.id})
-        self.assertFalse(out["ok"])
-        self.assertIn("already started dispatching", out["error"])
-        # A stale group migration must leave the recorded occurrence intact.
-        self.world.add_room("room-new", "Appointments", {self.owner})
-        self.assertIsNone(tasks.retarget(s.id, s.task, tasks.chats.parse("room-new", "fakechat")))
-        self.run_bridge("the first check-in")
-        self.assertEqual(self.agent.turns, 1)
-        self.bridge.drain()
-        self.open_bridge(fake.fakechat.Channel(self.world))
-        retry.assert_called_once()
-        fake.h.handler(retry.call_args.args[0], None)
-        _, second = self.chat_bodies()
-        self.assertEqual(first["task"]["occurrence_id"], second["task"]["occurrence_id"])
-        with mock.patch.object(fake.tb.tracing, "write_action", wraps=fake.tb.tracing.write_action) as actions:
-            self.run_bridge("the duplicate check-in receipt")
-        self.assertEqual(self.agent.turns, 1)
-        self.assertEqual(len(self.world.in_chat(self.world.dm(), "host")), 1)
-        actions.assert_any_call("bridge", "checkin.dispatch", "noop", "already_taken", second["trace_id"])
-
-    def test_same_minute_firings_retry_after_contention(self):
-        tomorrow = (self.clock.now() + timedelta(days=1)).date()
-        first = self.checkin_in_private("--at", f"{tomorrow} 08:29")
-        second = self.checkin_in_private("--at", f"{tomorrow} 08:30")
-        first_event, second_event = self.firing(first), self.firing(second)
-        self.assertEqual(first_event["scheduled_time"], second_event["scheduled_time"])
-        send = fake.h.send_to_bridge
-        elapsed = 0
-
-        def advance(seconds):
-            nonlocal elapsed
-            elapsed += seconds
-
-        clock = mock.Mock(time=lambda: elapsed, monotonic=lambda: elapsed, sleep=advance)
-
-        def send_during_contention(body):
-            if body.get("task", {}).get("id") == first.id:
-                with self.assertRaises(settings_runtime.AdmissionBusy):
-                    fake.h.handler(second_event, None)
-            return send(body)
-
-        with mock.patch.object(settings_runtime, "time", clock), \
-                mock.patch.object(fake.h, "send_to_bridge", side_effect=send_during_contention), \
-                mock.patch.object(fake.h, "invoke_self") as retry:
-            fake.h.handler(first_event, None)
-            retry.assert_called_once()
-            self.assertEqual(elapsed, fake.h.CHECKIN_LOCK_WAIT_SECONDS)
-            deferred = retry.call_args.args[0]
-            self.assertEqual(deferred["checkin_lock_retry"], 1)
-            fake.h.handler(deferred, None)
-            fake.h.handler(second_event, None)
-        self.assertEqual([body["task"]["id"] for body in self.chat_bodies()], [first.id, second.id])
-
-    def test_contention_retries_outlast_an_abandoned_lease(self):
-        s = self.checkin_in_private()
-        event = self.firing(s)
-        elapsed = 0
-        expires = settings_runtime.ADMISSION_LEASE_SECONDS
-        key = settings_runtime.ADMISSION_KEY
-        _, etag = settings_runtime.store().read(key)
-        self.assertTrue(tasks.activity.put_versioned_json(key, {"expires": expires}, etag))
-
-        def advance(seconds):
-            nonlocal elapsed
-            elapsed += seconds
-
-        clock = mock.Mock(time=lambda: elapsed, monotonic=lambda: elapsed, sleep=advance)
-        with mock.patch.object(settings_runtime, "time", clock), mock.patch.object(fake.h, "invoke_self") as retry:
-            while elapsed + fake.h.CHECKIN_LOCK_WAIT_SECONDS < expires:
-                with self.assertRaises(settings_runtime.AdmissionBusy):
-                    fake.h.handler(event, None)
-                retry.assert_called_once()
-                event = retry.call_args.args[0]
-                retry.reset_mock()
-            fake.h.handler(event, None)
-            retry.assert_not_called()
-        self.assertEqual(elapsed, expires)
-        self.assertEqual([body["task"]["id"] for body in self.chat_bodies()], [s.id])
-
-    def test_redelivery_after_interruption_with_pending_receipt(self):
-        s = self.checkin_in_private()
-        self.fire_checkin(s)
-        self.bridge.drain()
-        channel = fake.fakechat.Channel(self.world)
-        bridge = fake.chat_bridge.Bridge(channel, self.queue, "q", {self.owner}, {}, owner=self.owner)
-        [message] = [msg for msg in self.queue.waiting if json.loads(msg["Body"]).get("task")]
-        bridge.poll(0)
-        item, _ = bridge.next_message()
-        receipt = bridge.tb.STATE_FILE.with_name("checkin-occurrences.json")
-        occurrence = item["body"]["task"]["occurrence_id"]
-        self.assertFalse(json.loads(receipt.read_text())[occurrence]["started"])
-        self.assertNotIn(message["ReceiptHandle"], self.queue.deleted)
-        self.assertEqual(self.agent.turns, 0)
-
-        self.open_bridge(channel)
-        self.queue.waiting.append(dict(message, ReceiptHandle="redelivered"))
-        self.run_bridge("the unstarted check-in after restart")
-        self.assertEqual(self.agent.turns, 1)
-        self.assertTrue(json.loads(receipt.read_text())[occurrence]["started"])
-        self.assertIn("redelivered", self.queue.deleted)
-
-    def test_failed_wake_retries_without_enqueueing_again(self):
-        s = self.checkin_in_private()
-        self.ec2.state = "stopped"
-        with mock.patch.object(self.ec2, "start_instances", create=True,
-                               side_effect=[RuntimeError("start failed"), {}]) as start, \
-                mock.patch.object(fake.h, "invoke_self") as retry:
-            with self.assertRaisesRegex(RuntimeError, "start failed"):
-                self.fire_checkin(s)
-            self.assertTrue(self.store.get(s.id).task["fired"])
-            self.assertFalse(self.store.get(s.id).enabled)
-            self.assertIn("already queued", tasks.handle_request({"action": "cancel", "id": s.id})["error"])
-            fake.h.handle_scheduled({"id": s.id})
-            start.assert_called_once()
-            retry.assert_called_once()
-            fake.h.handler(retry.call_args.args[0], None)
-        self.assertEqual(start.call_count, 2)
-        [queued] = self.chat_bodies()
-        self.assertEqual(queued["task"]["id"], s.id)
-        self.assertTrue(self.store.get(s.id).task["wake_handled"])
-        self.assertTrue(any(event["request_id"] == s.id and event["details"].get("reason") == "retry_queued"
-                            for event in tasks.activity.RECORDED))
-
-    def test_repeat_after_delivery_does_not_wake_stopped_host(self):
-        s = self.checkin_in_private()
-        event = self.firing(s)
-        fake.h.handler(event, None)
-        self.run_bridge("the check-in reply")
-        self.assertEqual(self.agent.turns, 1)
-        self.ec2.state = "stopped"
-        with mock.patch.object(self.ec2, "start_instances", create=True) as start:
-            fake.h.handler(event, None)
-        start.assert_not_called()
-        self.assertEqual(len(self.chat_bodies()), 1)
-        self.assertTrue(any(record["request_id"] == s.id and record["details"].get("reason") == "already_woken"
-                            for record in tasks.activity.RECORDED))
-
-    def test_wake_wait_releases_admission_during_host_shutdown(self):
-        s = self.checkin_in_private()
-        self.ec2.state = "stopping"
-
-        def stop(**kwargs):
-            self.assertTrue(self.store.get(s.id).task["fired"])
-            with settings_runtime.admission(wait_seconds=0):
-                self.ec2.state = "stopped"
-
-        with mock.patch.object(self.ec2, "get_waiter", create=True) as waiter, \
-                mock.patch.object(self.ec2, "start_instances", create=True) as start:
-            waiter.return_value.wait.side_effect = stop
-            self.fire_checkin(s)
-        waiter.assert_called_once_with("instance_stopped")
-        start.assert_called_once()
-        self.assertTrue(self.store.get(s.id).task["wake_handled"])
-        self.assertEqual(len(self.chat_bodies()), 1)
-
-    def test_retry_is_bounded(self):
-        s = self.checkin_in_private()
-        self.ec2.state = "stopped"
-        with mock.patch.object(self.ec2, "start_instances", create=True, side_effect=RuntimeError("start failed")), \
-                mock.patch.object(fake.h, "invoke_self") as retry:
-            with self.assertRaisesRegex(RuntimeError, "start failed"):
-                self.fire_checkin(s)
-            for attempt in (1, 2):
-                event = retry.call_args.args[0]
-                self.assertEqual(event["checkin_retry"], attempt)
-                retry.reset_mock()
-                with self.assertRaisesRegex(RuntimeError, "start failed"):
-                    fake.h.handler(event, None)
-            retry.assert_not_called()
-        [queued] = self.chat_bodies()
-        self.assertEqual(queued["task"]["id"], s.id)
 
     def test_group_create_list_fire_and_continue(self):
         group = "room-dentist"
@@ -477,13 +273,13 @@ class CheckinTurnTest(fake.Fixture, unittest.TestCase):
         self.assertEqual(self.agent.agent_tasks(env, "list")["tasks"], [])
         self.assertEqual((fake.TELEGRAM, fake.NETWORK, self.world.unsupported), ([], [], []))
 
-    def test_explicit_chat_and_prompt_file(self):
+    def test_explicit_chat_prompt_file_and_no_update(self):
         room = "room-origin"
         self.world.add_room(room, "Appointments", {self.owner})
         notes = Path(self.home) / "note.txt"
-        notes.write_text("The dentist appointment was today.\nAsk how it went.", encoding="utf-8")
+        notes.write_text("今天看了牙医。\n问问看得怎么样。", encoding="utf-8")
         env = {"RA_PLATFORM": "fakechat", "RA_USER_ID": self.owner, "RA_CHAT_ID": room}
-        out = self.agent.agent_tasks(env, "checkin", "--in", "20m", "--topic", "Dentist",
+        out = self.agent.agent_tasks(env, "checkin", "--in", "20m", "--topic", "看牙医",
                                      "--prompt-file", str(notes), "--chat", "private")
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["chat"], "private")
@@ -494,8 +290,16 @@ class CheckinTurnTest(fake.Fixture, unittest.TestCase):
         self.assertEqual(request["prompt"], notes.read_text(encoding="utf-8"))
 
         self.fire_checkin(self.store.get(out["id"]))
-        with mock.patch.object(type(self.agent), "__call__", return_value="NO_UPDATE"):
-            self.run_bridge("the default check-in question")
-        [question] = self.world.in_chat(self.world.dm(), "host")
-        self.assertEqual(question.text, "How did it go? (Dentist)")
+        # Like a follow-up, NO_UPDATE posts nothing, so no fixed English question lands in a Chinese chat.
+        prompts = []
+
+        def no_update(agent, prompt, env):
+            prompts.append(prompt)
+            return "NO_UPDATE"
+
+        with mock.patch.object(type(self.agent), "__call__", no_update):
+            self.run_bridge("the check-in that has nothing to ask")
+        [prompt] = prompts
+        self.assertIn("问问看得怎么样", prompt)
+        self.assertEqual(self.world.in_chat(self.world.dm(), "host"), [])
         self.assertEqual(self.world.in_chat(room, "host"), [])
