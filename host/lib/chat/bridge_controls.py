@@ -718,7 +718,7 @@ class Controls:
         t, due, stale = int(t or time.time()), [], []
         with self.lock:
             for key, chat in self.state.items():
-                if not isinstance(chat, dict):
+                if not isinstance(chat, dict) or chat.get("platform"):  # another channel's chat (mark_platform)
                     continue
                 old = chat_idle.stale_edit(chat)
                 if old:

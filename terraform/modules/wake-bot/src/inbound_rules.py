@@ -3,7 +3,9 @@ what wakes the host, what is recorded and what is refused. No platform field nam
 request (telegram_inbound.py).
 
 Every message queued here carries body(): the same fields for every platform plus "platform", the destination's.
-Answers go out through the send port (cards.answer), and the command table is handler.COMMANDS.
+Answers go out through the send port (cards.answer): a chat message's (the refusal, the file limit, the note that the
+host is starting) to its own destination, so on its own platform; the slash commands still answer a bare chat id (a
+Telegram chat). The command table is handler.COMMANDS.
 """
 
 import re
@@ -44,15 +46,15 @@ def handle_message(event, headers):
             telegram_settings.record("set" if len(text.split()) > 1 else "show", "refused", "system",
                                      reason="not_owner")
         print(f"rejected {event.destination.platform} user {user_id}")
-        return cards.answer(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
+        return cards.answer(event.destination, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
 
     group_order = {"update_id": event.order} if event.group else {}
     if file:
         if file.limit and (file.size or 0) > file.limit:
             mb = 1024 * 1024
-            return cards.answer(chat_id, notice("❌ File too big", ("Size", f"{file.size / mb:.1f} MB"),
-                                                ("Limit", f"{file.limit // mb} MB (bot downloads)"),
-                                                "Nothing was sent to the agent."))
+            return cards.answer(event.destination, notice("❌ File too big", ("Size", f"{file.size / mb:.1f} MB"),
+                                                          ("Limit", f"{file.limit // mb} MB (bot downloads)"),
+                                                          "Nothing was sent to the agent."))
         return forward_to_chat(event, **group_order)  # a caption is never a command
     if not text.startswith("/"):
         return forward_to_chat(event, **group_order)  # chat: the agent answers, in order
@@ -83,7 +85,7 @@ def body(event, **extra):
 def forward_to_chat(event, **extra):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not h.CHAT_QUEUE_URL:
-        return cards.answer(event.destination.chat_id, HELP)
+        return cards.answer(event.destination, HELP)
     file, quote = event.file, event.quote
     if file:
         extra["file"] = {"kind": file.kind, "file_id": file.file_id, "name": file.name, "mime": file.mime,
@@ -94,7 +96,7 @@ def forward_to_chat(event, **extra):
         extra["reply_to"] = {"from": quote.author, "name": quote.name, "text": quote.text, "partial": quote.partial,
                              "media": quote.media, "message_id": quote.message_id}
     note = h.queue_for_bridge(body(event, **extra))
-    return cards.answer(event.destination.chat_id, note) if note else h.http(200, "ok")  # running: it replies
+    return cards.answer(event.destination, note) if note else h.http(200, "ok")  # running: it replies
 
 
 # Bridge commands that change something (or that the owner's rule wants seen), recorded here when the queue

@@ -3,6 +3,11 @@
 DEFAULT_PLATFORM = "telegram"  # a chat id with no platform (old requests, tasks and state) is a Telegram chat
 
 
+def channel_platform(channel):
+    """A chat channel's platform: its `platform`; a channel without one (older bindings, test doubles) is Telegram's."""
+    return getattr(channel, "platform", None) or DEFAULT_PLATFORM
+
+
 def configured_notice_adapter(platform=DEFAULT_PLATFORM):
     """The host notice binding for this chat platform, or None when the platform has none.
 

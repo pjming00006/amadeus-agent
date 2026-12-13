@@ -1,17 +1,27 @@
 """The chat bridge's queue loop (Bridge): long-polls the SQS queue the chat webhook fills, answers commands at once
 (lib/chat/bridge_controls.py), hands host button taps to lib/chat/bridge_buttons.py and runs agent turns on worker
-threads (lib/chat/bridge_workers.py) through lib/chat/turn_core.py. Platform-neutral: it takes a turn_channel.TurnChannel; lib/chat/telegram_bridge.py
-builds the Telegram one and starts the loop.
+threads (lib/chat/bridge_workers.py) through lib/chat/turn_core.py. Platform-neutral: it takes its
+turn_channel.TurnChannels; lib/chat/telegram_bridge.py builds the Telegram one and starts the loop.
+
+Channels: one per platform (Bridge.channels; today only Telegram's is configured). The first is the main channel
+(Bridge.notices): commands, host buttons, reactions, approvals, owner notices and the bridge's own features (overview,
+idle and GPU notices, group cards) use it. A queued body belongs to its "platform" (none: telegram, like every older
+body). A chat's body for a platform with no channel here is never answered on another one: it is dropped with a
+traced refusal (bridge.platform, no_channel). On another configured channel only agent turns run (chat messages and
+scheduled tasks, on that channel: Turn.channel); anything else from it is dropped the same way (main_channel_only).
+Bodies without a chat (the Lambda's activity events, PR rescans, CI runs) are the main channel's.
 """
 
 import collections
 import json
+import re
 import threading
 import time
 
 import host_config  # same directory
 import idle_stop
 from chat.settings_barrier import SettingsBarrier
+from chat import DEFAULT_PLATFORM, channel_platform
 from chat import bridge_buttons, chat_album, chat_decisions, group_cards, overview
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, mail_turns, turn_core
 from chat.bridge_controls import Controls, command_name
@@ -59,15 +69,44 @@ def queue_timestamp(message):
     return int((message.get("Attributes") or {}).get("SentTimestamp") or 0)
 
 
+PLATFORM_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")  # a platform's name in a refusal's trace event
+
+
+def body_platform(body):
+    """The chat platform a queued body belongs to: its "platform"; none (every body before platforms): telegram."""
+    return str(body.get("platform") or DEFAULT_PLATFORM)
+
+
+def turn_only(body):
+    """A body another (not the main) channel may run: a chat message (a file's caption too, even one that starts with
+    "/": dispatch never reads a caption as a command) or a scheduled task's run, which become an agent turn on that
+    channel. Commands (a /here caption included), host buttons, reactions, approvals, group cards and group
+    lifecycle events are the main channel's."""
+    if body.get("task"):
+        return True
+    if (body.get("command") or email_relay.wanted(body)
+            or {"group_card_event", "reaction", chat_decisions.PUSH_KEY} & body.keys()):
+        return False
+    text = (body.get("text") or "").strip()
+    if not text.startswith("/"):
+        return True
+    return bool(body.get("file")) and command_name(text) != "here"  # as dispatch reads it
+
+
 class Bridge(Controls, Workers):
     tb = turn_core  # bridge_controls and bridge_workers reach the turn core's functions through it
 
-    def __init__(self, channel, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
+    def __init__(self, channels, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
                  keep_awake=False):
+        """channels: a turn_channel.TurnChannel, or a list of them (one per platform; the first is the main one)."""
         self.sqs, self.queue_url = sqs_client, queue_url
-        self.notices = channel          # everything sent to a chat, turns included (turn_channel.TurnChannel)
+        channels = list(channels) if isinstance(channels, (list, tuple)) else [channels]
+        self.channels = {channel_platform(c): c for c in channels}
+        if len(self.channels) != len(channels):
+            raise ValueError("one channel per platform")
+        self.notices = channels[0]      # the main channel: commands, buttons, notices, features (see the module doc)
         self.groups = self.notices.groups
-        self.tb.NOTICES = self.notices  # run_agent's side notices (gpu_wake)
+        self.tb.NOTICES = self.notices  # run_agent's side notices outside a bridge turn (gpu_wake)
         self.owner = owner              # the owner's chat (= user) id for forwarded-email turns; None: off
         # idle_stop marker (None: don't keep one, e.g. tests); activity() -> the default
         # agent's last transcript write (epoch), snapshotted when a task is queued.
@@ -138,6 +177,11 @@ class Bridge(Controls, Workers):
             log(f"dropping unreadable message {mid}")
             self.delete(receipt)
             return
+        channel = self.channel_of(body)
+        if channel is None:
+            return self.refuse_platform(body, receipt, "no_channel")
+        if channel is not self.notices and not turn_only(body):
+            return self.refuse_platform(body, receipt, "main_channel_only")
         sent = queue_timestamp(m)
         cards = getattr(self, "group_cards", None)
         if kind := body.get("group_card_event"):
@@ -168,7 +212,7 @@ class Bridge(Controls, Workers):
             return self.unattended(body, receipt)
         text = (body.get("text") or "").strip()
         task = body.get("task")
-        if (cards and body.get("group_interaction") and cards.owner(body) and not task
+        if (cards and channel is self.notices and body.get("group_interaction") and cards.owner(body) and not task
                 and not (text.startswith("/") and command_name(text) == "overview")):
             cards.submit("observe", body)
         if task:
@@ -196,6 +240,36 @@ class Bridge(Controls, Workers):
             chat_album.arrived(self.album_seen, body)
             if task:
                 self.mark(idle_stop.on_task_queued(self.marker, task.get("id"), activity, int(time.time())))
+
+    def channel_of(self, body):
+        """The channel a queued body is answered on: its platform's (None: no channel for it here). A body that
+        names no chat and no platform (the Lambda's activity events, PR rescans, CI runs) is the main channel's; a
+        group event without a chat_id (a migration) still belongs to the platform it names."""
+        if not isinstance(body, dict) or not {"chat_id", "platform", "group_card_event"} & body.keys():
+            return self.notices
+        platform = body_platform(body)
+        if platform == channel_platform(self.notices):
+            return self.notices
+        return self.channels.get(platform)
+
+    def mark_platform(self, key, platform):
+        """A chat on another channel than the main one: its state names the platform (a main-channel chat's never
+        does), so the idle notices, which go to the main channel, leave it alone."""
+        with self.lock:
+            chat = self.state.get(key)
+            if isinstance(chat, dict) and chat.get("platform") != platform:
+                chat["platform"] = platform
+                self.tb.save_state(self.state)
+
+    def refuse_platform(self, body, receipt, reason):
+        """Drop a body this bridge mustn't answer (see the module doc): deleted, with a traced refusal."""
+        self.delete(receipt)
+        platform = body_platform(body)
+        tracing.write_action("bridge", "bridge.platform", "refused", reason,
+                             tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id(),
+                             platform=platform if PLATFORM_NAME.fullmatch(platform) else "(other)",
+                             task=bool(body.get("task")))
+        log(f"dropped a message for platform {platform[:40]!r}: {reason}")
 
     def mark(self, marker):
         """Saves the idle_stop marker. Call with self.cond held, so the main thread and the

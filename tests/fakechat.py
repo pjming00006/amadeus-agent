@@ -17,7 +17,8 @@ Host side:
   platform from it (the e2e test's "otherchat").
 
 Ids are opaque text: chats "dm-<user>" (one-to-one) and "room-..." (groups), messages "m1", "m2", ... User ids are
-text too (the e2e test uses digits only because the owner check still int()s them). Anything a step needs and the fake
+text too (the e2e test's default owner has digits only; TextOwnerTest uses "U-ann"). World.moves: a chat that has a
+new id (old -> new): the host's send there is refused with the new id, and the Lambda's chat state says so. Anything a step needs and the fake
 doesn't do is noted in World.unsupported (a test asserts it stays empty), never sent anywhere else.
 """
 
@@ -51,6 +52,7 @@ class World:
         self.owner, self.others = owner, tuple(others)
         self.chats = {f"dm-{owner}": {"members": {owner}, "title": None}}
         self.messages, self.toasts, self.unsupported = [], [], []
+        self.moves = {}  # chat -> its new id (a group the platform moved)
         self.ids = itertools.count(1)
         self.clock = clock or time.time
         self.lock = threading.Lock()
@@ -167,6 +169,10 @@ class Chats:
         import chats
 
         chat = self.world.chats.get(str(destination))
+        new = self.world.moves.get(str(destination))
+        if new:
+            return chats.State(title=(chat or {}).get("title"), reachable=False,
+                               moved_to=chats.Destination(PLATFORM, new), error="chat moved")
         return chats.State(title=(chat or {}).get("title"), reachable=chat is not None,
                            error=None if chat else "chat not found")
 
@@ -265,6 +271,9 @@ class Channel:
         from chat import owner_notice
 
         chat = self.chat(destination)
+        if chat in self.world.moves:  # refused, naming the new id (as Telegram's migrate_to_chat_id)
+            return owner_notice.Delivery(None, self.destination(chat), failure=owner_notice.SendFailure(
+                "chat moved", "migrated", self.world.moves[chat]))
         shown = self.world.show(chat, "host", "text", text, tuple(buttons or ()))
         return owner_notice.Delivery([shown.id], self.destination(chat))
 

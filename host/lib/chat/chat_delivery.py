@@ -6,6 +6,7 @@ import json
 import pathlib
 from dataclasses import dataclass, replace
 
+from chat import DEFAULT_PLATFORM, channel_platform
 from peer_keyboard import FALLBACK_PREFIX
 
 REASONS = {
@@ -70,14 +71,17 @@ def with_note(text, line, markdown=False):
     return f"{head}\n{line}" + (f"\n{rest}" if rest else "")
 
 
-def report(what, chat_id, reason, sent_to=None, *, notice_only=False, daily_fallback=False):
-    """Tell the Lambda where the send went. A notice-only report records the route check in the activity log."""
+def report(what, chat_id, reason, sent_to=None, *, notice_only=False, daily_fallback=False, platform=DEFAULT_PLATFORM):
+    """Tell the Lambda where the send went. A notice-only report records the route check in the activity log.
+    platform: the chat ids' (the channel's the send went through); a Telegram request names none, as before."""
     import host_config
 
     kind, ident = what
     try:
-        cfg = host_config.chat_config()
+        cfg = host_config.chat_config(platform=platform)
         req = {"action": "chat_gone", "kind": kind, "id": str(ident), "chat_id": str(chat_id), "reason": reason}
+        if platform != DEFAULT_PLATFORM:
+            req["platform"] = platform
         if notice_only:
             req["notice_only"] = True
         if daily_fallback:
@@ -136,7 +140,8 @@ def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=
     # A cached migration only changes the notice.
     if claimed or (raw_reason is not None and fallback.reason == "migrated"):
         report(report_what or what, str(fallback.chat_id), raw_reason or reason,
-               sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True)
+               sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True,
+               platform=channel_platform(notices))
     return replace(sent, ids=ids, reason=raw_reason or reason, fell_back=True, asked=str(fallback.chat_id),
                     fallback=fallback)
 
@@ -161,7 +166,7 @@ def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=No
         moved = notices.send_text(Origin(new), text, **kw)
         if moved.ids:
             host_config.log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
-            report(report_what or what, str(chat_id), reason, sent_to=new)
+            report(report_what or what, str(chat_id), reason, sent_to=new, platform=channel_platform(notices))
             return replace(moved, reason=reason, moved_to=new, asked=str(chat_id))
         if moved.failure:
             reason = moved.failure.reason
@@ -173,10 +178,11 @@ def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=No
         line = fallback_note(what, fallback)
         rerouted = alternate(with_note(text, line, kw.get("markdown")), **kw)
         if rerouted is not None:
-            report(report_what or what, str(chat_id), reason, sent_to=rerouted.chat_id if rerouted.ids else None)
+            report(report_what or what, str(chat_id), reason, sent_to=rerouted.chat_id if rerouted.ids else None,
+                   platform=channel_platform(notices))
             return replace(rerouted, asked=str(chat_id), fell_back=True)
     if not owner or str(owner) == str(chat_id):
-        report(report_what or what, str(chat_id), reason)
+        report(report_what or what, str(chat_id), reason, platform=channel_platform(notices))
         return replace(sent, ids=[], reason=reason, asked=str(chat_id))
     return send_fallback(notices, owner, text, what, Fallback(str(chat_id), gone.code, group_title), exact=exact,
                          trace_id=trace_id, report_what=report_what, raw_reason=reason, **kw)
