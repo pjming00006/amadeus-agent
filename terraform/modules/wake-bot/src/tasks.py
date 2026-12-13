@@ -84,8 +84,9 @@ import os
 import re
 import secrets as pysecrets
 from calendar import monthrange
+from collections import Counter
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
 from itertools import pairwise
 from zoneinfo import ZoneInfo
@@ -114,6 +115,8 @@ MIN_INTERVAL_MINUTES = 15
 MAX_PROMPT = 4000  # the scheduler stores at most 8 KB per task
 
 FOLLOWUP = "followup"
+CHECKIN = "checkin"
+BOUNDED_KINDS = (FOLLOWUP, CHECKIN)
 TODO = "todo"
 TODO_MAX_TEXT = 1000  # the card shows it in full
 FOLLOWUP_MIN_MINUTES = 15
@@ -132,6 +135,19 @@ FOLLOWUP_PREAMBLE = (
     "(agent-tasks): if something like that seems needed, suggest it to the owner in your reply instead. "
     "If nothing changed and there is nothing worth telling the owner, reply with exactly NO_UPDATE "
     "and nothing else.\n\nYour note for this follow-up:\n")
+CHECKIN_MAX_DAYS = 30
+CHECKIN_MAX_PENDING = 20
+CHECKIN_MAX_PER_DAY = 2
+CHECKIN_TOPIC_MAX = 200
+CHECKIN_MORNING = time(8, 30)
+CHECKIN_NIGHT = time(22)
+CHECKIN_PREAMBLE = (
+    "[Automatic check-in] You set this check-in earlier. Ask the owner one short, warm, natural "
+    "question about the note in the owner's language. Always ask the question, even if you have "
+    "no update. You may read and check things. Do not send email, share Drive files, start dev jobs "
+    "or create tasks, follow-ups or check-ins. Suggest those actions to the owner instead.\n\n"
+    "Your note for this check-in:\n")
+TASK_ID = re.compile(r"[tfc][0-9a-f]{4}")
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -397,7 +413,7 @@ def limit_conflict(key, value):
                 return f"Schedule {schedule.id} runs more often."
         return None
     followups = key == "followup_pending"
-    count = sum(is_followup(s, t) == followups for s, t in items)
+    count = sum(is_followup(s, t) == followups for s, t in items if t.get("kind") != CHECKIN)
     return f"{count} {'follow-ups are waiting' if followups else 'schedules already exist'}." if count > value else None
 
 
@@ -514,23 +530,21 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
         raise ValueError(f"Prompt is too long (max {MAX_PROMPT} characters).")
     if preferences is not None:
         preferences = task_preferences.validate(preferences)
-        if preferences and kind in (TODO, FOLLOWUP):
+        if preferences and kind in (TODO, *BOUNDED_KINDS):
             raise ValueError("Execution settings are for scheduled agent tasks.")
     zone_name = tz_name()
     end = end_of_day_utc(until) if until else None
-    if kind == FOLLOWUP:
+    if kind in BOUNDED_KINDS:
         validate_expression(expression, minimum=0)
     else:
         minimum, capacity = settings_runtime.values("tasks_min_interval", "tasks_max")
         validate_expression(expression, minimum=minimum, now=now_utc().astimezone(tz(zone_name)), end=end)
     if kind == TODO and (expression.startswith("rate(") or next_run(expression) is None):
         raise ValueError("A to-do needs a clock time: --at, or a cron() schedule (not rate()).")
-    # Follow-ups have their own limits (create_followup) and don't take the owner's task slots.
-    if kind != FOLLOWUP:
-        if sum(not is_followup(s, t) for s, t in live(list_all())) >= capacity:
-            raise ValueError(f"Task limit is {capacity} live schedules. Cancel a schedule or change the quota.")
+    if kind not in BOUNDED_KINDS and sum(not is_bounded(s, t) for s, t in live(list_all())) >= capacity:
+        raise ValueError(f"Task limit is {capacity} live schedules. Cancel a schedule or change the quota.")
 
-    task_id = new_task_id("f" if kind == FOLLOWUP else "t")
+    task_id = new_task_id({FOLLOWUP: "f", CHECKIN: "c"}.get(kind, "t"))
     task = {"id": task_id, **chats.to_stored(destination), "user_id": str(user_id), "profile_id": profile_id,
             "prompt": prompt, "summary": shorten(summary)}
     if name := task_profile_name(profile_id, profile_name):
@@ -538,11 +552,11 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
     title = chats.title(destination)
     if title:
         task["chat_title"] = title
-    if kind in (FOLLOWUP, TODO):
+    if kind in (TODO, *BOUNDED_KINDS):
         task["kind"] = kind
     if preferences:
         task["preferences"] = preferences
-    if not nonce and kind not in (FOLLOWUP, TODO):
+    if not nonce and kind not in (TODO, *BOUNDED_KINDS):
         task["instance_id"] = pysecrets.token_hex(16)
     if nonce:
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
@@ -596,25 +610,28 @@ CANCEL_SCHEDULER_FAILED = "Scheduler couldn't complete the cancellation. Try aga
 
 
 def cancel(task_id, *, actor, via=None):
-    """Block unattended replay before deleting a task or disabling a pending follow-up."""
+    """Block unattended replay before deleting a task or disabling a pending follow-up or check-in."""
     followup = is_followup_id(task_id)
+    checkin = is_checkin_id(task_id)
+    bounded = followup or checkin
     source = "followup" if followup else "task"
     task = {}
 
     def record(action, outcome, reason=None, *, require_storage=False):
         return activity.record(source, action, outcome, task_id, actor,
                                task.get("summary", "") if outcome != "noop" else "",
-                               {"via": via, "origin_trace_id": task.get("origin_trace_id"), "reason": reason},
+                               {"via": via, "origin_trace_id": task.get("origin_trace_id"), "reason": reason,
+                                **({"kind": CHECKIN} if checkin else {})},
                                require_storage=require_storage)
 
     try:
         if task_id:
             schedule, task = get(task_id)
-            if not followup or pending_followup(schedule):
+            if not bounded or pending_followup(schedule):
                 if record("cancel_intent", "done", require_storage=True) is None:
                     record("cancel", "failed", "cancellation_intent_write_failed")
                     return {"ok": False, "id": task_id, "error": CANCEL_INTENT_FAILED, "retryable": True}
-                if followup:
+                if bounded:
                     schedule_store.update(task_id, enabled=False)
                 else:
                     schedule_store.delete(task_id)
@@ -627,7 +644,7 @@ def cancel(task_id, *, actor, via=None):
         return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}. Try again.",
                 "retryable": True, "scheduler_error": True}
     record("cancel", "noop", "already_gone" if via == "button" else "not_found")
-    why = ("already ran, already cancelled, or never existed" if followup
+    why = ("already ran, already cancelled, or never existed" if bounded
            else "already cancelled, discarded, or never confirmed")
     return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})"}
 
@@ -648,6 +665,14 @@ def is_followup(s, t):
     return t.get("kind") == FOLLOWUP or is_followup_id(t.get("id"))
 
 
+def is_checkin_id(task_id):
+    return isinstance(task_id, str) and bool(re.fullmatch(r"c[0-9a-f]{4}", task_id))
+
+
+def is_bounded(s, t):
+    return t.get("kind") == CHECKIN or is_followup(s, t)
+
+
 def is_todo(t):
     """Classified at creation only: the stored task's own "kind"."""
     return isinstance(t, dict) and t.get("kind") == TODO and not is_followup_id(t.get("id"))
@@ -666,15 +691,14 @@ def is_one_time(s):
 def ran_one_time(s, t, now):
     """A one-time task (not a follow-up) more than FOLLOWUP_RETRY_WINDOW past its time: handle_scheduled
     deletes it once it fired, so this one was never delivered or wasn't deleted. Nothing more will come."""
-    return not is_followup(s, t) and is_one_time(s) and finished_followup(replace(s, enabled=True), now)
+    return not is_bounded(s, t) and is_one_time(s) and finished_followup(replace(s, enabled=True), now)
 
 
 def live(items, now=None):
-    """Tasks, minus follow-ups that already ran or were cancelled (kept only for the daily count) and
-    one-time tasks past their time."""
+    """Show pending check-ins and follow-ups alongside the ordinary schedules."""
     now = now or now_local()
     return [(s, t) for s, t in items
-            if (not is_followup(s, t) or pending_followup(s, now)) and not ran_one_time(s, t, now)]
+            if (not is_bounded(s, t) or pending_followup(s, now)) and not ran_one_time(s, t, now)]
 
 
 def start_of_today(now):
@@ -693,20 +717,25 @@ def finished_followup(s, now):
         when.astimezone(timezone.utc) < now.astimezone(timezone.utc) - FOLLOWUP_RETRY_WINDOW
 
 
+def expired_checkin(s, t, now):
+    """Like a finished follow-up, but kept through its own local day: the 2-per-day limit counts it."""
+    return (t.get("kind") == CHECKIN and finished_followup(s, now) and not created_today(s, now)
+            and checkin_day(s, now) < now.date())
+
+
 def prune(items, now=None):
-    """Delete finished follow-ups created before today (local) and one-time tasks past their time;
-    returns the rest."""
+    """Delete finished one-time schedules once their retry window and any quota retention have passed."""
     now = now or now_local()
     keep = []
     for s, t in items:
         if (is_followup(s, t) and finished_followup(s, now) and not created_today(s, now)) or \
-                ran_one_time(s, t, now):
+                expired_checkin(s, t, now) or ran_one_time(s, t, now):
             try:
                 schedule_store.delete(s.id)
             except schedule_store.NotFound:
                 pass
             else:
-                if not s.enabled and not is_followup(s, t):
+                if not s.enabled and not is_bounded(s, t):
                     activity.record("task", "expire", "expired", s.id, "system",
                                     details={"origin_trace_id": t.get("origin_trace_id")})
             continue
@@ -724,7 +753,7 @@ FIRE_LATE = FOLLOWUP_RETRY_WINDOW + timedelta(minutes=10)  # Scheduler's retries
 
 
 def is_task_id(task_id):
-    return isinstance(task_id, str) and bool(re.fullmatch(r"[tf][0-9a-f]{4}", task_id))
+    return isinstance(task_id, str) and bool(TASK_ID.fullmatch(task_id))
 
 
 def utc(dt):
@@ -785,9 +814,9 @@ def fired(event_task, now=None, *, firing_key=None, scheduled_time=None):
 
 
 def after_fire(s, t):
-    """A one-time task (not a follow-up: those are kept for the daily count) is deleted once queued,
+    """A one-time task (not a follow-up or check-in: those are kept for their limits) is deleted once queued,
     so the same id can't be fired twice."""
-    if is_followup(s, t) or not is_one_time(s):
+    if is_bounded(s, t) or not is_one_time(s):
         return
     try:
         schedule_store.delete(s.id)
@@ -829,8 +858,8 @@ def refused_fire(event_task, reason):
     """Activity event for a refused firing: the id (when it looks like one) and the reason code only."""
     task_id = event_task.get("id") if isinstance(event_task, dict) else None
     task_id = task_id if is_task_id(task_id) else None
-    activity.record("followup" if is_followup_id(task_id) else "task", "fire", "refused", task_id, "system", "",
-                    {"reason": reason})
+    details = {"reason": reason, **({"kind": CHECKIN} if is_checkin_id(task_id) else {})}
+    activity.record("followup" if is_followup_id(task_id) else "task", "fire", "refused", task_id, "system", "", details)
 
 
 DURATION = re.compile(r"(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?", re.I)
@@ -938,14 +967,98 @@ def create_followup(req):
             "profile": d["profile"], **({"profile_name": d["profile_name"]} if "profile_name" in d else {})}
 
 
+def checkin_time(req, now):
+    """Resolve a local minute, then move quiet-hour requests to the next open minute."""
+    in_value, at_value = req.get("in"), req.get("at")
+    if bool(in_value) == bool(at_value):
+        raise ValueError("A check-in needs exactly one of --in or --at.")
+    zone = now.tzinfo
+    minimum = timedelta(minutes=FOLLOWUP_MIN_MINUTES)
+    maximum = timedelta(days=CHECKIN_MAX_DAYS)
+    if in_value:
+        try:
+            delay = parse_duration(in_value)
+        except OverflowError:
+            raise ValueError(f"A check-in can be at most {CHECKIN_MAX_DAYS} days ahead.") from None
+        if delay > maximum:
+            raise ValueError(f"A check-in can be at most {CHECKIN_MAX_DAYS} days ahead.")
+        requested = (utc(now) + delay).astimezone(zone)
+    else:
+        requested = next_run(at_expression(at_value), now, zone=zone)
+    if utc(requested) - utc(now) < minimum:
+        raise ValueError(f"A check-in must be at least {FOLLOWUP_MIN_MINUTES} minutes ahead.")
+    when = requested.replace(second=0, microsecond=0)
+    if utc(when) - utc(now) < minimum:
+        when = (utc(when) + timedelta(minutes=1)).astimezone(zone)
+    if requested.time() < CHECKIN_MORNING or when.time() >= CHECKIN_NIGHT:
+        day = when.date() + timedelta(days=when.time() >= CHECKIN_NIGHT)
+        when = datetime.combine(day, CHECKIN_MORNING, tzinfo=zone)
+        moved_from = requested
+    else:
+        moved_from = None
+    if utc(when) - utc(now) > maximum:
+        raise ValueError(f"A check-in can be at most {CHECKIN_MAX_DAYS} days ahead, including quiet hours.")
+    if when.fold or utc(when).astimezone(zone) != when:
+        raise ValueError("Pick a time outside the local clock change.")
+    return when, moved_from
+
+
+def checkin_day(schedule, now):
+    when = next_run(schedule.expression, now, zone=schedule_zone(schedule))
+    return when.astimezone(now.tzinfo).date()
+
+
+def create_checkin(req):
+    if req.get("origin_kind") in (FOLLOWUP, CHECKIN, "jobfail", "peer_mail"):
+        raise ValueError("This turn can't set a check-in. Suggest it to the owner instead.")
+    dest = destination_in(req.get("chat_id"), "A check-in needs an owner chat.", request_platform(req))
+    user_id = str(req.get("user_id") or "")
+    if user_id not in h.ALLOWED_USER_IDS or not chats.owner_in(dest):
+        raise ValueError("Choose a chat that the owner and bot are in. See `agent-tasks chats`.")
+    topic, prompt = req.get("topic"), req.get("prompt")
+    if not isinstance(topic, str) or not topic.strip() or len(topic.splitlines()) != 1 or len(topic) > CHECKIN_TOPIC_MAX:
+        raise ValueError(f"--topic needs one line of up to {CHECKIN_TOPIC_MAX} characters.")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("A check-in needs --prompt.")
+    if utf16_len(prompt.strip()) > FOLLOWUP_MAX_PROMPT:
+        raise ValueError(f"--prompt can have up to {FOLLOWUP_MAX_PROMPT} characters. Emoji count as two.")
+    with settings_runtime.admission():
+        now = now_local()
+        when, moved_from = checkin_time(req, now)
+        stored = list_all()
+        if any(t.get("nonce") == req["nonce"] for _, t in stored):
+            raise ValueError("This signed request was used already. Run agent-tasks again.")
+        items = [(s, t) for s, t in prune(stored, now) if t.get("kind") == CHECKIN]
+        if sum(pending_followup(s, now) for s, _ in items) >= CHECKIN_MAX_PENDING:
+            raise ValueError(f"{CHECKIN_MAX_PENDING} check-ins are waiting. Cancel one before setting another.")
+        days = Counter(checkin_day(s, now) for s, _ in items if s.enabled)
+        day = when.date()
+        while days[day] >= CHECKIN_MAX_PER_DAY:
+            day += timedelta(days=1)
+        if day != when.date():
+            raise ValueError(f"Two check-ins are already set for {when:%a %b %d}. "
+                             f"The next day with room is {day:%Y-%m-%d}.")
+        task_id = _create(dest, user_id, CHECKIN_PREAMBLE + prompt.strip(), topic, f"at({when:%Y-%m-%dT%H:%M:00})",
+                          enabled=True, kind=CHECKIN, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
+                          profile_id=request_pin(req), profile_name=req.get("profile_name"))
+    d = as_dict(*get(task_id), now=now)
+    out = {k: d[k] for k in ("id", "kind", "state", "schedule", "timezone", "next_run", "profile", "chat")}
+    if d.get("profile_name"):
+        out["profile_name"] = d["profile_name"]
+    if moved_from is not None:
+        out["moved_from"] = f"{moved_from:%Y-%m-%d %H:%M}"
+    return dict(out, ok=True)
+
+
 def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
 def as_dict(s, t, now=None, inspect_settings=False):
     zone = schedule_zone(s)
-    followup = is_followup(s, t)
-    prompt = t.get("prompt") or ""
+    kind = FOLLOWUP if is_followup(s, t) else CHECKIN if t.get("kind") == CHECKIN else TODO if is_todo(t) else "task"
+    preamble = {FOLLOWUP: FOLLOWUP_PREAMBLE, CHECKIN: CHECKIN_PREAMBLE}.get(kind)
+    prompt = (t.get("prompt") or "").removeprefix(preamble) if preamble else t.get("prompt")
     prefs = t.get("preferences", {})
     routing = t
     state = {}
@@ -962,13 +1075,13 @@ def as_dict(s, t, now=None, inspect_settings=False):
         **({"legacy_routing": True} if legacy and not is_todo(t) else {}),
         **({"legacy_account_unverified": True} if legacy and not is_todo(t) and not profile
            and legacy_task_account_unverified(routing) else {}),
-        "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
-        "state": "active" if s.enabled else "cancelled" if followup else "pending",
+        "id": t["id"], "kind": kind,
+        "state": "active" if s.enabled else "cancelled" if kind in BOUNDED_KINDS else "pending",
         "schedule": s.expression, "timezone": s.timezone,
         "until": s.end.astimezone(zone).strftime("%Y-%m-%d") if s.end else None,
         "summary": t.get("summary"), "profile": profile or "default",
         **({"profile_name": name} if name else {}),
-        "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
+        "prompt": prompt,
         "chat": chat_label(t),
         "next_run": next_run_text(s.expression, now, end=s.end, zone=zone),
         "active_since": active_since(s),
@@ -1028,7 +1141,7 @@ def card(s, t, now=None):
     if d["state"] == "pending":
         emoji, state = "⏳", "to-do, pending (waiting for Confirm)" if todo else "pending (waiting for Confirm)"
     elif d["state"] == "active":
-        emoji, state = "⏰", "follow-up" if d["kind"] == FOLLOWUP else "to-do" if todo else "active"
+        emoji, state = "⏰", {FOLLOWUP: "follow-up", CHECKIN: "check-in", TODO: "to-do"}.get(d["kind"], "active")
     else:
         emoji, state = "🗑", d["state"]
     head = " · ".join(x for x in (since and f"{since:%m/%d %H:%M}", d["id"], state) if x)
@@ -1079,9 +1192,10 @@ def list_for_chat(chat_id, user_id):
 # --- Host requests (agent-tasks) --------------------------------------------
 
 def handle_request(req):
-    """Called by the host's agent-tasks tool via lambda:Invoke. Never enables a task (create), except
-    a follow-up, which is bounded instead (create_followup). Every create/followup/cancel is recorded in the
-    activity log as the agent's (actor "agent")."""
+    """Handle agent-tasks requests. Ordinary tasks wait for approval. Follow-ups and check-ins have quotas.
+
+    The activity log records changes requested by the agent.
+    """
     out = run_request(req)
     action = req.get("action") if isinstance(req, dict) else None
     if action == "edit":
@@ -1102,23 +1216,27 @@ def handle_request(req):
                              **request_origin(req)))
     if action == "cancel" and not is_task_id(req.get("id")):
         activity.record("task", "cancel", "refused", actor="agent", details={"reason": out.get("error")})
-    if action in ("create", FOLLOWUP) and isinstance(out, dict):
+    if action in ("create", *BOUNDED_KINDS) and isinstance(out, dict):
         tid = out.get("id") if isinstance(out.get("id"), str) and TASK_ID.fullmatch(out["id"]) else None
         source = "followup" if action == FOLLOWUP or is_followup_id(tid) else "task"
         outcome = (("proposed" if action == "create" else "started")
                    if out.get("ok") else "noop" if out.get("not_found") else "refused")
-        summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
+        if action == CHECKIN:
+            summary = shorten(req["topic"]) if out.get("ok") else ""
+            if out.get("unavailable"):
+                outcome = "failed"
+        else:
+            summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
         details = dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
-                        "kind": TODO if action == "create" and req.get("kind") == TODO else None,
-                        "trace_id": req.get("trace_id") if out.get("ok") else None,
+                        "kind": CHECKIN if action == CHECKIN else TODO if action == "create" and req.get("kind") == TODO else None,
+                        "trace_id": valid_trace_id(req.get("trace_id")) if out.get("ok") else None,
                         "origin_trace_id": out.pop("origin_trace_id", None)},
                        **request_origin(req))
         activity.record(source, action, outcome, tid, "agent", summary, details)
     return out
 
 
-TASK_ID = re.compile(r"[tf][0-9a-f]{4}")
-CHAT_ACTIONS = ("create", FOLLOWUP, "edit", "move", "chats", "chat_gone")  # requests naming chats (chat ids, known)
+CHAT_ACTIONS = ("create", *BOUNDED_KINDS, "edit", "move", "chats", "chat_gone")
 CONV_ID = re.compile(r"[0-9a-f]{8}")
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
 
@@ -1153,7 +1271,7 @@ def request_origin(req):
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
         out["conv"] = req["conv_id"]
     target = request_chat(req, "chat_id")
-    asked_in = from_chat_of(req) if req.get("action") == "create" else None
+    asked_in = from_chat_of(req) if req.get("action") in ("create", CHECKIN) else None
     if asked_in and asked_in != target:
         out["chat"] = str(asked_in)
         if target:
@@ -1174,7 +1292,7 @@ def request_origin(req):
 # investigation) and no followup/move for a follow-up's run, and sets origin_kind from its own record of the
 # turn. Shared approval key (email_approval.approval_key), own signing domain. list, chats, cancel and chat_gone
 # stay unsigned.
-SIGNED_ACTIONS = ("create", FOLLOWUP, "move", "edit")
+SIGNED_ACTIONS = ("create", *BOUNDED_KINDS, "move", "edit")
 REQUEST_TTL = 300  # ra_common.signed.TASK_TTL
 UNSIGNED = ("Not signed by the host's root, so not done: run it with agent-tasks (which asks `sudo ra-turn sign`). "
             "A failed job's investigation turn can't ask for this, and a follow-up's run can't set follow-ups "
@@ -1197,6 +1315,7 @@ def verify_signed(req, now=None):
     nonce = body.get("nonce")
     if not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)):
         raise ValueError(UNSIGNED)
+    # Check-in creation checks its nonce inside the admission lock.
     if body.get("action") in ("create", FOLLOWUP) and any(t.get("nonce") == nonce for _, t in list_all()):
         raise ValueError("This signed request was used already; run agent-tasks again.")
     return req
@@ -1213,6 +1332,8 @@ def run_request(req):
             return create_request(req)
         if action == FOLLOWUP:
             return create_followup(req)
+        if action == CHECKIN:
+            return create_checkin(req)
         if action == "edit":
             task_id = req.get("id")
             if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
@@ -1246,9 +1367,13 @@ def run_request(req):
         return {"ok": False, "error": str(e)}
     except schedule_store.Rejected as e:
         return {"ok": False, "error": f"Scheduler rejected it: {e}"}
+    except (BotoCoreError, ClientError):
+        if req.get("action") != CHECKIN:
+            raise
+        return {"ok": False, "unavailable": True, "error": "Couldn't verify the check-in. Check the task list before retrying."}
 
 
-GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "decision": "chat", "job": "chat",
+GONE_SOURCES = {"task": "task", FOLLOWUP: FOLLOWUP, CHECKIN: "task", "jobfail": "chat", "decision": "chat", "job": "chat",
                 "devchat": "chat", "mail": "chat", "peer_mail": "chat"}  # devchat: the /devchat group (host lib/chat/dev_chat.py), e.g. it migrated
 
 
@@ -1329,7 +1454,7 @@ def destination_in(value, missing="No current chat: `agent-tasks move` only work
 
 def move_text(t, from_label):
     """The Confirm/Cancel card for moving task t here (re-rendered and byte-compared on the tap)."""
-    kind = "follow-up" if is_followup(None, t) else "task"
+    kind = "follow-up" if is_followup(None, t) else "check-in" if t.get("kind") == CHECKIN else "task"
     return notice(f"⏰ Move {kind} here?", ("Task", t.get("id")), ("Summary", t.get("summary") or ""),
                   ("Now delivers to", from_label),
                   "Tap Confirm to get its results in this chat. Nothing changes until you do.")
@@ -1347,8 +1472,9 @@ def move_request(req):
         return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id}"}
     (s, t), = with_titles([(s, t)])
     out = {"id": task_id, "summary": t.get("summary") or "", "from_chat": str(chats.from_stored(t))}
-    if is_followup(s, t) and not pending_followup(s):
-        return dict(out, ok=False, error=f"follow-up {task_id} already ran or was cancelled")
+    if is_bounded(s, t) and not pending_followup(s):
+        kind = "follow-up" if is_followup(s, t) else "check-in"
+        return dict(out, ok=False, error=f"{kind} {task_id} already ran or was cancelled")
     if chats.from_stored(t) == dest:
         return dict(out, ok=False, error=f"{task_id} already delivers to this chat ({chat_label(t)}); nothing to move")
     if not chats.owner_in(dest):
@@ -1410,9 +1536,10 @@ def handle_move_callback(tap):
         if chats.from_stored(t) == dest:
             record("noop", summary, reason="already delivers here")
             result = "ℹ️ It already delivers to this chat"
-        elif is_followup(s, t) and not pending_followup(s):
+        elif is_bounded(s, t) and not pending_followup(s):
             record("noop", summary, reason="already ran or was cancelled")
-            result = "ℹ️ This follow-up already ran or was cancelled"
+            kind = "follow-up" if is_followup(s, t) else "check-in"
+            result = f"ℹ️ This {kind} already ran or was cancelled"
         else:
             try:
                 retarget(task_id, t, dest)
@@ -1554,7 +1681,7 @@ def create_request(req):
 
 
 def is_agent_task(schedule, task):
-    return not (is_followup(schedule, task) or is_todo(task))
+    return not (is_bounded(schedule, task) or is_todo(task))
 
 
 def get_active_settings_task(task_id):
@@ -1614,7 +1741,7 @@ def handle_callback(tap):
             and re.fullmatch(r"[0-9a-f]{32}", tap.token)):
         return task_settings.decide(tap, get_active_settings_task)
     ok = (task_card and tap.action in ("on", "del", "mv", "mv2", "mvno", "mvno2")
-          and bool(re.fullmatch(r"[tf][0-9a-f]{4}", tap.request_id)) and not tap.token)
+          and is_task_id(tap.request_id) and not tap.token)
     task_id = tap.request_id if ok else None
     verb = {"on": "confirm", "del": "cancel"}.get(tap.action, "move") if ok else "tap"
 
@@ -1626,7 +1753,7 @@ def handle_callback(tap):
         details = {"reason": reason, "origin_trace_id": task.get("origin_trace_id")}
         activity.record(source, verb, outcome, task_id, h.who(user_id), subject, details)
 
-    if not is_owner(user_id) or not ok or (tap.action == "on" and is_followup_id(task_id)):
+    if not is_owner(user_id) or not ok or (tap.action == "on" and (is_followup_id(task_id) or is_checkin_id(task_id))):
         record("refused", "not the owner" if ok and not is_owner(user_id) else "not allowed")
         return cards.ack(tap, "Not allowed.")
     action = tap.action

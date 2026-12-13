@@ -7,9 +7,9 @@ pick() chooses what a free worker starts (with bridge.cond held):
   - at most MAX_TURNS turns at once, across all chats (one constant: raise it when the host has the memory);
   - task-kind turns (scheduled tasks, follow-ups, mail, jobfail and decision turns: turn_core.turn_kind)
     use at most TASK_TURNS of them, so the last slot is always there for an owner's chat;
-  - a read-only turn (turn_record.READ_ONLY: a failed job's investigation) runs alone: root treats every
-    process of the bridge's service as part of it (ra_common/turn.py), so it starts only when nothing else
-    runs, and nothing starts beside it.
+  - a read-only turn (turn_record.READ_ONLY: a failed job's investigation or a check-in) runs alone: root
+    treats every process of the bridge's service as part of it (ra_common/turn.py), so it starts only when
+    nothing else runs, and nothing starts beside it.
 Running turns are in bridge.running (lane -> Turn); /new, the stay button, /chats, idle notices and albums look
 only at their chat's (lib/chat/bridge_controls.py). Each worker's thread knows its turn (chat_turn.current_turn()), so
 the turn trace event gets queue_ms / slot_wait_ms / concurrency even for unattended turns (lib/tracing/tracing.py).
@@ -46,8 +46,9 @@ def lane(body):
 
 
 def exclusive(body):
-    """A read-only turn (a failed job's investigation): runs with no other turn (pick)."""
-    return any(body.get(k) for k in turn_record.READ_ONLY)
+    """A read-only turn (a failed job's investigation or a check-in): runs with no other turn (pick)."""
+    return (body.get("task") or {}).get("kind") in turn_record.READ_ONLY or any(
+        body.get(k) for k in turn_record.READ_ONLY)
 
 
 INTERRUPTED = {"chat": "Send your message again.", "task": "It runs again at its next scheduled time, if any."}

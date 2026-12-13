@@ -580,8 +580,9 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     s, task, occurrence = found
     trace_id = activity.new_trace_id()
     kind = "followup" if task.get("kind") == "followup" else "task"
+    checkin = task.get("kind") == tasks.CHECKIN
     origin_trace_id = task.get("origin_trace_id")
-    details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id}
+    details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id, **({"kind": tasks.CHECKIN} if checkin else {})}
     if tasks.is_todo(task):
         # A to-do runs no agent: the host's bridge sends its card and keeps the occurrence (lib/chat/todos.py).
         details["kind"] = "todo"
@@ -597,8 +598,9 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
         eventbridge_schedules.migrate_one_time()
         return
     try:
-        state, _ = tasks.task_settings.read(s, task) if kind == "task" else ({}, None)
-        preferences = tasks.task_settings.effective(s, task, state) if kind == "task" else {}
+        stored_settings = kind == "task" and not checkin  # check-ins, like follow-ups, take no task settings
+        state, _ = tasks.task_settings.read(s, task) if stored_settings else ({}, None)
+        preferences = tasks.task_settings.effective(s, task, state) if stored_settings else {}
         send_to_bridge({
             "chat_id": task["chat_id"], "platform": chats.from_stored(task).platform, "user_id": task.get("user_id"),
             "text": task["prompt"], "trace_id": trace_id,

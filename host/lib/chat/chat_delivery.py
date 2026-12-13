@@ -26,6 +26,7 @@ DESTINATIONS = {
     "decision": ("conversation {id}", "Continue in {group} and make the next request there."),
     "task": ("task {id}", "Ask the agent to move the task to {group}."),
     "followup": ("follow-up {id}", "Ask the agent to move the follow-up to {group}."),
+    "checkin": ("check-in {id}", "Continue this check-in here."),
     "todo": ("to-do {id}", "Ask the agent to move the to-do to {group}."),
 }
 REPORT_STATE = pathlib.Path.home() / ".local/state/remote-agent/chat-fallback-reports.json"
