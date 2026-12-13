@@ -274,9 +274,12 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
   the settings barrier where the action takes it, then `tap()`.
 - `tap()` deletes the queue message, refuses a user not allowed (and `decide_job` from anyone but the owner) with a
   `bridge.<action>` refused `not_allowed` trace, then runs the action.
-- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new) or
-  `queue_setting_turn` (new_summary, fallback), runs on a thread, answers through `answer()`, is owner-only, and
-  whether the queue message goes first or after the command ran (`decide_job`). An entry with `reply` (its button
+- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new),
+  `queue_setting_turn` (fallback: under the settings deadline) or `queue_lane_turn` (new_summary: the chat's turn
+  lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
+  whether the queue message goes first or after the command ran (`decide_job`). A command with no entry, and the
+  idle notice's old `idle_new` / `idle_summary` bodies still queued from before a deploy, are refused as out of
+  date (`tap_idle_new`), changing nothing. An entry with `reply` (its button
   name) is a button on every agent answer: `reply_buttons()` gives them, in table order, as neutral
   `owner_notice.CommandButton` (command, label) pairs with no token, so a third one is one more entry.
 
@@ -284,9 +287,11 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
 or follow-up deliveries) carries New Conversation (`new`) and New + Summary (`new_summary`): `turn_core.answer_buttons`
 hands them to the channel's `send_answer(buttons=...)`, on the main channel only (another channel's turns can't
 take host button taps). They hold no state: `new` is exactly `/new` on the chat as it is when the tap is handled,
-`new_summary` runs one summary turn in the chat's lane after any running turn, on the conversation current then
-("Nothing to summarize" with no session). The idle and size notices add only their info line to that answer; the
-silent idle card, their fallback, carries the same pair. Each platform draws them its own way: Telegram's callback
+`new_summary` runs one summary turn in the chat's lane after any running turn, with no settings deadline, on the
+conversation current when the worker takes it, also when the tap arrives after a newer `/new` ("Nothing to
+summarize" with no session). The idle and size notices add only their info line to that answer (the saved `reply_msg` says whether
+that answer carries the pair; the edit sends it again only then, so an error reply gets the line and no buttons); the silent
+idle card, their fallback, carries the same pair. Each platform draws them its own way: Telegram's callback
 data (`chat:new`, `chat:newsum`) lives in `telegram_notices.CALLBACK_DATA` on the host and in `bridge_taps.py`
 (`REPLY_VERBS`, `reply_data()`) in the Lambda, which checks the label, the allowlist and that it's in a chat. The
 idle notice's older token buttons (`chat:idlenew`, `chat:idlesummary`) are refused as out of date.

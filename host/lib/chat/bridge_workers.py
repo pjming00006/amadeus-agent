@@ -94,6 +94,13 @@ class Workers:
         self.settings_barrier.submit(lane(body), sent, body, body["command"], enqueue,
                                      skip=lambda: self.delete(receipt))
 
+    def queue_lane_turn(self, body, mid, receipt, sent):
+        """Run the tap in its place in the chat's turn queue, after any running turn, with no settings deadline:
+        it acts on the conversation current when a worker takes it (New + Summary)."""
+        body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+        with self.cond:
+            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
+
     def bridge_note(self):
         """One line for /host about the chat queue."""
         with self.cond:

@@ -457,10 +457,10 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
             return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
                                   inbound=inbound)
         display = reply if failed else tb.labeled(label, reply)
-        ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False,
-                                        buttons=tb.answer_buttons(channel, failed))
+        buttons = tb.answer_buttons(channel, failed)
+        ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons)
         outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
-        conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts)
+        conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts, bool(buttons))
     finally:
         if not turn.transcript_recorded:
             append(outcome, transcript_record.delivered_text(parts, display) if ids else "")

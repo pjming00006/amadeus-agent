@@ -565,17 +565,18 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     if not commit_turn(state, key, turn, agent, account, session, "turn", update):
         record("aborted")
         return
-    ids, parts, display, outcome = [], [], "", "error"
+    ids, parts, display, outcome, buttons = [], [], "", "error", None
     try:
         if limit is not None:
             if route is None:
                 offer_fallback(channel, msg, label, limit, note=fallback_note)
         else:
             display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
-            ids, parts = send_turn_reply(channel, msg, display, inbound, buttons=answer_buttons(channel, failed))
+            buttons = answer_buttons(channel, failed)
+            ids, parts = send_turn_reply(channel, msg, display, inbound, buttons=buttons)
         outcome = transcript_record.reply_outcome(trace, limited=limit is not None, delivered=bool(ids))
         conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
-        conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts)
+        conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts, bool(buttons))
         if route is not None and limit is not None:
             return continue_route(sys.modules[__name__], channel, state, key, msg, agents, turn, route,
                                   label, limit, fallback_note, trace["trace_id"], inbound=inbound)

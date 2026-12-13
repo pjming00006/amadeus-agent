@@ -11,9 +11,10 @@ The notices have no buttons of their own: every agent answer already carries the
 when the bridge handles it). The notice must not ring the owner's phone, and a new message does even when silent
 (banner, badge). So it is attached to the agent's last reply instead: that message (conversations "reply_msg") gets
 an idle line appended ("💤 Idle 35 min · context ~170k · last reply $0.62", line()) by editMessageText, which
-notifies nobody; the edit sends the same pair again, so the reply keeps it. Only when that can't be done (no known
-message, the reply is older than EDIT_MAX, the text would get too long, or Telegram refuses the edit) is it a silent
-new message ("💤 Conversation idle" card, due()) with the same pair.
+notifies nobody; the edit sends the same pair again, so the reply keeps it (a reply saved without the pair, such as
+an error reply, gets the line and no buttons). Only when that can't be done (no known message, the reply is older
+than EDIT_MAX, the text would get too long, or Telegram refuses the edit) is it a silent new message ("💤
+Conversation idle" card, due()) with the same pair.
 
 Skipped: no session yet, a turn running or waiting for that chat, or the last turn's context
 under MIN_CONTEXT_TOKENS. The numbers come from the last turn's "metrics" (provider_chat, see
@@ -144,20 +145,22 @@ def line(info):
 
 
 def edit_target(chat, info, t):
-    """Where the notice goes: (message_id, new text, html) to append line(info) to the last reply, or
-    (None, None, reason) for the silent new message: no_message (unknown, another conversation or an
-    older reply), too_old (over EDIT_MAX), too_long."""
+    """Where the notice goes: (message_id, new text, html, buttons) to append line(info) to the last reply, or
+    (None, None, reason, True) for the silent new message: no_message (unknown, another conversation or an
+    older reply), too_old (over EDIT_MAX), too_long. buttons: the reply carries the answer's button pair (saved with
+    it in reply_msg), so the edit sends it again; an error reply, another channel's answer or one saved before the
+    pair existed has none, and the edit adds none."""
     rm = chat.get("reply_msg") or {}
     if not (rm.get("id") and isinstance(rm.get("text"), str) and rm.get("conv") == chat.get("conv_id")
             and rm.get("reply") == chat.get("last_reply")):
-        return None, None, "no_message"
+        return None, None, "no_message", True
     if t - float(rm["reply"]) > EDIT_MAX:
-        return None, None, "too_old"
+        return None, None, "too_old", True
     extra = line(info)
     text = f"{rm['text']}\n\n{html.escape(extra, quote=False) if rm.get('html') else extra}"
     if size(text) > TEXT_MAX:
-        return None, None, "too_long"
-    return rm["id"], text, bool(rm.get("html"))
+        return None, None, "too_long", True
+    return rm["id"], text, bool(rm.get("html")), rm.get("buttons") is True
 
 
 def mark(chat, t):
@@ -166,14 +169,16 @@ def mark(chat, t):
 
 
 def show(notices, chat_id, info, target, trace_id, threshold=None):
-    """Edit the reply (keeping its button pair) or send a silent card with the pair. Record only delivery metadata."""
-    mid, text, how = target
+    """Edit the reply (keeping its button pair, when it has one) or send a silent card with the pair. Record only
+    delivery metadata."""
+    mid, text, how, has_pair = target
     action = "chat.context_nudge" if threshold is not None else "chat.idle_notice"
     meta = {"tokens": info["tokens"], "threshold": threshold} if threshold is not None else {}
     from chat import bridge_buttons  # not at import: bridge_buttons -> devjobs -> chat_turn -> this module
 
     keyboard = bridge_buttons.reply_buttons()
-    if mid and notices.edit_text(owner_notice.Origin(chat_id), mid, text, html=how, buttons=keyboard):
+    if mid and notices.edit_text(owner_notice.Origin(chat_id), mid, text, html=how,
+                                 buttons=keyboard if has_pair else None):
         tracing.write_action("bridge", action, "ok", None, trace_id, mode="edit", **meta)
         return True
     ids = notices.send_text(owner_notice.Origin(chat_id), card(info), buttons=keyboard, silent=True).ids
@@ -215,7 +220,6 @@ SUMMARY_FAILED = {  # Controls.run_new_summary's reason -> the Reason line of it
     "limited": "usage limit reached",
     "provider_error": "provider error",
     "empty_summary": "the summary came back empty",
-    "timeout": "it waited too long behind earlier messages",
     "profile_unavailable": "the profile is unavailable",
     "stopping": "the chat bridge restarted",
     "command_failed": "host error",
