@@ -108,7 +108,9 @@ class NoticeChannel(Protocol):
 
     def edit_text(self, destination: DirectTarget, message_id, text: str, *, html=False, buttons=None) -> bool: ...
 
-    def edit_buttons(self, destination: DirectTarget, message_id) -> bool: ...
+    # Set a sent message's buttons, its text untouched: None removes them; CommandButtons (one row, or rows of them)
+    # replace them.
+    def edit_buttons(self, destination: DirectTarget, message_id, buttons=None) -> bool: ...
 
     # A card the caller keeps (and may pin): one unsplit, silent message, no link previews, and the exact result.
     # markdown=True: the text is Markdown (**bold**, md_escape()'d literal text); otherwise plain text whose first

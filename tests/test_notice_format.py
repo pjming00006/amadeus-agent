@@ -16,7 +16,10 @@ class NoticeFormatTest(unittest.TestCase):
         self.assertEqual(text, "✅ Task confirmed\nTask: t1a2b\nFree text.")
 
     def test_buttons_are_plain_title_case(self):
-        for label in [*nf.BUTTON.values(), nf.sync_button(12), nf.continue_button("Codex")]:
+        menu_arrows = {"switch_model": "Switch model ▸", "back": "◂ Back"}  # docs/STYLE.md "Known inconsistencies"
+        self.assertEqual({k: nf.BUTTON[k] for k in menu_arrows}, menu_arrows)
+        plain = [v for k, v in nf.BUTTON.items() if k not in menu_arrows]
+        for label in [*plain, nf.sync_button(12), nf.continue_button("Codex")]:
             self.assertRegex(label, r"^[A-Z][a-z]*( (?:in|with|of|\+|#\d+|[A-Z][a-z]*))*$")
         self.assertEqual(nf.sync_button(12), "Sync #12")
         self.assertEqual(nf.continue_button("claude"), "Continue with claude")

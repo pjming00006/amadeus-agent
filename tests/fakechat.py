@@ -136,10 +136,10 @@ class World:
         """A host button (owner_notice.CommandButton) as the cards.Action its tap carries to the Lambda."""
         import cards
 
-        if button.command not in ("new", "new_summary"):
+        if button.command not in ("new", "new_summary", "switch_menu", "switch_back", "switch_model"):
             self.not_done(f"a tap on the host's {button.command!r} button")
-        kind, action = bridge_taps.reply_data(button.command).split(":")
-        return cards.Action(button.label, kind, action)
+        kind, action, *token = bridge_taps.reply_data(button.command, button.token).split(":", 2)
+        return cards.Action(button.label, kind, action, "", *token)
 
 
 class Webhook:
@@ -321,8 +321,14 @@ class Channel:
         shown.text, shown.actions = text, tuple(buttons or ())
         return True
 
-    def edit_buttons(self, destination, message_id):
-        self.world.message(message_id).buttons_removed = True
+    def edit_buttons(self, destination, message_id, buttons=None):
+        """None removes the buttons; host CommandButtons (one row, or rows of them) replace them."""
+        shown = self.world.message(message_id)
+        if not buttons:
+            shown.buttons_removed = True
+            return True
+        rows = buttons if isinstance(buttons[0], (list, tuple)) else [buttons]
+        shown.actions, shown.buttons_removed = tuple(tuple(row) for row in rows), False
         return True
 
     # Cards: one unsplit message each, edited in place.

@@ -230,6 +230,8 @@ class Workers:
         try:
             if body.get("command") == "new_summary":
                 return self.run_new_summary(body, turn)
+            if body.get("command") == "switch_model":
+                return self.run_switch_model(body, turn)
             turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)
             result = self.tb.handle(turn.channel, self.allowed, self.state, body, turn)
         except Exception as e:  # noqa: BLE001
