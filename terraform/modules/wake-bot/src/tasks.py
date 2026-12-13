@@ -930,7 +930,10 @@ def create_followup(req):
     expr, when = followup_time(req.get("in"), req.get("at"))
     now = now_local()
     with settings_runtime.admission():
-        followups = [(s, t) for s, t in prune(list_all(), now) if is_followup(s, t)]
+        stored = list_all()
+        if any(t.get("nonce") == req["nonce"] for _, t in stored):
+            raise ValueError("This signed request was used already; run agent-tasks again.")
+        followups = [(s, t) for s, t in prune(stored, now) if is_followup(s, t)]
         pending_limit, daily_limit = settings_runtime.values("followup_pending", "followup_daily")
         fallback = " Use `agent-tasks create` instead (the owner confirms it), or cancel one (`agent-tasks list`)."
         pending = [next_run(s.expression, now, zone=schedule_zone(s)) for s, _ in followups if pending_followup(s, now)]
@@ -1301,8 +1304,7 @@ UNSIGNED = ("Not signed by the host's root, so not done: run it with agent-tasks
 
 
 def verify_signed(req, now=None):
-    """ValueError unless req carries root's valid, unexpired signature over all of it, with a nonce no task has
-    used yet (create/followup)."""
+    """Require root's valid, unexpired signature and a well-formed nonce. Check create replays here."""
     key = email_approval.approval_key()
     if key is None:
         raise ValueError("The approval key isn't set up (make email-approval-key), so signed requests can't be "
@@ -1316,8 +1318,8 @@ def verify_signed(req, now=None):
     nonce = body.get("nonce")
     if not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)):
         raise ValueError(UNSIGNED)
-    # Check-in creation checks its nonce inside the admission lock.
-    if body.get("action") in ("create", FOLLOWUP) and any(t.get("nonce") == nonce for _, t in list_all()):
+    # Follow-ups and check-ins check their nonces inside the admission lock.
+    if body.get("action") == "create" and any(t.get("nonce") == nonce for _, t in list_all()):
         raise ValueError("This signed request was used already; run agent-tasks again.")
     return req
 

@@ -521,6 +521,39 @@ class FollowupDestinationTest(LambdaBase):
         self.assertEqual((message["chat_id"], message["task"]["kind"]), (-1003, "followup"))
         self.assertEqual(message["task"]["origin_trace_id"], origin)
 
+        tg = support.FakeTelegram(ids=True)
+        report = "The run passed."
+        with (mock.patch.object(tb, "chat_agents", return_value=["claude"]),
+              mock.patch.object(tb, "default_agent", return_value="claude"),
+              mock.patch.object(tb.job_routes, "load", return_value={"chain": ["claude-main"], "rules": {}}),
+              mock.patch.object(tb.job_routes.accounts, "logged_in", return_value=True),
+              mock.patch.object(tb, "run_agent", return_value=("session", report, None)) as run_agent):
+            tb.handle(notice_sender(tg), {OWNER}, None, message)
+        run_agent.assert_called_once()
+        [reply] = tg.sent
+        self.assertEqual(str(reply["chat_id"]), "-1003")
+        self.assertIn(report, reply["text"])
+
+    def test_concurrent_replay_is_refused_after_the_first_admission(self):
+        request = support.signed_task({"action": "followup", "chat_id": "-1003", "from_chat_id": "-1001",
+                                       "user_id": OWNER, "in": "20m", "reason": "Check the result", "prompt": "Report back."},
+                                      None, self.now.timestamp())
+        admission = tasks.settings_runtime.admission
+
+        def admit(*args, **kwargs):
+            if enter.call_count == 1:
+                # The replay has verified its signature but hasn't acquired the admission lock yet.
+                first = tasks.handle_request(request)
+                self.assertTrue(first["ok"], first)
+            return admission(*args, **kwargs)
+
+        with mock.patch.object(tasks.settings_runtime, "admission", side_effect=admit) as enter:
+            replay = tasks.handle_request(request)
+        self.assertFalse(replay["ok"], replay)
+        self.assertIn("This signed request was used already", replay["error"])
+        self.assertEqual(len(self.sched.schedules), 1)
+        self.assertEqual([kw["chat_id"] for method, kw in self.sent if method == "sendMessage"], [-1003])
+
     def test_followup_refuses_a_target_group_the_owner_has_left(self):
         self.members[(-1003, 42)] = "left"
         out = self.followup("-1003", from_chat_id="-1001")
