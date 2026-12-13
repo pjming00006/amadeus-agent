@@ -19,6 +19,9 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
      prompts. A change that deepens Telegram coupling must say so in its PR.
    - **owner-agnostic**: no owner-specific values in code or prompts (names, emails, repos, chat IDs, time zone,
      personal apps); read them from per-install config. Existing hardcoded ones are known debt, not a pattern.
+     Owner-agnostic means one owner per install, not many users per install: assume the only people in any chat
+     are the owner and the bot, and don't design for guests or other users unless the brief asks (see
+     docs/REVIEW-POLICY.md "Operating assumptions"; owner decision 2026-12-12).
    - **cloud-service-agnostic logic**: new business logic calls cloud services through an adapter module (example:
      the wake bot's `schedule_store.py`), not directly. Existing direct calls are known debt. The AWS deployment
      itself (Terraform, IAM) is not abstracted.
