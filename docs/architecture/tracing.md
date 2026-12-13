@@ -137,6 +137,8 @@ runner, PR sync/validate, the pre-push guard):
   `owner_notice.task_failure_email` records delivery of the task email quota notice with the task's trace ID.
   `owner_notice.task_report_email` records the weekly report quota notice with the timer's email attempt trace ID.
   Both record `send_failed` if delivery fails.
+  `checkin.dispatch` records a missing occurrence (`missing_occurrence`), a duplicate (`already_taken`),
+  or a receipt error (`receipt_unavailable`). These actions do not count as standalone requests.
   `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
