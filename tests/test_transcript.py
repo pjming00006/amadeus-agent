@@ -72,6 +72,18 @@ class ScrubTest(unittest.TestCase):
         ):
             self.assertEqual(transcript_scrub.scrub(message), message)
 
+    def test_card_next_to_numeric_fields(self):
+        for message, expected in (
+            ("Card 4111 1111 1111 1111 12/28", "Card [redacted] 12/28"),
+            ("Card 4111 1111 1111 1111 12/2028 123", "Card [redacted] 12/2028 123"),
+            ("Card 4111 1111 1111 1111 12345", "Card [redacted] 12345"),
+            ("Card 4222222222222 12/28", "Card [redacted] 12/28"),
+            ("卡号 02 5555-5555-5555-4444 12/28", "卡号 02 [redacted] 12/28"),
+            ("Card 6 4111 1111 1111 1111 12/28", "Card [redacted] 12/28"),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(transcript_scrub.scrub(message), expected)
+
 
 class WriterTest(unittest.TestCase):
     def setUp(self):
@@ -91,9 +103,17 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(self.base.stat().st_gid, os.getegid())
         self.assertEqual(self.day.stat().st_gid, os.getegid())
         first, second = map(json.loads, self.day.read_text().splitlines())
-        self.assertEqual(first, record(user_text="[redacted]", ts=NOW.isoformat(),
+        self.assertEqual(first, record(user_text="[redacted]",
                                        attachments={"count": 1, "paths": ["/uploads/[redacted]"]}))
         self.assertEqual(second["reply_text"], "Second")
+
+    def test_card_scrubbing_keeps_structural_ids(self):
+        self.run_store(record(chat_id="-1001234567896", user_text="My card is 4111 1111 1111 1111 12/28",
+                              reply_text="I received 4111 1111 1111 1111 12/28"))
+        stored = json.loads(self.day.read_text())
+        self.assertEqual(stored["chat_id"], "-1001234567896")
+        self.assertEqual(stored["user_text"], "My card is [redacted] 12/28")
+        self.assertEqual(stored["reply_text"], "I received [redacted] 12/28")
 
     def test_prune_boundary_and_once_per_day(self):
         self.run_store(record())
@@ -127,7 +147,8 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(len(self.day.read_bytes().splitlines()), 1)
 
     def test_rejects_bad_schema_and_symlink_day(self):
-        for invalid in (record(v=True), record(kind="dev"), record(ts="bad"), record(trace_id="raw text"),
+        for invalid in (record(v=True), record(kind="dev"), record(ts="bad"), record(ts=NOW.isoformat()),
+                        record(ts="2026-02-30T02:00:00Z"), record(trace_id="raw text"),
                         record(outcome="error"), record(tool_calls=[]),
                         record(attachments={"count": 1, "paths": ["relative.txt"]})):
             with self.assertRaises(ValueError):
@@ -153,10 +174,11 @@ class WriterTest(unittest.TestCase):
         trace = self.enterContext(mock.patch.object(self.tool, "trace_write"))
         activity = self.enterContext(mock.patch.object(self.tool.activity, "record"))
 
-        stream = SimpleNamespace(buffer=BytesIO(json.dumps(record(user_text="Private question")).encode()))
+        value = record(user_text="Private question", ts="2026-12-13T01:59:59Z")
+        stream = SimpleNamespace(buffer=BytesIO(json.dumps(value).encode()))
         with mock.patch.object(self.tool.sys, "stdin", stream):
             self.assertEqual(self.tool.main(["append"]), 0)
-        self.assertEqual(json.loads(self.day.read_text())["ts"], NOW.isoformat())
+        self.assertEqual(json.loads(self.day.read_text())["ts"], value["ts"])
         self.assertEqual(self.tool.main(["prune"]), 0)
         self.assertEqual(trace.call_args_list, [mock.call("ra-transcript", action="transcript.append", meta={"days_removed": 0}),
                                                 mock.call("ra-transcript", action="transcript.prune", meta={"days_removed": 0})])
@@ -242,6 +264,24 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(value["attachments"]["count"], 1)
         self.assertEqual(Path(value["attachments"]["paths"][0]).read_bytes(), b"file contents")
         self.assertNotIn("tool_output", json.dumps(value))
+
+    def test_chat_records_when_no_attachments_could_be_saved(self):
+        attachments = [{"kind": "photo", "file_id": "attachment", "size": self.channel.download_limit + 1},
+                       {"kind": "photo", "file_id": "missing"}]
+        with (mock.patch.object(turn_core, "_run_agent", side_effect=AssertionError("provider should not run")),
+              mock.patch.object(transcript_record.tracing, "write_action", wraps=transcript_record.tracing.write_action) as trace):
+            self.run_turn("  Keep my original caption  ", files=attachments)
+        (value, deliveries), = self.records
+        self.assertEqual([item["kind"] for item in deliveries], ["text", "text"])
+        self.assertTrue(all("File not saved" in item["text"] for item in deliveries))
+        self.assertEqual(value["kind"], "chat")
+        self.assertEqual(value["user_text"], "  Keep my original caption  ")
+        self.assertEqual(value["conv_id"], self.state["room/general"]["conv_id"])
+        self.assertEqual(value["agent"], "claude")
+        self.assertEqual(value["profile_id"], "claude-main")
+        self.assertEqual((value["outcome"], value["reply_text"]), ("error", ""))
+        self.assertEqual(value["attachments"], {"count": 2, "paths": []})
+        trace.assert_any_call("bridge", "bridge.transcript", "ok", None, TRACE_ID)
 
     def test_unattended_followup_records_delivered_destination_and_parked_conversation(self):
         # The fake records the exact body it sent and simulates delivery to a migrated room.

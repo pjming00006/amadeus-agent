@@ -376,6 +376,9 @@ def handle(channel, allowed, state, msg, turn=None):
         sw, note = chat_quotes.route_reply(tb, state, key, msg, turn, agents,
                                            preserve_route=preserve_route, inbound=inbound)
         agent, session, account = current_selection(state, key, preserve_route=preserve_route)
+        if files:
+            conv_id = state[key].get("conv_id")
+            profile_id = chat_selection.profile_id(state[key], default_agent())
     if note:  # the switch notice goes out before anything runs
         channel.send_text(owner_notice.Origin(chat_id), note[0], reply_to=msg.get("message_id"), buttons=note[1])
     images, saved_files = [], []
@@ -384,7 +387,11 @@ def handle(channel, allowed, state, msg, turn=None):
         saved_files = [(str(path), item) for path, item in chat_files.save_many(channel, msg, files, now)]
         images = [path for path, item in saved_files if chat_files.is_image(item)]
         if not saved_files:
-            return sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, None, None, (), None)
+            result = sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, None, None, (), None)
+            transcript_record.record(channel, key, "chat", {"trace_id": trace_id}, msg.get("text") or "",
+                                     agent=agent, profile_id=profile_id, conv_id=conv_id,
+                                     outcome="error", attachment_count=len(files))
+            return result
     message = text  # Context-free text. Ordered attachments are added after preflight.
     if saved_files:
         brief = None

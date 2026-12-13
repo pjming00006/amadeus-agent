@@ -33,8 +33,9 @@ The bridge saves finished chat and unattended turns as JSON lines in
 mode `0640`. Host agents, including chats, tasks, follow-ups and dev jobs, can read
 the files directly without approval. Root owns all writes and pruning.
 
-Each record has version `v`, local ISO 8601 timestamp `ts`, `platform`, `chat_id`,
-`chat_kind`, turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`.
+Each record has version `v`, timestamp `ts`, `platform`, `chat_id`, `chat_kind`,
+turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`. The timestamp uses
+the activity log's ISO 8601 UTC format with `Z`.
 `user_text` stores the owner's message or the unattended prompt. `reply_text` stores
 the delivered reply, including any formatting the adapter sent. For failures, refusals
 and silent completions, `reply_text` is empty and `outcome` records what happened.

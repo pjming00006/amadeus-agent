@@ -76,7 +76,7 @@ load_rootlib()
 
 
 from ra_common import Failed, activity, files, owner_tz, transcript_scrub  # noqa: E402
-from ra_common.activity_event import valid_trace_id  # noqa: E402
+from ra_common.activity_event import TS, valid_trace_id  # noqa: E402
 from ra_common.trace import trace_write  # noqa: E402
 
 STORE = Path("/srv/agent/transcripts")
@@ -102,10 +102,9 @@ def valid_record(record):
     if (record["kind"] not in KINDS or record["outcome"] not in OUTCOMES
             or record["chat_kind"] not in ("group", "private", "unknown")):
         return False
-    if not isinstance(record["ts"], str) or len(record["ts"]) > 32:
+    if not isinstance(record["ts"], str) or not TS.fullmatch(record["ts"]):
         return False
-    if datetime.fromisoformat(record["ts"]).utcoffset() is None:
-        return False
+    datetime.fromisoformat(record["ts"])  # Check calendar and clock values after checking the format.
     if not all(isinstance(record[k], str) for k in TEXT_FIELDS):
         return False
     if record["outcome"] != "ok" and record["reply_text"]:
@@ -134,12 +133,15 @@ def truncate(text, budget):
     return text[:low] + TRUNCATED
 
 
-def record_line(record, now):
+def record_line(record):
     """Validate, scrub and cap the written line, including JSON overhead and the newline."""
     if not valid_record(record):
         raise ValueError("Invalid transcript record.")
-    out = {key: transcript_scrub.scrub(value) if isinstance(value, str) else value for key, value in record.items()}
-    out["ts"] = now.isoformat(timespec="seconds")
+    out = record.copy()
+    for key in IDENTIFIERS:
+        out[key] = transcript_scrub.scrub(record[key], cards=False)
+    for key in TEXT_FIELDS:
+        out[key] = transcript_scrub.scrub(record[key])
     out["attachments"] = dict(record["attachments"], paths=[transcript_scrub.scrub(p)
                                                             for p in record["attachments"]["paths"]])
     line = encoded(out) + b"\n"
@@ -220,7 +222,7 @@ def store(verb, stream, *, base, gid, now):
     today = now.date()
     line = None
     if verb == "append":
-        line = record_line(json.loads(files.read_limited(stream, INPUT_BYTES)), now)
+        line = record_line(json.loads(files.read_limited(stream, INPUT_BYTES)))
     with locked_store(base, gid) as directory:
         if line is not None:
             append_line(directory, today, line, gid)
