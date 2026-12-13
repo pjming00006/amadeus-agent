@@ -140,9 +140,8 @@ flowchart LR
   because root treats every process in the bridge's service as part of it. Dev jobs stay in their own
   service, one at a time.
 - **Per-chat state:** the running turns are a map chat → Turn. Settings changes hold later turns in their
-  own chat for up to 10 seconds. A New + Summary tap counts against that deadline only until its summary turn
-  starts; from then on only the normal turn timeout ends it, and later messages wait for it like any running
-  turn. Slow profile checks run outside the bridge state lock. The bridge
+  own chat for up to 10 seconds. A New + Summary tap has no such deadline: it waits in its chat's turn lane like a
+  message, and once its summary turn starts only the normal turn timeout ends it. Slow profile checks run outside the bridge state lock. The bridge
   saves conversation changes with one atomic write under the state lock and publishes them in memory
   after the save succeeds. A failed write leaves the previous conversation in effect and sends one
   failure notice. A stalled write can delay dispatch past the deadline in any chat.
@@ -424,7 +423,7 @@ notice goes onto the agent's last reply instead: `editMessageText` appends one l
 (`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML), keeping the
 New Conversation / New + Summary pair the answer already has: the notice has no buttons of its own. Edits notify
 nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state: conversation, last reply, message
-id, text, html; set after an answered chat reply or "Continue with" handoff; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
+id, text, html, and whether it carries the pair: an error reply gets the line and no buttons; set after an answered chat reply or "Continue with" handoff; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
 idle" card, with the same pair) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
 investigation's reply came last), the reply is over 48 h old, the text would pass 4096 characters, or Telegram
 refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
@@ -442,13 +441,15 @@ was at least 80,000. The bridge omits this header from fallback history and stri
 
 **New Conversation** (`chat:new`, command `new`) is exactly `/new` on the chat as it is when the tap is handled
 (the same barrier, the same stop of an uncommitted turn, the same notice). **New + Summary** (`chat:newsum`, command
-`new_summary`) queues one turn in the chat's lane, after any running turn: in the session current then it asks for a
+`new_summary`) queues one turn in the chat's lane, after any running turn, with no settings deadline: in the session
+current when the worker takes it (also for a tap that arrives after a newer `/new`) it asks for a
 summary, parks that conversation and starts one on the same agent and account. The bridge stores the summary with
 the new conversation and quotes it as background on the first owner turn there; the notice names the conversation
 that was summarized. No session (a fresh conversation, so also the second of two taps): "Nothing to summarize". If
 the summary fails (timeout, usage limit, provider error, empty, superseded by `/new` or another tap), the chat
 stays in its conversation and one notice gives the reason. `chat.handoff_summary` records the result with
-metadata only. A tap can arrive while the worker that sent the reply is still publishing its size notice: both
+metadata only. A `/new` typed while the tap still waits drops it like any waiting message ("Dropped 1 waiting
+message"). A tap can arrive while the worker that sent the reply is still publishing its size notice: both
 wait for it. The idle notice's older buttons (`chat:idlenew:<token>`, `chat:idlesummary:<token>`) are refused by
 the Lambda as out of date and change nothing.
 

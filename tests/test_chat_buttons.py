@@ -126,10 +126,11 @@ class RealCardsTest(unittest.TestCase):
 
     def test_idle_line_on_an_agent_reply(self):
         chat = {"session": "s", "last_reply": 1000, "conv_id": "c1", "ctx": {"tokens": 170_000, "cost": 0.62},
-                "reply_msg": {"conv": "c1", "reply": 1000, "id": 9, "text": "<b>Plan</b>\n• book", "html": True}}
+                "reply_msg": {"conv": "c1", "reply": 1000, "id": 9, "text": "<b>Plan</b>\n• book", "html": True,
+                              "buttons": True}}
         info = chat_idle.idle_info(chat, 1000 + 3600, 30)
-        mid, text, html = chat_idle.edit_target(chat, info, 1000 + 3600)
-        self.assertEqual((mid, html), (9, True))
+        mid, text, html, pair = chat_idle.edit_target(chat, info, 1000 + 3600)
+        self.assertEqual((mid, html, pair), (9, True, True))
         shown = "Plan\n• book\n\n" + chat_idle.line(info)  # as Telegram reports the edited message's text
         self.reply_pair_ok(shown)
 

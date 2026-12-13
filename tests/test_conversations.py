@@ -10,6 +10,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -629,6 +630,31 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.edits()[-1]["message_id"], new_reply)
         self.assertEqual(len(self.tg.sent), n + 1, "only the reply itself was sent")
 
+    def test_idle_notice_after_a_failed_turn_adds_no_buttons_to_the_error(self):
+        """An error reply has no button pair: the idle edit adds its line and no buttons."""
+        t0 = self.idle_chat()
+
+        def fail(agent, session, text, *args, turn=None, trace=None, **kwargs):
+            if turn is not None:
+                turn.metrics = {}  # unknown: the previous turn's context stays
+            trace["outcome"] = "error"
+            return session, f"{agent} error: Provider failed", None
+
+        with mock.patch.object(tb, "run_agent", side_effect=fail):
+            self.say("next")
+        error = self.tg.sent[-1]
+        self.assertTrue(error["text"].startswith("❌ Reply failed"), error["text"])
+        self.assertIsNone(error.get("buttons"), "an error reply has no pair")
+        self.assertEqual(self.chat()["reply_msg"]["buttons"], False)
+        n = len(self.tg.sent)
+        t1 = int(self.chat()["last_reply"])
+        self.bridge.idle_tick(max(t0, t1) + 35 * 60)
+        self.assertEqual(len(self.tg.sent), n, "no new message")
+        edit = self.edits()[-1]
+        self.assertEqual(edit["message_id"], error["ids"][-1])
+        self.assertIn("💤 Idle 35 min", edit["text"])
+        self.assertIsNone(edit.get("buttons"), "the edit adds no pair to the error reply")
+
     def test_idle_line_on_a_split_reply_goes_on_its_last_part(self):
         self.tg.parts = 3
         t0 = self.idle_chat()
@@ -803,46 +829,84 @@ class BridgeControlsTest(ConversationTestBase):
         self.say("anything else?", sent=(t + 3) * 1000)
         self.assertNotIn("Open PR #12", self.calls[-1][2])
 
-    def test_started_summary_outlives_the_settings_deadline(self):
+    def test_summary_tap_behind_a_turn_held_past_the_settings_deadline(self):
+        """The tap waits in the chat's lane with no settings deadline: a long answer before it doesn't expire it."""
         t = self.idle_chat()
         old = self.chat()["conv_id"]
-        self.bridge.idle_tick(t + 31 * 60)
+        with mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.05):
+            self.dispatch({"text": "keep going"}, (t + 1) * 1000)
+            item, running = self.bridge.next_message()
+            self.dispatch({"command": "new_summary"}, (t + 2) * 1000)
+            time.sleep(0.2)  # the running answer outlasts the settings deadline
+            with self.bridge.cond:
+                self.assertIsNone(self.bridge.pick(), "the summary waits for the running turn")
+            self.bridge.handle_message(item["body"], running)
+            self.bridge.finished(running, item["body"])
+            prompts = self.summarized()
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("at most 300 words", prompts[0])
+        self.assertNotEqual(self.chat()["conv_id"], old)
+        self.assertIn("keep going", json.dumps(self.chat()["convs"][old]["history"]), "the answer before it is in it")
+        self.assertEqual(self.chat()["previous_summary"], "Summary of it")
+        self.assertFalse(any("No new conversation" in x for x in self.tg.texts()))
+
+    def test_double_tap_while_the_first_summary_runs_past_the_settings_deadline(self):
+        """The second tap waits behind the first, however long it runs, then finds the fresh empty conversation."""
+        t = self.idle_chat()
+        old = self.chat()["conv_id"]
         entered, release = threading.Event(), threading.Event()
 
         def summarize(agent, session, prompt, *args, trace, **kwargs):
-            if "at most 300 words" in prompt:
-                entered.set()
-                if not release.wait(2):
-                    raise AssertionError("test did not release summary")
-                trace["outcome"] = "ok"
-                return session, "Late summary", None
-            return self.fake_agent(agent, session, prompt, *args, trace=trace, **kwargs)
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("test did not release summary")
+            trace["outcome"] = "ok"
+            return session, "Long summary", None
 
-        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.2),
-              mock.patch.object(tb, "run_agent", side_effect=summarize)):
-            self.dispatch({"command": "new_summary"}, (t + 32 * 60) * 1000)
-            self.dispatch({"text": "keep going"}, (t + 32 * 60 + 1) * 1000)
-            item, turn = self.bridge.next_message()
-            timer = turn.change.timer
-            worker = threading.Thread(target=self.bridge.handle_message, args=(item["body"], turn), daemon=True)
+        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.05),
+              mock.patch.object(tb, "run_agent", side_effect=summarize) as agent):
+            self.dispatch({"command": "new_summary"}, (t + 1) * 1000)
+            self.dispatch({"command": "new_summary"}, (t + 1) * 1000 + 1)
+            item, first = self.bridge.next_message()
+            worker = threading.Thread(target=self.bridge.handle_message, args=(item["body"], first), daemon=True)
             worker.start()
             try:
                 self.assertTrue(entered.wait(1))
-                timer.join(1)  # past the settings deadline: the started summary keeps running
+                time.sleep(0.2)  # past the settings deadline
                 with self.bridge.cond:
-                    self.assertIsNone(self.bridge.pick(), "the newer message waits for the summary turn")
-                self.assertTrue(worker.is_alive())
+                    self.assertIsNone(self.bridge.pick(), "the second tap waits for the first")
             finally:
                 release.set()
                 worker.join(1)
             self.assertFalse(worker.is_alive())
-            self.bridge.finished(turn, item["body"])
-            self.assertNotEqual(self.chat()["conv_id"], old)
-            self.assertEqual(self.chat()["previous_summary"], "Late summary")
-            self.run_pending()
-        self.assertEqual(self.calls[-1][:2], ("claude", None))
-        self.assertIn("Late summary", self.calls[-1][2])
-        self.assertFalse(any("Not changed" in line or "No new conversation" in line for line in self.tg.texts()))
+            self.bridge.finished(first, item["body"])
+            self.run_pending_and_wait_for_refusal()
+        agent.assert_called_once()
+        self.assertIn(old, self.chat()["convs"])
+        self.assertEqual(self.chat()["previous_summary"], "Long summary")
+        self.assertEqual(self.tg.texts()[-1], "❌ Nothing to summarize")
+
+    def test_summary_tap_delivered_after_a_newer_new(self):
+        """Sent before a /new that ran first (SQS doesn't keep order): it acts on the conversation current now."""
+        t = self.idle_chat()
+        self.dispatch({"text": "/new"}, (t + 2) * 1000)
+        empty = self.chat()["conv_id"]
+        with self.subTest(current="empty"):
+            self.dispatch({"command": "new_summary"}, (t + 1) * 1000)
+            self.assertEqual(self.summarized(refused=True), [])
+            self.assertEqual(self.chat()["conv_id"], empty)
+            self.assertEqual(self.tg.texts()[-1], "❌ Nothing to summarize")
+        with self.subTest(current="active"):
+            self.say("a second topic", sent=(t + 3) * 1000)
+            new_at = self.chat()["new_at"]
+            self.dispatch({"command": "new_summary"}, (t + 1) * 1000 + 1)
+            prompts = self.summarized()
+            self.assertEqual(len(prompts), 1)
+            self.assertNotEqual(self.chat()["conv_id"], empty)
+            self.assertIn("a second topic", json.dumps(self.chat()["convs"][empty]["history"]), "the summarized one")
+            self.assertEqual(self.chat()["previous_summary"], "Summary of it")
+            self.assertIn('\nSummarized: "a second topic"\n', self.tg.texts()[-1])
+            self.assertEqual(self.chat()["new_at"], new_at, "a late tap doesn't move the /new watermark back")
 
     def test_idle_summary_failure_keeps_the_conversation(self):
         trace_id = "t_0123456789abcdef"
@@ -874,13 +938,30 @@ class BridgeControlsTest(ConversationTestBase):
                 self.assertEqual(self.tg.texts()[-1], "❌ No new conversation\nReason: " + line +
                                  "\nThe chat stays in the current conversation.")
 
-    def test_later_new_follows_queued_summary(self):
+    def test_old_idle_buttons_still_queued_are_out_of_date(self):
+        """idle_new / idle_summary bodies queued before a deploy: refused, nothing changes, no turn runs."""
+        t = self.idle_chat()
+        conv, calls = self.chat()["conv_id"], len(self.calls)
+        for n, command in enumerate(("idle_new", "idle_summary")):
+            with self.subTest(command=command):
+                self.dispatch({"command": command, "token": "abc123"}, (t + 1 + n) * 1000)
+                self.assertEqual(self.bridge.pending, {})
+                self.assertTrue(self.tg.texts()[-1].startswith("⚠️ Button out of date"), self.tg.texts()[-1])
+                self.assertEqual((self.chat()["conv_id"], len(self.calls)), (conv, calls))
+
+    def test_later_new_drops_a_queued_summary(self):
+        """A /new typed after the tap, while the tap still waits, is /new as typed: it drops the waiting tap and
+        says so, like any earlier message still waiting."""
         t = self.idle_chat()
         self.bridge.idle_tick(t + 31 * 60)
-        self.dispatch({"command": "new_summary"}, (t + 32 * 60) * 1000)
+        self.dispatch({"text": "keep going"}, (t + 32 * 60) * 1000)
+        item, running = self.bridge.next_message()
+        self.dispatch({"command": "new_summary"}, (t + 32 * 60 + 1) * 1000)
         self.dispatch({"text": "/new codex-main"}, (t + 33 * 60) * 1000)
-        self.run_pending()
-        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(running.aborted)
+        self.assertIn("Dropped 1 waiting message.", self.tg.texts()[-1])
+        self.bridge.finished(running, item["body"])
+        self.assertEqual(self.summarized(), [])
         self.assertEqual(self.chat()["profile_id"], "codex-main")
 
     def summarized(self, refused=False):
@@ -1199,11 +1280,11 @@ class TelegramSendIdsTest(unittest.TestCase):
         info = {"tokens": 120_000}
         extra = "\n\n" + chat_idle.line(info)
         room = chat_idle.TEXT_MAX - size(extra)
-        reply = {"id": 101, "conv": "a1", "reply": 100, "text": "x" * room}
+        reply = {"id": 101, "conv": "a1", "reply": 100, "text": "x" * room, "buttons": True}
         chat = {"conv_id": "a1", "last_reply": 100, "reply_msg": reply}
-        self.assertEqual(chat_idle.edit_target(chat, info, 100), (101, reply["text"] + extra, False))
+        self.assertEqual(chat_idle.edit_target(chat, info, 100), (101, reply["text"] + extra, False, True))
         reply["text"] += "x"
-        self.assertEqual(chat_idle.edit_target(chat, info, 100), (None, None, "too_long"))
+        self.assertEqual(chat_idle.edit_target(chat, info, 100), (None, None, "too_long", True))
 
     def test_send_returns_ids_of_every_part_and_silent(self):
         calls = []

@@ -4,7 +4,9 @@ SameAsBeforeTest replays queued messages (tests/turn_replay.py) and compares the
 which the same script recorded from the code at cefb683. AnotherChannelTest runs turns on a channel that isn't Telegram.
 The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py) was re-recorded into it from the code
 that added it: the reply_markup on each answer's last sendMessage, and the idle and long conversation cases' edits and
-saved idle state (no token, nothing to take off later); every other request, run and state is as cefb683 recorded it.
+saved idle state (no token, nothing to take off later), and the saved reply_msg's "buttons" (whether the answer
+carries the pair: false on the failed provider's error reply); every other request, run and state is as cefb683
+recorded it.
 """
 
 import json

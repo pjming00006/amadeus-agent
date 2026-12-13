@@ -94,7 +94,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: what is 2+2",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -189,7 +190,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: what is 2+2",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -315,7 +317,8 @@
       "reply": "$time",
       "id": 1003,
       "text": "$PARAGRAPH\n\n$PARAGRAPH",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -413,7 +416,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "Use <b>this</b> <a href=\"https://example.com/a_b?x=1&amp;y=2\">guide</a>:\n\n<pre><code class=\"language-python\">if a &lt; b:\n    print('a &amp; b')</code></pre>\n\n• <code>one_two</code>\n• <i>three</i>",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -537,7 +541,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "$PARAGRAPH",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -764,7 +769,8 @@
       "reply": "$time",
       "id": 1005,
       "text": "claude answers: and the roses?",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id1": {
@@ -1093,7 +1099,8 @@
       "reply": "$time",
       "id": 1006,
       "text": "[codex-main] codex: the roses are fine",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id1": {
@@ -1420,7 +1427,8 @@
       "reply": "$time",
       "id": 1007,
       "text": "[codex-main] codex answers: what is this?",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id1": {
@@ -1588,7 +1596,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: what is this?",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1698,7 +1707,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: [no caption: look at the file and reply briefly about it, or ask what to do with it]",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1806,7 +1816,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: summarize",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1927,7 +1938,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: both of these",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -2062,7 +2074,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "claude answers: both of these",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -2382,7 +2395,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: hello",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "stalled": {
       "text": "plan my day",
@@ -2591,7 +2605,8 @@
       "reply": "$time",
       "id": 1004,
       "text": "[codex-main] codex: done",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id2": {
@@ -3013,7 +3028,8 @@
       "reply": "$time",
       "id": 1004,
       "text": "[codex-main] codex: done",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id2": {
@@ -3154,7 +3170,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "❌ Reply failed\nProfile: claude-main\nReason: The profile could not complete the reply.",
-      "html": true
+      "html": true,
+      "buttons": false
      }
     }
    }
@@ -3285,7 +3302,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "claude answers: something else",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -3466,7 +3484,8 @@
       "reply": "$time",
       "id": 1003,
       "text": "claude answers: tell me more",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -3680,7 +3699,8 @@
       "reply": "$time",
       "id": 1003,
       "text": "claude answers: go on",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "idle": {
       "at": "$time",
@@ -3807,7 +3827,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "<b>Done</b>",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "idle": {
       "at": "$time",
@@ -3955,7 +3976,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "the private answer",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     },
     "-1001234": {
@@ -3998,7 +4020,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "the group answer",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }

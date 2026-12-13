@@ -610,16 +610,33 @@ class Controls:
         self.setting_reply(chat_id, OUT_OF_DATE, "refused", "out_of_date")
         return "refused", "out_of_date"
 
+    def tap_idle_new(self, body, mid, sent):
+        """A tap with no action of its own (the idle notice's old idle_new / idle_summary buttons, still queued from
+        before a deploy, or an unknown command): refused as out of date; nothing changes."""
+        self.setting_reply(body["chat_id"], OUT_OF_DATE, "refused", "out_of_date")
+        return "refused", "out_of_date"
+
     def tap_new(self, body, mid, sent):
         """New Conversation: exactly what typing /new in this chat does now (same barrier, same notice)."""
         return self.cmd_new(body, "/new", mid, None, sent)
 
     @host_config.turn_settings()
     def run_new_summary(self, body, turn):
-        """New + Summary: in the chat's worker lane (after any running turn), summarize the conversation current now,
-        then park it and start a new one carrying the summary. No session yet: refused, "Nothing to summarize"."""
+        """New + Summary: in the chat's worker lane (queued by bridge_workers.queue_lane_turn, after any running turn),
+        summarize the conversation current when the worker takes the tap, then park it and start a new one carrying
+        the summary. No session yet: refused, "Nothing to summarize". A tap delivered late (sent before a /new that
+        already ran) acts on the conversation current now like any other; one whose conversation changes while the
+        summary runs (/new, stay, go, a reply-switch) is dropped silently, as superseded."""
+        try:
+            outcome, reason = self.new_summary(body, turn)
+        except Exception as e:  # noqa: BLE001
+            log(f"New + Summary failed: {type(e).__name__}")
+            outcome, reason = "error", "command_failed"
+        self.setting_report(body, "new_summary", outcome, reason)
+        return outcome, reason
+
+    def new_summary(self, body, turn):
         tb, key, chat_id = self.tb, turn.key, body["chat_id"]
-        change = current_change.get()
         trace = {"trace_id": body["trace_id"], "entry": "telegram"}
 
         def record(outcome, reason=None):
@@ -627,7 +644,7 @@ class Controls:
 
         with self.lock:
             chat = dict(self.state.get(key) or {})
-            superseded = turn.aborted or tb.older_than_new(self.state, key, turn)
+            superseded = turn.aborted
             turn.conv_id = chat.get("conv_id")
         title = conversations.title(conversations.current(chat))
         agents = tb.chat_agents()
@@ -635,11 +652,11 @@ class Controls:
         launch_account = tb.chat_account(chat)
         model = chat_selection.chat_model(chat, agent)
         profile_id = chat_selection.profile_id(chat, tb.default_agent())
-        why = ("superseded" if superseded else "timeout" if change.expired else "no_session" if not session
+        why = ("superseded" if superseded else "no_session" if not session
                else "profile_unavailable" if agent not in agents else None)
         if why:
-            record("error" if why == "timeout" else "refused", why)
-            return "error" if why == "timeout" else "refused", why
+            record("refused", why)
+            return "refused", why
 
         try:
             options = named_profiles.launch_options(profile_id, agent)
@@ -648,9 +665,6 @@ class Controls:
         except ValueError:
             record("refused", "profile_unavailable")
             return "refused", "profile_unavailable"
-        if not change.release():  # from here only the turn timeout ends it (newer taps, /new still win)
-            record("error", "timeout")
-            return "error", "timeout"
         summary, reason = "", "provider_error"
         try:
             resumed, reply, limit = run_with_typing(tb.run_agent, self.notices, agent, session, SUMMARY_PROMPT.read_text(),
@@ -678,18 +692,25 @@ class Controls:
             else:
                 previous = self.state[key]
                 parked = dict(previous, session=resumed) if resumed else previous
-                fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
-                tb.save_chat(self.state, key, fresh, change=change)
+                # A tap delivered after a newer /new keeps that /new's watermark: older messages stay older.
+                new_at = max(turn.sent, previous.get("new_at") or 0)
+                fresh = tb.fresh_conversation(parked, profile_id, new_at, previous_summary=summary)
+                tb.save_chat(self.state, key, fresh)
                 turn.committed = True
                 outcome, reason = "ok", None
         record(outcome, reason)
         try:
             if outcome != "ok":
                 return outcome, reason
-            self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
-                                        ("Summarized", conversations.quoted(title)),
-                                        "Your next message gets the previous conversation's summary.",
-                                        "Reply to an old message to go back to it."))
+            text = notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
+                          ("Summarized", conversations.quoted(title)),
+                          "Your next message gets the previous conversation's summary.",
+                          "Reply to an old message to go back to it.")
+            try:
+                self.notices.send_text(owner_notice.Origin(chat_id), text)
+            except Exception as e:  # noqa: BLE001 (the new conversation is saved; only its notice is lost)
+                log(f"couldn't send the New + Summary notice: {type(e).__name__}")
+            return "ok", None
         finally:
             transcript_record.record(self.notices, chat_id, "chat", trace, "", agent=agent, profile_id=profile_id,
                                      conv_id=turn.conv_id, outcome="no_update" if outcome == "ok" else outcome)
