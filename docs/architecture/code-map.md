@@ -217,6 +217,7 @@ host/lib/execution_settings.py  pure per-attempt resolver and versioned executio
 host/lib/chat/task_execution.py  scheduled launch policy, capability identity and result notes
 host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Telegram notice first, then `sudo ra-email`
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
+host/lib/chat/transcript_record.py builds completed turn records and calls the root append helper
 host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task, follow-up, forwarded email, failed-job
                             investigation): walks its chain through route_dispatch, NO_UPDATE, labeled reply, parked conversation
 host/lib/chat/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
@@ -429,6 +430,8 @@ host/bin/ra-routes          root-owned copy in /usr/local/bin: agent may sudo it
                             Discard card, refused from email, scheduled, follow-up and jobfail turns (turn.py records
                             "mail" and "task" too); changed only by the owner's Lambda-signed /routes set|reset
                             (wake-bot routes.py) or Approve tap (email_approval KINDS "routes"))
+host/rootlib/ra_common/transcript_scrub.py  shared secret-shape rules for the transcript writer
+host/bin/ra-transcript      root transcript append and 90-day pruning, in agentctl SERVICE_TOOLS
 host/bin/ra-idle            root-owned copy in /usr/local/bin, sudo for the bridge only (agentctl SERVICE_TOOLS): the
                             owner's Lambda-signed /idle (wake-bot idle.py) -> ra_common/awake.py change(); --status
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):

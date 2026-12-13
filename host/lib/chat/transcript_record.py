@@ -1,0 +1,62 @@
+"""Best-effort append of a finished turn, through the protected host writer."""
+
+import json
+import os
+import subprocess
+
+from chat import channel_platform, chat_kind
+from ra_common.activity_event import now_ts
+from tracing import tracing
+
+TIMEOUT = 5
+TEXT_LIMIT = 128 * 1024
+
+
+def bounded(text):
+    # Bound the pipe input even when no provider reply limit applies.
+    return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + "\n[truncated]"
+
+
+def reply_outcome(trace, *, limited=False, delivered=False):
+    if limited or trace.get("outcome") == "limited":
+        return "refused"
+    if trace.get("outcome") in ("error", "aborted", "refused"):
+        return trace["outcome"]
+    return "ok" if delivered else "delivery_failed"
+
+
+def delivered_text(parts, fallback):
+    return "\n".join(part["text"] for part in parts) if parts else fallback
+
+
+def _append(payload, trace_id):
+    result = subprocess.run(["sudo", "-n", "/usr/local/bin/ra-transcript", "append"],
+                            input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=dict(os.environ, RA_TRACE_ID=trace_id), timeout=TIMEOUT, check=False)
+    return result.returncode
+
+
+def record(channel, chat_id, kind, trace, user_text, *, agent=None, profile_id=None, conv_id=None,
+           reply_text="", outcome, paths=(), attachment_count=0):
+    """Append one record. The channel, its state and its reply are independent of the append result."""
+    trace_id = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
+    platform = channel_platform(channel)
+    kind = "mail" if kind == "peer_mail" else kind
+    try:
+        chat_id = str(chat_id)
+        data = {
+            "v": 1, "ts": now_ts(), "platform": platform, "chat_id": chat_id, "kind": kind,
+            "chat_kind": chat_kind.classify(platform, chat_id),
+            "conv_id": conv_id or "", "agent": agent or "", "profile_id": profile_id or "", "trace_id": trace_id,
+            "user_text": bounded(user_text), "reply_text": bounded(reply_text) if outcome == "ok" else "",
+            "outcome": outcome, "attachments": {"count": max(attachment_count, len(paths)), "paths": list(paths)},
+        }
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        reason = "helper_failed" if _append(payload, trace_id) else None
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except OSError:
+        reason = "helper_unavailable"
+    except (TypeError, ValueError):
+        reason = "invalid_record"
+    tracing.write_action("bridge", "bridge.transcript", "error" if reason else "ok", reason, trace_id)
