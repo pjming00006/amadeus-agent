@@ -36,9 +36,11 @@ the files directly without approval. Root owns all writes and pruning.
 Each record has version `v`, timestamp `ts`, `platform`, `chat_id`, `chat_kind`,
 turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`. The timestamp uses
 the activity log's ISO 8601 UTC format with `Z`.
-`user_text` stores the owner's message or the unattended prompt. `reply_text` stores
-the delivered reply, including any formatting the adapter sent. For failures, refusals
-and silent completions, `reply_text` is empty and `outcome` records what happened.
+`user_text` stores the owner's message or the unattended prompt. Job decision records
+store the job label and the owner's task. `reply_text` stores the delivered reply.
+For a reply split into several messages, Telegram provides continuous text for
+redaction. For failures, refusals and silent completions, `reply_text` is empty and
+`outcome` records what happened.
 `attachments` lists a count and saved paths. Tool calls, tool output and attachment
 contents stay out of the store.
 

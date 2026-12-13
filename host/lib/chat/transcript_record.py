@@ -9,12 +9,6 @@ from ra_common.activity_event import now_ts
 from tracing import tracing
 
 TIMEOUT = 5
-TEXT_LIMIT = 128 * 1024
-
-
-def bounded(text):
-    # Bound the pipe input even when no provider reply limit applies.
-    return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + "\n[truncated]"
 
 
 def reply_outcome(trace, *, limited=False, delivered=False):
@@ -26,7 +20,12 @@ def reply_outcome(trace, *, limited=False, delivered=False):
 
 
 def delivered_text(parts, fallback):
-    return "\n".join(part["text"] for part in parts) if parts else fallback
+    """Use continuous text when the adapter provides it. None signals incomplete delivery."""
+    if not parts:
+        return fallback
+    if "transcript_text" in parts[0]:
+        return parts[0]["transcript_text"]
+    return "\n".join(part["text"] for part in parts)
 
 
 def _append(payload, trace_id):
@@ -44,11 +43,13 @@ def record(channel, chat_id, kind, trace, user_text, *, agent=None, profile_id=N
     kind = "mail" if kind == "peer_mail" else kind
     try:
         chat_id = str(chat_id)
+        if outcome == "ok" and reply_text is None:
+            outcome = "delivery_failed"
         data = {
             "v": 1, "ts": now_ts(), "platform": platform, "chat_id": chat_id, "kind": kind,
             "chat_kind": chat_kind.classify(platform, chat_id),
             "conv_id": conv_id or "", "agent": agent or "", "profile_id": profile_id or "", "trace_id": trace_id,
-            "user_text": bounded(user_text), "reply_text": bounded(reply_text) if outcome == "ok" else "",
+            "user_text": user_text, "reply_text": reply_text if outcome == "ok" else "",
             "outcome": outcome, "attachments": {"count": max(attachment_count, len(paths)), "paths": list(paths)},
         }
         payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()

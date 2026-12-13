@@ -145,6 +145,35 @@ class WriterTest(unittest.TestCase):
         stored = json.loads(self.day.read_text())["reply_text"]
         self.assertEqual(stored, delivered.replace(token, "[redacted]").replace(aws_key, "[redacted]"))
 
+    def test_writer_scrubs_both_fragments_of_a_token_split_by_telegram(self):
+        client = telegram_api.Telegram("test")
+        channel = telegram_notices.TelegramNotices(client)
+        left, right = "ghp_ABC123", "ZXY987" * 5
+        prefix = "中" * (telegram_api.TG_LIMIT - len(left))
+        reply = prefix + left + right + " done"
+        for html_accepted, complete in ((True, True), (False, True), (True, False)):
+            with self.subTest(html_accepted=html_accepted, complete=complete):
+                first = {"ok": True, "result": {"message_id": 1}}
+                second = {"ok": True, "result": {"message_id": 2}} if complete else None
+                refused = {"ok": False, "description": "can't parse entities"}
+                responses = [first, second] if html_accepted else [refused, first, refused, second]
+                with mock.patch.object(client, "call", side_effect=responses) as send:
+                    answer = channel.send_answer(owner_notice.Origin(42), reply)
+                payloads = [call.kwargs["text"] for call in send.call_args_list
+                            if html_accepted or call.kwargs.get("parse_mode") != "HTML"]
+                self.assertEqual(payloads, [prefix + left, right + " done"])
+                self.assertEqual(len(answer.ids), 2 if complete else 1)
+                # The original payloads are still available for editing the last message.
+                self.assertEqual(answer.parts[0]["text"], payloads[0])
+                with mock.patch.object(transcript_record, "_append",
+                                       side_effect=lambda payload, _: self.run_store(json.loads(payload)) or 0):
+                    transcript_record.record(channel, 42, "chat", {"trace_id": TRACE_ID}, "Question",
+                                             reply_text=transcript_record.delivered_text(answer.parts, reply),
+                                             outcome="ok")
+                stored = json.loads(self.day.read_text().splitlines()[-1])
+                expected = ("ok", prefix + "[redacted] done") if complete else ("delivery_failed", "")
+                self.assertEqual((stored["outcome"], stored["reply_text"]), expected)
+
     def test_prune_boundary_and_once_per_day(self):
         self.run_store(record())
         dates = [NOW.date() - timedelta(days=i) for i in (90, 91, 92)]
