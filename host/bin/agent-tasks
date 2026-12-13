@@ -27,7 +27,8 @@ Confirmed like any task; --at or a cron() schedule (not rate()); max 1,000 chara
 `list` shows it as "kind": "todo".
 
 followup: a one-time check-back the agent sets for itself. No Confirm: it's active at once
-and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
+and the owner gets an FYI with a Cancel button in the delivery chat. It defaults to the current
+chat and uses the same --chat names and IDs as create. Bounded by the Lambda: 15 min..7 days
 ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
 may only list. Both checks read root's record of the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting
@@ -222,7 +223,7 @@ def resolve_target(value, cfg, user_id, platform=DEFAULT_PLATFORM):
 
 
 def trace(action, out, refused=None, to_chat=None, kind=None):
-    """One action event per run: outcome ok | refused | error, metadata only (to_chat: a create --chat's
+    """One action event per run: outcome ok | refused | error, metadata only (to_chat: a --chat
     target chat id; kind: "todo" for create --todo)."""
     ok = isinstance(out, dict) and out.get("ok")
     if ok:
@@ -321,8 +322,9 @@ def main():
     prompt_arguments(f, "self-contained instructions for the check")
     checkin.add_argument("--topic", required=True, help="one line to show in the task list (max 200 characters)")
     prompt_arguments(checkin, "what the owner planned, when it happens and what to ask")
-    checkin.add_argument("--chat", metavar="CHAT",
-                         help="deliver to a group title or chat ID from agent-tasks chats, or to private")
+    for parser in (f, checkin):
+        parser.add_argument("--chat", metavar="CHAT",
+                            help="deliver to a group title or chat ID from agent-tasks chats, or to private")
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
@@ -410,7 +412,7 @@ def main():
                               "invalid_preferences")
         if preferences or (a.action == "edit" and a.clear):
             req["preferences"] = preferences
-    if a.action in ("create", "checkin"):
+    if a.action in ("create", "followup", "checkin"):
         if not chat_id:
             if a.action == "create":
                 sys.exit("no chat to confirm in (no owner configured: telegram_user_ids is empty)")
@@ -430,10 +432,7 @@ def main():
     elif a.action == "checkin":
         req.update(topic=a.topic, **{"in": a.in_})
     elif a.action == "followup":
-        if not chat_id:
-            sys.exit("no chat to tell (no owner configured: telegram_user_ids is empty)")
-        req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
-                   **{"in": a.in_})
+        req.update(reason=a.reason, **{"in": a.in_})
     elif a.action == "edit":
         req.update(id=a.id, chat_id=chat_id, user_id=user_id)
     elif a.action == "cancel":

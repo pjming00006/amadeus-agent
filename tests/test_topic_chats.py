@@ -15,6 +15,7 @@ import pathlib
 import sys
 import types
 import unittest
+from datetime import timedelta
 from unittest import mock
 
 from support import notice_sender
@@ -482,6 +483,104 @@ class CreateElsewhereTest(LambdaBase):
         self.assertTrue(tasks.handle_request(signed)["ok"])
 
 
+class FollowupDestinationTest(LambdaBase):
+    def followup(self, chat_id="-1001", **extra):
+        return self.request({"action": "followup", "chat_id": chat_id, "user_id": OWNER, "in": "20m",
+                             "reason": "Check the result", "prompt": "Report whether the run passed.", **extra})
+
+    def test_followup_from_a_group_posts_its_card_there(self):
+        out = self.followup()
+        self.assertTrue(out["ok"], out)
+        [card] = [kw for method, kw in self.sent if method == "sendMessage"]
+        self.assertEqual(card["chat_id"], -1001)
+        self.assertEqual(self.task(out["id"])["chat_id"], -1001)
+
+    def test_followup_posts_and_fires_in_the_chosen_group(self):
+        origin = "t_0123456789abcdef"
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": origin}):
+            out = self.followup("-1003", from_chat_id="-1001", conv_id="a1b2c3d4")
+        self.assertTrue(out["ok"], out)
+        [card] = [kw for method, kw in self.sent if method == "sendMessage"]
+        self.assertEqual(card["chat_id"], -1003)
+        self.assertTrue(card["text"].startswith("⏰ Follow-up set"))
+        self.assertEqual(card["reply_markup"], {"inline_keyboard": [[
+            {"text": "Cancel", "callback_data": f"task:del:{out['id']}"}]]})
+        [event] = self.events("followup")
+        details = event["details"]
+        self.assertEqual((event["outcome"], details["conv"], details["chat"], details["to"], details["trace_id"]),
+                         ("started", "a1b2c3d4", "-1001", "-1003", origin))
+
+        self.now += timedelta(minutes=20)
+        with (mock.patch.object(tasks, "now_utc", return_value=tasks.utc(self.now)),
+              mock.patch.object(h, "send_to_bridge") as send,
+              mock.patch.object(h, "ensure_running"),
+              mock.patch.object(eventbridge_schedules, "migrate_one_time")):
+            h.handle_scheduled(self.task(out["id"]))
+        send.assert_called_once()
+        [message] = send.call_args.args
+        self.assertEqual((message["chat_id"], message["task"]["kind"]), (-1003, "followup"))
+        self.assertEqual(message["task"]["origin_trace_id"], origin)
+
+        tg = support.FakeTelegram(ids=True)
+        report = "The run passed."
+        with (mock.patch.object(tb, "chat_agents", return_value=["claude"]),
+              mock.patch.object(tb, "default_agent", return_value="claude"),
+              mock.patch.object(tb.job_routes, "load", return_value={"chain": ["claude-main"], "rules": {}}),
+              mock.patch.object(tb.job_routes.accounts, "logged_in", return_value=True),
+              mock.patch.object(tb, "run_agent", return_value=("session", report, None)) as run_agent):
+            tb.handle(notice_sender(tg), {OWNER}, None, message)
+        run_agent.assert_called_once()
+        [reply] = tg.sent
+        self.assertEqual(str(reply["chat_id"]), "-1003")
+        self.assertIn(report, reply["text"])
+
+    def test_concurrent_replay_is_refused_after_the_first_admission(self):
+        request = support.signed_task({"action": "followup", "chat_id": "-1003", "from_chat_id": "-1001",
+                                       "user_id": OWNER, "in": "20m", "reason": "Check the result", "prompt": "Report back."},
+                                      None, self.now.timestamp())
+        admission = tasks.settings_runtime.admission
+
+        def admit(*args, **kwargs):
+            if enter.call_count == 1:
+                # The replay has verified its signature but hasn't acquired the admission lock yet.
+                first = tasks.handle_request(request)
+                self.assertTrue(first["ok"], first)
+            return admission(*args, **kwargs)
+
+        with mock.patch.object(tasks.settings_runtime, "admission", side_effect=admit) as enter:
+            replay = tasks.handle_request(request)
+        self.assertFalse(replay["ok"], replay)
+        self.assertIn("This signed request was used already", replay["error"])
+        self.assertEqual(len(self.sched.schedules), 1)
+        self.assertEqual([kw["chat_id"] for method, kw in self.sent if method == "sendMessage"], [-1003])
+
+    def test_followup_refuses_a_target_group_the_owner_has_left(self):
+        self.members[(-1003, 42)] = "left"
+        out = self.followup("-1003", from_chat_id="-1001")
+        self.assertFalse(out["ok"])
+        self.assertIn("Choose a chat that the owner and bot are in", out["error"])
+        self.assertEqual(self.sched.schedules, {})
+        self.assertFalse(any(method == "sendMessage" for method, _ in self.sent))
+        [event] = self.events("followup")
+        self.assertEqual(event["outcome"], "refused")
+
+    def test_followup_removes_the_schedule_when_the_group_card_fails(self):
+        api = telegram_bot.telegram_api
+
+        def reject_card(method, **kw):
+            if method == "sendMessage":
+                return {"ok": False, "description": "Forbidden: bot cannot send messages"}
+            return api(method, **kw)
+
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=reject_card) as telegram:
+            out = self.followup("-1003", from_chat_id="-1001")
+        self.assertFalse(out["ok"])
+        self.assertIn("Couldn't tell the owner", out["error"])
+        self.assertEqual(self.sched.schedules, {})
+        sends = [call.kwargs["chat_id"] for call in telegram.call_args_list if call.args == ("sendMessage",)]
+        self.assertEqual(sends, [-1003])
+
+
 class HostBase(unittest.TestCase):
     def setUp(self):
         for f in (dev_chat.STATE, chat_titles.STATE):
@@ -769,10 +868,36 @@ class AgentTasksTest(HostBase):
         self.assertEqual((code, calls), (1, []))
         self.assertIn("investigates a failed dev job", out)
 
-    def test_followup_has_no_chat_option(self):
-        with self.assertRaises(SystemExit):
-            run_agent_tasks(["followup", "--in", "1d", "--reason", "r", "--prompt", "p", "--chat", "Dev"],
-                            {"RA_CHAT_ID": "42"})
+    def test_followup_defaults_to_the_asking_group_or_signs_the_chosen_group(self):
+        argv = ["followup", "--in", "20m", "--reason", "Check the result", "--prompt", "p"]
+        env = {"RA_CHAT_ID": "-1001", "RA_CONV_ID": "a1b2c3d4"}
+        code, calls, out = run_agent_tasks(argv, env, self.lambda_answer)
+        self.assertEqual(code, 0, out)
+        [request] = calls
+        self.assertEqual((request["action"], request["chat_id"]), ("followup", "-1001"))
+        self.assertNotIn("from_chat_id", request)
+
+        before = len(trace_events())
+        code, calls, out = run_agent_tasks([*argv, "--chat", "reminders"], env, self.lambda_answer)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c["action"] for c in calls], ["chats", "followup"])
+        request = calls[1]
+        self.assertEqual((request["chat_id"], request["from_chat_id"], request["conv_id"]),
+                         ("-1003", "-1001", "a1b2c3d4"))
+        self.assertRegex(request["sig"], "^[0-9a-f]{64}$")
+        [event] = trace_events()[before:]
+        self.assertEqual((event["action"], event["outcome"], event["meta"]),
+                         ("tasks.followup", "ok", {"task": "t1a2b", "to_chat": "-1003"}))
+
+    def test_followup_refuses_an_unknown_chat_before_sending_a_signed_request(self):
+        before = len(trace_events())
+        argv = ["followup", "--in", "20m", "--reason", "Check the result", "--prompt", "p", "--chat", "Nowhere"]
+        code, calls, out = run_agent_tasks(argv, {"RA_CHAT_ID": "-1001"}, self.lambda_answer)
+        self.assertEqual((code, [c["action"] for c in calls]), (1, ["chats"]))
+        self.assertIn('No chat the bot knows is called "Nowhere"', json.loads(out)["error"])
+        [event] = trace_events()[before:]
+        self.assertEqual((event["action"], event["outcome"], event["reason"]),
+                         ("tasks.followup", "refused", "unknown_chat"))
 
     def test_instructions_describe_chats_and_move(self):
         text = "".join((support.LIB / "prompts" / f).read_text()
