@@ -573,24 +573,52 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     import settings_runtime
     import tasks
 
-    found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
-    # A check-in's daily slot survives firing. Serialize competing dispatches before retiring that slot.
-    if found and found[1].get("kind") == tasks.CHECKIN:
-        with settings_runtime.admission():
+    task_id = event_task.get("id") if isinstance(event_task, dict) else None
+    # Cancellation and dispatch share the same guard. Authenticate again on every delivery.
+    queued, trace_id = False, None
+    try:
+        if tasks.is_checkin_id(task_id):
+            with settings_runtime.admission():
+                found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
+                queued, trace_id = queue_scheduled(event_task, found, reason)
+                if queued:
+                    schedule, task, _ = found
+                    tasks.finish_checkin_dispatch(schedule, task, trace_id)
+        else:
             found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
             queued, trace_id = queue_scheduled(event_task, found, reason)
-    else:
-        queued, trace_id = queue_scheduled(event_task, found, reason)
-    if queued:
-        if trace_id:
-            ensure_running(origin=trace_id)
-        else:
-            ensure_running()
+    finally:
+        if queued:
+            if trace_id:
+                ensure_running(origin=trace_id)
+            else:
+                ensure_running()
     eventbridge_schedules.migrate_one_time()
 
 
+def retry_checkin(event):
+    """Lambda's async error retries are disabled. Resubmit a keyed check-in at most twice."""
+    import tasks
+
+    task = event["scheduled_task"]
+    task_id = task.get("id") if isinstance(task, dict) else None
+    attempt = event.get("checkin_retry", 0)
+    firing_key, scheduled_time = event.get("firing_key"), event.get("scheduled_time")
+    if (not tasks.is_checkin_id(task_id) or not firing_key or not scheduled_time
+            or type(attempt) is not int or not 0 <= attempt < 2):
+        return
+    details = {"kind": tasks.CHECKIN, "trace_id": activity.new_trace_id(), "attempt": attempt + 1}
+    try:
+        invoke_self({"scheduled_task": {"id": task_id}, "firing_key": firing_key, "scheduled_time": scheduled_time,
+                     "checkin_retry": attempt + 1})
+    except Exception:
+        activity.record("task", "fire", "failed", task_id, "system", details=dict(details, reason="retry_invoke_failed"))
+        raise
+    activity.record("task", "fire", "done", task_id, "system", details=dict(details, reason="retry_queued"))
+
+
 def queue_scheduled(event_task, found, reason):
-    """Queue the stored occurrence and retire its schedule before waking the host."""
+    """Queue the stored occurrence, or return its trace for a wake retry."""
     import tasks
 
     if found is None:
@@ -598,13 +626,15 @@ def queue_scheduled(event_task, found, reason):
         tasks.refused_fire(event_task, reason)
         return False, None
     s, task, occurrence = found
-    trace_id = activity.new_trace_id()
+    trace_id = task.get("dispatch_trace_id") or activity.new_trace_id()
     kind = "followup" if task.get("kind") == "followup" else "task"
     checkin = task.get("kind") == tasks.CHECKIN
     origin_trace_id = task.get("origin_trace_id")
     details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id}
     if checkin:
         details["kind"] = tasks.CHECKIN
+        if task.get("fired"):
+            return True, trace_id  # retry the wake after a successful enqueue
     if tasks.is_todo(task):
         # A to-do runs no agent: the host's bridge sends its card and keeps the occurrence (lib/chat/todos.py).
         details["kind"] = "todo"
@@ -619,12 +649,15 @@ def queue_scheduled(event_task, found, reason):
         return True, None
     stored_settings = kind == "task" and not checkin
     try:
+        if checkin:
+            task = tasks.claim_checkin(s, task, trace_id)
         state, _ = tasks.task_settings.read(s, task) if stored_settings else ({}, None)
         preferences = tasks.task_settings.effective(s, task, state) if stored_settings else {}
         send_to_bridge({
             "chat_id": task["chat_id"], "platform": chats.from_stored(task).platform, "user_id": task.get("user_id"),
             "text": task["prompt"], "trace_id": trace_id,
             "task": {"id": task["id"], **tasks.task_settings.routing(task, state),
+                     **({"occurrence_id": trace_id} if checkin else {}),
                      **({"chat_title": task["chat_title"]} if task.get("chat_title") else {}),
                      **({"preferences": preferences} if preferences else {}),
                      "summary": task.get("summary"), "kind": task.get("kind") or "task",
@@ -635,7 +668,8 @@ def queue_scheduled(event_task, found, reason):
         raise
     activity.record(kind, "fire", "started", task["id"], "system", details=details)
     print(f"queued task {task['id']}")
-    tasks.after_fire(s, task)
+    if not checkin:
+        tasks.after_fire(s, task)
     return True, trace_id
 
 
@@ -712,8 +746,12 @@ def dispatch(event, context):
         eventbridge_schedules.migrate_one_time()
         return None
     if "scheduled_task" in event:
-        handle_scheduled(event["scheduled_task"], firing_key=event.get("firing_key"),
-                         scheduled_time=event.get("scheduled_time"))
+        try:
+            handle_scheduled(event["scheduled_task"], firing_key=event.get("firing_key"),
+                             scheduled_time=event.get("scheduled_time"))
+        except Exception:
+            retry_checkin(event)
+            raise
         return None
     if "task_request" in event:
         import tasks
