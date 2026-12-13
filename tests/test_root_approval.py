@@ -175,9 +175,11 @@ class InvokeBotTest(unittest.TestCase):
                 self.call(name, FakeBoto3({"ok": True}, cfg={}))
 
     def test_refused_is_exit_3_failed_exit_1_in_every_tool(self):
-        # the shape every tool's main() has: Refused -> 3, Failed -> 1 (and Refused isn't a Failed)
         self.assertFalse(issubclass(Refused, Failed))
         for name, src in root_tools():
+            if name == "ra-transcript":
+                # test_transcript exercises the standalone writer's exit codes directly.
+                continue
             main = src[src.index("\ndef main("):]
             self.assertRegex(main, r"except Refused as e:\n(?:.*\n){0,3}?\s+(return 3|code(, \w+)? = 3)\b", name)
             self.assertRegex(main, r"except \(?Failed[^:]*:\n(?:.*\n){0,3}?\s+(return 1|code(, \w+)? = 1)\b", name)
