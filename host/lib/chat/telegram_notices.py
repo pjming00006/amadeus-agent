@@ -44,6 +44,17 @@ def _chat(destination):
     raise TypeError("expected a private or origin destination")
 
 
+# A neutral CommandButton's callback data (the Lambda parses it: wake-bot handler.CALLBACKS). {token} is the button's.
+CALLBACK_DATA = {"decide_job": "jobdecision:{token}", "new": "chat:new", "new_summary": "chat:newsum"}
+
+
+def rendered(buttons):
+    """CommandButtons -> one row of (label, callback data); other buttons (already (label, data) pairs) as they are."""
+    if not buttons or not isinstance(buttons[0], CommandButton):
+        return buttons
+    return [(b.label, CALLBACK_DATA[b.command].format(token=b.token)) for b in buttons]
+
+
 def _card_html(text):
     """A Markdown card as one HTML message: cut at the message limit like the overview always was."""
     return telegram_format.card_html(text)[:TEXT_LIMIT]
@@ -81,8 +92,7 @@ class TelegramNotices:
         chat = _chat(destination)
         errors, parts = [], []
         if buttons and isinstance(buttons[0], CommandButton):
-            prefixes = {"decide_job": "jobdecision"}
-            options["buttons"] = [(button.label, f"{prefixes[button.command]}:{button.token}") for button in buttons]
+            options["buttons"] = rendered(buttons)
             # Keep the title and buttons on the same message, with space for the tap result.
             card_limit = TEXT_LIMIT - 350
             if markdown and len(telegram_format.chunks(text, card_limit)) > 1:
@@ -94,11 +104,11 @@ class TelegramNotices:
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
         return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
 
-    def send_answer(self, destination, text, *, reply_to=None):
-        """Send an agent's Markdown as Telegram HTML, long answers in parts."""
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None):
+        """Send an agent's Markdown as Telegram HTML, long answers in parts; buttons on the last part."""
         parts = []
         ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,
-                                markdown=True, sent=parts)
+                                markdown=True, sent=parts, buttons=rendered(buttons))
         return Answer(list(ids or ()), parts)
 
     def download(self, file_id, out):
@@ -118,7 +128,7 @@ class TelegramNotices:
                                 buttons=buttons, markdown=markdown, silent=silent, title=title)
 
     def edit_text(self, destination, message_id, text, *, html=False, buttons=None):
-        return self._client.edit_text(_chat(destination), message_id, text, html=html, buttons=buttons)
+        return self._client.edit_text(_chat(destination), message_id, text, html=html, buttons=rendered(buttons))
 
     def render_card(self, text):
         return telegram_format.card_html(text)

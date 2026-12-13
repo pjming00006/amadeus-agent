@@ -17,16 +17,17 @@ buttons and the idle notice.
   chat:stay:<id>        the reply-switch notice's "stay" button (lib/chat/conversations.py): stops the
                         switched turn (as /new does), goes back to the previous conversation and runs
                         the same text there; out of date once another message or switch followed
-  chat:idlenew:<at>     the idle notice's "New conversation" (lib/chat/chat_idle.py): exactly
-                        /new; out of date once anything happened since
-  chat:idlesummary:<token>  queue one summary turn, then park the conversation and start a new one
+  {"command": "new"}    "New Conversation" on every agent answer (and the idle card): exactly /new, on the chat as
+                        it is when the tap is handled (no state in the button; the platform adapter draws it)
+  {"command": "new_summary"}  "New + Summary" there: one summary turn in the chat's lane, after any running turn, in
+                        the conversation current then; that one is parked and a new one starts with the summary
   chat:retry:<job id>   a failed dev job's Retry (lib/devjobs/job_failures.py): re-queues it once, on a thread
                         (the branch lookup asks GitHub); only ever on this tap
   chat:sync:<card>:<N>  the PR conflicts card's Sync #N (lib/devjobs/pr_sync.py): queues a sync job for the PR if
                         the card is still current, on a thread; only ever on this tap
   chat:syncignore:<card>  its Ignore: the PR is skipped at this main commit, the next PR's card follows
   idle_tick()           called by the main loop: due idle notices, appended to the last reply (no
-                        notification) or else a silent new message; out-of-date ones lose their button
+                        notification) or else a silent new message with the same two buttons
   {"command": "pr_rescan"}  the GitHub webhook (no user, from the Lambda): unattended() hands it to
                         lib/devjobs/pr_sync.py request_rescan (own thread); never a turn, a reply or owner activity
 
@@ -125,9 +126,9 @@ class Controls:
     def setting_report(self, body, action, outcome, reason):
         trace_id = body.get("trace_id") or tracing.new_trace_id()
         tracing.write_action("bridge", "chat.settings", outcome, reason, trace_id, control=action)
-        if outcome in ("ok", "noop") or (action, reason) == ("idle_summary", "superseded"):
+        if outcome in ("ok", "noop") or (action, reason) == ("new_summary", "superseded"):
             return  # superseded: /new, stay or go took over and sent its own notice
-        if action == "idle_summary":
+        if action == "new_summary":
             text = chat_idle.summary_failed(reason)
         else:
             chat = self.chat_copy(body["chat_id"])
@@ -434,8 +435,7 @@ class Controls:
                                               *chat_selection.choices(registry)), "refused", "selection_unavailable")
             return "refused", "selection_unavailable"
         change = current_change.get()
-        idle_new = body.get("command") == "idle_new"
-        allow_late = bool(change and change.expired and not idle_new)
+        allow_late = bool(change and change.expired)
         if allow_late:
             # If selection completed late, let the released turn finish before changing its destination.
             with self.cond:
@@ -464,8 +464,6 @@ class Controls:
 
         try:
             with self.lock, self.cond:
-                if idle_new and not self.idle_new_current(key, body.get("token"), change):
-                    return "refused", "out_of_date"
                 previous = self.state.get(key) or {}
                 current = previous.get("new_at") or 0
                 superseded = bool(sent and sent <= current)
@@ -487,7 +485,7 @@ class Controls:
         confirm = self.setting_result("ok")
         for item in dropped:
             record_queued_here(item["body"], "refused", "superseded")
-            if item["body"].get("command") == "idle_summary":
+            if item["body"].get("command") == "new_summary":
                 tracing.write_action("bridge", "chat.handoff_summary", "refused", "superseded",
                                      item["body"].get("trace_id"))
             h = item["handle"]
@@ -554,15 +552,13 @@ class Controls:
 
     # Buttons (lib/chat/bridge_buttons.py routes the taps; these are the handlers it calls) ----
 
-    def waiting(self, key, after=None, *, before=None, notice_token=None):
+    def waiting(self, key, after=None, *, before=None):
         """A chat turn is running or waiting, optionally after a timestamp. With cond held."""
         def in_range(sent):
             return (after is None or sent > after) and (before is None or sent < before)
 
         cur = self.running.get(key)
-        if cur and cur.kind == "chat" and in_range(cur.sent or 0) and not (
-            notice_token and cur.committed and cur.nudge_token == notice_token
-        ):
+        if cur and cur.kind == "chat" and in_range(cur.sent or 0):
             return True
         return any(str(i["body"].get("chat_id")) == key and self.tb.turn_kind(i["body"]) == "chat"
                    and in_range(i["sent"] or 0) for i in self.pending.values())
@@ -614,32 +610,14 @@ class Controls:
         self.setting_reply(chat_id, OUT_OF_DATE, "refused", "out_of_date")
         return "refused", "out_of_date"
 
-    def idle_new_current(self, key, token, change):
-        """Check the notice under the state lock and queue condition."""
-        # The buttons can display before the publishing worker frees its lane.
-        before = change.sent if change and not change.expired else None
-        busy = self.waiting(key, before=before, notice_token=token)
-        return chat_idle.tap_current(self.state.get(key) or {}, token, busy)
-
-    def tap_idle_new(self, body, mid, sent):
-        """Start fresh if the conversation notice is still current."""
-        key = str(body["chat_id"])
-        token = body.get("token")
-        change = current_change.get()
-        with self.lock, self.cond:
-            chat = dict(self.state.get(key) or {})
-            ok = self.idle_new_current(key, token, change)
-        ok = ok and chat_selection.chat_agent(chat, self.tb.default_agent()) in self.tb.chat_agents()
-        if change and change.expired:
-            return "error", "timeout"
-        if not ok:
-            self.setting_reply(body["chat_id"], OUT_OF_DATE, "refused", "out_of_date")
-            return "refused", "out_of_date"
+    def tap_new(self, body, mid, sent):
+        """New Conversation: exactly what typing /new in this chat does now (same barrier, same notice)."""
         return self.cmd_new(body, "/new", mid, None, sent)
 
     @host_config.turn_settings()
-    def run_idle_summary(self, body, turn):
-        """Run in the tapped session within the chat's worker lane, then switch atomically."""
+    def run_new_summary(self, body, turn):
+        """New + Summary: in the chat's worker lane (after any running turn), summarize the conversation current now,
+        then park it and start a new one carrying the summary. No session yet: refused, "Nothing to summarize"."""
         tb, key, chat_id = self.tb, turn.key, body["chat_id"]
         change = current_change.get()
         trace = {"trace_id": body["trace_id"], "entry": "telegram"}
@@ -649,18 +627,19 @@ class Controls:
 
         with self.lock:
             chat = dict(self.state.get(key) or {})
-            current = (not turn.aborted and not change.expired and not tb.older_than_new(self.state, key, turn)
-                       and chat_idle.tap_current(chat, body.get("token"), False))
+            superseded = turn.aborted or tb.older_than_new(self.state, key, turn)
             turn.conv_id = chat.get("conv_id")
+        title = conversations.title(conversations.current(chat))
         agents = tb.chat_agents()
         agent, session = chat_selection.chat_agent(chat, tb.default_agent()), chat.get("session")
         launch_account = tb.chat_account(chat)
         model = chat_selection.chat_model(chat, agent)
         profile_id = chat_selection.profile_id(chat, tb.default_agent())
-        current = current and session and agent in agents and not change.expired
-        if not current:
-            record("refused", "out_of_date")
-            return "refused", "out_of_date"
+        why = ("superseded" if superseded else "timeout" if change.expired else "no_session" if not session
+               else "profile_unavailable" if agent not in agents else None)
+        if why:
+            record("error" if why == "timeout" else "refused", why)
+            return "error" if why == "timeout" else "refused", why
 
         try:
             options = named_profiles.launch_options(profile_id, agent)
@@ -708,6 +687,7 @@ class Controls:
             if outcome != "ok":
                 return outcome, reason
             self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
+                                        ("Summarized", conversations.quoted(title)),
                                         "Your next message gets the previous conversation's summary.",
                                         "Reply to an old message to go back to it."))
         finally:
@@ -715,35 +695,28 @@ class Controls:
                                      conv_id=turn.conv_id, outcome="no_update" if outcome == "ok" else outcome)
 
     def idle_tick(self, t=None):
-        """Show the idle notices that are due and remove out-of-date ones' buttons (lib/chat/chat_idle.py); at
-        most every IDLE_EVERY s."""
+        """Show the idle notices that are due (lib/chat/chat_idle.py); at most every IDLE_EVERY s."""
         mono = time.monotonic()
         start = self.__dict__.setdefault("idle_start", mono)
         if t is None and (mono - start < chat_idle.START_GRACE or mono < self.__dict__.get("idle_next", 0)):
             return
         self.idle_next = mono + IDLE_EVERY
         limit = chat_idle.minutes()
-        t, due, stale = int(t or time.time()), [], []
+        t, due = int(t or time.time()), []
         with self.lock:
             for key, chat in self.state.items():
                 if not isinstance(chat, dict) or chat.get("platform"):  # another channel's chat (mark_platform)
                     continue
-                old = chat_idle.stale_edit(chat)
-                if old:
-                    stale.append((key, old))
                 with self.cond:
                     busy = self.waiting(key)
                 info = None if busy else chat_idle.idle_info(chat, t, limit)
                 if info:
-                    mid, text, how = chat_idle.edit_target(chat, info, t)
-                    due.append((key, info, (mid, text, how), chat_idle.mark(chat, t, mid)))
-            if due or stale:
+                    due.append((key, info, chat_idle.edit_target(chat, info, t)))
+                    chat_idle.mark(chat, t)
+            if due:
                 self.tb.save_state(self.state)
-        for key, mid in stale:  # an out-of-date notice on a reply: its button goes (the idle line stays)
-            self.notices.edit_buttons(owner_notice.Origin(chat_ref(key)), mid)
-        for key, info, target, token in due:
-            chat_idle.show(self.notices, self.state, key, self.lock, self.tb.save_state, chat_ref(key), info, target,
-                           token, tracing.new_trace_id())
+        for key, info, target in due:
+            chat_idle.show(self.notices, chat_ref(key), info, target, tracing.new_trace_id())
 
 
 def chat_ref(key):

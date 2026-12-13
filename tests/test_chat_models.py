@@ -212,11 +212,11 @@ class SettingsBarrierTest(BridgeBase):
         self.assertEqual(self.calls[-1]["model"], FLASH)
         self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
 
-    def test_slow_new_conversation_button_validation_releases_both_chats(self):
+    def slow_new_validation(self, **new):
+        """/new (typed or the answer's New Conversation button) whose selection check stalls past the barrier."""
         entered = threading.Event()
         agents = tb.chat_agents
-        self.state["1"] = {"profile_id": FLASH, "session": "kept", "conv_id": "current",
-                           "idle": {"token": "notice", "conv": "current", "at": 1000}}
+        self.state["1"] = {"profile_id": FLASH, "session": "kept", "conv_id": "current"}
 
         def validate():
             if settings_barrier.current_change.get():
@@ -227,7 +227,7 @@ class SettingsBarrierTest(BridgeBase):
 
         with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.3),
               mock.patch.object(tb, "chat_agents", side_effect=validate)):
-            self.ingest("", command="idle_new", token="notice")
+            self.ingest(new.pop("text", ""), **new)
             self.assertTrue(entered.wait(1))
             self.ingest("waiting")
             self.ingest("other chat", chat=2)
@@ -237,10 +237,20 @@ class SettingsBarrierTest(BridgeBase):
             self.run_pending()
             self.join_threads()
             timer.join(1)
-        self.assertEqual([(call["text"], call["session"]) for call in self.calls],
-                         [("other chat", None), ("waiting", "kept")])
-        self.assertEqual(self.state["1"]["conv_id"], "current")
-        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
+        return [(call["text"], call["session"]) for call in self.calls], self.state["1"]["conv_id"], self.tg.texts()
+
+    def test_slow_new_conversation_button_validation_releases_both_chats(self):
+        calls, conv, texts = self.slow_new_validation(command="new")
+        # Both chats run on; the late /new then goes ahead as typed /new does (test_slow_typed_new_validation_...).
+        self.assertEqual(calls, [("other chat", None), ("waiting", "kept")])
+        self.assertNotEqual(conv, "current")
+        self.assertEqual(texts.count("❌ Not changed, still using deepseek-flash"), 1)
+
+    def test_slow_typed_new_validation_releases_both_chats(self):
+        calls, conv, texts = self.slow_new_validation(text="/new")
+        self.assertEqual(calls, [("other chat", None), ("waiting", "kept")])
+        self.assertNotEqual(conv, "current")
+        self.assertEqual(texts.count("❌ Not changed, still using deepseek-flash"), 1)
 
     def test_continue_releases_chat_while_attachment_preflight_is_stalled(self):
         checking = threading.Event()
