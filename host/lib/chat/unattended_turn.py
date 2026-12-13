@@ -17,7 +17,7 @@ import job_routes
 import named_profiles
 import route_dispatch
 import task_alerts
-from chat import chat_delivery, chat_selection, task_execution
+from chat import chat_delivery, chat_selection, task_execution, transcript_record
 from chat.chat_turn import current_turn
 import task_preferences
 from chat.notice_format import md_escape
@@ -46,9 +46,10 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
         chat = state.setdefault(str(key), {})
         resumed = tb.conversations.add_turn(chat, cid, session, text, reply, sent.ids if here else [])
         if sent.ids and (not here or not resumed):
-            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, text,
-                                      reply, sent.ids, tb.timezone_name())
+            resumed = tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, text,
+                                                reply, sent.ids, tb.timezone_name())
         tb.save_state(state)
+    return resumed
 
 
 def scheduled_refusal(trace, reason, **meta):
@@ -57,51 +58,85 @@ def scheduled_refusal(trace, reason, **meta):
                          task_id=trace["task_id"], origin_trace_id=trace.get("origin_trace_id"), **meta)
 
 
+def record_result(notices, chat_id, kind, trace, prompt, *, agent=None, profile_id=None, conv_id=None,
+                  sent=None, reply="", outcome=None):
+    """Keep the delivered text and destination, or the terminal outcome when there was no reply."""
+    delivered = bool(sent and sent.ids)
+    transcript_record.record(
+        notices, (sent.chat_id or chat_id) if delivered else chat_id, kind, trace, prompt,
+        agent=agent, profile_id=profile_id, conv_id=conv_id,
+        reply_text=transcript_record.delivered_text(sent.parts, reply) if delivered else "",
+        outcome=outcome or transcript_record.reply_outcome(trace, delivered=delivered),
+    )
+
+
 def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, state=None,
-        lock=None, buttons=None, *, candidates):
+        lock=None, buttons=None, *, candidates, transcript_prompt=None):
     """Dispatch a fresh turn and deliver its result."""
     chat_id = msg["chat_id"]
-    result, reasons = dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates)
+    selected, reply = candidates[0], ""
+
+    def record(outcome=None, sent=None, conv_id=None):
+        record_result(notices, chat_id, task_kind, trace, transcript_prompt if transcript_prompt is not None else prompt,
+                      agent=selected.agent, profile_id=selected.candidate.id if selected.candidate else None,
+                      conv_id=conv_id, sent=sent, reply=reply, outcome=outcome)
+
+    try:
+        result, reasons = dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates)
+    except Exception:
+        record("error")
+        raise
     if result is None:
         if task_kind == "task":
             scheduled_refusal(trace, "no_eligible_candidate")
         run.fallback_note = ("Fallback is disabled." if candidates[0].mode == "none" else "Global chain exhausted.")
-        return run.not_run(notices, chat_id, label, run.fallback_note, *reasons, trace=trace)
+        notice_result = run.not_run(notices, chat_id, label, run.fallback_note, *reasons, trace=trace)
+        record("refused")
+        return notice_result
     selected, (session, reply, limit), trace = result
     if trace.get("outcome") == "aborted":
+        record("aborted")
         return
     agent, account = selected.agent, selected.destination.account
     if limit is not None:
-        return run.not_run(notices, chat_id, label, tb.limit_note(selected.label(), limit),
-                           *reasons, "The route stopped after dispatch.", trace=trace)
+        notice_result = run.not_run(notices, chat_id, label, tb.limit_note(selected.label(), limit),
+                                    *reasons, "The route stopped after dispatch.", trace=trace)
+        record(transcript_record.reply_outcome(trace, limited=True))
+        return notice_result
     where = f"Profile: {selected.label()}" if trace.get("outcome") == "error" else f"Ran on {selected.label()}."
     note = "\n".join((where, *reasons))
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
+        record(trace["outcome"] if trace.get("outcome") in ("error", "refused") else "no_update")
         return
     if execution := trace.get("execution"):
         note = "\n".join(filter(None, (note, task_execution.result_line(execution))))
     reply_chat, fallback = (run.reply_route(notices, chat_id) if hasattr(run, "reply_route")
                             else (chat_id, msg.get("delivery_fallback")))
     what = getattr(run, "what", (task_kind or "mail", task.get("id")))
-    sent = send(tb, notices, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
-                what, check_migration=getattr(run, "check_migration", None), fallback=fallback,
-                profile=selected.label() if note else None,
-                group_title=task.get("chat_title") or getattr(run, "group_title", None), trace_id=trace.get("trace_id"))
-    if sent.reason and hasattr(run, "chat_gone"):
-        run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
-    run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
-    park_reply(tb, state, lock, sent, task, selected, session, prompt, reply)
+    sent, conv_id = None, None
+    try:
+        sent = send(tb, notices, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
+                    what, check_migration=getattr(run, "check_migration", None), fallback=fallback,
+                    profile=selected.label() if note else None,
+                    group_title=task.get("chat_title") or getattr(run, "group_title", None), trace_id=trace.get("trace_id"))
+        if sent.reason and hasattr(run, "chat_gone"):
+            run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
+        run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
+        conv_id = park_reply(tb, state, lock, sent, task, selected, session, prompt, reply)
+    finally:
+        record(sent=sent, conv_id=conv_id)
 
 
 def park_reply(tb, state, lock, sent, task, selected, session, prompt, reply):
     if session and sent.ids and state is not None:
         with lock:
             task = dict(task, run_profile_id=selected.candidate.id)
-            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, selected.agent,
-                                      selected.destination.account, session, prompt, reply, sent.ids,
-                                      tb.timezone_name(), model=selected.settings.effective_alias)
+            conv_id = tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, selected.agent,
+                                                selected.destination.account, session, prompt, reply, sent.ids,
+                                                tb.timezone_name(), model=selected.settings.effective_alias)
             tb.save_state(state)
+            return conv_id
 
 
 def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
@@ -197,14 +232,18 @@ def run_task(tb, notices, agents, msg, task, state=None, lock=None, queued=None)
             alerts = task_alerts.Run(task, kind, agent, None, tb.timezone_name(), queued,
                                      owner=msg.get("user_id"), notices=notices)
             scheduled_refusal(trace, "invalid_settings")
-            return alerts.not_run(notices, chat_id, label, "The stored task settings are invalid.", trace=trace)
+            result = alerts.not_run(notices, chat_id, label, "The stored task settings are invalid.", trace=trace)
+            record_result(notices, chat_id, kind, trace, prompt, agent=agent, outcome="refused")
+            return result
     try:
         pin = task_pin(task)
         candidates = route_dispatch.plan(kind, tb.default_agent(), pin=pin)
     except job_routes.RouteError as e:
         alerts = task_alerts.Run(task, kind, tb.default_agent(), None, tb.timezone_name(), queued, owner=msg.get("user_id"), notices=notices)
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=trace["task_id"])
-        return alerts.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
+        result = alerts.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
+        record_result(notices, chat_id, kind, trace, prompt, outcome="error")
+        return result
     sel = candidates[0]
     account = sel.destination.account if sel.destination else None
     task = dict(task, profile_id=pin)

@@ -343,8 +343,9 @@ class TaskAttemptTest(unittest.TestCase):
                                  fields == {"account": "alt"})
 
     def assert_ordered_refusal(self, events, notices):
-        self.assertEqual([e.get("action") for e in events[-2:]], ["route.exhausted", "bridge.scheduled"])
-        event, = [e for e in events if e.get("action") == "bridge.scheduled"]
+        self.assertEqual([e.get("action") for e in events[-3:]],
+                         ["route.exhausted", "bridge.scheduled", "bridge.transcript"])
+        event = events[-2]
         self.assertEqual((event["outcome"], event["reason"], event["trace_id"]),
                          ("refused", "no_eligible_candidate", "t_0123456789abcdef"))
         self.assertEqual(event["meta"], {"task_id": "t1234", "origin_trace_id": "t_abcdef0123456789"})
@@ -436,9 +437,10 @@ class TaskAttemptTest(unittest.TestCase):
             ordered.return_value = {"rules": {}, "chain": ["deepseek-flash"]}
             bridge.run_task(support.notice_sender(support.FakeTelegram()), ["deepseek", "claude"], msg, task)
             start.assert_not_called()
-            self.assertEqual([(e["action"], e["outcome"]) for e in events[-2:]],
-                             [("route.exhausted", "refused"), ("bridge.scheduled", "refused")])
-            self.assertEqual(events[-1]["meta"]["task_id"], task["id"])
+            self.assertEqual([(e["action"], e["outcome"]) for e in events[-3:]],
+                             [("route.exhausted", "refused"), ("bridge.scheduled", "refused"),
+                              ("bridge.transcript", "ok")])
+            self.assertEqual(events[-2]["meta"]["task_id"], task["id"])
             events.clear()
             ordered.return_value["chain"].append("claude-main")
             # Keep actual fallback bookkeeping while avoiding any disk writes or sends.
@@ -447,7 +449,7 @@ class TaskAttemptTest(unittest.TestCase):
             self.assertEqual(start.call_args.args[:2], ("claude", "main"))
             self.assertEqual([e["action"] for e in events if e["type"] == "action"],
                              ["route.resolve", "bridge.task_settings", "route.resolve",
-                              "route.resolve", "route.resolve"])
+                              "route.resolve", "route.resolve", "bridge.transcript"])
             turn, = [e for e in events if e["type"] == "turn"]
             self.assertEqual((turn["trace_id"], turn["task_id"], turn["outcome"], turn["fallback"]),
                              (events[-1]["trace_id"], task["id"], "ok", True))

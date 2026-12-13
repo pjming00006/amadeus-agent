@@ -68,6 +68,7 @@ class Delivery:
     fell_back: bool = False
     asked: str = ""
     fallback: "Fallback | None" = None
+    parts: tuple = ()  # delivered message payloads when the adapter supplies them
 
     @property
     def messages(self):

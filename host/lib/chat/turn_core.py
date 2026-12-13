@@ -103,7 +103,7 @@ from chat import mail_turns
 from chat import chat_files, chat_quotes
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
-from chat import owner_notice, task_execution, unattended_turn
+from chat import owner_notice, task_execution, transcript_record, unattended_turn
 from chat.notice_format import BUTTON, continue_button, notice
 from chat.bridge_controls import COMMANDS, command_name  # noqa: F401
 from chat.chat_quotes import send_turn_reply
@@ -360,8 +360,9 @@ def handle(channel, allowed, state, msg, turn=None):
         saved_files = r.get("saved_files") or ()
         if saved_files:
             msg = dict(msg, reply_to=r.get("reply_to"))
+        attachments = r.get("attachment_count") or len(saved_files or r.get("saved_paths") or images)
         return chat_turn(channel, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
-                         r.get("need"), attachments=len(saved_files or r.get("saved_paths") or images),
+                         r.get("need"), attachments=attachments,
                          message=r.get("message"), saved_files=saved_files, saved_paths=r.get("saved_paths") or (),
                          route_state=route_state, trace_id=trace_id, agents=agents)
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
@@ -376,6 +377,9 @@ def handle(channel, allowed, state, msg, turn=None):
         sw, note = chat_quotes.route_reply(tb, state, key, msg, turn, agents,
                                            preserve_route=preserve_route, inbound=inbound)
         agent, session, account = current_selection(state, key, preserve_route=preserve_route)
+        if files:
+            conv_id = state[key].get("conv_id")
+            profile_id = chat_selection.profile_id(state[key], default_agent())
     if note:  # the switch notice goes out before anything runs
         channel.send_text(owner_notice.Origin(chat_id), note[0], reply_to=msg.get("message_id"), buttons=note[1])
     images, saved_files = [], []
@@ -384,19 +388,23 @@ def handle(channel, allowed, state, msg, turn=None):
         saved_files = [(str(path), item) for path, item in chat_files.save_many(channel, msg, files, now)]
         images = [path for path, item in saved_files if chat_files.is_image(item)]
         if not saved_files:
-            return sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, None, None, (), None)
+            result = sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, None, None, (), None)
+            transcript_record.record(channel, key, "chat", {"trace_id": trace_id}, msg.get("text") or "",
+                                     agent=agent, profile_id=profile_id, conv_id=conv_id,
+                                     outcome="error", attachment_count=len(files))
+            return result
     message = text  # Context-free text. Ordered attachments are added after preflight.
     if saved_files:
         brief = None
     else:
         text, brief = chat_quotes.prompt_and_brief(message, msg.get("reply_to"), agents)
     back = sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, text, brief, images, None, message,
-                               preserve_route=preserve_route, saved_files=saved_files)
+                               preserve_route=preserve_route, saved_files=saved_files, attachment_count=len(files))
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
     return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
-                     len(saved_files), message=message,
+                     len(files), message=message,
                      saved_files=saved_files,
                      route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
 
@@ -421,13 +429,23 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     trace = {"trace_id": trace_id, "entry": "telegram", "attachments": attachments}
     ordered = route_state is not None
     with turn.lock:
-        if turn.aborted:
-            return "refused", "superseded"
         chat = state.get(key) or {}
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
         profile_id = chat_selection.profile_id(chat, default_agent())
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
+    user_text = (message if msg.get("command") == "stay" else msg.get("text")) or ""
+    paths = tuple(path for path, _ in saved_files) or saved_paths or images
+
+    def record(outcome, reply_text=""):
+        turn.transcript_recorded = True
+        transcript_record.record(channel, key, "chat", trace, user_text, agent=agent, profile_id=profile_id,
+                                 conv_id=turn.conv_id, outcome=outcome, reply_text=reply_text,
+                                 paths=paths, attachment_count=attachments)
+
+    if turn.aborted:
+        record("aborted")
+        return "refused", "superseded"
     unavailable, catalog_failed = None, False
     try:
         profiles, registry = chat_selection.catalog()
@@ -474,16 +492,19 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 channel, msg, saved_files, message, selector, targets, features_of, check_features=not unavailable)
             if message is None:
                 job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
+                record("refused")
                 return "refused", "unsupported_attachment"
             text, brief = chat_quotes.prompt_and_brief(message, msg.get("reply_to"), agents)
         elif need not in features_of(selector):
             job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
             chat_files.send_unsupported(channel, msg, selector, need, saved_paths, targets, features_of)
+            record("refused")
             return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, timezone_name(), save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, timezone_name(), save_state, trace["trace_id"])  # other chats
     if turn.aborted:
+        record("aborted")
         return "refused", "superseded"
     if unavailable == f"{agent} isn't available on this host":
         unavailable = "The profile is unavailable on this host."
@@ -495,8 +516,12 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         return attempt_of(turn, reply, trace)
 
     problem = route_dispatch.Skip(unavailable, "provider_preflight") if unavailable else None
-    result, walk_note = dispatch_chat(sys.modules[__name__], route, selected, problem, attempt, needs, agents,
-                                      None if catalog_failed else registry, trace["trace_id"])
+    try:
+        result, walk_note = dispatch_chat(sys.modules[__name__], route, selected, problem, attempt, needs, agents,
+                                          None if catalog_failed else registry, trace["trace_id"])
+    except Exception:
+        record("error")
+        raise
     reply = ran(result)
     if reply is None:
         _, reply, limit = unavailable_before_dispatch(agent, unavailable, True)
@@ -524,6 +549,10 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 chat["stalled"]["message"] = message
             elif route_state is None:
                 chat["stalled"]["route"] = {}
+            if paths:
+                chat["stalled"]["attachment_paths"] = list(paths)
+                chat["stalled"]["attachment_count"] = attachments
+                chat["stalled"]["caption"] = user_text
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             if trace.get("outcome") != "error":
@@ -533,22 +562,27 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
                                     chat_idle.context_of(turn.metrics) if limit is None else None)
     if not commit_turn(state, key, turn, agent, account, session, "turn", update):
+        record("aborted")
         return
-    parts = []  # an answered reply's sent parts: its last one carries the idle notice (lib/chat/chat_idle.py)
-    if limit is not None:
-        if route is None:
-            offer_fallback(channel, msg, label, limit, note=fallback_note)
-        ids = []
-    else:
-        display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
-        ids, parts = send_turn_reply(channel, msg, display, inbound)
-    conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
-    conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts)
+    ids, parts, display, outcome = [], [], "", "error"
+    try:
+        if limit is not None:
+            if route is None:
+                offer_fallback(channel, msg, label, limit, note=fallback_note)
+        else:
+            display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
+            ids, parts = send_turn_reply(channel, msg, display, inbound)
+        outcome = transcript_record.reply_outcome(trace, limited=limit is not None, delivered=bool(ids))
+        conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
+        conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts)
+        if route is not None and limit is not None:
+            return continue_route(sys.modules[__name__], channel, state, key, msg, agents, turn, route,
+                                  label, limit, fallback_note, trace["trace_id"], inbound=inbound)
+    finally:
+        if not turn.transcript_recorded:  # An automatic fallback can finish and record this turn.
+            record(outcome, transcript_record.delivered_text(parts, display) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
-    if route is not None and limit is not None:
-        return continue_route(sys.modules[__name__], channel, state, key, msg, agents, turn, route,
-                              label, limit, fallback_note, trace["trace_id"], inbound=inbound)
 
 
 def other_channel_platform():

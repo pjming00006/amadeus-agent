@@ -14,6 +14,7 @@ mailto, tg only). Bare URLs, snake_case, paths (a/_b_/c, *.py) and lone * stay l
 
 import html
 import re
+from typing import NamedTuple
 import unicodedata
 
 from chat.notice_format import MD_SPECIAL
@@ -310,25 +311,61 @@ def split_line(block, line, limit):
     return pieces
 
 
-def parts(block, limit):
-    """(html, plain) parts of one block, each within the limit; an oversized block is split by
-    lines (then within a line), each part closing and reopening the block's tags."""
+class MessageChunk(NamedTuple):
+    html: str | None
+    plain: str
+    transcript_html: str
+    transcript_plain: str
+
+
+def block_parts(block, limit):
+    """Yield delivered text and its transcript spans, including the source separators."""
     if fits(block, None, limit):
-        return [(block.render(), block.src)]
-    groups, cur = [], []
+        rendered = block.render()
+        yield "\n\n", MessageChunk(rendered, block.src, rendered, block.src)
+        return
+    groups, cur, separator = [], [], "\n\n"
     for line in block.lines:
         if cur and not fits(block, cur + [line], limit):
-            groups.append(cur)
+            groups.append((separator, cur))
+            separator = "\n"
             cur = []
         if fits(block, [line], limit):
             cur.append(line)
         else:
             *full, last = split_line(block, line, limit)
-            groups.extend([p] for p in full)
+            for piece in full:
+                groups.append((separator, [piece]))
+                separator = ""
             cur = [last]
     if cur:
-        groups.append(cur)
-    return [(block.render(g), block.source(g)) for g in groups]
+        groups.append((separator, cur))
+
+    for index, (before, lines) in enumerate(groups):
+        rendered, plain = block.render(lines), block.source(lines)
+        continued = index + 1 < len(groups) and groups[index + 1][0] == ""
+        th, tp = rendered, plain
+        # At a cut inside a line, omit only wrappers inserted to send each piece on its own.
+        if not before:
+            if block.kind == "quote":
+                th, tp = th.removeprefix("<blockquote>"), tp.removeprefix("> ")
+            elif block.kind in ("code", "table"):
+                opening = f'<pre><code class="language-{block.lang}">' if block.lang else "<pre>"
+                th = th.removeprefix(opening)
+                if block.kind == "code":
+                    tp = tp.removeprefix("```" + block.lang + "\n")
+            elif block.kind == "heading":
+                th = th.removeprefix("<b>")
+        if continued:
+            if block.kind == "quote":
+                th = th.removesuffix("</blockquote>")
+            elif block.kind in ("code", "table"):
+                th = th.removesuffix("</code></pre>" if block.lang else "</pre>")
+                if block.kind == "code":
+                    tp = tp.removesuffix("\n```")
+            elif block.kind == "heading":
+                th = th.removesuffix("</b>")
+        yield before, MessageChunk(rendered, plain, th, tp)
 
 
 def escaped_parts(text, limit):
@@ -341,22 +378,40 @@ def escaped_parts(text, limit):
     return out
 
 
-def chunks(text, limit=4000):
-    """Markdown -> [(html, plain), ...], each html under `limit` (UTF-16 units), split between blocks."""
+def message_chunks(text, limit=4000):
+    """Keep both send modes and the text they contribute across transport boundaries."""
     pieces = []
     for block in parse(text):
-        for h, s in parts(block, limit):
-            pieces.extend([(h, s)] if balanced(h) else escaped_parts(s, limit))
-    out, cur_h, cur_s = [], [], []
-    for h, s in pieces:
-        if cur_h and size("\n\n".join([*cur_h, h])) > limit:
-            out.append(("\n\n".join(cur_h), "\n\n".join(cur_s)))
-            cur_h, cur_s = [], []
-        cur_h.append(h)
-        cur_s.append(s)
-    if cur_h:
-        out.append(("\n\n".join(cur_h), "\n\n".join(cur_s)))
-    return out or [(esc(text.strip()) or "(empty reply)", text.strip() or "(empty reply)")]
+        for separator, part in block_parts(block, limit):
+            if balanced(part.html):
+                pieces.append(part._replace(transcript_html=separator + part.transcript_html,
+                                            transcript_plain=separator + part.transcript_plain))
+            else:
+                for rendered, plain in escaped_parts(part.plain, limit):
+                    pieces.append(MessageChunk(rendered, plain, separator + rendered, separator + plain))
+                    separator = ""
+    out, current = [], []
+    for part in pieces:
+        if current and size("\n\n".join([piece.html for piece in current] + [part.html])) > limit:
+            out.append(combine_parts(current))
+            current = []
+        current.append(part)
+    if current:
+        out.append(combine_parts(current))
+    if not out:
+        plain = text.strip() or "(empty reply)"
+        out.append(MessageChunk(esc(plain), plain, esc(plain), plain))
+    return out
+
+
+def combine_parts(parts):
+    return MessageChunk("\n\n".join(p.html for p in parts), "\n\n".join(p.plain for p in parts),
+                        "".join(p.transcript_html for p in parts), "".join(p.transcript_plain for p in parts))
+
+
+def chunks(text, limit=4000):
+    """Markdown -> [(html, plain), ...], each html under `limit` (UTF-16 units), split between blocks."""
+    return [(part.html, part.plain) for part in message_chunks(text, limit)]
 
 
 def to_html(text):

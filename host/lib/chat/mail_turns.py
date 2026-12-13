@@ -551,21 +551,30 @@ def resume(tb, notices, agents, msg, state, lock):
     text = prompt(msg["mail"])
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, owner, account=account, trace=trace,
                                              task_kind="peer_mail", conv_id=r["conv"], model=dest.alias, **options)
+
+    def record(outcome=None, sent=None, conv_id=r["conv"]):
+        unattended_turn.record_result(notices, chat_id, "mail", trace, text, agent=agent, profile_id=dest.ref.id,
+                                      conv_id=conv_id, sent=sent, reply=reply, outcome=outcome)
+
     if trace.get("reason") == "model_refused" and dest.alias:
+        record("refused")
         return send_fallback(notices, owner, peer["fallback"], "model_refused", what, trace["trace_id"],
                              detail=model_refusal(dest.alias))
     if limit is not None or trace.get("outcome") == "error" or not new_session:
+        record(trace.get("outcome") if trace.get("outcome") in ("aborted", "refused") else "error")
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(notices, owner, peer["fallback"], "not_run", what, trace["trace_id"])
     tracing.write_action("bridge", "peer.resume", "ok", None, trace_id=trace["trace_id"],
                          rule=peer["name"], private=not chat_kind.is_group_text(chat_id))
     if tb.no_update(reply):
+        record("no_update")
         return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, notices, chat_id, f"{RESUME_LABEL} · {peer['name']}", None, agent, reply, account,
                                 owner=owner, what=what, trace_id=trace["trace_id"])
     result_task = dict(task(msg["mail"]), run_profile_id=conv.get("profile_id"))
-    unattended_turn.park_resumed(tb, state, lock, chat_id, r["conv"], sent, result_task, agent, account,
-                                 new_session, text, reply)
+    parked = unattended_turn.park_resumed(tb, state, lock, chat_id, r["conv"], sent, result_task, agent, account,
+                                         new_session, text, reply)
+    record(sent=sent, conv_id=parked or r["conv"])
 
 
 def run(tb, notices, agents, msg, state=None, lock=None):
@@ -584,6 +593,8 @@ def run(tb, notices, agents, msg, state=None, lock=None):
         candidates = route_dispatch.plan("email", tb.default_agent())
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
-        return r.not_run(notices, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})", trace=trace)
+        result = r.not_run(notices, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})", trace=trace)
+        unattended_turn.record_result(notices, chat, kind, trace, prompt(batch), outcome="error")
+        return result
     return unattended_turn.run(tb, notices, agents, msg, r, label(batch), prompt(batch), trace, t,
                                kind, state, lock, candidates=candidates)

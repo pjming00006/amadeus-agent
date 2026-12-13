@@ -25,6 +25,31 @@ The Lambda authenticates the webhook, handles some commands and taps itself, and
 Telegram assumptions also reach conversation state, delivery routes, dev-job cards, root
 tools and `tg-send`. See [Telegram message routing](telegram.md) and the [code map](code-map.md).
 
+## Protected transcripts
+
+The bridge saves finished chat and unattended turns as JSON lines in
+`/srv/agent/transcripts/YYYY-MM-DD.jsonl`, using the owner's local date. The root writer
+`ra-transcript` creates a `root:agent` directory with mode `0750` and day files with
+mode `0640`. Host agents, including chats, tasks, follow-ups and dev jobs, can read
+the files directly without approval. Root owns all writes and pruning.
+
+Each record has version `v`, timestamp `ts`, `platform`, `chat_id`, `chat_kind`,
+turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`. The timestamp uses
+the activity log's ISO 8601 UTC format with `Z`.
+`user_text` stores the owner's message or the unattended prompt. Job decision records
+store the job label and the owner's task. `reply_text` stores the delivered reply.
+For a reply split into several messages, Telegram provides continuous text for
+redaction. For failures, refusals and silent completions, `reply_text` is empty and
+`outcome` records what happened.
+`attachments` lists a count and saved paths. Tool calls, tool output and attachment
+contents stay out of the store.
+
+The writer scrubs common secret shapes and caps each line at 256 KiB. The first
+append of a local day removes day files older than 90 days. The store sits
+outside the GitHub memory backup. Raw CLI transcripts in `~/.claude/projects`
+and `~/.codex/sessions`, the Slack pilot and dev-job internal turns keep their
+existing storage.
+
 ## Ports and adapters
 
 Microsoft Bot Framework uses shared activities and documents channel support for activities

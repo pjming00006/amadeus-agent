@@ -25,7 +25,7 @@ support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
 import idle_stop  # noqa: E402
 from devjobs import job_failures  # noqa: E402
-from chat import chat_bridge, turn_core as tb  # noqa: E402
+from chat import chat_bridge, transcript_record, turn_core as tb  # noqa: E402
 from tracing import tracing  # noqa: E402
 from test_dev_jobs_sessions import JobHarness  # noqa: E402
 
@@ -287,16 +287,28 @@ class BridgeTest(BridgeBase):
         self.assertEqual(chat["convs"], {})
 
     def test_a_failed_resume_goes_fresh(self):
-        self.failed(origin={"conv_id": "orig0001", "agent": "claude", "account": "main"})
+        stderr, log_tail = "provider stderr sentinel", "job log sentinel"
+        self.failed(origin={"conv_id": "orig0001", "agent": "claude", "account": "main"}, error=stderr)
+        (dev_jobs.JOBS_DIR / f"{JOB}.log").write_text(log_tail)
         chat = self.chat_with(parked={"orig0001": ("claude", "main", "s-gone")})
         self.replies = [(None, "claude error: No conversation found with session ID s-gone", "error")]
         job_failures.tick(self.bridge, self.now)
-        self.work_once()
+        with mock.patch.object(transcript_record, "_append", return_value=0) as append:
+            self.work_once()
         self.assertEqual([c["session"] for c in self.calls], ["s-gone", None])
         self.assertNotIn("You queued this job", self.calls[1]["text"])
         self.assertEqual(len(self.tg.sent), 1)
         self.assertNotIn("No conversation found", self.tg.sent[0]["text"])
         self.assertEqual(len(chat["convs"]), 2, "a new parked conversation next to the origin")
+        self.assertEqual(append.call_count, 2)
+        for call, stored in zip(self.calls, append.call_args_list):
+            self.assertIn(stderr, call["text"])
+            self.assertIn(log_tail, call["text"])
+            saved_prompt = json.loads(stored.args[0])["user_text"]
+            self.assertIn(f"Background dev job {JOB} failed", saved_prompt)
+            self.assertIn("Fix the loop.", saved_prompt)
+            self.assertNotIn(stderr, saved_prompt)
+            self.assertNotIn(log_tail, saved_prompt)
 
     def test_another_agent_or_account_goes_fresh(self):
         self.failed(origin={"conv_id": "orig0001", "agent": "codex", "account": "main"},

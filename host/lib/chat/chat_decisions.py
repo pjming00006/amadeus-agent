@@ -638,17 +638,24 @@ def run(tb, notices, agents, msg, state, lock):
              "origin_trace_id": tracing.valid_trace_id(d.get("origin_trace_id"))}
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=KIND, conv_id=cid, model=model, **options)
+
+    def record(outcome=None, sent=None, conv_id=cid):
+        unattended_turn.record_result(notices, chat_id, KIND, trace, text, agent=agent, profile_id=dest.ref.id,
+                                      conv_id=conv_id, sent=sent, reply=reply, outcome=outcome)
+
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         with lock:  # put the lines back for the conversation's next turn
             for i, ln in enumerate(lines):
                 chat_reactions.add_line(state.setdefault(key, {}), cid, f"{KIND}:again:{i}:{ln[:40]}", ln)
             tb.save_state(state)
+        record(trace.get("outcome") if trace.get("outcome") in ("aborted", "refused") else "error")
         return log(f"decisions: turn in conversation {cid} didn't run ({'usage limit' if limit else 'error'})")
     if tb.no_update(reply):
+        record("no_update")
         return log(f"decisions: conversation {cid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, notices, chat_id, "🔔 After your decision", None, agent, reply, account,
                                 owner=msg.get("user_id"), what=(KIND, cid), profile=dest.label, trace_id=trace["trace_id"],
                                 fallback=msg.get("delivery_fallback"))
-    unattended_turn.park_resumed(tb, state, lock, key, cid, sent, {"id": task_id(cid), "summary": "After your decision",
-                                                                   "icon": "🔔", "run_profile_id": conv.get("profile_id")},
-                                 agent, account, new_session, text, reply)
+    task = {"id": task_id(cid), "summary": "After your decision", "icon": "🔔", "run_profile_id": conv.get("profile_id")}
+    parked = unattended_turn.park_resumed(tb, state, lock, key, cid, sent, task, agent, account, new_session, text, reply)
+    record(sent=sent, conv_id=parked or cid)

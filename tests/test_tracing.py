@@ -540,7 +540,8 @@ class SudoersTest(unittest.TestCase):
         tools = ("/usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, "
                  "/usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-github, "
                  "/usr/local/bin/ra-homeline, /usr/local/bin/ra-gpu, "
-                 "/usr/local/bin/ra-turn, /usr/local/bin/ra-routes, /usr/local/bin/ra-settings, /usr/local/bin/ra-idle")
+                 "/usr/local/bin/ra-turn, /usr/local/bin/ra-routes, /usr/local/bin/ra-settings, /usr/local/bin/ra-idle, "
+                 "/usr/local/bin/ra-transcript append")
         self.assertIn(f"Cmnd_Alias REMOTE_AGENT_TOOLS = {tools}\n", text)
         self.assertIn('Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_PLATFORM RA_CONV_ID RA_ACCOUNT"\n', text)
         self.assertIn("agent ALL=(root) NOPASSWD: REMOTE_AGENT_TOOLS\n", text)
