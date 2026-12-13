@@ -95,7 +95,7 @@ from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_s
 from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
-from chat import channel_platform, gpu_wake
+from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
 import host_config  # same directory
 import job_routes
 from devjobs import job_failures
@@ -194,12 +194,22 @@ def instructions(agent=None):
     return agent_memory.with_memory(agent, text) if agent else text
 
 
-def with_now(text, chat_id=None):
-    """Every message to an agent starts with a fresh "[Now: …]" line, then "[Chat: …]" (lib/chat/chat_titles.py).
+def with_now(text, chat_id=None, platform=DEFAULT_PLATFORM):
+    """Every message to an agent starts with a fresh "[Now: …]" line, then "[Chat: …]" (chat_line).
     RA_INSTRUCTIONS has {NOW} too, but some CLIs apply instructions only when a conversation starts (codex's
     developer_instructions): on a resumed one the agent would see when it began and get "today" wrong."""
     tz_name = timezone_name()
-    return f"[Now: {now_text(tz_name)} {tz_name}]\n" + chat_titles.context_line(chat_id, end="\n") + text
+    return f"[Now: {now_text(tz_name)} {tz_name}]\n" + chat_line(chat_id, platform) + text
+
+
+def chat_line(chat_id, platform=DEFAULT_PLATFORM):
+    """'[Chat: …]\n' for the agent's message, '' with no chat. Group titles, their cache and lookups, and the
+    private/group rule are Telegram's (lib/chat/chat_titles.py): another platform's chat is named by its platform and
+    id only, never looked up or cached as a Telegram chat."""
+    if platform == DEFAULT_PLATFORM:
+        return chat_titles.context_line(chat_id, end="\n")
+    chat = chat_titles.clean(chat_id)
+    return f"[Chat: {platform} chat {chat}]\n" if chat else ""
 
 
 @host_config.turn_settings()
@@ -278,7 +288,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         return start_failure(agent, e, unattended, ordered and not task_kind)
     if turn:
         turn.started(p)
-    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id)
+    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id, turn_platform())
     if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
         return blocked
     out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
