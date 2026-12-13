@@ -84,6 +84,7 @@ wake-bot/src/settings_runtime.py  Read owner settings and guard schedule, repo a
 wake-bot/src/settings_host.py     Fence host proposal admission and read signed pending counts
 wake-bot/src/telegram_settings.py  Telegram commands, proposal cards and owner decisions
 wake-bot/src/cards.py           Send port for owner cards, command replies and notices: the neutral card and tap model
+                                (adapter picked by platform: cards.ADAPTERS; a bare chat id is Telegram's; none: refused)
 wake-bot/src/telegram_cards.py  Telegram adapter for the send port: buttons, taps, replies, long-answer split, group check, moved notice
 wake-bot/src/bridge_taps.py     The bridge's own buttons (chat, joblease, jobdecision, gcard, todo) on the neutral tap: checks, queue, wake
 wake-bot/src/chats.py           Task destinations: platform + opaque chat id, their stored form and the chat-lookup port
@@ -452,7 +453,9 @@ laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdl
                             on manual runs; terraform.yml: make validate-terraform on main pushes that change Terraform
                             or its tooling, and on manual runs
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
-                            (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
+                            (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them);
+                            fakechat.py: a made-up chat platform (Lambda adapters + host turn channel), the reference for
+                            a new platform, driven end to end by test_fake_platform_e2e.py (chat-channels.md "Adding a platform")
 scripts/test_runner.py      unittest runner for `make test` with per-test timings and structured results (docs/setup/testing.md)
 scripts/validate-step.sh    quiet `make validate` output, with the unittest summary and full diagnostics on failure
 docs/ARCHITECTURE.md        index of the architecture reference (overview + links): update docs/architecture/<topic>.md

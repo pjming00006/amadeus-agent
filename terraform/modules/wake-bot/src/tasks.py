@@ -919,7 +919,7 @@ def create_followup(req):
                   ("Profile", task_profile_label(d["profile"], d.get("profile_name"))), ("Reason", reason),
                   f"\nIt will check:\n{prompt}")
     try:
-        r = cards.send(cards.Card(dest.chat_id, text, cards.actions("task", [[("del", BUTTON["cancel"])]], task_id),
+        r = cards.send(cards.Card(dest, text, cards.actions("task", [[("del", BUTTON["cancel"])]], task_id),
                                   cards.TITLED))
         if not r.ok:
             raise RuntimeError(f"Telegram said {r.error!r}"[:200])
@@ -1352,7 +1352,7 @@ def move_request(req):
     if not chats.owner_in(dest):
         return dict(out, ok=False, error="The owner isn't in this chat (or Telegram didn't say), so a task can't "
                                          "move here.")
-    r = cards.send(cards.Card(dest.chat_id, move_text(t, chat_label(t)), cards.actions(
+    r = cards.send(cards.Card(dest, move_text(t, chat_label(t)), cards.actions(
         "task", [[("mv2", BUTTON["confirm"]), ("mvno2", BUTTON["cancel"])]], task_id), cards.TITLED))
     if not r.ok:
         return dict(out, ok=False, error="Couldn't post the Confirm card in this chat; nothing changed.")
@@ -1380,7 +1380,7 @@ def is_move_message(tap, t):
 
 def handle_move_callback(tap):
     """Only the owner's taps reach here (handle_callback checked is_owner)."""
-    user_id, dest, verb, task_id = tap.actor, chats.parse(tap.destination), tap.action, tap.request_id
+    user_id, dest, verb, task_id = tap.actor, chats.parse(tap.destination, tap.platform), tap.action, tap.request_id
     source = "followup" if is_followup_id(task_id) else "task"
     # Old cards have only a task ID in the proposal log. Keep that join for their callbacks.
     card_id = move_card_id(dest, tap.message) if verb.endswith("2") else None
@@ -1524,7 +1524,7 @@ def create_request(req):
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
     try:
-        r = cards.send(cards.Card(dest.chat_id, confirm_text(d, warning), cards.actions(
+        r = cards.send(cards.Card(dest, confirm_text(d, warning), cards.actions(
             "task", [[("on", BUTTON["confirm"]), ("del", BUTTON["cancel"])]], task_id), cards.TITLED))
         problem = None if r.ok else str(r.error or "no answer")[:160]
     except Exception as e:  # noqa: BLE001 - any failure: no card, so nobody can confirm it
