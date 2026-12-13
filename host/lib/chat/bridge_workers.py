@@ -7,8 +7,9 @@ pick() chooses what a free worker starts (with bridge.cond held):
   - at most MAX_TURNS turns at once, across all chats (one constant: raise it when the host has the memory);
   - task-kind turns (scheduled tasks, follow-ups, mail, jobfail and decision turns: turn_core.turn_kind)
     use at most TASK_TURNS of them, so the last slot is always there for an owner's chat;
-  - a read-only turn (turn_record.READ_ONLY) runs alone so root can attribute detached processes in the
-    bridge's service to it (ra_common/turn.py).
+  - a read-only turn (turn_record.READ_ONLY: a failed job's investigation or a check-in) runs alone: root
+    treats every process of the bridge's service as part of it (ra_common/turn.py), so it starts only when
+    nothing else runs, and nothing starts beside it.
 Running turns are in bridge.running (lane -> Turn); /new, the stay button, /chats, idle notices and albums look
 only at their chat's (lib/chat/bridge_controls.py). Each worker's thread knows its turn (chat_turn.current_turn()), so
 the turn trace event gets queue_ms / slot_wait_ms / concurrency even for unattended turns (lib/tracing/tracing.py).
@@ -20,7 +21,6 @@ Turn core functions (handle, turn_kind) are reached through self.tb (lib/chat/tu
 them there patch them here.
 """
 
-import json
 import threading
 import time
 
@@ -32,13 +32,12 @@ from chat.bridge_controls import record_queued_here
 from devjobs import job_failures
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
-from host_config import log, write_json  # same directory
+from host_config import log  # same directory
 from chat.notice_format import notice
 
 MAX_TURNS = 2  # agent turns at once, across all chats (4 GB host: 2 chats + a dev job + Chromium)
 TASK_TURNS = max(1, MAX_TURNS - 1)  # task-kind turns at once: the last slot is always free for an owner chat
 DRAIN_SECONDS = 90  # on SIGTERM (deploy, power-off): how long running turns get to finish (unit: TimeoutStopSec)
-CHECKIN_RECEIPT_TTL = 2 * 86400  # covers the 1-day SQS retention and Scheduler's retry window
 
 
 def lane(body):
@@ -47,7 +46,7 @@ def lane(body):
 
 
 def exclusive(body):
-    """A read-only turn runs with no other turn (pick)."""
+    """A read-only turn (a failed job's investigation or a check-in): runs with no other turn (pick)."""
     return (body.get("task") or {}).get("kind") in turn_record.READ_ONLY or any(
         body.get(k) for k in turn_record.READ_ONLY)
 
@@ -136,64 +135,17 @@ class Workers:
             item.get("settings_waited") and lane(item["body"]) == key and item["sent"] < sent
             for item in self.pending.values())
 
-    def claim_checkin(self, body, *, started=False):
-        """Record a pending or started check-in. Pending receipts can be picked up again. With cond held."""
-        task = body.get("task") or {}
-        if task.get("kind") != "checkin":
-            return True
-        occurrence = tracing.valid_trace_id(task.get("occurrence_id"))
-        trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
-        if not occurrence:
-            tracing.write_action("bridge", "checkin.dispatch", "refused", "missing_occurrence", trace_id)
-            return False
-        path = self.tb.STATE_FILE.with_name("checkin-occurrences.json")
-        try:
-            receipts = json.loads(path.read_text())
-        except FileNotFoundError:
-            receipts = {}
-        if not isinstance(receipts, dict):
-            raise TypeError("check-in receipts must be a mapping")
-        now = int(time.time())
-        # Older receipts were integer timestamps and already meant the queue message was taken.
-        receipts = {key: {"at": value, "started": True} if isinstance(value, int) else value
-                    for key, value in receipts.items()}
-        receipts = {key: value for key, value in receipts.items() if value["at"] > now - CHECKIN_RECEIPT_TTL}
-        if receipts.get(occurrence, {}).get("started"):
-            tracing.write_action("bridge", "checkin.dispatch", "noop", "already_taken", trace_id)
-            return False
-        receipts[occurrence] = {"at": now, "started": started}
-        write_json(path, receipts)
-        return True
-
-    def checkin_receipt(self, body, *, started=False):
-        """Return None when the receipt is unavailable so the worker leaves SQS unacknowledged."""
-        try:
-            return self.claim_checkin(body, started=started)
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            log(f"couldn't record check-in receipt: {e!r}")
-            tracing.write_action("bridge", "checkin.dispatch", "failed", "receipt_unavailable",
-                                 tracing.valid_trace_id(body.get("trace_id")))
-            return None
-
     def next_message(self):
         """Blocks until pick() allows a pending message; takes it as a running Turn in its lane."""
         with self.cond:
             while True:
                 mid = self.pick()
-                if mid is None:
-                    self.cond.wait()
-                    continue
-                item = self.pending.pop(mid)
-                claimed = self.checkin_receipt(item["body"])
-                if claimed is None:
-                    continue
-                if claimed:
+                if mid is not None:
                     break
-                self.done.append(mid)
-                self.delete(item["handle"])
+                self.cond.wait()
+            item = self.pending.pop(mid)
+            self.done.append(mid)
             body, now = item["body"], time.monotonic()
-            if (body.get("task") or {}).get("kind") != "checkin":
-                self.done.append(mid)
             turn = Turn(lane(body), self.tb.turn_kind(body), self.lock, item["sent"], body)
             turn.started_at, turn.exclusive = now, exclusive(body)
             turn.settings_waited = item.get("settings_waited", False)
@@ -227,30 +179,17 @@ class Workers:
         while True:
             item, turn = self.next_message()
             set_current_turn(turn)
+            # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
+            for h in item.get("handles") or [item["handle"]]:
+                if h:
+                    self.delete(h)
+            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn or investigation runs at most once
+            job_failures.taken(item)
             try:
-                if (item["body"].get("task") or {}).get("kind") == "checkin":
-                    self.run_checkin(item, turn)
-                else:
-                    # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
-                    for h in item.get("handles") or [item["handle"]]:
-                        if h:
-                            self.delete(h)
-                    mail_turns.taken(item)  # a spooled forwarded-email turn or investigation runs at most once
-                    job_failures.taken(item)
-                    self.handle_message(item["body"], turn)
+                self.handle_message(item["body"], turn)
             finally:
                 set_current_turn(None)
                 self.finished(turn, item["body"])
-
-    def run_checkin(self, item, turn):
-        """Keep SQS unacknowledged until dispatch; persist the start before running the prompt."""
-        with self.cond:
-            started = self.checkin_receipt(item["body"], started=True)
-        if started is None:
-            return
-        if started:
-            self.handle_message(item["body"], turn)
-        self.delete(item["handle"])
 
     def run_setting_turn(self, body, turn, change):
         """Release the worker at the settings deadline even if a check is still returning."""

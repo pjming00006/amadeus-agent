@@ -85,7 +85,6 @@ import re
 import secrets as pysecrets
 from calendar import monthrange
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
@@ -563,8 +562,7 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
         task["origin_trace_id"] = origin_trace_id
-    keyed_firing = kind == CHECKIN or (kind == TODO and expression.startswith("cron("))
-    firing_key = pysecrets.token_hex(32) if keyed_firing else None
+    firing_key = pysecrets.token_hex(32) if kind == TODO and expression.startswith("cron(") else None
     schedule_store.create(schedule_store.Schedule(id=task_id, expression=expression, timezone=zone_name,
                                                   enabled=enabled, end=end, task=task, firing_key=firing_key),
                           description=summary)
@@ -589,24 +587,14 @@ def with_titles(items, cache=None):
 
 def retarget(task_id, t, destination):
     """Point task task_id (its stored task t) at destination, with that chat's title: a migrated group
-    (chat_gone_request) or the owner's Confirm on a move card. Return None if a check-in already changed."""
+    (chat_gone_request) or the owner's Confirm on a move card. -> the new task dict."""
+    t = dict(t, **chats.to_stored(destination))
+    t.pop("chat_title", None)
     title = chats.title(destination)
-    checkin = is_checkin_id(task_id)
-    with settings_runtime.admission() if checkin else nullcontext():
-        if checkin:
-            try:
-                schedule, latest = get(task_id)
-            except schedule_store.NotFound:
-                return None
-            if not schedule.enabled or chats.from_stored(latest) != chats.from_stored(t):
-                return None
-            t = latest
-        t = dict(t, **chats.to_stored(destination))
-        t.pop("chat_title", None)
-        if title:
-            t["chat_title"] = title
-        schedule_store.update(task_id, task=t)
-        return t
+    if title:
+        t["chat_title"] = title
+    schedule_store.update(task_id, task=t)
+    return t
 
 
 def chat_label(t):
@@ -622,7 +610,7 @@ CANCEL_SCHEDULER_FAILED = "Scheduler couldn't complete the cancellation. Try aga
 
 
 def cancel(task_id, *, actor, via=None):
-    """Block unattended replay before removing a task from the queue of waiting schedules."""
+    """Block unattended replay before deleting a task or disabling a pending follow-up or check-in."""
     followup = is_followup_id(task_id)
     checkin = is_checkin_id(task_id)
     bounded = followup or checkin
@@ -637,24 +625,18 @@ def cancel(task_id, *, actor, via=None):
                                require_storage=require_storage)
 
     try:
-        with settings_runtime.admission() if checkin else nullcontext():
-            if task_id:
-                schedule, task = get(task_id)
-                if checkin and (task.get("dispatch_trace_id") or task.get("fired")):
-                    record("cancel", "noop", "already_dispatched")
-                    error = ("This check-in was already queued." if task.get("fired")
-                             else "This check-in has already started dispatching.")
-                    return {"ok": False, "id": task_id, "error": error}
-                if not bounded or (schedule.enabled if checkin else pending_followup(schedule)):
-                    if record("cancel_intent", "done", require_storage=True) is None:
-                        record("cancel", "failed", "cancellation_intent_write_failed")
-                        return {"ok": False, "id": task_id, "error": CANCEL_INTENT_FAILED, "retryable": True}
-                    if bounded:
-                        schedule_store.update(task_id, enabled=False)
-                    else:
-                        schedule_store.delete(task_id)
-                    record("cancel", "cancelled")
-                    return {"ok": True, "id": task_id, "state": "cancelled"}
+        if task_id:
+            schedule, task = get(task_id)
+            if not bounded or pending_followup(schedule):
+                if record("cancel_intent", "done", require_storage=True) is None:
+                    record("cancel", "failed", "cancellation_intent_write_failed")
+                    return {"ok": False, "id": task_id, "error": CANCEL_INTENT_FAILED, "retryable": True}
+                if bounded:
+                    schedule_store.update(task_id, enabled=False)
+                else:
+                    schedule_store.delete(task_id)
+                record("cancel", "cancelled")
+                return {"ok": True, "id": task_id, "state": "cancelled"}
     except schedule_store.NotFound:
         pass
     except Exception as e:  # noqa: BLE001 (scheduler trouble: throttling, access denied...)
@@ -736,15 +718,9 @@ def finished_followup(s, now):
 
 
 def expired_checkin(s, t, now):
-    if t.get("kind") != CHECKIN:
-        return False
-    claimed = t.get("dispatch_trace_id") or t.get("fired")
-    if (s.enabled or claimed) and utc(occurrence_time(s, now)) >= utc(now) - FIRE_LATE:
-        return False
-    # A claimed dispatch may already be queued. Keep its slot until the local date changes.
-    if claimed and checkin_day(s, now) >= now.date():
-        return False
-    return s.created is None or utc(s.created) + timedelta(seconds=REQUEST_TTL + 60) <= utc(now)
+    """Like a finished follow-up, but kept through its own local day: the 2-per-day limit counts it."""
+    return (t.get("kind") == CHECKIN and finished_followup(s, now) and not created_today(s, now)
+            and checkin_day(s, now) < now.date())
 
 
 def prune(items, now=None):
@@ -771,8 +747,7 @@ def prune(items, now=None):
 
 # The host's instance role may invoke this function (agent-tasks), so a {"scheduled_task": ...} event proves
 # nothing: anything on the host could send one with its own prompt and chat. Run only the stored task,
-# which the host role cannot read or change in Scheduler. The schedule must be due and either active
-# or a check-in whose dispatch was already claimed.
+# which the host role cannot read or change in Scheduler. The schedule must also be active and due.
 FIRE_EARLY = timedelta(minutes=5)  # clock skew between Scheduler and this function
 FIRE_LATE = FOLLOWUP_RETRY_WINDOW + timedelta(minutes=10)  # Scheduler's retries + Lambda's async queue
 
@@ -818,13 +793,10 @@ def fired(event_task, now=None, *, firing_key=None, scheduled_time=None):
         return None, "unreadable task"
     if t.get("id") != task_id or s.id != task_id:
         return None, "id mismatch"
-    checkin = t.get("kind") == CHECKIN
-    if not s.enabled and not (checkin and t.get("dispatch_trace_id")):
+    if not s.enabled:
         return None, "not active"
     now = now or now_utc()
     if s.firing_key is None:
-        if checkin:
-            return None, "bad firing key"
         reason = not_due(s, now)
         return (None, reason) if reason else ((s, t, None), None)
     if (not isinstance(firing_key, str) or not firing_key.isascii()
@@ -838,40 +810,13 @@ def fired(event_task, now=None, *, firing_key=None, scheduled_time=None):
             or (s.created and when < utc(s.created).replace(second=0, microsecond=0))
             or (s.end and when > utc(s.end))):
         return None, "not due"
-    if checkin and when != utc(occurrence_time(s, now)):
-        return None, "wrong occurrence"
     return (s, t, when), None
 
 
-def claim_checkin(s, t, trace_id):
-    """Save the occurrence's trace ID before enqueueing so every dispatch attempt uses the same ID."""
-    if t.get("dispatch_trace_id"):
-        return t
-    t = dict(t, dispatch_trace_id=trace_id)
-    schedule_store.update(s.id, enabled=False, task=t)
-    return t
-
-
-def finish_checkin_dispatch(s, t, trace_id, *, wake_handled=False):
-    """Persist enqueue and wake progress separately, keeping the day's slot taken."""
-    if t.get("fired") and not wake_handled:
-        return t
-    t = dict(t, fired=True, dispatch_trace_id=trace_id)
-    if wake_handled:
-        t["wake_handled"] = True
-    try:
-        schedule_store.update(s.id, enabled=False, task=t)
-    except Exception:
-        activity.record("task", "fire", "failed", s.id, "system",
-                        details={"kind": CHECKIN, "trace_id": trace_id, "origin_trace_id": t.get("origin_trace_id"),
-                                 "reason": "schedule_update_failed"})
-        raise
-    return t
-
-
 def after_fire(s, t):
-    """Retire a queued one-time task."""
-    if is_followup(s, t) or not is_one_time(s):
+    """A one-time task (not a follow-up or check-in: those are kept for their limits) is deleted once queued,
+    so the same id can't be fired twice."""
+    if is_bounded(s, t) or not is_one_time(s):
         return
     try:
         schedule_store.delete(s.id)
@@ -1086,7 +1031,7 @@ def create_checkin(req):
         items = [(s, t) for s, t in prune(stored, now) if t.get("kind") == CHECKIN]
         if sum(pending_followup(s, now) for s, _ in items) >= CHECKIN_MAX_PENDING:
             raise ValueError(f"{CHECKIN_MAX_PENDING} check-ins are waiting. Cancel one before setting another.")
-        days = Counter(checkin_day(s, now) for s, t in items if s.enabled or t.get("dispatch_trace_id") or t.get("fired"))
+        days = Counter(checkin_day(s, now) for s, _ in items if s.enabled)
         day = when.date()
         while days[day] >= CHECKIN_MAX_PER_DAY:
             day += timedelta(days=1)
@@ -1483,8 +1428,7 @@ def move_chat_tasks(old, new, details, items, reporter=None):
     here = {s.id: (s, t) for s, t in items if chats.from_stored(t) == old}
     moved = []
     for rid, (s, t) in here.items():
-        if retarget(rid, t, new) is None:
-            continue
+        retarget(rid, t, new)
         d = dict(details) if reporter in (None, rid) else dict(details, reported_by=reporter)
         activity.record("followup" if is_followup(s, t) else "task", "move_chat", "done", rid, "system",
                         t.get("summary") or "", d)
@@ -1598,16 +1542,12 @@ def handle_move_callback(tap):
             result = f"ℹ️ This {kind} already ran or was cancelled"
         else:
             try:
-                moved = retarget(task_id, t, dest)
+                retarget(task_id, t, dest)
             except Exception:
                 record("failed", summary, reason="schedule_update_failed")
                 raise
-            if moved is None:
-                record("noop", summary, reason="schedule_changed")
-                result = "ℹ️ This check-in changed. See /tasks."
-            else:
-                record("confirmed", summary, **{"from": str(chats.from_stored(t))})
-                result = "✅ Moved: its results now come to this chat"
+            record("confirmed", summary, **{"from": str(chats.from_stored(t))})
+            result = "✅ Moved: its results now come to this chat"
     cards.toast(tap, result)
     return cards.finish(tap, result) if dest else h.http(200, "ok")
 
