@@ -37,6 +37,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
       - [Files: photos and documents](docs/setup/telegram.md#files-photos-and-documents)
       - [Chat fallback](docs/setup/telegram.md#chat-fallback)
     - [Scheduled tasks](docs/setup/scheduled-tasks.md#scheduled-tasks)
+    - [Check-ins](docs/setup/check-ins.md)
     - [Dev jobs (background dev ⇄ review loop)](docs/setup/dev-jobs.md#dev-jobs-background-dev--review-loop)
     - [Dependabot (dependency updates)](docs/setup/dependabot.md#dependabot-dependency-updates)
     - [iOS Shortcut / Siri (optional)](docs/setup/ios-shortcut.md#ios-shortcut--siri-optional)

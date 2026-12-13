@@ -570,18 +570,41 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     The host's role may invoke this function too. Use the stored task and authenticate Scheduler's
     occurrence time before using it (tasks.fired). Refusals are recorded with an id and reason code."""
     import eventbridge_schedules
+    import settings_runtime
     import tasks
+
     found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
+    # A check-in's daily slot survives firing. Serialize competing dispatches before retiring that slot.
+    if found and found[1].get("kind") == tasks.CHECKIN:
+        with settings_runtime.admission():
+            found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
+            queued, trace_id = queue_scheduled(event_task, found, reason)
+    else:
+        queued, trace_id = queue_scheduled(event_task, found, reason)
+    if queued:
+        if trace_id:
+            ensure_running(origin=trace_id)
+        else:
+            ensure_running()
+    eventbridge_schedules.migrate_one_time()
+
+
+def queue_scheduled(event_task, found, reason):
+    """Queue the stored occurrence and retire its schedule before waking the host."""
+    import tasks
+
     if found is None:
         print(f"refused scheduled task: {reason}")
         tasks.refused_fire(event_task, reason)
-        eventbridge_schedules.migrate_one_time()
-        return
+        return False, None
     s, task, occurrence = found
     trace_id = activity.new_trace_id()
     kind = "followup" if task.get("kind") == "followup" else "task"
+    checkin = task.get("kind") == tasks.CHECKIN
     origin_trace_id = task.get("origin_trace_id")
     details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id}
+    if checkin:
+        details["kind"] = tasks.CHECKIN
     if tasks.is_todo(task):
         # A to-do runs no agent: the host's bridge sends its card and keeps the occurrence (lib/chat/todos.py).
         details["kind"] = "todo"
@@ -593,12 +616,11 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
         activity.record(kind, "fire", "started", task["id"], "system", details=details)
         print(f"queued to-do {task['id']}")
         tasks.after_fire(s, task)
-        ensure_running()
-        eventbridge_schedules.migrate_one_time()
-        return
+        return True, None
+    stored_settings = kind == "task" and not checkin
     try:
-        state, _ = tasks.task_settings.read(s, task) if kind == "task" else ({}, None)
-        preferences = tasks.task_settings.effective(s, task, state) if kind == "task" else {}
+        state, _ = tasks.task_settings.read(s, task) if stored_settings else ({}, None)
+        preferences = tasks.task_settings.effective(s, task, state) if stored_settings else {}
         send_to_bridge({
             "chat_id": task["chat_id"], "platform": chats.from_stored(task).platform, "user_id": task.get("user_id"),
             "text": task["prompt"], "trace_id": trace_id,
@@ -614,8 +636,7 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     activity.record(kind, "fire", "started", task["id"], "system", details=details)
     print(f"queued task {task['id']}")
     tasks.after_fire(s, task)
-    ensure_running(origin=trace_id)
-    eventbridge_schedules.migrate_one_time()
+    return True, trace_id
 
 
 def follow_up(chat_id):

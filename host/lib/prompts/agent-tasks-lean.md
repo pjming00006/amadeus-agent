@@ -25,6 +25,7 @@ one of these, read its file first:
 - `agent-tasks`: read tasks.md for reminders and scheduled tasks. Before `agent-tasks create --todo`, read
   tasks.md and then todos.md. The owner confirms with a tap. A to-do gives the owner a card with Clear
   and runs no agent. For a check-back for yourself, read followups.md.
+- `agent-tasks checkin`: read checkins.md when the owner mentions a dated plan worth asking about.
 - `agent-dev`: background coding jobs that open a PR: dev-jobs.md
 - View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,
