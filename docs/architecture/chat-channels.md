@@ -151,9 +151,12 @@ platform; `telegram_bridge.main` gives it one, the Telegram channel (`telegram_n
 passes each turn the channel of its queue message's `platform` (none: `telegram`). The first channel is the main
 one, where the bridge's own notices go. A message for a platform with no channel on this host is never answered on
 another platform: it is deleted from the queue with a traced refusal (`bridge.platform`, reason `no_channel`). Another
-channel than the main one only runs turns (chat messages and scheduled tasks): commands, host buttons, reactions,
-approvals and group cards from it are dropped the same way (reason `main_channel_only`), and its chats' state names
-their platform, so the idle notices (main channel) leave them alone. A channel provides:
+channel than the main one only runs turns (chat messages, files whatever their caption says, and scheduled tasks):
+commands (a `/here` caption too), host buttons, reactions, approvals and group cards from it, a group migration
+included (it names its platform but no chat), are dropped the same way (reason `main_channel_only`). A message with
+no chat and no platform is the main channel's. Its chats' state names their platform from the turn's first commit,
+before its reply is sent, so the idle notices (main channel) leave them alone. Delivery and its `chat_gone` report
+use the turn's channel and platform; stopping tells a running turn on its own channel. A channel provides:
 
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
   notices, fallback offers and file errors are sent this way.
@@ -319,7 +322,10 @@ The agent's tools get the chat from the turn's environment and pass its platform
    that state is Telegram's. `--chat` takes the target's platform from the chat list, refuses a chat on
    another platform, and marks `current` only when the id and the platform match. Before it asks the Lambda it
    checks that the request's platform is switched on (`instance_switches.require_channel`: off only on an explicit
-   `channels.<platform>: false`); Telegram keeps its switch and its message.
+   `channels.<platform>: false`); Telegram keeps its switch and its message. The install file has switches for
+   `telegram` and `slack` only and refuses any other name, so another platform is on until it gets one.
+   `agentctl install` still removes `agent-tasks` from `PATH` while Telegram is switched off, since only the
+   Telegram bridge runs agent turns today.
 3. **Lambda.** `tasks.py` reads every chat id in a request (`chat_id`, `from_chat_id`, `sent_to`, `known`)
    on the request's `platform`. A request without one is `telegram`: older hosts and the bridge's
    `chat_gone` reports. A request that names chats on a platform with no adapter is refused, naming the

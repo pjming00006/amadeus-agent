@@ -224,11 +224,12 @@ class Workers:
                 return self.run_idle_summary(body, turn)
             turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)
             result = self.tb.handle(turn.channel, self.allowed, self.state, body, turn)
-            if turn.channel is not self.notices:
-                self.mark_platform(turn.key, turn.channel.platform)
         except Exception as e:  # noqa: BLE001
             log(f"error handling message: {e!r}")
             result = "error", "command_failed"
+        finally:  # turn_core.commit_turn marks it when it commits; this covers a chat a turn wrote otherwise
+            if getattr(turn, "channel", None) not in (None, self.notices):
+                self.mark_platform(turn.key, turn.channel.platform)
         if body.get("queued_here") is not True:
             return result
         if result is None:  # provider and fallback outcomes are in the turn events
@@ -259,7 +260,7 @@ class Workers:
             if turn.kind == "chat":
                 turn.abort("stopping")
             try:
-                channel = getattr(turn, "channel", None) or self.notices
+                channel = getattr(turn, "channel", None) or self.channel_of(turn.body or {}) or self.notices
                 if channel is self.notices:
                     chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
                 else:  # another platform's chat id is its own text

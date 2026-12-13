@@ -321,6 +321,13 @@ class OtherChannel(fakechat.Channel):
     platform, label = "otherchat", "Otherchat"
 
 
+class TelegramStandIn(fakechat.Channel):
+    """A main channel named telegram (its own World, never Telegram's code): a bridge whose main channel is Telegram's,
+    as on every host today."""
+
+    platform, label = "telegram", "Telegram"
+
+
 class Fixture:
     """The Lambda and the host bridge in one process, on fakechat, with the agent scripted (see the module's doc)."""
 
@@ -636,6 +643,131 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(other.messages, [])
         self.assert_nothing_reached_telegram()
 
+    def queue_body(self, **body):
+        """A body queued for the bridge as the Lambda would (handler.send_to_bridge's message)."""
+        self.queue.send_message(QueueUrl="q", MessageBody=json.dumps(body))
+
+    def test_bridge_runs_a_slash_caption_on_another_channel(self):
+        """A file whose caption starts with "/" is a chat message, not a command (dispatch never reads a caption as
+        one): on a channel that isn't the main one it runs as a turn there. A /here caption is a command: dropped."""
+        other = self.otherchat_bridge(fakechat.Channel(self.world))
+        file = {"kind": "document", "file_id": "f1", "name": "notes.txt", "mime": "text/plain", "size": 3}
+        caption = dict(chat_id=self.world.dm(), platform="fakechat", user_id=self.owner, message_id="m0",
+                       date=int(time.time()), file=file)
+        events = self.refusals(lambda: self.queue_body(**caption, text="/etc/hosts looks odd"), "the caption turn")
+        self.assertEqual(events, [])
+        shown = self.world.in_chat(self.world.dm(), "host")
+        self.assertEqual(len(shown), 1, shown)  # fakechat has no files: the turn says so, on fakechat
+        events = self.refusals(lambda: self.queue_body(**caption, text="/here look"), "the /here caption")
+        self.assertEqual(events, [("refused", "main_channel_only", {"platform": "fakechat", "task": False})])
+        self.assertEqual(len(self.world.in_chat(self.world.dm(), "host")), 1)
+        self.assertEqual(other.messages, [])
+        self.assert_nothing_reached_telegram()
+
+    def test_bridge_refuses_another_platforms_group_migration(self):
+        """A group migration names its platform but no chat_id: one for a platform that isn't the main channel's is
+        refused (main_channel_only on a bridge with that channel, no_channel on one without) and the group cards
+        never see it. One without a platform (every older one) is Telegram's and still reaches them."""
+        def migrate(platform=None):
+            h.queue_group_event("migration", {"old": "room-a", "new": "room-b", "date": int(time.time()),
+                                              "update_id": 1, **({"platform": platform} if platform else {})},
+                                migrated=True)
+
+        for also, reason in (((fakechat.Channel(self.world),), "main_channel_only"), ((), "no_channel")):
+            with self.subTest(reason):
+                self.otherchat_bridge(*also)
+                self.bridge.group_cards = mock.Mock()
+                events = self.refusals(lambda: migrate("fakechat"), "the migration")
+                self.assertEqual(events, [("refused", reason, {"platform": "fakechat", "task": False})])
+                self.bridge.group_cards.submit.assert_not_called()
+        self.open_bridge([TelegramStandIn(fakechat.World(self.owner, self.others))])
+        self.bridge.group_cards = mock.Mock()
+        self.assertEqual(self.refusals(migrate, "the Telegram migration"), [])
+        [(kind, body, _), _] = self.bridge.group_cards.submit.call_args
+        self.assertEqual((kind, body["old"], body["new"]), ("migration", "room-a", "room-b"))
+        self.assert_nothing_reached_telegram()
+
+    def test_another_platforms_todo_never_reaches_the_main_group_cards(self):
+        """A stored fakechat to-do fires with its platform; a bridge whose main channel is Telegram's refuses it
+        (main_channel_only with a fakechat channel, no_channel without) and its group cards get nothing."""
+        telegram = fakechat.World(self.owner, self.others)
+        for also, reason in (((fakechat.Channel(self.world),), "main_channel_only"), ((), "no_channel")):
+            with self.subTest(reason):
+                task_id = self.confirmed_task()  # one each: a one-time task is gone once it fired
+                self.store.update(task_id, task=dict(self.store.get(task_id).task, kind=tasks.TODO))
+                self.open_bridge([TelegramStandIn(telegram), *also])
+                self.bridge.group_cards = mock.Mock()
+                events = self.refusals(lambda: self.fire(task_id), "the to-do")
+                fired = next(b for b in reversed(self.queue.bodies) if b.get("group_card_event") == "todo_fire")
+                self.assertEqual((fired["group_card_event"], fired["platform"], fired["todo"]["id"]),
+                                 ("todo_fire", "fakechat", task_id))
+                self.assertEqual(events, [("refused", reason, {"platform": "fakechat", "task": False})])
+                self.bridge.group_cards.submit.assert_not_called()
+        self.assertEqual(telegram.messages, [])
+        self.assert_nothing_reached_telegram()
+
+    def test_another_channels_chat_is_marked_when_its_turn_commits(self):
+        """The platform is saved with the session the turn commits, before its reply goes out: a reply that fails
+        to send still leaves no idle notice for the main channel."""
+        class Failing(fakechat.Channel):
+            def send_answer(self, destination, text, *, reply_to=None):
+                raise RuntimeError("the platform is down")
+
+        other = self.otherchat_bridge(Failing(self.world))
+        with mock.patch.object(self.bridge, "mark_platform", lambda *a: None):  # only the commit marks it
+            self.say("hi")
+            self.run_bridge("the turn whose reply fails")
+        self.assertEqual(self.agent.turns, 1)
+        chat = self.bridge.state[self.world.dm()]
+        self.assertEqual(chat["platform"], "fakechat")
+        self.assertTrue(chat.get("session") or chat.get("convs"), chat)
+        with mock.patch.object(chat_idle, "minutes", lambda: 1):
+            self.bridge.idle_tick(time.time() + 86400)
+        self.assertEqual(other.messages, [])
+        self.assert_nothing_reached_telegram()
+
+    def test_drain_tells_a_turn_on_its_own_channel(self):
+        """Stopping: a running turn whose channel the worker hasn't set yet is told on its body's platform."""
+        from chat import chat_turn
+
+        other = self.otherchat_bridge(fakechat.Channel(self.world))
+        body = {"chat_id": self.world.dm(), "platform": "fakechat", "user_id": self.owner, "text": "hi",
+                "message_id": "m0"}
+        turn = chat_turn.Turn(self.world.dm(), body=body)
+        with self.bridge.cond:
+            self.bridge.running[turn.key] = turn
+        self.assertEqual(self.bridge.drain(0), 1)
+        [shown] = self.world.in_chat(self.world.dm(), "host")
+        self.assertTrue(shown.text.startswith("⚠️ Reply interrupted"), shown.text)
+        self.assertEqual(other.messages, [])
+        with self.bridge.cond:
+            self.bridge.running.clear()
+            self.bridge.stopping = False
+
+    def test_a_moved_chat_is_reported_on_its_platform(self):
+        """f) a fired task's chat has a new id: the host sends the result there and reports the move to the Lambda
+        on fakechat (chat_gone with the platform), and the Lambda moves the chat's other task, so its firing goes
+        there (the fired one-time task itself is gone)."""
+        task_id, later = self.confirmed_task(), self.confirmed_task()
+        old = self.world.dm()
+        self.world.add_room("room-new", None, {self.owner})
+        self.world.moves[old] = "room-new"
+        self.fire(task_id)
+        cfg = {"telegram_user_ids": [self.owner], "function_name": "wake-bot"}
+        requests = []
+        with mock.patch.object(tb.host_config, "chat_config", lambda *a, **k: cfg), \
+                mock.patch.object(tb.host_config, "aws_client", lambda name: Lambda(requests)):
+            self.run_bridge("the task's turn in the moved chat")
+        [shown] = self.world.in_chat("room-new", "host")
+        self.assertIn("The build is green.", shown.text)
+        [gone] = [r for r in requests if r["action"] == "chat_gone"]
+        self.assertEqual((gone["platform"], gone["chat_id"], gone["id"]), ("fakechat", old, task_id))
+        self.assertEqual(self.store.get(later).task["chat_id"], "room-new")
+        self.fire(later)
+        fired = self.chat_bodies()[-1]
+        self.assertEqual((fired["platform"], fired["chat_id"]), ("fakechat", "room-new"))
+        self.assert_nothing_reached_telegram()
+
     def test_refusal(self):
         """a) a message from someone not allowed is answered in their own chat, on fakechat."""
         self.world.add_room(self.world.dm(STRANGER), None, {STRANGER})  # their own chat with the bot
@@ -654,23 +786,37 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(self.world.in_chat(self.world.dm(), "lambda")[-1].text.splitlines()[0], "⏳ Host starting")
         self.assert_nothing_reached_telegram()
 
-    def agent_tasks_with(self, channels):
-        """agent-tasks list in this fakechat turn, with these channel switches. -> (its answer, the Lambda requests)."""
+    def agent_tasks_with(self, channels, installed=True):
+        """agent-tasks list in this fakechat turn, with these channel switches: in a real install file, read and
+        validated as on a host, unless installed is False (the policy load itself is replaced). -> (its answer, the
+        Lambda requests)."""
         env = {"RA_CHAT_ID": self.world.dm(), "RA_PLATFORM": "fakechat", "RA_USER_ID": self.owner}
-        with mock.patch.object(instance_switches, "load", lambda: {"channels": channels}):
+        if installed:
+            root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+            (root / "instance.json").write_text(json.dumps({"channels": channels}))
+            policy = mock.patch.multiple(instance_switches, PATH=root / "instance.json", VAULT_IDENTITY=root / "none",
+                                         TELEGRAM_DISABLED=root / "none", _protected=lambda info: True)
+        else:
+            policy = mock.patch.object(instance_switches, "load", lambda: {"channels": channels})
+        with policy:
             out = self.agent.agent_tasks(env, "list")
         return out, list(self.agent.requests)
 
     def test_switch(self):
-        """c) agent-tasks checks the request's platform's switch: Telegram switched off doesn't stop fakechat."""
-        out, requests = self.agent_tasks_with({"telegram": False})
+        """c) agent-tasks checks the request's platform's switch: Telegram switched off in the install file doesn't
+        stop fakechat, which has no switch there (a platform without one is on)."""
+        out, requests = self.agent_tasks_with({"telegram": False, "slack": False})
         self.assertTrue(out["ok"], out)
         self.assertEqual([(r["action"], r["platform"]) for r in requests], [("list", "fakechat")])
 
     def test_switch_off_for_the_requests_platform(self):
-        """fakechat switched off: agent-tasks refuses before it asks the Lambda; Telegram on changes nothing."""
-        seen = self.agent_tasks_with({"telegram": True, "fakechat": False})
+        """fakechat switched off: agent-tasks refuses before it asks the Lambda; Telegram on changes nothing. The
+        install file can't hold a fakechat switch (it knows telegram and slack only), so the policy is given here."""
+        seen = self.agent_tasks_with({"telegram": True, "fakechat": False}, installed=False)
         self.assertEqual(seen, ({"ok": False, "error": "fakechat is disabled on this install"}, []))
+        out, requests = self.agent_tasks_with({"telegram": True, "fakechat": False})
+        self.assertEqual((out["ok"], requests), (False, []))
+        self.assertIn("Unknown switch 'channels.fakechat'", out["error"])
 
 
 class TextOwnerTest(Fixture, unittest.TestCase):

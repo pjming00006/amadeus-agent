@@ -196,12 +196,24 @@ class ReportTest(unittest.TestCase):
             invoked.append((FunctionName, json.loads(Payload)))
             return {"Payload": io.BytesIO(b'{"ok": true}')}
 
-        with mock.patch.object(host_config, "chat_config", lambda: {"function_name": "wake"}), \
+        switches = []
+
+        def chat_config(platform="telegram"):
+            switches.append(platform)
+            return {"function_name": "wake"}
+
+        with mock.patch.object(host_config, "chat_config", chat_config), \
                 mock.patch.object(host_config, "aws_client",
                                   lambda service: types.SimpleNamespace(invoke=invoke)):
             chat_delivery.report(("task", "t1a2b"), "-5", "Forbidden: bot was kicked")
+            # Another platform's report names it, and checks that platform's switch.
+            chat_delivery.report(("task", "t1a2b"), "dm-ann", "gone", platform="fakechat")
         self.assertEqual(invoked, [("wake", {"task_request": {"action": "chat_gone", "kind": "task", "id": "t1a2b",
-                                                              "chat_id": "-5", "reason": "Forbidden: bot was kicked"}})])
+                                                              "chat_id": "-5", "reason": "Forbidden: bot was kicked"}}),
+                                   ("wake", {"task_request": {"action": "chat_gone", "kind": "task", "id": "t1a2b",
+                                                              "chat_id": "dm-ann", "reason": "gone",
+                                                              "platform": "fakechat"}})])
+        self.assertEqual(switches, ["telegram", "fakechat"])
 
     def test_a_failed_report_never_raises(self):
         with mock.patch.object(host_config, "chat_config", mock.Mock(side_effect=RuntimeError("no ssm"))):

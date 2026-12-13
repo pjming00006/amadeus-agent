@@ -541,8 +541,22 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                               label, limit, fallback_note, trace["trace_id"], inbound=inbound)
 
 
+def other_channel_platform():
+    """The platform of this turn's channel when it isn't the bridge's main one (None otherwise): a chat of another
+    channel names it in its state, so the main channel's idle notices leave it alone (Bridge.mark_platform)."""
+    channel = turn_channel()
+    return getattr(channel, "platform", None) or DEFAULT_PLATFORM if channel is not NOTICES else None
+
+
 def commit_turn(state, key, turn, agent, account, session, what, update):
-    return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, what, update, save_state)
+    platform = other_channel_platform()
+
+    def marked(chat):  # saved with the session it commits, before any reply is sent
+        update(chat)
+        if platform:
+            chat["platform"] = platform
+    return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, what,
+                                     marked if platform else update, save_state)
 
 
 def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):
