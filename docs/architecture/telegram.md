@@ -140,9 +140,8 @@ flowchart LR
   because root treats every process in the bridge's service as part of it. Dev jobs stay in their own
   service, one at a time.
 - **Per-chat state:** the running turns are a map chat → Turn. Settings changes hold later turns in their
-  own chat for up to 10 seconds. A New + Summary tap counts against that deadline only until its summary turn
-  starts; from then on only the normal turn timeout ends it, and later messages wait for it like any running
-  turn. Slow profile checks run outside the bridge state lock. The bridge
+  own chat for up to 10 seconds. A New + Summary tap has no such deadline: it waits in its chat's turn lane like a
+  message, and once its summary turn starts only the normal turn timeout ends it. Slow profile checks run outside the bridge state lock. The bridge
   saves conversation changes with one atomic write under the state lock and publishes them in memory
   after the save succeeds. A failed write leaves the previous conversation in effect and sends one
   failure notice. A stalled write can delay dispatch past the deadline in any chat.
@@ -383,17 +382,21 @@ flowchart TD
   sw -.->|"tap chat:stay:&lt;id&gt; (Lambda → SQS)"| stay["main thread: abort the switched turn (like /new),<br/>switch back, queue the same prompt there"]
 ```
 
-The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
-`handle_chat_callback` (`bridge_taps.py`, on the neutral `cards.Tap` like the other bridge buttons) queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
-them at once (`host/lib/chat/bridge_controls.py`).
+The stay tap and the answers' New Conversation / New + Summary buttons arrive like the "Continue with" buttons:
+the Lambda's `handle_chat_callback` (`bridge_taps.py`, on the neutral `cards.Tap` like the other bridge buttons)
+queues `{"command": "stay", "token"}` or, for the answers' buttons, only the envelope
+`{"command": "new" | "new_summary", "chat_id", "user_id", "trace_id", "platform"}` (`reply_envelope`: nothing from
+the tapped answer, so their result and failure notices are new messages, not replies to it), and the bridge answers
+them through `host/lib/chat/bridge_buttons.py` (`bridge_controls.py` has the handlers).
 
 **Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
 message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
 `chat_button_ok` (`bridge_taps.py`: it reads the tap's labels and text, never Telegram's own fields) accepts a `chat:` tap only when the button carries the bridge's own label for that action
-(`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
-a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
-idle` (or, for New Conversation, an agent reply whose last line is the idle line `💤 Idle <n> min…`), `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
-conversations` with that number); otherwise nothing is queued and the refusal is logged. Not a MAC: the bridge runs
+(`Stay in Previous`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
+a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+conversations` with that number); otherwise nothing is queued and the refusal is logged. `New Conversation` and
+`New + Summary` (`chat:new`, `chat:newsum`, on every agent answer) need only their own label and an allowed user in a
+chat: they carry no state, and a copy does no more than typing `/new`. Not a MAC: the bridge runs
 as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
 but then you see what the button does. A stay tap is out of date once the owner sent another chat message
 (`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
@@ -419,16 +422,16 @@ its notices have no numbers and the 50k skip doesn't apply.
 
 Even a silent message (`disable_notification`) still shows a banner and a badge on the owner's phone, so the
 notice goes onto the agent's last reply instead: `editMessageText` appends one line to that reply's last part
-(`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML) and adds the
-buttons. Edits notify nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state:
-conversation, last reply, message id, text, html; set after an answered chat reply or "Continue with" handoff,
-which never carry buttons of their own; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
-idle" card) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
+(`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML), keeping the
+New Conversation / New + Summary pair the answer already has: the notice has no buttons of its own. Edits notify
+nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state: conversation, last reply, message
+id, text, html, and whether it carries the pair: an error reply gets the line and no buttons; set after an answered chat reply or "Continue with" handoff; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
+idle" card, with the same pair) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
 investigation's reply came last), the reply is over 48 h old, the text would pass 4096 characters, or Telegram
 refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
 `send`, the fallback's reason code (`no_message`, `too_old`, `too_long`, `edit_failed`). The notice is
-recorded in the chat state (`idle`: time, conversation, last reply, and `msg`, the edited reply), so a restart
-doesn't resend it and the next reply starts a new idle period.
+recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
+reply starts a new idle period.
 
 A reply at or above `agent_settings.chat_context_nudge_tokens` (default `120000`, `0` = off) uses that same
 edit path immediately. Each conversation keeps the highest threshold it reached, starting at the setting and
@@ -438,17 +441,19 @@ Unknown context skips the nudge. The size nudge counts as the notice for that re
 receives `[Context: ~150K tokens per call]` under the time and chat headers if the previous reply's estimate
 was at least 80,000. The bridge omits this header from fallback history and strips it from echoed replies.
 
-**New Conversation** (`chat:idlenew:<token>`) runs `/new`. **New + Summary**
-(`chat:idlesummary:<token>`) queues one turn in the current session, parks it and starts a conversation on the
-same agent and account. The bridge stores the summary with the new conversation and quotes it as background
-on the first owner turn there. If the summary fails (timeout, usage limit, provider error, empty, out of
-date), the chat stays in its conversation and one notice gives the reason. `bridge.idle_summary` records the
-tap and `chat.handoff_summary` records the result with metadata only. Both buttons require the same notice,
-conversation and reply, with no newer owner message or other chat turn running or waiting. A tap can arrive
-while the worker that sent the reply is still publishing its size notice. A summary waits for that worker
-to finish.
-The Lambda checks the label and the notice line or card title. It removes the buttons from an edited reply
-without rewriting its text. The bridge also clears stale buttons from edited replies on the next tick.
+**New Conversation** (`chat:new`, command `new`) is exactly `/new` on the chat as it is when the tap is handled
+(the same barrier, the same stop of an uncommitted turn, the same notice). **New + Summary** (`chat:newsum`, command
+`new_summary`) queues one turn in the chat's lane, after any running turn, with no settings deadline: in the session
+current when the worker takes it (also for a tap that arrives after a newer `/new`) it asks for a
+summary, parks that conversation and starts one on the same agent and account. The bridge stores the summary with
+the new conversation and quotes it as background on the first owner turn there; the notice names the conversation
+that was summarized. No session (a fresh conversation, so also the second of two taps): "Nothing to summarize". If
+the summary fails (timeout, usage limit, provider error, empty, superseded by `/new` or another tap), the chat
+stays in its conversation and one notice gives the reason. `chat.handoff_summary` records the result with
+metadata only. A `/new` typed while the tap still waits drops it like any waiting message ("Dropped 1 waiting
+message"). A tap can arrive while the worker that sent the reply is still publishing its size notice: both
+wait for it. The idle notice's older buttons (`chat:idlenew:<token>`, `chat:idlesummary:<token>`) are refused by
+the Lambda as out of date and change nothing.
 
 ### Pinned overview
 

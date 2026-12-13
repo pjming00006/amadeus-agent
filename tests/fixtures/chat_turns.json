@@ -20,6 +20,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -80,7 +94,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: what is 2+2",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -103,6 +118,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -161,7 +190,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: what is 2+2",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -203,6 +233,20 @@
       "chat_id": 42,
       "text": "$PARAGRAPH\n\n$PARAGRAPH",
       "disable_web_page_preview": true,
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -273,7 +317,8 @@
       "reply": "$time",
       "id": 1003,
       "text": "$PARAGRAPH\n\n$PARAGRAPH",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -296,6 +341,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -357,7 +416,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "Use <b>this</b> <a href=\"https://example.com/a_b?x=1&amp;y=2\">guide</a>:\n\n<pre><code class=\"language-python\">if a &lt; b:\n    print('a &amp; b')</code></pre>\n\n• <code>one_two</code>\n• <i>three</i>",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -402,6 +462,20 @@
       "chat_id": 42,
       "text": "$PARAGRAPH",
       "disable_web_page_preview": true,
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -467,7 +541,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "$PARAGRAPH",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -490,6 +565,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -525,6 +614,20 @@
       "reply_parameters": {
        "message_id": 30,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -574,6 +677,20 @@
       "reply_parameters": {
        "message_id": 40,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -652,7 +769,8 @@
       "reply": "$time",
       "id": 1005,
       "text": "claude answers: and the roses?",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id1": {
@@ -746,6 +864,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -780,6 +912,20 @@
       "reply_parameters": {
        "message_id": 30,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -851,6 +997,20 @@
       "reply_parameters": {
        "message_id": 40,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -939,7 +1099,8 @@
       "reply": "$time",
       "id": 1006,
       "text": "[codex-main] codex: the roses are fine",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id1": {
@@ -1021,6 +1182,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -1055,6 +1230,20 @@
       "reply_parameters": {
        "message_id": 30,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -1145,6 +1334,20 @@
        "message_id": 40,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -1224,7 +1427,8 @@
       "reply": "$time",
       "id": 1007,
       "text": "[codex-main] codex answers: what is this?",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id1": {
@@ -1316,6 +1520,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -1378,7 +1596,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: what is this?",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1411,6 +1630,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -1474,7 +1707,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: [no caption: look at the file and reply briefly about it, or ask what to do with it]",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1507,6 +1741,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -1568,7 +1816,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: summarize",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1611,6 +1860,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -1675,7 +1938,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: both of these",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1733,6 +1997,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -1796,7 +2074,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "claude answers: both of these",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -1988,6 +2267,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -2102,7 +2395,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "claude answers: hello",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "stalled": {
       "text": "plan my day",
@@ -2144,6 +2438,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -2216,6 +2524,20 @@
       "chat_id": 42,
       "text": "[codex-main] codex: done",
       "disable_web_page_preview": true,
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -2283,7 +2605,8 @@
       "reply": "$time",
       "id": 1004,
       "text": "[codex-main] codex: done",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id2": {
@@ -2520,6 +2843,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -2591,6 +2928,20 @@
       "chat_id": 42,
       "text": "[codex-main] codex: done",
       "disable_web_page_preview": true,
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -2677,7 +3028,8 @@
       "reply": "$time",
       "id": 1004,
       "text": "[codex-main] codex: done",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "convs": {
       "$id2": {
@@ -2864,6 +3216,20 @@
        "message_id": 30,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ]
@@ -2935,7 +3301,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "claude answers: something else",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -2996,6 +3363,20 @@
       "reply_parameters": {
        "message_id": 20,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -3102,7 +3483,8 @@
       "reply": "$time",
       "id": 1003,
       "text": "claude answers: tell me more",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }
@@ -3123,7 +3505,7 @@
    ],
    "state": {}
   },
-  "idle notice on the last part, removed by the next answer": {
+  "idle notice on the last part, then the next answer": {
    "requests": [
     [
      "sendChatAction",
@@ -3151,6 +3533,20 @@
       "chat_id": 42,
       "text": "$PARAGRAPH",
       "disable_web_page_preview": true,
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -3165,11 +3561,11 @@
         [
          {
           "text": "New Conversation",
-          "callback_data": "chat:idlenew:$time"
+          "callback_data": "chat:new"
          },
          {
           "text": "New + Summary",
-          "callback_data": "chat:idlesummary:$time"
+          "callback_data": "chat:newsum"
          }
         ]
        ]
@@ -3195,17 +3591,21 @@
        "message_id": 20,
        "allow_sending_without_reply": true
       },
-      "parse_mode": "HTML"
-     }
-    ],
-    [
-     "editMessageReplyMarkup",
-     {
-      "chat_id": 42,
-      "message_id": 1002,
       "reply_markup": {
-       "inline_keyboard": []
-      }
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
+      "parse_mode": "HTML"
      }
     ]
    ],
@@ -3298,7 +3698,8 @@
       "reply": "$time",
       "id": 1003,
       "text": "claude answers: go on",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "idle": {
       "at": "$time",
@@ -3327,6 +3728,20 @@
        "message_id": 10,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -3341,11 +3756,11 @@
         [
          {
           "text": "New Conversation",
-          "callback_data": "chat:idlenew:$id1"
+          "callback_data": "chat:new"
          },
          {
           "text": "New + Summary",
-          "callback_data": "chat:idlesummary:$id1"
+          "callback_data": "chat:newsum"
          }
         ]
        ]
@@ -3371,12 +3786,12 @@
     "42": {
      "profile_id": "claude-main",
      "session": "claude-session-1",
-     "conv_id": "$id2",
+     "conv_id": "$id1",
      "created": "$time",
      "last_active": "$time",
      "owner_sent": 10,
      "elsewhere": {
-      "$id2": "$time"
+      "$id1": "$time"
      },
      "history": [
       {
@@ -3397,28 +3812,27 @@
      },
      "msgs": {
       "10": [
-       "$id2",
+       "$id1",
        "$time"
       ],
       "1001": [
-       "$id2",
+       "$id1",
        "$time",
        "**Done**"
       ]
      },
      "reply_msg": {
-      "conv": "$id2",
+      "conv": "$id1",
       "reply": "$time",
       "id": 1001,
       "text": "<b>Done</b>",
-      "html": true
+      "html": true,
+      "buttons": true
      },
      "idle": {
       "at": "$time",
-      "conv": "$id2",
-      "reply": "$time",
-      "token": "$id1",
-      "msg": 1001
+      "conv": "$id1",
+      "reply": "$time"
      },
      "context_nudge": 120000
     }
@@ -3450,6 +3864,20 @@
        "message_id": 20,
        "allow_sending_without_reply": true
       },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
+      },
       "parse_mode": "HTML"
      }
     ],
@@ -3462,6 +3890,20 @@
       "reply_parameters": {
        "message_id": 10,
        "allow_sending_without_reply": true
+      },
+      "reply_markup": {
+       "inline_keyboard": [
+        [
+         {
+          "text": "New Conversation",
+          "callback_data": "chat:new"
+         },
+         {
+          "text": "New + Summary",
+          "callback_data": "chat:newsum"
+         }
+        ]
+       ]
       },
       "parse_mode": "HTML"
      }
@@ -3533,7 +3975,8 @@
       "reply": "$time",
       "id": 1002,
       "text": "the private answer",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     },
     "-1001234": {
@@ -3576,7 +4019,8 @@
       "reply": "$time",
       "id": 1001,
       "text": "the group answer",
-      "html": true
+      "html": true,
+      "buttons": true
      }
     }
    }

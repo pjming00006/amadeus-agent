@@ -52,7 +52,7 @@ import telegram_bot  # noqa: E402
 import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
-from chat import chat_bridge  # noqa: E402
+from chat import bridge_controls, chat_bridge  # noqa: E402
 from chat import chat_idle, chat_titles, telegram_api, telegram_notices, turn_core as tb  # noqa: E402
 
 import fakechat  # noqa: E402
@@ -66,6 +66,7 @@ class TelegramCalled(AssertionError):
     pass
 
 
+SUMMARY_PROMPT = bridge_controls.SUMMARY_PROMPT.read_text().strip()
 TELEGRAM = []  # every Telegram send path the code under test reached (step h), recorded before it raises
 NETWORK = []   # every socket call it made (step h), recorded before it raises
 
@@ -219,6 +220,8 @@ class Agent:
         self.prompts.append(prompt)
         if env.get("RA_TASK_KIND") == "task":
             return "The build is green."
+        if SUMMARY_PROMPT in prompt:  # New + Summary's turn in the current session
+            return "We said hello."
         if "remind me" in prompt.lower():
             out = self.agent_tasks(env, "create", "--at", self.world.at.strftime("%Y-%m-%d %H:%M"),
                                    "--summary", self.world.at.strftime("%a %b %-d, %H:%M"),
@@ -514,6 +517,42 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         # h) nothing reached a Telegram send path or a socket, even caught, and the fake was asked for nothing it lacks
         self.assert_nothing_reached_telegram()
 
+    def test_new_summary_tap_on_an_answer(self):
+        """The host's answer carries the stateless pair as neutral (command, label) buttons on fakechat; the owner's
+        New + Summary tap goes through the Lambda's reply buttons to the bridge (bridge_buttons), which summarizes the
+        conversation current then and starts a new one carrying the summary. No Telegram code on either side."""
+        dm = self.world.dm()
+        self.say("hi")
+        self.run_bridge("the chat turn")
+        [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
+        self.assertEqual(answer.text, "Hello from the agent.")
+        self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions],
+                         [[("new", "New Conversation"), ("new_summary", "New + Summary")]])
+        before = self.bridge.state[dm]
+        old_conv, old_session = before["conv_id"], before["session"]
+
+        with mock.patch.object(chat_bridge.bridge_buttons, "handle", wraps=chat_bridge.bridge_buttons.handle) as routed:
+            self.tap(answer.id, "New + Summary")
+            body = self.chat_bodies()[-1]
+            self.assertEqual(body, {"command": "new_summary", "chat_id": dm, "user_id": OWNER,
+                                    "trace_id": body["trace_id"], "platform": "fakechat"}, "the envelope only")
+            self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "⏳ Summarizing the conversation…"))
+            self.run_bridge("the summary turn")
+        self.assertEqual([c.args[1]["command"] for c in routed.call_args_list], ["new_summary"])
+        self.assertEqual(self.agent.turns, 2)
+        self.assertIn(SUMMARY_PROMPT, self.agent.prompts[-1])
+        self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
+        chat = self.bridge.state[dm]
+        self.assertNotEqual(chat["conv_id"], old_conv)
+        self.assertFalse(chat.get("session"), chat)
+        self.assertEqual(chat.get("previous_summary"), "We said hello.")
+        self.assertIn(chat["convs"][old_conv]["session"], (old_session, f"s-{self.agent.turns}"))
+        notice = self.world.in_chat(dm, "host")[-1]
+        self.assertIn("Summarized", notice.text)
+        self.assertEqual(notice.actions, ())
+        self.assertEqual(answer.actions[0][1].command, "new_summary", "the tapped answer keeps its buttons")
+        self.assert_nothing_reached_telegram()
+
     def test_the_guard_records_calls_the_code_catches(self):
         """Step h's records: a Telegram path, a socket or a DNS lookup that production code catches is still
         recorded, and the real resolver is never reached."""
@@ -725,7 +764,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         """The platform is saved with the session the turn commits, before its reply goes out: a reply that fails
         to send still leaves no idle notice for the main channel."""
         class Failing(fakechat.Channel):
-            def send_answer(self, destination, text, *, reply_to=None):
+            def send_answer(self, destination, text, *, reply_to=None, buttons=None):
                 raise RuntimeError("the platform is down")
 
         other = self.otherchat_bridge(Failing(self.world))

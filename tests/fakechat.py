@@ -8,8 +8,9 @@ Wake-bot Lambda side (World.install() puts the adapters in the ports' tables):
 - Webhook.handle(update): the entry next to telegram_bot.py: a tap -> handler.handle_tap, else inbound_rules.handle.
 - Chats: chats.ADAPTERS["fakechat"] (parse, private, title, owner_chats, owner_in, state).
 - Cards: cards.ADAPTERS["fakechat"]: shows every cards.Card in the chat with fake message ids and answers with
-  cards.Sent; tap answers (toast, ack, finish, clear) are shown too.
-- World.tap(message, label, actor): a tap on a shown card's action -> the cards.Tap the platform's event would parse to.
+  cards.Sent; tap answers (toast, ack, finish, clear) are shown too; bridge_body is a tap's chat-queue body.
+- World.tap(message, label, actor): a tap on a shown card's action, or on a host answer's button (a neutral
+  owner_notice.CommandButton: New Conversation / New + Summary) -> the cards.Tap the platform's event would parse to.
 
 Host side:
 - Channel: a turn_channel.TurnChannel (owner_notice.NoticeChannel included) showing texts, answers, cards and their
@@ -40,7 +41,7 @@ class Shown:
     by: str
     kind: str  # "card", "answer", "text", "toast"
     text: str
-    actions: tuple = ()  # rows of cards.Action (by="lambda") or of host buttons
+    actions: tuple = ()  # rows of cards.Action (by="lambda") or of host buttons (owner_notice.CommandButton)
     at: int = 0
     style: str = ""
     results: list = field(default_factory=list)  # lines a tap appended
@@ -113,17 +114,32 @@ class World:
                                order=update.get("seq"), group=not chat.startswith("dm-"))
 
     def tap(self, message_id, label, actor):
-        """The actor taps the action labelled `label` on a shown card -> cards.Tap, as the adapter would parse it."""
+        """The actor taps the action labelled `label` on a shown message -> cards.Tap, as the adapter would parse it.
+        A Lambda card's action is a cards.Action; a host button is a neutral (command, label) pair
+        (owner_notice.CommandButton), whose tap data is what the Lambda takes for that command
+        (bridge_taps.reply_data: the fake knows no Telegram callback data)."""
+        import bridge_taps
         import cards
 
         shown = self.message(message_id)
-        action = next(a for row in shown.actions for a in row if a.label == label)
+        button = next(a for row in shown.actions for a in row if a.label == label)
+        action = button if isinstance(button, cards.Action) else self.host_action(button, bridge_taps)
         data = ":".join(p for p in (action.kind, action.action, action.request_id, action.token) if p)
-        labels = tuple(a.label for row in shown.actions for a in row if a == action)
+        labels = tuple(a.label for row in shown.actions for a in row if a == button)
         return cards.Tap(kind=action.kind, action=action.action, request_id=action.request_id, token=action.token,
                          actor=actor, destination=shown.chat, message=shown.id, text=shown.text, shown_at=shown.at,
                          labels=labels, markup=cards.TITLED if shown.style == cards.TITLED else cards.PLAIN, data=data,
                          place=cards.PRIVATE if shown.chat.startswith("dm-") else cards.GROUP, platform=PLATFORM)
+
+
+    def host_action(self, button, bridge_taps):
+        """A host button (owner_notice.CommandButton) as the cards.Action its tap carries to the Lambda."""
+        import cards
+
+        if button.command not in ("new", "new_summary"):
+            self.not_done(f"a tap on the host's {button.command!r} button")
+        kind, action = bridge_taps.reply_data(button.command).split(":")
+        return cards.Action(button.label, kind, action)
 
 
 class Webhook:
@@ -232,7 +248,23 @@ class Cards:
     def authentic(self, tap):
         return True  # the webhook entry authenticated the event
 
-    def __getattr__(self, name):  # route, tell_moved, edit_sent, clear_sent, append_result, bridge_body, ...
+    def bridge_chat(self, tap):
+        """The tapped message's chat as the bridge names it: a fakechat chat id is its destination."""
+        return tap.destination
+
+    def bridge_body(self, tap, *, about_card=True, copy_buttons=False, **extra):
+        """A chat-queue body about the tapped message (telegram_bot.chat_body's), naming the platform as a fakechat
+        chat message's body does, so the bridge answers on fakechat."""
+        import handler
+
+        if copy_buttons:
+            self.world.not_done("cards.bridge_body(copy_buttons=True)")
+        if not about_card:
+            return {"chat_id": tap.destination, "user_id": tap.actor, "text": "", **extra, "platform": PLATFORM}
+        return handler.bridge_message(tap.destination, tap.actor, "", tap.message, tap.shown_at, **extra,
+                                      platform=PLATFORM)
+
+    def __getattr__(self, name):  # route, tell_moved, edit_sent, clear_sent, append_result, ...
         if name.startswith("__"):
             raise AttributeError(name)
         return lambda *args, **kwargs: self.world.not_done(f"cards.{name}")
@@ -277,10 +309,11 @@ class Channel:
         shown = self.world.show(chat, "host", "text", text, tuple(buttons or ()))
         return owner_notice.Delivery([shown.id], self.destination(chat))
 
-    def send_answer(self, destination, text, *, reply_to=None):
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None):
         from chat import turn_channel
 
         shown = self.world.show(self.chat(destination), "host", "answer", text)
+        shown.actions = (tuple(buttons),) if buttons else ()  # one row on its one part
         return turn_channel.Answer([shown.id], [{"id": shown.id, "text": text, "html": False}])
 
     def edit_text(self, destination, message_id, text, *, html=False, buttons=None):

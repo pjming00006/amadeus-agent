@@ -59,7 +59,7 @@ class Rooms:
     def send_text(self, destination, text, *, reply_to=None, buttons=None, **_):
         return owner_notice.Delivery([self.post("text", destination, text=text, reply_to=reply_to)])
 
-    def send_answer(self, destination, text, *, reply_to=None):
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None):
         message_id = self.post("answer", destination, text=text, reply_to=reply_to)
         return turn_channel.Answer([message_id], [{"id": message_id, "text": text, "html": False}])
 

@@ -96,18 +96,24 @@ in the current one. A task result's conversation never becomes current by itself
 an old, long conversation is the most expensive place for a new topic. After `chat_idle_notice_minutes`
 (`agent_settings`, default 30, `"0"` = off) without a new message since the agent's last reply (any message
 counts, even one that hit the usage limit), the bot adds one line to the end of its last reply, once per idle
-period: "💤 Idle 35 min · context ~170k · last reply $0.62", with buttons to start fresh. It edits that
+period: "💤 Idle 35 min · context ~170k · last reply $0.62", under the reply's New Conversation and New +
+Summary buttons. It edits that
 reply instead of sending a message, so your phone gets no notification at all. Only when the reply can't be
 edited (it's over 48 h old, the line wouldn't fit, or Telegram refuses) does it send a silent "💤 Conversation
 idle" message with the same buttons. The next reply starts a new idle period. No idle notice while a reply
 runs, before the first reply, or when the last turn's context was
 under 50k tokens (the numbers come from the last turn's metrics; when the agent doesn't report them they're left
 out: Codex reports neither cost nor its number of model calls, so its notices have no numbers and aren't skipped
-for small conversations). A tap after you've sent something (even a message that got no answer), run `/new` or switched just says the button is out
-of date; the bot also takes the button off that reply within a minute (the idle line stays).
+for small conversations).
+
+**New Conversation / New + Summary.** Every agent answer has these two buttons on its last message. They act on
+whatever conversation is current when you tap, wherever the answer is: **New Conversation** does exactly what
+`/new` does; **New + Summary** waits for a running answer to finish, has the agent summarize the current
+conversation, then starts a new one that gets the summary with your next message (with nothing to summarize yet it
+just says so). Buttons from before this change (on old idle notices) only say they are out of date.
 
 **Long conversations.** Set `agent_settings.chat_context_nudge_tokens` to the threshold in tokens per model
-call (default `"120000"`, `"0"` turns it off). The bot adds the same buttons to the reply immediately at the
+call (default `"120000"`, `"0"` turns it off). The bot adds the same line to the reply immediately at the
 threshold and at each additional 80,000 tokens, once per level in each conversation. It skips size nudges
 when the provider doesn't report enough metrics, as with Codex.
 

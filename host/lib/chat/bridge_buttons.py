@@ -1,5 +1,5 @@
-"""Host button taps: one platform-neutral entry for the buttons on the chat bridge's own cards (conversation notices,
-/chats, dev-job and PR sync cards, the /agent card).
+"""Host button taps: one platform-neutral entry for the buttons on the chat bridge's own messages (every agent answer,
+conversation notices, /chats, dev-job and PR sync cards, the /agent card).
 
 A tap is a dict body: {"command": <action>, "chat_id", "user_id", "token", "trace_id", ...}. The Lambda queues it
 for Telegram taps (terraform/modules/wake-bot/src/bridge_taps.py; the queue loop in lib/chat/chat_bridge.py hands
@@ -16,15 +16,22 @@ ACTIONS is the one table. Per action:
   call       (bridge, Tap) -> (fn, *args): what runs
   via        "control" (bridge.control: traced with the action's name), "answer" (bridge.answer: fn's text is sent
              to the chat under `name`) or None (fn itself)
-  barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, idle_new: they change
+  barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, new: they change
              the chat's conversation), "turn" queues it in the chat's turn lane through bridge.queue_setting_turn
-             (idle_summary, fallback: they run an agent turn), None runs it now
+             (fallback: it runs an agent turn under the settings deadline), "lane" queues it in the chat's turn lane
+             through bridge.queue_lane_turn with no settings deadline (new_summary: it waits for any running turn,
+             then acts on the conversation current then), None runs it now
   thread     run on its own short-lived thread (GitHub calls, dev-job commands)
   owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
   delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
              restart before it ran sees the tap again)
   button     False for fallback: a tap from someone not allowed is no button tap (the loop goes on with it)
-A command not in the table runs as idle_new in tap() (handle() leaves it to the loop).
+  reply      the BUTTON name of its label when the button goes on every agent answer (reply_buttons(): new,
+             new_summary). Such a button carries no state: a tap acts on the chat as it is when the bridge handles
+             it. Adding one: an entry here with reply set, its callback data in the chat adapter
+             (telegram_notices.CALLBACK_DATA) and its verb in the Lambda (bridge_taps.REPLY_VERBS).
+A command not in the table is refused as out of date in tap(), changing nothing (STALE; handle() leaves it to the
+loop). So are the idle notice's old idle_new / idle_summary taps, which may still be queued from before a deploy.
 
 Refusals: a user not in bridge.allowed, or decide_job from anyone but the owner, is ignored with a
 bridge.<action> refused not_allowed trace. A body without a valid trace id gets a new one.
@@ -34,11 +41,13 @@ import threading
 from dataclasses import dataclass
 from typing import Callable
 
+from chat.notice_format import BUTTON
+from chat.owner_notice import CommandButton
 from devjobs import dev_job_gates, job_failures, pr_sync
 from host_config import log
 from tracing import tracing
 
-SETTING, TURN = "setting", "turn"
+SETTING, TURN, LANE = "setting", "turn", "lane"
 FIRST, AFTER = "first", "after"
 
 
@@ -67,10 +76,22 @@ class Action:
     owner_only: bool = False
     delete: str = FIRST
     button: bool = True
+    reply: str | None = None
 
 
-def idle_new(bridge, t):
+def new(bridge, t):
+    return bridge.tap_new, t.body, t.mid, t.sent
+
+
+def new_summary(bridge, t):
+    return bridge.queue_lane_turn, t.body, t.mid, None, t.sent  # tap() already deleted the queue message
+
+
+def stale(bridge, t):
     return bridge.tap_idle_new, t.body, t.mid, t.sent
+
+
+STALE = Action(stale)
 
 
 def retry_job(bridge, t):
@@ -86,9 +107,11 @@ def retry_job(bridge, t):
 
 ACTIONS = {
     "stay": Action(lambda b, t: (b.tap_stay, t.body, t.mid, t.sent), barrier=SETTING),
-    "idle_new": Action(idle_new, barrier=SETTING),
-    "idle_summary": Action(idle_new, barrier=TURN),
-    "fallback": Action(idle_new, barrier=TURN, button=False),
+    "idle_new": STALE,
+    "idle_summary": STALE,
+    "new": Action(new, barrier=SETTING, reply="new_conversation"),
+    "new_summary": Action(new_summary, barrier=LANE, reply="new_summary"),  # Controls.run_new_summary
+    "fallback": Action(stale, barrier=TURN, button=False),  # its turn runs in dispatch_turn; tap() only refuses
     "go": Action(lambda b, t: (b.switch_to, t.body["chat_id"], t.token), barrier=SETTING),
     "retry_job": Action(retry_job, via="answer", name="retry", thread=True),
     "decide_job": Action(lambda b, t: (job_failures.tap_decision, b.notices, t.body), name="decide", thread=True,
@@ -104,6 +127,11 @@ ACTIONS = {
 BUTTONS = tuple(action for action, spec in ACTIONS.items() if spec.button)
 
 
+def reply_buttons():
+    """The buttons on the last part of every agent answer, in table order: neutral commands without a token."""
+    return [CommandButton(BUTTON[spec.reply], action, "") for action, spec in ACTIONS.items() if spec.reply]
+
+
 def handle(bridge, body, mid, receipt, sent):
     """Run a host button tap with its settings barrier; False when `body` isn't one."""
     action = body.get("command")
@@ -113,6 +141,9 @@ def handle(bridge, body, mid, receipt, sent):
     allowed = str(body.get("user_id")) in bridge.allowed
     if spec.barrier == TURN and allowed:
         bridge.queue_setting_turn(body, mid, receipt, sent)
+        return True
+    if spec.barrier == LANE and allowed:
+        bridge.queue_lane_turn(body, mid, receipt, sent)
         return True
     if not spec.button:
         return False
@@ -126,7 +157,7 @@ def handle(bridge, body, mid, receipt, sent):
 def tap(bridge, body, mid, receipt, sent):
     """The button step: refusals, then the action. Returns its control() result where the barrier needs it."""
     action = body.get("command")
-    spec = ACTIONS.get(action) or ACTIONS["idle_new"]
+    spec = ACTIONS.get(action) or STALE
     if spec.delete == FIRST:
         bridge.delete(receipt)
     trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
