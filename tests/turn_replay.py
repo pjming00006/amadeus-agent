@@ -432,24 +432,30 @@ def settled(value, home):
 
 
 @contextlib.contextmanager
-def offline(home, run_agent, urlopen):
-    """The bridge module with two profiles, its files under home, and the provider and the network replaced."""
+def offline(home, run_agent, urlopen, *, log=None):
+    """The bridge module with two profiles, its files under home, and the provider and the network replaced.
+
+    run_agent=None keeps the real turn_core._run_agent (the caller replaces what it starts), urlopen=None leaves the
+    Bot API's urlopen to the caller, and log (a text stream) gets the bridge's log lines."""
     with contextlib.ExitStack() as stack:
         def swap(target, **values):
             stack.enter_context(mock.patch.multiple(target, **values))
 
         swap(tb, STATE_FILE=pathlib.Path(home) / "chats.json", chat_agents=lambda: ["claude", "codex"],
-             default_agent=lambda: "claude", timezone_name=lambda: "UTC", _run_agent=run_agent,
+             default_agent=lambda: "claude", timezone_name=lambda: "UTC",
              agent_features=lambda agent, model=None, **_: CAN_READ[agent])
+        if run_agent is not None:
+            swap(tb, _run_agent=run_agent)
         swap(tb.job_routes, load=lambda: {"rules": {}}, problem=lambda *args, **kwargs: None)
         swap(tb.host_config, chat_fallback=lambda *args: ["codex"])
         swap(chat_files, FILES_DIR=pathlib.Path(home) / "files", local_now=lambda tz_name: WHEN)
-        swap(telegram_api.urllib.request, urlopen=urlopen)
+        if urlopen is not None:
+            swap(telegram_api.urllib.request, urlopen=urlopen)
         swap(chat_idle, minutes=lambda cfg=None: 30, nudge_tokens=lambda cfg=None: 120_000)
         swap(chat_album, ALBUM_WAIT=0.05)
         # Settings changes run on the test's thread, so their messages have a fixed place in the order.
         swap(settings_barrier.Change, threaded=settings_barrier.Change.run)
-        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO() if log is None else log))
         yield
 
 

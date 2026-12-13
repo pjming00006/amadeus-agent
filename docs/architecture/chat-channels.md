@@ -328,8 +328,9 @@ The agent's tools get the chat from the turn's environment and pass its platform
 
 `tests/fakechat.py` is a made-up platform, fakechat, with every adapter the path from a chat message to a scheduled
 task's result needs. `tests/test_fake_platform_e2e.py` drives it through the real neutral code with Telegram's send
-paths patched to raise: message in, turn, reply, the agent's `agent-tasks create`, the Confirm card, the owner's
-tap, the task firing, the unattended turn and its result in the chat. A real platform needs the same pieces:
+paths and every socket call patched to raise and recorded (so a call the code catches still fails the check):
+message in, turn, reply, the agent's `agent-tasks create`, the Confirm card, the owner's tap, the task firing, the
+unattended turn and its result in the chat. A real platform needs the same pieces:
 
 1. **Inbound (Lambda).** An entry next to `telegram_bot.py` that checks the request really comes from the platform,
    turns a message into an `inbound.Message` for `inbound_rules.handle` and a button tap into a `cards.Tap` (with
@@ -339,33 +340,42 @@ tap, the task firing, the unattended turn and its result in the chat. A real pla
 3. **Cards (Lambda).** A `cards.ADAPTERS` entry: send a card with its actions and return `Sent` with the message id,
    answer a command, and answer a tap (toast, ack, finish, clear) (`fakechat.Cards`). The other port calls (route,
    edit, the bridge's own buttons) are for approvals and host buttons.
-4. **Turn channel (host).** A `turn_channel.TurnChannel` for the bridge: send texts and answers, edit, typing,
-   message references, downloads (`fakechat.Channel`). The bridge also reads `channel.groups` (Telegram's group and
+4. **Turn channel (host).** A `turn_channel.TurnChannel` for the bridge: send texts and answers, send and edit
+   cards (returning `owner_notice.CardResult` with a `MessageRef` scoped to the platform), edit, typing, message
+   references, downloads (`fakechat.Channel`). The bridge also reads `channel.groups` (Telegram's group and
    pin helper; None is accepted).
 
 The agent's tools need nothing new: the turn sets `RA_PLATFORM` and `agent-tasks` signs it into its requests.
 
 ## Couplings left
 
-What still only works through Telegram, each an expected failure in `tests/test_fake_platform_e2e.py` (file:line on
-`main` at the time of writing, and the step it blocks):
+What still only works through Telegram (file:line on `main` at c3b6552, and the step it blocks). Each has two tests
+in `tests/test_fake_platform_e2e.py`: `test_<name>_today` asserts the exact symptom it causes now, and `test_<name>`
+is an expected failure asserting what the step should do. Fixing one fails the first and makes the second an
+unexpected success: then move the step into the done check.
 
-- **A fired task names no platform** (step f). `handler.py:602` (`handle_scheduled`) queues the task's bare
-  `chat_id`, and the host bridge has one channel (`chat_bridge.py:68`), so a task fires on whichever platform the
-  bridge runs. The test's result reaches fakechat only because its bridge runs fakechat.
-- **The owner must have a numeric id** (step e). `email_approval.py:142` (`owner_chat`) is `int()` of the first
-  allowlisted id, and that one list (`ALLOWED_USER_IDS`) is shared by every platform.
-- **A message from someone not allowed is answered on Telegram** (step a). `inbound_rules.py:47`, and the waking
-  note at `inbound_rules.py:97`, answer the bare chat id, which the card port reads as a Telegram chat.
-- **`agent-tasks` stops when Telegram is switched off** (step c). `host/bin/agent-tasks:332` calls
-  `policy.require_telegram()` for every platform.
+- **A fired task's queue body names no platform** (step f, `firing_platform`). `handler.py:601-608`
+  (`handle_scheduled`) queues the task's bare `chat_id`.
+- **The host bridge delivers on its one channel** (step f, `bridge_one_channel`). `chat_bridge.py:68` gives the
+  bridge one channel, and the body's platform isn't read: a body naming fakechat, taken by a bridge on another
+  platform, is answered on that platform. The done check's result reaches fakechat only because its bridge runs
+  fakechat.
+- **The owner must have a numeric id** (step e, `owner`). `email_approval.py:142` (`owner_chat`) is `int()` of the
+  first allowlisted id, and that one list (`ALLOWED_USER_IDS`) is shared by every platform. With text ids
+  (`U-ann`) the message, turn, task and card all work; the owner's Confirm tap raises.
+- **A message from someone not allowed is answered on Telegram** (step a, `refusal`). `inbound_rules.py:47` answers
+  the bare chat id, which the card port reads as a Telegram chat.
+- **The note that the host is starting is answered on Telegram** (step a, `waking_note`). `inbound_rules.py:97`,
+  the same way; the message itself is queued with its platform.
+- **`agent-tasks` stops when Telegram is switched off** (step c, `switch`). `host/bin/agent-tasks:332` calls
+  `policy.require_telegram()` for every platform, before it asks the Lambda.
 
 Not steps of the test, but Telegram only too:
 
 - The host's notice adapters: `chat.configured_notice_adapter` (`host/lib/chat/__init__.py:11`) knows only Telegram,
   so the bridge and `tg-send` have no other platform to run.
 - `agent-tasks` without `RA_CHAT_ID` falls back to the first `telegram_user_ids` owner (`host/bin/agent-tasks:366`).
-- `cards.Tap.private` (`cards.py:104`) is Telegram's rule that a private chat's id is the user's id (used by
+- `cards.Tap.private` (the `private` property in `cards.py`) is Telegram's rule that a private chat's id is the user's id (used by
   email approvals).
 - The wake bot's slash commands and approvals answer a bare chat id (`email_approval.py`, `homeline.py`, `idle.py`,
   `deploy.py`), and a task settings edit card goes to the Telegram owner's chat (`task_settings.py:114`).
