@@ -63,7 +63,7 @@ def unattended(entry):
 
 def task_entry(kind):
     def entry(tg):
-        task = {"id": "t1234", "summary": "Check the news"} | ({"kind": "followup"} if kind == "followup" else {})
+        task = {"id": "t1234", "summary": "Check the news"} | ({"kind": kind} if kind != "task" else {})
         tb.run_task(notice_sender(tg), AGENTS, {"chat_id": OWNER, "user_id": OWNER, "text": "Check it.", "trace_id": TRACE}, task)
     return entry
 
@@ -122,6 +122,7 @@ def dev_entry(test):
 ENTRIES = {
     "task": lambda test: unattended(task_entry("task")),
     "followup": lambda test: unattended(task_entry("followup")),
+    "checkin": lambda test: unattended(task_entry("checkin")),
     "email": lambda test: unattended(email_entry),
     "jobfail": lambda test: unattended(jobfail_entry),
     "decision": lambda test: unattended(lambda tg: jobfail_entry(tg, decide=True)),
@@ -131,8 +132,10 @@ ENTRIES = {
 # Every call of the dispatcher or its chain builders in host/: (file, enclosing function, call) -> entry.
 # "chat" runs only the chat's chosen profile and offers the next one (the owner taps Continue), by design.
 CALL_SITES = {
-    ("lib/chat/unattended_turn.py", "dispatch", "route_dispatch.dispatch"): ("task", "followup", "email", "jobfail", "decision"),
-    ("lib/chat/unattended_turn.py", "run_task", "route_dispatch.plan"): ("task", "followup"),
+    ("lib/chat/unattended_turn.py", "dispatch", "route_dispatch.dispatch"): (
+        "task", "followup", "checkin", "email", "jobfail", "decision",
+    ),
+    ("lib/chat/unattended_turn.py", "run_task", "route_dispatch.plan"): ("task", "followup", "checkin"),
     ("lib/chat/mail_turns.py", "run", "route_dispatch.plan"): ("email",),
     ("lib/devjobs/job_failures.py", "run_decision", "route_dispatch.plan"): ("decision",),
     ("lib/devjobs/job_failures.py", "run", "route_dispatch.saved"): ("jobfail",),
