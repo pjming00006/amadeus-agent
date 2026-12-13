@@ -203,14 +203,18 @@ cards, and `/deploy` buttons. Command replies and plain notices (such as "Host i
   SSM. It runs the owner-only group check for approvals and posts the "moved to your private
   chat" notice. `telegram_bot.py` parses each tap once and hands the `Tap` to `handler.handle_tap`, which passes it
   to its producer by kind (`CALLBACKS`) and records the activity. `handler.py` has no Telegram transport or
-  update parsing, but the card port still picks `telegram_cards.py` (also for `cards.bridge_chat`), so a second
-  platform needs its own entry next to `telegram_bot.py`, which calls the same `handle_tap`, and an adapter choice
-  in `cards.py`. It may need to fill
+  update parsing. A second platform needs its own entry next to `telegram_bot.py`, which calls the same
+  `handle_tap`, and its adapter in `cards.ADAPTERS` (next bullet). It may need to fill
   `Tap.posted_as_chat` (a card shown as sent by a chat, such as a group's anonymous admin), which keeps a group
   tap from being observed as the owner's.
   A reply is the webhook's response body, so it needs no extra request and no bot token. A long
   answer is split between its blank-line blocks at 4000 UTF-16 units. The first parts are sent
   as requests, and the last part is the webhook response, so the order holds.
+- **Adapter by platform.** `cards.ADAPTERS` maps a platform to its adapter module, as `chats.ADAPTERS` does. A
+  card whose destination is a `chats.Destination` (task confirm, cancel and move cards) goes to the adapter of that
+  destination's platform, which gets the bare chat id. A bare id (approvals, `/deploy`, command replies) is a Telegram
+  chat. A tap is answered by the adapter of its `platform`, the one that parsed it. A platform with no card adapter
+  is refused (`cards.NoAdapter`; `try_send` returns a refused `Sent`) and nothing goes to Telegram.
 - **A Slack adapter would provide** an authenticated tap: who tapped, in which conversation, the
   card's text as shown, and the tapped action with its label. It would also provide send,
   update and button removal, and a check that a channel holds only the owner and the bot.
@@ -319,6 +323,56 @@ The agent's tools get the chat from the turn's environment and pass its platform
 `tests/test_tools_platform_replay.py` records each `agent-tasks` request, the Lambda's answers and
 `tg-send`'s destination from before this change. The only difference since then is the `platform` field.
 `tests/test_chat_platform.py` covers requests without a platform, platforms with no adapter and the signature.
+
+## Adding a platform
+
+`tests/fakechat.py` is a made-up platform, fakechat, with every adapter the path from a chat message to a scheduled
+task's result needs. `tests/test_fake_platform_e2e.py` drives it through the real neutral code with Telegram's send
+paths patched to raise: message in, turn, reply, the agent's `agent-tasks create`, the Confirm card, the owner's
+tap, the task firing, the unattended turn and its result in the chat. A real platform needs the same pieces:
+
+1. **Inbound (Lambda).** An entry next to `telegram_bot.py` that checks the request really comes from the platform,
+   turns a message into an `inbound.Message` for `inbound_rules.handle` and a button tap into a `cards.Tap` (with
+   its `platform`) for `handler.handle_tap` (`fakechat.World.inbound`, `World.tap`, `Webhook`).
+2. **Chats (Lambda).** A `chats.ADAPTERS` entry: parse an id, private or group, title, the owner's private chats,
+   whether the owner is in a chat, its state (`fakechat.Chats`).
+3. **Cards (Lambda).** A `cards.ADAPTERS` entry: send a card with its actions and return `Sent` with the message id,
+   answer a command, and answer a tap (toast, ack, finish, clear) (`fakechat.Cards`). The other port calls (route,
+   edit, the bridge's own buttons) are for approvals and host buttons.
+4. **Turn channel (host).** A `turn_channel.TurnChannel` for the bridge: send texts and answers, edit, typing,
+   message references, downloads (`fakechat.Channel`). The bridge also reads `channel.groups` (Telegram's group and
+   pin helper; None is accepted).
+
+The agent's tools need nothing new: the turn sets `RA_PLATFORM` and `agent-tasks` signs it into its requests.
+
+## Couplings left
+
+What still only works through Telegram, each an expected failure in `tests/test_fake_platform_e2e.py` (file:line on
+`main` at the time of writing, and the step it blocks):
+
+- **A fired task names no platform** (step f). `handler.py:602` (`handle_scheduled`) queues the task's bare
+  `chat_id`, and the host bridge has one channel (`chat_bridge.py:68`), so a task fires on whichever platform the
+  bridge runs. The test's result reaches fakechat only because its bridge runs fakechat.
+- **The owner must have a numeric id** (step e). `email_approval.py:142` (`owner_chat`) is `int()` of the first
+  allowlisted id, and that one list (`ALLOWED_USER_IDS`) is shared by every platform.
+- **A message from someone not allowed is answered on Telegram** (step a). `inbound_rules.py:47`, and the waking
+  note at `inbound_rules.py:97`, answer the bare chat id, which the card port reads as a Telegram chat.
+- **`agent-tasks` stops when Telegram is switched off** (step c). `host/bin/agent-tasks:332` calls
+  `policy.require_telegram()` for every platform.
+
+Not steps of the test, but Telegram only too:
+
+- The host's notice adapters: `chat.configured_notice_adapter` (`host/lib/chat/__init__.py:11`) knows only Telegram,
+  so the bridge and `tg-send` have no other platform to run.
+- `agent-tasks` without `RA_CHAT_ID` falls back to the first `telegram_user_ids` owner (`host/bin/agent-tasks:366`).
+- `cards.Tap.private` (`cards.py:104`) is Telegram's rule that a private chat's id is the user's id (used by
+  email approvals).
+- The wake bot's slash commands and approvals answer a bare chat id (`email_approval.py`, `homeline.py`, `idle.py`,
+  `deploy.py`), and a task settings edit card goes to the Telegram owner's chat (`task_settings.py:114`).
+- Root approval cards (`approval.py`), `agent-dev` cards and `ra-email`, Drive and calendar notices use a bare
+  Telegram chat id. Files, reactions, slash commands, deploy cards and the host's own buttons aren't on the path.
+- The scheduler: `handler.py` calls `eventbridge_schedules.migrate_one_time()` directly, not through
+  `schedule_store` (not a chat coupling; the test makes it a no-op).
 
 ## Group or private chat
 
