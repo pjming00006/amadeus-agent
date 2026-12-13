@@ -67,10 +67,14 @@ class ScrubTest(unittest.TestCase):
             "周一下午给我打电话，号码是 415-555-0132。",
             "请查我的订单 1234567890123456，和 FedEx 运单 000000000000。",
             "Let’s meet at 5. Call +1 (650) 555-0123.",
+            "Call 650-555-0123 415-555-0132",
+            "电话 650 555 0123 415 555 0132",
+            "Tracking code 99-4111-1111-1111-1111-99 arrived.",
             "Order #4111 1111 1111 1112 arrived.",
             "The 2026-12-12 report tracks 18 items.",
         ):
-            self.assertEqual(transcript_scrub.scrub(message), message)
+            with self.subTest(message=message):
+                self.assertEqual(transcript_scrub.scrub(message), message)
 
     def test_card_next_to_numeric_fields(self):
         for message, expected in (
@@ -79,7 +83,10 @@ class ScrubTest(unittest.TestCase):
             ("Card 4111 1111 1111 1111 12345", "Card [redacted] 12345"),
             ("Card 4222222222222 12/28", "Card [redacted] 12/28"),
             ("卡号 02 5555-5555-5555-4444 12/28", "卡号 02 [redacted] 12/28"),
-            ("Card 6 4111 1111 1111 1111 12/28", "Card [redacted] 12/28"),
+            ("Card 6 4111 1111 1111 1111 12/28", "Card 6 [redacted] 12/28"),
+            ("650-555-0123 4111 1111 1111 1111 415-555-0132", "650-555-0123 [redacted] 415-555-0132"),
+            ("Card 3782-822463-10005 12/28", "Card [redacted] 12/28"),
+            ("Card 4000 0000 0000 0000 006 12/28", "Card [redacted] 12/28"),
         ):
             with self.subTest(message=message):
                 self.assertEqual(transcript_scrub.scrub(message), expected)

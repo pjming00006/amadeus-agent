@@ -11,6 +11,11 @@ def passes_luhn(number):
 
 
 DIGIT_GROUP = re.compile(r"[0-9]+")
+CARD_GROUPS = {
+    (4, 4, 5), (4, 6, 4), (4, 6, 5),
+    (4, 4, 4, 1), (4, 4, 4, 2), (4, 4, 4, 3), (4, 4, 4, 4),
+    (4, 4, 4, 4, 1), (4, 4, 4, 4, 2), (4, 4, 4, 4, 3),
+}
 
 
 def card_replacement(match):
@@ -18,18 +23,26 @@ def card_replacement(match):
     groups = list(DIGIT_GROUP.finditer(run))
     parts, redacted_until = [], 0
     for start, first in enumerate(groups):
-        # Check complete digit groups. A nearby numeric field can make the whole run fail Luhn.
-        number, card_end = "", 0
-        for end in range(start, len(groups)):
-            group = groups[end]
-            if len(number) + group.end() - group.start() > 19:
+        # A hyphenated number is one field. Spaces can also separate adjacent fields.
+        if start and run[first.start() - 1] == "-":
+            continue
+        separator = run[first.end():first.end() + 1]
+        number, widths, card_end = "", [], 0
+        for group in groups[start:start + 5]:
+            if widths and run[group.start() - 1] != separator:
+                break
+            width = group.end() - group.start()
+            if len(number) + width > 19:
                 break
             number += group[0]
-            if len(number) >= 13 and passes_luhn(number):
+            widths.append(width)
+            if run[group.end():group.end() + 1] == "-":
+                continue
+            if len(number) >= 13 and (len(widths) == 1 or tuple(widths) in CARD_GROUPS) and passes_luhn(number):
                 card_end = group.end()
         if not card_end:
             continue
-        # Merge overlapping matches so a match with an adjacent field can't leave part of a card behind.
+        # Merge overlapping card candidates to redact every digit they cover.
         if first.start() >= redacted_until:
             parts.extend((run[redacted_until:first.start()], REDACTED))
         redacted_until = max(redacted_until, card_end)
