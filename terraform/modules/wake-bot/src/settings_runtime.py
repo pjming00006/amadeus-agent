@@ -5,6 +5,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from itertools import count
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -13,7 +14,12 @@ from ra_common import owner_tz, user_settings
 
 _snapshot = ContextVar("owner_settings_snapshot", default=None)
 ADMISSION_KEY = "user-settings/schedule-admission.json"
+ADMISSION_LEASE_SECONDS = 310  # outlasts a Lambda invocation, including a hard timeout
 ERRORS = (BotoCoreError, ClientError, OSError, ValueError, KeyError, TypeError)
+
+
+class AdmissionBusy(ValueError):
+    """The admission lease is still held at the end of the wait."""
 
 
 def defaults():
@@ -71,24 +77,29 @@ def values(*keys):
 
 
 @contextmanager
-def admission(scope="schedules"):
+def admission(scope="schedules", *, wait_seconds=None, poll_seconds=0.15):
     """Serialize cloud-side admissions with changes to their limits."""
     if not activity.BUCKET:
         yield
         return
     current = store()
     lock_key = ADMISSION_KEY if scope == "schedules" else f"user-settings/{scope}-admission.json"
+    deadline = None if wait_seconds is None else time.monotonic() + wait_seconds
+    attempts = range(4) if deadline is None else count()
+    held = None
     try:
-        for _ in range(4):
+        for _ in attempts:
             lock, etag = current.read(lock_key)
             if lock.get("expires", 0) <= time.time():
-                # The lease outlasts a Lambda invocation, including a hard timeout.
-                held = activity.put_versioned_json(lock_key, {"expires": time.time() + 310}, etag)
+                held = activity.put_versioned_json(lock_key, {"expires": time.time() + ADMISSION_LEASE_SECONDS}, etag)
                 if held:
                     break
-            time.sleep(.15)
-        else:
-            raise ValueError("Another change for this limit is in progress. Try again.")
+            delay = poll_seconds if deadline is None else min(poll_seconds, deadline - time.monotonic())
+            if delay <= 0:
+                break
+            time.sleep(delay)
+        if not held:
+            raise AdmissionBusy("Another change for this limit is in progress. Try again.")
     except (BotoCoreError, ClientError, OSError, KeyError, TypeError):
         raise ValueError("Could not check operational limits. Try again.") from None
     try:

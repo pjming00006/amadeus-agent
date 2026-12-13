@@ -852,17 +852,21 @@ def claim_checkin(s, t, trace_id):
     return t
 
 
-def finish_checkin_dispatch(s, t, trace_id):
-    """Keep the queued occurrence for wake retries and count its slot through the local day."""
-    if t.get("fired"):
-        return
+def finish_checkin_dispatch(s, t, trace_id, *, wake_handled=False):
+    """Persist enqueue and wake progress separately, keeping the day's slot taken."""
+    if t.get("fired") and not wake_handled:
+        return t
+    t = dict(t, fired=True, dispatch_trace_id=trace_id)
+    if wake_handled:
+        t["wake_handled"] = True
     try:
-        schedule_store.update(s.id, enabled=False, task=dict(t, fired=True, dispatch_trace_id=trace_id))
+        schedule_store.update(s.id, enabled=False, task=t)
     except Exception:
         activity.record("task", "fire", "failed", s.id, "system",
                         details={"kind": CHECKIN, "trace_id": trace_id, "origin_trace_id": t.get("origin_trace_id"),
                                  "reason": "schedule_update_failed"})
         raise
+    return t
 
 
 def after_fire(s, t):

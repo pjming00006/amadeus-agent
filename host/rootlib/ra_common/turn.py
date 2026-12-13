@@ -24,7 +24,7 @@ Email and scheduled turns ("mail": the owner's own, forwarded or Bcc'd email; "t
 too, only so root can tell where a turn came from: ra-routes refuses routing proposals from them. They change
 nothing else (signed.py signs for them as before).
 
-Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/devjobs/job_failures.py): the root tools refuse
+Read-only kinds (READ_ONLY: failed job investigations and check-ins): the root tools refuse
 anything with a side effect (refuse_side_effect()), and root won't sign an agent-tasks request or a dev job
 (ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. Follow-up
 runs ("followup") are recorded too, so "no follow-up from a follow-up" doesn't rest on the environment either:
