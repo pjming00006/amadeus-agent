@@ -50,13 +50,22 @@ def card_replacement(match):
 
 
 REDACTED = "[redacted]"
+# Delivered replies can contain HTML, with Markdown retained when HTML delivery is refused.
+MARKUP = r"</?(?:code|pre|b|strong|i|em|u|s|del|blockquote)>|`|\*\*"
+FORMATTING = rf"[ \t]*(?:(?:{MARKUP})[ \t]*)*"
+AWS_SEPARATOR = rf"""[ \t]*(?:(?:{MARKUP}|["':=]|&quot;|&#x27;)[ \t]*)*"""
+BEARER_VALUE = r"[A-Za-z0-9._~+/=-]"
+KEEP_PREFIX = r"\g<1>" + REDACTED
 RULES = (
     (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", REDACTED),
-    (r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+", REDACTED),
+    (rf"(?i)(\bAuthorization{FORMATTING}:{FORMATTING}Bearer\b{FORMATTING}){BEARER_VALUE}+", KEEP_PREFIX),
+    (rf"(?i)(\bBearer\b{FORMATTING}(?:<code>|`)){BEARER_VALUE}+(?=</code>|`)", KEEP_PREFIX),
+    # For bare text, require a token-like value to preserve ordinary prose.
+    (rf"(?i)(\bBearer\b{FORMATTING})(?={BEARER_VALUE}{{16}})"
+     rf"(?={BEARER_VALUE}*[0-9._~+/=]){BEARER_VALUE}+", KEEP_PREFIX),
     (r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])", REDACTED),
-    (r"""(?i)(\baws_secret(?:_access_key)?["']?(?:[ \t]*[:=][ \t]*|[ \t]+)["']?)"""
-     r"[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])",
-     r"\g<1>" + REDACTED),
+    (rf"(?i)(\baws_secret(?:_access_key)?\b{AWS_SEPARATOR})"
+     r"[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])", KEEP_PREFIX),
     (r"(?<![A-Za-z0-9])(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}", REDACTED),
     (r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}", REDACTED),
     (r"(?<![A-Za-z0-9])xox[a-z]-(?:[A-Za-z0-9]+-)*[A-Za-z0-9]{8,}", REDACTED),

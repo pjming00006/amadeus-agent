@@ -189,15 +189,16 @@ def run_with_typing(run_agent, notices, agent, session, text, msg, turn=None, im
 
 
 def keep_for_stay(tb, notices, state, key, msg, turn, sw, text, brief, images, need, message=None, *,
-                  preserve_route=False, saved_files=()):
+                  preserve_route=False, saved_files=(), attachment_count=None):
     """Save the switched turn for Stay in Previous. If the owner already tapped while the files
     were downloading, go back now and return the restored (agent, session, account)."""
     with turn.lock:
         chat = state.get(key) or {}
         switch = chat.get("switch") or {}
         stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
-        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need, message,
-                                                                  saved_files=saved_files, reply_to=msg.get("reply_to"))
+        back = None if turn.aborted else conversations.keep_prompt(
+            chat, sw, text, brief, images, need, message, saved_files=saved_files, reply_to=msg.get("reply_to"),
+            attachment_count=attachment_count)
         sel = tb.current_selection(state, key, preserve_route=preserve_route) if back else None
         tb.save_state(state)
     if stay_trace_id:
@@ -399,8 +400,10 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
                   f"{back_cmd} switches back.")
     channel.send_text(owner_notice.Origin(chat_id), text)
     images = stalled.get("images") or []
+    paths = stalled.get("attachment_paths") or images
+    attachment_count = stalled.get("attachment_count", len(paths) or int(bool(needs)))
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
-             "attachments": 1 if needs or images else 0}
+             "attachments": attachment_count}
     prompt = with_summary(handoff_prompt(chat_selection.name(old_profile, registry), history, last, registry=registry), summary)
 
     def attempt(sel, step):
@@ -413,10 +416,9 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
 
     def append(outcome, reply_text=""):
         turn.transcript_recorded = True
-        paths = stalled.get("attachment_paths") or images
         transcript_record.record(channel, key, "chat", trace, stalled.get("caption", stalled.get("message")) or "",
                                  agent=agent, profile_id=id_, conv_id=turn.conv_id, outcome=outcome,
-                                 reply_text=reply_text, paths=paths, attachment_count=trace["attachments"])
+                                 reply_text=reply_text, paths=paths, attachment_count=attachment_count)
 
     try:
         result, note = dispatch(tb, route, selected, None, attempt, needs, agents, registry, trace_id)

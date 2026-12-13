@@ -589,7 +589,8 @@ class Controls:
             elif sw:
                 rerun = None if sw.get("no_turn") else {
                     k: sw.get(k) for k in (
-                        "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
+                        "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to",
+                        "attachment_count")}
                 back = conversations.go_back(chat, sw["id"])
 
             if back or later is not None:
