@@ -645,7 +645,7 @@ class BridgeControlsTest(ConversationTestBase):
         error = self.tg.sent[-1]
         self.assertTrue(error["text"].startswith("❌ Reply failed"), error["text"])
         self.assertIsNone(error.get("buttons"), "an error reply has no pair")
-        self.assertEqual(self.chat()["reply_msg"]["buttons"], False)
+        self.assertNotIn("buttons", self.chat()["reply_msg"], "no pair: the saved shape from before the flag")
         n = len(self.tg.sent)
         t1 = int(self.chat()["last_reply"])
         self.bridge.idle_tick(max(t0, t1) + 35 * 60)
@@ -1011,6 +1011,34 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertIn("keep going", json.dumps(self.chat()["convs"][old]["history"]))
         self.assertEqual(self.chat()["previous_summary"], "Summary of it")
 
+    def test_reply_button_notices_are_not_replies_to_the_tapped_answer(self):
+        """The Lambda's envelope (command, chat, user, trace, platform) works as is, and a reply button's result or
+        failure notice is a new message, also for a body that still names the answer (queued before the change)."""
+        self.idle_chat()
+        answer = 555
+        for at, extra in ((10 ** 12, {"platform": "telegram"}), (10 ** 12 + 10, {"message_id": answer, "text": ""})):
+            with self.subTest(extra=extra):
+                self.new()
+                self.dispatch(dict({"command": "new_summary", "trace_id": "a" * 32}, **extra), at)
+                self.assertEqual(self.summarized(refused=True), [])
+                self.assertEqual(self.tg.sent[-1]["text"], "❌ Nothing to summarize")
+                self.assertIsNone(self.tg.sent[-1]["reply_to"])
+                self.dispatch(dict({"command": "new", "trace_id": "b" * 32}, **extra), at + 1)
+                self.assertIn("🆕 New conversation", self.tg.sent[-1]["text"])
+                self.assertIsNone(self.tg.sent[-1]["reply_to"])
+        report = mock.Mock()
+        self.bridge.notices, saved = mock.Mock(send_text=report), self.bridge.notices
+        try:
+            for command in ("new", "new_summary"):
+                self.bridge.setting_report({"command": command, "chat_id": 1, "message_id": answer}, command,
+                                           "error", "command_failed")
+                self.assertIsNone(report.call_args.kwargs["reply_to"], command)
+            self.bridge.setting_report({"command": "stay", "chat_id": 1, "message_id": answer}, "stay", "error",
+                                       "command_failed")
+            self.assertEqual(report.call_args.kwargs["reply_to"], answer, "other cards' notices still reply")
+        finally:
+            self.bridge.notices = saved
+
     def test_summary_tap_with_no_session_has_nothing_to_summarize(self):
         self.idle_chat()
         self.new()
@@ -1365,10 +1393,11 @@ class LambdaButtonsTest(unittest.TestCase):
         "retry": ("🛠 Job abc123 failed · Fix the bot\n\nThe tests failed.", "Retry"),
     }
 
-    def tap(self, data, user=USER, text=None, label=None):
+    def tap(self, data, user=USER, text=None, label=None, chat=None):
         card = self.CARDS.get(data.split(":")[1], ("notice", "x"))
         return self.chat_tap({"id": "cb", "data": data, "from": {"id": int(user)},
-                                            "message": {"message_id": 7, "chat": {"id": 1}, "text": text or card[0],
+                                            "message": {"message_id": 7, "chat": chat or {"id": 1}, "date": 1700000000,
+                                                        "text": text or card[0],
                                                         "reply_markup": support.approval_markup(
                                                             data, label or card[1])}})
 
@@ -1387,24 +1416,28 @@ class LambdaButtonsTest(unittest.TestCase):
         self.assertEqual(len(self.queued), 2)
 
     def test_reply_buttons_are_queued_without_state(self):
-        """New Conversation / New + Summary on any agent answer (lib/chat/bridge_buttons.py reply_buttons()): a
-        command with the chat, user and a new trace id, nothing from the message; the answer keeps its text and
-        buttons (the reply is answered with a toast only)."""
-        for data, command, action, toast in (
-                ("chat:new", "new", "new_conversation", "🆕 Starting a new conversation…"),
-                ("chat:newsum", "new_summary", "new_with_summary", "⏳ Summarizing the conversation…")):
-            with self.subTest(data=data):
-                self.queued.clear()
-                out = self.tap(data, text="Here's the plan:\n1. Book\n\n💤 Idle 35 min · context ~170k")
-                body, = self.queued
-                self.assertEqual({k: v for k, v in body.items() if k != "trace_id"},
-                                 {"chat_id": 1, "user_id": USER, "text": "", "message_id": 7, "date": None,
-                                  "command": command})
-                tap = self.h.activity.RECORDED[-1]
-                self.assertEqual((tap["action"], tap["outcome"], tap["details"]["trace_id"]),
-                                 (action, "started", body["trace_id"]))
-                self.assertEqual(self.api[-1], ("answerCallbackQuery", {"callback_query_id": "cb", "text": toast}))
-                self.assertNotIn("editMessage", json.dumps(out))
+        """New Conversation / New + Summary on any agent answer (lib/chat/bridge_buttons.py reply_buttons()): exactly
+        the command envelope (command, chat, user, a new trace id, the platform that routes it), nothing from the
+        tapped answer (no message id, date, text or group flag), in a private chat and a group alike; the answer keeps
+        its text and buttons (the reply is answered with a toast only)."""
+        chats = ({"id": int(USER), "type": "private"}, {"id": -1001234, "type": "supergroup", "title": "Team"})
+        for chat in chats:
+            for data, command, action, toast in (
+                    ("chat:new", "new", "new_conversation", "🆕 Starting a new conversation…"),
+                    ("chat:newsum", "new_summary", "new_with_summary", "⏳ Summarizing the conversation…")):
+                with self.subTest(data=data, chat=chat["type"]):
+                    self.queued.clear()
+                    out = self.tap(data, text="Here's the plan:\n1. Book\n\n💤 Idle 35 min · context ~170k",
+                                   chat=chat)
+                    body, = self.queued
+                    self.assertEqual(body, {"command": command, "chat_id": chat["id"], "user_id": USER,
+                                            "trace_id": body["trace_id"], "platform": "telegram"})
+                    self.assertRegex(body["trace_id"], r"^t_[0-9a-f]{16}$")
+                    tap = self.h.activity.RECORDED[-1]
+                    self.assertEqual((tap["action"], tap["outcome"], tap["details"]["trace_id"]),
+                                     (action, "started", body["trace_id"]))
+                    self.assertEqual(self.api[-1], ("answerCallbackQuery", {"callback_query_id": "cb", "text": toast}))
+                    self.assertNotIn("editMessage", json.dumps(out))
 
     def test_reply_buttons_need_their_own_label_and_an_allowed_user(self):
         for data, label in (("chat:new", "New + Summary"), ("chat:newsum", "New Conversation"),

@@ -534,8 +534,8 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         with mock.patch.object(chat_bridge.bridge_buttons, "handle", wraps=chat_bridge.bridge_buttons.handle) as routed:
             self.tap(answer.id, "New + Summary")
             body = self.chat_bodies()[-1]
-            self.assertEqual((body["command"], body["platform"], body["chat_id"], body["user_id"]),
-                             ("new_summary", "fakechat", dm, OWNER))
+            self.assertEqual(body, {"command": "new_summary", "chat_id": dm, "user_id": OWNER,
+                                    "trace_id": body["trace_id"], "platform": "fakechat"}, "the envelope only")
             self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "⏳ Summarizing the conversation…"))
             self.run_bridge("the summary turn")
         self.assertEqual([c.args[1]["command"] for c in routed.call_args_list], ["new_summary"])

@@ -4,9 +4,9 @@ tests/fixtures/bridge_taps.json holds one tap per case (owner taps that work, an
 wrong chat, a forged or out-of-date card, the host off, the queue down) with what the Lambda did for it at main
 5d30195, before these handlers took the neutral tap (cards.Tap) in bridge_taps.py; the chat:new / chat:newsum rows,
 and the idle notice's old chat:idlenew / chat:idlesummary taps now refused as out of date, replaced its five idle rows
-(recorded from the stateless reply buttons' change). "log" lists every Bot API
-request, chat-queue body (the exact JSON sent), activity event, host start and self-invocation, in order; "answer"
-is the webhook's whole answer. Both must stay equal: a change meant to alter what a tap does edits its case.
+(recorded from the stateless reply buttons' change; their queue body is the command envelope only). "log" lists
+every Bot API request, chat-queue body (the exact JSON sent), activity event, host start and self-invocation, in
+order; "answer" is the webhook's whole answer. Both must stay equal: a change meant to alter what a tap does edits its case.
 """
 
 import contextlib
