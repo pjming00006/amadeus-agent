@@ -163,6 +163,24 @@ class WriterTest(unittest.TestCase):
         activity.assert_called_once_with("chat", "transcript_prune", "done", actor="system",
                                          details={"days_removed": 0}, tool="ra-transcript")
 
+    def test_cli_refuses_invalid_input_and_reports_store_failure(self):
+        self.enterContext(mock.patch.object(self.tool, "STORE", self.base))
+        self.enterContext(mock.patch.object(self.tool.files, "is_root", return_value=True))
+        self.enterContext(mock.patch.object(self.tool.files, "check_private"))
+        self.enterContext(mock.patch.object(self.tool.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=os.getegid())))
+        self.enterContext(mock.patch.object(self.tool.owner_tz, "zone", return_value=NOW.tzinfo))
+        trace = self.enterContext(mock.patch.object(self.tool, "trace_write"))
+        self.enterContext(mock.patch.object(self.tool.sys, "stderr"))
+        self.enterContext(mock.patch.object(self.tool.sys, "stdin", SimpleNamespace(buffer=BytesIO(b"invalid"))))
+
+        self.assertEqual(self.tool.main(["append"]), 3)
+        with mock.patch.object(self.tool, "store", side_effect=OSError):
+            self.assertEqual(self.tool.main(["append"]), 1)
+        self.assertEqual(trace.call_args_list, [
+            mock.call("ra-transcript", 3, action="transcript.append", reason="invalid_record"),
+            mock.call("ra-transcript", 1, action="transcript.append", reason="store_failed"),
+        ])
+
     def test_writer_waits_for_flock_and_concurrent_appends_are_complete(self):
         entered = threading.Event()
         real_lock = self.tool.fcntl.flock
