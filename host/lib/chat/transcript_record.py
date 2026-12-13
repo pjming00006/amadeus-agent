@@ -1,10 +1,10 @@
 """Best-effort append of a finished turn, through the protected host writer."""
 
-import json
 import os
 import subprocess
 
 from chat import channel_platform, chat_kind
+from ra_common import transcript_format
 from ra_common.activity_event import now_ts
 from tracing import tracing
 
@@ -52,7 +52,11 @@ def record(channel, chat_id, kind, trace, user_text, *, agent=None, profile_id=N
             "user_text": user_text, "reply_text": reply_text if outcome == "ok" else "",
             "outcome": outcome, "attachments": {"count": max(attachment_count, len(paths)), "paths": list(paths)},
         }
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        payload = transcript_format.encode(data)
+        if len(payload) > transcript_format.INPUT_BYTES:
+            # Scrub the full text before making any cuts. The root writer still scrubs every record.
+            transcript_format.scrub_text(data)
+            payload = transcript_format.capped(data)
         reason = "helper_failed" if _append(payload, trace_id) else None
     except subprocess.TimeoutExpired:
         reason = "timeout"

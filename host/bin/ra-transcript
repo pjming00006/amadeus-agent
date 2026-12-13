@@ -75,17 +75,14 @@ def load_rootlib():
 load_rootlib()
 
 
-from ra_common import Failed, activity, files, owner_tz, transcript_scrub  # noqa: E402
+from ra_common import Failed, activity, files, owner_tz, transcript_format, transcript_scrub  # noqa: E402
 from ra_common.activity_event import TS, valid_trace_id  # noqa: E402
 from ra_common.trace import trace_write  # noqa: E402
 
 STORE = Path("/srv/agent/transcripts")
 KEEP_DAYS = 90
-RECORD_BYTES = 256 * 1024
-INPUT_BYTES = 2 * 1024 * 1024
-TRUNCATED = "\n[truncated]"
 IDENTIFIERS = ("platform", "chat_id", "conv_id", "agent", "profile_id", "trace_id")
-TEXT_FIELDS = ("user_text", "reply_text")
+TEXT_FIELDS = transcript_format.TEXT_FIELDS
 FIELDS = {*IDENTIFIERS, *TEXT_FIELDS, "v", "ts", "chat_kind", "kind", "outcome", "attachments"}
 KINDS = ("chat", "task", "followup", "mail", "jobfail", "decision")
 OUTCOMES = ("ok", "error", "refused", "aborted", "no_update", "delivery_failed")
@@ -117,22 +114,6 @@ def valid_record(record):
                     for p in attached["paths"]))
 
 
-def encoded(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-
-
-def truncate(text, budget):
-    """Largest prefix that fits the JSON string budget, followed by a marker."""
-    low, high = 0, len(text)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if len(encoded(text[:mid] + TRUNCATED)) - 2 <= budget:
-            low = mid
-        else:
-            high = mid - 1
-    return text[:low] + TRUNCATED
-
-
 def record_line(record):
     """Validate, scrub and cap the written line, including JSON overhead and the newline."""
     if not valid_record(record):
@@ -140,23 +121,10 @@ def record_line(record):
     out = record.copy()
     for key in IDENTIFIERS:
         out[key] = transcript_scrub.scrub(record[key], cards=False)
-    for key in TEXT_FIELDS:
-        out[key] = transcript_scrub.scrub(record[key])
+    transcript_format.scrub_text(out)
     out["attachments"] = dict(record["attachments"], paths=[transcript_scrub.scrub(p)
                                                             for p in record["attachments"]["paths"]])
-    line = encoded(out) + b"\n"
-    if len(line) <= RECORD_BYTES:
-        return line
-    lengths = {key: len(encoded(out[key])) - 2 for key in TEXT_FIELDS}
-    budget = RECORD_BYTES - len(line) + sum(lengths.values())
-    if budget < 2 * len(encoded(TRUNCATED)):
-        raise ValueError("Transcript metadata is too large.")
-    first, second = sorted(TEXT_FIELDS, key=lengths.__getitem__)
-    first_budget = min(lengths[first], budget // 2)
-    for key, share in ((first, first_budget), (second, budget - first_budget)):
-        if lengths[key] > share:
-            out[key] = truncate(out[key], share)
-    return encoded(out) + b"\n"
+    return transcript_format.capped(out) + b"\n"
 
 
 @contextmanager
@@ -222,7 +190,7 @@ def store(verb, stream, *, base, gid, now):
     today = now.date()
     line = None
     if verb == "append":
-        line = record_line(json.loads(files.read_limited(stream, INPUT_BYTES)))
+        line = record_line(json.loads(files.read_limited(stream, transcript_format.INPUT_BYTES)))
     with locked_store(base, gid) as directory:
         if line is not None:
             append_line(directory, today, line, gid)

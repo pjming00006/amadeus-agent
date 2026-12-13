@@ -20,7 +20,7 @@ import turn_replay
 from test_turn_channel import RoomChannel
 
 from chat import owner_notice, telegram_api, telegram_notices, transcript_record, turn_channel, turn_core
-from ra_common import files, transcript_scrub
+from ra_common import files, transcript_format, transcript_scrub
 
 TRACE_ID = "t_aabbccdd"
 NOW = datetime(2026, 12, 12, 18, 0, tzinfo=ZoneInfo("America/Los_Angeles"))
@@ -174,6 +174,50 @@ class WriterTest(unittest.TestCase):
                 expected = ("ok", prefix + "[redacted] done") if complete else ("delivery_failed", "")
                 self.assertEqual((stored["outcome"], stored["reply_text"]), expected)
 
+    def test_writer_preserves_fallback_markup_with_mixed_telegram_delivery(self):
+        client = telegram_api.Telegram("test")
+        channel = telegram_notices.TelegramNotices(client)
+        left, right = "ghp_ABC123", "ZXY987" * 5
+        prefix = "中" * (telegram_api.TG_LIMIT - len(left))
+        link = "[Bearer `opaque`](https://example.com)"
+        reply = prefix + left + right + " done\n\n" + link
+        responses = [{"ok": True, "result": {"message_id": 1}},
+                     {"ok": False, "description": "can't parse entities"},
+                     {"ok": True, "result": {"message_id": 2}}]
+        with mock.patch.object(client, "call", side_effect=responses) as send:
+            answer = channel.send_answer(owner_notice.Origin(42), reply)
+        self.assertEqual(answer.ids, [1, 2])
+        self.assertEqual(send.call_args_list[0].kwargs["parse_mode"], "HTML")
+        self.assertEqual(send.call_args_list[0].kwargs["text"], prefix + left)
+        self.assertEqual(send.call_args_list[1].kwargs["parse_mode"], "HTML")
+        self.assertNotIn("parse_mode", send.call_args_list[2].kwargs)
+        self.assertEqual(send.call_args_list[2].kwargs["text"], right + " done\n\n" + link)
+        self.run_store(record(reply_text=transcript_record.delivered_text(answer.parts, reply)))
+        stored = json.loads(self.day.read_text())
+        self.assertEqual(stored["reply_text"], prefix + "[redacted] done\n\n"
+                         "[Bearer `[redacted]`](https://example.com)")
+
+    def test_writer_rejoins_token_split_inside_a_fenced_block(self):
+        client = telegram_api.Telegram("test")
+        channel = telegram_notices.TelegramNotices(client)
+        left, right = "ghp_ABC123", "ZXY987" * 5
+        opening, closing = '<pre><code class="language-text">', "</code></pre>"
+        prefix = "中" * (telegram_api.TG_LIMIT - len(opening + left + closing))
+        reply = f"```text\n{prefix}{left}{right}\n```"
+        responses = [{"ok": True, "result": {"message_id": 1}},
+                     {"ok": False, "description": "can't parse entities"},
+                     {"ok": True, "result": {"message_id": 2}}]
+        with mock.patch.object(client, "call", side_effect=responses) as send:
+            answer = channel.send_answer(owner_notice.Origin(42), reply)
+        self.assertEqual(send.call_args_list[0].kwargs["text"], f"{opening}{prefix}{left}{closing}")
+        self.assertEqual(send.call_args_list[2].kwargs["text"], f"```text\n{right}\n```")
+        delivered = transcript_record.delivered_text(answer.parts, reply)
+        self.assertIn(left + right, delivered)
+        self.run_store(record(reply_text=delivered))
+        stored = json.loads(self.day.read_text())
+        self.assertIn(prefix + "[redacted]", stored["reply_text"])
+        self.assertNotIn(right, stored["reply_text"])
+
     def test_prune_boundary_and_once_per_day(self):
         self.run_store(record())
         dates = [NOW.date() - timedelta(days=i) for i in (90, 91, 92)]
@@ -196,14 +240,42 @@ class WriterTest(unittest.TestCase):
     def test_caps_written_bytes_after_scrubbing_and_rejects_oversized_input(self):
         secret = "ghp_" + "z" * 36
         self.run_store(record(user_text=(secret + "\n来") * 18000, reply_text="🍎" * 50000))
-        self.assertLessEqual(self.day.stat().st_size, self.tool.RECORD_BYTES)
+        self.assertLessEqual(self.day.stat().st_size, transcript_format.RECORD_BYTES)
         stored = json.loads(self.day.read_bytes())
         self.assertTrue(stored["user_text"].endswith("[truncated]"))
         self.assertTrue(stored["reply_text"].endswith("[truncated]"))
         self.assertNotIn(secret, stored["user_text"])
         with self.assertRaises(files.FileTooLarge):
-            self.run_store(record(user_text="a" * self.tool.INPUT_BYTES))
+            self.run_store(record(user_text="a" * transcript_format.INPUT_BYTES))
         self.assertEqual(len(self.day.read_bytes().splitlines()), 1)
+
+    def test_bridge_caps_oversized_turn_after_scrubbing_complete_text(self):
+        channel = telegram_notices.TelegramNotices(telegram_api.Telegram("test"))
+        # Put an AWS secret near the text budget and use a PEM block to exceed the pipe limit.
+        marker = "AWS_SECRET_ACCESS_KEY = "
+        prefix = "a" * (transcript_format.RECORD_BYTES // 2 - 300)
+        aws_key = "abcd" * 10
+        pem = "-----BEGIN PRIVATE KEY-----\n" + "s" * transcript_format.INPUT_BYTES + "\n-----END PRIVATE KEY-----"
+        user_text = f"{prefix}\n{marker}{aws_key}\n{pem}\n" + "中" * 50000
+        reply = "🍎" * 50000
+        self.assertGreater(len(transcript_format.encode(record(user_text=user_text, reply_text=reply))),
+                           transcript_format.INPUT_BYTES)
+
+        def append(payload, trace_id):
+            self.assertLess(len(payload), transcript_format.RECORD_BYTES)
+            self.assertEqual(trace_id, TRACE_ID)
+            self.tool.store("append", BytesIO(payload), base=self.base, gid=os.getegid(), now=NOW)
+            return 0
+
+        with mock.patch.object(transcript_record, "_append", side_effect=append):
+            transcript_record.record(channel, 42, "chat", {"trace_id": TRACE_ID}, user_text, reply_text=reply,
+                                     outcome="ok")
+        self.assertLessEqual(self.day.stat().st_size, transcript_format.RECORD_BYTES)
+        stored = json.loads(self.day.read_bytes())
+        self.assertEqual(stored["outcome"], "ok")
+        self.assertTrue(stored["user_text"].startswith(f"{prefix}\n{marker}[redacted]\n[redacted]\n"))
+        self.assertTrue(stored["user_text"].endswith("[truncated]"))
+        self.assertTrue(stored["reply_text"].endswith("[truncated]"))
 
     def test_rejects_bad_schema_and_symlink_day(self):
         for invalid in (record(v=True), record(kind="dev"), record(ts="bad"), record(ts=NOW.isoformat()),

@@ -96,16 +96,18 @@ class Telegram:
         that's gone (chat_gone) stops the send at once.
         sent: a list that gets each delivered part as {"id", "text", "html"} (html: sent with parse_mode HTML),
         so the bridge can append a line to its last part later (edit_text; the idle notice, lib/chat/chat_idle.py).
-        For multipart delivery, the first part also carries the continuous transcript text, or None if incomplete.
+        When transcript text differs from a single delivered part, the first part carries it.
+        It carries None if delivery is incomplete.
         -> the sent parts' message_ids
         (the bridge indexes them, lib/chat/conversations.py); [] when nothing got through."""
         text = text.strip() or "(empty reply)"
         title = not markdown if title is None else title
         if markdown:
-            parts = telegram_format.chunks(text, TG_LIMIT)
+            parts = telegram_format.message_chunks(text, TG_LIMIT)
         else:
             # Between blocks (a list's cards), then lines: a long /jobs list arrives as whole cards.
-            parts = [(None, p) for p in telegram_format.split_messages(text, TG_LIMIT)]
+            parts = [telegram_format.MessageChunk(None, p, "", "")
+                     for p in telegram_format.split_messages(text, TG_LIMIT)]
         ids = []
         first_sent = len(sent) if sent is not None else 0
 
@@ -128,7 +130,7 @@ class Telegram:
             return answer
 
         try:
-            expected = self._send_parts(parts, chat_id, reply_to, buttons, title, call)
+            expected, spans = self._send_parts(parts, chat_id, reply_to, buttons, title, call)
             complete = len(ids) == expected
         except Gone as e:
             complete = False
@@ -136,31 +138,34 @@ class Telegram:
         if sent is not None and ids:
             if not complete:
                 sent[first_sent]["transcript_text"] = None
-            elif len(ids) > 1:
-                # Undo transport-only cuts before the writer looks for credentials.
-                used_html = any(part["html"] for part in sent[first_sent:])
-                sent[first_sent]["transcript_text"] = telegram_format.to_html(text) if used_html else text
+            else:
+                continuous = "".join(spans).removeprefix("\n\n") if markdown else text
+                if len(ids) > 1 or continuous != sent[first_sent]["text"]:
+                    sent[first_sent]["transcript_text"] = continuous
         return ids
 
     def _send_parts(self, parts, chat_id, reply_to, buttons, title, call):
-        expected = 0
-        for n, (html, plain) in enumerate(parts):
+        expected, spans = 0, []
+        for n, part in enumerate(parts):
+            html, plain = part.html, part.plain
             first, last = n == 0, n == len(parts) - 1
             if html is not None:
                 answer = call(self._message(chat_id, html, reply_to if first else None,
                                             buttons if last else None), parse_mode="HTML")
                 if answer is None or answer.get("ok"):  # None: unreachable, plain text wouldn't get through either
                     expected += 1
+                    spans.append(part.transcript_html)
                     continue
                 log(f"telegram refused the HTML ({answer.get('description')}); sending that part as plain text")
             pieces = [plain[i:i + TG_LIMIT] for i in range(0, len(plain), TG_LIMIT)] or ["(empty reply)"]
             expected += len(pieces)
+            spans.append(part.transcript_plain)
             for k, piece in enumerate(pieces):
                 bold = title and html is None and first and k == 0 and telegram_format.title_entities(piece)
                 call(self._message(chat_id, piece, reply_to if first and k == 0 else None,
                                    buttons if last and k == len(pieces) - 1 else None),
                      **({"entities": bold} if bold else {}))
-        return expected
+        return expected, spans
 
     def edit(self, chat_id, message_id, text):
         """Replace a system message's text (first line bold, as send() makes it) and remove its buttons
