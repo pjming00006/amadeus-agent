@@ -10,6 +10,14 @@ Review for one owner on one host, with at most two concurrent turns plus one dev
 deploys when the host is idle and mainly uses Telegram. Grade against that workload and deployment
 practice.
 
+**One human, the owner.** The only people in any chat are the owner and the bot (owner decision
+2026-12-12). Do not raise findings about other humans: guests in group chats, a second allowlisted
+user, shared or multi-tenant use, or one user reading another's data. Data the owner's own agents,
+tasks and dev jobs can read is not a privacy finding. This does not relax: owner-only approvals,
+third-party content as untrusted data (web pages, mail, files, GitHub text, `ra-sandbox`), secrets,
+or existing guards that refuse non-owners (keep them; just don't ask for new ones). A brief that
+explicitly asks for multi-user handling overrides this.
+
 ## Severity by effect and trigger
 
 For each finding, name what goes wrong and what has to happen first. Normal use includes routine
