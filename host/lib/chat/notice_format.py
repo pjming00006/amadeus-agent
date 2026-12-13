@@ -25,6 +25,9 @@ BUTTON = {
     "approve": "Approve",
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
+    # The reply buttons' model menu (lib/chat/chat_handoff.py): a submenu opener and its way back, marked by
+    # arrows (docs/STYLE.md "Buttons").
+    "switch_model": "Switch model ▸", "back": "◂ Back",
     "ignore": "Ignore", "capabilities": "View Capabilities",
 }
 

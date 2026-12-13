@@ -19,7 +19,7 @@ import support
 from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import bridge_controls, chat_idle, settings_barrier  # noqa: E402
+from chat import bridge_controls, chat_handoff, chat_idle, settings_barrier, transcript_record  # noqa: E402
 from chat.chat_history import handoff_prompt  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
@@ -252,8 +252,9 @@ class SwitchTest(ConversationTestBase):
         self.assertIn("did not confirm a safe retry", self.tg.texts()[-1])
 
 
-# The stateless pair on every agent answer (lib/chat/bridge_buttons.py reply_buttons()) as Telegram draws it.
-PAIR = [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum")]
+# The stateless reply buttons on every agent answer (lib/chat/bridge_buttons.py reply_buttons()) as Telegram draws
+# them.
+REPLY_ROW = [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum"), ("Switch model ▸", "chat:model")]
 
 
 class FakeBridgeSQS:
@@ -609,8 +610,8 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.edits(), [{"chat_id": 1, "message_id": reply["ids"][-1], "html": True,
                                          "text": "claude: a long topic\n\n💤 Idle 35 min · context ~170k · "
                                                  "last reply $0.62",
-                                         "buttons": PAIR}])
-        self.assertEqual(reply["buttons"], PAIR, "the answer had the pair already; the edit keeps it")
+                                         "buttons": REPLY_ROW}])
+        self.assertEqual(reply["buttons"], REPLY_ROW, "the answer had the pair already; the edit keeps it")
         self.assertEqual(self.chat()["idle"], {"at": t0 + 35 * 60, "conv": self.chat()["conv_id"],
                                              "reply": self.chat()["last_reply"]})
         self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in self.traced()],
@@ -674,7 +675,7 @@ class BridgeControlsTest(ConversationTestBase):
         notice = self.tg.sent[-1]
         self.assertTrue(notice["text"].startswith(f"💤 Conversation idle\nIdle: {minutes} min"), notice["text"])
         self.assertTrue(notice["silent"])
-        self.assertEqual(notice["buttons"], PAIR)
+        self.assertEqual(notice["buttons"], REPLY_ROW)
         self.assertIsNone(cv.conv_of(self.chat(), notice["ids"][0]), "the notice isn't indexed")
         self.assertNotIn("msg", self.chat()["idle"], "nothing to remove later")
         self.assertEqual(self.traced()[-1]["reason"], reason)
@@ -689,14 +690,14 @@ class BridgeControlsTest(ConversationTestBase):
         self.assert_fallback(n, "edit_failed", 35)
         self.assertEqual(self.tg.sent[-1]["text"], "💤 Conversation idle\nIdle: 35 min\nContext: ~170k tokens\n"
                          "Last reply: $0.62\nThe next message re-reads all of it: reply to keep going, or start fresh.")
-        self.assertEqual(self.tg.sent[-1]["buttons"], PAIR)
+        self.assertEqual(self.tg.sent[-1]["buttons"], REPLY_ROW)
 
     def test_context_nudge_immediate_once_per_threshold_and_persisted(self):
         chat_idle.nudge_tokens = lambda cfg=None: 120_000
         self.idle_chat(tokens=120_000)
         conv = self.chat()["conv_id"]
         self.assertEqual(self.edits()[-1]["message_id"], self.last_reply_id())
-        self.assertEqual(self.edits()[-1]["buttons"], PAIR)
+        self.assertEqual(self.edits()[-1]["buttons"], REPLY_ROW)
         self.assertEqual(len(self.tg.sent), 1)
         self.assertEqual(tb.load_state()["1"]["context_nudge"], 120_000)
         self.assertEqual(self.chat()["context_nudge"], 120_000)
@@ -729,7 +730,7 @@ class BridgeControlsTest(ConversationTestBase):
         card = self.tg.sent[-1]
         self.assertTrue(card["silent"])
         self.assertTrue(card["text"].startswith("💬 Long conversation\n"))
-        self.assertEqual(card["buttons"], PAIR)
+        self.assertEqual(card["buttons"], REPLY_ROW)
 
     def test_context_nudge_tap_while_publishing_reply_holds_the_lane(self):
         chat_idle.nudge_tokens = lambda cfg=None: 120_000
@@ -747,7 +748,7 @@ class BridgeControlsTest(ConversationTestBase):
                     result = edit_text(*args, buttons=buttons, **kw)
                     self.assertTrue(publishing.committed)
                     self.assertIs(self.bridge.running["1"], publishing)
-                    self.assertEqual(buttons, PAIR)
+                    self.assertEqual(buttons, REPLY_ROW)
                     self.dispatch({"command": command}, (int(self.chat()["last_reply"]) + 1) * 1000)
                     if command == "new_summary":
                         self.assertEqual(self.chat()["conv_id"], old)
@@ -1048,6 +1049,215 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.chat()["conv_id"], conv)
         self.assertEqual(self.tg.texts()[-1], "❌ Nothing to summarize")
 
+    # --- Switch model ▸ (lib/chat/chat_handoff.py) ---
+
+    def transcripts(self):
+        """The protected transcript store as a plain directory: the bridge's records (transcript_record) land in it
+        and chat_handoff reads it. -> its day file (one day: the tests run within it)."""
+        store = pathlib.Path(self.tmp.name) / "transcripts"
+        store.mkdir()
+        day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
+
+        def append(payload, trace_id):
+            with day.open("ab") as f:
+                f.write(payload + b"\n")
+            return 0
+
+        self.enterContext(mock.patch.object(transcript_record, "_append", append))
+        self.enterContext(mock.patch.object(chat_handoff, "STORE", store))
+        return day
+
+    def handed_over(self, outcome="ok", reply="We were planning the trip.", why=None, during=None):
+        """run_pending with the new profile's turn answered: -> the (agent, session, prompt, account) it got."""
+        got = []
+
+        def agent(agent, session, prompt, *args, trace, account=None, **kwargs):
+            if not prompt.startswith("[Handoff from"):
+                return self.fake_agent(agent, session, prompt, *args, trace=trace, account=account, **kwargs)
+            got.append((agent, session, prompt, account))
+            if during:
+                during()
+            trace["outcome"], trace["reason"] = outcome, why
+            limit = {"resets": "9pm"} if outcome == "limited" else None
+            return "codex-new", reply, limit
+
+        with mock.patch.object(tb, "run_agent", side_effect=agent):
+            self.run_pending()
+        return got
+
+    def switch(self, at, profile="codex-main", label=None, **extra):
+        self.dispatch(dict({"command": "switch_model", "token": profile, "label": label or profile,
+                            "trace_id": "t_0123456789abcdef"}, **extra), at)
+
+    def test_switch_model_menu_and_back(self):
+        """Switch model ▸ redraws the tapped answer's buttons as one per profile /new PROFILE takes (the current one
+        marked), then Back; Back puts the reply buttons back. Neither changes the conversation."""
+        t = self.idle_chat()
+        conv, answer = self.chat()["conv_id"], self.last_reply_id()
+        self.dispatch({"command": "switch_menu", "message_id": answer}, (t + 1) * 1000)
+        chat_id, message_id, rows = self.tg.button_edits[-1]
+        self.assertEqual((chat_id, message_id), (1, answer))
+        _, registry = tb.chat_selection.catalog()
+        ids = [d.ref.id for d in registry.values() if d.agent in ("claude", "codex")]
+        self.assertEqual(rows[:-1], [[("▶ claude-main" if i == "claude-main" else i, f"chat:sw:{i}")]
+                                     for i in ids])
+        self.assertEqual(rows[-1], [("◂ Back", "chat:back")])
+        self.assertTrue(all(len(data.encode()) <= 64 for row in rows for _, data in row))
+        self.dispatch({"command": "switch_back", "message_id": answer}, (t + 2) * 1000)
+        self.assertEqual(self.tg.button_edits[-1], (1, answer, REPLY_ROW))
+        self.assertEqual((self.chat()["conv_id"], self.bridge.pending), (conv, {}))
+
+    def test_switch_model_menu_with_the_catalog_unreadable(self):
+        t = self.idle_chat()
+        sent = len(self.tg.sent)
+        with mock.patch.object(tb.chat_selection, "catalog", side_effect=tb.chat_selection.Failed("bad")):
+            self.dispatch({"command": "switch_menu", "message_id": self.last_reply_id()}, (t + 1) * 1000)
+        self.assertEqual(self.tg.texts()[sent:], ["⚠️ Profile catalog unavailable"])
+        self.assertEqual(self.tg.__dict__.get("button_edits", []), [])
+
+    def test_switch_model_hands_this_conversation_to_the_profile(self):
+        """The picked profile gets this conversation's ok turns from the store (owner messages and replies, oldest
+        first; not another conversation's, another chat's or a failed turn's) and the ask to summarize; its reply is
+        the new conversation's first answer, with the reply buttons. The old conversation is parked."""
+        day = self.transcripts()
+        t = self.idle_chat()
+        self.say("and the hotel?", sent=(t + 1) * 1000)
+        old, old_reply = self.chat()["conv_id"], self.last_reply_id()
+        with day.open("a") as f:
+            for chat_id, conv, outcome, user in (("2", old, "ok", "another chat"), ("1", "zzzz9999", "ok", "elsewhere"),
+                                                 ("1", old, "error", "failed turn"), ("1", old, "ok", None)):
+                f.write(json.dumps({"ts": "2099-01-01T00:00:00Z", "chat_id": chat_id, "conv_id": conv, "kind": "chat",
+                                    "outcome": outcome, "user_text": user, "reply_text": "x"}) + "\n")
+        self.switch((t + 2) * 1000)
+        [(agent, session, prompt, account)] = self.handed_over()
+        self.assertEqual((agent, session, account), ("codex", None, "main"))
+        self.assertEqual(prompt, "\n".join([
+            "[Handoff from claude-main] The owner switched this conversation to you from claude-main.",
+            "The history below has the owner's messages and the replies only, no tool output.",
+            "",
+            "=== Conversation so far (oldest first) ===",
+            "--- Owner:\na long topic", "--- claude-main:\nclaude: a long topic",
+            "--- Owner:\nand the hotel?", "--- claude-main:\nclaude: and the hotel?",
+            "=== End of conversation so far ===",
+            "",
+            "Summarize the conversation so far in a few lines, then wait for the owner's next message."]))
+        chat = self.chat()
+        self.assertNotEqual(chat["conv_id"], old)
+        self.assertEqual((chat["profile_id"], chat["session"]), ("codex-main", "codex-new"))
+        self.assertEqual(cv.conv_of(chat, old_reply), old, "a reply to the old answer goes back to it")
+        self.assertEqual(chat["convs"][old]["session"], "claude-1")
+        notice_, answer = self.tg.sent[-2:]
+        self.assertEqual(notice_["text"], "🔀 Switched profile\nProfile: codex-main\nFrom: claude-main\n"
+                                          "Carried: 2 turns\nReply to an old message to go back to it.")
+        self.assertIn("We were planning the trip.", answer["text"])
+        self.assertEqual(answer["buttons"], REPLY_ROW)
+        self.assertEqual(cv.conv_of(chat, self.last_reply_id()), chat["conv_id"])
+        record = json.loads(day.read_text().splitlines()[-1])
+        self.assertEqual((record["conv_id"], record["outcome"], record["user_text"], record["profile_id"]),
+                         (chat["conv_id"], "ok", "", "codex-main"))
+        self.assertIn("We were planning the trip.", record["reply_text"])
+        self.say("thanks", sent=(t + 3) * 1000)
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-new"), "the next message continues there")
+
+    def test_switch_model_cuts_the_oldest_turns_to_the_cap(self):
+        history = [("a" * 40, "b" * 40), ("c" * 40, "d" * 40), ("e" * 40, "f" * 40)]
+        self.assertEqual(chat_handoff.fit(history, 40), (history[1:], True))
+        self.assertEqual(chat_handoff.fit(history, 39), (history[2:], True))
+        self.assertEqual(chat_handoff.fit(history, 60), (history, False))
+        self.assertEqual(chat_handoff.fit([("x" * 10, "y" * 10)], 4), ([], True), "a turn is never split")
+        self.assertIn("and the oldest turns were cut to fit.", chat_handoff.prompt("claude", history[1:], True))
+        day = self.transcripts()
+        t = self.idle_chat()
+        self.say("second", sent=(t + 1) * 1000)
+        with mock.patch.object(chat_handoff, "CAP_TOKENS", 6):
+            self.switch((t + 2) * 1000)
+            [(_, _, prompt, _)] = self.handed_over()
+        self.assertNotIn("a long topic", prompt)
+        self.assertIn("--- Owner:\nsecond", prompt)
+        self.assertIn("Carried: 1 turn (oldest cut to fit)", self.tg.texts()[-2])
+        self.assertTrue(day.exists())
+
+    def test_switch_model_with_nothing_to_carry(self):
+        self.transcripts()
+        t = self.idle_chat()
+        self.new()
+        conv = self.chat()["conv_id"]
+        self.switch((t + 1) * 1000)
+        self.assertEqual(self.handed_over(), [])
+        self.assertEqual(self.chat()["conv_id"], conv)
+        self.assertEqual(self.tg.texts()[-1], "❌ Nothing to carry over\nProfile: codex-main\n"
+                                              "Use /new codex-main instead.")
+
+    def test_switch_model_failure_keeps_the_conversation(self):
+        """The new profile fails (limit, error, timeout, empty reply): the chat stays where it was, the notice says
+        Not switched with the profile and why, and nothing else is tried."""
+        for outcome, reply, why, line in (
+                ("limited", "limit", None, "usage limit reached (resets 9pm)"),
+                ("error", "Provider failed", None, "provider error"),
+                ("error", "codex took longer than 10 min", "timeout", "it took too long"),
+                ("ok", " ", None, "the reply came back empty")):
+            with self.subTest(line=line):
+                self.state.clear()
+                day = self.transcripts() if not hasattr(self, "_store") else self._store
+                self._store = day
+                t = self.idle_chat()
+                old = self.chat()["conv_id"]
+                self.switch((t + 1) * 1000)
+                with mock.patch.object(tb.tracing, "write_action") as actions:
+                    got = self.handed_over(outcome, reply, why)
+                self.assertEqual(len(got), 1, "one try, no chain")
+                self.assertEqual((self.chat()["conv_id"], self.chat()["profile_id"]), (old, "claude-main"))
+                self.assertEqual(self.tg.texts()[-1], "❌ Not switched\nProfile: codex-main\nReason: " + line +
+                                 "\nThe chat stays in the current conversation.")
+                actions.assert_any_call("bridge", "chat.handoff_switch", "refused" if outcome == "limited" else "error",
+                                        {"usage limit reached (resets 9pm)": "limited", "provider error":
+                                         "provider_error", "it took too long": "timeout"}.get(line, "empty_reply"),
+                                        "t_0123456789abcdef")
+                record = json.loads(day.read_text().splitlines()[-1])
+                self.assertEqual((record["conv_id"], record["outcome"], record["reply_text"]),
+                                 (old, "refused" if outcome == "limited" else "error", ""))
+
+    def test_switch_model_superseded_while_it_runs(self):
+        """The conversation changed while the new profile ran (here a /new): the switch is dropped, silently."""
+        self.transcripts()
+        t = self.idle_chat()
+        self.switch((t + 1) * 1000)
+        sent = len(self.tg.sent)
+        got = self.handed_over(during=lambda: self.new())
+        self.assertEqual(len(got), 1)
+        self.assertEqual(self.chat()["profile_id"], "claude-main", "the /new's conversation stays")
+        self.assertEqual(self.tg.texts()[sent:], [])
+
+    def test_switch_model_dropped_by_a_later_new(self):
+        """Waiting behind a running turn when a /new comes: dropped like any waiting message."""
+        self.transcripts()
+        t = self.idle_chat()
+        self.dispatch({"text": "keep going"}, (t + 1) * 1000)
+        item, running = self.bridge.next_message()
+        self.switch((t + 2) * 1000)
+        self.dispatch({"text": "/new"}, (t + 3) * 1000)
+        self.assertIn("Dropped 1 waiting message.", self.tg.texts()[-1])
+        self.bridge.finished(running, item["body"])
+        self.assertEqual(self.handed_over(), [])
+
+    def test_switch_model_owner_only_and_its_own_label(self):
+        self.transcripts()
+        t = self.idle_chat()
+        conv = self.chat()["conv_id"]
+        self.bridge.allowed = {USER, "43"}
+        self.switch((t + 1) * 1000, user_id="43")
+        self.assertEqual(self.handed_over(), [])
+        self.assertEqual(self.tg.texts()[-1], "❌ Not switched\nProfile: codex-main\n"
+                                              "Reason: only the owner can switch profiles\n"
+                                              "The chat stays in the current conversation.")
+        self.switch((t + 2) * 1000, label="claude-main")
+        self.assertEqual(self.handed_over(), [])
+        self.assertTrue(self.tg.texts()[-1].startswith("⚠️ Button out of date"), self.tg.texts()[-1])
+        self.switch((t + 3) * 1000, profile="nosuch", label="nosuch")
+        self.assertEqual(self.handed_over(), [])
+        self.assertIn("Reason: the profile is unavailable", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], conv)
+
     def test_double_tap(self):
         """Each tap acts on the chat as it is then: the second New + Summary finds the fresh empty conversation."""
         t = self.idle_chat()
@@ -1342,12 +1552,13 @@ class TelegramSendIdsTest(unittest.TestCase):
         tg.send(1, "**hi**", markdown=True, sent=parts)
         self.assertEqual(parts, [{"id": 101, "text": "<b>hi</b>", "html": True}])
         text = "<b>hi</b>\n\n💤 Idle 35 min"
-        self.assertTrue(tg.edit_text(1, 101, text, html=True, buttons=PAIR))
+        self.assertTrue(tg.edit_text(1, 101, text, html=True, buttons=REPLY_ROW))
         self.assertEqual(calls[-1], ("editMessageText", {
             "chat_id": 1, "message_id": 101, "text": text, "disable_web_page_preview": True,
             "parse_mode": "HTML", "reply_markup": {"inline_keyboard": [[
                 {"text": "New Conversation", "callback_data": "chat:new"},
-                {"text": "New + Summary", "callback_data": "chat:newsum"}]]}}))
+                {"text": "New + Summary", "callback_data": "chat:newsum"},
+            {"text": "Switch model ▸", "callback_data": "chat:model"}]]}}))
         self.assertTrue(tg.edit_buttons(1, 101))
         self.assertEqual(calls[-1], ("editMessageReplyMarkup", {"chat_id": 1, "message_id": 101,
                                                                 "reply_markup": {"inline_keyboard": []}}))
@@ -1450,6 +1661,55 @@ class LambdaButtonsTest(unittest.TestCase):
             self.tap(data, label="New Conversation")
             self.assertEqual(self.api[-1][1]["text"], "Not allowed.", data)
         self.assertEqual(self.queued, [])
+
+    def test_switch_model_menu_and_back_are_queued_with_the_answer(self):
+        """Switch model ▸ and the menu's ◂ Back (lib/chat/chat_handoff.py): the reply envelope plus the tapped
+        answer's message id, as the bridge redraws that answer's buttons; under their own label only."""
+        for data, command, action in (("chat:model", "switch_menu", "switch_model_menu"),
+                                      ("chat:back", "switch_back", "switch_model_back")):
+            with self.subTest(data=data):
+                self.queued.clear()
+                label = {"chat:model": "Switch model ▸", "chat:back": "◂ Back"}[data]
+                self.tap(data, text="Here's the plan:\n1. Book", label=label)
+                body, = self.queued
+                self.assertEqual(body, {"command": command, "chat_id": 1, "user_id": USER, "message_id": 7,
+                                        "trace_id": body["trace_id"], "platform": "telegram"})
+                tap = self.h.activity.RECORDED[-1]
+                self.assertEqual((tap["action"], tap["outcome"]), (action, "started"))
+                self.queued.clear()
+                for wrong in ("New Conversation", "Switch model", "Back", "Claude"):
+                    self.tap(data, label=wrong)
+                    self.assertEqual(self.api[-1][1]["text"], self.bt.NOT_OWN_CARD, (data, wrong))
+                self.tap(data, user="999", label=label)
+                self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+                self.assertEqual(self.queued, [])
+
+    def test_switch_model_profile_tap(self):
+        """A profile's button (chat:sw:<profile ID>): owner only; queued with the profile ID and the tapped label,
+        which the bridge checks against its menu; a label of the bridge's other buttons, or none, is refused."""
+        self.tap("chat:sw:codex-main", label="Codex · main")
+        body, = self.queued
+        self.assertEqual(body, {"command": "switch_model", "chat_id": 1, "user_id": USER, "token": "codex-main",
+                                "label": "Codex · main", "trace_id": body["trace_id"], "platform": "telegram"})
+        self.assertEqual(self.api[-1], ("answerCallbackQuery",
+                                        {"callback_query_id": "cb", "text": "🔀 Switching to Codex · main…"}))
+        tap = self.h.activity.RECORDED[-1]
+        self.assertEqual((tap["action"], tap["outcome"], tap["details"]["profile_id"]),
+                         ("switch_model", "started", "codex-main"))
+        self.tap("chat:sw:claude-main", label="▶ Claude · main")
+        self.assertEqual(self.queued[-1]["label"], "▶ Claude · main")
+        self.assertEqual(self.api[-1][1]["text"], "🔀 Switching to Claude · main…")
+        self.queued.clear()
+        for label in ("New Conversation", "◂ Back", "Switch model ▸", " "):
+            self.tap("chat:sw:codex-main", label=label)
+            self.assertEqual(self.api[-1][1]["text"], self.bt.NOT_OWN_CARD, label)
+        self.tap("chat:sw:codex-main", user="999", label="Codex · main")
+        self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        for data in ("chat:sw:", "chat:sw:Codex", "chat:sw:../x", "chat:sw:" + "a" * 33):
+            self.tap(data, label="Codex · main")
+            self.assertEqual(self.api[-1][1]["text"], "Not allowed.", data)
+        self.assertEqual(self.queued, [])
+        self.assertLessEqual(len(("chat:sw:" + "a" * 32).encode()), 64, "Telegram's callback data limit")
 
     def test_old_idle_buttons_are_out_of_date(self):
         """The idle notice's token buttons from before every answer had the pair: refused, nothing queued."""
