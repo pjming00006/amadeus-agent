@@ -200,7 +200,7 @@ def run_agent_tasks(argv, env):
 
     cfg = {"telegram_user_ids": [OWNER], "function_name": "bot"}
     with lambda_world() as bot, host_world(env), \
-            mock.patch.object(agent_tasks.host_config, "chat_config", lambda *a: cfg), \
+            mock.patch.object(agent_tasks.host_config, "chat_config", lambda *a, **k: cfg), \
             mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
             mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
             mock.patch.object(agent_tasks.turn_record, "current", lambda *a: None), \

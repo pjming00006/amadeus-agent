@@ -83,6 +83,11 @@ class SwitchPolicyTest(unittest.TestCase):
                     read(*args)
             client.assert_not_called()
             root_aws.assert_not_called()
+        # The check is per platform: Telegram off doesn't stop another platform's clients.
+        for platform in ("slack", "fakechat"):
+            instance_switches.require_channel(platform)
+        with self.assertRaisesRegex(instance_switches.SwitchError, "^Telegram is disabled on this install$"):
+            instance_switches.require_channel("telegram")
 
     def test_memory_policy_controls_full_and_lean_prompts(self):
         for enabled, backup in ((True, True), (True, False), (False, False)):

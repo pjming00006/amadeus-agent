@@ -813,9 +813,11 @@ def occurrence_time(s, now=None):
 
 
 def todo_body(s, t, trace_id, when=None):
-    """The chat queue body for a to-do firing: no prompt to run, only the card's facts (host lib/chat/todos.py)."""
+    """The chat queue body for a to-do firing: no prompt to run, only the card's facts (host lib/chat/todos.py).
+    platform: the stored destination's, so a host never shows the card on another platform."""
     when = when or occurrence_time(s)
-    return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "user_id": t.get("user_id"),
+    return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "platform": chats.from_stored(t).platform,
+            "user_id": t.get("user_id"),
             "trace_id": trace_id,
             "todo": {"id": t["id"], "text": t.get("prompt") or "", "summary": t.get("summary") or "",
                      **({"chat_title": t["chat_title"]} if t.get("chat_title") else {}),
