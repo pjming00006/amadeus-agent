@@ -360,8 +360,9 @@ def handle(channel, allowed, state, msg, turn=None):
         saved_files = r.get("saved_files") or ()
         if saved_files:
             msg = dict(msg, reply_to=r.get("reply_to"))
+        attachments = r.get("attachment_count") or len(saved_files or r.get("saved_paths") or images)
         return chat_turn(channel, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
-                         r.get("need"), attachments=len(saved_files or r.get("saved_paths") or images),
+                         r.get("need"), attachments=attachments,
                          message=r.get("message"), saved_files=saved_files, saved_paths=r.get("saved_paths") or (),
                          route_state=route_state, trace_id=trace_id, agents=agents)
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
@@ -398,12 +399,12 @@ def handle(channel, allowed, state, msg, turn=None):
     else:
         text, brief = chat_quotes.prompt_and_brief(message, msg.get("reply_to"), agents)
     back = sw and keep_for_stay(tb, channel, state, key, msg, turn, sw, text, brief, images, None, message,
-                               preserve_route=preserve_route, saved_files=saved_files)
+                               preserve_route=preserve_route, saved_files=saved_files, attachment_count=len(files))
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
     return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
-                     len(saved_files), message=message,
+                     len(files), message=message,
                      saved_files=saved_files,
                      route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
 
@@ -550,6 +551,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 chat["stalled"]["route"] = {}
             if paths:
                 chat["stalled"]["attachment_paths"] = list(paths)
+                chat["stalled"]["attachment_count"] = attachments
                 chat["stalled"]["caption"] = user_text
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale

@@ -349,7 +349,7 @@ def untrusted(text):
                      for line in str(text).splitlines()) or "-"
 
 
-def prompt(job, resumed=False, tag=None, *, include_log=True):
+def prompt(job, resumed=False, tag=None, *, include_diagnostics=True):
     """The agent's prompt (lib/prompts/job-failure.md filled in from the job record). Title, error, task and log tail go
     into an untrusted-data block with a fresh random tag (like ra-calendar's): they hold the dev and review
     agents' output, which can quote PR comments or CI output."""
@@ -360,9 +360,9 @@ def prompt(job, resumed=False, tag=None, *, include_log=True):
               "LINK": job.get("pr_url") or job.get("compare_url") or "-",
               "PROFILE": dev_job_cards.profile_label(job),
               "CREATED": job.get("created") or "-", "FINISHED": job.get("finished") or "-",
-              "ERROR": untrusted(str(job.get("error") or "-")[:ERROR_CHARS]),
+              "ERROR": untrusted(str(job.get("error") or "-")[:ERROR_CHARS]) if include_diagnostics else "[omitted]",
               "TASK": untrusted(str(job.get("task") or "")[:TASK_CHARS]),
-              "LOG": untrusted(tail(job)) if include_log else "[omitted]",
+              "LOG": untrusted(tail(job)) if include_diagnostics else "[omitted]",
               "TAG": tag}
     # One pass over the template: a value with "{TAG}" (or any placeholder) in it stays as it is.
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), PROMPT.read_text())
@@ -561,7 +561,7 @@ def resume(tb, notices, msg, job, origin, label, trace, state, lock, run):
                                              trace=trace, task_kind=KIND, conv_id=cid, model=model, **options)
 
     def record(outcome=None, sent=None, conv_id=cid):
-        unattended_turn.record_result(notices, chat_id, KIND, trace, prompt(job, resumed=True, include_log=False),
+        unattended_turn.record_result(notices, chat_id, KIND, trace, prompt(job, resumed=True, include_diagnostics=False),
                                       agent=agent, profile_id=profile_id, conv_id=conv_id,
                                       sent=sent, reply=reply, outcome=outcome)
 
@@ -614,12 +614,13 @@ def run(tb, notices, agents, msg, state=None, lock=None, *, allowed=()):
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         result = r.not_run(notices, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
-        unattended_turn.record_result(notices, chat_id, KIND, trace, prompt(job, include_log=False), outcome="error")
+        unattended_turn.record_result(notices, chat_id, KIND, trace, prompt(job, include_diagnostics=False), outcome="error")
         return result
     log(f"investigating failed job {job_id} on {candidates[0].label()} "
         "in a fresh conversation")
     unattended_turn.run(tb, notices, agents, msg, r, label, prompt(job), trace, t, KIND,
-                        state, lock, buttons=r.buttons, candidates=candidates, transcript_prompt=prompt(job, include_log=False))
+                        state, lock, buttons=r.buttons, candidates=candidates,
+                        transcript_prompt=prompt(job, include_diagnostics=False))
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------

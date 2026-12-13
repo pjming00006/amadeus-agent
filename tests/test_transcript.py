@@ -19,7 +19,7 @@ import support
 import turn_replay
 from test_turn_channel import RoomChannel
 
-from chat import owner_notice, transcript_record, turn_channel, turn_core
+from chat import owner_notice, telegram_api, telegram_notices, transcript_record, turn_channel, turn_core
 from ra_common import files, transcript_scrub
 
 TRACE_ID = "t_aabbccdd"
@@ -50,6 +50,11 @@ class ScrubTest(unittest.TestCase):
             "xoxb-12345-67890-AbcdefGhiJKL",
             "123456789:" + "aB-_" * 8 + "xyz",
             "Authorization: Bearer abc.def_123~456==",
+            "Authorization: Bearer short",
+            "Bearer abc.def_123~456==",
+            "Bearer `abc.def_123~456==`",
+            "Bearer `short`",
+            "AWS_SECRET_ACCESS_KEY = `" + "abcD" * 10 + "`",
             "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n-----END OPENSSH PRIVATE KEY-----",
             "-----BEGIN PRIVATE KEY-----\nclipped payload",
             "4111 1111 1111 1111",
@@ -72,6 +77,8 @@ class ScrubTest(unittest.TestCase):
             "Tracking code 99-4111-1111-1111-1111-99 arrived.",
             "Order #4111 1111 1111 1112 arrived.",
             "The 2026-12-12 report tracks 18 items.",
+            "The bearer of this ticket can enter.",
+            "Bearer instruments remain transferable.",
         ):
             with self.subTest(message=message):
                 self.assertEqual(transcript_scrub.scrub(message), message)
@@ -121,6 +128,22 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(stored["chat_id"], "-1001234567896")
         self.assertEqual(stored["user_text"], "My card is [redacted] 12/28")
         self.assertEqual(stored["reply_text"], "I received [redacted] 12/28")
+
+    def test_writer_scrubs_credentials_in_a_delivered_telegram_reply(self):
+        client = telegram_api.Telegram("test")
+        channel = telegram_notices.TelegramNotices(client)
+        token, aws_key = "abc.def_123", "abcD" * 10
+        reply = f"Bearer `{token}`\n\n`AWS_SECRET_ACCESS_KEY` = `{aws_key}`"
+        with mock.patch.object(client, "call", return_value={"ok": True, "result": {"message_id": 1}}) as send:
+            answer = channel.send_answer(owner_notice.Origin(42), reply)
+        self.assertEqual(answer.ids, [1])
+        self.assertEqual(send.call_args.kwargs["parse_mode"], "HTML")
+        delivered = transcript_record.delivered_text(answer.parts, reply)
+        for secret in (token, aws_key):
+            self.assertIn(f"<code>{secret}</code>", delivered)
+        self.run_store(record(reply_text=delivered))
+        stored = json.loads(self.day.read_text())["reply_text"]
+        self.assertEqual(stored, delivered.replace(token, "[redacted]").replace(aws_key, "[redacted]"))
 
     def test_prune_boundary_and_once_per_day(self):
         self.run_store(record())
@@ -290,6 +313,15 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(value["attachments"], {"count": 2, "paths": []})
         trace.assert_any_call("bridge", "bridge.transcript", "ok", None, TRACE_ID)
 
+    def test_chat_records_incoming_count_when_only_one_attachment_saves(self):
+        self.run_turn("Check these photos", files=[{"kind": "photo", "file_id": "attachment"},
+                                                   {"kind": "photo", "file_id": "missing"}])
+        (value, _), = self.records
+        self.assertEqual(value["outcome"], "ok")
+        self.assertEqual(value["attachments"]["count"], 2)
+        (path,) = value["attachments"]["paths"]
+        self.assertEqual(Path(path).read_bytes(), b"file contents")
+
     def test_unattended_followup_records_delivered_destination_and_parked_conversation(self):
         # The fake records the exact body it sent and simulates delivery to a migrated room.
         send = self.channel.send_text
@@ -330,6 +362,19 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(value["profile_id"], "codex-main")
         self.assertEqual(value["user_text"], "Question for the bridge")
         self.assertEqual(value["reply_text"], deliveries[-1]["text"])
+
+    def test_automatic_fallback_keeps_incoming_count_and_saved_paths(self):
+        unavailable = (None, "Unavailable", {"unavailable": "offline", "safe_retry": "provider_preflight"})
+        with mock.patch.object(turn_core, "_run_agent",
+                               side_effect=[(unavailable, "error", "unavailable", ""), self.provider_result]) as run:
+            self.run_turn("Check these photos", files=[{"kind": "photo", "file_id": "attachment"},
+                                                       {"kind": "photo", "file_id": "missing"}])
+        self.assertEqual(run.call_count, 2)
+        (value, _), = self.records
+        self.assertEqual(value["agent"], "codex")
+        self.assertEqual(value["attachments"]["count"], 2)
+        (path,) = value["attachments"]["paths"]
+        self.assertEqual(Path(path).read_bytes(), b"file contents")
 
     def test_undelivered_reply_is_empty(self):
         with mock.patch.object(self.channel, "send_answer", return_value=turn_channel.Answer()):
