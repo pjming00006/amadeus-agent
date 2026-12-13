@@ -632,9 +632,10 @@ class RelayTest(unittest.TestCase):
         with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, *args, **kwargs: agent == "deepseek"):
             email_relay.run_routes_status(notice_sender(tg), {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         lines = tg.texts()[-1].splitlines()
-        self.assertEqual(lines[:5], ["🧭 Job routing",
+        self.assertEqual(lines[:6], ["🧭 Job routing",
                                      "Fresh email turns: deepseek-flash · Sandbox: workspace-write · Fallback: down · ready",
                                      "Scheduled tasks: claude-main · Fallback: down · ⚠️ claude-main isn't logged in or ready", "Follow-ups: claude-main · Fallback: down · ⚠️ claude-main isn't logged in or ready",
+                                     "Check-ins: claude-main · Fallback: down · ⚠️ claude-main isn't logged in or ready",
                                      "New dev jobs: codex-alt · Sandbox: workspace-write · Fallback: down · "
                                      "⚠️ codex isn't available on this host"])
         pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")

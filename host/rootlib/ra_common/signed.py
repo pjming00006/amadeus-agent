@@ -6,7 +6,7 @@ itself. So `sudo ra-turn sign` (root) looks up the caller's turn with ra_common.
 what that turn may ask for, with the shared approval key (approval.key: root here, Lambda-only in SSM; the agent
 can't read either), each in its own signing domain:
 
-  task  agent-tasks create / followup / move -> the Lambda (wake-bot src/tasks.py verify_signed()) acts only on
+  task  agent-tasks create / followup / checkin / move -> the Lambda (wake-bot src/tasks.py verify_signed()) acts only on
         a valid signature. Refused in a read-only turn (jobfail); followup and move are refused in a follow-up's
         run (no chains). The signed request carries origin_kind (the recorded kind, or null), exp and a nonce,
         so the Lambda takes the origin from root, not from the client.
@@ -44,7 +44,7 @@ GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
 TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
 JOB_MAX_AGE = 14 * 86400  # legacy v1 stamps only
-SIGNED_ACTIONS = ("create", "followup", "move", "edit")
+SIGNED_ACTIONS = ("create", "followup", "checkin", "move", "edit")
 NO_CHAIN_ACTIONS = ("followup", "move", "edit")
 MAX_REQUEST = 256 * 1024
 GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})").fullmatch
@@ -96,6 +96,8 @@ def refuse_for(kind, action, what):
         raise Refused(f"{turn.WHY[kind]}: {what} is not allowed here. Suggest it to the owner instead")
     if kind == "peer_mail" and action in (*NO_CHAIN_ACTIONS, "job"):
         raise Refused("correspondent mail can only propose a new task for the owner to confirm")
+    if kind in ("followup", "peer_mail") and action == "checkin":
+        raise Refused("this turn can't set a check-in. Suggest it to the owner instead")
     if kind == "followup" and action in NO_CHAIN_ACTIONS:
         raise Refused(NO_CHAIN)
 

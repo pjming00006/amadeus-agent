@@ -391,7 +391,7 @@ def saved_profile_references(id_):
         raise Refused("Invalid profile ID.")
     answer = invoke_bot({"task_request": {"action": "profile_references", "profile_id": id_}})
     task_ids = answer.get("tasks")
-    if not isinstance(task_ids, list) or any(not isinstance(t, str) or not re.fullmatch(r"[tf][0-9a-f]{4}", t)
+    if not isinstance(task_ids, list) or any(not isinstance(t, str) or not re.fullmatch(r"[tfc][0-9a-f]{4}", t)
                                              for t in task_ids):
         raise Failed("Could not verify saved task references.")
     user = pwd.getpwnam("agent")

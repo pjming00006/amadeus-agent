@@ -61,6 +61,8 @@ def scheduled_refusal(trace, reason, **meta):
 def record_result(notices, chat_id, kind, trace, prompt, *, agent=None, profile_id=None, conv_id=None,
                   sent=None, reply="", outcome=None):
     """Keep the delivered text and destination, or the terminal outcome when there was no reply."""
+    if kind == "checkin":
+        return
     delivered = bool(sent and sent.ids)
     transcript_record.record(
         notices, (sent.chat_id or chat_id) if delivered else chat_id, kind, trace, prompt,
@@ -87,7 +89,7 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
         record("error")
         raise
     if result is None:
-        if task_kind == "task":
+        if task_kind in ("task", "checkin"):
             scheduled_refusal(trace, "no_eligible_candidate")
         run.fallback_note = ("Fallback is disabled." if candidates[0].mode == "none" else "Global chain exhausted.")
         notice_result = run.not_run(notices, chat_id, label, run.fallback_note, *reasons, trace=trace)
@@ -105,7 +107,11 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
         return notice_result
     where = f"Profile: {selected.label()}" if trace.get("outcome") == "error" else f"Ran on {selected.label()}."
     note = "\n".join((where, *reasons))
-    if tb.no_update(reply):
+    if task_kind == "checkin" and trace.get("outcome") == "ok" and (not (reply or "").strip() or tb.no_update(reply)):
+        reply = f"How did it go? ({md_escape(task['summary'])})"
+        tracing.write_action("bridge", "bridge.checkin_question", "ok", "default_question", trace["trace_id"],
+                             task_id=trace["task_id"])
+    elif tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         record(trace["outcome"] if trace.get("outcome") in ("error", "refused") else "no_update")
         return
@@ -116,10 +122,15 @@ def run(tb, notices, agents, msg, run, label, prompt, trace, task, task_kind, st
     what = getattr(run, "what", (task_kind or "mail", task.get("id")))
     sent, conv_id = None, None
     try:
-        sent = send(tb, notices, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
-                    what, check_migration=getattr(run, "check_migration", None), fallback=fallback,
-                    profile=selected.label() if note else None,
-                    group_title=task.get("chat_title") or getattr(run, "group_title", None), trace_id=trace.get("trace_id"))
+        delivery = dict(fallback=fallback, group_title=task.get("chat_title") or getattr(run, "group_title", None),
+                        trace_id=trace.get("trace_id"), check_migration=getattr(run, "check_migration", None))
+        if task_kind == "checkin" and trace.get("outcome") == "ok":
+            display = reply if selected.candidate.id == chat_selection.legacy_id(tb.default_agent()) else tb.labeled(
+                selected.label(), reply)
+            sent = chat_delivery.send(notices, reply_chat, display, msg.get("user_id"), what, markdown=True, **delivery)
+        else:
+            sent = send(tb, notices, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
+                        what, profile=selected.label() if note else None, **delivery)
         if sent.reason and hasattr(run, "chat_gone"):
             run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
         run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
@@ -146,9 +157,10 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
     last_rejection = None
 
     def check_cancellation():
-        return tb.chat_decisions.task_cancelled(task_kind, run.task_id, run.queued or run.started)
+        source = "task" if task_kind == "checkin" else task_kind
+        return tb.chat_decisions.task_cancelled(source, run.task_id, run.queued or run.started)
 
-    replay_check = check_cancellation if task_kind in ("task", "followup") else None
+    replay_check = check_cancellation if task_kind in ("task", "followup", "checkin") else None
 
     def check(sel):
         why = job_routes.problem(sel, agents)
@@ -187,7 +199,7 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
             return route_dispatch.Attempt(value, "aborted", "cancelled", stop=True)
         if guarded:
             run.use_fallback(sel.agent, account, trace).update(attempt)
-        if (step.reasons or guarded) and task_kind in ("task", "followup"):
+        if (step.reasons or guarded) and replay_check:
             run.fallback_profile = sel.label()
         if safe and cancelled is False:
             if replay_check:
@@ -217,9 +229,9 @@ def task_pin(task):
 
 
 def run_task(tb, notices, agents, msg, task, state=None, lock=None, queued=None):
-    """Resolve a scheduled task or follow-up and park the conversation that answered it."""
+    """Resolve scheduled work and park the conversation that answered it."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
-    kind = "followup" if task.get("kind") == "followup" else "task"
+    kind = task.get("kind") if task.get("kind") in ("followup", "checkin") else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
     trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(), "entry": "scheduled",
              "task_id": str(task.get("id") or ""), "attachments": 0,

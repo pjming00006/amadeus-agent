@@ -9,10 +9,11 @@ from ra_common import Failed, destinations
 
 ROUTES_DIR = "/srv/agent/routing"
 ROUTES_FILE = os.path.join(ROUTES_DIR, "routes.json")
-KINDS = ("email", "task", "followup", "dev", "decision")
+KINDS = ("email", "task", "followup", "checkin", "dev", "decision")
 RULE_KINDS = (*KINDS, destinations.CHAT)
 LABELS = {"email": "Fresh email turns", "task": "Scheduled tasks", "followup": "Follow-ups",
-          "dev": "New dev jobs", "decision": "Dev job decisions", "chain": "Global chain", "chat": "Telegram chats"}
+          "checkin": "Check-ins", "dev": "New dev jobs", "decision": "Dev job decisions",
+          "chain": "Global chain", "chat": "Telegram chats"}
 ACCOUNTS = ("main", "alt")  # lib/accounts.py ACCOUNTS
 DEFAULT_ACCOUNT = "main"
 AGENT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
