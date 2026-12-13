@@ -597,7 +597,8 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.assertIn("Profile: claude-main", line)
         self.assertIn("/new local switches back.", line)
         self.assertTrue(answer.startswith("[claude-main] claude says: "), answer)  # the default agent: no label
-        self.assertIsNone(self.tg.last()[1], "no buttons")
+        self.assertEqual(self.tg.last()[1], [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum")],
+                         "no fallback offer: only the pair every answer has")
         chat = self.state["1"]
         self.assertEqual((chat["profile_id"], chat["session"]), ("claude-main", "claude-s"))
         self.assertNotIn("stalled", chat)

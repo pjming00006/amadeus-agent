@@ -189,7 +189,8 @@ chat is named by platform and id (`turn_core.chat_line`), never looked up on Tel
   notices, fallback offers and file errors are sent this way.
 - **`send_answer`.** Sends the agent's Markdown in as many messages as the platform needs. It returns
   the message ids and the parts as the chat shows them. The bridge saves the ids, so a reply to an old
-  message resumes its conversation. The idle notice edits the last part.
+  message resumes its conversation. `buttons` (neutral `CommandButton`s, or None) go on the last part only. The
+  idle notice edits the last part.
 - **`download` and `download_limit`.** Fetches an incoming file by the platform's own file id. Where files are
   saved, safe names, the prompt and the provider's features are shared rules in `chat_files.py`.
 - **`platform` and `label`.** The platform of the turn's `Destination`, and its name in messages to the owner.
@@ -258,24 +259,42 @@ cards, and `/deploy` buttons. Command replies and plain notices (such as "Host i
   style for the first line, and a plain send. It would split a long answer at the platform's
   own limit, counted the platform's way, and deliver the parts in order.
 
-The host bridge still draws its own buttons (peer mail, PR sync, idle and conversation cards,
-job release). Only their wake-bot label checks use the adapter's `tapped_labels`.
+The host bridge still draws its own buttons (peer mail, PR sync, the answers' New Conversation / New + Summary,
+conversation cards, job release). Only their wake-bot label checks use the adapter's `tapped_labels`.
 The host model in `chat/owner_notice.py` is not in the Lambda bundle, so the wake bot has its own
 card model with the same meaning.
 
 ### Where host button taps enter
 
 Taps on those host buttons reach the host as a queue body `{"command": <action>, "chat_id", "user_id", "token",
-"trace_id"}` (the Lambda's `bridge_taps.py`). The queue loop (`chat_bridge.py`) hands each one to
+"trace_id"}` (the Lambda's `bridge_taps.py`; New Conversation and New + Summary carry no token). The queue loop (`chat_bridge.py`) hands each one to
 `host/lib/chat/bridge_buttons.py`, the one platform-neutral entry:
 
 - `handle(bridge, body, mid, receipt, sent)` returns False for a body that isn't a host button tap. Otherwise it runs
   the settings barrier where the action takes it, then `tap()`.
 - `tap()` deletes the queue message, refuses a user not allowed (and `decide_job` from anyone but the owner) with a
   `bridge.<action>` refused `not_allowed` trace, then runs the action.
-- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, idle_new) or
-  `queue_setting_turn` (idle_summary, fallback), runs on a thread, answers through `answer()`, is owner-only, and
-  whether the queue message goes first or after the command ran (`decide_job`).
+- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new),
+  `queue_setting_turn` (fallback: under the settings deadline) or `queue_lane_turn` (new_summary: the chat's turn
+  lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
+  whether the queue message goes first or after the command ran (`decide_job`). A command with no entry, and the
+  idle notice's old `idle_new` / `idle_summary` bodies still queued from before a deploy, are refused as out of
+  date (`tap_idle_new`), changing nothing. An entry with `reply` (its button
+  name) is a button on every agent answer: `reply_buttons()` gives them, in table order, as neutral
+  `owner_notice.CommandButton` (command, label) pairs with no token, so a third one is one more entry.
+
+**Buttons on every answer.** The last part of each agent answer of a chat turn (not notices, cards, errors, task
+or follow-up deliveries) carries New Conversation (`new`) and New + Summary (`new_summary`): `turn_core.answer_buttons`
+hands them to the channel's `send_answer(buttons=...)`, on the main channel only (another channel's turns can't
+take host button taps). They hold no state: `new` is exactly `/new` on the chat as it is when the tap is handled,
+`new_summary` runs one summary turn in the chat's lane after any running turn, with no settings deadline, on the
+conversation current when the worker takes it, also when the tap arrives after a newer `/new` ("Nothing to
+summarize" with no session). The idle and size notices add only their info line to that answer (the saved `reply_msg` says whether
+that answer carries the pair; the edit sends it again only then, so an error reply gets the line and no buttons); the silent
+idle card, their fallback, carries the same pair. Each platform draws them its own way: Telegram's callback
+data (`chat:new`, `chat:newsum`) lives in `telegram_notices.CALLBACK_DATA` on the host and in `bridge_taps.py`
+(`REPLY_VERBS`, `reply_data()`) in the Lambda, which checks the label, the allowlist and that it's in a chat. The
+idle notice's older token buttons (`chat:idlenew`, `chat:idlesummary`) are refused as out of date.
 
 Another platform (Slack socket-mode taps, later) checks the tap on its side and hands the same body to `handle()`
 with no receipt. Group-card taps (`group_card_event`) don't go through it.
@@ -385,8 +404,10 @@ owner's tap, the task firing, the unattended turn and its result in the chat. A 
 2. **Chats (Lambda).** A `chats.ADAPTERS` entry: parse an id, private or group, title, the owner's private chats,
    whether the owner is in a chat, its state (`fakechat.Chats`).
 3. **Cards (Lambda).** A `cards.ADAPTERS` entry: send a card with its actions and return `Sent` with the message id,
-   answer a command, and answer a tap (toast, ack, finish, clear) (`fakechat.Cards`). The other port calls (route,
-   edit, the bridge's own buttons) are for approvals and host buttons.
+   answer a command, answer a tap (toast, ack, finish, clear) and build a tap's chat-queue body naming the platform
+   (`bridge_body`) (`fakechat.Cards`). The other port calls (route, edit, the bridge's own buttons) are for
+   approvals and host buttons. A host answer's buttons arrive as neutral (command, label) pairs; their tap becomes
+   the `cards.Tap` whose data the Lambda takes for that command (`bridge_taps.reply_data`; `fakechat.World.tap`).
 4. **Turn channel (host).** A `turn_channel.TurnChannel` for the bridge: send texts and answers, send and edit
    cards (returning `owner_notice.CardResult` with a `MessageRef` scoped to the platform), edit, typing, message
    references, downloads (`fakechat.Channel`). The bridge also reads `channel.groups` (Telegram's group and
@@ -462,8 +483,8 @@ Slack surface off. Slack v1 covers enrolled owner mentions in allowlisted intern
   Omit typing pulses, silent idle edits and context nudges. Telegram uses HTML, link preview
   controls, callback answers and quiet cards (`telegram_api.py`, `telegram_format.py`, `chat_idle.py`).
 - **Degrade** → Thread roots provide reply continuity. Leave Telegram's selected quotes,
-  reply-to-switch and Stay undo, `/here`, `/where`, `/chats`, and idle New Conversation
-  and Summarize actions for later (`chat_quotes.py`, `chat_selection.py`,
+  reply-to-switch and Stay undo, `/here`, `/where`, `/chats`, and the answers' New Conversation
+  and New + Summary buttons for later (`chat_quotes.py`, `chat_selection.py`,
   `conversations.py`, `bridge_controls.py`, `chat_idle.py`).
 - **Later** → Owner DMs, help, reset, model selection and provider fallback
   (`turn_core.py`, `bridge_controls.py`, `capability_card.py`, `chat_turn.py`).

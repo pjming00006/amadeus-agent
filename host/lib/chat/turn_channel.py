@@ -33,8 +33,10 @@ class TurnChannel(NoticeChannel, Protocol):
     label: str  # the platform's name in messages to the owner
     download_limit: int  # bytes of the largest file download() can fetch
 
-    def send_answer(self, destination: DirectTarget, text: str, *, reply_to=None) -> Answer:
-        """Send the agent's Markdown in as many messages as it needs, the first one replying to reply_to."""
+    def send_answer(self, destination: DirectTarget, text: str, *, reply_to=None, buttons=None) -> Answer:
+        """Send the agent's Markdown in as many messages as it needs, the first one replying to reply_to. buttons
+        (owner_notice.CommandButtons, lib/chat/bridge_buttons.py reply_buttons()) go on the last part only; a tap
+        on one comes back to the bridge as {"command": <its command>}."""
         ...
 
     def download(self, file_id: str, out: BinaryIO) -> int:

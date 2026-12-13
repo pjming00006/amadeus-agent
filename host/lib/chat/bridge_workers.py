@@ -28,7 +28,7 @@ import awake_holds  # same directory
 import idle_stop
 from chat import DEFAULT_PLATFORM, channel_platform, owner_notice
 from chat import chat_album, chat_decisions, mail_turns
-from chat.bridge_controls import record_queued_here
+from chat.bridge_controls import record_queued_here, reply_target
 from devjobs import job_failures
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
@@ -93,6 +93,13 @@ class Workers:
 
         self.settings_barrier.submit(lane(body), sent, body, body["command"], enqueue,
                                      skip=lambda: self.delete(receipt))
+
+    def queue_lane_turn(self, body, mid, receipt, sent):
+        """Run the tap in its place in the chat's turn queue, after any running turn, with no settings deadline:
+        it acts on the conversation current when a worker takes it (New + Summary)."""
+        body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+        with self.cond:
+            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
 
     def bridge_note(self):
         """One line for /host about the chat queue."""
@@ -221,8 +228,8 @@ class Workers:
     def dispatch_turn(self, body, turn):
         """Dispatch a turn and record the terminal outcome of a queued /here."""
         try:
-            if body.get("command") == "idle_summary":
-                return self.run_idle_summary(body, turn)
+            if body.get("command") == "new_summary":
+                return self.run_new_summary(body, turn)
             turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)
             result = self.tb.handle(turn.channel, self.allowed, self.state, body, turn)
         except Exception as e:  # noqa: BLE001
@@ -268,7 +275,7 @@ class Workers:
                 text = notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
                               "while this was running.", INTERRUPTED[turn.kind])
                 channel.send_text(owner_notice.Origin(chat), text,
-                                  reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
+                                  reply_to=reply_target(turn.body or {}) if turn.kind == "chat" else None)
             except Exception as e:  # noqa: BLE001
                 log(f"couldn't send the interrupted notice to chat {turn.key}: {e!r}")
         tracing.write_action("bridge", "bridge.drain", "ok", "interrupted" if left else None, trace_id=tracing.new_trace_id(),

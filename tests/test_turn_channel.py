@@ -2,6 +2,11 @@
 
 SameAsBeforeTest replays queued messages (tests/turn_replay.py) and compares them with tests/fixtures/chat_turns.json,
 which the same script recorded from the code at cefb683. AnotherChannelTest runs turns on a channel that isn't Telegram.
+The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py) was re-recorded into it from the code
+that added it: the reply_markup on each answer's last sendMessage, and the idle and long conversation cases' edits and
+saved idle state (no token, nothing to take off later), and the saved reply_msg's "buttons" (whether the answer
+carries the pair: false on the failed provider's error reply); every other request, run and state is as cefb683
+recorded it.
 """
 
 import json
@@ -15,6 +20,8 @@ from chat import owner_notice, telegram_api, telegram_notices, turn_channel
 from chat import turn_core as tb
 
 FIXTURE = json.loads((support.ROOT / "tests/fixtures/chat_turns.json").read_text())
+PAIR = {"inline_keyboard": [[{"text": "New Conversation", "callback_data": "chat:new"},
+                             {"text": "New + Summary", "callback_data": "chat:newsum"}]]}
 
 
 class SameAsBeforeTest(unittest.TestCase):
@@ -53,10 +60,27 @@ class SameAsBeforeTest(unittest.TestCase):
         self.assertNotIn("never sent", json.dumps(FIXTURE["cases"]["turn stopped by /new"]))
         self.assertIn("Daily news", sent("scheduled task result, then a reply to it")[0]["text"])
         self.assertEqual(methods("scheduled task with NO_UPDATE"), [])
-        edits = [params for method, params in
-                 FIXTURE["cases"]["idle notice on the last part, removed by the next answer"]["requests"]
-                 if method == "editMessageText"]
+        idle = FIXTURE["cases"]["idle notice on the last part, then the next answer"]["requests"]
+        edits = [params for method, params in idle if method == "editMessageText"]
         self.assertEqual([p["message_id"] for p in edits], [1002], "the last of the answer's two parts")
+        self.assertEqual(edits[0]["reply_markup"], PAIR, "the edit keeps the answer's pair")
+        self.assertNotIn("editMessageReplyMarkup", [method for method, _ in idle], "an older answer keeps its pair")
+
+    def test_the_pair_is_on_the_last_part_of_every_answer_only(self):
+        """Not on an answer's other parts, notices, cards, errors or a scheduled task's delivery."""
+        def markup(name):
+            return [(p["text"].split("\n")[0][:30], p.get("reply_markup") == PAIR)
+                    for method, p in FIXTURE["cases"][name]["requests"] if method == "sendMessage"]
+
+        self.assertEqual([on for _, on in markup("answer in three parts")], [False, False, True])
+        self.assertEqual(markup("turn stopped by /new"), [("🆕 New conversation", False),
+                                                          ("claude answers: something else", True)])
+        self.assertEqual(markup("failed provider"), [("❌ Reply failed", False)])
+        self.assertEqual([on for _, on in markup("scheduled task result, then a reply to it")], [False, False, True])
+        self.assertEqual([on for _, on in markup("usage limit with a fallback offer")], [True, False])
+        offer = [p for method, p in FIXTURE["cases"]["usage limit with a fallback offer"]["requests"]
+                 if method == "sendMessage"][-1]
+        self.assertNotIn("chat:new", json.dumps(offer))
 
 
 class RoomChannel:
@@ -79,7 +103,7 @@ class RoomChannel:
     def send_text(self, destination, text, *, reply_to=None, buttons=None, **_):
         return owner_notice.Delivery([self.post("text", destination, text=text, reply_to=reply_to, buttons=buttons)])
 
-    def send_answer(self, destination, text, *, reply_to=None):
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None):
         message_id = self.post("answer", destination, text=text, reply_to=reply_to)
         return turn_channel.Answer([message_id], [{"id": message_id, "text": text, "html": False}])
 

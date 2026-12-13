@@ -7,6 +7,9 @@ script from the code at cefb683, before turns went through a channel object. To 
     cp tests/turn_replay.py BASE/tests/
     .venv/bin/python BASE/tests/turn_replay.py > tests/fixtures/chat_turns.json
 
+Changes that alter what a turn sends re-record only their rows from the code that made them, and say which in
+tests/test_turn_channel.py (the stateless New Conversation / New + Summary pair is one).
+
 A case holds "requests" (each Bot API call or file download, in order, with all its parameters), "runs" (what the
 agent was asked) and "state" (the saved chat state). Random ids become $id1, $id2, ... by first appearance and
 clock times become "$time" or "$date"; every other value is exact. PARAGRAPH is written "$PARAGRAPH". The fakes start at urlopen and at the provider process:
@@ -401,7 +404,7 @@ CASES = {
     "turn stopped by /new": stopped_by_new,
     "scheduled task result, then a reply to it": task_result,
     "scheduled task with NO_UPDATE": task_no_update,
-    "idle notice on the last part, removed by the next answer": idle_notice,
+    "idle notice on the last part, then the next answer": idle_notice,
     "long conversation notice on the answer": long_conversation,
     "two chats at once": two_chats_at_once,
 }

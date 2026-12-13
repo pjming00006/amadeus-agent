@@ -67,7 +67,6 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
-        self.nudge_token = None  # size notice this turn is publishing after committing its reply
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
         self.transcript_recorded = False  # shared with any automatic fallback for this turn
@@ -458,9 +457,10 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
             return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
                                   inbound=inbound)
         display = reply if failed else tb.labeled(label, reply)
-        ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False)
+        buttons = tb.answer_buttons(channel, failed)
+        ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons)
         outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
-        conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts)
+        conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts, bool(buttons))
     finally:
         if not turn.transcript_recorded:
             append(outcome, transcript_record.delivered_text(parts, display) if ids else "")

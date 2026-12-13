@@ -1,6 +1,7 @@
-"""Offline tests for the wake bot's check of the bridge's chat: buttons (bridge_taps.chat_button_ok): the cards the
-host really renders (lib/chat/conversations.py, chat_idle.py, turn_core.py, job_failures.py, pr_sync.py) pass,
-with their real button labels; the same data under another label or message doesn't (an agent's look-alike).
+"""Offline tests for the wake bot's check of the bridge's chat: buttons (bridge_taps.chat_button_ok, and
+handle_reply_callback for the pair on every agent answer): the cards the host really renders
+(lib/chat/conversations.py, chat_idle.py, turn_core.py, job_failures.py, pr_sync.py, bridge_buttons.py) pass, with
+their real button labels; the same data under another label or message doesn't (an agent's look-alike).
 """
 
 import os
@@ -29,6 +30,26 @@ def button_ok(message, data, verb, arg):
     import bridge_taps
     import telegram_cards
     return bridge_taps.chat_button_ok(telegram_cards.parse({"data": data, "message": message}), verb, arg)
+
+
+def reply_ok(message, data):
+    """bridge_taps.handle_reply_callback queues the tap (the answer's New Conversation / New + Summary pair)."""
+    import bridge_taps
+    import telegram_cards
+    queued = []
+    with (mock.patch.object(h, "CHAT_QUEUE_URL", "https://sqs.example/q"),
+          mock.patch.object(h, "queue_for_bridge", side_effect=lambda body: queued.append(body)),
+          mock.patch.object(bridge_taps.activity, "record"),
+          mock.patch.object(bridge_taps.cards, "ack")):
+        bridge_taps.handle_reply_callback(telegram_cards.parse(
+            {"data": data, "message": message, "from": {"id": 42}, "id": "cb1"}))
+    return bool(queued)
+
+
+def rendered(buttons):
+    """The host's neutral buttons as the Telegram adapter draws them: [(label, callback data)]."""
+    from chat import telegram_notices
+    return telegram_notices.rendered(buttons)
 
 
 def msg(text, rows):
@@ -71,25 +92,52 @@ class RealCardsTest(unittest.TestCase):
             text, buttons = cv.chats_report(chat)
         self.ok(text, [buttons])
 
+    def reply_pair_ok(self, text):
+        """Both reply buttons pass on this message; each under the other's label (a look-alike) doesn't."""
+        from chat import bridge_buttons
+        row = rendered(bridge_buttons.reply_buttons())
+        self.assertEqual(row, [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum")])
+        for label, data in row:
+            with self.subTest(data=data):
+                self.assertTrue(reply_ok(msg(text, [row]), data), (text, label))
+                other = next(lbl for lbl, _ in row if lbl != label)
+                self.assertFalse(reply_ok(msg(text, [[(other, data)]]), data))
+
+    def test_reply_buttons_on_any_answer(self):
+        self.reply_pair_ok("Sure, here's the plan.")
+
+    def test_the_core_passes_neutral_pairs(self):
+        """The core's reply buttons are (command, label) pairs; Telegram's callback data for them is the Telegram
+        adapter's (host telegram_*.py) and the Lambda's, and the two agree."""
+        import bridge_taps
+        from chat import bridge_buttons
+        self.assertEqual([(b.command, b.label, b.token) for b in bridge_buttons.reply_buttons()],
+                         [("new", "New Conversation", ""), ("new_summary", "New + Summary", "")])
+        self.assertEqual([bridge_taps.reply_data(c) for c in ("new", "new_summary")], ["chat:new", "chat:newsum"])
+        for path in sorted((support.LIB / "chat").glob("*.py")):
+            if not path.name.startswith("telegram_"):
+                with self.subTest(path=path.name):
+                    self.assertNotRegex(path.read_text(), r"chat:new(?:sum)?\b")
+
     def test_idle_notice(self):
         text = chat_idle.due({"session": "s", "last_reply": 1000}, 1000 + 3600, 30)
         self.assertIsNotNone(text)
-        self.ok(text, [chat_idle.buttons("4600")])
+        self.reply_pair_ok(text)
 
     def test_idle_line_on_an_agent_reply(self):
         chat = {"session": "s", "last_reply": 1000, "conv_id": "c1", "ctx": {"tokens": 170_000, "cost": 0.62},
-                "reply_msg": {"conv": "c1", "reply": 1000, "id": 9, "text": "<b>Plan</b>\n• book", "html": True}}
+                "reply_msg": {"conv": "c1", "reply": 1000, "id": 9, "text": "<b>Plan</b>\n• book", "html": True,
+                              "buttons": True}}
         info = chat_idle.idle_info(chat, 1000 + 3600, 30)
-        mid, text, html = chat_idle.edit_target(chat, info, 1000 + 3600)
-        self.assertEqual((mid, html), (9, True))
+        mid, text, html, pair = chat_idle.edit_target(chat, info, 1000 + 3600)
+        self.assertEqual((mid, html, pair), (9, True, True))
         shown = "Plan\n• book\n\n" + chat_idle.line(info)  # as Telegram reports the edited message's text
-        self.ok(shown, [chat_idle.buttons("4600")])
+        self.reply_pair_ok(shown)
 
     def test_size_nudge_on_reply_and_card(self):
         info = {"tokens": 120_000}
-        keyboard = [chat_idle.buttons("a1b2c3d4")]
-        self.ok("Plan\n\n" + chat_idle.line(info), keyboard)
-        self.ok(chat_idle.card(info), keyboard)
+        self.reply_pair_ok("Plan\n\n" + chat_idle.line(info))
+        self.reply_pair_ok(chat_idle.card(info))
 
     def test_usage_limit_offer(self):
         tg = support.FakeTelegram()
