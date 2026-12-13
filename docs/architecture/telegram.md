@@ -384,7 +384,9 @@ flowchart TD
 
 The stay tap and the answers' New Conversation / New + Summary buttons arrive like the "Continue with" buttons:
 the Lambda's `handle_chat_callback` (`bridge_taps.py`, on the neutral `cards.Tap` like the other bridge buttons)
-queues `{"command": "stay", "token"}` or `{"command": "new" | "new_summary"}` (no token), and the bridge answers
+queues `{"command": "stay", "token"}` or, for the answers' buttons, only the envelope
+`{"command": "new" | "new_summary", "chat_id", "user_id", "trace_id", "platform"}` (`reply_envelope`: nothing from
+the tapped answer, so their result and failure notices are new messages, not replies to it), and the bridge answers
 them through `host/lib/chat/bridge_buttons.py` (`bridge_controls.py` has the handlers).
 
 **Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and

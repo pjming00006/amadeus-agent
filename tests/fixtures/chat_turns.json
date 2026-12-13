@@ -3170,8 +3170,7 @@
       "reply": "$time",
       "id": 1001,
       "text": "❌ Reply failed\nProfile: claude-main\nReason: The profile could not complete the reply.",
-      "html": true,
-      "buttons": false
+      "html": true
      }
     }
    }

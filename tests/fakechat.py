@@ -248,6 +248,10 @@ class Cards:
     def authentic(self, tap):
         return True  # the webhook entry authenticated the event
 
+    def bridge_chat(self, tap):
+        """The tapped message's chat as the bridge names it: a fakechat chat id is its destination."""
+        return tap.destination
+
     def bridge_body(self, tap, *, about_card=True, copy_buttons=False, **extra):
         """A chat-queue body about the tapped message (telegram_bot.chat_body's), naming the platform as a fakechat
         chat message's body does, so the bridge answers on fakechat."""
@@ -260,7 +264,7 @@ class Cards:
         return handler.bridge_message(tap.destination, tap.actor, "", tap.message, tap.shown_at, **extra,
                                       platform=PLATFORM)
 
-    def __getattr__(self, name):  # route, tell_moved, edit_sent, clear_sent, append_result, bridge_chat, ...
+    def __getattr__(self, name):  # route, tell_moved, edit_sent, clear_sent, append_result, ...
         if name.startswith("__"):
             raise AttributeError(name)
         return lambda *args, **kwargs: self.world.not_done(f"cards.{name}")

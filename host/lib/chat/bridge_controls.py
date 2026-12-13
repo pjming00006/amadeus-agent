@@ -99,6 +99,16 @@ def command_name(text):
     return text.split()[0].split("@")[0].lstrip("/").lower()
 
 
+# The reply buttons' commands act on the chat, not on the answer they were tapped under: their notices are new
+# messages, also for a body queued before the Lambda stopped sending the answer's message id.
+ANSWER_BUTTON_COMMANDS = ("new", "new_summary")
+
+
+def reply_target(body):
+    """The message a notice about this queued body replies to: its own message, none for a reply button's command."""
+    return None if body.get("command") in ANSWER_BUTTON_COMMANDS else body.get("message_id")
+
+
 def record_queued_here(body, outcome, reason):
     if body.get("queued_here") is True:
         tracing.write_action("bridge", "bridge.here", outcome, reason, tracing.valid_trace_id(body.get("trace_id")))
@@ -135,7 +145,7 @@ class Controls:
             dest = chat_selection.current(chat, self.tb.default_agent())
             text = notice(unchanged(dest.label if dest else chat_selection.profile_id(chat, self.tb.default_agent())))
         try:
-            self.notices.send_text(owner_notice.Origin(body["chat_id"]), text, reply_to=body.get("message_id"))
+            self.notices.send_text(owner_notice.Origin(body["chat_id"]), text, reply_to=reply_target(body))
         except Exception as e:  # noqa: BLE001
             log(f"couldn't send settings result: {type(e).__name__}")
 

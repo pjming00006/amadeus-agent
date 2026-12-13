@@ -28,7 +28,7 @@ import awake_holds  # same directory
 import idle_stop
 from chat import DEFAULT_PLATFORM, channel_platform, owner_notice
 from chat import chat_album, chat_decisions, mail_turns
-from chat.bridge_controls import record_queued_here
+from chat.bridge_controls import record_queued_here, reply_target
 from devjobs import job_failures
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
@@ -275,7 +275,7 @@ class Workers:
                 text = notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
                               "while this was running.", INTERRUPTED[turn.kind])
                 channel.send_text(owner_notice.Origin(chat), text,
-                                  reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
+                                  reply_to=reply_target(turn.body or {}) if turn.kind == "chat" else None)
             except Exception as e:  # noqa: BLE001
                 log(f"couldn't send the interrupted notice to chat {turn.key}: {e!r}")
         tracing.write_action("bridge", "bridge.drain", "ok", "interrupted" if left else None, trace_id=tracing.new_trace_id(),

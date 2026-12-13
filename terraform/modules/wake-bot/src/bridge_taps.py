@@ -112,12 +112,21 @@ def chat_button_ok(tap, verb, arg):
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
 
+def reply_envelope(tap, command, trace_id):
+    """The queue body for a reply button: the command, the chat, the user, the trace and the platform that routes it.
+    Nothing from the tapped answer (no message id, date, reply reference or group flag): the command acts on the chat,
+    and its notices are new messages, not replies to that answer."""
+    return {"command": command, "chat_id": cards.bridge_chat(tap), "user_id": tap.actor, "trace_id": trace_id,
+            "platform": tap.platform}
+
+
 def handle_reply_callback(tap):
     """New Conversation (chat:new) / New + Summary (chat:newsum) on every agent answer and the idle card: queue
-    {"command": "new" | "new_summary"} with the chat, user and a new trace id. No state in the button: the bridge acts
-    on whatever conversation is current when it handles the tap. Accepted from an allowed user, in a chat, under the
-    bridge's own label for that verb (BUTTON names): the agent can't make a look-alike do anything else, and a copy
-    only starts a new conversation, as /new would. The answer keeps its text and buttons; the result is a toast."""
+    {"command": "new" | "new_summary"} with the chat, user and a new trace id (reply_envelope). No state in the
+    button: the bridge acts on whatever conversation is current when it handles the tap. Accepted from an allowed
+    user, in a chat, under the bridge's own label for that verb (BUTTON names): the agent can't make a look-alike do
+    anything else, and a copy only starts a new conversation, as /new would. The answer keeps its text and buttons;
+    the result is a toast."""
     user_id = tap.actor
     verb = REPLY_DATA.fullmatch(tap.data)[1]
     command, label, action, result = REPLY_VERBS[verb]
@@ -137,7 +146,7 @@ def handle_reply_callback(tap):
         record("failed", reason="chat not set up")
         return cards.ack(tap, "⚠️ Telegram chat isn't set up")
     try:
-        note = h.queue_for_bridge(dict(cards.bridge_body(tap, command=command), trace_id=trace_id))
+        note = h.queue_for_bridge(reply_envelope(tap, command, trace_id))
     except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
         print(f"chat callback {tap.data}: not queued: {e!r}")
         record("failed", reason=e.__class__.__name__)
