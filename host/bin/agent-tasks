@@ -3,10 +3,8 @@
 
 Any agent with a shell tool can run it (see host/lib/prompts/host-tools/tasks.md, which the
 agent reads before it uses this; the chat bridge's instructions point there). It asks the wake-bot Lambda to do the work;
-new tasks are created disabled and only start after the owner taps Confirm in
-the chat. The exception is `followup`: a bounded one-time check-back (15 min..7 days
-ahead, 5 waiting, 10/day, owner's private chat only) that is active at once; the owner
-gets an FYI with a Cancel button.
+tasks made with `create` start after the owner taps Confirm. A `followup` is active at once
+and gives the owner a Cancel button. A `checkin` is active at once and appears in the task list.
 
   agent-tasks create --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Remind the owner to ...'
   agent-tasks create --at '2026-12-01 20:30' --summary '...' --prompt '...' --chat 'Reminders'
@@ -15,6 +13,7 @@ gets an FYI with a Cancel button.
                      --prompt 'Summarize new commits in the project' [--until 2026-12-31] [--profile NAME_OR_ID]
   agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
   agent-tasks followup --at '2026-12-02 09:00' --reason '...' --prompt '...'
+  agent-tasks checkin --in 20m --topic 'Dentist' --prompt 'Ask how the dentist visit went.'
   agent-tasks list
   agent-tasks edit t1a2b --effort low --timeout-seconds 120
   agent-tasks results t1a2b
@@ -33,8 +32,11 @@ ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
 may only list. Both checks read root's record of the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting
 RA_TASK_KIND doesn't get around them, and calling the Lambda directly doesn't either: create, followup,
-move and edit go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
+checkin, move and edit go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
 kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
+
+checkin: one question about a dated plan. It delivers to the current chat or the destination chosen
+with --chat, using the same chat names and IDs as create. Check-in turns read and ask a question.
 
 create --chat CHAT: the task delivers to another chat the bot knows, and its Confirm/Cancel card goes THERE
 (not here): a group title as `agent-tasks chats` prints it (exact, case-insensitive), `private`, or a chat id
@@ -61,7 +63,7 @@ Use edit --clear-profile to clear a pin.
 Prints JSON. Chat and user come from RA_CHAT_ID / RA_USER_ID (set by the bridge),
 falling back to the first allowlisted owner (telegram_user_ids). The chat's platform is RA_PLATFORM (set by the
 bridge with RA_CHAT_ID; none: telegram): every request to the Lambda carries it as "platform", and the Lambda
-reads chat_id / from_chat_id / known in that platform (chats.parse). For create, followup, move and edit it is
+reads chat_id / from_chat_id / known in that platform (chats.parse). For create, followup, checkin, move and edit it is
 part of what root signs, so it can't be changed afterwards either. --chat only targets a chat on the same platform.
 """
 
@@ -72,6 +74,8 @@ import pathlib
 import re
 import sys
 
+from botocore.exceptions import BotoCoreError, ClientError
+
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import named_profiles
@@ -81,7 +85,7 @@ import task_preferences  # noqa: E402
 from tracing import tracing  # noqa: E402
 from tracing import turn_record  # noqa: E402
 from ra_common import files  # noqa: E402
-from ra_common.signed import MAX_REQUEST  # noqa: E402
+from ra_common.signed import MAX_REQUEST, SIGNED_ACTIONS  # noqa: E402
 
 
 NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and reports, so it can't create, "
@@ -89,7 +93,6 @@ NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and report
 NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
 NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks. Suggest it to the owner instead."
-SIGNED = ("create", "followup", "move", "edit")  # ra_common.signed.SIGNED_ACTIONS
 NO_CHAT = ("No current chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
            "so it only works in a chat turn.")
 TASK_SANDBOXED = ("`agent-tasks` ran inside the agent sandbox because it did not match the one-plain-command rule. "
@@ -222,7 +225,10 @@ def trace(action, out, refused=None, to_chat=None, kind=None):
     """One action event per run: outcome ok | refused | error, metadata only (to_chat: a create --chat's
     target chat id; kind: "todo" for create --todo)."""
     ok = isinstance(out, dict) and out.get("ok")
-    outcome = "ok" if ok else "refused" if refused or (isinstance(out, dict) and "error" in out) else "error"
+    if ok:
+        outcome = "ok"
+    else:
+        outcome = "refused" if isinstance(out, dict) and "error" in out and not out.get("unavailable") else "error"
     meta = {}
     if isinstance(out, dict):
         if isinstance(out.get("id"), str) and len(out["id"]) <= 8:
@@ -306,11 +312,17 @@ def main():
                    help="deliver to another chat (Confirm card goes there): a group title from `agent-tasks "
                         "chats`, 'private', or a chat id from that list (default: this chat)")
     f = sub.add_parser("followup", help="one-time check-back you set yourself (active at once, owner can cancel)")
-    fwhen = f.add_mutually_exclusive_group(required=True)
-    fwhen.add_argument("--in", dest="in_", metavar="DURATION", help="from now: 90m, 36h, 2d, 1d12h")
-    fwhen.add_argument("--at", help="'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
+    checkin = sub.add_parser("checkin", help="silently set a one-time question for the owner")
+    for parser in (f, checkin):
+        when = parser.add_mutually_exclusive_group(required=True)
+        when.add_argument("--in", dest="in_", metavar="DURATION", help="from now: 90m, 36h, 2d, 1d12h")
+        when.add_argument("--at", help="'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
     f.add_argument("--reason", required=True, help="what you're checking back on, shown to the owner (max 200)")
     prompt_arguments(f, "self-contained instructions for the check")
+    checkin.add_argument("--topic", required=True, help="one line to show in the task list (max 200 characters)")
+    prompt_arguments(checkin, "what the owner planned, when it happens and what to ask")
+    checkin.add_argument("--chat", metavar="CHAT",
+                         help="deliver to a group title or chat ID from agent-tasks chats, or to private")
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
@@ -319,7 +331,7 @@ def main():
     sub.add_parser("chats", help="chats the bot knows, with titles and how many tasks deliver to each")
     mv = sub.add_parser("move", help="ask to move a task so it delivers to THIS chat (the owner confirms here)")
     mv.add_argument("id")
-    for parser in (c, edit, f):
+    for parser in (c, edit, f, checkin):
         parser.allow_abbrev = False
         route = parser.add_mutually_exclusive_group() if parser is edit else parser
         route.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
@@ -337,6 +349,11 @@ def main():
         sub.choices[a.action].error("--agent and --account were removed. Use --profile NAME_OR_ID.")
     # Root's record of this turn (lib/tracing/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.
     kind = turn_record.current()
+    env_kind = os.environ.get("RA_TASK_KIND")
+    if "checkin" in (kind, env_kind) and a.action not in ("list", "chats", "results"):
+        return refuse(a.action, "This check-in turn is read-only. Suggest it to the owner instead.", "read_only")
+    if a.action == "checkin" and (kind in ("followup", "peer_mail") or env_kind == "followup"):
+        return refuse(a.action, "This turn can't set a check-in. Suggest it to the owner instead.", "turn_kind")
     if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
             and a.action not in ("list", "chats", "results"):
         if kind == "unknown" and turn_record.sandboxed():
@@ -348,7 +365,7 @@ def main():
         return refuse(a.action, NO_MOVE_IN_FOLLOWUP, "followup")
     if a.action == "followup" and (kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup"):
         return refuse(a.action, NO_CHAIN, "followup")
-    if a.action in ("create", "followup") and a.prompt_file is not None:
+    if a.action in ("create", "followup", "checkin") and a.prompt_file is not None:
         try:
             a.prompt = read_prompt_file(a.prompt_file)
         except ValueError as e:
@@ -393,21 +410,25 @@ def main():
                               "invalid_preferences")
         if preferences or (a.action == "edit" and a.clear):
             req["preferences"] = preferences
-    if a.action == "create":
+    if a.action in ("create", "checkin"):
         if not chat_id:
-            sys.exit("no chat to confirm in (no owner configured: telegram_user_ids is empty)")
+            if a.action == "create":
+                sys.exit("no chat to confirm in (no owner configured: telegram_user_ids is empty)")
+            return refuse(a.action, "No owner chat is configured.", "no_chat")
         target = None
         if a.chat is not None:
             target, problem = resolve_target(a.chat, cfg, user_id, platform)
             if problem:
                 return refuse(a.action, problem, "unknown_chat")
-        req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
-                   summary=a.summary, until=a.until)
+        req.update(chat_id=chat_id, user_id=user_id, at=a.at, prompt=a.prompt)
+        if target and target["chat_id"] != str(chat_id):
+            req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
+    if a.action == "create":
+        req.update(schedule=a.schedule, summary=a.summary, until=a.until)
         if a.todo:
             req["kind"] = "todo"  # classified here, at creation; nothing changes it later
-        if target and target["chat_id"] != str(chat_id):
-            # Delivers there and its card goes there; this chat only hears about the owner's tap.
-            req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
+    elif a.action == "checkin":
+        req.update(topic=a.topic, **{"in": a.in_})
     elif a.action == "followup":
         if not chat_id:
             sys.exit("no chat to tell (no owner configured: telegram_user_ids is empty)")
@@ -424,10 +445,10 @@ def main():
         req.update(id=a.id, chat_id=here, user_id=user_id)
     elif a.action == "chats":
         req["known"] = platform_known(platform)
-    if a.action in SIGNED and os.environ.get("RA_CONV_ID"):
-        req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
+    if a.action in SIGNED_ACTIONS and os.environ.get("RA_CONV_ID"):
+        req["conv_id"] = os.environ["RA_CONV_ID"]
 
-    if a.action in SIGNED:
+    if a.action in SIGNED_ACTIONS:
         # Root signs it, with this turn's recorded kind as origin_kind; the Lambda refuses it unsigned.
         req, problem, refused = turn_record.sign("task", req)
         if problem:
@@ -435,13 +456,20 @@ def main():
             if not refused and turn_record.sandboxed():
                 return refuse(a.action, f"{TASK_SANDBOXED}\n{error}", "sandboxed")
             return refuse(a.action, error, "unsigned" if refused else "sign_failed")
-    lam = host_config.aws_client("lambda")
-    r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
-    out = json.loads(r["Payload"].read() or "null")
+    try:
+        lam = host_config.aws_client("lambda")
+        r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
+        out = json.loads(r["Payload"].read() or "null")
+    except (BotoCoreError, ClientError, OSError, ValueError):
+        if a.action != "checkin":
+            raise
+        r, out = {}, None
+    if a.action == "checkin" and (r.get("FunctionError") or not isinstance(out, dict)):
+        out = {"ok": False, "unavailable": True, "error": "Couldn't verify the check-in. Check the task list before retrying."}
     if (selected_profile and isinstance(out, dict) and out.get("ok")
             and out.get("profile") == selected_profile.ref.id):
         out.setdefault("profile_name", selected_profile.label)
-    if req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
+    if a.action == "create" and req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
         out["note"] = f"Confirm card sent to {target['label']}"
     if a.action == "list" and isinstance(out, dict) and out.get("ok"):
         from ra_common.destinations import task_profile_fields

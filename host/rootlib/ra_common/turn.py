@@ -24,7 +24,7 @@ Email and scheduled turns ("mail": the owner's own, forwarded or Bcc'd email; "t
 too, only so root can tell where a turn came from: ra-routes refuses routing proposals from them. They change
 nothing else (signed.py signs for them as before).
 
-Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/devjobs/job_failures.py): the root tools refuse
+Read-only kinds (READ_ONLY: failed job investigations and check-ins): the root tools refuse
 anything with a side effect (refuse_side_effect()), and root won't sign an agent-tasks request or a dev job
 (ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. Follow-up
 runs ("followup") are recorded too, so "no follow-up from a follow-up" doesn't rest on the environment either:
@@ -58,17 +58,18 @@ PROC = "/proc"
 BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
-KINDS = ("jobfail", "followup", "peer_mail", "mail", "task")
+KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin")
 # Recorded only so root can tell them apart (ra-routes: no routing proposals from email or scheduled turns); they
 # restrict nothing else, so a match on one of the original kinds always wins over them (kind_of()).
 PLAIN_KINDS = ("mail", "task")
 ORIGIN_KINDS = ("peer_mail",)  # kinds whose record may carry the turn's conversation (begin's origin)
 ORIGIN = re.compile(r"(-?[0-9]{1,20})/([0-9a-f]{8})/([a-z][a-z0-9_-]{0,31})/([a-z][a-z0-9_-]{0,31})")
-READ_ONLY = ("jobfail",)
+READ_ONLY = ("jobfail", "checkin")
 NAME = re.compile(r"([0-9]{1,10})-([0-9]{1,20})\.json")
 MAX_FILE = 4096
 MAX_DEPTH = 64
-WHY = {"jobfail": "this turn investigates a failed dev job and is read-only"}
+WHY = {"jobfail": "this turn investigates a failed dev job and is read-only",
+       "checkin": "this check-in turn is read-only"}
 
 
 # ---- /proc ----------------------------------------------------------------------------------------------
