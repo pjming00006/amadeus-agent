@@ -21,6 +21,7 @@ import time
 import host_config  # same directory
 import idle_stop
 from chat.settings_barrier import SettingsBarrier
+from chat import DEFAULT_PLATFORM, channel_platform
 from chat import bridge_buttons, chat_album, chat_decisions, group_cards, overview
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, mail_turns, turn_core
 from chat.bridge_controls import Controls, command_name
@@ -73,12 +74,7 @@ PLATFORM_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")  # a platform's name in a r
 
 def body_platform(body):
     """The chat platform a queued body belongs to: its "platform"; none (every body before platforms): telegram."""
-    return str(body.get("platform") or turn_core.DEFAULT_PLATFORM)
-
-
-def channel_platform(channel):
-    """A channel's platform (a channel without one: Telegram's, the default)."""
-    return getattr(channel, "platform", None) or turn_core.DEFAULT_PLATFORM
+    return str(body.get("platform") or DEFAULT_PLATFORM)
 
 
 def turn_only(body):

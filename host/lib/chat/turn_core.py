@@ -95,7 +95,7 @@ from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_s
 from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
-from chat import DEFAULT_PLATFORM, gpu_wake
+from chat import channel_platform, gpu_wake
 import host_config  # same directory
 import job_routes
 from devjobs import job_failures
@@ -179,7 +179,7 @@ def turn_channel():
 
 def turn_platform():
     """The chat platform of the turn being run (its channel's), for RA_PLATFORM."""
-    return getattr(turn_channel(), "platform", None) or DEFAULT_PLATFORM
+    return channel_platform(turn_channel())
 
 
 def agent_features(agent, model=None, *, timeout=10):  # optional provider_features, as a set; model: the conversation's
@@ -545,7 +545,7 @@ def other_channel_platform():
     """The platform of this turn's channel when it isn't the bridge's main one (None otherwise): a chat of another
     channel names it in its state, so the main channel's idle notices leave it alone (Bridge.mark_platform)."""
     channel = turn_channel()
-    return getattr(channel, "platform", None) or DEFAULT_PLATFORM if channel is not NOTICES else None
+    return channel_platform(channel) if channel is not NOTICES else None
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):

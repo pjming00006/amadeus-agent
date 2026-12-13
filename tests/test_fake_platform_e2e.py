@@ -207,6 +207,7 @@ class Agent:
 
     def __init__(self, world):
         self.world, self.turns, self.envs, self.requests, self.tool_out = world, 0, [], [], []
+        self.prompts = []
 
     def start(self, agent, account, session, extra, *args, **kwargs):
         env = {k: str(v) for k, v in extra.items() if v is not None}
@@ -215,6 +216,7 @@ class Agent:
     def __call__(self, prompt, env):
         self.turns += 1
         self.envs.append(env)
+        self.prompts.append(prompt)
         if env.get("RA_TASK_KIND") == "task":
             return "The build is green."
         if "remind me" in prompt.lower():
@@ -649,18 +651,31 @@ class FakePlatformTest(Fixture, unittest.TestCase):
 
     def test_bridge_runs_a_slash_caption_on_another_channel(self):
         """A file whose caption starts with "/" is a chat message, not a command (dispatch never reads a caption as
-        one): on a channel that isn't the main one it runs as a turn there. A /here caption is a command: dropped."""
-        other = self.otherchat_bridge(fakechat.Channel(self.world))
-        file = {"kind": "document", "file_id": "f1", "name": "notes.txt", "mime": "text/plain", "size": 3}
+        one): on a channel that isn't the main one the agent gets the file and the caption as written, on that
+        channel. A /here caption is a command: dropped."""
+        class Files(fakechat.Channel):
+            def download(self, file_id, out):
+                data = {"f1": b"127.0.0.1 localhost\n"}[file_id]
+                out.write(data)
+                return len(data)
+
+        other = self.otherchat_bridge(Files(self.world))
+        file = {"kind": "document", "file_id": "f1", "name": "hosts.txt", "mime": "text/plain", "size": 20}
         caption = dict(chat_id=self.world.dm(), platform="fakechat", user_id=self.owner, message_id="m0",
                        date=int(time.time()), file=file)
         events = self.refusals(lambda: self.queue_body(**caption, text="/etc/hosts looks odd"), "the caption turn")
         self.assertEqual(events, [])
-        shown = self.world.in_chat(self.world.dm(), "host")
-        self.assertEqual(len(shown), 1, shown)  # fakechat has no files: the turn says so, on fakechat
+        [prompt] = self.agent.prompts
+        self.assertIn("/etc/hosts looks odd", prompt)
+        self.assertRegex(prompt, r"\[owner sent a file: \S+hosts\.txt \(text/plain, 1 KB\)\]")
+        saved = pathlib.Path(prompt.split("[owner sent a file: ")[1].split(" (")[0])
+        self.assertEqual(saved.read_bytes(), b"127.0.0.1 localhost\n")
+        self.assertEqual(self.agent.envs[0]["RA_PLATFORM"], "fakechat")
+        [shown] = self.world.in_chat(self.world.dm(), "host")
+        self.assertIn("Hello from the agent.", shown.text)
         events = self.refusals(lambda: self.queue_body(**caption, text="/here look"), "the /here caption")
         self.assertEqual(events, [("refused", "main_channel_only", {"platform": "fakechat", "task": False})])
-        self.assertEqual(len(self.world.in_chat(self.world.dm(), "host")), 1)
+        self.assertEqual((self.agent.turns, len(self.world.in_chat(self.world.dm(), "host"))), (1, 1))
         self.assertEqual(other.messages, [])
         self.assert_nothing_reached_telegram()
 
@@ -727,22 +742,31 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assert_nothing_reached_telegram()
 
     def test_drain_tells_a_turn_on_its_own_channel(self):
-        """Stopping: a running turn whose channel the worker hasn't set yet is told on its body's platform."""
+        """Stopping: a running turn whose channel the worker hasn't set yet is told on its body's platform, at the
+        chat id as queued: only Telegram's ids become numbers, so another main channel's "00123" stays text."""
         from chat import chat_turn
 
+        def drain(body):
+            turn = chat_turn.Turn(str(body["chat_id"]), body=body)
+            with self.bridge.cond:
+                self.bridge.running[turn.key] = turn
+            self.assertEqual(self.bridge.drain(0), 1)
+            with self.bridge.cond:
+                self.bridge.running.clear()
+                self.bridge.stopping = False
+
         other = self.otherchat_bridge(fakechat.Channel(self.world))
-        body = {"chat_id": self.world.dm(), "platform": "fakechat", "user_id": self.owner, "text": "hi",
-                "message_id": "m0"}
-        turn = chat_turn.Turn(self.world.dm(), body=body)
-        with self.bridge.cond:
-            self.bridge.running[turn.key] = turn
-        self.assertEqual(self.bridge.drain(0), 1)
+        drain({"chat_id": self.world.dm(), "platform": "fakechat", "user_id": self.owner, "text": "hi",
+               "message_id": "m0"})
         [shown] = self.world.in_chat(self.world.dm(), "host")
         self.assertTrue(shown.text.startswith("⚠️ Reply interrupted"), shown.text)
         self.assertEqual(other.messages, [])
-        with self.bridge.cond:
-            self.bridge.running.clear()
-            self.bridge.stopping = False
+
+        other.add_room("00123", None, {self.owner})  # the main channel (otherchat) with a numeric-looking text id
+        drain({"chat_id": "00123", "platform": "otherchat", "user_id": self.owner, "text": "hi", "message_id": "m1"})
+        [shown] = other.in_chat("00123", "host")
+        self.assertTrue(shown.text.startswith("⚠️ Reply interrupted"), shown.text)
+        self.assertEqual(other.unsupported, [])
 
     def test_a_moved_chat_is_reported_on_its_platform(self):
         """f) a fired task's chat has a new id: the host sends the result there and reports the move to the Lambda
