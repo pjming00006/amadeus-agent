@@ -540,21 +540,28 @@ def invoke_self(payload):
                Payload=json.dumps(payload).encode())
 
 
-def ensure_running(trace_id=None, via="schedule", origin=None):
+def wait_for_host_stop(trace_id, via, origin, max_attempts=48):
+    try:
+        ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
+                                               WaiterConfig={"Delay": 5, "MaxAttempts": max_attempts})
+    except Exception:
+        queued_wake_event(trace_id, via, "failed", "wait_failed", origin_trace_id=origin)
+        raise
+
+
+def ensure_running(trace_id=None, via="schedule", origin=None, *, wait_for_shutdown=True):
     """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min).
 
+    Return False if the caller will wait outside its lock.
     origin: the trace id of the task or message that needs the host (origin_trace_id on the wake's events)."""
     waiting = valid_trace_id(trace_id)
     trace_id = waiting or activity.new_trace_id()
     origin = valid_trace_id(origin)
     state = queued_host_state(trace_id, via, origin)
     if state == "stopping":
-        try:
-            ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
-                                                    WaiterConfig={"Delay": 5, "MaxAttempts": 48})
-        except Exception:
-            queued_wake_event(trace_id, via, "failed", "wait_failed", origin_trace_id=origin)
-            raise
+        if not wait_for_shutdown:
+            return False
+        wait_for_host_stop(trace_id, via, origin)
         state = queued_host_state(trace_id, via, origin)
     if state == "stopped":
         start_queued_host(trace_id, via, origin)
@@ -562,6 +569,40 @@ def ensure_running(trace_id=None, via="schedule", origin=None):
         queued_wake_event(trace_id, via, "refused", "state_unstartable", origin_trace_id=origin)
     elif waiting:
         queued_wake_event(trace_id, via, "noop", "already_starting_or_running", origin_trace_id=origin)
+    return True
+
+
+CHECKIN_LOCK_WAIT_SECONDS = 45  # two lock waits plus the shutdown wait fit the 300s Lambda timeout
+
+
+def dispatch_checkin(event_task, firing_key, scheduled_time):
+    """Authenticate before waiting, then verify again while serializing cancellation and dispatch."""
+    import settings_runtime
+    import tasks
+
+    def occurrence():
+        return tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
+
+    found, reason = occurrence()
+    if found is None:
+        queue_scheduled(event_task, found, reason)
+        return
+    # A shutdown wait can take minutes. Release admission while waiting, then reread the occurrence.
+    for waited in (False, True):
+        with settings_runtime.admission(wait_seconds=CHECKIN_LOCK_WAIT_SECONDS, poll_seconds=1):
+            found, reason = occurrence()
+            queued, trace_id = queue_scheduled(event_task, found, reason)
+            if not queued:
+                return
+            schedule, task, _ = found
+            task = tasks.finish_checkin_dispatch(schedule, task, trace_id)
+            wake_trace_id = activity.new_trace_id()
+            if ensure_running(wake_trace_id, origin=trace_id, wait_for_shutdown=False):
+                tasks.finish_checkin_dispatch(schedule, task, trace_id, wake_handled=True)
+                return
+        if not waited:
+            wait_for_host_stop(wake_trace_id, "schedule", trace_id, max_attempts=32)
+    raise RuntimeError("Host is still stopping after the check-in wake wait")
 
 
 def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
@@ -570,24 +611,14 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     The host's role may invoke this function too. Use the stored task and authenticate Scheduler's
     occurrence time before using it (tasks.fired). Refusals are recorded with an id and reason code."""
     import eventbridge_schedules
-    import settings_runtime
     import tasks
 
     task_id = event_task.get("id") if isinstance(event_task, dict) else None
-    # Cancellation and dispatch share the same guard. Authenticate again on every delivery.
-    queued, trace_id = False, None
-    try:
-        if tasks.is_checkin_id(task_id):
-            with settings_runtime.admission():
-                found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
-                queued, trace_id = queue_scheduled(event_task, found, reason)
-                if queued:
-                    schedule, task, _ = found
-                    tasks.finish_checkin_dispatch(schedule, task, trace_id)
-        else:
-            found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
-            queued, trace_id = queue_scheduled(event_task, found, reason)
-    finally:
+    if tasks.is_checkin_id(task_id):
+        dispatch_checkin(event_task, firing_key, scheduled_time)
+    else:
+        found, reason = tasks.fired(event_task, firing_key=firing_key, scheduled_time=scheduled_time)
+        queued, trace_id = queue_scheduled(event_task, found, reason)
         if queued:
             if trace_id:
                 ensure_running(origin=trace_id)
@@ -596,21 +627,28 @@ def handle_scheduled(event_task, *, firing_key=None, scheduled_time=None):
     eventbridge_schedules.migrate_one_time()
 
 
-def retry_checkin(event):
-    """Lambda's async error retries are disabled. Resubmit a keyed check-in at most twice."""
+def retry_checkin(event, error):
+    """Resubmit contention long enough to outlast an abandoned lease, and retry other errors twice."""
+    import settings_runtime
     import tasks
 
     task = event["scheduled_task"]
     task_id = task.get("id") if isinstance(task, dict) else None
-    attempt = event.get("checkin_retry", 0)
+    busy = isinstance(error, settings_runtime.AdmissionBusy)
+    retry_key = "checkin_lock_retry" if busy else "checkin_retry"
+    attempt = event.get(retry_key, 0)
+    limit = settings_runtime.ADMISSION_LEASE_SECONDS // CHECKIN_LOCK_WAIT_SECONDS if busy else 2
     firing_key, scheduled_time = event.get("firing_key"), event.get("scheduled_time")
     if (not tasks.is_checkin_id(task_id) or not firing_key or not scheduled_time
-            or type(attempt) is not int or not 0 <= attempt < 2):
+            or type(attempt) is not int or not 0 <= attempt < limit):
         return
-    details = {"kind": tasks.CHECKIN, "trace_id": activity.new_trace_id(), "attempt": attempt + 1}
+    details = {"kind": tasks.CHECKIN, "trace_id": activity.new_trace_id(), "attempt": attempt + 1,
+               "cause": "admission_busy" if busy else "dispatch_failed"}
+    payload = {"scheduled_task": {"id": task_id}, "firing_key": firing_key, "scheduled_time": scheduled_time,
+               "checkin_retry": event.get("checkin_retry", 0), "checkin_lock_retry": event.get("checkin_lock_retry", 0)}
+    payload[retry_key] = attempt + 1
     try:
-        invoke_self({"scheduled_task": {"id": task_id}, "firing_key": firing_key, "scheduled_time": scheduled_time,
-                     "checkin_retry": attempt + 1})
+        invoke_self(payload)
     except Exception:
         activity.record("task", "fire", "failed", task_id, "system", details=dict(details, reason="retry_invoke_failed"))
         raise
@@ -633,6 +671,9 @@ def queue_scheduled(event_task, found, reason):
     details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id}
     if checkin:
         details["kind"] = tasks.CHECKIN
+        if task.get("wake_handled"):
+            activity.record(kind, "fire", "done", task["id"], "system", details=dict(details, reason="already_woken"))
+            return False, None
         if task.get("fired"):
             return True, trace_id  # retry the wake after a successful enqueue
     if tasks.is_todo(task):
@@ -749,8 +790,8 @@ def dispatch(event, context):
         try:
             handle_scheduled(event["scheduled_task"], firing_key=event.get("firing_key"),
                              scheduled_time=event.get("scheduled_time"))
-        except Exception:
-            retry_checkin(event)
+        except Exception as error:
+            retry_checkin(event, error)
             raise
         return None
     if "task_request" in event:

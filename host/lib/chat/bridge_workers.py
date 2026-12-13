@@ -7,9 +7,8 @@ pick() chooses what a free worker starts (with bridge.cond held):
   - at most MAX_TURNS turns at once, across all chats (one constant: raise it when the host has the memory);
   - task-kind turns (scheduled tasks, follow-ups, mail, jobfail and decision turns: turn_core.turn_kind)
     use at most TASK_TURNS of them, so the last slot is always there for an owner's chat;
-  - a read-only turn (turn_record.READ_ONLY: a failed job's investigation) runs alone: root treats every
-    process of the bridge's service as part of it (ra_common/turn.py), so it starts only when nothing else
-    runs, and nothing starts beside it.
+  - a read-only turn (turn_record.READ_ONLY) runs alone so root can attribute detached processes in the
+    bridge's service to it (ra_common/turn.py).
 Running turns are in bridge.running (lane -> Turn); /new, the stay button, /chats, idle notices and albums look
 only at their chat's (lib/chat/bridge_controls.py). Each worker's thread knows its turn (chat_turn.current_turn()), so
 the turn trace event gets queue_ms / slot_wait_ms / concurrency even for unattended turns (lib/tracing/tracing.py).
@@ -48,8 +47,9 @@ def lane(body):
 
 
 def exclusive(body):
-    """A read-only turn (a failed job's investigation): runs with no other turn (pick)."""
-    return any(body.get(k) for k in turn_record.READ_ONLY)
+    """A read-only turn runs with no other turn (pick)."""
+    return (body.get("task") or {}).get("kind") in turn_record.READ_ONLY or any(
+        body.get(k) for k in turn_record.READ_ONLY)
 
 
 INTERRUPTED = {"chat": "Send your message again.", "task": "It runs again at its next scheduled time, if any."}
@@ -136,8 +136,8 @@ class Workers:
             item.get("settings_waited") and lane(item["body"]) == key and item["sent"] < sent
             for item in self.pending.values())
 
-    def claim_checkin(self, body):
-        """Reserve a check-in occurrence before acknowledging SQS. Call with cond held."""
+    def claim_checkin(self, body, *, started=False):
+        """Record a pending or started check-in. Pending receipts can be picked up again. With cond held."""
         task = body.get("task") or {}
         if task.get("kind") != "checkin":
             return True
@@ -152,15 +152,28 @@ class Workers:
         except FileNotFoundError:
             receipts = {}
         if not isinstance(receipts, dict):
-            raise ValueError("check-in receipts must be a mapping")
-        if occurrence in receipts:
+            raise TypeError("check-in receipts must be a mapping")
+        now = int(time.time())
+        # Older receipts were integer timestamps and already meant the queue message was taken.
+        receipts = {key: {"at": value, "started": True} if isinstance(value, int) else value
+                    for key, value in receipts.items()}
+        receipts = {key: value for key, value in receipts.items() if value["at"] > now - CHECKIN_RECEIPT_TTL}
+        if receipts.get(occurrence, {}).get("started"):
             tracing.write_action("bridge", "checkin.dispatch", "noop", "already_taken", trace_id)
             return False
-        now = int(time.time())
-        receipts = {key: taken for key, taken in receipts.items() if taken > now - CHECKIN_RECEIPT_TTL}
-        receipts[occurrence] = now
+        receipts[occurrence] = {"at": now, "started": started}
         write_json(path, receipts)
         return True
+
+    def checkin_receipt(self, body, *, started=False):
+        """Return None when the receipt is unavailable so the worker leaves SQS unacknowledged."""
+        try:
+            return self.claim_checkin(body, started=started)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"couldn't record check-in receipt: {e!r}")
+            tracing.write_action("bridge", "checkin.dispatch", "failed", "receipt_unavailable",
+                                 tracing.valid_trace_id(body.get("trace_id")))
+            return None
 
     def next_message(self):
         """Blocks until pick() allows a pending message; takes it as a running Turn in its lane."""
@@ -171,20 +184,16 @@ class Workers:
                     self.cond.wait()
                     continue
                 item = self.pending.pop(mid)
-                try:
-                    claimed = self.claim_checkin(item["body"])
-                except (OSError, ValueError) as e:
-                    # Keep the SQS message available for redelivery after a write failure.
-                    log(f"couldn't record check-in receipt: {e!r}")
-                    tracing.write_action("bridge", "checkin.dispatch", "failed", "receipt_unavailable",
-                                         tracing.valid_trace_id(item["body"].get("trace_id")))
+                claimed = self.checkin_receipt(item["body"])
+                if claimed is None:
                     continue
                 if claimed:
                     break
                 self.done.append(mid)
                 self.delete(item["handle"])
-            self.done.append(mid)
             body, now = item["body"], time.monotonic()
+            if (body.get("task") or {}).get("kind") != "checkin":
+                self.done.append(mid)
             turn = Turn(lane(body), self.tb.turn_kind(body), self.lock, item["sent"], body)
             turn.started_at, turn.exclusive = now, exclusive(body)
             turn.settings_waited = item.get("settings_waited", False)
@@ -218,17 +227,30 @@ class Workers:
         while True:
             item, turn = self.next_message()
             set_current_turn(turn)
-            # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
-            for h in item.get("handles") or [item["handle"]]:
-                if h:
-                    self.delete(h)
-            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn or investigation runs at most once
-            job_failures.taken(item)
             try:
-                self.handle_message(item["body"], turn)
+                if (item["body"].get("task") or {}).get("kind") == "checkin":
+                    self.run_checkin(item, turn)
+                else:
+                    # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
+                    for h in item.get("handles") or [item["handle"]]:
+                        if h:
+                            self.delete(h)
+                    mail_turns.taken(item)  # a spooled forwarded-email turn or investigation runs at most once
+                    job_failures.taken(item)
+                    self.handle_message(item["body"], turn)
             finally:
                 set_current_turn(None)
                 self.finished(turn, item["body"])
+
+    def run_checkin(self, item, turn):
+        """Keep SQS unacknowledged until dispatch; persist the start before running the prompt."""
+        with self.cond:
+            started = self.checkin_receipt(item["body"], started=True)
+        if started is None:
+            return
+        if started:
+            self.handle_message(item["body"], turn)
+        self.delete(item["handle"])
 
     def run_setting_turn(self, body, turn, change):
         """Release the worker at the settings deadline even if a check is still returning."""
