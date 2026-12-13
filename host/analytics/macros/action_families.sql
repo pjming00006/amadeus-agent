@@ -11,7 +11,7 @@
 {% macro agent_action_families() %}
   {{ return(['tg', 'tasks', 'chats', 'devchat', 'mailchat', 'peer', 'overview', 'group_card', 'chat', 'bridge', 'elsewhere', 'decision',
              'dev_job', 'pr_validate', 'pr_sync', 'ci', 'git', 'site_ladder', 'sandbox', 'memory_backup', 'route', 'capabilities',
-             'mcp', 'vault', 'awake', 'owner_notice', 'checkin']) }}
+             'mcp', 'vault', 'awake', 'owner_notice']) }}
 {% endmacro %}
 
 {#
