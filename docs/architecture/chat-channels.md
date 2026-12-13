@@ -328,9 +328,9 @@ The agent's tools get the chat from the turn's environment and pass its platform
 
 `tests/fakechat.py` is a made-up platform, fakechat, with every adapter the path from a chat message to a scheduled
 task's result needs. `tests/test_fake_platform_e2e.py` drives it through the real neutral code with Telegram's send
-paths and every socket call patched to raise and recorded (so a call the code catches still fails the check):
-message in, turn, reply, the agent's `agent-tasks create`, the Confirm card, the owner's tap, the task firing, the
-unattended turn and its result in the chat. A real platform needs the same pieces:
+paths, new internet sockets, socket sends and the system resolver patched to raise and recorded (so a call the code
+catches still fails the check): message in, turn, reply, the agent's `agent-tasks create`, the Confirm card, the
+owner's tap, the task firing, the unattended turn and its result in the chat. A real platform needs the same pieces:
 
 1. **Inbound (Lambda).** An entry next to `telegram_bot.py` that checks the request really comes from the platform,
    turns a message into an `inbound.Message` for `inbound_rules.handle` and a button tap into a `cards.Tap` (with
@@ -351,8 +351,8 @@ The agent's tools need nothing new: the turn sets `RA_PLATFORM` and `agent-tasks
 
 What still only works through Telegram (file:line on `main` at c3b6552, and the step it blocks). Each has two tests
 in `tests/test_fake_platform_e2e.py`: `test_<name>_today` asserts the exact symptom it causes now, and `test_<name>`
-is an expected failure asserting what the step should do. Fixing one fails the first and makes the second an
-unexpected success: then move the step into the done check.
+asserts what the step should do and is expected to fail with that symptom only (any other failure fails it). Fixing
+one fails the first and makes the second an unexpected success: then move the step into the done check.
 
 - **A fired task's queue body names no platform** (step f, `firing_platform`). `handler.py:601-608`
   (`handle_scheduled`) queues the task's bare `chat_id`.

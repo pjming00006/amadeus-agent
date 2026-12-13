@@ -14,18 +14,21 @@ One process holds both sides (the Lambda's src/ and the host's lib/ have no modu
 test_message_to_result's steps (a-h) are the plan's done check. Each coupling in COUPLINGS (also listed in
 docs/architecture/chat-channels.md, "Couplings left") is a step that can only pass through Telegram code today, and has
 two tests: test_<name>_today, an ordinary test that runs the step's prerequisites and asserts the exact symptom the
-coupling causes now, and test_<name>, an expectedFailure that asserts what the step should do. Fixing a coupling makes
-the first fail (the symptom is gone) and the second an unexpected success: move the step into the done check then.
+coupling causes now, and test_<name>, which asserts what the step should do and is expected to fail only with that
+symptom (coupling(): any other failure, a prerequisite's included, fails it). Fixing a coupling makes the first fail
+(the symptom is gone) and the second an unexpected success: move the step into the done check then.
 """
 
 import contextlib
 import copy
 import dataclasses
+import functools
 import inspect
 import io
 import json
 import os
 import pathlib
+import _socket
 import socket
 import sys
 import tempfile
@@ -270,19 +273,35 @@ def telegram_send_paths():
 
 
 SOCKET_CALLS = ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg", "sendfile")
+RESOLVER = ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo")
+INTERNET = (socket.AF_INET, socket.AF_INET6)
+
+
+def no_internet_sockets(real_init):
+    """socket.socket.__init__ that refuses (and records) a new internet socket; a local one (AF_UNIX) is made."""
+    def init(sock, family=-1, type=-1, proto=-1, fileno=None):
+        if fileno is None and (family == -1 or family in INTERNET):  # -1: socket.socket's default, AF_INET
+            NETWORK.append("socket(AF_INET)" if family in (-1, socket.AF_INET) else "socket(AF_INET6)")
+            raise TelegramCalled("an internet socket was created")
+        real_init(sock, family, type, proto, fileno)
+    return init
 
 
 def guard_transport(stack):
-    """Every Telegram send path and every socket call raises for the life of stack, recorded first: step h asserts
-    the records are empty, so a call the code under test catches still fails the check."""
+    """For the life of stack, every Telegram send path, every new internet socket, every socket send or connect and
+    every call to the system resolver (socket's and _socket's) raises, recorded first: step h asserts the records
+    are empty, so a call the code under test catches still fails the check."""
     TELEGRAM.clear()
     NETWORK.clear()
     for target, name in telegram_send_paths():
         stack.enter_context(mock.patch.object(target, name, telegram_raises(f"{target.__name__}.{name}")))
+    stack.enter_context(mock.patch.object(socket.socket, "__init__", no_internet_sockets(socket.socket.__init__)))
     for name in SOCKET_CALLS:
         stack.enter_context(mock.patch.object(socket.socket, name, no_network(name)))
-    for name in ("create_connection", "getaddrinfo"):
-        stack.enter_context(mock.patch.object(socket, name, no_network(name)))
+    for module in (socket, _socket):
+        for name in ("create_connection", *RESOLVER):
+            if hasattr(module, name):
+                stack.enter_context(mock.patch.object(module, name, no_network(f"{module.__name__}.{name}")))
 
 
 class OtherChannel(fakechat.Channel):
@@ -402,6 +421,12 @@ class Fixture:
         self.assertTrue(self.store.get(task_id).enabled)
         return task_id
 
+    def tearDown(self):
+        # A coupling test (expectedFailure) that failed for another reason than its symptom: fail it here, where
+        # unittest doesn't expect a failure (see coupling()).
+        if getattr(self, "not_the_coupling", None):
+            self.fail(self.not_the_coupling)
+
     def assert_nothing_reached_telegram(self):
         self.assertEqual((TELEGRAM, NETWORK, self.world.unsupported), ([], [], []))
 
@@ -476,31 +501,68 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assert_nothing_reached_telegram()
 
     def test_the_guard_records_calls_the_code_catches(self):
-        """Step h's records: a Telegram path or socket call that production code catches is still recorded."""
-        for call in (lambda: telegram_bot.webhook_call("sendMessage", chat_id=1, text="x"),
-                     lambda: telegram_bot.telegram_api("sendMessage", chat_id=1, text="x"),
-                     lambda: urllib.request.urlopen("https://example.invalid/"),
-                     lambda: telegram_cards.reply(cards.Card(1, "x"))):
-            try:
-                call()
-            except TelegramCalled:
-                pass
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            for call in (lambda: udp.sendto(b"x", ("192.0.2.1", 9)), lambda: udp.connect(("192.0.2.1", 9)),
-                         lambda: socket.create_connection(("192.0.2.1", 9))):
-                try:
-                    call()
-                except TelegramCalled:
-                    pass
-        self.assertEqual(TELEGRAM, ["telegram_bot.webhook_call", "telegram_bot.telegram_api", "urllib.request.urlopen",
+        """Step h's records: a Telegram path, a socket or a DNS lookup that production code catches is still
+        recorded, and the real resolver is never reached."""
+        resolver = mock.Mock(side_effect=AssertionError("the system resolver was reached"))
+        with mock.patch.object(_socket, "gethostbyname", resolver):
+            guard = contextlib.ExitStack()
+            with guard:
+                guard_transport(guard)  # over the fixture's guard, with a resolver that must stay unreached
+                calls = [
+                    lambda: telegram_bot.webhook_call("sendMessage", chat_id=1, text="x"),
+                    lambda: telegram_bot.telegram_api("sendMessage", chat_id=1, text="x"),
+                    lambda: urllib.request.urlopen("https://example.invalid/"),
+                    lambda: telegram_cards.reply(cards.Card(1, "x")),
+                    lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM),
+                    lambda: socket.socket(),
+                    lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM),
+                    lambda: socket.create_connection(("192.0.2.1", 9)),
+                    lambda: socket.gethostbyname("example.invalid"),
+                    lambda: socket.getaddrinfo("example.invalid", 443),
+                    lambda: _socket.gethostbyname("example.invalid"),
+                ]
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as local:  # local sockets can be made
+                    calls.append(lambda: local.sendto(b"x", "/nonexistent"))
+                    for call in calls:
+                        try:
+                            call()
+                        except TelegramCalled:
+                            pass
+                telegram, network = list(TELEGRAM), list(NETWORK)
+        resolver.assert_not_called()
+        self.assertEqual(telegram, ["telegram_bot.webhook_call", "telegram_bot.telegram_api", "urllib.request.urlopen",
                                     "telegram_cards.reply"])
-        self.assertEqual(NETWORK, ["sendto", "connect", "create_connection"])
+        self.assertEqual(network, ["socket(AF_INET)", "socket(AF_INET)", "socket(AF_INET6)", "socket.create_connection",
+                                   "socket.gethostbyname", "socket.getaddrinfo", "_socket.gethostbyname", "sendto"])
         TELEGRAM.clear()
         NETWORK.clear()
 
 
+class CouplingSymptom(AssertionError):
+    """The documented symptom of a coupling (COUPLINGS): the one failure its expectedFailure test may have."""
+
+
+def coupling(name):
+    """expectedFailure for exactly the symptom of COUPLINGS[name]: the test raises CouplingSymptom when it sees it.
+    Any other failure, a prerequisite's included, fails the test in tearDown, where unittest expects none; a pass is
+    an unexpected success (the coupling is fixed)."""
+    def wrap(test):
+        @functools.wraps(test)
+        def run(self):
+            try:
+                test(self)
+            except CouplingSymptom:
+                raise
+            except BaseException as e:
+                self.not_the_coupling = f"{name}: failed for another reason than {COUPLINGS[name]!r}: {e!r}"
+                raise
+        return unittest.expectedFailure(run)
+    return wrap
+
+
 class CouplingTest(Fixture, unittest.TestCase):
-    """Couplings left: for each, the symptom today (an ordinary test) and the step it blocks (an expected failure)."""
+    """Couplings left. For each: what the step does today (probe), the symptom it shows (is_<name>), an ordinary test
+    of that symptom, and the step's expected outcome under coupling(), which expects only that symptom."""
 
     maxDiff = None
 
@@ -513,12 +575,19 @@ class CouplingTest(Fixture, unittest.TestCase):
         self.assertEqual((fired["task"]["id"], fired["chat_id"]), (task_id, self.world.dm()))
         return fired
 
-    def test_firing_platform_today(self):
-        self.assertNotIn("platform", self.fired_body(), COUPLINGS["firing_platform"])
+    @staticmethod
+    def is_firing_platform(fired):
+        return "platform" not in fired
 
-    @unittest.expectedFailure
+    def test_firing_platform_today(self):
+        self.assertTrue(self.is_firing_platform(self.fired_body()), COUPLINGS["firing_platform"])
+
+    @coupling("firing_platform")
     def test_firing_platform(self):
-        self.assertEqual(self.fired_body().get("platform"), "fakechat", COUPLINGS["firing_platform"])
+        fired = self.fired_body()
+        if self.is_firing_platform(fired):
+            raise CouplingSymptom(COUPLINGS["firing_platform"])
+        self.assertEqual(fired["platform"], "fakechat")
 
     # f) the host delivers a fired task on its own channel, whatever platform its body names
 
@@ -538,80 +607,98 @@ class CouplingTest(Fixture, unittest.TestCase):
         self.assertEqual(self.agent.envs[-1]["RA_TASK_KIND"], "task")
         return self.world.in_chat(self.world.dm(), "host")[before:], other.in_chat(other.dm(), "host")
 
+    @staticmethod
+    def is_bridge_one_channel(shown):
+        on_fakechat, on_otherchat = shown
+        return on_fakechat == [] and len(on_otherchat) == 1 and "The build is green." in on_otherchat[0].text
+
     def test_bridge_one_channel_today(self):
-        on_fakechat, on_otherchat = self.deliver_on_otherchat()
-        self.assertEqual(on_fakechat, [], COUPLINGS["bridge_one_channel"])
-        self.assertIn("The build is green.", on_otherchat[-1].text, COUPLINGS["bridge_one_channel"])
+        shown = self.deliver_on_otherchat()
+        self.assertTrue(self.is_bridge_one_channel(shown), f"{COUPLINGS['bridge_one_channel']}: {shown}")
 
-    @unittest.expectedFailure
+    @coupling("bridge_one_channel")
     def test_bridge_one_channel(self):
-        on_fakechat, on_otherchat = self.deliver_on_otherchat()
-        self.assertEqual(on_otherchat, [], COUPLINGS["bridge_one_channel"])
-        self.assertIn("The build is green.", on_fakechat[-1].text, COUPLINGS["bridge_one_channel"])
+        shown = self.deliver_on_otherchat()
+        if self.is_bridge_one_channel(shown):
+            raise CouplingSymptom(COUPLINGS["bridge_one_channel"])
+        on_fakechat, on_otherchat = shown
+        self.assertEqual(on_otherchat, [])
+        self.assertIn("The build is green.", on_fakechat[-1].text)
 
-    # a) a user who isn't allowed
+    # a) a user who isn't allowed, and the note that the host is starting: answered on Telegram
 
     def stranger_says_hello(self):
-        """-> the Telegram path the Lambda reached, or None if it answered without Telegram."""
+        """-> the Telegram paths the Lambda reached (it raises at the first), [] if it answered without Telegram."""
         self.world.add_room(self.world.dm(STRANGER), None, {STRANGER})  # their own chat with the bot
         try:
             self.say("hello", user=STRANGER)
         except TelegramCalled:
-            return TELEGRAM[-1]
-        finally:
-            self.assertEqual(self.chat_bodies(), [])
-        return None
-
-    def test_refusal_today(self):
-        self.assertEqual(self.stranger_says_hello(), "telegram_cards.reply", COUPLINGS["refusal"])
-        self.assertEqual(TELEGRAM, ["telegram_cards.reply"])
-        TELEGRAM.clear()
-
-    @unittest.expectedFailure
-    def test_refusal(self):
-        self.assertIsNone(self.stranger_says_hello(), COUPLINGS["refusal"])
-        self.assertIn("Not authorized", self.world.in_chat(self.world.dm(STRANGER), "lambda")[-1].text)
-
-    # a) the note that the host is starting
+            pass
+        self.assertEqual(self.chat_bodies(), [])
+        return list(TELEGRAM)
 
     def hello_while_host_starts(self):
-        """-> the Telegram path the Lambda reached, or None if it answered without Telegram."""
+        """-> the Telegram paths the Lambda reached (it raises at the first), [] if it answered without Telegram."""
         self.ec2.state = "pending"
         try:
             self.say("hello")
         except TelegramCalled:
-            return TELEGRAM[-1]
-        finally:
-            [body] = self.chat_bodies()
-            self.assertEqual((body["platform"], body["chat_id"]), ("fakechat", self.world.dm()))
-        return None
+            pass
+        [body] = self.chat_bodies()
+        self.assertEqual((body["platform"], body["chat_id"], body["text"]), ("fakechat", self.world.dm(), "hello"))
+        return list(TELEGRAM)
 
-    def test_waking_note_today(self):
-        self.assertEqual(self.hello_while_host_starts(), "telegram_cards.reply", COUPLINGS["waking_note"])
-        self.assertEqual(TELEGRAM, ["telegram_cards.reply"])
+    @staticmethod
+    def is_answered_on_telegram(reached):
+        return reached == ["telegram_cards.reply"]
+
+    def test_refusal_today(self):
+        self.assertTrue(self.is_answered_on_telegram(self.stranger_says_hello()), COUPLINGS["refusal"])
         TELEGRAM.clear()
 
-    @unittest.expectedFailure
+    @coupling("refusal")
+    def test_refusal(self):
+        if self.is_answered_on_telegram(self.stranger_says_hello()):
+            raise CouplingSymptom(COUPLINGS["refusal"])
+        self.assertEqual(TELEGRAM, [])
+        self.assertIn("Not authorized", self.world.in_chat(self.world.dm(STRANGER), "lambda")[-1].text)
+
+    def test_waking_note_today(self):
+        self.assertTrue(self.is_answered_on_telegram(self.hello_while_host_starts()), COUPLINGS["waking_note"])
+        TELEGRAM.clear()
+
+    @coupling("waking_note")
     def test_waking_note(self):
-        self.assertIsNone(self.hello_while_host_starts(), COUPLINGS["waking_note"])
+        if self.is_answered_on_telegram(self.hello_while_host_starts()):
+            raise CouplingSymptom(COUPLINGS["waking_note"])
+        self.assertEqual(TELEGRAM, [])
         self.assertIn("Host starting", self.world.in_chat(self.world.dm(), "lambda")[-1].text)
 
     # c) agent-tasks with Telegram switched off
 
     def agent_tasks_without_telegram(self):
+        """-> (agent-tasks' answer, the requests it sent the Lambda)."""
         env = {"RA_CHAT_ID": self.world.dm(), "RA_PLATFORM": "fakechat", "RA_USER_ID": self.owner}
         with mock.patch.object(instance_switches, "load", lambda: {"channels": {"telegram": False}}):
-            return self.agent.agent_tasks(env, "list")
+            out = self.agent.agent_tasks(env, "list")
+        return out, list(self.agent.requests)
+
+    @staticmethod
+    def is_switch(seen):
+        return seen == ({"ok": False, "error": "Telegram is disabled on this install"}, [])
 
     def test_switch_today(self):
-        out = self.agent_tasks_without_telegram()
-        self.assertEqual(out, {"ok": False, "error": "Telegram is disabled on this install"}, COUPLINGS["switch"])
-        self.assertEqual(self.agent.requests, [], "refused before asking the Lambda")
+        seen = self.agent_tasks_without_telegram()
+        self.assertTrue(self.is_switch(seen), f"{COUPLINGS['switch']}: {seen}")
 
-    @unittest.expectedFailure
+    @coupling("switch")
     def test_switch(self):
-        out = self.agent_tasks_without_telegram()
-        self.assertTrue(out["ok"], f"{COUPLINGS['switch']}: {out}")
+        seen = self.agent_tasks_without_telegram()
+        if self.is_switch(seen):
+            raise CouplingSymptom(COUPLINGS["switch"])
+        out, requests = seen
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([r["action"] for r in requests], ["list"])
 
 
 class TextOwnerTest(Fixture, unittest.TestCase):
@@ -631,18 +718,26 @@ class TextOwnerTest(Fixture, unittest.TestCase):
             return e, self.store.get(task_id)
         return None, self.store.get(task_id)
 
-    def test_owner_today(self):
-        error, task = self.owner_confirms()
-        self.assertIsInstance(error, ValueError, COUPLINGS["owner"])
-        self.assertIn("invalid literal for int() with base 10: 'U-ann'", str(error))
+    @staticmethod
+    def is_owner(seen):
+        """owner_chat()'s int() of U-ann, raised from email_approval.py, and the task still pending."""
+        error, task = seen
+        if not isinstance(error, ValueError) or str(error) != "invalid literal for int() with base 10: 'U-ann'":
+            return False
         last = traceback.extract_tb(error.__traceback__)[-1]
-        self.assertEqual((pathlib.Path(last.filename).name, last.name), ("email_approval.py", "owner_chat"))
-        self.assertFalse(task.enabled)
+        return (pathlib.Path(last.filename).name, last.name) == ("email_approval.py", "owner_chat") and not task.enabled
 
-    @unittest.expectedFailure
+    def test_owner_today(self):
+        seen = self.owner_confirms()
+        self.assertTrue(self.is_owner(seen), f"{COUPLINGS['owner']}: {seen}")
+
+    @coupling("owner")
     def test_owner(self):
-        error, task = self.owner_confirms()
-        self.assertIsNone(error, COUPLINGS["owner"])
+        seen = self.owner_confirms()
+        if self.is_owner(seen):
+            raise CouplingSymptom(COUPLINGS["owner"])
+        error, task = seen
+        self.assertIsNone(error)
         self.assertTrue(task.enabled)
 
 
