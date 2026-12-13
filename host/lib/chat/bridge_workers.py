@@ -222,7 +222,10 @@ class Workers:
         try:
             if body.get("command") == "idle_summary":
                 return self.run_idle_summary(body, turn)
-            result = self.tb.handle(self.notices, self.allowed, self.state, body, turn)
+            turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)
+            result = self.tb.handle(turn.channel, self.allowed, self.state, body, turn)
+            if turn.channel is not self.notices:
+                self.mark_platform(turn.key, turn.channel.platform)
         except Exception as e:  # noqa: BLE001
             log(f"error handling message: {e!r}")
             result = "error", "command_failed"
@@ -256,11 +259,15 @@ class Workers:
             if turn.kind == "chat":
                 turn.abort("stopping")
             try:
-                chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
+                channel = getattr(turn, "channel", None) or self.notices
+                if channel is self.notices:
+                    chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
+                else:  # another platform's chat id is its own text
+                    chat = (turn.body or {}).get("chat_id", turn.key)
                 text = notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
                               "while this was running.", INTERRUPTED[turn.kind])
-                self.notices.send_text(owner_notice.Origin(chat), text,
-                                       reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
+                channel.send_text(owner_notice.Origin(chat), text,
+                                  reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
             except Exception as e:  # noqa: BLE001
                 log(f"couldn't send the interrupted notice to chat {turn.key}: {e!r}")
         tracing.write_action("bridge", "bridge.drain", "ok", "interrupted" if left else None, trace_id=tracing.new_trace_id(),

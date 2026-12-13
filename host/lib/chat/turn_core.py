@@ -168,12 +168,18 @@ def now_text(tz_name=None):
     return chat_files.local_now(tz_name or timezone_name()).strftime("%A %Y-%m-%d %H:%M")
 
 
-NOTICES = None  # the bridge's notice sender (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
+NOTICES = None  # the bridge's main channel (Bridge sets it): side notices of a run_agent outside a bridge turn
+
+
+def turn_channel():
+    """The channel of the turn this worker thread runs (Bridge.dispatch_turn sets Turn.channel: its body's platform's),
+    else the bridge's main one: where run_agent's side notices (gpu_wake's) go."""
+    return getattr(current_turn(), "channel", None) or NOTICES
 
 
 def turn_platform():
-    """The chat platform of the turns this bridge runs (its channel's), for RA_PLATFORM."""
-    return getattr(NOTICES, "platform", None) or DEFAULT_PLATFORM
+    """The chat platform of the turn being run (its channel's), for RA_PLATFORM."""
+    return getattr(turn_channel(), "platform", None) or DEFAULT_PLATFORM
 
 
 def agent_features(agent, model=None, *, timeout=10):  # optional provider_features, as a set; model: the conversation's
@@ -257,7 +263,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
-    down = gpu_wake.before_turn(RA_ROOT, agent, NOTICES, chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    down = gpu_wake.before_turn(RA_ROOT, agent, turn_channel(), chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)

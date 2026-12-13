@@ -536,7 +536,7 @@ class BridgeAccountTest(TempHome):
 
         cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
         argv = ["agent-tasks", "followup", "--in", "2d", "--reason", "hotel", "--prompt", "check mail"]
-        with mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+        with mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
                 mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
                 mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
                 mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", io.StringIO()) as out:

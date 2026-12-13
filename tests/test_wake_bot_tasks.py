@@ -560,6 +560,22 @@ class TasksTest(unittest.TestCase):
             self.confirm(out["id"], msg)  # the owner (42, the first allowlisted user)
         self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
 
+    def test_owner_tap_with_a_numeric_telegram_id(self):
+        """Neutral code keeps the owner's id as text; only the Telegram adapter turns it into the int chat id of
+        the owner's private chat. A numeric Telegram id confirms as it always did."""
+        approval = tasks.email_approval
+        with unittest.mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "42,43"}), \
+                unittest.mock.patch.object(h, "ALLOWED_USER_IDS", {"42", "43"}):
+            self.assertEqual((approval.owner_id(), approval.owner_chat()), ("42", 42))
+            self.assertEqual([approval.is_owner(u) for u in (42, "42", 43, "43", None)],
+                             [True, True, False, False, False])
+            out = self.create(at="2026-11-25 09:00", summary="Tomorrow 09:00")
+            r = self.confirm(out["id"], self.confirmation(out))
+        edit = json.loads(r["body"])
+        self.assertEqual((edit["method"], edit["chat_id"]), ("editMessageText", 7))
+        self.assertTrue(edit["text"].endswith(f"✅ Confirmed: /cancel {out['id']} stops it"))
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+
     def test_cancel_says_why_it_failed(self):
         out = tasks.handle_request({"action": "cancel", "id": "t9999"})
         self.assertEqual(out, {"ok": False, "id": "t9999", "not_found": True, "error":

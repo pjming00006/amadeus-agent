@@ -76,6 +76,7 @@ class Turn:
         self.change = None      # settings tap whose preflight may release this turn before it returns
         self.exclusive = False  # a read-only turn that runs alone (Bridge.pick)
         self.queue = {}         # Bridge.next_message: queue_ms, slot_wait_ms, concurrency (turn trace event)
+        self.channel = None     # Bridge.dispatch_turn: the channel of its body's platform (turn_core.turn_channel)
         self._plock = threading.Lock()
 
     @staticmethod
