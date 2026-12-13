@@ -60,6 +60,7 @@ from chat import dev_chat
 from chat import group_cards
 from chat.chat_turn import run_with_typing
 from chat import overview
+from chat import transcript_record
 from devjobs import ci_results, dev_job_gates
 from devjobs import pr_sync
 from ra_common import Failed, Refused
@@ -588,7 +589,8 @@ class Controls:
             elif sw:
                 rerun = None if sw.get("no_turn") else {
                     k: sw.get(k) for k in (
-                        "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
+                        "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to",
+                        "attachment_count")}
                 back = conversations.go_back(chat, sw["id"])
 
             if back or later is not None:
@@ -691,20 +693,26 @@ class Controls:
         with self.lock, self.cond:
             if turn.aborted or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
                 reason = "stopping" if turn.abort_reason == "stopping" else "superseded"
-                record("refused", reason)
-                return "refused", reason
-            if not summary:  # the chat stays where it is; setting_report says why
-                record("error", reason)
-                return "error", reason
-            previous = self.state[key]
-            parked = dict(previous, session=resumed) if resumed else previous
-            fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
-            tb.save_chat(self.state, key, fresh, change=change)
-            turn.committed = True
-        record("ok")
-        self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
-                                    "Your next message gets the previous conversation's summary.",
-                                    "Reply to an old message to go back to it."))
+                outcome = "refused"
+            elif not summary:  # the chat stays where it is; setting_report says why
+                outcome = "error"
+            else:
+                previous = self.state[key]
+                parked = dict(previous, session=resumed) if resumed else previous
+                fresh = tb.fresh_conversation(parked, profile_id, turn.sent, previous_summary=summary)
+                tb.save_chat(self.state, key, fresh, change=change)
+                turn.committed = True
+                outcome, reason = "ok", None
+        record(outcome, reason)
+        try:
+            if outcome != "ok":
+                return outcome, reason
+            self.setting_reply(chat_id, notice("🆕 New conversation", ("Profile", chat_selection.name(profile_id)),
+                                        "Your next message gets the previous conversation's summary.",
+                                        "Reply to an old message to go back to it."))
+        finally:
+            transcript_record.record(self.notices, chat_id, "chat", trace, "", agent=agent, profile_id=profile_id,
+                                     conv_id=turn.conv_id, outcome="no_update" if outcome == "ok" else outcome)
 
     def idle_tick(self, t=None):
         """Show the idle notices that are due and remove out-of-date ones' buttons (lib/chat/chat_idle.py); at

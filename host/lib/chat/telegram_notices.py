@@ -79,7 +79,7 @@ class TelegramNotices:
                 return Delivery([])
             destination = configured_private(self._config)
         chat = _chat(destination)
-        errors = []
+        errors, parts = [], []
         if buttons and isinstance(buttons[0], CommandButton):
             prefixes = {"decide_job": "jobdecision"}
             options["buttons"] = [(button.label, f"{prefixes[button.command]}:{button.token}") for button in buttons]
@@ -89,10 +89,10 @@ class TelegramNotices:
                 options["markdown"] = False
             if telegram_format.size(text) > card_limit:
                 text = text.encode("utf-16-le")[:2 * (card_limit - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
-        ids = self._client.send(chat, text, errors=errors, **options)
+        ids = self._client.send(chat, text, errors=errors, sent=parts, **options)
         gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
-        return Delivery(ids, telegram_destination(chat), failure, bool(errors))
+        return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
 
     def send_answer(self, destination, text, *, reply_to=None):
         """Send an agent's Markdown as Telegram HTML, long answers in parts."""

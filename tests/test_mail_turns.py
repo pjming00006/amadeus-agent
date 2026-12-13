@@ -204,7 +204,7 @@ class BridgeTest(Base):
             self.assertNotIn("ignored", self.tg.sent[-1]["text"])
             self.assertIn("Mail chat off", mail_turns.command(notice_sender(self.tg), OWNER, -123, "/mailchat off"))
             self.assertEqual([c.args[1] for c in traces.call_args_list if c.args[1] != "route.resolve"],
-                             ["mailchat.set", "mailchat.fallback", "mailchat.off"])
+                             ["mailchat.set", "bridge.transcript", "mailchat.fallback", "mailchat.off"])
 
     def test_mail_turn_keeps_the_fallback_selected_at_queue_time(self):
         old, new = "-123", -100123
@@ -407,7 +407,7 @@ class BridgeTest(Base):
         self.assertEqual(self.tg.sent[-1]["chat_id"], OWNER)
         conv = self.bridge.state[OWNER]["convs"][self.CONV]
         self.assertEqual(conv["session"], "claude-s1")
-        self.assertEqual([c.args[1:3] for c in traces.call_args_list], [("peer.resume", "ok")])
+        self.assertEqual([c.args[1:3] for c in traces.call_args_list], [("peer.resume", "ok"), ("bridge.transcript", "ok")])
 
     def test_resume_falls_back_when_the_destination_is_no_longer_usable(self):
         cases = [("conversation_gone", OWNER, None), ("account_changed", OWNER, "alt"),

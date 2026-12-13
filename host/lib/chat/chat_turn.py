@@ -16,7 +16,7 @@ import job_routes
 import named_profiles
 import route_dispatch
 from chat import owner_notice
-from chat import chat_idle, chat_selection, conversations
+from chat import chat_idle, chat_selection, conversations, transcript_record
 from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
 from chat import settings_barrier
@@ -70,6 +70,7 @@ class Turn:
         self.nudge_token = None  # size notice this turn is publishing after committing its reply
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
+        self.transcript_recorded = False  # shared with any automatic fallback for this turn
         self.conv_id = None     # the conversation it runs in: RA_CONV_ID (agent-dev's job origin)
         self.started_at = time.monotonic()  # Bridge.next_message: when its worker took it
         self.settings_waited = False
@@ -188,15 +189,16 @@ def run_with_typing(run_agent, notices, agent, session, text, msg, turn=None, im
 
 
 def keep_for_stay(tb, notices, state, key, msg, turn, sw, text, brief, images, need, message=None, *,
-                  preserve_route=False, saved_files=()):
+                  preserve_route=False, saved_files=(), attachment_count=None):
     """Save the switched turn for Stay in Previous. If the owner already tapped while the files
     were downloading, go back now and return the restored (agent, session, account)."""
     with turn.lock:
         chat = state.get(key) or {}
         switch = chat.get("switch") or {}
         stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
-        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need, message,
-                                                                  saved_files=saved_files, reply_to=msg.get("reply_to"))
+        back = None if turn.aborted else conversations.keep_prompt(
+            chat, sw, text, brief, images, need, message, saved_files=saved_files, reply_to=msg.get("reply_to"),
+            attachment_count=attachment_count)
         sel = tb.current_selection(state, key, preserve_route=preserve_route) if back else None
         tb.save_state(state)
     if stay_trace_id:
@@ -398,8 +400,10 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
                   f"{back_cmd} switches back.")
     channel.send_text(owner_notice.Origin(chat_id), text)
     images = stalled.get("images") or []
+    paths = stalled.get("attachment_paths") or images
+    attachment_count = stalled.get("attachment_count", len(paths) or int(bool(needs)))
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
-             "attachments": 1 if needs or images else 0}
+             "attachments": attachment_count}
     prompt = with_summary(handoff_prompt(chat_selection.name(old_profile, registry), history, last, registry=registry), summary)
 
     def attempt(sel, step):
@@ -410,7 +414,17 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
             return route_dispatch.Attempt(reply, None, stop=True)
         return attempt_of(turn, reply, trace)
 
-    result, note = dispatch(tb, route, selected, None, attempt, needs, agents, registry, trace_id)
+    def append(outcome, reply_text=""):
+        turn.transcript_recorded = True
+        transcript_record.record(channel, key, "chat", trace, stalled.get("caption", stalled.get("message")) or "",
+                                 agent=agent, profile_id=id_, conv_id=turn.conv_id, outcome=outcome,
+                                 reply_text=reply_text, paths=paths, attachment_count=attachment_count)
+
+    try:
+        result, note = dispatch(tb, route, selected, None, attempt, needs, agents, registry, trace_id)
+    except Exception:
+        append("error")
+        raise
     session, reply, limit = ran(result)
     failed = limit is None and trace.get("outcome") == "error"
     if failed:
@@ -435,13 +449,21 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
         conv = conversations.record(chat, tb.default_agent(), last, chat_idle.context_of(turn.metrics)
                                     if limit is None else None)
     if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
+        append("aborted")
         return
-    if limit is not None:
-        return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
-                              inbound=inbound)
-    display = reply if failed else tb.labeled(label, reply)
-    ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False)
-    conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts if limit is None else None)
+    display, ids, parts, outcome = "", [], [], "error"
+    try:
+        if limit is not None:
+            outcome = transcript_record.reply_outcome(trace, limited=True)
+            return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
+                                  inbound=inbound)
+        display = reply if failed else tb.labeled(label, reply)
+        ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False)
+        outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
+        conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts)
+    finally:
+        if not turn.transcript_recorded:
+            append(outcome, transcript_record.delivered_text(parts, display) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
 

@@ -342,7 +342,7 @@ def switch_for_reply(chat, message_id, reply_id, here, sent, agents, tz=None, ch
     return sw, (switch_notice(current(chat), prev, tz), [(STAY_LABEL, f"chat:stay:{sw}")])
 
 
-def keep_prompt(chat, sw, text, brief, images, need, message=None, *, saved_files=(), reply_to=None):
+def keep_prompt(chat, sw, text, brief, images, need, message=None, *, saved_files=(), reply_to=None, attachment_count=None):
     """Keep the switched turn's prompt for the stay button's re-run (text None: the message won't
     run, e.g. its file couldn't be received). A stay tap that came while the prompt was still being
     prepared ("stay" set by request_stay) is honoured now: back to the previous conversation.
@@ -358,6 +358,8 @@ def keep_prompt(chat, sw, text, brief, images, need, message=None, *, saved_file
         cur.update(prompt=text, brief=brief, images=list(images or ()), need=need, message=message)
         if saved_files:
             cur.update(saved_files=list(saved_files), reply_to=reply_to)
+            if attachment_count is not None and attachment_count != len(saved_files):
+                cur["attachment_count"] = attachment_count
     return None
 
 

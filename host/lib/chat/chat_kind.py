@@ -36,3 +36,12 @@ def group_id(value):
 def saved_group_id(text):
     """A saved setting's group id (text, in the platform's strict form), else None."""
     return _rule.saved_group_id(text)
+
+
+def classify(platform, chat_id):
+    if platform == "telegram":
+        if is_group(chat_id):
+            return "group"
+        if is_private(chat_id):
+            return "private"
+    return "unknown"
