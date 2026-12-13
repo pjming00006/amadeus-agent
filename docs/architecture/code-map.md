@@ -431,6 +431,7 @@ host/bin/ra-routes          root-owned copy in /usr/local/bin: agent may sudo it
                             "mail" and "task" too); changed only by the owner's Lambda-signed /routes set|reset
                             (wake-bot routes.py) or Approve tap (email_approval KINDS "routes"))
 host/rootlib/ra_common/transcript_scrub.py  shared secret-shape rules for the transcript writer
+host/rootlib/ra_common/transcript_format.py  shared transcript encoding and byte limits
 host/bin/ra-transcript      root transcript append and 90-day pruning, in agentctl SERVICE_TOOLS
 host/bin/ra-idle            root-owned copy in /usr/local/bin, sudo for the bridge only (agentctl SERVICE_TOOLS): the
                             owner's Lambda-signed /idle (wake-bot idle.py) -> ra_common/awake.py change(); --status
