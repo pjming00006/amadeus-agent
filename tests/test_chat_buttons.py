@@ -118,6 +118,12 @@ class RealCardsTest(unittest.TestCase):
         self.assertEqual([bridge_taps.reply_data(c) for c in ("new", "new_summary", "switch_menu", "switch_back")],
                          ["chat:new", "chat:newsum", "chat:model", "chat:back"])
         self.assertEqual(bridge_taps.reply_data("switch_model", "codex"), "chat:sw:codex")
+        from chat import telegram_notices
+        from chat.owner_notice import CommandButton
+        longest = CommandButton("x", "switch_model", "a" * 32)  # ra_common.destinations.ID: at most 32
+        self.assertEqual(telegram_notices.rendered([longest]), [("x", "chat:sw:" + "a" * 32)])
+        with self.assertRaises(ValueError):  # the adapter's 64-byte guard counts UTF-8 bytes, not characters
+            telegram_notices.callback(CommandButton("x", "switch_model", "é" * 29))
         for path in sorted((support.LIB / "chat").glob("*.py")):
             if not path.name.startswith("telegram_"):
                 with self.subTest(path=path.name):

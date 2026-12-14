@@ -609,7 +609,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(self.agent.turns, 2)
         prompt = self.agent.prompts[-1]
         self.assertIn("\n[Handoff from claude-main] The owner switched", prompt, "after the turn's headers")
-        self.assertIn("--- Owner:\nhi\n--- claude-main:\nHello from the agent.", prompt)
+        self.assertIn("--- Owner (earlier):\n> hi\n--- claude-main:\n> Hello from the agent.", prompt)
         self.assertTrue(prompt.endswith(chat_handoff.ASK), prompt)
         self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
         chat = self.bridge.state[dm]

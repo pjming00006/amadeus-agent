@@ -87,12 +87,9 @@ def new(bridge, t):
     return bridge.tap_new, t.body, t.mid, t.sent
 
 
-def new_summary(bridge, t):
+def lane_turn(bridge, t):
+    """New + Summary and a Switch model ▸ profile tap: a turn in the chat's lane (bridge_workers.dispatch_turn)."""
     return bridge.queue_lane_turn, t.body, t.mid, None, t.sent  # tap() already deleted the queue message
-
-
-def switch_model(bridge, t):
-    return bridge.queue_lane_turn, t.body, t.mid, None, t.sent  # as new_summary: bridge_handoff.run_switch_model
 
 
 def stale(bridge, t):
@@ -118,12 +115,12 @@ ACTIONS = {
     "idle_new": STALE,
     "idle_summary": STALE,
     "new": Action(new, barrier=SETTING, reply="new_conversation"),
-    "new_summary": Action(new_summary, barrier=LANE, reply="new_summary"),  # Controls.run_new_summary
+    "new_summary": Action(lane_turn, barrier=LANE, reply="new_summary"),  # Controls.run_new_summary
     # Switch model ▸ (lib/chat/chat_handoff.py): the menu and Back redraw the tapped answer's buttons; a profile's
     # button hands the conversation over in the chat's lane, like New + Summary (bridge_handoff.run_switch_model).
     chat_handoff.MENU: Action(lambda b, t: (b.show_switch_menu, t.body), thread=True, reply="switch_model"),
     chat_handoff.BACK: Action(lambda b, t: (b.hide_switch_menu, t.body), thread=True),
-    chat_handoff.SWITCH: Action(switch_model, barrier=LANE),
+    chat_handoff.SWITCH: Action(lane_turn, barrier=LANE),
     "fallback": Action(stale, barrier=TURN, button=False),  # its turn runs in dispatch_turn; tap() only refuses
     "go": Action(lambda b, t: (b.switch_to, t.body["chat_id"], t.token), barrier=SETTING),
     "retry_job": Action(retry_job, via="answer", name="retry", thread=True),

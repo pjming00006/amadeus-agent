@@ -435,7 +435,7 @@ class ProviderGuardTest(unittest.TestCase):
         (self.tmp / "alt").mkdir()
         (self.tmp / "config.json").write_text(json.dumps({"provider": "claude", "settings": {}}))
 
-    def chat(self, provider, session="", guard=True, ro="", *, models=None, expected_rc=0, error=None):
+    def chat(self, provider, session="", guard=True, ro="", *, models=None, expected_rc=0, error=None, message="hi"):
         script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; "
                   f"provider_chat '{session}'")
         env = {k: v for k, v in os.environ.items() if k != "RA_CLI_GUARD"}
@@ -444,7 +444,7 @@ class ProviderGuardTest(unittest.TestCase):
         if guard:
             env["RA_CLI_GUARD"] = str(self.guard)
         env.update(models or {})
-        p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hi", capture_output=True,
+        p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input=message, capture_output=True,
                            text=True, env=env, timeout=30)
         self.assertEqual(p.returncode, expected_rc, p.stderr)
         reply = json.loads(p.stdout.strip().splitlines()[-1])
@@ -470,6 +470,35 @@ class ProviderGuardTest(unittest.TestCase):
         self.assertFalse([r for r in deny if not r.startswith("Bash(")])  # never a bare tool (Agent stays)
         self.assertEqual(path[0], str(self.guard))
         self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
+
+    def test_claude_gets_the_message_on_stdin(self):
+        """A Switch model ▸ handoff can be ~400,000 characters: over Linux's 128 KiB limit for one argv entry, so the
+        message goes to claude on stdin, in both output modes."""
+        cli = self.tmp / ".local/bin/claude"
+        cli.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$HOME/args"\nprintf "%s" "$PATH" >"$HOME/path"\n'
+                       'cat >"$HOME/stdin"\n'
+                       'echo \'{"type":"result","session_id":"s","result":"ok","is_error":false}\'\n')
+        message = "x" * 300_000 + "\nend"
+        for ordered in ("", "1"):
+            with self.subTest(ordered=ordered):
+                args, _ = self.chat("claude", models={"RA_ORDERED_ROUTE": ordered}, message=message)
+                self.assertEqual((self.tmp / "stdin").read_text(), message)
+                self.assertLess(max(map(len, args)), 1000)
+                self.assertEqual(args[0], "-p")
+
+    def test_summary_only_turn_has_no_tools(self):
+        """RA_SUMMARY_ONLY (a Switch model ▸ handoff's summary turn): Claude gets no tools and no MCP servers; Codex a
+        read-only sandbox with no exec-policy rules."""
+        args, _ = self.chat("claude", models={"RA_SUMMARY_ONLY": "1", "RA_MODEL": "opus"})
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertIn("--strict-mcp-config", args)
+        self.assertNotIn("--permission-mode", args)
+        self.assertEqual(args[args.index("--model") + 1], "opus")
+        args, _ = self.chat("codex", models={"RA_SUMMARY_ONLY": "1"})
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertIn("--ignore-rules", args)
+        args, _ = self.chat("claude")
+        self.assertNotIn("--tools", args)
 
     def test_claude_reviewer_keeps_its_readonly_flags(self):
         args, _ = self.chat("claude", session="rev-1", ro="1")
