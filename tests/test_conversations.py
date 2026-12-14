@@ -1089,12 +1089,21 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch(dict({"command": "switch_model", "token": profile, "label": label or profile,
                             "trace_id": "t_0123456789abcdef"}, **extra), at)
 
+    def menu_tap(self, body, sent, done):
+        """switch_menu / switch_back run on their own thread (bridge_buttons ACTIONS thread=True): wait for done()."""
+        self.dispatch(body, sent)
+        end = time.monotonic() + 5
+        while not done():
+            self.assertLess(time.monotonic(), end, "the menu tap didn't finish")
+            time.sleep(0.01)
+
     def test_switch_model_menu_and_back(self):
         """Switch model ▸ redraws the tapped answer's buttons as one per profile /new PROFILE takes (the current one
         marked), then Back; Back puts the reply buttons back. Neither changes the conversation."""
         t = self.idle_chat()
         conv, answer = self.chat()["conv_id"], self.last_reply_id()
-        self.dispatch({"command": "switch_menu", "message_id": answer}, (t + 1) * 1000)
+        edits = lambda: len(self.tg.__dict__.get("button_edits", []))  # noqa: E731
+        self.menu_tap({"command": "switch_menu", "message_id": answer}, (t + 1) * 1000, lambda: edits() == 1)
         chat_id, message_id, rows = self.tg.button_edits[-1]
         self.assertEqual((chat_id, message_id), (1, answer))
         _, registry = tb.chat_selection.catalog()
@@ -1103,7 +1112,7 @@ class BridgeControlsTest(ConversationTestBase):
                                      for i in ids])
         self.assertEqual(rows[-1], [("◂ Back", "chat:back")])
         self.assertTrue(all(len(data.encode()) <= 64 for row in rows for _, data in row))
-        self.dispatch({"command": "switch_back", "message_id": answer}, (t + 2) * 1000)
+        self.menu_tap({"command": "switch_back", "message_id": answer}, (t + 2) * 1000, lambda: edits() == 2)
         self.assertEqual(self.tg.button_edits[-1], (1, answer, REPLY_ROW))
         self.assertEqual((self.chat()["conv_id"], self.bridge.pending), (conv, {}))
 
@@ -1111,7 +1120,8 @@ class BridgeControlsTest(ConversationTestBase):
         t = self.idle_chat()
         sent = len(self.tg.sent)
         with mock.patch.object(tb.chat_selection, "catalog", side_effect=tb.chat_selection.Failed("bad")):
-            self.dispatch({"command": "switch_menu", "message_id": self.last_reply_id()}, (t + 1) * 1000)
+            self.menu_tap({"command": "switch_menu", "message_id": self.last_reply_id()}, (t + 1) * 1000,
+                          lambda: len(self.tg.sent) > sent)
         self.assertEqual(self.tg.texts()[sent:], ["⚠️ Profile catalog unavailable"])
         self.assertEqual(self.tg.__dict__.get("button_edits", []), [])
 
@@ -1191,6 +1201,7 @@ class BridgeControlsTest(ConversationTestBase):
     def test_switch_model_failure_keeps_the_conversation(self):
         """The new profile fails (limit, error, timeout, empty reply): the chat stays where it was, the notice says
         Not switched with the profile and why, and nothing else is tried."""
+        day = self.transcripts()
         for outcome, reply, why, line in (
                 ("limited", "limit", None, "usage limit reached (resets 9pm)"),
                 ("error", "Provider failed", None, "provider error"),
@@ -1198,8 +1209,6 @@ class BridgeControlsTest(ConversationTestBase):
                 ("ok", " ", None, "the reply came back empty")):
             with self.subTest(line=line):
                 self.state.clear()
-                day = self.transcripts() if not hasattr(self, "_store") else self._store
-                self._store = day
                 t = self.idle_chat()
                 old = self.chat()["conv_id"]
                 self.switch((t + 1) * 1000)

@@ -5,8 +5,9 @@ which the same script recorded from the code at cefb683. AnotherChannelTest runs
 The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py) was re-recorded into it from the code
 that added it: the reply_markup on each answer's last sendMessage, and the idle and long conversation cases' edits and
 saved idle state (no token, nothing to take off later), and the saved reply_msg's "buttons" (whether the answer
-carries the pair: false on the failed provider's error reply); every other request, run and state is as cefb683
-recorded it.
+carries the pair: false on the failed provider's error reply). Switch model ▸ (lib/chat/chat_handoff.py) was added
+to that row later: each recorded row of the pair gained it (the reply_markup rows above, and nothing else); every other
+request, run and state is as cefb683 recorded it.
 """
 
 import json
@@ -20,8 +21,10 @@ from chat import owner_notice, telegram_api, telegram_notices, turn_channel
 from chat import turn_core as tb
 
 FIXTURE = json.loads((support.ROOT / "tests/fixtures/chat_turns.json").read_text())
-PAIR = {"inline_keyboard": [[{"text": "New Conversation", "callback_data": "chat:new"},
-                             {"text": "New + Summary", "callback_data": "chat:newsum"}]]}
+# The reply buttons on every answer (lib/chat/bridge_buttons.py reply_buttons()) as Telegram draws them.
+REPLY_ROW = {"inline_keyboard": [[{"text": "New Conversation", "callback_data": "chat:new"},
+                                  {"text": "New + Summary", "callback_data": "chat:newsum"},
+                                  {"text": "Switch model ▸", "callback_data": "chat:model"}]]}
 
 
 class SameAsBeforeTest(unittest.TestCase):
@@ -63,13 +66,13 @@ class SameAsBeforeTest(unittest.TestCase):
         idle = FIXTURE["cases"]["idle notice on the last part, then the next answer"]["requests"]
         edits = [params for method, params in idle if method == "editMessageText"]
         self.assertEqual([p["message_id"] for p in edits], [1002], "the last of the answer's two parts")
-        self.assertEqual(edits[0]["reply_markup"], PAIR, "the edit keeps the answer's pair")
+        self.assertEqual(edits[0]["reply_markup"], REPLY_ROW, "the edit keeps the answer's pair")
         self.assertNotIn("editMessageReplyMarkup", [method for method, _ in idle], "an older answer keeps its pair")
 
     def test_the_pair_is_on_the_last_part_of_every_answer_only(self):
         """Not on an answer's other parts, notices, cards, errors or a scheduled task's delivery."""
         def markup(name):
-            return [(p["text"].split("\n")[0][:30], p.get("reply_markup") == PAIR)
+            return [(p["text"].split("\n")[0][:30], p.get("reply_markup") == REPLY_ROW)
                     for method, p in FIXTURE["cases"][name]["requests"] if method == "sendMessage"]
 
         self.assertEqual([on for _, on in markup("answer in three parts")], [False, False, True])

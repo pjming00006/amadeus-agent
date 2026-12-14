@@ -53,7 +53,8 @@ import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
 from chat import bridge_controls, chat_bridge  # noqa: E402
-from chat import chat_idle, chat_titles, telegram_api, telegram_notices, turn_core as tb  # noqa: E402
+from chat import chat_handoff, chat_idle, chat_titles, telegram_api, telegram_notices, transcript_record  # noqa: E402
+from chat import turn_core as tb  # noqa: E402
 
 import fakechat  # noqa: E402
 import turn_replay  # noqa: E402
@@ -67,6 +68,8 @@ class TelegramCalled(AssertionError):
 
 
 SUMMARY_PROMPT = bridge_controls.SUMMARY_PROMPT.read_text().strip()
+# The reply buttons on every agent answer (bridge_buttons.reply_buttons()), as (command, label).
+REPLY_ROW = [("new", "New Conversation"), ("new_summary", "New + Summary"), ("switch_menu", "Switch model ▸")]
 TELEGRAM = []  # every Telegram send path the code under test reached (step h), recorded before it raises
 NETWORK = []   # every socket call it made (step h), recorded before it raises
 
@@ -222,6 +225,8 @@ class Agent:
             return "The build is green."
         if SUMMARY_PROMPT in prompt:  # New + Summary's turn in the current session
             return "We said hello."
+        if "\n[Handoff from" in prompt:  # Switch model ▸: the picked profile's first turn
+            return "You said hi; I said hello."
         if "remind me" in prompt.lower():
             out = self.agent_tasks(env, "create", "--at", self.world.at.strftime("%Y-%m-%d %H:%M"),
                                    "--summary", self.world.at.strftime("%a %b %-d, %H:%M"),
@@ -526,8 +531,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.run_bridge("the chat turn")
         [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
         self.assertEqual(answer.text, "Hello from the agent.")
-        self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions],
-                         [[("new", "New Conversation"), ("new_summary", "New + Summary")]])
+        self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions], [REPLY_ROW])
         before = self.bridge.state[dm]
         old_conv, old_session = before["conv_id"], before["session"]
 
@@ -551,6 +555,71 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertIn("Summarized", notice.text)
         self.assertEqual(notice.actions, ())
         self.assertEqual(answer.actions[0][1].command, "new_summary", "the tapped answer keeps its buttons")
+        self.assert_nothing_reached_telegram()
+
+    def test_switch_model_tap_on_an_answer(self):
+        """Switch model ▸ on fakechat: the answer's three buttons, the profile menu drawn on it by the host (the
+        current profile marked, then Back), Back and the menu again, then a profile's tap through the Lambda to the
+        bridge, which starts a new conversation on that profile whose first turn is the handoff prompt built from the
+        transcript store. No Telegram code on either side."""
+        store = pathlib.Path(self.home) / "transcripts"
+        store.mkdir()
+
+        def append(payload, trace_id):
+            with (store / time.strftime("%Y-%m-%d.jsonl", time.gmtime())).open("ab") as f:
+                f.write(payload + b"\n")
+            return 0
+
+        self.stack.enter_context(mock.patch.object(transcript_record, "_append", append))
+        self.stack.enter_context(mock.patch.object(chat_handoff, "STORE", store))
+        dm = self.world.dm()
+        self.say("hi")
+        self.run_bridge("the chat turn")
+        [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
+        self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions], [REPLY_ROW])
+        old_conv = self.bridge.state[dm]["conv_id"]
+
+        def menu_shown():
+            return len(answer.actions) > 1
+
+        self.tap(answer.id, "Switch model ▸")
+        self.assertEqual(self.chat_bodies()[-1], {"command": "switch_menu", "chat_id": dm, "user_id": OWNER,
+                                                  "message_id": answer.id, "trace_id": self.chat_bodies()[-1]["trace_id"],
+                                                  "platform": "fakechat"})
+        self.run_bridge("the menu tap")
+        self.until(menu_shown, "the profile menu")
+        menu = [[(b.command, b.label, b.token) for b in row] for row in answer.actions]
+        self.assertIn([("switch_model", "▶ claude-main", "claude-main")], menu)
+        self.assertIn([("switch_model", "codex-main", "codex-main")], menu)
+        self.assertEqual(menu[-1], [("switch_back", "◂ Back", "")])
+        self.tap(answer.id, "◂ Back")
+        self.run_bridge("the back tap")
+        self.until(lambda: not menu_shown(), "the reply buttons again")
+        self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions], [REPLY_ROW])
+        self.tap(answer.id, "Switch model ▸")
+        self.run_bridge("the menu tap")
+        self.until(menu_shown, "the profile menu")
+
+        self.tap(answer.id, "codex-main")
+        body = self.chat_bodies()[-1]
+        self.assertEqual(body, {"command": "switch_model", "chat_id": dm, "user_id": OWNER, "token": "codex-main",
+                                "label": "codex-main", "trace_id": body["trace_id"], "platform": "fakechat"})
+        self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "🔀 Switching to codex-main…"))
+        self.run_bridge("the switch turn")
+        self.assertEqual(self.agent.turns, 2)
+        prompt = self.agent.prompts[-1]
+        self.assertIn("\n[Handoff from claude-main] The owner switched", prompt, "after the turn's headers")
+        self.assertIn("--- Owner:\nhi\n--- claude-main:\nHello from the agent.", prompt)
+        self.assertTrue(prompt.endswith(chat_handoff.ASK), prompt)
+        self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
+        chat = self.bridge.state[dm]
+        self.assertNotEqual(chat["conv_id"], old_conv)
+        self.assertEqual(chat["profile_id"], "codex-main")
+        self.assertIn(old_conv, chat["convs"])
+        notice, reply = self.world.in_chat(dm, "host")[-2:]
+        self.assertTrue(notice.text.startswith("🔀 Switched profile\nProfile: codex-main"), notice.text)
+        self.assertIn("You said hi; I said hello.", reply.text)
+        self.assertEqual([[(b.command, b.label) for b in row] for row in reply.actions], [REPLY_ROW])
         self.assert_nothing_reached_telegram()
 
     def test_the_guard_records_calls_the_code_catches(self):
