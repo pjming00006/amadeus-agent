@@ -4,7 +4,9 @@ message belongs to, so replying to an old message continues that message's conve
 Chat state (one entry per Telegram chat in telegram-chats.json):
 
   top-level CONV_KEYS   the current conversation, including its stable profile_id and session.
-                        gateway_work marks a pre-profile session on a legacy gateway login.
+                        gateway_work marks a pre-profile session on a legacy gateway login. handoff_trace: the
+                        trace of a Switch model ▸ handoff turn that started it (lib/chat/bridge_handoff.py), whose
+                        record a later handoff leaves out.
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
                         "Continue with", a reply-switch park the current one here; scheduled task
                         runs register theirs here (never current until the owner replies to them); a
@@ -44,7 +46,7 @@ from chat import chat_selection
 from chat.notice_format import BUTTON, notice
 
 CONV_KEYS = ("profile_id", "conv_id", "session", "title", "created", "last_active", "last_reply",
-             "history", "stalled", "ctx", "context_nudge", "previous_summary", "gateway_work")
+             "history", "stalled", "ctx", "context_nudge", "previous_summary", "gateway_work", "handoff_trace")
 TITLE_CHARS = 40
 MSG_DAYS = 30
 MSG_MAX = 400

@@ -216,8 +216,9 @@ def chat_line(chat_id, platform=DEFAULT_PLATFORM):
 @host_config.turn_settings()
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
               task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False,
-              replay_check=None, sandbox=None):
-    """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace."""
+              replay_check=None, sandbox=None, summary_only=False):
+    """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace. summary_only: the
+    provider runs it without tools (RA_SUMMARY_ONLY, a Switch model ▸ handoff turn: lib/chat/bridge_handoff.py)."""
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
                                 message_chars=len(text or ""))
@@ -237,6 +238,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     else:
         model = chat_selection.model_env(agent, model)
     launch = {"execution": trace["execution"]} if "execution" in trace else {}
+    if summary_only:
+        launch["summary_only"] = True
     if sandbox:
         launch["sandbox"] = sandbox
     if ordered:
@@ -260,7 +263,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None, execution=None, ordered=False, replay_check=None, sandbox=None):
+               model=None, execution=None, ordered=False, replay_check=None, sandbox=None, summary_only=False):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
     check_abort = turn and (unattended or turn.change is not None)
@@ -270,7 +273,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_CHAT_ID=str(chat_id or ""), RA_PLATFORM=turn_platform() if chat_id else None,
                  RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
-                 RA_CODEX_SANDBOX=sandbox,
+                 RA_CODEX_SANDBOX=sandbox, RA_SUMMARY_ONLY="1" if summary_only else None,
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)

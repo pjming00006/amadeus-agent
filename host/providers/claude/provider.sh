@@ -150,7 +150,9 @@ provider_last_activity() {
 # (+ "limited"/"resets" on a usage limit, see claude_chat_json). RA_TRACE_ID (the bridge's or
 # job runner's trace id) is inherited by claude and its Bash tool, so `sudo ra-*` can log it.
 # RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
-# away the file-editing tools (the job reviewer).
+# away the file-editing tools (the job reviewer); RA_SUMMARY_ONLY=1 takes away every tool and MCP server for
+# one turn (a Switch model ▸ handoff, lib/chat/bridge_handoff.py). The message goes to claude on stdin, not
+# in argv, whose single-argument limit (128 KiB on Linux) a long handoff exceeds.
 
 CLAUDE_MODEL_REFUSAL="^(There.s|There is) an issue with the selected model|^Model .+ (is not (available|supported)|is not allowed)|^API Error: (400|403|404) .*([Mm]odel not found|do not have access to (the |this )?model|model_not_found|not_found_error.*model:)"
 
@@ -248,11 +250,11 @@ provider_probe_model() {
 provider_chat() {
   cd "${RA_WORKDIR:-$(workdir)}" || { provider_start_failed "the working directory couldn't be opened"; return; }
   local msg; msg=$(cat)
-  local args=(-p "$msg" --output-format json)
+  local args=(-p --output-format json)
   # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): the line also gets "texts", every assistant message of the
   # turn; only the event stream has the earlier ones (claude_chat_json reads both formats).
   if [ "${RA_REPLY_TEXTS:-}" = 1 ] || [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    args=(-p "$msg" --output-format stream-json --verbose)
+    args=(-p --output-format stream-json --verbose)
   fi
   if [ "${RA_READONLY:-}" = 1 ]; then
     # Read-only reviewer: only these tools exist, and dontAsk refuses every Bash command
@@ -268,6 +270,10 @@ provider_chat() {
       RA_MODEL=""
     fi
     [ -z "$RA_MODEL" ] || args+=(--model "$RA_MODEL")
+  elif [ "${RA_SUMMARY_ONLY:-}" = 1 ]; then
+    # A handoff's summary turn: the transcript it reads is a record, not requests, so no tool can act on it.
+    args+=(--tools "" --strict-mcp-config)
+    [ -z "${RA_MODEL:-}" ] || args+=(--model "$RA_MODEL")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
     if [ -n "${RA_MODEL:-}" ]; then
@@ -299,9 +305,9 @@ provider_chat() {
     bin=claude
   fi
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}"
+    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" < <(printf '%s' "$msg")
   else
-    claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" | claude_chat_json
+    claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" < <(printf '%s' "$msg") | claude_chat_json
   fi
 }
 

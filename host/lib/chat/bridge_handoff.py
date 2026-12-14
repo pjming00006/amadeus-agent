@@ -108,20 +108,23 @@ class Handoff:
             return record("refused", "profile_unavailable")
         old_label = chat_selection.name(chat_selection.profile_id(chat, tb.default_agent()), registry)
         try:
-            history = chat_handoff.turns(chat_id, turn.conv_id, since=chat.get("created"))
+            history, cut = chat_handoff.turns(chat_id, turn.conv_id, since=chat.get("created"),
+                                              skip_trace=chat.get("handoff_trace"))
         except chat_handoff.Unreadable:
             return record("error", "transcripts_unreadable")
-        history, cut = chat_handoff.fit(history)
         if not history:
             return record("refused", "no_records")
         options = dict(named_profiles.launch_args(profiles, dest), ordered=True)
         session, reply, limit, reason = None, "", None, "provider_error"
-        try:
+        try:  # summary only: the history is a record, not requests; tools come back with the owner's next message
             session, reply, limit = run_with_typing(tb.run_agent, self.notices, dest.agent, None,
                                                     chat_handoff.prompt(old_label, history, cut), body, turn,
-                                                    account=dest.account, trace=trace, model=dest.alias, **options)
+                                                    account=dest.account, trace=trace, model=dest.alias,
+                                                    summary_only=True, **options)
             reply = (reply or "").strip()
-            if limit is not None:
+            if (limit or {}).get("unavailable"):
+                why["detail"] = f"{dest.agent} isn't available ({limit['unavailable']})"
+            elif limit is not None:
                 reason = "limited"
                 if limit.get("resets"):
                     why["detail"] = f"usage limit reached (resets {limit['resets']})"
@@ -132,22 +135,22 @@ class Handoff:
         except Exception as e:  # noqa: BLE001
             log(f"Switch model turn failed: {type(e).__name__}")
         conv, outcome = None, "refused" if reason == "limited" else "error"
-        if reason is None:
-            with self.lock, self.cond:
-                current = self.state.get(key) or {}
-                if turn.aborted or current.get("conv_id") != turn.conv_id:
-                    reason = "stopping" if turn.abort_reason == "stopping" else "superseded"
-                    outcome = "aborted"
-                else:
-                    # A tap delivered after a newer /new keeps that /new's watermark: older messages stay older.
-                    fresh = tb.fresh_conversation(current, dest.ref.id, max(turn.sent, current.get("new_at") or 0))
-                    fresh["session"] = session
-                    if current.get("title"):
-                        fresh["title"] = current["title"]
-                    remember(fresh, "assistant", reply, dest.ref.id)
-                    conv = conversations.record(fresh, tb.default_agent(), None, chat_idle.context_of(turn.metrics))
-                    tb.save_chat(self.state, key, fresh)
-                    turn.committed = True
+        with self.lock, self.cond:  # whatever the result: a /new (or a restart) meanwhile wins, silently
+            current = self.state.get(key) or {}
+            if turn.aborted or current.get("conv_id") != turn.conv_id:
+                reason = "stopping" if turn.abort_reason == "stopping" else "superseded"
+                outcome = "aborted"
+            elif reason is None:
+                # A tap delivered after a newer /new keeps that /new's watermark: older messages stay older.
+                fresh = tb.fresh_conversation(current, dest.ref.id, max(turn.sent, current.get("new_at") or 0))
+                fresh["session"] = session
+                fresh["handoff_trace"] = trace["trace_id"]  # this turn's record: a later handoff leaves it out
+                if current.get("title"):
+                    fresh["title"] = current["title"]
+                remember(fresh, "assistant", reply, dest.ref.id)
+                conv = conversations.record(fresh, tb.default_agent(), None, chat_idle.context_of(turn.metrics))
+                tb.save_chat(self.state, key, fresh)
+                turn.committed = True
         if conv is None:  # the chat stays in its conversation; the attempt is in the store, not ok
             transcript_record.record(self.notices, chat_id, "chat", trace, "", agent=dest.agent,
                                      profile_id=dest.ref.id, conv_id=turn.conv_id, outcome=outcome)

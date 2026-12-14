@@ -178,8 +178,9 @@ def handle_switch_callback(tap):
     """A profile's button in the Switch model ▸ menu (chat:sw:<profile ID>): queue {"command": "switch_model",
     "token": <profile ID>, "label": <the tapped label>} for the bridge, which hands the chat's current conversation
     to that profile in the chat's turn lane (host bridge_handoff.run_switch_model). Owner only, as /new PROFILE. The
-    label can't be checked here (the profile names are the host's): one label, not one of the bridge's other buttons;
-    the bridge checks it is the menu's own for that profile. The answer keeps its buttons; the result is a toast."""
+    label can't be checked here (the profile names are the host's, and may be any word, "Retry" too): one non-blank
+    label; the bridge checks it is the menu's own for that profile. The answer keeps its buttons; the result is a
+    toast."""
     user_id = tap.actor
     profile = SWITCH_DATA.fullmatch(tap.data)[1]
     trace_id = activity.new_trace_id()
@@ -193,8 +194,8 @@ def handle_switch_callback(tap):
         return cards.ack(tap, "Not allowed.")
     labels = set(tap.labels)
     label = next(iter(labels)) if len(labels) == 1 else None
-    if not isinstance(label, str) or not label.strip() or label in BUTTON.values():
-        print(f"chat callback {tap.data} under a label that isn't a profile's")
+    if not isinstance(label, str) or not label.strip():
+        print(f"chat callback {tap.data} under no label")
         record("refused", "not the bridge's own button")
         return cards.ack(tap, NOT_OWN_CARD)
     if not h.CHAT_QUEUE_URL:

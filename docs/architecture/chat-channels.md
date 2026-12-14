@@ -292,9 +292,9 @@ take host button taps). They hold no state: `new` is exactly `/new` on the chat 
 `new_summary` runs one summary turn in the chat's lane after any running turn, with no settings deadline, on the
 conversation current when the worker takes it, also when the tap arrives after a newer `/new` ("Nothing to
 summarize" with no session). The idle and size notices add only their info line to that answer (the saved `reply_msg` says whether
-that answer carries the pair; the edit sends it again only then, so an error reply gets the line and no buttons); the silent
-idle card, their fallback, carries the same pair. Each platform draws them its own way: Telegram's callback
-data (`chat:new`, `chat:newsum`) lives in `telegram_notices.CALLBACK_DATA` on the host and in `bridge_taps.py`
+that answer carries the reply buttons; the edit sends all three again only then, so an error reply gets the line and no
+buttons); the silent idle card, their fallback, carries the same three buttons. Each platform draws them its own way:
+Telegram's callback data (`chat:new`, `chat:newsum`) lives in `telegram_notices.CALLBACK_DATA` on the host and in `bridge_taps.py`
 (`REPLY_VERBS`, `reply_data()`) in the Lambda, which checks the label, the allowlist and that it's in a chat. The
 idle notice's older token buttons (`chat:idlenew`, `chat:idlesummary`) are refused as out of date.
 
@@ -311,17 +311,24 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   transcript store (its `ok` chat records: owner messages and delivered replies, never tool output), whole turns,
   oldest first, cut to 100K tokens (chars / 4) from the oldest, and starts a new conversation on that profile whose
   first turn is the handoff prompt ending with "Summarize the conversation so far in a few lines, then wait for the
-  owner's next message." That reply is a normal answer (with the reply buttons) after a 🔀 notice; the old
-  conversation is parked, so a reply to an old answer goes back to it. Nothing in the store: "Nothing to carry over"
-  (use `/new <profile>`). The profile fails (limit, error, timeout, empty): "❌ Not switched" with the profile and
-  why, and the chat stays where it was; nothing else is tried. The conversation changed meanwhile: dropped silently.
-  The handoff turn is recorded in the store with no owner text, so a later switch doesn't carry the prompt again.
-  `chat.handoff_switch` records the result.
+  owner's next message." The prompt quotes the history line by line as a record to summarize, not requests, and says
+  to take no actions; the turn also runs summary only at the provider boundary (`run_agent(summary_only=True)`,
+  `RA_SUMMARY_ONLY=1`: Claude gets no tools and no MCP servers, Codex-based providers a read-only sandbox with no
+  exec-policy rules and no MCP servers). The owner's next message resumes the session with the usual tools. The
+  prompt reaches Claude on stdin, not argv (a long handoff is over Linux's 128 KiB per-argument limit). The store is
+  read line by line, holding only the newest turns that fit. That reply is a normal answer (with the reply buttons)
+  after a 🔀 notice; the old conversation is parked, so a reply to an old answer goes back to it. Nothing in the
+  store: "Nothing to carry over" (use `/new <profile>`). The profile fails (limit, unavailable, error, timeout,
+  empty): "❌ Not switched" with the profile and why, and the chat stays where it was; nothing else is tried. The
+  conversation changed meanwhile (a `/new` aborts the turn) or the bridge stopped: dropped, silently for a `/new`,
+  whatever the provider returned. The new conversation keeps the handoff turn's trace (`handoff_trace`), and a
+  later switch leaves that record out, so switching twice in a row carries nothing. `chat.handoff_switch` records
+  the result.
 
 Telegram's data for them is `chat:model`, `chat:back` and `chat:sw:<profile ID>` (profile IDs are at most 32
 bytes, under the 64-byte limit); the Lambda checks Switch model ▸ and ◂ Back by label, and a profile's tap by the
-owner and a single label that isn't one of the bridge's other buttons; the host checks that label is the menu's own
-for that profile.
+owner and a single non-blank label (a profile may be named like another button, "Retry"); the host checks that label
+is the menu's own for that profile.
 
 Another platform (Slack socket-mode taps, later) checks the tap on its side and hands the same body to `handle()`
 with no receipt. Group-card taps (`group_card_event`) don't go through it.
