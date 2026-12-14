@@ -8,7 +8,7 @@ SWITCH_DATA). lib/chat/bridge_buttons.py ACTIONS routes the taps:
   MENU    "Switch model ▸": the tapped answer's buttons become menu(): one button per profile /new PROFILE takes
           (the catalog's profiles whose provider runs on this host), the current one marked, then "◂ Back"
   BACK    "◂ Back": the answer's buttons go back to the three reply buttons
-  SWITCH  a profile's button (arg: its stable ID): Controls.run_switch_model, in the chat's turn lane like New +
+  SWITCH  a profile's button (arg: its stable ID): bridge_handoff.run_switch_model, in the chat's turn lane like New +
           Summary, owner only. It reads this chat's current conversation from the store (turns(): its ok records,
           oldest first, whole turns, cut to CAP_TOKENS from the oldest), starts a new conversation on the picked
           profile with prompt() as its first turn, and that turn's reply is a normal agent answer. The old
@@ -126,7 +126,7 @@ def prompt(old_profile, history, cut):
     return "\n".join(lines)
 
 
-REASONS = {  # Controls.run_switch_model's reason -> the Reason line of its "Not switched" notice
+REASONS = {  # bridge_handoff.run_switch_model's reason -> the Reason line of its "Not switched" notice
     "not_owner": "only the owner can switch profiles",
     "catalog_unavailable": "the profile catalog is unreadable",
     "profile_unavailable": "the profile is unavailable",
@@ -144,7 +144,8 @@ def failed(label, reason, detail=None, new_text=None):
     """The notice for a switch that didn't happen: the chat stays in its current conversation."""
     if reason == "no_records":
         return notice("❌ Nothing to carry over", ("Profile", label), new_text and f"Use {new_text} instead.")
-    return notice("❌ Not switched", ("Profile", label), ("Reason", detail or REASONS.get(reason, "the switch failed")),
+    why = detail or REASONS.get(reason, "the switch failed")
+    return notice("❌ Not switched", ("Profile", label), ("Reason", why),
                   "The chat stays in the current conversation.")
 
 
