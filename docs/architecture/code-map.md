@@ -137,6 +137,8 @@ host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations 
 host/lib/chat/turn_channel.py   what a chat platform must do for agent turns: the notice protocol plus answers and downloads
 host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
 host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
+host/lib/chat/chat_handoff.py    Switch model ▸ on every answer: the profile menu, and the handoff prompt built from this
+                            conversation's records in the transcript store (bridge_controls.run_switch_model)
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces
                             (mail, dev, tasks, follow-ups, to-dos, job investigations, decision turns);
                             daily fallback reports to the wake bot and existing migration retries
@@ -191,9 +193,10 @@ host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minu
                             the last reply, under its New Conversation / New + Summary pair (no notification; silent
                             card with the pair as fallback)
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), the button handlers, idle_tick
-host/lib/chat/bridge_buttons.py  host button taps (stay, go, new, new_summary, retry/decide/release job, PR sync,
-                            capabilities): one neutral entry (handle) and one ACTIONS table: barrier, thread, answer,
-                            owner-only, delete, and reply (the buttons on every answer: reply_buttons())
+host/lib/chat/bridge_buttons.py  host button taps (stay, go, new, new_summary, switch_menu/back/model, retry/decide/
+                            release job, PR sync, capabilities): one neutral entry (handle) and one ACTIONS table:
+                            barrier, thread, answer, owner-only, delete, and reply (the buttons on every answer:
+                            reply_buttons())
 host/lib/chat/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
                             at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM
 host/lib/tracing/__init__.py        tracing package
