@@ -177,9 +177,9 @@ def handle_reply_callback(tap):
 def handle_switch_callback(tap):
     """A profile's button in the Switch model ▸ menu (chat:sw:<profile ID>): queue {"command": "switch_model",
     "token": <profile ID>, "label": <the tapped label>} for the bridge, which hands the chat's current conversation
-    to that profile in the chat's turn lane (host Controls.run_switch_model). Owner only, as /new PROFILE. The label
-    can't be checked here (the profile names are the host's): one label, not one of the bridge's other buttons; the
-    bridge checks it is the menu's own for that profile. The answer keeps its buttons; the result is a toast."""
+    to that profile in the chat's turn lane (host bridge_handoff.run_switch_model). Owner only, as /new PROFILE. The
+    label can't be checked here (the profile names are the host's): one label, not one of the bridge's other buttons;
+    the bridge checks it is the menu's own for that profile. The answer keeps its buttons; the result is a toast."""
     user_id = tap.actor
     profile = SWITCH_DATA.fullmatch(tap.data)[1]
     trace_id = activity.new_trace_id()

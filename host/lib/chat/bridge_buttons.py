@@ -32,7 +32,7 @@ ACTIONS is the one table. Per action:
              (telegram_notices.CALLBACK_DATA) and its verb in the Lambda (bridge_taps.REPLY_VERBS).
 Switch model ▸ (lib/chat/chat_handoff.py): switch_menu and switch_back redraw the tapped answer's buttons (the menu of
 profiles, or the reply buttons again); switch_model (a profile's button, its ID as the token) runs in the chat's turn
-lane like new_summary (Controls.run_switch_model, which checks the owner).
+lane like new_summary (bridge_handoff.run_switch_model, which checks the owner).
 A command not in the table is refused as out of date in tap(), changing nothing (STALE; handle() leaves it to the
 loop). So are the idle notice's old idle_new / idle_summary taps, which may still be queued from before a deploy.
 
@@ -92,7 +92,7 @@ def new_summary(bridge, t):
 
 
 def switch_model(bridge, t):
-    return bridge.queue_lane_turn, t.body, t.mid, None, t.sent  # as new_summary: Controls.run_switch_model
+    return bridge.queue_lane_turn, t.body, t.mid, None, t.sent  # as new_summary: bridge_handoff.run_switch_model
 
 
 def stale(bridge, t):
@@ -120,7 +120,7 @@ ACTIONS = {
     "new": Action(new, barrier=SETTING, reply="new_conversation"),
     "new_summary": Action(new_summary, barrier=LANE, reply="new_summary"),  # Controls.run_new_summary
     # Switch model ▸ (lib/chat/chat_handoff.py): the menu and Back redraw the tapped answer's buttons; a profile's
-    # button hands the conversation over in the chat's lane, like New + Summary (Controls.run_switch_model).
+    # button hands the conversation over in the chat's lane, like New + Summary (bridge_handoff.run_switch_model).
     chat_handoff.MENU: Action(lambda b, t: (b.show_switch_menu, t.body), thread=True, reply="switch_model"),
     chat_handoff.BACK: Action(lambda b, t: (b.hide_switch_menu, t.body), thread=True),
     chat_handoff.SWITCH: Action(switch_model, barrier=LANE),
