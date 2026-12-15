@@ -137,8 +137,8 @@ host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations 
 host/lib/chat/turn_channel.py   what a chat platform must do for agent turns: the notice protocol plus answers and downloads
 host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
 host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
-host/lib/chat/chat_handoff.py    Switch model ▸ on every answer: the profile menu, and the handoff prompt built from this
-                            conversation's records in the transcript store (bridge_handoff.run_switch_model)
+host/lib/chat/chat_handoff.py    Switch model ▸ on every answer: the profile menu, the handoff pointer, and the history from
+                            the transcript store that the next message carries (bridge_handoff, turn_core.chat_turn)
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces
                             (mail, dev, tasks, follow-ups, to-dos, job investigations, decision turns);
                             daily fallback reports to the wake bot and existing migration retries
@@ -194,7 +194,7 @@ host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minu
                             card with the pair as fallback)
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), the button handlers, idle_tick
 host/lib/chat/bridge_handoff.py  Bridge mixin: Switch model ▸ handlers (the profile menu and Back on the tapped answer,
-                            the profile tap that hands the conversation over: lib/chat/chat_handoff.py)
+                            the profile tap that switches with a handoff pointer: lib/chat/chat_handoff.py)
 host/lib/chat/bridge_buttons.py  host button taps (stay, go, new, new_summary, switch_menu/back/model, retry/decide/
                             release job, PR sync, capabilities): one neutral entry (handle) and one ACTIONS table:
                             barrier, thread, answer, owner-only, delete, and reply (the buttons on every answer:

@@ -486,20 +486,6 @@ class ProviderGuardTest(unittest.TestCase):
                 self.assertLess(max(map(len, args)), 1000)
                 self.assertEqual(args[0], "-p")
 
-    def test_summary_only_turn_has_no_tools(self):
-        """RA_SUMMARY_ONLY (a Switch model ▸ handoff's summary turn): Claude gets no tools and no MCP servers; Codex a
-        read-only sandbox with no exec-policy rules."""
-        args, _ = self.chat("claude", models={"RA_SUMMARY_ONLY": "1", "RA_MODEL": "opus"})
-        self.assertEqual(args[args.index("--tools") + 1], "")
-        self.assertIn("--strict-mcp-config", args)
-        self.assertNotIn("--permission-mode", args)
-        self.assertEqual(args[args.index("--model") + 1], "opus")
-        args, _ = self.chat("codex", models={"RA_SUMMARY_ONLY": "1"})
-        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
-        self.assertIn("--ignore-rules", args)
-        args, _ = self.chat("claude")
-        self.assertNotIn("--tools", args)
-
     def test_claude_reviewer_keeps_its_readonly_flags(self):
         args, _ = self.chat("claude", session="rev-1", ro="1")
         self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob,Bash")

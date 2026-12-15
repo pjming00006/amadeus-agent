@@ -225,7 +225,7 @@ class Agent:
             return "The build is green."
         if SUMMARY_PROMPT in prompt:  # New + Summary's turn in the current session
             return "We said hello."
-        if "\n[Handoff from" in prompt:  # Switch model ▸: the picked profile's first turn
+        if "[Record of this conversation before the switch" in prompt:  # Switch model ▸: the next message
             return "You said hi; I said hello."
         if "remind me" in prompt.lower():
             out = self.agent_tasks(env, "create", "--at", self.world.at.strftime("%Y-%m-%d %H:%M"),
@@ -560,8 +560,9 @@ class FakePlatformTest(Fixture, unittest.TestCase):
     def test_switch_model_tap_on_an_answer(self):
         """Switch model ▸ on fakechat: the answer's three buttons, the profile menu drawn on it by the host (the
         current profile marked, then Back), Back and the menu again, then a profile's tap through the Lambda to the
-        bridge, which starts a new conversation on that profile whose first turn is the handoff prompt built from the
-        transcript store. No Telegram code on either side."""
+        bridge, which starts a new conversation on that profile and says so, with no provider run; the owner's next
+        message goes there with the history from the transcript store quoted before it. No Telegram code on either
+        side."""
         store = pathlib.Path(self.home) / "transcripts"
         store.mkdir()
 
@@ -605,19 +606,25 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(body, {"command": "switch_model", "chat_id": dm, "user_id": OWNER, "token": "codex-main",
                                 "label": "codex-main", "trace_id": body["trace_id"], "platform": "fakechat"})
         self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "🔀 Switching to codex-main…"))
-        self.run_bridge("the switch turn")
-        self.assertEqual(self.agent.turns, 2)
-        prompt = self.agent.prompts[-1]
-        self.assertIn("\n[Handoff from claude-main] The owner switched", prompt, "after the turn's headers")
-        self.assertIn("--- Owner (earlier):\n> hi\n--- claude-main:\n> Hello from the agent.", prompt)
-        self.assertTrue(prompt.endswith(chat_handoff.ASK), prompt)
-        self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
+        self.run_bridge("the switch tap")
+        self.assertEqual(self.agent.turns, 1, "the tap runs no provider")
         chat = self.bridge.state[dm]
         self.assertNotEqual(chat["conv_id"], old_conv)
-        self.assertEqual(chat["profile_id"], "codex-main")
+        self.assertEqual((chat["profile_id"], chat["handoff"]["from"]), ("codex-main", [old_conv]))
         self.assertIn(old_conv, chat["convs"])
-        notice, reply = self.world.in_chat(dm, "host")[-2:]
-        self.assertTrue(notice.text.startswith("🔀 Switched profile\nProfile: codex-main"), notice.text)
+        notice = self.world.in_chat(dm, "host")[-1]
+        self.assertEqual(notice.text, "🔀 Switched profile\nProfile: codex-main\nFrom: claude-main\n"
+                                      "Carrying: 1 turn\nYour next message goes to codex-main with this history.")
+        self.say("what did we say?")
+        self.run_bridge("the next message")
+        self.assertEqual(self.agent.turns, 2)
+        prompt = self.agent.prompts[-1]
+        self.assertIn("[Record of this conversation before the switch from claude-main:", prompt)
+        self.assertIn("> --- Owner:\n> hi\n> --- Reply (claude-main):\n> Hello from the agent.\n\n", prompt)
+        self.assertTrue(prompt.endswith("what did we say?"), prompt)
+        self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
+        self.assertNotIn("pending", self.bridge.state[dm]["handoff"])
+        reply = self.world.in_chat(dm, "host")[-1]
         self.assertIn("You said hi; I said hello.", reply.text)
         self.assertEqual([[(b.command, b.label) for b in row] for row in reply.actions], [REPLY_ROW])
         self.assert_nothing_reached_telegram()

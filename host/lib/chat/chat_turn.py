@@ -16,7 +16,7 @@ import job_routes
 import named_profiles
 import route_dispatch
 from chat import owner_notice
-from chat import chat_idle, chat_selection, conversations, transcript_record
+from chat import chat_handoff, chat_idle, chat_selection, conversations, transcript_record
 from chat.chat_history import handoff_prompt, remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
 from chat import settings_barrier
@@ -378,12 +378,14 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
         same = account == old_account
         history = list(old.get("history") or []) if same else []
         summary = old.get("previous_summary") if same else None
+        handoff = chat_handoff.pending(old) if same else None  # like previous_summary: a Switch model ▸ pointer
         last = stalled.get("text") if same else stalled.get("message")
         brief = stalled.get("brief") if same else last
         fresh = deepcopy(state[key])
         fresh.pop("stalled", None)
         conversations.start_new(fresh, id_, title=old.get("title"), history=history,
-                                **({"previous_summary": summary} if summary else {}))
+                                **({"previous_summary": summary} if summary else {}),
+                                **({"handoff": deepcopy(handoff)} if handoff else {}))
         tb.save_chat(state, key, fresh, change=change)
         turn.committed = False
     turn.conv_id = fresh["conv_id"]
@@ -404,6 +406,8 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": attachment_count}
     prompt = with_summary(handoff_prompt(chat_selection.name(old_profile, registry), history, last, registry=registry), summary)
+    with_history, history_note, carried = chat_handoff.at_turn(key, handoff)
+    prompt = with_history(prompt)
 
     def attempt(sel, step):
         step.started()
@@ -442,6 +446,8 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
         else:
             if trace.get("outcome") != "error":
                 chat.pop("previous_summary", None)
+                if carried and chat_handoff.pending(chat):
+                    chat["handoff"] = chat_handoff.done(chat["handoff"])
             if last:
                 remember(chat, "user", brief or last)
             remember(chat, "assistant", reply, id_)
@@ -456,7 +462,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
             outcome = transcript_record.reply_outcome(trace, limited=True)
             return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
                                   inbound=inbound)
-        display = reply if failed else tb.labeled(label, reply)
+        display = chat_handoff.with_noted(history_note, reply if failed else tb.labeled(label, reply))
         buttons = tb.answer_buttons(channel, failed)
         ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons)
         outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
