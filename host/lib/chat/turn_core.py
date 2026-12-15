@@ -575,7 +575,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     try:
         if limit is not None:
             if route is None:
-                offer_fallback(channel, msg, label, limit, note=fallback_note)
+                offer_fallback(channel, msg, label, limit, note=fallback_note, first=history_note)
         else:
             display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
             display = chat_handoff.with_noted(history_note, display)
@@ -586,7 +586,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts, bool(buttons))
         if route is not None and limit is not None:
             return continue_route(sys.modules[__name__], channel, state, key, msg, agents, turn, route,
-                                  label, limit, fallback_note, trace["trace_id"], inbound=inbound)
+                                  label, limit, fallback_note, trace["trace_id"], inbound=inbound,
+                                  first=history_note)
     finally:
         if not turn.transcript_recorded:  # An automatic fallback can finish and record this turn.
             record(outcome, transcript_record.delivered_text(parts, display) if ids else "")
@@ -621,8 +622,9 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
                                      marked if platform else update, save_state)
 
 
-def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):
-    """Offer a retry bound to this stalled turn and its target profile ID."""
+def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None, first=None):
+    """Offer a retry bound to this stalled turn and its target profile ID. first: a line the notice starts with (a
+    Switch model ▸ history that couldn't be read: chat_handoff.at_turn)."""
     if limit.get("unavailable"):
         head = notice("⚠️ Profile unavailable", ("Profile", profile), ("Reason", limit["unavailable"]))
     else:
@@ -630,12 +632,14 @@ def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):
     if routed and routed.get("target"):
         id_ = routed["target"]
         channel.send_text(owner_notice.Origin(msg["chat_id"]),
-                          notice(head, ("Next profile", routed["label"]), ("Profile ID", id_)),
+                          chat_handoff.with_noted(first, notice(head, ("Next profile", routed["label"]),
+                                                                ("Profile ID", id_))),
                           reply_to=msg.get("message_id"),
                           buttons=[(continue_button(routed["label"]), f"chat:fallback:{id_}:{routed['offer']}"),
                                    (BUTTON["wait"], "chat:wait")])
         return
-    channel.send_text(owner_notice.Origin(msg["chat_id"]), notice(head, note), reply_to=msg.get("message_id"))
+    channel.send_text(owner_notice.Origin(msg["chat_id"]), chat_handoff.with_noted(first, notice(head, note)),
+                      reply_to=msg.get("message_id"))
 
 
 def switch_agent(channel, *args, **kwargs):

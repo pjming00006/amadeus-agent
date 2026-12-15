@@ -627,6 +627,15 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         reply = self.world.in_chat(dm, "host")[-1]
         self.assertIn("You said hi; I said hello.", reply.text)
         self.assertEqual([[(b.command, b.label) for b in row] for row in reply.actions], [REPLY_ROW])
+        self.say("and then?")
+        self.run_bridge("an ordinary turn after it")
+        self.assertEqual(self.agent.turns, 3)
+        self.assertTrue(self.agent.prompts[-1].endswith("and then?"))
+        self.assertNotIn("[Record of this conversation", self.agent.prompts[-1])
+        same = lambda env: {k: v for k, v in env.items() if k not in ("RA_TRACE_ID", "RA_ATTEMPT_ID")}  # noqa: E731
+        self.assertEqual(same(self.agent.envs[-2]), same(self.agent.envs[-1]),
+                         "the history turn launched like an ordinary turn (tools on)")
+        self.assertFalse({"RA_READONLY", "RA_SUMMARY_ONLY"} & set(self.agent.envs[-2]))
         self.assert_nothing_reached_telegram()
 
     def test_the_guard_records_calls_the_code_catches(self):

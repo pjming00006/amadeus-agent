@@ -157,20 +157,27 @@ def handle_reply_callback(tap):
         print(f"chat callback {tap.data} under a label that isn't the bridge's")
         record("refused", "not the bridge's own button")
         return cards.ack(tap, NOT_OWN_CARD)
-    if not h.CHAT_QUEUE_URL:
-        record("failed", reason="chat not set up")
-        return cards.ack(tap, "⚠️ Telegram chat isn't set up")
     extra = {"message_id": tap.message} if verb in MENU_VERBS else {}
     if extra and tap.message in (None, ""):
         record("refused", "no message")
         return cards.ack(tap, NOT_OWN_CARD)
+    return queue_reply_tap(tap, reply_envelope(tap, command, trace_id, **extra), record, result)
+
+
+def queue_reply_tap(tap, body, record, result, started=""):
+    """Hand a reply-button tap's body to the bridge (handle_reply_callback, handle_switch_callback): refused when the
+    chat isn't set up, failed when it can't be queued (both say so), else recorded as started (subject `started`) and
+    acknowledged with `result` and the first line of the queue's note (the host was asleep...)."""
+    if not h.CHAT_QUEUE_URL:
+        record("failed", reason="chat not set up")
+        return cards.ack(tap, "⚠️ Telegram chat isn't set up")
     try:
-        note = h.queue_for_bridge(reply_envelope(tap, command, trace_id, **extra))
+        note = h.queue_for_bridge(body)
     except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
         print(f"chat callback {tap.data}: not queued: {e!r}")
         record("failed", reason=e.__class__.__name__)
         return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
-    record("started")  # handed to the bridge, which does it on the chat as it is then
+    record("started", started)  # handed to the bridge, which does it on the chat as it is then
     return cards.ack(tap, " ".join(p for p in (result, note and note.splitlines()[0]) if p))
 
 
@@ -198,18 +205,8 @@ def handle_switch_callback(tap):
         print(f"chat callback {tap.data} under no label")
         record("refused", "not the bridge's own button")
         return cards.ack(tap, NOT_OWN_CARD)
-    if not h.CHAT_QUEUE_URL:
-        record("failed", reason="chat not set up")
-        return cards.ack(tap, "⚠️ Telegram chat isn't set up")
-    try:
-        note = h.queue_for_bridge(reply_envelope(tap, SWITCH, trace_id, token=profile, label=label))
-    except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
-        print(f"chat callback {tap.data}: not queued: {e!r}")
-        record("failed", reason=e.__class__.__name__)
-        return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
-    record("started", f"switch to {profile}")
-    result = f"🔀 Switching to {label.removeprefix('▶ ')}…"
-    return cards.ack(tap, result + (f" {note.splitlines()[0]}" if note else ""))
+    return queue_reply_tap(tap, reply_envelope(tap, SWITCH, trace_id, token=profile, label=label), record,
+                           f"🔀 Switching to {label.removeprefix('▶ ')}…", f"switch to {profile}")
 
 
 def handle_chat_callback(tap):

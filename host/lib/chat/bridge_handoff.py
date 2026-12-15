@@ -22,11 +22,26 @@ from ra_common import Failed, Refused, destinations
 from tracing import tracing
 from host_config import log  # same directory
 
+def traced(action, body, run):
+    """run() -> (outcome, reason), written as a bridge action event with the tap's trace id (an exception: error,
+    command_failed, logged and not raised: the menu taps run on their own thread)."""
+    try:
+        outcome, reason = run()
+    except Exception as e:  # noqa: BLE001
+        log(f"{action} failed: {type(e).__name__}")
+        outcome, reason = "error", "command_failed"
+    tracing.write_action("bridge", action, outcome, reason, body.get("trace_id"))
+    return outcome, reason
+
+
 class Handoff:
 
     def show_switch_menu(self, body):
         """Switch model ▸: the tapped answer's buttons become the profile menu (current marked) and Back. The catalog
-        unreadable: a short notice, the buttons stay."""
+        unreadable: a short notice, the buttons stay. Traced as chat.switch_menu."""
+        return traced("chat.switch_menu", body, lambda: self.switch_menu(body))
+
+    def switch_menu(self, body):
         chat_id, message_id = body["chat_id"], body.get("message_id")
         if message_id in (None, ""):
             return "refused", "no_message"
@@ -41,12 +56,15 @@ class Handoff:
         return ("ok", None) if done else ("error", "edit_failed")
 
     def hide_switch_menu(self, body):
-        """◂ Back: the answer's buttons go back to the reply buttons."""
-        chat_id, message_id = body["chat_id"], body.get("message_id")
-        if message_id in (None, ""):
-            return "refused", "no_message"
-        done = self.notices.edit_buttons(owner_notice.Origin(chat_id), message_id, bridge_buttons.reply_buttons())
-        return ("ok", None) if done else ("error", "edit_failed")
+        """◂ Back: the answer's buttons go back to the reply buttons. Traced as chat.switch_back."""
+        def back():
+            chat_id, message_id = body["chat_id"], body.get("message_id")
+            if message_id in (None, ""):
+                return "refused", "no_message"
+            done = self.notices.edit_buttons(owner_notice.Origin(chat_id), message_id, bridge_buttons.reply_buttons())
+            return ("ok", None) if done else ("error", "edit_failed")
+
+        return traced("chat.switch_back", body, back)
 
     @host_config.turn_settings()
     def run_switch_model(self, body, turn):
@@ -106,7 +124,8 @@ class Handoff:
         try:  # counted now, read again at the next message (records may be pruned or added meanwhile)
             history, cut = chat_handoff.turns(chat_id, [*(chat.get("handoff") or {}).get("from", []),
                                                         turn.conv_id],
-                                              since=chat_handoff.pointer(chat, old_label, turn.sent)["since"])
+                                              since=chat_handoff.pointer(chat, old_label, turn.sent)["since"],
+                                              label=old_label)
         except chat_handoff.Unreadable:
             return record("error", "transcripts_unreadable")
         if not history:
