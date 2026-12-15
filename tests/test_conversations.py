@@ -25,6 +25,7 @@ from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
 from chat import telegram_api  # noqa: E402
 from chat import chat_bridge, turn_core as tb  # noqa: E402
+REAL_RUN_AGENT = tb.run_agent  # the tests replace it with their fake provider
 from chat.telegram_format import size  # noqa: E402
 
 USER = "42"
@@ -1059,6 +1060,8 @@ class BridgeControlsTest(ConversationTestBase):
         day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
 
         def append(payload, trace_id):
+            if not store.exists():  # a test took the store away
+                return 0
             with day.open("ab") as f:
                 f.write(payload + b"\n")
             return 0
@@ -1094,7 +1097,11 @@ class BridgeControlsTest(ConversationTestBase):
         t = self.idle_chat()
         conv, answer = self.chat()["conv_id"], self.last_reply_id()
         edits = lambda: len(self.tg.__dict__.get("button_edits", []))  # noqa: E731
-        self.menu_tap({"command": "switch_menu", "message_id": answer}, (t + 1) * 1000, lambda: edits() == 1)
+        actions = self.enterContext(mock.patch.object(tb.tracing, "write_action"))
+        traced = lambda name: [c.args for c in actions.call_args_list if c.args[1] == name]  # noqa: E731
+        self.menu_tap({"command": "switch_menu", "message_id": answer, "trace_id": "t_00000000000000a1"},
+                      (t + 1) * 1000, lambda: traced("chat.switch_menu"))
+        self.assertEqual(traced("chat.switch_menu"), [("bridge", "chat.switch_menu", "ok", None, "t_00000000000000a1")])
         chat_id, message_id, rows = self.tg.button_edits[-1]
         self.assertEqual((chat_id, message_id), (1, answer))
         _, registry = tb.chat_selection.catalog()
@@ -1103,16 +1110,22 @@ class BridgeControlsTest(ConversationTestBase):
                                      for i in ids])
         self.assertEqual(rows[-1], [("◂ Back", "chat:back")])
         self.assertTrue(all(len(data.encode()) <= 64 for row in rows for _, data in row))
-        self.menu_tap({"command": "switch_back", "message_id": answer}, (t + 2) * 1000, lambda: edits() == 2)
+        self.menu_tap({"command": "switch_back", "message_id": answer, "trace_id": "t_00000000000000a2"},
+                      (t + 2) * 1000, lambda: traced("chat.switch_back"))
+        self.assertEqual(traced("chat.switch_back"), [("bridge", "chat.switch_back", "ok", None, "t_00000000000000a2")])
+        self.assertEqual(edits(), 2)
         self.assertEqual(self.tg.button_edits[-1], (1, answer, REPLY_ROW))
         self.assertEqual((self.chat()["conv_id"], self.bridge.pending), (conv, {}))
 
     def test_switch_model_menu_with_the_catalog_unreadable(self):
         t = self.idle_chat()
         sent = len(self.tg.sent)
-        with mock.patch.object(tb.chat_selection, "catalog", side_effect=tb.chat_selection.Failed("bad")):
-            self.menu_tap({"command": "switch_menu", "message_id": self.last_reply_id()}, (t + 1) * 1000,
-                          lambda: len(self.tg.sent) > sent)
+        with mock.patch.object(tb.chat_selection, "catalog", side_effect=tb.chat_selection.Failed("bad")), \
+                mock.patch.object(tb.tracing, "write_action") as actions:
+            self.menu_tap({"command": "switch_menu", "message_id": self.last_reply_id(),
+                           "trace_id": "t_00000000000000a3"},
+                          (t + 1) * 1000, lambda: any(c.args[1] == "chat.switch_menu" for c in actions.call_args_list))
+        actions.assert_any_call("bridge", "chat.switch_menu", "refused", "catalog_unavailable", "t_00000000000000a3")
         self.assertEqual(self.tg.texts()[sent:], ["⚠️ Profile catalog unavailable"])
         self.assertEqual(self.tg.__dict__.get("button_edits", []), [])
 
@@ -1133,7 +1146,9 @@ class BridgeControlsTest(ConversationTestBase):
                                     "outcome": outcome, "user_text": user, "reply_text": "x"}) + "\n")
         records = len(day.read_text().splitlines())
         self.switch((t + 2) * 1000)
-        self.tapped()
+        with mock.patch.object(tb.tracing, "write_action") as actions:
+            self.tapped()
+        actions.assert_any_call("bridge", "chat.handoff_switch", "ok", None, "t_0123456789abcdef")
         chat = self.chat()
         self.assertNotEqual(chat["conv_id"], old)
         self.assertEqual((chat["profile_id"], chat["session"]), ("codex-main", None))
@@ -1165,13 +1180,40 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.calls[-1][2].splitlines()[1:], ["and then?"], "later messages go alone (after the context"
                                                                            " line)")
 
+    def test_switch_model_history_turn_launches_like_any_chat_turn(self):
+        """The message that carries the history starts the provider exactly as an ordinary chat turn on that profile
+        does (same environment: no restricted or summary-only launch), so the usual tools are there."""
+        self.transcripts()
+        t = self.idle_chat()
+        self.switch((t + 1) * 1000)
+        self.tapped()
+        launches = []
+
+        def start_chat(agent, account, session, extra, root, **kwargs):
+            launches.append((agent, account, session, {k: v for k, v in extra.items() if v is not None}))
+            raise OSError("not started in tests")
+
+        with mock.patch.object(tb, "run_agent", REAL_RUN_AGENT), \
+                mock.patch.object(tb.accounts, "start_chat", side_effect=start_chat):
+            self.say("with the history", sent=(t + 2) * 1000)
+            self.new("/new codex-main")
+            self.say("an ordinary turn", sent=(t + 3) * 1000)
+        (*carried, carried_env), (*ordinary, ordinary_env) = launches
+        self.assertEqual(carried, ordinary)
+        self.assertEqual(carried, ["codex", "main", None])
+        ids = ("RA_TRACE_ID", "RA_CONV_ID", "RA_ATTEMPT_ID")
+        same = lambda env: {k: v for k, v in env.items() if k not in ids}  # noqa: E731
+        self.assertEqual(same(carried_env), same(ordinary_env))
+        self.assertFalse({"RA_READONLY", "RA_SUMMARY_ONLY"} & set(carried_env))
+
     def test_switch_model_cuts_the_oldest_turns_to_the_cap(self):
-        """turns() keeps the newest whole turns of all the conversations within the cap while it reads (never more
-        than fit), in time order across day files and conversations; a message with a literal U+2028 is one record;
-        a turn is never split."""
+        """turns() keeps the newest whole turns of all the conversations whose rendered block (heading and quoted
+        lines, as the prompt gets it) fits the cap, while it reads, in time order across day files and
+        conversations; a message with a literal U+2028 is one record; a turn is never split."""
         store = pathlib.Path(self.tmp.name) / "store"
         store.mkdir()
-        rows = [("2026-12-10", "t3", "c2", "e" * 40, "f" * 40), ("2026-12-09", "t1", "c1", "a " + "a" * 38, "b" * 40),
+        rows = [("2026-12-10", "t3", "c2", "e" * 40, "f\nf" * 20),
+                ("2026-12-09", "t1", "c1", "a\u2028" + "a" * 38, "b" * 40),
                 ("2026-12-09", "t2", "c2", "c" * 40, "d" * 40), ("2026-12-09", "t0", "c1", "other", "chat"),
                 ("2026-12-09", "t0", "c3", "not", "carried")]
         for day_name, ts, conv, user, reply in rows:
@@ -1179,26 +1221,44 @@ class BridgeControlsTest(ConversationTestBase):
                 f.write(json.dumps({"ts": ts, "chat_id": "2" if user == "other" else "1", "conv_id": conv,
                                     "kind": "chat", "outcome": "ok", "user_text": user, "reply_text": reply,
                                     "profile_id": conv}, ensure_ascii=False) + "\n")
-        history = [("a " + "a" * 38, "b" * 40, "c1"), ("c" * 40, "d" * 40, "c2"), ("e" * 40, "f" * 40, "c2")]
-        read = lambda cap: chat_handoff.turns(1, ["c1", "c2"], store=store, cap_tokens=cap)  # noqa: E731
-        self.assertEqual(read(60), (history, False))
-        self.assertEqual(read(40), (history[1:], True))
-        self.assertEqual(read(39), (history[2:], True))
-        self.assertEqual(read(19), ([], True), "a turn is never split")
+        history = [("a\u2028" + "a" * 38, "b" * 40, "c1"), ("c" * 40, "d" * 40, "c2"), ("e" * 40, "f\nf" * 20, "c2")]
+        self.assertEqual(chat_handoff.turns(1, ["c1", "c2"], store=store, label="L"), (history, False))
+        sizes = set()
+        for cap in range(0, 200):
+            got, cut = chat_handoff.turns(1, ["c1", "c2"], store=store, label="L", cap_tokens=cap)
+            sizes.add(len(got))
+            self.assertEqual(got, history[len(history) - len(got):], "the newest whole turns")
+            self.assertEqual(cut, len(got) < len(history))
+            if got:
+                self.assertLessEqual(len(chat_handoff.with_handoff("", "L", got, cut)), cap * 4, cap)
+            if cut:
+                more = history[len(history) - len(got) - 1:]
+                self.assertGreater(len(chat_handoff.with_handoff("", "L", more, True)), cap * 4, cap)
+        self.assertEqual(sizes, {0, 1, 2, 3})
         self.assertEqual(chat_handoff.turns(1, [], store=store), ([], False))
         day = self.transcripts()
         t = self.idle_chat()
         self.say("second", sent=(t + 1) * 1000)
-        with mock.patch.object(chat_handoff, "CAP_TOKENS", 6):
+        block = chat_handoff.with_handoff("", "claude-main", [("second", "claude: second", "claude-main")],
+                                          True)
+        with mock.patch.object(chat_handoff, "CAP_TOKENS", -(-len(block) // 4)):
             self.switch((t + 2) * 1000)
             self.tapped()
             self.assertIn("Carrying: 1 turn (oldest cut)\n", self.tg.texts()[-1])
             self.say("third", sent=(t + 3) * 1000)
         prompt = self.calls[-1][2]
         self.assertTrue(prompt.startswith(self.HEADING.format("claude-main", "; the oldest turns were cut to fit")))
-        self.assertNotIn("a long topic", prompt)
-        self.assertIn("> --- Owner:\n> second\n", prompt)
+        self.assertEqual(prompt, block + "third")
         self.assertTrue(day.exists())
+
+    def test_switch_model_quotes_every_line(self):
+        """Every line of the carried history is quoted, whatever ends it: LF, CR LF, a lone CR, U+2028."""
+        block = chat_handoff.with_handoff("now", "L", [("one\rtwo\u2028three\r\nfour", "five\u2029six\x0bseven", "")],
+                                          False)
+        lines = block.splitlines()
+        self.assertEqual(lines[0], self.HEADING.format("L", ""))
+        self.assertEqual(lines[1:], ["> --- Owner:", "> one", "> two", "> three", "> four", "> --- Reply (L):",
+                                     "> five", "> six", "> seven", "", "now"])
 
     def test_switch_model_with_nothing_to_carry(self):
         self.transcripts()
@@ -1206,7 +1266,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.new()
         conv = self.chat()["conv_id"]
         self.switch((t + 1) * 1000)
-        self.tapped()
+        with mock.patch.object(tb.tracing, "write_action") as actions:
+            self.tapped()
+        actions.assert_any_call("bridge", "chat.handoff_switch", "refused", "no_records", "t_0123456789abcdef")
         self.assertEqual(self.chat()["conv_id"], conv)
         self.assertNotIn("handoff", self.chat())
         self.assertEqual(self.tg.texts()[-1], "❌ Nothing to carry over\nProfile: codex-main\n"
@@ -1243,22 +1305,33 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.chat()["conv_id"], conv)
 
     def test_switch_model_store_unreadable_at_the_next_message(self):
-        """The store can't be read when the owner's next message comes: the turn runs without the history, its
-        answer starts with a one-line notice, and the pointer stays pending for the next message."""
-        self.transcripts()
+        """The store can't be read when the owner's next message comes (here its directory is gone, through the
+        real reader): the turn runs without the history, its answer starts with a one-line notice, and the pointer
+        stays pending for the next message. A usage limit then: the limit notice starts with the same line."""
+        day = self.transcripts()
+        store = day.parent
         t = self.idle_chat()
         self.switch((t + 1) * 1000)
         self.tapped()
-        with mock.patch.object(chat_handoff, "turns", side_effect=chat_handoff.Unreadable("PermissionError")):
-            self.say("hello", sent=(t + 2) * 1000)
+        note = chat_handoff.UNREADABLE.format(label="claude-main")
+        self.assertEqual(note, "⚠️ The history from claude-main couldn't be read, so this answer is without it;"
+                               " your next message tries again.")
+        store.rename(store.with_name("away"))
+        self.say("hello", sent=(t + 2) * 1000)
         self.assertEqual(self.calls[-1][2], "hello")
-        self.assertTrue(self.tg.texts()[-1].startswith(
-            "⚠️ The history from claude-main couldn't be read, so this answer is without it; your next message"
-            " tries again.\n\n"), self.tg.texts()[-1])
+        self.assertTrue(self.tg.texts()[-1].startswith(note + "\n\n"), self.tg.texts()[-1])
         self.assertTrue(self.chat()["handoff"]["pending"])
-        self.say("again", sent=(t + 3) * 1000)
+        self.limited.add("codex")
+        self.say("still there?", sent=(t + 3) * 1000)
+        self.limited.clear()
+        self.assertTrue(self.tg.texts()[-1].startswith(note + "\n\n⏳ Usage limit reached"), self.tg.texts()[-1])
+        self.assertTrue(self.chat()["handoff"]["pending"])
+        store.with_name("away").rename(store)
+        self.say("again", sent=(t + 4) * 1000)
         self.assertIn("\n[Record of this conversation", self.calls[-1][2], "after the context line")
+        self.assertIn("> a long topic", self.calls[-1][2])
         self.assertNotIn("pending", self.chat()["handoff"])
+        self.assertFalse(self.tg.texts()[-1].startswith("⚠️"))
 
     def test_switch_model_superseded_while_it_reads(self):
         """The conversation changed while the tap read the store (here a /new): the switch is dropped, silently."""
@@ -1341,6 +1414,7 @@ class BridgeControlsTest(ConversationTestBase):
         t = self.idle_chat()
         conv = self.chat()["conv_id"]
         self.bridge.allowed = {USER, "43"}
+        actions = self.enterContext(mock.patch.object(tb.tracing, "write_action"))
         self.switch((t + 1) * 1000, user_id="43")
         self.tapped()
         self.assertEqual(self.tg.texts()[-1], "❌ Not switched\nProfile: codex-main\n"
@@ -1352,6 +1426,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.switch((t + 3) * 1000, profile="nosuch", label="nosuch")
         self.tapped()
         self.assertIn("Reason: the profile is unavailable", self.tg.texts()[-1])
+        self.assertEqual([c.args for c in actions.call_args_list if c.args[1] == "chat.handoff_switch"],
+                         [("bridge", "chat.handoff_switch", "refused", reason, "t_0123456789abcdef")
+                          for reason in ("not_owner", "out_of_date", "profile_unavailable")])
         self.assertEqual(self.chat()["conv_id"], conv)
         self.assertNotIn("handoff", self.chat())
 
