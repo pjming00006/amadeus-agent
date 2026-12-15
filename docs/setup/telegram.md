@@ -111,10 +111,12 @@ message. They act on whatever conversation is current when you tap, wherever the
 does exactly what `/new` does; **New + Summary** waits for a running answer to finish, has the agent summarize the
 current conversation, then starts a new one that gets the summary with your next message (with nothing to
 summarize yet it just says so). **Switch model ▸** turns the answer's buttons into a menu of the profiles `/new`
-takes (the current one marked ▶) and **◂ Back**. Tapping a profile (owner only) hands the current conversation to
-it: the new profile reads its messages and replies from the protected transcripts, summarizes them without running
-any tools, and carries on as a new conversation; your next message there has the usual tools. If it fails the bot
-says "❌ Not switched" and the chat stays where it was. Buttons from before this change (on old idle notices) only
+takes (the current one marked ▶) and **◂ Back**. Tapping a profile (owner only) switches to it right away, without
+running anything: the bot starts a new conversation on that profile and says how many turns it carries. Your next
+message there goes to the new profile with the earlier messages and replies (from the protected transcripts, no tool
+output) quoted before it, as an ordinary turn with the usual tools. If the bot can't switch (nothing to carry over,
+or the transcripts can't be read) it says "❌ Not switched" or "❌ Nothing to carry over" and the chat stays where it
+was. Buttons from before this change (on old idle notices) only
 say they are out of date.
 
 **Long conversations.** Set `agent_settings.chat_context_nudge_tokens` to the threshold in tokens per model

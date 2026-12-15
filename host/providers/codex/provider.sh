@@ -260,10 +260,9 @@ codex_chat() {
   local msg; msg=$(cat)
   # Exec options go before `resume` (resume itself accepts only a few of them).
   local args=(exec --json --skip-git-repo-check -C "$dir" "$@")
-  if [ "${RA_READONLY:-}" = 1 ] || [ "${RA_SUMMARY_ONLY:-}" = 1 ]; then
+  if [ "${RA_READONLY:-}" = 1 ]; then
     # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
-    # (like the Claude reviewer, whose tool allowlist has no sudo). A Switch model ▸ handoff's summary turn
-    # (RA_SUMMARY_ONLY, lib/chat/bridge_handoff.py) reads a transcript, a record and not requests: the same.
+    # (like the Claude reviewer, whose tool allowlist has no sudo).
     args+=(--sandbox read-only --ignore-rules)
     # ...and no MCP servers (the shared ones are auto-approved in config.toml, providers/codex/mcp.py).
     local mcp

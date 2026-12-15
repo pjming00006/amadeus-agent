@@ -307,23 +307,29 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   `▶ `, then ◂ Back. The catalog unreadable: a short notice, the buttons stay.
 - `switch_back` (◂ Back): the answer's buttons go back to the three reply buttons.
 - `switch_model` (a profile's button, its ID as the token): owner only, like `/new <profile>`; in the chat's turn lane
-  like `new_summary`, on the conversation current then. It reads this chat's current conversation from the
-  transcript store (its `ok` chat records: owner messages and delivered replies, never tool output), whole turns,
-  oldest first, cut to 100K tokens (chars / 4) from the oldest, and starts a new conversation on that profile whose
-  first turn is the handoff prompt ending with "Summarize the conversation so far in a few lines, then wait for the
-  owner's next message." The prompt quotes the history line by line as a record to summarize, not requests, and says
-  to take no actions; the turn also runs summary only at the provider boundary (`run_agent(summary_only=True)`,
-  `RA_SUMMARY_ONLY=1`: Claude gets no tools and no MCP servers, Codex-based providers a read-only sandbox with no
-  exec-policy rules and no MCP servers). The owner's next message resumes the session with the usual tools. The
-  prompt reaches Claude on stdin, not argv (a long handoff is over Linux's 128 KiB per-argument limit). The store is
-  read line by line, holding only the newest turns that fit. That reply is a normal answer (with the reply buttons)
-  after a 🔀 notice; the old conversation is parked, so a reply to an old answer goes back to it. Nothing in the
-  store: "Nothing to carry over" (use `/new <profile>`). The profile fails (limit, unavailable, error, timeout,
-  empty): "❌ Not switched" with the profile and why, and the chat stays where it was; nothing else is tried. The
-  conversation changed meanwhile (a `/new` aborts the turn) or the bridge stopped: dropped, silently for a `/new`,
-  whatever the provider returned. The new conversation keeps the handoff turn's trace (`handoff_trace`), and a
-  later switch leaves that record out, so switching twice in a row carries nothing. `chat.handoff_switch` records
-  the result.
+  like `new_summary`, on the conversation current then. Lazy (owner decision 2026-12-15): no provider runs. The tap
+  counts the turns it would carry from the transcript store; nothing there: "Nothing to carry over" (use
+  `/new <profile>`). Otherwise it parks the conversation (a reply to an old answer goes back to it) and starts an
+  empty one on that profile, with no session and a handoff pointer `handoff` = `{"from": [conv_id, ...], "since",
+  "label", "pending": true}`: "from" is the switched-from conversation's own "from" plus its `conv_id`, so A → B → C
+  carries A's and B's turns. A "🔀 Switched profile" notice says how many turns go along (and whether the oldest were
+  cut) and that the owner's next message goes to that profile with them.
+- The owner's next message in that conversation (`turn_core.chat_turn`, like `previous_summary`; also the "Continue
+  with" fallback on the same login) is a normal turn with the usual tools. The history goes before the message:
+  the `ok` chat records of every conversation in "from" (owner messages and delivered replies, never tool output),
+  whole turns, oldest first, cut to 100K tokens (chars / 4) from the oldest, under a heading that says it is a
+  record of the conversation before the switch, quoted context only, handled then, and that only the owner's current
+  message is to be followed; each line is quoted `> `. The store is read line by line, holding only the newest turns
+  that fit. The turn's transcript record keeps only the owner's message, so a later switch quotes nothing twice. A
+  turn that isn't an error clears "pending" ("from" stays for a later switch); a limit or a failed turn keeps it, so
+  the next message carries the history again. The store unreadable then: the turn runs without it, its answer starts
+  with a one-line notice, and "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
+  goes with it.
+- The message reaches Claude on stdin, not argv: a first turn with the history can be ~400K characters, over Linux's
+  128 KiB per-argument limit. A tap refused (not the owner, an out-of-date label, an unknown profile, the store
+  unreadable): "❌ Not switched" with the profile and why, and the chat stays where it was. The conversation changed
+  meanwhile (a `/new`) or the bridge stopped: dropped, silently for a `/new`. `chat.handoff_switch` records the
+  result.
 
 Telegram's data for them is `chat:model`, `chat:back` and `chat:sw:<profile ID>` (profile IDs are at most 32
 bytes, under the 64-byte limit); the Lambda checks Switch model ▸ and ◂ Back by label, and a profile's tap by the

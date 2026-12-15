@@ -150,9 +150,9 @@ provider_last_activity() {
 # (+ "limited"/"resets" on a usage limit, see claude_chat_json). RA_TRACE_ID (the bridge's or
 # job runner's trace id) is inherited by claude and its Bash tool, so `sudo ra-*` can log it.
 # RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
-# away the file-editing tools (the job reviewer); RA_SUMMARY_ONLY=1 takes away every tool and MCP server for
-# one turn (a Switch model ▸ handoff, lib/chat/bridge_handoff.py). The message goes to claude on stdin, not
-# in argv, whose single-argument limit (128 KiB on Linux) a long handoff exceeds.
+# away the file-editing tools (the job reviewer). The message goes to claude on stdin, not in argv, whose
+# single-argument limit (128 KiB on Linux) a long message exceeds (a Switch model ▸ handoff carries up to ~400K
+# chars of history: lib/chat/chat_handoff.py).
 
 CLAUDE_MODEL_REFUSAL="^(There.s|There is) an issue with the selected model|^Model .+ (is not (available|supported)|is not allowed)|^API Error: (400|403|404) .*([Mm]odel not found|do not have access to (the |this )?model|model_not_found|not_found_error.*model:)"
 
@@ -270,10 +270,6 @@ provider_chat() {
       RA_MODEL=""
     fi
     [ -z "$RA_MODEL" ] || args+=(--model "$RA_MODEL")
-  elif [ "${RA_SUMMARY_ONLY:-}" = 1 ]; then
-    # A handoff's summary turn: the transcript it reads is a record, not requests, so no tool can act on it.
-    args+=(--tools "" --strict-mcp-config)
-    [ -z "${RA_MODEL:-}" ] || args+=(--model "$RA_MODEL")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
     if [ -n "${RA_MODEL:-}" ]; then
