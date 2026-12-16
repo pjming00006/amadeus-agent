@@ -49,11 +49,43 @@ contents stay out of the store.
 The writer scrubs common secret shapes and caps each line at 256 KiB. The first
 append of a local day removes day files older than 90 days. The store sits
 outside the GitHub memory backup. Raw CLI transcripts in `~/.claude/projects`
-and `~/.codex/sessions`, the Slack pilot and dev-job internal turns keep their
-existing storage.
+and `~/.codex/sessions` follow the host's raw log retention below. The Slack pilot
+and dev-job internal turns keep their existing storage.
 
 `ra-transcript append` traces the written line's size (`bytes`) and how many
 secret shapes it replaced (`scrubbed`), never the text.
+
+### Raw CLI log retention
+
+The host, not each CLI, decides how long raw CLI session logs stay. One owner setting covers every agent:
+`raw_log_retention_days` (default 30, 7 to 365; [user settings](../setup/user-settings.md#operational-limits)).
+
+- **When:** `remote-agent-raw-log-retention.timer` runs `lib/raw_log_retention.py` as the agent user nightly at
+  10:15 UTC. A run missed while the host was stopped runs after the next boot.
+- **Where:** every existing account dir of every provider with a `providers/<name>/retention.py` adapter. The
+  dirs come from each `provider.sh` (`ACCOUNT_DIR`, plus `-work`), so `~/.claude`, `~/.claude-alt`, `~/.codex`,
+  `~/.codex-alt`, `~/.codex-local` and `~/.codex-deepseek` today.
+- **What:** Claude's per-session paths (`projects/<project>/<session>.jsonl` and `<session>/`,
+  `file-history/<session>/`, `image-cache/<session>/`, `uploads/<session>/`, and the entries of `plans/`,
+  `debug/`, `paste-cache/`, `session-env/`, `shell-snapshots/`, `tasks/`, `todos/`). Codex's
+  `sessions/YYYY/MM/DD/rollout-*.jsonl` and `archived_sessions/`, then the emptied date dirs.
+- **Age:** a session goes when the newest mtime of everything in it is older than the setting. One fresh file
+  keeps the whole session.
+- **Never:** logins, `settings.json`, `CLAUDE.md`, `history.jsonl`, `projects/*/memory/`, `config.toml`,
+  anything else in those dirs, anything outside them. Symlinks are skipped, never followed.
+- **CLI cleanup off:** each run and each `agentctl install` set `cleanupPeriodDays` to 3650 in every Claude
+  account's `settings.json`, keeping the other keys. Claude refuses 0 and has no off switch, so 3650 days is
+  effectively off. The pinned Codex CLI has no session cleanup setting.
+- **Failures:** one account dir's failure is logged and the rest still run; the run then exits 1. When the
+  setting can't be read, nothing is deleted.
+- **Trace:** one action event per run (`raw-log-retention`, `prune`): per kind (`claude`, `codex`) homes, files,
+  bytes and errors, the days used and their source. No paths or session ids.
+- **Dry run:** `sudo -u agent -H python3 -I /opt/remote-agent/lib/raw_log_retention.py --dry-run` prints the
+  paths and counts it would delete and changes nothing. `--days N` tries another age (same 7 to 365 range).
+
+A conversation idle longer than the setting loses its native CLI session. Its next message asks the CLI to resume a
+session it no longer has, so that turn is expected to fail (not checked live); `/new` starts a fresh conversation. The protected transcripts
+above keep the text for 90 days, so `recall` still finds it.
 
 ### Searching transcripts: `recall`
 

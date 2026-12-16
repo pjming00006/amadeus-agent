@@ -89,6 +89,9 @@ REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
 # Forwarded-email archive (root: `ra-mail archive` every 2 min + after boot, no LLM). Noted forwards
 # go to MAIL_TURNS (root:agent 0750) for the chat bridge (lib/chat/mail_turns.py).
 MAIL_UNITS=(remote-agent-mail-archive.service remote-agent-mail-archive.timer)
+# Nightly raw CLI log retention (lib/raw_log_retention.py, as the agent user, no LLM): the host, not each CLI,
+# prunes session logs older than the owner's raw_log_retention_days.
+RETENTION_UNITS=(remote-agent-raw-log-retention.service remote-agent-raw-log-retention.timer)
 # Stops the GPU model box when this host powers off (ra-gpu stop --host-shutdown; docs/architecture/power.md).
 GPU_STOP_UNIT=remote-agent-gpu-stop.service
 MAIL_TURNS=/srv/agent/mail-turns
@@ -595,6 +598,7 @@ install_unit() {
   fi
   install_report_timer
   install_mail_archive_timer
+  install_retention_timer
   install_gpu_stop_unit
 }
 
@@ -722,6 +726,21 @@ install_mail_archive_timer() {
   done
   systemctl daemon-reload
   systemctl enable --now remote-agent-mail-archive.timer >/dev/null
+}
+
+# Nightly at a fixed UTC time; a missed run happens at the next boot. Each install also turns the CLIs' own log
+# cleanup off in every account dir (Claude's cleanupPeriodDays), so the timer's prune is the only one. Not fatal:
+# the nightly run tries that again.
+install_retention_timer() {
+  local u
+  for u in "${RETENTION_UNITS[@]}"; do
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g" "$RA_ROOT/systemd/$u" >"$SYSTEMD_DIR/$u"
+  done
+  systemctl daemon-reload
+  systemctl enable --now remote-agent-raw-log-retention.timer >/dev/null
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/raw_log_retention.py" cli-settings' "$RA_ROOT" ||
+    log "warning: couldn't turn the CLIs' own log cleanup off everywhere; the nightly retention run tries again"
 }
 
 # Mondays 08:00 in the installed owner zone. A missed run happens at the next boot.
