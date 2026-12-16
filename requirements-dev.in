@@ -6,3 +6,5 @@ pip-tools            # pip-compile, for requirements-dev.txt
 pyyaml               # tests: parse .github/dependabot.yml and workflows
 botocore             # tests: AWS ClientError used by the wake bot
 uv                   # scripts/gpu-model/pins.py lock: resolves the GPU box's vLLM lock for x86_64 Linux
+boto3                # make export: reads the owner's chat user ID through host_config.chat_config
+git-filter-repo      # make export: rewrites the history for the public copy (export/build.py)
