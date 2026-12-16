@@ -256,15 +256,16 @@ def with_hooks(settings, cmd, enabled=True):
     return settings
 
 
-def install(path, enabled=True):
-    """Add (or remove) the hooks in settings.json. Writes only when something changes, through a
-    symlink, keeping the file's mode. Returns "changed" / "unchanged"; raises on a file it can't parse."""
+def update_settings(path, change):
+    """Apply change(settings) -> new settings to a settings.json. Writes only when something changes, through a
+    symlink (a alt account links the main file), keeping the file's mode and every other key. Returns
+    "changed" / "unchanged"; raises on a file it can't parse. Also used by retention.py (cleanupPeriodDays)."""
     path = pathlib.Path(os.path.realpath(path))
     text = path.read_text() if path.exists() else ""
     settings = json.loads(text) if text.strip() else {}
     if not isinstance(settings, dict):
         raise ValueError(f"{path} is not a JSON object")
-    new = with_hooks(settings, command(), enabled)
+    new = change(settings)
     if new == settings:
         return "unchanged"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,6 +277,11 @@ def install(path, enabled=True):
     finally:
         tmp.unlink(missing_ok=True)
     return "changed"
+
+
+def install(path, enabled=True):
+    """Add (or remove) the hooks in settings.json (update_settings)."""
+    return update_settings(path, lambda settings: with_hooks(settings, command(), enabled))
 
 
 def main(argv=None):

@@ -85,6 +85,9 @@ REGISTRY.update({
                                     "target tokens per call for compaction, at most 2/3 of a known window"),
     "handoff_history_tokens": quota("Handoff history", 100_000, 10_000, 1_000_000,
                                     "tokens of earlier turns carried to a new profile (chars / 4)"),
+    # lib/raw_log_retention.py (nightly timer); the transcript store keeps its own 90 days.
+    "raw_log_retention_days": quota("Raw CLI logs", 30, 7, 365,
+                                    "days each agent CLI's session logs are kept after their last change"),
 })
 
 # Protocol and tool ceilings are shared with enforcement. They have no write keys.
