@@ -137,6 +137,11 @@ runner, PR sync/validate, the pre-push guard):
   `owner_notice.task_failure_email` records delivery of the task email quota notice with the task's trace ID.
   `owner_notice.task_report_email` records the weekly report quota notice with the timer's email attempt trace ID.
   Both record `send_failed` if delivery fails.
+  `bridge.reply` (tool `bridge`, the owner chat turn's trace id, `ok`; only when the turn had earlier
+  messages or a repaired final): meta `process_kept`, `process_dropped_equal`, `process_dropped_contained`,
+  `process_dropped_similar`, `process_dropped_repeat`, `process_chars` (characters kept), `process_truncated`
+  (the channel showed only the newest part) and `final_repaired` (1 when the result text had U+FFFD and the
+  last message is used instead); counts only, never text.
   `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the

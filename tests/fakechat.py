@@ -309,9 +309,10 @@ class Channel:
         shown = self.world.show(chat, "host", "text", text, tuple(buttons or ()))
         return owner_notice.Delivery([shown.id], self.destination(chat))
 
-    def send_answer(self, destination, text, *, reply_to=None, buttons=None):
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None):
         from chat import turn_channel
 
+        text = process.joined if process else text  # no collapsible block: the joined text
         shown = self.world.show(self.chat(destination), "host", "answer", text)
         shown.actions = (tuple(buttons),) if buttons else ()  # one row on its one part
         return turn_channel.Answer([shown.id], [{"id": shown.id, "text": text, "html": False}])

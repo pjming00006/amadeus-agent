@@ -188,6 +188,9 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
   subject, file, role), never that it's done. Email drafts always say From (BOT or ME).
 - Comparisons: bold label → value lines or cards, never a table (section 1).
 - Scheduled runs with nothing to report reply exactly `NO_UPDATE` (sends nothing).
+- Earlier messages of a chat turn (progress notes before or between tool calls) show collapsed above the
+  final answer under a bold `Earlier messages` line, the cut marked `… older part cut`. Write the final
+  answer so it stands alone: the owner may never open the block.
 - Length: Telegram splits long replies at about 4000 characters; aim for one screen. Longer material
   goes in a file (`tg-send`) or an email.
 
