@@ -108,3 +108,10 @@ models:
               arguments:
                 values: [interrupted, classifier, permission, blocked, unfinished, declined]
               config: {severity: warn}
+      - name: memory_op
+        description: read | write when the call touched a shared agent-memory file (memory_files lists the names), else NULL.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [read, write]
+              config: {severity: warn}

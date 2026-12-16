@@ -441,6 +441,38 @@ class DbtMissingDirsTest(unittest.TestCase):
              "hits_d8_30": 0, "hits_d31_60": 0, "hits_d61_90": 2, "max_oldest_hit_days": 88, "result_chars": 309,
              "failed": 0}])
 
+    def test_memory_files_mart(self):
+        """stg_tool_calls.memory_files / memory_op and mart_memory_files: reads, writes and sessions per file."""
+        d1, d2 = "2026-12-14T10:00:00.000-08:00", "2026-12-15T23:30:00.000-08:00"
+
+        def mem(ts, tid, files, op):
+            e = tool(ts, tid, "Read", kind="file")
+            e["meta"] = {"ext": "md", "depth": 5, "memory_files": files, "memory_op": op}
+            return e
+        events = [mem(d1, "t_00000000000000b1", ["MEMORY.md", "a.md"], "read"),
+                  mem(d1, "t_00000000000000b2", ["a.md"], "write"),
+                  mem(d2, "t_00000000000000b1", ["MEMORY.md"], "read"),
+                  mem(d2, "t_00000000000000b3", ["*", "../x"], "read"),  # agent-writable: a bad name is dropped
+                  mem(d2, "t_00000000000000b4", ["b.md"], "delete"),  # an unknown op is not counted
+                  tool(d2, "t_00000000000000b5", "Bash")]
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base}), \
+                mock.patch.object(ta.owner_tz, "installed", return_value="America/Los_Angeles"):
+            tools = pathlib.Path(base) / "tools"
+            tools.mkdir()
+            (tools / "2026-12-15.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            ok, _, tail = ta.build()
+            self.assertTrue(ok, tail)
+            rows = query(base, "select * from marts.mart_memory_files order by file")
+            stg = query(base, "select memory_op, count(*) as n from staging.stg_tool_calls group by 1 order by 1 nulls first")
+        self.assertEqual(rows, [
+            {"file": "*", "reads": 1, "writes": 0, "sessions": 1, "first_date": "2026-12-15", "last_date": "2026-12-15"},
+            {"file": "MEMORY.md", "reads": 2, "writes": 0, "sessions": 1, "first_date": "2026-12-14",
+             "last_date": "2026-12-15"},
+            {"file": "a.md", "reads": 1, "writes": 1, "sessions": 2, "first_date": "2026-12-14",
+             "last_date": "2026-12-14"}])
+        self.assertEqual(stg, [{"memory_op": None, "n": 2}, {"memory_op": "read", "n": 3},
+                               {"memory_op": "write", "n": 1}])
+
     def test_missing_tools_and_actions_dirs(self):
         with tempfile.TemporaryDirectory() as d:
             write_fixture(d, skip=("tools", "actions"))
