@@ -349,10 +349,12 @@ class TelegramTest(BridgeBase):
         ready.assert_called_with("claude", "alt", tb.job_routes.RA_ROOT)
         self.assertEqual([call.args[:3] for call in launch.call_args_list],
                          [("deepseek", "alt", "saved-session"), ("claude", "alt", None)])
-        prompt = collect.call_args.args[1]
-        self.assertIn("Unanswered Work message", prompt)
-        for text in ("Earlier Work message", "Work conversation summary"):
-            self.assertNotIn(text, prompt)
+        prompts = [call.args[1] for call in collect.call_args_list]  # the gateway try, then claude-alt
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Unanswered Work message", prompts[-1])
+        for prompt in prompts:
+            self.assertNotIn("Work conversation summary", prompt)
+        self.assertNotIn("Earlier Work message", prompts[-1])
         self.assertEqual(self.state["42"]["profile_id"], "claude-alt")
 
     def test_unknown_alias_and_disallowed_or_mislabeled_taps(self):

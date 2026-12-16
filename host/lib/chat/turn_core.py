@@ -313,11 +313,6 @@ def labeled(profile, reply):
 UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 
 
-def chat_account(chat):
-    """The account of the current session, including saved gateway Work sessions."""
-    return chat_selection.resume_account(chat or {}, default_agent())
-
-
 def new_chat(agent=None, account=accounts.DEFAULT):
     return {"profile_id": chat_selection.legacy_id(agent or default_agent(), account), "session": None}
 

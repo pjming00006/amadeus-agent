@@ -673,11 +673,12 @@ class BridgeFallbackTest(unittest.TestCase):
         self.say("work question")
         self.state["1"]["previous_summary"] = "work summary"
         old = self.state["1"]["conv_id"]
-        accounts = []
+        accounts, prompts = [], []
         real = self.fake_agent
 
         def fake(agent, session, text, *a, account=None, **k):
             accounts.append(account)
+            prompts.append(text)
             if account == "alt" and text.endswith("follow-up"):
                 return session, "limit", {"resets": "9pm (UTC)", "safe_retry": "quota"}
             return real(agent, session, text, *a, account=account, **k)
@@ -685,9 +686,10 @@ class BridgeFallbackTest(unittest.TestCase):
         with mock.patch.object(tb, "run_agent", side_effect=fake):
             self.say("follow-up")
         self.assertEqual(accounts, ["alt", "main"])
+        for attempt in prompts:  # the original try on claude-alt and the fallback alike
+            self.assertNotIn("work summary", attempt)
         prompt = self.calls[-1][2]
         self.assertIn("> work question\n", prompt)
-        self.assertNotIn("work summary", prompt)
         self.assertTrue(prompt.endswith("\n\nfollow-up"), prompt)
         chat = self.state["1"]
         self.assertEqual((chat["profile_id"], chat["handoff"]["from"]), ("claude-main", [old]))
@@ -1018,6 +1020,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertIn("reacted 👍", original)
         self.assertIn("Earlier assistant excerpt", original)
         self.assertIn("Quoted personal reply", original)
+        self.assertNotIn("personal summary", original)
         for handoff in run.call_args_list[1:]:
             prompt = handoff.args[2]
             self.assertTrue(prompt.endswith("\n\nanswer this"), prompt)
