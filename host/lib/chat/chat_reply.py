@@ -169,7 +169,8 @@ PROCESS_CAP = 1500  # characters of earlier messages a collapsible block shows (
 
 def capped_process(texts, limit=PROCESS_CAP):
     """The process texts as one Markdown text of about `limit` characters at most -> (text, cut). A cut keeps the
-    newest part, from a line start when one is near."""
+    newest part, from a line start when one is near. A cut inside a ``` block (an odd number of fence lines kept)
+    starts after the first fence line, so the rest isn't shown inside out."""
     body = "\n\n".join(texts)
     if len(body) <= limit:
         return body, False
@@ -177,6 +178,10 @@ def capped_process(texts, limit=PROCESS_CAP):
     line = tail.find("\n")
     if 0 <= line < limit // 3:
         tail = tail[line + 1:]
+    lines = tail.split("\n")
+    fences = [i for i, ln in enumerate(lines) if ln.lstrip().startswith("```")]
+    if len(fences) % 2:
+        tail = "\n".join(lines[fences[0] + 1:])
     return tail.strip("\n"), True
 
 

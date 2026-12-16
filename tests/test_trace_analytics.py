@@ -424,6 +424,8 @@ class DbtMissingDirsTest(unittest.TestCase):
                          d8_30=0, d31_60=0, d61_90=2, result_chars=300, **search),
             agent_action(d2, "t_00000000000000a6", "recall", "recall.show", records=1, age_days=0, skipped=0,
                          result_chars=9),
+            agent_action(d2, "t_00000000000000a7", "recall", "recall.day", filters=[], records=3, shown=3,
+                         capped=False, skipped=0, result_chars=100),
         ]
         with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base}), \
                 mock.patch.object(ta.owner_tz, "installed", return_value="America/Los_Angeles"):
@@ -434,11 +436,11 @@ class DbtMissingDirsTest(unittest.TestCase):
             self.assertTrue(ok, tail)
             rows = query(base, "select * from marts.mart_recall_daily order by metric_date")
         self.assertEqual(rows, [
-            {"metric_date": "2026-12-14", "searches": 2, "shows": 1, "zero_hit_searches": 1, "hits_d0_7": 1,
+            {"metric_date": "2026-12-14", "searches": 2, "days": 0, "shows": 1, "zero_hit_searches": 1, "hits_d0_7": 1,
              "hits_d8_30": 1, "hits_d31_60": 1, "hits_d61_90": 0, "max_oldest_hit_days": 40, "result_chars": 1520,
              "failed": 1},
-            {"metric_date": "2026-12-15", "searches": 1, "shows": 1, "zero_hit_searches": 0, "hits_d0_7": 0,
-             "hits_d8_30": 0, "hits_d31_60": 0, "hits_d61_90": 2, "max_oldest_hit_days": 88, "result_chars": 309,
+            {"metric_date": "2026-12-15", "searches": 1, "days": 1, "shows": 1, "zero_hit_searches": 0, "hits_d0_7": 0,
+             "hits_d8_30": 0, "hits_d31_60": 0, "hits_d61_90": 2, "max_oldest_hit_days": 88, "result_chars": 409,
              "failed": 0}])
 
     def test_memory_files_mart(self):

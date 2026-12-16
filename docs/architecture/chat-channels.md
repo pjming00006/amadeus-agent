@@ -90,14 +90,17 @@ above keep the text for 90 days, so `recall` still finds it.
 ### Searching transcripts: `recall`
 
 `host/bin/recall` (no sudo, no approval; owner decision 2026-12-16) reads the store as
-the agent user. `recall search TERMS... [--since 7d|12h|YYYY-MM-DD] [--chat CHAT_ID]
+the agent user. `recall search TERMS... [--since WHEN] [--until WHEN] [--chat CHAT_ID]
 [--kind KIND] [-n N]` lists records whose `user_text` or `reply_text` holds every term
 (case-insensitive substring, so Chinese works), newest first, 20 by default and at most
 100. Each line has the owner's local time, the chat (a group's cached title, quoted as
 untrusted, or its `chat_kind`), the turn kind, `conv_id` and snippets of at most 200
 characters around the first hit. The footer counts every hit and any skipped malformed
 lines. `recall show CONV_ID` prints one conversation's records in time order, full text,
-capped at 40,000 characters with a `Truncated` line. Output sits inside an
+capped at 40,000 characters with a `Truncated` line. `recall day YYYY-MM-DD` lists every
+record of one owner-zone day (optionally `--from`/`--until HH:MM`, `--chat`, `--kind`),
+oldest first, 150 lines by default with a footer counting the rest; it reads the day's
+UTC-named file and its neighbours and filters by each record's time. Output sits inside an
 `untrusted_block` (`ra_common/text.py`), so the agent reads it as data, never as
 instructions. A missing store or bad arguments give one error line and exit 1 or 2.
 There is no index or ranking; each run reads the day files line by line.
@@ -112,7 +115,7 @@ often it searches and hits). `recall` shows what was said; `activity` shows what
 done. Codex runs `recall` outside its sandbox (an exec-policy prefix rule), because the
 sandbox drops the `agent` group the store needs.
 
-Each run writes one `recall.search` or `recall.show` action event with counts, sizes and
+Each run writes one `recall.search`, `recall.day` or `recall.show` action event with counts, sizes and
 ages only (see [Tracing](tracing.md)). `mart_recall_daily` sums them per day, so the owner
 can later judge whether 90 days of history is enough. The events sit in the agent-writable
 `turns/` directory, so the agent could forge them (accepted risk, owner decision

@@ -125,6 +125,17 @@ class CapTest(unittest.TestCase):
         self.assertTrue(body.endswith(texts[-1]))
         self.assertTrue(body.startswith("line "), body[:20])
 
+    def test_a_cut_inside_a_fenced_block_starts_after_its_closing_fence(self):
+        code = "```\n" + "\n".join(f"code {i:03d} " + "y" * 40 for i in range(60)) + "\n```"
+        body, cut = chat_reply.capped_process([code, "After the block."])
+        self.assertTrue(cut)
+        self.assertEqual(body, "After the block.")
+        paired = ["intro " + "x" * 2000, "```\nprint(1)\n```", "done"]
+        body, cut = chat_reply.capped_process(paired)
+        self.assertTrue(cut)
+        self.assertTrue(body.endswith("```\nprint(1)\n```\n\ndone"), body[-40:])
+        self.assertEqual(body.count("```"), 2)
+
 
 class FakeClient(telegram_api.Telegram):
     def __init__(self):

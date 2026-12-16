@@ -312,7 +312,7 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             Telegram command, deploy results): this host's root-written half + the Lambda's
                             S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log",
                             "Writers": the one helper per writer, all through activity_event.make)
-host/bin/recall             on the host, no sudo: search / show the protected transcripts (what was said in earlier
+host/bin/recall             on the host, no sudo: search / day / show the protected transcripts (what was said in earlier
                             turns), read-only, output as untrusted data, metadata-only recall.* actions
                             (docs/architecture/chat-channels.md "Searching transcripts")
 host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
