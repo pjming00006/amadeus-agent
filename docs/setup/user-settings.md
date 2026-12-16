@@ -27,6 +27,12 @@ cut first. Change it with `/settings set handoff_history_tokens 150000`. The cap
 turns and again when your next message carries them. It isn't fitted to the new profile: a value above that
 profile's compaction point (`chat_compact_at_tokens`, at most 2/3 of its window) makes that first turn compact soon.
 
+`raw_log_retention_days` (default 30, range 7 to 365) is how long the host keeps each agent CLI's raw session
+logs (Claude's `projects/` and related dirs, Codex's `sessions/`) after their last change, in every account dir. A
+nightly timer deletes older sessions. Change it with `/settings set raw_log_retention_days 60`; the next nightly run
+uses it. The protected transcript store keeps its own 90 days. See
+[Raw CLI log retention](../architecture/chat-channels.md#raw-cli-log-retention).
+
 A tighter limit is refused when existing commitments exceed it. For example, four live schedules
 prevent lowering the task quota to three. Apply checks again in case more work was accepted after
 the card was posted. Recent usage remains in its original window. Running dev jobs and GPU boots

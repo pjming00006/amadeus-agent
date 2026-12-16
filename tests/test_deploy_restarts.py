@@ -78,7 +78,7 @@ for fn in need_root log load_channel_switches remove_disabled_channels remove_di
           ensure_apps prune_traces ensure_shared_memory ensure_git_hooks ensure_skills refresh_work_accounts \
           as_provider as_agent fallback_providers gateway_providers ensure_mcp ensure_gateway \
           remove_browser_experiment ensure_home_line ensure_analytics install_chat_units install_report_timer \
-          install_mail_archive_timer install_gpu_stop_unit; do
+          install_mail_archive_timer install_retention_timer install_gpu_stop_unit; do
   eval "$fn() { :; }"
 done
 systemctl() { echo "$*"; }
