@@ -23,7 +23,7 @@ MD_SPECIAL = r"\\`*_{}\[\]()#+\-.!|~>"
 BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
     "approve": "Approve",
-    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
+    "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
     # The reply buttons' model menu (lib/chat/chat_handoff.py): a submenu opener and its way back, marked by
     # arrows (docs/STYLE.md "Buttons").
@@ -35,11 +35,6 @@ BUTTON = {
 def sync_button(number):
     """The PR conflicts card's button for one PR (lib/devjobs/pr_sync.py)."""
     return f"Sync #{number}"
-
-
-def continue_button(who):
-    """The usage-limit fallback offer's button (who: an agent label, kept as written)."""
-    return f"Continue with {who}"
 
 
 def notice(head, *lines):

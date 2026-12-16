@@ -1,13 +1,14 @@
 """Host button taps on the chat queue: what the chat bridge does with each, from the queue message to every call.
 
 tests/fixtures/bridge_buttons.json holds one case per tap: each button command the Lambda queues (stay, new,
-new_summary, fallback, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities), the idle
-notice's old idle_new and idle_summary (no longer queued, but a body may still wait from before a deploy) and one
-unknown command, from the owner, another allowed user and someone not allowed, with and without a trace id and a
+new_summary, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities), the idle notice's old
+idle_new and idle_summary and the usage-limit card's old fallback (no longer queued, but a body may still wait from
+before a deploy) and one unknown command, from the owner, another allowed user and someone not allowed, with and without a trace id and a
 token, and once each with a scheduled task's "task" or a "file" in the body. For each it lists, in order, what the
 bridge did at main e144ba1, before the routing moved into one table (the idle_new and idle_summary rows changed and
 the new and new_summary rows were added when the answer's stateless buttons replaced the idle notice's token
-buttons): queue deletes, the settings barrier (start_setting, queue_setting_turn) and the lane queue
+buttons; the fallback rows changed when the chat began to switch profile by itself, so an old Continue with tap is an
+empty message like any unknown command): queue deletes, the settings barrier (start_setting) and the lane queue
 (queue_lane_turn), control() and answer() calls, threads started (target and arguments), the handlers and dev-job,
 PR sync and trace calls they made, owner activity, and anything queued as a turn. Two entries
 per tap: "dispatch" runs the queue loop (Bridge.dispatch), "direct" the button step alone (Bridge.button), as
@@ -93,10 +94,6 @@ class FakeBridge(chat_bridge.Bridge):
         body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         self.note("start_setting", body, sent, action, receipt)
         return operation()
-
-    def queue_setting_turn(self, body, mid, receipt, sent):
-        body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
-        self.note("queue_setting_turn", body, mid, receipt, sent)
 
     def queue_lane_turn(self, body, mid, receipt, sent):
         body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
@@ -257,7 +254,7 @@ class BridgeButtonsReplay(unittest.TestCase):
         """Each handler, refusal and barrier shows up somewhere: a fake nobody calls checks nothing."""
         seen = {event[0] for entries in json.loads(FIXTURE.read_text()).values()
                 for events in entries.values() for event in events}
-        for kind in ("delete", "mark", "activity", "enqueue", "start_setting", "queue_setting_turn", "queue_lane_turn",
+        for kind in ("delete", "mark", "activity", "enqueue", "start_setting", "queue_lane_turn",
                      "control", "answer", "answer_error", "thread", "tap_stay", "switch_to", "tap_new", "tap_idle_new",
                      "show_capabilities",
                      "job_failures.retry", "job_failures.tap_decision", "dev_job_gates.request_release",

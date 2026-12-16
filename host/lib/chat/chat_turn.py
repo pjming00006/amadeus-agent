@@ -8,7 +8,6 @@ import signal
 import subprocess
 import threading
 import time
-from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 
@@ -17,9 +16,8 @@ import named_profiles
 import route_dispatch
 from chat import owner_notice
 from chat import chat_handoff, chat_idle, chat_selection, conversations, transcript_record
-from chat.chat_history import handoff_prompt, remember, with_summary
+from chat.chat_history import remember, with_summary
 from chat.chat_reply import limit_note, parse_reply, profile_error
-from chat import settings_barrier
 from chat.text_turn import InboundText
 from chat.notice_format import notice
 from ra_common import Failed
@@ -73,7 +71,6 @@ class Turn:
         self.conv_id = None     # the conversation it runs in: RA_CONV_ID (agent-dev's job origin)
         self.started_at = time.monotonic()  # Bridge.next_message: when its worker took it
         self.settings_waited = False
-        self.change = None      # settings tap whose preflight may release this turn before it returns
         self.exclusive = False  # a read-only turn that runs alone (Bridge.pick)
         self.queue = {}         # Bridge.next_message: queue_ms, slot_wait_ms, concurrency (turn trace event)
         self.channel = None     # Bridge.dispatch_turn: the channel of its body's platform (turn_core.turn_channel)
@@ -229,8 +226,8 @@ def plan_route(state, selected, registry, account):
 
 def dispatch(tb, plan, selected, problem, run, needs, agents, registry, trace_id):
     """Run the chat's chosen profile once through route_dispatch (offer mode). After a preflight skip or a
-    replay-safe refusal, the next eligible ID of this message's plan becomes its offer (plan target, label, offer);
-    each checked ID is consumed once. problem: a route_dispatch.Skip for the chosen profile, or None.
+    replay-safe refusal, the next eligible ID of this message's plan becomes its target (plan target, label), which
+    continue_route switches to at once; each checked ID is consumed once. problem: a route_dispatch.Skip for the chosen profile, or None.
     run(sel, step) -> route_dispatch.Attempt. plan None: the rules are unreadable; registry None: saved profiles
     are. -> (route_dispatch.Result, note for the stalled notice or None)."""
     walk = plan is not None and plan["mode"] != "none" and registry is not None
@@ -265,7 +262,7 @@ def dispatch(tb, plan, selected, problem, run, needs, agents, registry, trace_id
         return result, "Global chain exhausted."
     id_ = plan["remaining"][result.next_index - 1]
     del plan["remaining"][:result.next_index]
-    plan.update(target=id_, label=result.next.label(), offer=conversations.new_id())
+    plan.update(target=id_, label=result.next.label())
     return result, None
 
 
@@ -286,16 +283,18 @@ def attempt_of(turn, reply, trace):
     return route_dispatch.Attempt(reply, trace.get("outcome") or ("error" if limit else "ok"), trace.get("reason"))
 
 
-def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trace_id=None, *,
+def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id, *,
                  inbound: InboundText | None = None):
-    """Consume one stalled turn's offer, keeping the offered profile ID stable."""
-    turn = turn or Turn(key)
-    trace_id = trace_id or tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
-    chat_id, id_ = msg["chat_id"], msg.get("agent")
-    change = None if why else settings_barrier.current_change.get()
+    """Advance a stalled chat turn to id_, its plan's next eligible profile (route target), at once: no button. A new
+    conversation on that profile gets a pending handoff pointer to the stalled one (chat_handoff.pointer, chaining
+    its own "from", on the same login or another one) and its previous_summary; its first turn runs the owner's
+    stalled message (with its attachments) with that history from the transcript store before it
+    (chat_handoff.at_turn), as after Switch model ▸. A profile that fails preflight or also refuses safely walks on
+    (continue_route); the end of the walk leaves one notice and the message stalled. why: the Reason line."""
+    chat_id = msg["chat_id"]
 
     def record(outcome, reason=None):
-        tracing.write_action("bridge", "bridge.fallback", outcome, reason, trace_id, automatic=bool(why))
+        tracing.write_action("bridge", "bridge.fallback", outcome, reason, trace_id, automatic=True)
 
     with turn.lock:
         if turn.aborted or tb.older_than_new(state, key, turn):
@@ -304,48 +303,30 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
         old = state.get(key) or {}
         stalled = old.get("stalled") or {}
         route = stalled.get("route") or {}
-        offer = msg.get("route_offer")
-        if not offer or offer != route.get("offer") or id_ != route.get("target"):
+        if not id_ or id_ != route.get("target"):
             record("refused", "nothing_waiting")
-            if change is None:
-                channel.send_text(owner_notice.Origin(chat_id), notice("⚠️ Button out of date"))
             return "refused", "nothing_waiting"
         route = dict(route, remaining=list(route["remaining"]))
         trace_id = tracing.valid_trace_id(stalled.get("trace_id")) or trace_id
     old_profile = chat_selection.profile_id(old, tb.default_agent())
-    old_account = tb.chat_account(old)
 
-    def budget():
-        return max(0.01, change.deadline - time.monotonic())
-
-    # The tap and all its preflight checks share the intake deadline.
     needs = set(stalled.get("needs") or ())
     selected = registry = None
     skip_reason = "preflight"
     try:
         profiles, registry = chat_selection.catalog()
         selected, = job_routes.chat_candidates([id_], registry, route["mode"])
-        if change and change.expired:
-            record("error", "timeout")
-            return "error", "timeout"
-        timeout = {"login_timeout": budget()} if change else {}
-        problem = job_routes.problem(selected, agents, **timeout)
-        features_timeout = {"timeout": budget()} if change else {}
-        if not problem and needs and not (change and change.expired) and not needs.issubset(
-            tb.agent_features(selected.agent, selected.settings.effective_alias, **features_timeout)
+        problem = job_routes.problem(selected, agents)
+        if not problem and needs and not needs.issubset(
+            tb.agent_features(selected.agent, selected.settings.effective_alias)
         ):
             problem = "required attachment support is unavailable"
             skip_reason = "unsupported_attachment"
         options = named_profiles.launch_args(profiles, selected.destination)
     except (Failed, ValueError) as e:
         problem = str(e)
-    if change and change.expired:
-        record("error", "timeout")
-        return "error", "timeout"
     if problem:
         record("refused", "profile_unavailable")
-        if change:
-            return "refused", "profile_unavailable"
         limit = {"unavailable": problem, "safe_retry": "provider_preflight", "resets": stalled.get("resets")}
         why = f"{route['label']} is unavailable ({problem})"
         if selected is None:  # the catalog is unreadable: nothing to walk
@@ -367,47 +348,39 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
 
     target = selected.destination
     agent, account, model, label = target.agent, target.account, target.alias, target.label
-    with turn.lock, (change.barrier.condition if change else nullcontext()):
-        if change and change.expired:
-            record("refused", "timeout")
-            return "refused", "timeout"
-        if turn.aborted or tb.older_than_new(state, key, turn) or (state.get(key) or {}).get("stalled") is not stalled:
+    old_label = chat_selection.name(old_profile, registry)
+    with turn.lock:
+        current = state.get(key) or {}
+        if turn.aborted or tb.older_than_new(state, key, turn) or current.get("stalled") is not stalled:
             record("refused", "superseded")
             return "refused", "superseded"
-        # The assembled prompt and history may contain context from the previous login.
-        same = account == old_account
-        history = list(old.get("history") or []) if same else []
-        summary = old.get("previous_summary") if same else None
-        handoff = chat_handoff.pending(old) if same else None  # like previous_summary: a Switch model ▸ pointer
-        last = stalled.get("text") if same else stalled.get("message")
-        brief = stalled.get("brief") if same else last
-        fresh = deepcopy(state[key])
+        # The history goes through the transcript store (the pointer), never twice: not the chat-state history.
+        summary = current.get("previous_summary")
+        last = stalled.get("message", stalled.get("text"))  # the owner's own message, not the stalled prompt
+        brief = stalled.get("brief") or last
+        t = conversations.now()
+        handoff = chat_handoff.pointer(current, old_label, t)
+        fresh = deepcopy(current)
         fresh.pop("stalled", None)
-        conversations.start_new(fresh, id_, title=old.get("title"), history=history,
-                                **({"previous_summary": summary} if summary else {}),
-                                **({"handoff": deepcopy(handoff)} if handoff else {}))
-        tb.save_chat(state, key, fresh, change=change)
+        conversations.start_new(fresh, id_, t, title=current.get("title"), history=[], handoff=handoff,
+                                **({"previous_summary": summary} if summary else {}))
+        tb.save_chat(state, key, fresh)
         turn.committed = False
     turn.conv_id = fresh["conv_id"]
     if turn.aborted:
         record("refused", "superseded")
         return
-    if change and not change.finish("ok"):
-        return
     record("ok")
     back_cmd = chat_selection.new_text(route.get("start") or old_profile, registry)
-    moved = "Earlier context stays with its original login." if not same else None
-    text = notice("🔀 Switched profile", ("Profile", label), ("Reason", why or route["reason"]), moved,
-                  f"{back_cmd} switches back.")
+    text = notice("🔀 Switched profile", ("Profile", label), ("Reason", why), f"{back_cmd} switches back.")
     channel.send_text(owner_notice.Origin(chat_id), text)
     images = stalled.get("images") or []
     paths = stalled.get("attachment_paths") or images
     attachment_count = stalled.get("attachment_count", len(paths) or int(bool(needs)))
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": attachment_count}
-    prompt = with_summary(handoff_prompt(chat_selection.name(old_profile, registry), history, last, registry=registry), summary)
     with_history, history_note, carried = chat_handoff.at_turn(key, handoff)
-    prompt = with_history(prompt)
+    prompt = with_history(with_summary(last or "", summary))
 
     def attempt(sel, step):
         step.started()
@@ -440,16 +413,15 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
 
     def update(chat):
         nonlocal conv
-        if limit is not None:
-            chat["stalled"] = dict(stalled, text=last, brief=brief,
-                                   resets=limit.get("resets"), route=route)
+        if limit is not None:  # the same stalled message: the next hop runs it again (continue_route)
+            chat["stalled"] = dict(stalled, resets=limit.get("resets"), route=route)
         else:
             if trace.get("outcome") != "error":
                 chat.pop("previous_summary", None)
                 if carried and chat_handoff.pending(chat):
                     chat["handoff"] = chat_handoff.done(chat["handoff"])
             if last:
-                remember(chat, "user", brief or last)
+                remember(chat, "user", brief)
             remember(chat, "assistant", reply, id_)
         conv = conversations.record(chat, tb.default_agent(), last, chat_idle.context_of(turn.metrics)
                                     if limit is None else None)
@@ -476,9 +448,12 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
 
 def continue_route(tb, channel, state, key, msg, agents, turn, route, profile, limit, note, trace_id, *,
                    inbound: InboundText | None = None, last=None):
-    if limit.get("unavailable") and route.get("target"):
-        return switch_agent(tb, channel, state, key, dict(msg, agent=route["target"], route_offer=route["offer"]),
-                            agents, turn, route["reason"], trace_id, inbound=inbound)
-    tb.offer_fallback(channel, msg, profile, limit, routed=route, note=note, last=last)
+    """After a replay-safe refusal or a preflight skip: the walk found a next eligible profile (route target), so the
+    turn advances to it at once (switch_agent); else one notice (tb.limit_notice: the reason, Resets and note) and
+    the message stays stalled."""
+    if route.get("target"):
+        return switch_agent(tb, channel, state, key, msg, agents, turn, route["target"], route["reason"], trace_id,
+                            inbound=inbound)
+    tb.limit_notice(channel, msg, profile, limit, note=note, last=last)
     if limit.get("unavailable"):
         return "refused", "profile_unavailable"

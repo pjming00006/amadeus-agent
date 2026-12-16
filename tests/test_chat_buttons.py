@@ -20,7 +20,6 @@ from chat import chat_idle  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 from devjobs import job_failures  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
-from chat import turn_core as tb  # noqa: E402
 
 h = None
 
@@ -148,13 +147,6 @@ class RealCardsTest(unittest.TestCase):
         info = {"tokens": 120_000}
         self.reply_pair_ok("Plan\n\n" + chat_idle.line(info))
         self.reply_pair_ok(chat_idle.card(info))
-
-    def test_usage_limit_offer(self):
-        tg = support.FakeTelegram()
-        tb.offer_fallback(notice_sender(tg), {"chat_id": 42, "message_id": 1}, "main", {"resets": "9pm"},
-                          routed={"label": "review", "target": "codex-alt", "offer": "deadbeef"})
-        sent = tg.sent[-1]
-        self.ok(sent["text"], [sent["buttons"]])
 
     def test_failed_job_retry(self):
         label = "🛠 Job ab12cd failed · Fix the bot"

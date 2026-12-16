@@ -83,8 +83,8 @@ Reason: the hotel should have replied by then
 
 ### Buttons
 
-- Short **Title Case verbs, no emoji**: Confirm, Cancel, Send, Discard, Share, Approve, Wait,
-  Stay in Previous, New Conversation, Retry, `Continue with <agent>`, `Deploy <sha7>`, `Deploy <sha7> Now`.
+- Short **Title Case verbs, no emoji**: Confirm, Cancel, Send, Discard, Share, Approve,
+  Stay in Previous, New Conversation, Retry, `Deploy <sha7>`, `Deploy <sha7> Now`.
   Shared names live in `BUTTON` (notice_format.py / tgfmt.py).
 - After a tap the message gets `<emoji> <Result>` appended, title kept bold: `✅ Confirmed: /cancel t1a2b
   stops it`, `🗑 Cancelled`, `🗑 Discarded. Nothing was created.`

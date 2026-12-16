@@ -19,7 +19,9 @@ Remote Control or your main logins.
 Pick a profile with `/new codex-alt` or `/new claude-main`. Use `/profiles` to see its current name.
 `/agent` shows the selected profile's login. `/usage` reports usage for each login.
 
-Chat fallback uses the offered profile's login and carries history only between matching login bindings.
+When a chat's profile hits its usage limit, the chat switches to the next profile in the chain by itself, on its
+own login. The new conversation carries the earlier turns (from the transcript store) and the previous summary,
+also from one login to another.
 Background work uses its own [routing](routing.md). Remote Control keeps
 `agent_settings.remote_control_account` (default `main`).
 

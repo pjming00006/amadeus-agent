@@ -8,7 +8,8 @@ One process holds both sides (the Lambda's src/ and the host's lib/ have no modu
 - the scheduler (Store, behind schedule_store's port) and the clock (Clock: real time, moved forward to fire),
 - the agent (Agent: accounts.start_chat; turn_core._run_agent is real, so the env it gets is the turn's). On the turn
   that asks for a reminder it runs the real host/bin/agent-tasks with that env, root's signature is the tests' key
-  (support._sign), and its lambda:Invoke goes to handler.handler,
+  (support._sign), and its lambda:Invoke goes to handler.handler; a provider in Agent.limited answers with the
+  adapter's usage-limit error line instead (test_a_limited_turn_switches_profile_by_itself),
 - the activity bucket (S3 from test_tools_platform_replay), as the replay tests fake it.
 
 The plan's done check is FakePlatformTest: test_message_to_result's steps (a-h), and one test for each step that went
@@ -53,7 +54,7 @@ import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
 from chat import bridge_controls, chat_bridge  # noqa: E402
-from chat import chat_handoff, chat_idle, chat_titles, telegram_api, telegram_notices, transcript_record  # noqa: E402
+from chat import chat_idle, chat_titles, telegram_api, telegram_notices  # noqa: E402
 from chat import turn_core as tb  # noqa: E402
 
 import fakechat  # noqa: E402
@@ -190,11 +191,15 @@ class Process:
 
     pid, stdin, stdout, stderr = 999999, None, None, None
 
-    def __init__(self, agent, env):
-        self.agent, self.env, self.returncode = agent, env, None
+    def __init__(self, agent, env, provider=None):
+        self.agent, self.env, self.provider, self.returncode = agent, env, provider, None
 
     def communicate(self, data=None, timeout=None):
+        self.agent.provider = self.provider
         reply = self.agent(data or "", self.env)
+        if isinstance(reply, dict):  # the adapter's structured error line (a usage limit), exit 1
+            self.returncode = 1
+            return json.dumps({"session_id": f"s-{self.agent.turns}", **reply}) + "\n", ""
         self.returncode = 0
         return json.dumps({"session_id": f"s-{self.agent.turns}", "text": reply}) + "\n", ""
 
@@ -211,21 +216,27 @@ class Agent:
 
     def __init__(self, world):
         self.world, self.turns, self.envs, self.requests, self.tool_out = world, 0, [], [], []
-        self.prompts = []
+        self.prompts, self.providers = [], []
+        self.limited = set()  # providers whose turns hit their usage limit
+        self.provider = None  # the provider of the turn being answered (Process sets it)
 
     def start(self, agent, account, session, extra, *args, **kwargs):
         env = {k: str(v) for k, v in extra.items() if v is not None}
-        return Process(self, env)
+        return Process(self, env, agent)
 
     def __call__(self, prompt, env):
         self.turns += 1
         self.envs.append(env)
         self.prompts.append(prompt)
+        self.providers.append(self.provider)
+        if self.provider in self.limited:
+            return {"error": "You've hit your 5-hour limit · resets 9pm (UTC)", "limited": True,
+                    "resets": "9pm (UTC)", "safe_retry": "quota"}
         if env.get("RA_TASK_KIND") == "task":
             return "The build is green."
         if SUMMARY_PROMPT in prompt:  # New + Summary's turn in the current session
             return "We said hello."
-        if "[Record of this conversation before the switch" in prompt:  # Switch model ▸: the next message
+        if "[Record of this conversation before the switch" in prompt:  # Switch model ▸ or a fallback
             return "You said hi; I said hello."
         if "remind me" in prompt.lower():
             out = self.agent_tasks(env, "create", "--at", self.world.at.strftime("%Y-%m-%d %H:%M"),
@@ -563,16 +574,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         bridge, which starts a new conversation on that profile and says so, with no provider run; the owner's next
         message goes there with the history from the transcript store quoted before it. No Telegram code on either
         side."""
-        store = pathlib.Path(self.home) / "transcripts"
-        store.mkdir()
-
-        def append(payload, trace_id):
-            with (store / time.strftime("%Y-%m-%d.jsonl", time.gmtime())).open("ab") as f:
-                f.write(payload + b"\n")
-            return 0
-
-        self.stack.enter_context(mock.patch.object(transcript_record, "_append", append))
-        self.stack.enter_context(mock.patch.object(chat_handoff, "STORE", store))
+        support.file_transcripts(self, self.home)
         dm = self.world.dm()
         self.say("hi")
         self.run_bridge("the chat turn")
@@ -636,6 +638,41 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(same(self.agent.envs[-2]), same(self.agent.envs[-1]),
                          "the history turn launched like an ordinary turn (tools on)")
         self.assertFalse({"RA_READONLY", "RA_SUMMARY_ONLY"} & set(self.agent.envs[-2]))
+        self.assert_nothing_reached_telegram()
+
+    def test_a_limited_turn_switches_profile_by_itself(self):
+        """The current profile hits its usage limit mid-chat: the bridge switches to the next profile in the plan at
+        once, with no buttons, says so, and the same message is answered there with the earlier turns quoted from the
+        transcript store. No Telegram code on either side."""
+        support.file_transcripts(self, self.home)
+        dm = self.world.dm()
+        self.say("hi")
+        self.run_bridge("the chat turn")
+        chat = self.bridge.state[dm]
+        old_conv, old_profile = chat["conv_id"], chat["profile_id"]
+        self.agent.limited.add(self.agent.providers[-1])
+
+        self.say("what did we say?")
+        self.run_bridge("the limited turn and its fallback")
+        self.assertEqual(self.agent.turns, 3, "the limited turn, then the same message on the next profile")
+        chat = self.bridge.state[dm]
+        self.assertNotEqual((chat["conv_id"], chat["profile_id"]), (old_conv, old_profile))
+        self.assertEqual(chat["handoff"]["from"], [old_conv])
+        self.assertNotIn("pending", chat["handoff"], "cleared by the answered turn")
+        self.assertNotIn("stalled", chat)
+        shown = self.world.in_chat(dm, "host")
+        notice, reply = shown[-2], shown[-1]
+        self.assertTrue(notice.text.startswith(f"🔀 Switched profile\nProfile: {chat['profile_id']}\n"), notice.text)
+        self.assertIn(f"Reason: {old_profile} hit its usage limit", notice.text)
+        self.assertNotIn("Earlier context stays", notice.text)
+        self.assertEqual(notice.actions, (), "no Continue or Wait buttons")
+        prompt = self.agent.prompts[-1]
+        self.assertIn(f"> --- Owner:\n> hi\n> --- Reply ({old_profile}):\n> Hello from the agent.\n", prompt)
+        self.assertEqual(prompt.count("> hi\n"), 1)
+        self.assertTrue(prompt.endswith("what did we say?"), prompt)
+        self.assertIn("You said hi; I said hello.", reply.text)
+        self.assertEqual([[(b.command, b.label) for b in row] for row in reply.actions], [REPLY_ROW])
+        self.assertFalse(any("Usage limit reached" in m.text for m in shown))
         self.assert_nothing_reached_telegram()
 
     def test_the_guard_records_calls_the_code_catches(self):

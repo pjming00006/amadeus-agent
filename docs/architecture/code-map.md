@@ -130,13 +130,13 @@ host/providers/openai_text/completions.py  stateless text inference for the Slac
 host/systemd/remote-agent-slack.service   opt-in always-on Slack service and private state
 host/lib/chat/telegram_bridge.py Telegram chat bridge startup: config checks, the Telegram channel, then the queue loop
 host/lib/chat/chat_bridge.py    platform-neutral queue loop (Bridge): SQS poll, dispatch, delete; ticks the chat features
-host/lib/chat/turn_core.py      platform-neutral turn core: chat state, run_agent, handle, chat_turn, fallback offer, tasks
+host/lib/chat/turn_core.py      platform-neutral turn core: chat state, run_agent, handle, chat_turn, usage-limit notice, tasks
 host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
 host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results
 host/lib/chat/turn_channel.py   what a chat platform must do for agent turns: the notice protocol plus answers and downloads
 host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
-host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
+host/lib/chat/chat_history.py    rolling chat history (bridge): /chats titles and whether a conversation is worth parking
 host/lib/chat/chat_handoff.py    Switch model ▸ on every answer: the profile menu, the handoff pointer, and the history from
                             the transcript store that the next message carries (bridge_handoff, turn_core.chat_turn)
 host/lib/chat/chat_delivery.py   stored chat delivery, shared fallback line and reason-code traces

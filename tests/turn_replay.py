@@ -160,13 +160,14 @@ class Host:
         self.until(lambda: len(self.runs) > runs and sum(self.typing.values()) >= len(self.runs))
 
     def tap(self, label):
-        """Tap the newest button with this label, as the wake bot queues it. Nothing waits for the result."""
+        """Tap the newest button with this label (Stay in Previous), as the wake bot queues it. Nothing waits for the
+        result."""
         data = next(button["callback_data"] for _, params in reversed(self.requests) if isinstance(params, dict)
                     for row in (params.get("reply_markup") or {}).get("inline_keyboard", ()) for button in row
                     if button["text"].startswith(label))
-        action, *rest = data.split(":")[1:]
-        self.put(wait=False, **({"command": "stay", "token": rest[0]} if action == "stay" else
-                                {"command": "fallback", "agent": rest[0], "route_offer": rest[1]}))
+        action, token = data.split(":")[1:]
+        assert action == "stay", data
+        self.put(wait=False, command="stay", token=token)
         self.bridge.poll(0)
 
     def reply_to(self, message_id, text, wait=True, **body):
@@ -301,27 +302,13 @@ def usage_limit(host):
     host.put("hello")
     host.answers["plan my day"] = lambda turn, agent: limited(turn, agent) if agent == "claude" else "codex: done"
     host.put("plan my day")
-
-
-def continue_tap(host):
-    usage_limit(host)
-    host.tap("Continue")
     host.until(host.idle)
 
 
-def continue_hits_a_limit(host):
+def every_profile_limited(host):
     host.answers["plan my day"] = limited
     host.put("plan my day")
-    host.tap("Continue")
     host.until(host.idle)
-
-
-def continue_tap_twice(host):
-    usage_limit(host)
-    host.tap("Continue")
-    host.until(host.idle)
-    host.tap("Continue")
-    host.until(lambda: host.idle() and "Not changed" in str(host.requests[-1]))  # sent after the turn ends
 
 
 def failed_provider(host):
@@ -396,10 +383,8 @@ CASES = {
     "a file over the limit": file_too_large,
     "a file without an id": file_without_id,
     "a file the profile can't read": unreadable_file,
-    "usage limit with a fallback offer": usage_limit,
-    "Continue tap": continue_tap,
-    "Continue tap, and that profile is limited too": continue_hits_a_limit,
-    "Continue tap on an old button": continue_tap_twice,
+    "usage limit switches profile by itself": usage_limit,
+    "usage limit, and the next profile is limited too": every_profile_limited,
     "failed provider": failed_provider,
     "turn stopped by /new": stopped_by_new,
     "scheduled task result, then a reply to it": task_result,

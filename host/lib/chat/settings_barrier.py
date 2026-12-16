@@ -22,12 +22,10 @@ class SettingsBarrier:
         self.wake = wake
         self.lanes = {}
 
-    def blocked(self, key, sent, own_change=None, *, queued_at=None):
-        """Earlier messages and the change's own queued control can run."""
+    def blocked(self, key, sent, *, queued_at=None):
+        """Earlier messages can run."""
         with self.condition:
             for change in self.lanes.get(key, ()):
-                if change is own_change:
-                    break
                 if change.sent < sent or (change.sent == sent and
                                           (queued_at is None or change.arrived <= queued_at)):
                     return True
