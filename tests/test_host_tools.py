@@ -102,6 +102,21 @@ class HostToolsTest(unittest.TestCase):
     def test_lean_requires_both_files_before_creating_a_todo(self):
         self.assertIn("Before `agent-tasks create --todo`, read tasks.md and then todos.md.", flat(self.lean))
 
+    def test_core_and_lean_run_recall_for_missing_context(self):
+        # Owner decision 2026-12-16: a prompt rule, not injected history; it must be always loaded in both.
+        core = flat(self.core)
+        self.assertLess(core.index("# Rules for every turn"), core.index("**Earlier context.**"))
+        self.assertLess(core.index("**Earlier context.**"), core.index("# Host tools"))
+        for text in (core, flat(self.lean)):
+            self.assertIn("`recall search`", text)
+            self.assertIn("下一步", text)
+            self.assertIn("before you guess or ask", text)
+        lean = flat(self.lean)
+        self.assertLess(lean.index("Always, even without reading the full rules"), lean.index("下一步"))
+        recall = flat(self.sections["recall"].read_text())
+        self.assertIn("builds on something this conversation doesn't show", recall)
+        self.assertIn("complements memory and `activity`", recall)
+
     def test_core_is_no_broader_than_the_tool_files(self):
         # The core's "only because the owner asked" rule keeps the pre-split sources (chat, a scheduled task's
         # prompt, the owner's note in a forwarded-email turn) but must not let a scheduled task's prompt or a
