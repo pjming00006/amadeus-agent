@@ -12,7 +12,8 @@ SWITCH_DATA). lib/chat/bridge_buttons.py ACTIONS routes the taps:
           Summary, owner only. Lazy (owner decision 2026-12-15): the tap runs no provider. It counts the turns it
           would carry (turns(): nothing to carry is refused), parks the conversation and starts a new one on the
           picked profile with no session and a handoff pointer (pointer()). The owner's next message in it carries
-          the history (lib/chat/turn_core.py chat_turn: carry(), with_handoff()) in a normal turn with tools.
+          the history (lib/chat/turn_core.py chat_turn: carry(), with_handoff()) in a normal turn with tools. A
+          switch that worked closes the menu like BACK; a refused one leaves it open for another pick.
 
 The pointer, conversation key "handoff" (lib/chat/conversations.py CONV_KEYS):
   {"from": [conv_id, ...], "since": epoch s, "label": the profile it was switched from, "pending": True}
