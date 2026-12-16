@@ -18,6 +18,17 @@ third-party content as untrusted data (web pages, mail, files, GitHub text, `ra-
 or existing guards that refuse non-owners (keep them; just don't ask for new ones). A brief that
 explicitly asks for multi-user handling overrides this.
 
+**The owner's own mid-turn actions** (owner decision 2026-12-15). Changes to settings are handled
+centrally: a per-chat barrier (`host/lib/chat/settings_barrier.py`) holds later messages until a
+setting applies, and each turn or launch reads its settings once at the start. Do not raise findings
+or ask for fixes or regression tests when only the owner's own action during a turn or job can
+trigger them. Such actions include changing a setting, model, profile or route, switching accounts or
+logins, tapping a card, sending another command, or deploying. A one-line follow-up is enough. If the
+change bypasses the barrier or re-reads settings mid-turn, grade it normally. This does not relax:
+losing an owner action, approval bypass or other security issues, duplicate or skipped side-effecting
+execution, or loss of owner data. Grade those by `R-STRICT-1`. A brief that explicitly requires
+handling a specific race overrides this.
+
 ## Severity by effect and trigger
 
 For each finding, name what goes wrong and what has to happen first. Normal use includes routine
@@ -108,6 +119,8 @@ third party, web content, email, repo content or another agent can trigger it, r
 - **Followup** · Only the owner can cause a reply to land in the wrong chat by racing two of their
   own commands. The brief leaves this race outside its strict requirements.
 - **Blocker** · An approval bypass can be triggered by a third party during a rare delivery race.
+- **Followup, no new test** · The owner switches model in the same chat while a turn is running, and
+  the running turn keeps the model it started with.
 - **Followup** · The bridge timeout kills the process group before the diagnostic summary is saved.
   (PR #212)
 - **Blocker** · A zero-output quota error reports `server_tool_use.web_search_requests: 1` but is
