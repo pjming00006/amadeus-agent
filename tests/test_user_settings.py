@@ -19,7 +19,7 @@ import eventbridge_schedules  # noqa: E402
 import handler  # noqa: E402
 import host_config  # noqa: E402
 import telegram_bot  # noqa: E402
-from chat import turn_core  # noqa: E402
+from chat import chat_handoff, turn_core  # noqa: E402
 from ra_common import approval, owner_tz, user_settings  # noqa: E402
 import settings_runtime  # noqa: E402
 import tasks  # noqa: E402
@@ -390,6 +390,32 @@ class SettingsTest(unittest.TestCase):
         self.tap(card)
         self.assertEqual(self.store().snapshot()["timezone"], ("Pacific/Auckland", "stored"))
         self.assertFalse(any(e["outcome"] == "approved" for e in support.LAMBDA_ACTIVITY))
+
+    def test_handoff_history_setting_is_registered_and_read_by_the_handoff(self):
+        spec = user_settings.REGISTRY["handoff_history_tokens"]
+        self.assertEqual((spec.label, spec.default), ("Handoff history", 100_000))
+        self.assertEqual(chat_handoff.CAP_TOKENS, spec.default)
+        self.assertEqual(user_settings.parse("handoff_history_tokens", "10000"), 10_000)
+        self.assertEqual(user_settings.parse("handoff_history_tokens", "1000000"), 1_000_000)
+        for bad in ("9999", "1000001", "1.5e5"):
+            with self.assertRaises(ValueError):
+                user_settings.parse("handoff_history_tokens", bad)
+        real = lambda loader: lambda key, fallback=None: user_settings.host_value(key, loader, fallback)  # noqa: E731
+        with mock.patch.object(host_config, "operational_limit", real(self.store)):
+            self.assertEqual(chat_handoff.cap_setting(), 100_000, "the default")
+            changed = self.command("/settings set handoff_history_tokens 150000")
+            self.assertIn("Limit: 150000 tokens of earlier turns", changed)
+            self.assertEqual(self.store().effective("handoff_history_tokens"), (150_000, "stored"))
+            self.assertEqual(chat_handoff.cap_setting(), 150_000)
+
+        def unreadable():
+            raise OSError("store down")
+
+        with mock.patch.object(host_config, "operational_limit", real(unreadable)):
+            self.assertEqual(chat_handoff.cap_setting(), 100_000, "an unreadable store gives the default")
+        for odd in (0, -5, "150000", None, True):
+            with mock.patch.object(host_config, "operational_limit", lambda key, fallback=None, v=odd: v):
+                self.assertEqual(chat_handoff.cap_setting(), 100_000, odd)
 
     def test_next_host_turn_and_new_schedules_use_the_runtime_zone(self):
         instant = datetime(2026, 12, 10, 20, tzinfo=timezone.utc)

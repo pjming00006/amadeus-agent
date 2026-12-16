@@ -22,6 +22,9 @@ its conv_id, so A -> B -> C carries A's and B's turns under one cap. "since" is 
 files to read). "pending" goes once a turn that carried the history isn't an error (done()); "from" stays for a later
 switch.
 
+The cap is the owner's handoff_history_tokens setting (cap_setting(); default CAP_TOKENS, 100K tokens counted as
+chars / 4), read each time the history is cut: at the tap that counts the turns and at the turn that carries them.
+
 Stdlib and host config only: no platform code (callback strings live in the adapter and the Lambda).
 """
 
@@ -31,13 +34,15 @@ from itertools import count
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import host_config
 from chat.chat_quotes import quote_line
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton
 
 MENU, BACK, SWITCH = "switch_menu", "switch_back", "switch_model"
 STORE = Path("/srv/agent/transcripts")  # ra-transcript writes it (root:agent 0750, day files 0640)
-CAP_TOKENS = 100_000  # tokens counted as chars / 4
+CAP_SETTING = "handoff_history_tokens"
+CAP_TOKENS = 100_000  # the setting's default (= ra_common/user_settings.py); tokens counted as chars / 4
 CHARS_PER_TOKEN = 4
 CURRENT = "▶ "  # the current profile's mark (docs/STYLE.md "Status marks inside a list")
 UNREADABLE = ("⚠️ The history from {label} couldn't be read, so this answer is without it; your next message tries"
@@ -46,6 +51,13 @@ UNREADABLE = ("⚠️ The history from {label} couldn't be read, so this answer 
 
 class Unreadable(Exception):
     """The transcript store couldn't be read (not: it has nothing for this conversation)."""
+
+
+def cap_setting():
+    """The owner's handoff_history_tokens (runtime settings), or CAP_TOKENS when the store can't be read or the value
+    isn't a positive int."""
+    value = host_config.operational_limit(CAP_SETTING, CAP_TOKENS)
+    return value if type(value) is int and value > 0 else CAP_TOKENS
 
 
 def profile_label(dest, current_id):
@@ -89,10 +101,10 @@ def turns(chat_id, conv_ids, *, since=None, label="", store=None, cap_tokens=Non
     """The turns of this chat's conversations conv_ids from the store, cut to fit: ([(owner message, reply, profile
     ID)], cut) of their ok chat records, oldest first. Only owner messages and delivered replies (no tool output: the
     store never has it; a turn that carried a history recorded only the owner's message). Whole turns whose rendered
-    block (block(), with the heading for `label`) fits cap_tokens (default CAP_TOKENS; chars / 4), newest kept: only
-    those are held while the day files are read line by line (physical lines: a U+2028 in a message is part of it),
-    so memory stays within the cap."""
-    cap = (CAP_TOKENS if cap_tokens is None else cap_tokens) * CHARS_PER_TOKEN - len(heading(label, True)) - 2
+    block (block(), with the heading for `label`) fits cap_tokens (default: cap_setting(), read now; chars / 4),
+    newest kept: only those are held while the day files are read line by line (physical lines: a U+2028 in a
+    message is part of it), so memory stays within the cap."""
+    cap = (cap_setting() if cap_tokens is None else cap_tokens) * CHARS_PER_TOKEN - len(heading(label, True)) - 2
     wanted = {c for c in conv_ids or () if c}
     if not wanted:
         return [], False
@@ -161,8 +173,10 @@ def done(handoff):
 
 
 def carry(chat_id, handoff, label, store=None):
-    """The history a pending pointer carries -> (history, cut); raises Unreadable, also for a missing store."""
-    return turns(chat_id, handoff.get("from"), since=handoff.get("since"), label=label, store=store, must_exist=True)
+    """The history a pending pointer carries, cut to the owner's handoff_history_tokens read now -> (history, cut);
+    raises Unreadable, also for a missing store."""
+    return turns(chat_id, handoff.get("from"), since=handoff.get("since"), label=label, store=store,
+                 cap_tokens=cap_setting(), must_exist=True)
 
 
 def at_turn(chat_id, handoff, store=None):
