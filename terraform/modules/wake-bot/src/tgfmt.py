@@ -13,6 +13,9 @@ BUTTON = {
     # The bridge's own buttons (host lib/chat/notice_format.py): bridge_taps.chat_button_ok checks a tap's label.
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
+    # The reply buttons' model menu (lib/chat/chat_handoff.py): a submenu opener and its way back, marked by
+    # arrows (docs/STYLE.md "Buttons").
+    "switch_model": "Switch model ▸", "back": "◂ Back",
     "ignore": "Ignore", "capabilities": "View Capabilities",
 }
 

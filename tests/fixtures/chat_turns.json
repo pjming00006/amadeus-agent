@@ -30,6 +30,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -129,6 +133,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -243,6 +251,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -352,6 +364,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -472,6 +488,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -576,6 +596,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -625,6 +649,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -688,6 +716,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -874,6 +906,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -923,6 +959,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1008,6 +1048,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1192,6 +1236,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1241,6 +1289,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1344,6 +1396,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1530,6 +1586,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1641,6 +1701,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1752,6 +1816,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -1871,6 +1939,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -2008,6 +2080,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -2277,6 +2353,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -2449,6 +2529,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -2534,6 +2618,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -2853,6 +2941,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -2938,6 +3030,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3226,6 +3322,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3374,6 +3474,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3543,6 +3647,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3566,6 +3674,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3601,6 +3713,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3738,6 +3854,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3761,6 +3881,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3874,6 +3998,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]
@@ -3901,6 +4029,10 @@
          {
           "text": "New + Summary",
           "callback_data": "chat:newsum"
+         },
+         {
+          "text": "Switch model ▸",
+          "callback_data": "chat:model"
          }
         ]
        ]

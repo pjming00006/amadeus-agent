@@ -101,7 +101,11 @@ def command_name(text):
 
 # The reply buttons' commands act on the chat, not on the answer they were tapped under: their notices are new
 # messages, also for a body queued before the Lambda stopped sending the answer's message id.
-ANSWER_BUTTON_COMMANDS = ("new", "new_summary")
+ANSWER_BUTTON_COMMANDS = ("new", "new_summary", "switch_menu", "switch_back", "switch_model")
+
+
+# The reply buttons' lane turns (bridge_workers.dispatch_turn) -> their trace action; a /new drops a waiting one.
+LANE_ACTIONS = {"new_summary": "chat.handoff_summary", "switch_model": "chat.handoff_switch"}
 
 
 def reply_target(body):
@@ -495,8 +499,8 @@ class Controls:
         confirm = self.setting_result("ok")
         for item in dropped:
             record_queued_here(item["body"], "refused", "superseded")
-            if item["body"].get("command") == "new_summary":
-                tracing.write_action("bridge", "chat.handoff_summary", "refused", "superseded",
+            if item["body"].get("command") in LANE_ACTIONS:
+                tracing.write_action("bridge", LANE_ACTIONS[item["body"]["command"]], "refused", "superseded",
                                      item["body"].get("trace_id"))
             h = item["handle"]
             if h:  # None: an in-memory re-run (see above), nothing in SQS

@@ -395,8 +395,9 @@ message of its own ("Got it" that queues a sync job, recorded as your choice in 
 (`Stay in Previous`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
 a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
 conversations` with that number); otherwise nothing is queued and the refusal is logged. `New Conversation` and
-`New + Summary` (`chat:new`, `chat:newsum`, on every agent answer) need only their own label and an allowed user in a
-chat: they carry no state, and a copy does no more than typing `/new`. Not a MAC: the bridge runs
+`New + Summary` (`chat:new`, `chat:newsum`, on every agent answer), `Switch model ▸` and `◂ Back` (`chat:model`,
+`chat:back`) need only their own label and an allowed user in a chat (a profile in that menu, `chat:sw:<profile ID>`,
+needs the owner; the host checks its label, docs/architecture/chat-channels.md): they carry no state, and a copy does no more than typing `/new`. Not a MAC: the bridge runs
 as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
 but then you see what the button does. A stay tap is out of date once the owner sent another chat message
 (`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the

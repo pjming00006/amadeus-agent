@@ -2,9 +2,10 @@
 
 Five button prefixes, each taken as a neutral cards.Tap (telegram_cards.parse makes it; CALLBACKS in handler.py
 routes it here):
-  chat:...         handle_chat_callback: New Conversation / New + Summary on every agent answer, usage-limit fallback
-                   and Wait, reply-switch Stay in Previous, a /chats number, a failed dev job's Retry; chat:capabilities
-                   (handle_capabilities_callback) and the PR conflicts card's Sync #N / Ignore (handle_sync_callback)
+  chat:...         handle_chat_callback: New Conversation / New + Summary / Switch model ▸ (and its profile menu) on
+                   every agent answer, usage-limit fallback and Wait, reply-switch Stay in Previous, a /chats number,
+                   a failed dev job's Retry; chat:capabilities (handle_capabilities_callback) and the PR conflicts
+                   card's Sync #N / Ignore (handle_sync_callback)
   joblease:...     handle_job_release_callback: Release on a job's lease or dependencies card
   jobdecision:...  handle_job_decision_callback: Continue / Accept / Stop / +N Rounds / Release on a finished job
   gcard:...        handle_group_card_callback: a tap on the group's pinned card or its menus
@@ -35,16 +36,27 @@ NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
 CARD_OUT_OF_DATE = "Card out of date. Nothing was queued; a new card comes if a PR still conflicts."
 # The stateless buttons on every agent answer (host lib/chat/bridge_buttons.py reply_buttons(), drawn by
 # telegram_notices.CALLBACK_DATA): verb -> (the bridge command, its BUTTON name, the activity action, the toast).
+# Switch model ▸ (host lib/chat/chat_handoff.py) and its menu's Back only redraw the tapped answer's buttons: their
+# envelope names that message (the toast is the host's wake note, if any).
 REPLY_VERBS = {
     "new": ("new", "new_conversation", "new_conversation", "🆕 Starting a new conversation…"),
     "newsum": ("new_summary", "new_summary", "new_with_summary", "⏳ Summarizing the conversation…"),
+    "model": ("switch_menu", "switch_model", "switch_model_menu", ""),
+    "back": ("switch_back", "back", "switch_model_back", ""),
 }
-REPLY_DATA = re.compile(r"chat:(new|newsum)")
+MENU_VERBS = ("model", "back")
+REPLY_DATA = re.compile(r"chat:(new|newsum|model|back)")
+# A profile's button in that menu: its stable profile ID (host ra_common.destinations.ID), owner only.
+SWITCH_DATA = re.compile(r"chat:sw:([a-z][a-z0-9_-]{0,31})")
+SWITCH = "switch_model"
 
 
-def reply_data(command):
-    """The tap data this Lambda takes for a reply button's bridge command ("new", "new_summary"): what a platform's
-    adapter parses that button's tap to (Telegram: the callback data host telegram_notices.CALLBACK_DATA draws)."""
+def reply_data(command, token=""):
+    """The tap data this Lambda takes for a reply button's bridge command ("new", "new_summary", "switch_menu",
+    "switch_back", or "switch_model" with its profile ID as token): what a platform's adapter parses that button's
+    tap to (Telegram: the callback data host telegram_notices.CALLBACK_DATA draws)."""
+    if command == SWITCH:
+        return f"chat:sw:{token}"
     return next(f"chat:{verb}" for verb, spec in REPLY_VERBS.items() if spec[0] == command)
 
 
@@ -112,21 +124,24 @@ def chat_button_ok(tap, verb, arg):
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
 
-def reply_envelope(tap, command, trace_id):
+def reply_envelope(tap, command, trace_id, **extra):
     """The queue body for a reply button: the command, the chat, the user, the trace and the platform that routes it.
-    Nothing from the tapped answer (no message id, date, reply reference or group flag): the command acts on the chat,
-    and its notices are new messages, not replies to that answer."""
+    Nothing else from the tapped answer (no date, reply reference or group flag): the command acts on the chat, and
+    its notices are new messages, not replies to that answer. extra: the answer's message id for the menu and Back
+    (they redraw its buttons), a profile button's ID and label."""
     return {"command": command, "chat_id": cards.bridge_chat(tap), "user_id": tap.actor, "trace_id": trace_id,
-            "platform": tap.platform}
+            **extra, "platform": tap.platform}
 
 
 def handle_reply_callback(tap):
-    """New Conversation (chat:new) / New + Summary (chat:newsum) on every agent answer and the idle card: queue
-    {"command": "new" | "new_summary"} with the chat, user and a new trace id (reply_envelope). No state in the
-    button: the bridge acts on whatever conversation is current when it handles the tap. Accepted from an allowed
-    user, in a chat, under the bridge's own label for that verb (BUTTON names): the agent can't make a look-alike do
-    anything else, and a copy only starts a new conversation, as /new would. The answer keeps its text and buttons;
-    the result is a toast."""
+    """New Conversation (chat:new) / New + Summary (chat:newsum) / Switch model ▸ (chat:model, and its menu's Back,
+    chat:back) on every agent answer and the idle card: queue {"command": "new" | "new_summary" | "switch_menu" |
+    "switch_back"} with the chat, user and a new trace id (reply_envelope; the menu and Back with the answer's message
+    id, as they redraw its buttons). No state in the button: the bridge acts on whatever conversation is current when
+    it handles the tap. Accepted from an allowed user, in a chat, under the bridge's own label for that verb (BUTTON
+    names): the agent can't make a look-alike do anything else, and a copy only starts a new conversation, as /new
+    would, or opens the menu. The answer keeps its text (New / New + Summary: and its buttons); the result is a
+    toast."""
     user_id = tap.actor
     verb = REPLY_DATA.fullmatch(tap.data)[1]
     command, label, action, result = REPLY_VERBS[verb]
@@ -142,22 +157,63 @@ def handle_reply_callback(tap):
         print(f"chat callback {tap.data} under a label that isn't the bridge's")
         record("refused", "not the bridge's own button")
         return cards.ack(tap, NOT_OWN_CARD)
+    extra = {"message_id": tap.message} if verb in MENU_VERBS else {}
+    if extra and tap.message in (None, ""):
+        record("refused", "no message")
+        return cards.ack(tap, NOT_OWN_CARD)
+    return queue_reply_tap(tap, reply_envelope(tap, command, trace_id, **extra), record, result)
+
+
+def queue_reply_tap(tap, body, record, result, started=""):
+    """Hand a reply-button tap's body to the bridge (handle_reply_callback, handle_switch_callback): refused when the
+    chat isn't set up, failed when it can't be queued (both say so), else recorded as started (subject `started`) and
+    acknowledged with `result` and the first line of the queue's note (the host was asleep...)."""
     if not h.CHAT_QUEUE_URL:
         record("failed", reason="chat not set up")
         return cards.ack(tap, "⚠️ Telegram chat isn't set up")
     try:
-        note = h.queue_for_bridge(reply_envelope(tap, command, trace_id))
+        note = h.queue_for_bridge(body)
     except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
         print(f"chat callback {tap.data}: not queued: {e!r}")
         record("failed", reason=e.__class__.__name__)
         return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
-    record("started")  # handed to the bridge, which does it on the chat as it is then
-    return cards.ack(tap, result + (f" {note.splitlines()[0]}" if note else ""))
+    record("started", started)  # handed to the bridge, which does it on the chat as it is then
+    return cards.ack(tap, " ".join(p for p in (result, note and note.splitlines()[0]) if p))
+
+
+def handle_switch_callback(tap):
+    """A profile's button in the Switch model ▸ menu (chat:sw:<profile ID>): queue {"command": "switch_model",
+    "token": <profile ID>, "label": <the tapped label>} for the bridge, which hands the chat's current conversation
+    to that profile in the chat's turn lane (host bridge_handoff.run_switch_model). Owner only, as /new PROFILE. The
+    label can't be checked here (the profile names are the host's, and may be any word, "Retry" too): one non-blank
+    label; the bridge checks it is the menu's own for that profile. The answer keeps its buttons; the result is a
+    toast."""
+    user_id = tap.actor
+    profile = SWITCH_DATA.fullmatch(tap.data)[1]
+    trace_id = activity.new_trace_id()
+
+    def record(outcome, subject="", **why):
+        activity.record("chat", SWITCH, outcome, None, h.who(user_id), subject,
+                        {"profile_id": profile, "trace_id": trace_id, **why})
+
+    if user_id not in h.ALLOWED_USER_IDS or not email_approval.is_owner(user_id) or not tap.place:
+        record("refused", "Not allowed")
+        return cards.ack(tap, "Not allowed.")
+    labels = set(tap.labels)
+    label = next(iter(labels)) if len(labels) == 1 else None
+    if not isinstance(label, str) or not label.strip():
+        print(f"chat callback {tap.data} under no label")
+        record("refused", "not the bridge's own button")
+        return cards.ack(tap, NOT_OWN_CARD)
+    return queue_reply_tap(tap, reply_envelope(tap, SWITCH, trace_id, token=profile, label=label), record,
+                           f"🔀 Switching to {label.removeprefix('▶ ')}…", f"switch to {profile}")
 
 
 def handle_chat_callback(tap):
     """Buttons the bridge puts under its messages:
     chat:new, chat:newsum  handle_reply_callback (every agent answer)
+    chat:model, chat:back  handle_reply_callback: Switch model ▸ opens the profile menu on the answer, Back closes it
+    chat:sw:<profile ID>   handle_switch_callback: hand the conversation to that profile (owner only)
     chat:idlenew:..., chat:idlesummary:...  the idle notice's old token buttons: refused as out of date
     chat:fallback:<agent>[:<offer>]  queue a command to continue with the offered agent or destination
     chat:wait              just acknowledge; the user sends the message again later
@@ -170,6 +226,8 @@ def handle_chat_callback(tap):
     data = tap.data
     if REPLY_DATA.fullmatch(data):
         return handle_reply_callback(tap)
+    if SWITCH_DATA.fullmatch(data):
+        return handle_switch_callback(tap)
     if OLD_NOTICE_DATA.fullmatch(data) and tap.actor in h.ALLOWED_USER_IDS and tap.place:
         activity.record("chat", "tap", "refused", actor=h.who(tap.actor), subject="out of date")
         return cards.ack(tap, BUTTON_OUT_OF_DATE)

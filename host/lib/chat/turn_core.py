@@ -95,6 +95,7 @@ from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_s
 from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
+from chat import chat_handoff
 from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
 import host_config  # same directory
 import job_routes
@@ -435,6 +436,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         profile_id = chat_selection.profile_id(chat, default_agent())
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
+        handoff = chat_handoff.pending(chat)  # Switch model ▸: the history goes with this message
     user_text = (message if msg.get("command") == "stay" else msg.get("text")) or ""
     paths = tuple(path for path, _ in saved_files) or saved_paths or images
 
@@ -509,10 +511,12 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         return "refused", "superseded"
     if unavailable == f"{agent} isn't available on this host":
         unavailable = "The profile is unavailable on this host."
+    with_history, history_note, carried = chat_handoff.at_turn(key, handoff)
 
     def attempt(sel, step):
         step.started()
-        reply = run_with_typing(run_agent, channel, agent, session, context + with_summary(prompt, summary),
+        reply = run_with_typing(run_agent, channel, agent, session,
+                                context + with_history(with_summary(prompt, summary)),
                                 msg, turn, images, account, trace, model, **options)
         return attempt_of(turn, reply, trace)
 
@@ -558,6 +562,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             if trace.get("outcome") != "error":
                 chat.pop("previous_summary", None)
+                if carried and chat_handoff.pending(chat):
+                    chat["handoff"] = chat_handoff.done(chat["handoff"])
             remember(chat, "user", brief)
             remember(chat, "assistant", reply, profile_id)
         conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
@@ -569,9 +575,10 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     try:
         if limit is not None:
             if route is None:
-                offer_fallback(channel, msg, label, limit, note=fallback_note)
+                offer_fallback(channel, msg, label, limit, note=fallback_note, last=history_note)
         else:
             display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
+            display = chat_handoff.with_noted(history_note, display)
             buttons = answer_buttons(channel, failed)
             ids, parts = send_turn_reply(channel, msg, display, inbound, buttons=buttons)
         outcome = transcript_record.reply_outcome(trace, limited=limit is not None, delivered=bool(ids))
@@ -579,7 +586,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts, bool(buttons))
         if route is not None and limit is not None:
             return continue_route(sys.modules[__name__], channel, state, key, msg, agents, turn, route,
-                                  label, limit, fallback_note, trace["trace_id"], inbound=inbound)
+                                  label, limit, fallback_note, trace["trace_id"], inbound=inbound,
+                                  last=history_note)
     finally:
         if not turn.transcript_recorded:  # An automatic fallback can finish and record this turn.
             record(outcome, transcript_record.delivered_text(parts, display) if ids else "")
@@ -614,8 +622,9 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
                                      marked if platform else update, save_state)
 
 
-def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):
-    """Offer a retry bound to this stalled turn and its target profile ID."""
+def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None, last=None):
+    """Offer a retry bound to this stalled turn and its target profile ID. last: a line the notice ends with (a
+    Switch model ▸ history that couldn't be read: chat_handoff.at_turn), after its fields: the title stays first."""
     if limit.get("unavailable"):
         head = notice("⚠️ Profile unavailable", ("Profile", profile), ("Reason", limit["unavailable"]))
     else:
@@ -623,12 +632,14 @@ def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None):
     if routed and routed.get("target"):
         id_ = routed["target"]
         channel.send_text(owner_notice.Origin(msg["chat_id"]),
-                          notice(head, ("Next profile", routed["label"]), ("Profile ID", id_)),
+                          chat_handoff.with_noted_last(last, notice(head, ("Next profile", routed["label"]),
+                                                                ("Profile ID", id_))),
                           reply_to=msg.get("message_id"),
                           buttons=[(continue_button(routed["label"]), f"chat:fallback:{id_}:{routed['offer']}"),
                                    (BUTTON["wait"], "chat:wait")])
         return
-    channel.send_text(owner_notice.Origin(msg["chat_id"]), notice(head, note), reply_to=msg.get("message_id"))
+    channel.send_text(owner_notice.Origin(msg["chat_id"]), chat_handoff.with_noted_last(last, notice(head, note)),
+                      reply_to=msg.get("message_id"))
 
 
 def switch_agent(channel, *args, **kwargs):

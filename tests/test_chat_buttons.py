@@ -93,10 +93,11 @@ class RealCardsTest(unittest.TestCase):
         self.ok(text, [buttons])
 
     def reply_pair_ok(self, text):
-        """Both reply buttons pass on this message; each under the other's label (a look-alike) doesn't."""
+        """The three reply buttons pass on this message; each under another's label (a look-alike) doesn't."""
         from chat import bridge_buttons
         row = rendered(bridge_buttons.reply_buttons())
-        self.assertEqual(row, [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum")])
+        self.assertEqual(row, [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum"),
+                               ("Switch model ▸", "chat:model")])
         for label, data in row:
             with self.subTest(data=data):
                 self.assertTrue(reply_ok(msg(text, [row]), data), (text, label))
@@ -112,12 +113,21 @@ class RealCardsTest(unittest.TestCase):
         import bridge_taps
         from chat import bridge_buttons
         self.assertEqual([(b.command, b.label, b.token) for b in bridge_buttons.reply_buttons()],
-                         [("new", "New Conversation", ""), ("new_summary", "New + Summary", "")])
-        self.assertEqual([bridge_taps.reply_data(c) for c in ("new", "new_summary")], ["chat:new", "chat:newsum"])
+                         [("new", "New Conversation", ""), ("new_summary", "New + Summary", ""),
+                          ("switch_menu", "Switch model ▸", "")])
+        self.assertEqual([bridge_taps.reply_data(c) for c in ("new", "new_summary", "switch_menu", "switch_back")],
+                         ["chat:new", "chat:newsum", "chat:model", "chat:back"])
+        self.assertEqual(bridge_taps.reply_data("switch_model", "codex"), "chat:sw:codex")
+        from chat import telegram_notices
+        from chat.owner_notice import CommandButton
+        longest = CommandButton("x", "switch_model", "a" * 32)  # ra_common.destinations.ID: at most 32
+        self.assertEqual(telegram_notices.rendered([longest]), [("x", "chat:sw:" + "a" * 32)])
+        with self.assertRaises(ValueError):  # the adapter's 64-byte guard counts UTF-8 bytes, not characters
+            telegram_notices.callback(CommandButton("x", "switch_model", "é" * 29))
         for path in sorted((support.LIB / "chat").glob("*.py")):
             if not path.name.startswith("telegram_"):
                 with self.subTest(path=path.name):
-                    self.assertNotRegex(path.read_text(), r"chat:new(?:sum)?\b")
+                    self.assertNotRegex(path.read_text(), r"chat:(?:new(?:sum)?|model|back|sw)\b")
 
     def test_idle_notice(self):
         text = chat_idle.due({"session": "s", "last_reply": 1000}, 1000 + 3600, 30)

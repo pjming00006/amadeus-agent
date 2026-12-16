@@ -25,6 +25,7 @@ from chat import DEFAULT_PLATFORM, channel_platform
 from chat import bridge_buttons, chat_album, chat_decisions, group_cards, overview
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, mail_turns, turn_core
 from chat.bridge_controls import Controls, command_name
+from chat.bridge_handoff import Handoff
 from chat.bridge_workers import Workers
 from devjobs import job_failures
 from tracing import tracing
@@ -93,7 +94,7 @@ def turn_only(body):
     return bool(body.get("file")) and command_name(text) != "here"  # as dispatch reads it
 
 
-class Bridge(Controls, Workers):
+class Bridge(Controls, Handoff, Workers):
     tb = turn_core  # bridge_controls and bridge_workers reach the turn core's functions through it
 
     def __init__(self, channels, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None,
