@@ -1,7 +1,8 @@
 """host/bin/recall: read-only search over the protected transcript store (docs/architecture/chat-channels.md).
 
-- search: every term must appear (case-insensitive, Chinese too) in the owner message or the reply; --since, --chat,
-  --kind and -n; newest first; local time; snippets of at most 200 characters around the first hit
+- search: every term must appear (case-insensitive, Chinese too) in the owner message or the reply; --since, --until,
+  --chat, --kind and -n; newest first; local time; snippets of at most 200 characters around the first hit
+- day: one local day across UTC day files, oldest first; --chat, --kind, --from/--until; 150 cap with a footer
 - show: one conversation in time order, full text, capped at 40,000 characters with a Truncated line
 - output inside an untrusted data block; malformed lines skipped and counted; missing store and bad arguments:
   one error line, exit non-zero
@@ -121,6 +122,88 @@ class RecallTest(unittest.TestCase):
         _, out, _ = self.run_tool("search", "hotel", "-n", "1")
         self.assertEqual(self.body(out)[1], ["Hits: 4 · shown 1"])  # the footer counts every hit
 
+    def test_search_until(self):
+        self.seed()
+        cases = {"2026-12-15": ["c1", "-", "c0"], "12h": ["c1", "-", "c0"], "2026-11-01": ["-", "c0"]}
+        for until, convs in cases.items():
+            with self.subTest(until):
+                code, out, _ = self.run_tool("search", "hotel", "--until", until)
+                self.assertEqual((code, [line.split(" · ")[3] for line in self.body(out)[0]]), (0, convs))
+                self.assertEqual(self.event()[1]["filters"], ["until"])
+        code, _, err = self.run_tool("search", "hotel", "--until", "later")
+        self.assertEqual((code, err), (2, "recall: --until takes 2d, 12h, 90m or a date YYYY-MM-DD\n"))
+
+    def seed_day(self):
+        # 2026-12-15 in Pacific time runs from 08:00Z on the 15th to 08:00Z on the 16th: two UTC day files.
+        self.write("2026-12-14", record("2026-12-15T07:30:00Z", "late on the 14th", "x", conv="c0"))
+        self.write("2026-12-15",
+                   record("2026-12-15T17:00:00Z", "morning\nquestion " + "m" * 300, "ok", conv="c1"),
+                   "{not json",
+                   record("2026-12-15T09:00:00Z", "just after midnight", "hi", conv="c2", chat="-1001",
+                          chat_kind="group"))
+        self.write("2026-12-16",
+                   record("2026-12-16T04:00:00Z", "evening", "done", conv="c3", kind="task"),
+                   record("2026-12-16T08:00:00Z", "the 16th", "y", conv="c4"))
+
+    def test_day_lists_the_local_day_oldest_first(self):
+        self.seed_day()
+        code, out, err = self.run_tool("day", "2026-12-15")
+        self.assertEqual((code, err), (0, ""))
+        body, rest = self.body(out)
+        self.assertEqual([line.split(" · ")[3] for line in body], ["c2", "c1", "c3"])
+        self.assertEqual(body[0], '12/15 01:00 PST · group (untrusted title) "Trips" · chat · c2 · owner: just after '
+                                  'midnight · reply: hi')
+        owner = body[1].split(" · owner: ", 1)[1].split(" · reply: ")[0]
+        self.assertEqual((len(owner), owner[:17], owner[-1]), (200, "morning question ", "…"))
+        self.assertEqual(rest, ["Records: 3 · shown 3 · skipped 1 malformed line"])
+        args, meta = self.event()
+        self.assertEqual(args, ("recall", "recall.day", "ok", None))
+        self.assertEqual(meta, {"filters": [], "records": 3, "shown": 3, "capped": False, "skipped": 1,
+                                "result_chars": len(out) - 1})
+
+    def test_day_filters(self):
+        self.seed_day()
+        cases = {("--chat", "-1001"): ["c2"], ("--kind", "task"): ["c3"], ("--from", "08:00"): ["c1", "c3"],
+                 ("--until", "09:00"): ["c2", "c1"], ("--from", "02:00", "--until", "19:59"): ["c1"]}
+        for args, convs in cases.items():
+            with self.subTest(args):
+                code, out, _ = self.run_tool("day", "2026-12-15", *args)
+                self.assertEqual((code, [line.split(" · ")[3] for line in self.body(out)[0]]), (0, convs))
+        self.actions.reset_mock()
+        self.run_tool("day", "2026-12-15", "--chat", "42", "--from", "01:00", "--until", "02:00")
+        self.assertEqual(self.event()[1]["filters"], ["chat", "from", "until"])
+        for argv, line in ((["day", "12/15"], "recall: day takes a date YYYY-MM-DD\n"),
+                           (["day", "2026-12-15", "--from", "9am"], "recall: --from takes a time HH:MM\n"),
+                           (["day", "2026-12-15", "--from", "10:00", "--until", "09:00"],
+                            "recall: --until must be after --from\n"),
+                           (["day", "2026-12-15", "-n", "501"], "recall: -n takes a number from 1 to 500\n")):
+            with self.subTest(argv):
+                code, out, err = self.run_tool(*argv)
+                self.assertEqual((code, out, err), (2, "", line))
+                self.assertEqual(self.event()[0], ("recall", "recall.day", "refused", "bad_args"))
+
+    def test_day_cap_footer_and_empty_day(self):
+        self.write("2026-12-15", *(record(f"2026-12-15T{10 + i // 60:02d}:{i % 60:02d}:00Z", f"{SECRET_TERM} {i}",
+                                          "reply", conv=f"c{i}") for i in range(160)))
+        code, out, _ = self.run_tool("day", "2026-12-15")
+        body, rest = self.body(out)
+        self.assertEqual((code, len(body), body[0].split(" · ")[3], body[-1].split(" · ")[3]), (0, 150, "c0", "c149"))
+        self.assertEqual(rest, ["Records: 160 · shown 150",
+                                "10 more on this day; narrow with --chat or --from/--until, or recall show CONV_ID"])
+        args, meta = self.event()
+        self.assertEqual({k: meta[k] for k in ("records", "shown", "capped")}, {"records": 160, "shown": 150,
+                                                                                 "capped": True})
+        text = json.dumps(meta)
+        for word in (SECRET_TERM, "reply", "c149", "2026-12-15"):
+            self.assertNotIn(word.lower(), text.lower())
+        _, out, _ = self.run_tool("day", "2026-12-15", "-n", "5")
+        self.assertEqual(self.body(out)[1][1][:7], "155 mor")
+        self.actions.reset_mock()
+        code, out, _ = self.run_tool("day", "2026-12-01")
+        self.assertEqual((code, out), (0, "No records on 2026-12-01.\nRecords: 0 · shown 0\n"))
+        self.assertEqual({k: v for k, v in self.event()[1].items() if k != "result_chars"},
+                         {"filters": [], "records": 0, "shown": 0, "capped": False, "skipped": 0})
+
     def test_snippets_are_at_most_200_characters_around_the_first_hit(self):
         long_user = "x" * 500 + " the Kyoto booking " + "y" * 500
         long_reply = "Kyoto\n" + "z " * 400
@@ -209,7 +292,7 @@ class RecallTest(unittest.TestCase):
                  (["show"], 2, "recall: the following arguments are required: CONV_ID", "recall.show", "refused",
                   "bad_args"),
                  ([], 2, "recall: the following arguments are required", "recall.command", "refused", "bad_args"),
-                 (["find", "x"], 2, "recall: argument search|show: invalid choice", "recall.command", "refused",
+                 (["find", "x"], 2, "recall: argument search|day|show: invalid choice", "recall.command", "refused",
                   "bad_args")]
         missing = self.store.parent / "none"
         for argv, want, line, action, outcome, reason in cases:

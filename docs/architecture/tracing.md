@@ -210,8 +210,9 @@ runner, PR sync/validate, the pre-push guard):
   `RA_TRACE_ID`, no ref or branch names; written with `tracing.py action`, best effort).
   `recall.search` (tool `recall`: a search of the protected transcripts; meta `hits`, `shown`,
   `oldest_hit_days`, age buckets over all hits `d0_7`, `d8_30`, `d31_60`, `d61_90` (older records not yet pruned
-  count as `d61_90`), `result_chars`, `filters` (the names of `since` / `chat` / `kind` used), `skipped`
-  (malformed lines)) and `recall.show` (one conversation: meta `records`, `result_chars`, `age_days` of its
+  count as `d61_90`), `result_chars`, `filters` (the names of `since` / `until` / `chat` / `kind` used), `skipped`
+  (malformed lines)), `recall.day` (one local day: meta `records`, `shown`, `capped`, `filters` (`chat` / `kind` /
+  `from` / `until`), `skipped`, `result_chars`) and `recall.show` (one conversation: meta `records`, `result_chars`, `age_days` of its
   oldest record, `skipped`); refused `bad_args`, error `store_missing` / `store_unreadable` (`recall.command`
   when no subcommand was given). Never the terms, conversation ids or any text
   ([chat-channels](chat-channels.md#searching-transcripts-recall)).
@@ -431,7 +432,7 @@ flowchart LR
   [usage guide](../setup/traces.md#token-sources-and-coverage).
 - **`marts.mart_dev_job_usage`** totals usage and coverage by job ID and phase.
   **`marts.fct_trace_stages`** exposes individual turn, queue, runner, tool and gateway timing events.
-- **`marts.mart_recall_daily`** has one row per local day with `recall` use: searches, shows, zero-hit
+- **`marts.mart_recall_daily`** has one row per local day with `recall` use: searches, day listings, shows, zero-hit
   searches, the four age buckets summed over successful searches, the largest `oldest_hit_days`, summed
   `result_chars` and failed runs. It is for judging later whether 90 days of transcripts is enough.
 - **`marts.mart_memory_files`** has one row per shared agent-memory file name in tool events (`*` the whole

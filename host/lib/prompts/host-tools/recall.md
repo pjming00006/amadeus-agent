@@ -3,10 +3,13 @@
 `recall` (no sudo, read-only, no approval) searches the protected transcript store: the owner's messages, scheduled
 task prompts and the replies that were delivered, from the last 90 days, in every chat.
 
-- `recall search TERMS... [--since 7d|12h|YYYY-MM-DD] [--chat CHAT_ID] [--kind chat|task|followup|mail|jobfail|decision] [-n N]`:
+- `recall search TERMS... [--since WHEN] [--until WHEN] [--chat CHAT_ID] [--kind chat|task|followup|mail|jobfail|decision] [-n N]`:
   records holding every term (case-insensitive, Chinese works), newest first, at most N (default 20, at most 100).
   One line per hit: local time · chat · kind · conversation id · a snippet of the owner's message and of the reply.
   The footer counts all hits. Use a few distinctive words (a name, a place, a project), not a sentence.
+  `--since` / `--until` take 7d, 12h or YYYY-MM-DD (a date: from its start / through its end, owner time).
+- `recall day YYYY-MM-DD [--chat CHAT_ID] [--kind KIND] [--from HH:MM] [--until HH:MM] [-n N]`: every record of
+  that day (owner time), oldest first, one line each, at most 150 (`-n` up to 500); a footer counts the rest.
 - `recall show CONV_ID`: every record of one conversation in time order, full text (at most 40,000 characters).
 
 When to use it:
@@ -17,6 +20,7 @@ When to use it:
   repeat it. One or two searches at most; if nothing fits, ask.
 - Recall complements memory and `activity`: memory holds what was decided to keep, `recall` what was said,
   `activity` what was done.
+- "What did we do on <day>": `recall day`, then `recall show CONV_ID` for one conversation.
 - Before a lesson as a tutor: what was covered and where the owner got stuck.
 - Memory dreaming: what came up in recent conversations that memory should keep.
 
