@@ -10,8 +10,13 @@ task prompts and the replies that were delivered, from the last 90 days, in ever
 - `recall show CONV_ID`: every record of one conversation in time order, full text (at most 40,000 characters).
 
 When to use it:
-- The owner refers to an earlier conversation ("上次", "之前", "we said", "like last time") and your memory
-  doesn't cover it: search before you guess or ask them to repeat it.
+- The owner's message builds on something this conversation doesn't show: an explicit reference ("上次",
+  "之前", "we said", "like last time"), or a feature, plan, person, file or decision you don't know ("下一步",
+  "那个", "上线了的那个", a reply that only makes sense after earlier turns). Check memory first; if it doesn't
+  cover it, search with 1-3 distinctive words (`--since 7d` for recent work) before you guess or ask them to
+  repeat it. One or two searches at most; if nothing fits, ask.
+- Recall complements memory and `activity`: memory holds what was decided to keep, `recall` what was said,
+  `activity` what was done.
 - Before a lesson as a tutor: what was covered and where the owner got stuck.
 - Memory dreaming: what came up in recent conversations that memory should keep.
 
