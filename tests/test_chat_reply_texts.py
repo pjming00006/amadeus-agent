@@ -1,7 +1,8 @@
-"""Owner chat replies carry every assistant message of the turn: chat_reply.joined_reply / parse_reply with the
+"""Owner chat replies carry the assistant messages of the turn: chat_reply.joined_reply / parse_reply with the
 provider_chat line's "texts" (RA_REPLY_TEXTS=1), and both providers' parsers giving "texts" on a chat turn
 (RA_ORDERED_ROUTE=1, as turn_core.chat_turn launches them). The bridge end to end (delivered reply, transcript
-store, tasks without the flag) is in tests/test_fake_platform_e2e.py."""
+store, tasks without the flag) is in tests/test_fake_platform_e2e.py; the final/process split and its rendering in
+tests/test_chat_reply_process.py."""
 
 import json
 import shutil
@@ -33,12 +34,13 @@ class JoinedReplyTest(unittest.TestCase):
 
     def test_repeats_are_not_duplicated(self):
         self.assertEqual(chat_reply.joined_reply("b", ["a", "a", "b", "b"]), "a\n\nb")
-        # A final text that is already the whole joined body (whitespace aside).
-        self.assertEqual(chat_reply.joined_reply("a\nb", ["a", "b"]), "a\n\nb")
+        # A final text that already has every earlier text: the final alone, as the provider wrote it.
+        self.assertEqual(chat_reply.joined_reply("a\nb", ["a", "b"]), "a\nb")
 
     def test_the_final_text_is_always_last(self):
         self.assertEqual(chat_reply.joined_reply("closing", ["a", "b"]), "a\n\nb\n\nclosing")
-        self.assertEqual(chat_reply.joined_reply("b", ["b", "a"]), "b\n\na\n\nb")
+        # An earlier copy of the final adds nothing (process dedupe, tests/test_chat_reply_process.py).
+        self.assertEqual(chat_reply.joined_reply("b", ["b", "a"]), "a\n\nb")
 
 
 class ParseReplyTest(unittest.TestCase):

@@ -38,7 +38,8 @@ turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`. The timestamp use
 the activity log's ISO 8601 UTC format with `Z`.
 `user_text` stores the owner's message or the unattended prompt. Job decision records
 store the job label and the owner's task. `reply_text` stores the delivered reply.
-An owner chat turn's reply is every assistant message of the turn, joined as described under `send_answer`.
+An owner chat turn's `reply_text` is its final answer with the earlier messages kept (see `send_answer`), joined
+as a channel without a collapsible block sends it, also when Telegram showed them collapsed.
 For a reply split into several messages, Telegram provides continuous text for
 redaction. For failures, refusals and silent completions, `reply_text` is empty and
 `outcome` records what happened.
@@ -219,12 +220,24 @@ chat is named by platform and id (`turn_core.chat_line`), never looked up on Tel
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
   notices, usage-limit notices and file errors are sent this way.
 - **`send_answer`.** Sends the agent's Markdown in as many messages as the platform needs. In an owner chat
-  turn (`turn_core.chat_turn`, and the automatic fallback's next profile) that Markdown is every assistant
-  message the agent wrote in the turn, before, between and after its tool calls, not only the last one. The
-  provider runs with `RA_REPLY_TEXTS=1` and returns them as `"texts"`. `chat_reply.joined_reply` joins the
-  non-empty texts in order with a blank line between them. It drops a text that repeats the one before it and
-  keeps the final message last. With no texts, the reply is the final message as before. Only a successful run
-  delivers: the texts of a failed, limited or abandoned run are dropped. Subagents' messages stay out.
+  turn (`turn_core.chat_turn`, and the automatic fallback's next profile) the reply has two parts, like the
+  ChatGPT and Claude apps: the **final** answer, always shown in full, and the **process**, the earlier
+  assistant messages of the turn (before and between its tool calls). The provider runs with `RA_REPLY_TEXTS=1`
+  and returns every message as `"texts"`; `chat_reply.structured` makes a `Reply` of them. The final is the
+  result's text, or the last text when the result has none or is a broken copy of it (U+FFFD where the text
+  has a character: the Claude CLI's result once cut a CJK character that way, and the old exact comparison
+  then sent the answer twice). A process text is dropped when, normalized (no Markdown or HTML markup,
+  full-width punctuation as half-width, no zero-width characters, whitespace collapsed), it equals the
+  normalized final, is contained in it, or is at least 0.9 similar to it (difflib ratio); a text that
+  repeats the one before it collapses into it. `send_answer` gets the decorated final (profile label,
+  notes) as its text and `process=turn_channel.Process(texts, joined)`, or no `process` when none is kept. The
+  adapter decides how to show it: Telegram puts the process first, in one expandable blockquote under an
+  "Earlier messages" line (the newest ~1500 characters, `chat_reply.capped_process`, the cut marked), then
+  the final as before; a channel without a collapsible block (the fake platform) sends `process.joined`, the
+  kept texts then the final with a blank line between. With no texts, the reply is the final message as
+  before. Only a successful run delivers: the texts of a failed, limited or abandoned run are dropped.
+  Subagents' messages stay out. The `bridge.reply` action counts what was kept and dropped
+  ([tracing](tracing.md)).
   Scheduled tasks, follow-ups, check-ins, mail turns, decision turns and dev jobs keep the final message only,
   because their `NO_UPDATE` rule needs the whole reply to be `NO_UPDATE`. It returns
   the message ids and the parts as the chat shows them. The bridge saves the ids, so a reply to an old

@@ -80,8 +80,8 @@ host/lib/devjobs/dev_job_decision.py owner decisions on finished dev jobs, 4 h l
 host/lib/prompts/job-decision.md    the read-only decision turn (findings in an untrusted block)
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
-host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit, joined_reply: a chat turn's
-                            "texts" as one reply) + the NO_UPDATE rule for task runs
+host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit, structured: a chat turn's
+                            "texts" as a Reply, final + deduped process; capped_process) + the NO_UPDATE rule
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
 host/bin/ra-settings             Show runtime settings or propose an owner-approved change
 host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host

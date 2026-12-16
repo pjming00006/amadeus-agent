@@ -5,7 +5,7 @@ import os
 
 import host_config
 from ra_common import user_settings
-from chat import telegram_api, telegram_format
+from chat import chat_reply, telegram_api, telegram_format
 from chat.owner_notice import CommandButton, Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
 from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
@@ -118,12 +118,16 @@ class TelegramNotices:
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
         return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
 
-    def send_answer(self, destination, text, *, reply_to=None, buttons=None):
-        """Send an agent's Markdown as Telegram HTML, long answers in parts; buttons on the last part."""
-        parts = []
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None):
+        """Send an agent's Markdown as Telegram HTML, long answers in parts; buttons on the last part. process: the
+        turn's earlier messages, first, in one expandable blockquote (the newest part, chat_reply.capped_process)."""
+        parts, extra, cut = [], {}, False
+        if process and process.texts:
+            body, cut = chat_reply.capped_process(process.texts)
+            extra["lead"] = telegram_format.process_block(body, cut)
         ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,
-                                markdown=True, sent=parts, buttons=rendered(buttons))
-        return Answer(list(ids or ()), parts)
+                                markdown=True, sent=parts, buttons=rendered(buttons), **extra)
+        return Answer(list(ids or ()), parts, process_truncated=cut)
 
     def download(self, file_id, out):
         return self._client.download(file_id, out, self.download_limit)

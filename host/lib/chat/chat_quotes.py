@@ -63,13 +63,13 @@ def route_reply(tb, state, key, msg, turn, agents, *, preserve_route=False, inbo
     return sw, note
 
 
-def send_turn_reply(channel, msg, text, inbound=None, *, in_reply_to=True, buttons=None):
-    """Send the agent's answer to the turn's chat, buttons on its last part. -> (message ids to index, parts as shown
-    for the idle notice)"""
+def send_turn_reply(channel, msg, text, inbound=None, *, in_reply_to=True, buttons=None, process=None):
+    """Send the agent's answer to the turn's chat, buttons on its last part; process: turn_channel.Process, or None.
+    -> the channel's turn_channel.Answer (message ids to index, parts as shown for the idle notice)"""
     chat = inbound.destination if inbound else msg["chat_id"]
-    answer = channel.send_answer(Origin(chat), text, reply_to=msg.get("message_id") if in_reply_to else None,
-                                 buttons=buttons)
-    return answer.ids, answer.parts
+    extra = {"process": process} if process else {}
+    return channel.send_answer(Origin(chat), text, reply_to=msg.get("message_id") if in_reply_to else None,
+                               buttons=buttons, **extra)
 
 
 def one_line(value, limit=NAME_MAX):

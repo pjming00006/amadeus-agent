@@ -500,6 +500,15 @@ split by lines with its tags closed and reopened), under 4000 UTF-16 units per m
 refuses a part (`ok: false`, e.g. "can't parse entities"), that part goes again as its original Markdown in
 plain text. Buttons go on the last message either way.
 
+An owner chat answer with earlier messages of the turn (the process, [chat channels](chat-channels.md)
+`send_answer`) starts with them collapsed: a bold "Earlier messages" line, then one `<blockquote expandable>`
+(`telegram_format.process_block`) with the newest ~1500 characters of them, "… older part cut" on its first
+line when older ones were left out. Inside, lines keep their inline formatting; headings are bold, and quote
+markers and code fences are dropped, as a blockquote holds no other block. The block shares the first
+message with the final answer when both fit under the limit, else it is a message of its own; the final
+answer is split exactly as without it, replies to the owner's message from the first message and carries the
+buttons on the last. With no process the answer is the same as before.
+
 ### How system messages look
 
 The rules (titles, labels, emoji meanings, buttons, times) are in [STYLE.md](../STYLE.md); this is how the code

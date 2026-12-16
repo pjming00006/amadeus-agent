@@ -85,7 +85,7 @@ class Telegram:
             return None
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
-             errors=None, sent=None):
+             errors=None, sent=None, lead=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
@@ -98,12 +98,20 @@ class Telegram:
         so the bridge can append a line to its last part later (edit_text; the idle notice, lib/chat/chat_idle.py).
         When transcript text differs from a single delivered part, the first part carries it.
         It carries None if delivery is incomplete.
+        lead (markdown only): a telegram_format.MessageChunk shown before the text (the process block,
+        telegram_format.process_block), in the first part when both fit, else as a part of its own; the text's
+        own parts stay as they are.
         -> the sent parts' message_ids
         (the bridge indexes them, lib/chat/conversations.py); [] when nothing got through."""
         text = text.strip() or "(empty reply)"
         title = not markdown if title is None else title
         if markdown:
             parts = telegram_format.message_chunks(text, TG_LIMIT)
+            if lead is not None:
+                if telegram_format.size(lead.html + "\n\n" + parts[0].html) <= TG_LIMIT:
+                    parts[0] = telegram_format.combine_parts([lead, parts[0]])
+                else:
+                    parts.insert(0, lead)
         else:
             # Between blocks (a list's cards), then lines: a long /jobs list arrives as whole cards.
             parts = [telegram_format.MessageChunk(None, p, "", "")
