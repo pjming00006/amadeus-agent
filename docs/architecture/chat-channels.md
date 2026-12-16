@@ -322,21 +322,22 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   of a usage-limit fallback, which builds the same pointer, on any login: `chat_turn.switch_agent`) is a normal turn
   with the usual tools. The history goes before the message:
   the `ok` chat records of every conversation in "from" (owner messages and delivered replies, never tool output),
-  whole turns, oldest first, cut to 100K tokens (chars / 4) from the oldest, under a heading that says it is a
-  record of the conversation before the switch, quoted context only, handled then, and that only the owner's current
-  message is to be followed; each line is quoted `> `. The store is read line by line, holding only the newest turns
-  that fit. The turn's transcript record keeps only the owner's message, so a later switch quotes nothing twice. A
-  turn that isn't an error clears "pending" ("from" stays for a later switch); a limit or a failed turn keeps it, so
-  the next message carries the history again. The store unreadable then: the turn runs without it, its answer starts
-  with a one-line notice (a usage-limit notice ends with it instead, so its title stays the first line), and
-  "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
-  goes with it.
-- The message reaches Claude on stdin, not argv: a first turn with the history can be ~400K characters, over Linux's
-  128 KiB per-argument limit. A tap refused (not the owner, an out-of-date label, an unknown profile, the store
-  unreadable): "❌ Not switched" with the profile and why, and the chat stays where it was. The conversation changed
-  meanwhile (a `/new`) or the bridge stopped: dropped, silently for a `/new`. `chat.handoff_switch` records the
-  result; an ok one has `menu` in its metadata (`closed`, or why the menu stayed open: `no_message`, `edit_failed`,
-  `edit_error`).
+  whole turns, oldest first, cut from the oldest to the owner's `handoff_history_tokens` setting (default 100K tokens,
+  chars / 4; `chat_handoff.cap_setting()`, read at the tap that counts the turns and again at the carrying turn),
+  under a heading that says it is a record of the conversation before the switch, quoted context only, handled then,
+  and that only the owner's current message is to be followed; each line is quoted `> `. The store is read line by
+  line, holding only the newest turns that fit. The turn's transcript record keeps only the owner's message, so a
+  later switch quotes nothing twice. A turn that isn't an error clears "pending" ("from" stays for a later switch);
+  a limit or a failed turn keeps it, so the next message carries the history again. The store unreadable then: the
+  turn runs without it, its answer starts with a one-line notice (a usage-limit notice ends with it instead, so its
+  title stays the first line), and "pending" stays. A `/new` after the tap parks the empty conversation, so the
+  pointer goes with it.
+- The message reaches Claude on stdin, not argv: a first turn with the history can be ~400K characters at the default
+  cap (up to ~4M at the setting's maximum), over Linux's 128 KiB per-argument limit. A tap refused (not the owner, an
+  out-of-date label, an unknown profile, the store unreadable): "❌ Not switched" with the profile and why, and the
+  chat stays where it was. The conversation changed meanwhile (a `/new`) or the bridge stopped: dropped, silently for
+  a `/new`. `chat.handoff_switch` records the result; an ok one has `menu` in its metadata (`closed`, or why the menu
+  stayed open: `no_message`, `edit_failed`, `edit_error`).
 
 Telegram's data for them is `chat:model`, `chat:back` and `chat:sw:<profile ID>` (profile IDs are at most 32
 bytes, under the 64-byte limit); the Lambda checks Switch model ▸ and ◂ Back by label, and a profile's tap by the

@@ -21,6 +21,12 @@ asks for your approval. Proposals use the shared approval key. If the install ha
 `chat_compact_at_tokens` (default 200,000) sets the requested compaction point, capped at 2/3 of the model's
 window when known. It applies from the next chat turn. See [Chat compaction](../architecture/chat-compaction.md).
 
+`handoff_history_tokens` (default 100,000, range 10,000 to 1,000,000) caps the earlier turns that **Switch model ▸**
+and the usage-limit fallback carry to the new profile. Tokens are counted as characters / 4, and the oldest turns are
+cut first. Change it with `/settings set handoff_history_tokens 150000`. The cap is read when the switch counts the
+turns and again when your next message carries them. It isn't fitted to the new profile: a value above that
+profile's compaction point (`chat_compact_at_tokens`, at most 2/3 of its window) makes that first turn compact soon.
+
 A tighter limit is refused when existing commitments exceed it. For example, four live schedules
 prevent lowering the task quota to three. Apply checks again in case more work was accepted after
 the card was posted. Recent usage remains in its original window. Running dev jobs and GPU boots
