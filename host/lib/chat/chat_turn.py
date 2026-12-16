@@ -385,7 +385,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     def attempt(sel, step):
         step.started()
         reply = run_with_typing(tb.run_agent, channel, agent, None, prompt, msg, turn, images, account,
-                                trace, model=model, ordered=True, **options)
+                                trace, model=model, ordered=True, reply_texts=True, **options)
         if turn.aborted:  # thrown away: nothing recorded, nothing offered
             return route_dispatch.Attempt(reply, None, stop=True)
         return attempt_of(turn, reply, trace)

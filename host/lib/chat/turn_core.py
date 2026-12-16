@@ -219,8 +219,9 @@ def chat_line(chat_id, platform=DEFAULT_PLATFORM):
 @host_config.turn_settings()
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
               task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False,
-              replay_check=None, sandbox=None):
-    """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace."""
+              replay_check=None, sandbox=None, reply_texts=False):
+    """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace. reply_texts: an
+    owner chat turn, whose reply is every assistant message of the turn (RA_REPLY_TEXTS, chat_reply.joined_reply)."""
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
                                 message_chars=len(text or ""))
@@ -242,6 +243,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     launch = {"execution": trace["execution"]} if "execution" in trace else {}
     if sandbox:
         launch["sandbox"] = sandbox
+    if reply_texts:
+        launch["reply_texts"] = True
     if ordered:
         launch["ordered"] = True
         if replay_check is not None:
@@ -263,7 +266,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None, execution=None, ordered=False, replay_check=None, sandbox=None):
+               model=None, execution=None, ordered=False, replay_check=None, sandbox=None, reply_texts=False):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
     check_abort = turn and unattended
@@ -275,6 +278,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
                  RA_CODEX_SANDBOX=sandbox,
                  RA_ORDERED_ROUTE="1" if ordered else None,
+                 RA_REPLY_TEXTS="1" if reply_texts else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     down = gpu_wake.before_turn(RA_ROOT, agent, turn_channel(), chat_id, trace_id, extra)  # the GPU box of a local-model agent
@@ -462,7 +466,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     route = None
     if ordered:
         selected, route = plan_route(route_state, selected, registry, account)
-    options = dict(named_profiles.launch_args(profiles, dest), ordered=True)
+    # reply_texts: the owner sees every assistant message of the turn, not only the last (chat_reply.joined_reply).
+    options = dict(named_profiles.launch_args(profiles, dest), ordered=True, reply_texts=True)
     if not unavailable:
         if not dest:
             unavailable = "The profile is unavailable."

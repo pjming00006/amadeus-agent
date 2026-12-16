@@ -198,8 +198,8 @@ class Process:
     def communicate(self, data=None, timeout=None):
         self.agent.provider = self.provider
         reply = self.agent(data or "", self.env)
-        if isinstance(reply, dict):  # the adapter's structured error line (a usage limit), exit 1
-            self.returncode = 1
+        if isinstance(reply, dict):  # the adapter's line: a structured error (a usage limit, exit 1) or texts
+            self.returncode = 1 if reply.get("error") else 0
             return json.dumps({"session_id": f"s-{self.agent.turns}", **reply}) + "\n", ""
         self.returncode = 0
         return json.dumps({"session_id": f"s-{self.agent.turns}", "text": reply}) + "\n", ""
@@ -239,6 +239,8 @@ class Agent:
             return "We said hello."
         if "[Record of this conversation before the switch" in prompt:  # Switch model ▸ or a fallback
             return "You said hi; I said hello."
+        if "answer, then check" in prompt and env.get("RA_REPLY_TEXTS") == "1":  # an answer, a tool, a closing line
+            return {"text": "Checked, all good.", "texts": ["The answer is 42.", "Checked, all good."]}
         if "remind me" in prompt.lower():
             out = self.agent_tasks(env, "create", "--at", self.world.at.strftime("%Y-%m-%d %H:%M"),
                                    "--summary", self.world.at.strftime("%a %b %-d, %H:%M"),
@@ -518,6 +520,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.run_bridge("the task's turn")
         env = self.agent.envs[-1]
         self.assertEqual((env["RA_TASK_KIND"], env["RA_PLATFORM"], env["RA_CHAT_ID"]), ("task", "fakechat", dm))
+        self.assertNotIn("RA_REPLY_TEXTS", env, "a task keeps its final message only (NO_UPDATE)")
         result = self.world.in_chat(dm, "host")[-1]
         self.assertIn("The build is green.", result.text)
         self.assertIn(task_id, result.text)
@@ -574,6 +577,21 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertIn("Summarized", notice.text)
         self.assertEqual(notice.actions, ())
         self.assertEqual(answer.actions[0][1].command, "new_summary", "the tapped answer keeps its buttons")
+        self.assert_nothing_reached_telegram()
+
+    def test_a_chat_reply_carries_every_message_of_the_turn(self):
+        """An owner chat turn where the agent writes an answer, runs a tool, then writes a closing line: one reply
+        with both texts in order, and the transcript store records that same reply."""
+        day = support.file_transcripts(self, self.home)
+        dm = self.world.dm()
+        self.say("answer, then check")
+        self.run_bridge("the chat turn")
+        self.assertEqual(self.agent.envs[-1]["RA_REPLY_TEXTS"], "1")
+        [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
+        self.assertIn("The answer is 42.\n\nChecked, all good.", answer.text)
+        self.assertEqual(answer.text.count("Checked, all good."), 1)
+        [stored] = [json.loads(ln) for ln in day.read_text().splitlines()]
+        self.assertIn("The answer is 42.\n\nChecked, all good.", stored["reply_text"])
         self.assert_nothing_reached_telegram()
 
     def test_switch_model_tap_on_an_answer(self):
@@ -666,6 +684,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.say("what did we say?")
         self.run_bridge("the limited turn and its fallback")
         self.assertEqual(self.agent.turns, 3, "the limited turn, then the same message on the next profile")
+        self.assertEqual(self.agent.envs[-1]["RA_REPLY_TEXTS"], "1", "the fallback's hop is an owner chat turn too")
         chat = self.bridge.state[dm]
         self.assertNotEqual((chat["conv_id"], chat["profile_id"]), (old_conv, old_profile))
         self.assertEqual(chat["handoff"]["from"], [old_conv])

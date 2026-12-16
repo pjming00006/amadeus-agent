@@ -144,9 +144,11 @@ class BridgeTest(Base):
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None, images=(), conv_id=None, model=None, destination=None, ordered=False, replay_check=None):
+                   task_kind=None, images=(), conv_id=None, model=None, destination=None, ordered=False, replay_check=None,
+                   reply_texts=False):
         self.calls.append({"agent": agent, "text": text, "chat": chat_id, "account": account, "trace": dict(trace),
-                           "task_kind": task_kind, "session": session, "conv_id": conv_id, "model": model})
+                           "task_kind": task_kind, "session": session, "conv_id": conv_id, "model": model,
+                           "reply_texts": reply_texts})
         if trace is not None:
             trace.update(trace_id=trace.get("trace_id"), outcome="ok")
         if agent in self.limited:
@@ -537,6 +539,8 @@ class BridgeTest(Base):
                        "reply_to": {"from": "bot", "message_id": reply_id}})
         self.assertEqual([(c["session"], c["model"]) for c in self.calls],
                          [(None, "deepseek-pro"), ("deepseek-s1", "deepseek-pro")])
+        self.assertEqual([c["reply_texts"] for c in self.calls], [False, True],
+                         "the mail turn keeps its final message only; the owner's chat turn gets every message")
 
     def test_every_fresh_email_path_runs_on_the_email_rule(self):
         self.route_email()

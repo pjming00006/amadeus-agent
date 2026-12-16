@@ -6,6 +6,10 @@ reply text without echoed chat metadata, limit or None). limit: {"resets"} for a
 "unavailable", e.g. providers/local: the gateway is off or the GPU box didn't start). Both go to the
 fallback; an unavailable one in a chat without asking (lib/chat/turn_core.py chat_turn).
 
+Owner chat turns run the provider with RA_REPLY_TEXTS=1, so a successful line also has "texts", every assistant
+message of the turn in order; the reply is all of them (joined_reply), not only the final one. Other turns
+(tasks, follow-ups, mail, decisions, dev jobs) don't ask for "texts" and keep the final message only.
+
 NO_UPDATE: a scheduled run (task or agent-tasks follow-up) whose whole reply is NO_UPDATE has
 nothing worth telling the owner; the bridge logs it and sends nothing (lib/prompts/agent-tasks.md).
 """
@@ -43,6 +47,26 @@ def usage_limit(text):
     return {"resets": resets}
 
 
+def joined_reply(final, texts):
+    """The reply of a turn whose provider line has "texts": the non-empty texts in order, a blank line between
+    them, without repeating a text right after itself. The final message is always last: added unless it is the
+    last text or the whole joined body already (compared with whitespace collapsed, as a provider may join a
+    message's text blocks differently). No texts: the final message alone."""
+    final = final or ""
+    body = []
+    for t in texts if isinstance(texts, list) else ():
+        if isinstance(t, str) and t.strip() and (not body or body[-1].strip() != t.strip()):
+            body.append(t.strip("\n"))
+    if not body:
+        return final
+
+    def flat(s):
+        return " ".join(s.split())
+    if flat(final) and flat(final) not in (flat(body[-1]), flat("\n\n".join(body))):
+        body.append(final.strip("\n"))
+    return "\n\n".join(body)
+
+
 def parse_reply(agent, returncode, stdout, stderr):
     lines = [ln for ln in stdout.strip().splitlines() if ln.startswith("{")]
     raw = "\n".join(part for part in (stdout, stderr) if part)
@@ -66,7 +90,8 @@ def parse_reply(agent, returncode, stdout, stderr):
         limit["safe_retry"] = out["safe_retry"]
     if out.get("error"):
         return out.get("session_id"), f"{agent} error: {out['error']}", limit
-    return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
+    text = joined_reply(out.get("text"), out["texts"]) if "texts" in out else out.get("text")
+    return out.get("session_id"), NOW_LINE.sub("", text or "", count=1), limit
 
 
 def unavailable_before_dispatch(agent, why, ordered, reason="provider_preflight"):
