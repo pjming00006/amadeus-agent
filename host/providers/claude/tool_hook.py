@@ -55,6 +55,12 @@ def _tracing():
     return tracing, tool_markers
 
 
+def _memory_files():
+    sys.path.insert(0, str(HERE.parent.parent / "lib"))
+    from tracing import memory_files
+    return memory_files
+
+
 def kind_of(tool_name):
     if tool_name in SHELL_TOOLS:
         return "shell"
@@ -70,7 +76,8 @@ def kind_of(tool_name):
 
 
 def meta_of(tr, tool_name, tool_input, data):
-    """Names, counts and sizes from the tool input; never values the agent or a file supplied."""
+    """Names, counts and sizes from the tool input; never values the agent or a file supplied, except the
+    basenames of shared agent-memory files the call touched (lib/tracing/memory_files.py)."""
     ti = tool_input if isinstance(tool_input, dict) else {}
     kind = kind_of(tool_name)
     meta = {}
@@ -79,11 +86,13 @@ def meta_of(tr, tool_name, tool_input, data):
         meta.update(program=tr.main_program(progs), programs=progs, command_chars=len(ti["command"]))
         if ti.get("run_in_background") is True:
             meta["background"] = True
+        meta.update(_memory_files().for_command(ti["command"]))  # shared memory file names only
     elif kind == "file":
         path = next((ti[k] for k in ("file_path", "notebook_path", "path") if isinstance(ti.get(k), str)), None)
         meta.update(tr.path_meta(path))
         if tool_name == "MultiEdit" and isinstance(ti.get("edits"), list):
             meta["edits"] = len(ti["edits"])
+        meta.update(_memory_files().for_file_tool(tool_name, ti))
     elif kind == "mcp":
         server, tool = tr.mcp_parts(tool_name)
         meta.update(mcp_server=server, mcp_tool=tool)

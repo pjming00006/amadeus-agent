@@ -528,6 +528,116 @@ class CodexProviderChatTest(TracesDir):
         self.assertEqual(self.events(), [])
 
 
+class MemoryFilesTest(TracesDir):
+    """Tool events name the shared agent-memory files a call touched (basenames only, owner decision 2026-12-16).
+    HOME is a temp dir; ~/agent-memory is a symlink to the real folder, as on the host."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        self.real = self.home / "data/memory"
+        self.real.mkdir(parents=True)
+        (self.home / "agent-memory").symlink_to(self.real)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": str(self.home), "RA_MEMORY_DIR": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.mem = str(self.home / "agent-memory")
+
+    def claude(self, tool_name, tool_input):
+        hook = ClaudeHookTest.call.__get__(self)
+        return hook(tool_name, tool_input, {"stdout": "TOPSECRETBODY"})["meta"]
+
+    run_hook = ClaudeHookTest.run_hook
+
+    def test_claude_file_tools(self):
+        m = self.mem
+        cases = [("Read", {"file_path": f"{m}/MEMORY.md"}, ["MEMORY.md"], "read"),
+                 ("Edit", {"file_path": f"{m}/memory-dreaming.md", "old_string": "hunter2", "new_string": "x"},
+                  ["memory-dreaming.md"], "write"),
+                 ("Write", {"file_path": f"{self.real}/new-note.md", "content": "s3cret-plan"}, ["new-note.md"], "write"),
+                 ("MultiEdit", {"file_path": f"{m}/a.md", "edits": [{}, {}]}, ["a.md"], "write"),
+                 ("NotebookEdit", {"notebook_path": f"{m}/nb.ipynb", "new_source": "x"}, ["other"], "write"),
+                 ("Grep", {"pattern": "quarterly-salaries", "path": m}, ["*"], "read"),
+                 ("Glob", {"pattern": "*.md", "path": m}, ["*"], "read"),
+                 ("Read", {"file_path": f"{m}/sub/x.md"}, ["other"], "read"),
+                 ("Read", {"file_path": f"{m}/we ird.md"}, ["other"], "read")]
+        for tool_name, ti, files, op in cases:
+            with self.subTest(tool_name, files=files):
+                meta = self.claude(tool_name, ti)
+                self.assertEqual((meta["memory_files"], meta["memory_op"]), (files, op))
+        meta = self.claude("Read", {"file_path": str(self.home / "workspace/notes.md")})
+        self.assertEqual(meta, {"ext": "md", "depth": len(self.home.parts) + 1})  # not memory: unchanged
+        raw = self.raw()
+        for s in SECRETS + (str(self.home), "sub", "we ird", "workspace", "notes"):
+            self.assertNotIn(s, raw)
+
+    def test_claude_bash(self):
+        meta = self.claude("Bash", {"command": "sed -i 's/hunter2/x/' ~/agent-memory/b.md && cat ~/agent-memory/MEMORY.md"})
+        self.assertEqual((meta["memory_files"], meta["memory_op"], meta["programs"]),
+                         (["MEMORY.md", "b.md"], "write", ["sed", "cat"]))
+        meta = self.claude("Bash", {"command": "ls -la /tmp"})
+        self.assertNotIn("memory_files", meta)
+        self.assertNotIn("memory_op", meta)
+        self.assertNotIn("hunter2", self.raw())
+
+    def test_shell_commands(self):
+        from tracing import memory_files as mf
+        m = self.mem
+        cases = {
+            f"cat {m}/MEMORY.md": (["MEMORY.md"], "read"),
+            "cat ~/agent-memory/a.md": (["a.md"], "read"),
+            'cat "$HOME/agent-memory/a.md" ${HOME}/agent-memory/b.md': (["a.md", "b.md"], "read"),
+            f"cat {self.real}/c.md": (["c.md"], "read"),
+            "sed -i 's/a/b/' ~/agent-memory/a.md": (["a.md"], "write"),
+            "echo s3cret-plan | tee -a ~/agent-memory/t.md": (["t.md"], "write"),
+            "echo hunter2 >> ~/agent-memory/r.md": (["r.md"], "write"),
+            "cat <<'EOF' > ~/agent-memory/h.md\nsee ~/agent-memory/no.md\nEOF": (["h.md"], "write"),
+            "cp ~/agent-memory/a.md /tmp/a.md": (["a.md"], "read"),
+            "cp /tmp/a.md ~/agent-memory/a.md": (["a.md"], "write"),
+            "mv ~/agent-memory/a.md ~/agent-memory/b.md": (["a.md", "b.md"], "write"),
+            "grep -rn quarterly-salaries ~/agent-memory": (["*"], "read"),
+            "ls ~/agent-memory/*.md": (["*"], "read"),
+            "bash -lc 'cat ~/agent-memory/z.md'": (["z.md"], "read"),
+            "sudo -u agent cat ~/agent-memory/q.md": (["q.md"], "read"),
+            "cat ~/agent-memory/../x.md ~/agent-memory/sub/y.md": (["other"], "read"),
+        }
+        for cmd, (files, op) in cases.items():
+            with self.subTest(cmd):
+                self.assertEqual(mf.for_command(cmd), {"memory_files": files, "memory_op": op})
+        for cmd in ("cat ~/x.md", "ls /tmp", "cd ~/agent-memory && cat MEMORY.md", "echo ~/agent-memory/a.md",
+                    "cat 'unbalanced", "git status", ""):
+            with self.subTest(cmd):
+                self.assertEqual(mf.for_command(cmd), {})
+        with unittest.mock.patch.object(mf, "_command", side_effect=RecursionError):
+            self.assertEqual(mf.for_command(f"cat {m}/a.md"), {})  # a failure never costs the event
+
+    def test_codex_items(self):
+        tracer = codex_trace.Tracer("th-1")
+        cmd = {"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "status": "completed",
+                                                  "command": "bash -lc 'cat ~/agent-memory/MEMORY.md'",
+                                                  "aggregated_output": "TOPSECRETBODY", "exit_code": 0}}
+        write = {"type": "item.completed", "item": {"id": "item_2", "type": "command_execution", "status": "completed",
+                                                    "command": "/bin/bash -lc \"printf hunter2 > $HOME/agent-memory/x.md\"",
+                                                    "exit_code": 0}}
+        change = {"type": "item.completed", "item": {"id": "item_3", "type": "file_change", "status": "completed",
+                                                     "changes": [{"path": f"{self.mem}/n.md", "kind": "update"},
+                                                                 {"path": str(self.home / "w/s3cret-plan.py"),
+                                                                  "kind": "add"}]}}
+        other = {"type": "item.completed", "item": {"id": "item_4", "type": "command_execution", "status": "completed",
+                                                    "command": "bash -lc 'git status'", "exit_code": 0}}
+        for e in (cmd, write, change, other):
+            tracer.feed(json.dumps(e))
+        a, b, c, d = (e["meta"] for e in self.events())
+        self.assertEqual((a["memory_files"], a["memory_op"]), (["MEMORY.md"], "read"))
+        self.assertEqual((b["memory_files"], b["memory_op"]), (["x.md"], "write"))
+        self.assertEqual((c["memory_files"], c["memory_op"], c["files"]), (["n.md"], "write", 2))
+        self.assertEqual(set(d), {"exit_code", "program", "programs", "command_chars"})
+        raw = self.raw()
+        for s in SECRETS + (str(self.home), "agent-memory"):
+            self.assertNotIn(s, raw)
+
+
 class ShellProgramsTest(unittest.TestCase):
     def test_names_only(self):
         cases = {

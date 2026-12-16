@@ -208,6 +208,8 @@ host/lib/chat/bridge_buttons.py  host button taps (stay, go, new, switch_menu/ba
 host/lib/chat/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
                             at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM
 host/lib/tracing/__init__.py        tracing package
+host/lib/tracing/memory_files.py   names of the shared agent-memory files a tool call touched (memory_files,
+                            memory_op in tool events; Claude file tools, shell commands, Codex file changes)
 host/lib/tracing/tool_markers.py   tracks Claude tool call starts until they finish or are recorded as unfinished
 host/lib/tracing/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with
@@ -221,6 +223,7 @@ host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: 
 host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls; turns/ actions only
                             from the agent families in macros/action_families.sql) ->
                             fct_traces -> mart_daily_agent_metrics; mart_recall_daily (recall.* actions);
+                            mart_memory_files (memory files in tool events);
                             CI marts read ci.run from the files
                             (macros/ci_runs.sql); hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
