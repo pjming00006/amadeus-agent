@@ -195,12 +195,12 @@ host/lib/chat/gpu_idle_notice.py the GPU box's idle-stop heads-up (bridge tick):
                             before the box stops itself, once per idle period, only while ra-gpu says healthy
 host/lib/chat/gateway_budget_notice.py  private Telegram notice on the first hosted model budget refusal each day
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) and size nudge: a line edited onto
-                            the last reply, under its New Conversation / New + Summary pair (no notification; silent
+                            the last reply, under its New Conversation / Switch model ▸ pair (no notification; silent
                             card with the pair as fallback)
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), the button handlers, idle_tick
 host/lib/chat/bridge_handoff.py  Bridge mixin: Switch model ▸ handlers (the profile menu and Back on the tapped answer,
                             the profile tap that switches with a handoff pointer: lib/chat/chat_handoff.py)
-host/lib/chat/bridge_buttons.py  host button taps (stay, go, new, new_summary, switch_menu/back/model, retry/decide/
+host/lib/chat/bridge_buttons.py  host button taps (stay, go, new, switch_menu/back/model, retry/decide/
                             release job, PR sync, capabilities): one neutral entry (handle) and one ACTIONS table:
                             barrier, thread, answer, owner-only, delete, and reply (the buttons on every answer:
                             reply_buttons())

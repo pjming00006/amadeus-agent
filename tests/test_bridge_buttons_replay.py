@@ -1,14 +1,16 @@
 """Host button taps on the chat queue: what the chat bridge does with each, from the queue message to every call.
 
 tests/fixtures/bridge_buttons.json holds one case per tap: each button command the Lambda queues (stay, new,
-new_summary, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities), the idle notice's old
+switch_model, go, retry_job, decide_job, release_job, sync_pr, sync_ignore, capabilities), the idle notice's old
 idle_new and idle_summary and the usage-limit card's old fallback (no longer queued, but a body may still wait from
 before a deploy) and one unknown command, from the owner, another allowed user and someone not allowed, with and without a trace id and a
 token, and once each with a scheduled task's "task" or a "file" in the body. For each it lists, in order, what the
 bridge did at main e144ba1, before the routing moved into one table (the idle_new and idle_summary rows changed and
-the new and new_summary rows were added when the answer's stateless buttons replaced the idle notice's token
-buttons; the fallback rows changed when the chat began to switch profile by itself, so an old Continue with tap is an
-empty message like any unknown command): queue deletes, the settings barrier (start_setting) and the lane queue
+the new rows were added when the answer's stateless buttons replaced the idle notice's token buttons; the New +
+Summary rows went and the switch_model rows (a Switch model ▸ profile tap, in the chat's lane) were added when that
+button was removed, since a body it left queued is an empty message like any unknown command; the fallback rows
+changed when the chat began to switch profile by itself, so an old Continue with tap is an empty message like any
+unknown command): queue deletes, the settings barrier (start_setting) and the lane queue
 (queue_lane_turn), control() and answer() calls, threads started (target and arguments), the handlers and dev-job,
 PR sync and trace calls they made, owner activity, and anything queued as a turn. Two entries
 per tap: "dispatch" runs the queue loop (Bridge.dispatch), "direct" the button step alone (Bridge.button), as
@@ -35,7 +37,7 @@ from tracing import tracing
 
 FIXTURE = support.ROOT / "tests/fixtures/bridge_buttons.json"
 OWNER, OTHER, STRANGER = "42", "77", "99"
-COMMANDS = ("stay", "idle_new", "idle_summary", "new", "new_summary", "fallback", "go", "retry_job", "decide_job", "release_job",
+COMMANDS = ("stay", "idle_new", "idle_summary", "new", "switch_model", "fallback", "go", "retry_job", "decide_job", "release_job",
             "sync_pr", "sync_ignore", "capabilities", "unknown_tap")
 USERS = {"owner": OWNER, "other": OTHER, "stranger": STRANGER}
 TRACE = "t_0123456789abcdef"

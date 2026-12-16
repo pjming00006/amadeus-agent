@@ -85,7 +85,7 @@ class Workers:
 
     def queue_lane_turn(self, body, mid, receipt, sent):
         """Run the tap in its place in the chat's turn queue, after any running turn, with no settings deadline:
-        it acts on the conversation current when a worker takes it (New + Summary)."""
+        it acts on the conversation current when a worker takes it (a Switch model ▸ profile tap)."""
         body["trace_id"] = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         with self.cond:
             self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
@@ -192,8 +192,6 @@ class Workers:
     def dispatch_turn(self, body, turn):
         """Dispatch a turn and record the terminal outcome of a queued /here."""
         try:
-            if body.get("command") == "new_summary":
-                return self.run_new_summary(body, turn)
             if body.get("command") == "switch_model":
                 return self.run_switch_model(body, turn)
             turn.channel = self.channel_of(body) or self.notices  # its body's platform's (Bridge.dispatch checked)

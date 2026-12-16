@@ -664,19 +664,21 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual(self.state["1"]["profile_id"], "claude-main")
         self.assertEqual(json.loads(tb.STATE_FILE.read_text())["1"]["profile_id"], "claude-main")
 
-    def test_cross_account_switch_carries_the_pointer_and_the_summary(self):
-        """claude-alt -> claude-main: another login still gets the history and previous_summary."""
+    def test_cross_account_switch_carries_the_pointer(self):
+        """claude-alt -> claude-main: another login still gets the history. A previous_summary saved before New +
+        Summary was removed is ignored."""
         self.transcripts()
         self.set_chain(["claude-alt", "claude-main"])
         tb.new_conversation(self.state, "1", "claude-alt")
         self.say("work question")
         self.state["1"]["previous_summary"] = "work summary"
         old = self.state["1"]["conv_id"]
-        accounts = []
+        accounts, prompts = [], []
         real = self.fake_agent
 
         def fake(agent, session, text, *a, account=None, **k):
             accounts.append(account)
+            prompts.append(text)
             if account == "alt" and text.endswith("follow-up"):
                 return session, "limit", {"resets": "9pm (UTC)", "safe_retry": "quota"}
             return real(agent, session, text, *a, account=account, **k)
@@ -684,13 +686,13 @@ class BridgeFallbackTest(unittest.TestCase):
         with mock.patch.object(tb, "run_agent", side_effect=fake):
             self.say("follow-up")
         self.assertEqual(accounts, ["alt", "main"])
+        for attempt in prompts:  # the original try on claude-alt and the fallback alike
+            self.assertNotIn("work summary", attempt)
         prompt = self.calls[-1][2]
         self.assertIn("> work question\n", prompt)
-        self.assertIn("> work summary\n", prompt)
         self.assertTrue(prompt.endswith("\n\nfollow-up"), prompt)
         chat = self.state["1"]
         self.assertEqual((chat["profile_id"], chat["handoff"]["from"]), ("claude-main", [old]))
-        self.assertNotIn("previous_summary", chat, "moved to the new conversation and used there")
         self.assertIn("/new claude-alt switches back", self.tg.texts()[-2])
 
     def test_fallback_chains_a_pending_switch_model_pointer(self):
@@ -996,10 +998,10 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual((chat["profile_id"], chat["session"]), ("claude-main", "parked-session"))
         self.assertIn("did not confirm a safe retry", self.tg.last()[0])
 
-    def test_chat_top_skips_original_and_carries_history_and_summary_to_every_login(self):
+    def test_chat_top_skips_original_and_carries_history_to_every_login(self):
         """Mode top: the original refuses, then codex-alt, then codex-main answers. Each new conversation gets
-        the history (transcript store) and previous_summary, whatever its login; the original try's per-turn context
-        (the reply quote, the owner's reactions) isn't carried, as after Switch model ▸."""
+        the history (transcript store), whatever its login; the original try's per-turn context (the reply quote, the
+        owner's reactions) isn't carried, as after Switch model ▸. A saved previous_summary is ignored."""
         self.transcripts()
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
         self.replies["personal history"] = "Earlier assistant excerpt"
@@ -1018,17 +1020,17 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertIn("reacted 👍", original)
         self.assertIn("Earlier assistant excerpt", original)
         self.assertIn("Quoted personal reply", original)
+        self.assertNotIn("personal summary", original)
         for handoff in run.call_args_list[1:]:
             prompt = handoff.args[2]
             self.assertTrue(prompt.endswith("\n\nanswer this"), prompt)
             self.assertEqual(prompt.count("> personal history\n"), 1)
             self.assertEqual(prompt.count("> Earlier assistant excerpt\n"), 1)
-            self.assertEqual(prompt.count("> personal summary\n"), 1)
+            self.assertNotIn("personal summary", prompt)
             for context in ("reacted 👍", "Quoted personal reply"):
                 self.assertNotIn(context, prompt)
         chat = self.state["1"]
         self.assertTrue(chat["history"][0]["text"].endswith("answer this"))
-        self.assertNotIn("previous_summary", chat)
         switched = self.tg.texts()[-2]
         self.assertTrue(switched.startswith("🔀 Switched profile\nProfile: codex-main\nReason: "))
         self.assertIn("/new claude-main switches back", switched)

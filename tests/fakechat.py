@@ -10,7 +10,7 @@ Wake-bot Lambda side (World.install() puts the adapters in the ports' tables):
 - Cards: cards.ADAPTERS["fakechat"]: shows every cards.Card in the chat with fake message ids and answers with
   cards.Sent; tap answers (toast, ack, finish, clear) are shown too; bridge_body is a tap's chat-queue body.
 - World.tap(message, label, actor): a tap on a shown card's action, or on a host answer's button (a neutral
-  owner_notice.CommandButton: New Conversation / New + Summary) -> the cards.Tap the platform's event would parse to.
+  owner_notice.CommandButton: New Conversation / Switch model ▸) -> the cards.Tap the platform's event would parse to.
 
 Host side:
 - Channel: a turn_channel.TurnChannel (owner_notice.NoticeChannel included) showing texts, answers, cards and their
@@ -136,7 +136,7 @@ class World:
         """A host button (owner_notice.CommandButton) as the cards.Action its tap carries to the Lambda."""
         import cards
 
-        if button.command not in ("new", "new_summary", "switch_menu", "switch_back", "switch_model"):
+        if button.command not in ("new", "switch_menu", "switch_back", "switch_model"):
             self.not_done(f"a tap on the host's {button.command!r} button")
         kind, action, *token = bridge_taps.reply_data(button.command, button.token).split(":", 2)
         return cards.Action(button.label, kind, action, "", *token)

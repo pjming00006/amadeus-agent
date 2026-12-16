@@ -4,7 +4,7 @@ Goal: one chat conversation that never needs a reset. Within one model, the CLI'
 going. Across models, the lazy handoff carries the history (Switch model, chat fallback).
 
 Every profile can use any model, so nothing assumes a model per provider. Each value below is per profile, from
-the model the CLI actually used. New + Summary, scheduled tasks, follow-ups, mail, decision and failure turns,
+the model the CLI actually used. Scheduled tasks, follow-ups, mail, decision and failure turns,
 dev jobs and reviewers keep their previous CLI settings. The gateway providers keep 2/3 of the configured
 window for those turns.
 

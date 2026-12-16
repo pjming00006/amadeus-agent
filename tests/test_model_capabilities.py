@@ -323,9 +323,9 @@ class TelegramTest(BridgeBase):
         self.assert_read(self.tap(self.agent_card()), "deepseek-pro")
         self.assertIn("Profile: deepseek-pro", self.tg.texts()[-1])
 
-    def test_saved_gateway_work_falls_back_to_claude_work_with_its_summary(self):
-        """The fallback carries the conversation's turns from the transcript store (none here) and its
-        previous_summary, never the chat-state history (tests/test_chat_fallback.py has the carried turns)."""
+    def test_saved_gateway_work_falls_back_to_claude_work(self):
+        """The fallback carries the conversation's turns from the transcript store (none here), never the chat-state
+        history (tests/test_chat_fallback.py has the carried turns) or a saved previous_summary."""
         self.state["42"] = {
             "agent": "deepseek", "account": "alt", "session": "saved-session",
             "history": [{"role": "user", "text": "Earlier Work message"}],
@@ -349,10 +349,12 @@ class TelegramTest(BridgeBase):
         ready.assert_called_with("claude", "alt", tb.job_routes.RA_ROOT)
         self.assertEqual([call.args[:3] for call in launch.call_args_list],
                          [("deepseek", "alt", "saved-session"), ("claude", "alt", None)])
-        prompt = collect.call_args.args[1]
-        for text in ("Work conversation summary", "Unanswered Work message"):
-            self.assertIn(text, prompt)
-        self.assertNotIn("Earlier Work message", prompt)
+        prompts = [call.args[1] for call in collect.call_args_list]  # the gateway try, then claude-alt
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Unanswered Work message", prompts[-1])
+        for prompt in prompts:
+            self.assertNotIn("Work conversation summary", prompt)
+        self.assertNotIn("Earlier Work message", prompts[-1])
         self.assertEqual(self.state["42"]["profile_id"], "claude-alt")
 
     def test_unknown_alias_and_disallowed_or_mislabeled_taps(self):

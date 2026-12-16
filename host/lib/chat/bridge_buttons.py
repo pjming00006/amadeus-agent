@@ -18,19 +18,19 @@ ACTIONS is the one table. Per action:
              to the chat under `name`) or None (fn itself)
   barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, new: they change
              the chat's conversation), "lane" queues it in the chat's turn lane
-             through bridge.queue_lane_turn with no settings deadline (new_summary: it waits for any running turn,
+             through bridge.queue_lane_turn with no settings deadline (switch_model: it waits for any running turn,
              then acts on the conversation current then), None runs it now
   thread     run on its own short-lived thread (GitHub calls, dev-job commands)
   owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
   delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
              restart before it ran sees the tap again)
   reply      the BUTTON name of its label when the button goes on every agent answer (reply_buttons(): new,
-             new_summary, switch_menu). Such a button carries no state: a tap acts on the chat as it is when the
+             switch_menu). Such a button carries no state: a tap acts on the chat as it is when the
              bridge handles it. Adding one: an entry here with reply set, its callback data in the chat adapter
              (telegram_notices.CALLBACK_DATA) and its verb in the Lambda (bridge_taps.REPLY_VERBS).
 Switch model ▸ (lib/chat/chat_handoff.py): switch_menu and switch_back redraw the tapped answer's buttons (the menu of
 profiles, or the reply buttons again); switch_model (a profile's button, its ID as the token) runs in the chat's turn
-lane like new_summary (bridge_handoff.run_switch_model, which checks the owner).
+lane (bridge_handoff.run_switch_model, which checks the owner).
 A command not in the table is refused as out of date in tap(), changing nothing (STALE; handle() leaves it to the
 loop). So are the idle notice's old idle_new / idle_summary taps, which may still be queued from before a deploy.
 
@@ -85,7 +85,7 @@ def new(bridge, t):
 
 
 def lane_turn(bridge, t):
-    """New + Summary and a Switch model ▸ profile tap: a turn in the chat's lane (bridge_workers.dispatch_turn)."""
+    """A Switch model ▸ profile tap: a turn in the chat's lane (bridge_workers.dispatch_turn)."""
     return bridge.queue_lane_turn, t.body, t.mid, None, t.sent  # tap() already deleted the queue message
 
 
@@ -112,9 +112,8 @@ ACTIONS = {
     "idle_new": STALE,
     "idle_summary": STALE,
     "new": Action(new, barrier=SETTING, reply="new_conversation"),
-    "new_summary": Action(lane_turn, barrier=LANE, reply="new_summary"),  # Controls.run_new_summary
     # Switch model ▸ (lib/chat/chat_handoff.py): the menu and Back redraw the tapped answer's buttons; a profile's
-    # button hands the conversation over in the chat's lane, like New + Summary (bridge_handoff.run_switch_model).
+    # button hands the conversation over in the chat's lane (bridge_handoff.run_switch_model).
     chat_handoff.MENU: Action(lambda b, t: (b.show_switch_menu, t.body), thread=True, reply="switch_model"),
     chat_handoff.BACK: Action(lambda b, t: (b.hide_switch_menu, t.body), thread=True),
     chat_handoff.SWITCH: Action(lane_turn, barrier=LANE),

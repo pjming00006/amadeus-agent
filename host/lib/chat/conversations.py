@@ -46,7 +46,7 @@ from chat import chat_selection
 from chat.notice_format import BUTTON, notice
 
 CONV_KEYS = ("profile_id", "conv_id", "session", "title", "created", "last_active", "last_reply",
-             "history", "stalled", "ctx", "context_nudge", "previous_summary", "gateway_work", "handoff")
+             "history", "stalled", "ctx", "context_nudge", "gateway_work", "handoff")
 TITLE_CHARS = 40
 MSG_DAYS = 30
 MSG_MAX = 400
@@ -403,7 +403,7 @@ def record(chat, default_agent, first_text, ctx=None, t=None):
 def reply_sent(chat, conv_id, parts, buttons=False):
     """A chat reply of conv_id went out (parts: Telegram.send(sent=...)): keep its last part for the idle notice,
     if conv_id is still current. Only after record() set its last_reply. buttons: its last part carries the answer's
-    New Conversation / New + Summary pair (not an error reply): only then may the idle edit send the pair again.
+    New Conversation / Switch model ▸ pair (not an error reply): only then may the idle edit send the pair again.
     The flag is stored only when true; a reply without the pair keeps the saved shape it had before it existed."""
     if parts and conv_id and chat.get("conv_id") == conv_id and chat.get("last_reply"):
         last = parts[-1]

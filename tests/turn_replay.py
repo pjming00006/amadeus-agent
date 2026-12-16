@@ -8,7 +8,7 @@ script from the code at cefb683, before turns went through a channel object. To 
     .venv/bin/python BASE/tests/turn_replay.py > tests/fixtures/chat_turns.json
 
 Changes that alter what a turn sends re-record only their rows from the code that made them, and say which in
-tests/test_turn_channel.py (the stateless New Conversation / New + Summary pair is one).
+tests/test_turn_channel.py (the stateless reply buttons are one).
 
 A case holds "requests" (each Bot API call or file download, in order, with all its parameters), "runs" (what the
 agent was asked) and "state" (the saved chat state). Random ids become $id1, $id2, ... by first appearance and

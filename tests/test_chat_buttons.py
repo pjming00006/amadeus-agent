@@ -32,7 +32,7 @@ def button_ok(message, data, verb, arg):
 
 
 def reply_ok(message, data):
-    """bridge_taps.handle_reply_callback queues the tap (the answer's New Conversation / New + Summary pair)."""
+    """bridge_taps.handle_reply_callback queues the tap (the answer's New Conversation / Switch model ▸ pair)."""
     import bridge_taps
     import telegram_cards
     queued = []
@@ -92,11 +92,10 @@ class RealCardsTest(unittest.TestCase):
         self.ok(text, [buttons])
 
     def reply_pair_ok(self, text):
-        """The three reply buttons pass on this message; each under another's label (a look-alike) doesn't."""
+        """The two reply buttons pass on this message; each under the other's label (a look-alike) doesn't."""
         from chat import bridge_buttons
         row = rendered(bridge_buttons.reply_buttons())
-        self.assertEqual(row, [("New Conversation", "chat:new"), ("New + Summary", "chat:newsum"),
-                               ("Switch model ▸", "chat:model")])
+        self.assertEqual(row, [("New Conversation", "chat:new"), ("Switch model ▸", "chat:model")])
         for label, data in row:
             with self.subTest(data=data):
                 self.assertTrue(reply_ok(msg(text, [row]), data), (text, label))
@@ -112,10 +111,9 @@ class RealCardsTest(unittest.TestCase):
         import bridge_taps
         from chat import bridge_buttons
         self.assertEqual([(b.command, b.label, b.token) for b in bridge_buttons.reply_buttons()],
-                         [("new", "New Conversation", ""), ("new_summary", "New + Summary", ""),
-                          ("switch_menu", "Switch model ▸", "")])
-        self.assertEqual([bridge_taps.reply_data(c) for c in ("new", "new_summary", "switch_menu", "switch_back")],
-                         ["chat:new", "chat:newsum", "chat:model", "chat:back"])
+                         [("new", "New Conversation", ""), ("switch_menu", "Switch model ▸", "")])
+        self.assertEqual([bridge_taps.reply_data(c) for c in ("new", "switch_menu", "switch_back")],
+                         ["chat:new", "chat:model", "chat:back"])
         self.assertEqual(bridge_taps.reply_data("switch_model", "codex"), "chat:sw:codex")
         from chat import telegram_notices
         from chat.owner_notice import CommandButton

@@ -96,7 +96,6 @@ from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_s
                             provider_result, run_with_typing)
 from chat.chat_turn import dispatch as dispatch_chat
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, remember  # noqa: F401
-from chat.chat_history import with_summary
 from chat import chat_handoff
 from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
 import host_config  # same directory
@@ -314,11 +313,6 @@ def labeled(profile, reply):
 UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 
 
-def chat_account(chat):
-    """The account of the current session, including saved gateway Work sessions."""
-    return chat_selection.resume_account(chat or {}, default_agent())
-
-
 def new_chat(agent=None, account=accounts.DEFAULT):
     return {"profile_id": chat_selection.legacy_id(agent or default_agent(), account), "session": None}
 
@@ -438,7 +432,6 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
         profile_id = chat_selection.profile_id(chat, default_agent())
         context = chat_idle.context_line(chat.get("ctx"))
-        summary = chat.get("previous_summary")
         handoff = chat_handoff.pending(chat)  # Switch model ▸: the history goes with this message
     user_text = (message if msg.get("command") == "stay" else msg.get("text")) or ""
     paths = tuple(path for path, _ in saved_files) or saved_paths or images
@@ -520,7 +513,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     def attempt(sel, step):
         step.started()
         reply = run_with_typing(run_agent, channel, agent, session,
-                                context + with_history(with_summary(prompt, summary)),
+                                context + with_history(prompt),
                                 msg, turn, images, account, trace, model, **options)
         return attempt_of(turn, reply, trace)
 
@@ -564,10 +557,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 chat["stalled"]["caption"] = user_text
         else:
             chat.pop("stalled", None)  # answered
-            if trace.get("outcome") != "error":
-                chat.pop("previous_summary", None)
-                if carried and chat_handoff.pending(chat):
-                    chat["handoff"] = chat_handoff.done(chat["handoff"])
+            if trace.get("outcome") != "error" and carried and chat_handoff.pending(chat):
+                chat["handoff"] = chat_handoff.done(chat["handoff"])
             remember(chat, "user", brief)
             remember(chat, "assistant", reply, profile_id)
         conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
@@ -600,7 +591,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
 
 
 def answer_buttons(channel, failed):
-    """The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py) for a chat turn's answer. None
+    """The stateless New Conversation / Switch model ▸ pair (lib/chat/bridge_buttons.py) for a chat turn's answer. None
     on an error reply, and on another platform's channel than the main one: host button taps are the main channel's
     only (chat_bridge.turn_only), so a tap there would be refused."""
     if failed or channel_platform(channel) != channel_platform(NOTICES or channel):
@@ -648,17 +639,15 @@ def older_than_new(state, key, turn):
     return False
 
 
-def new_conversation(state, key, profile_id, sent=0, *, previous_summary="", carry=None):
+def new_conversation(state, key, profile_id, sent=0, *, carry=None):
     """Save a fresh conversation before publishing it to the workers. Caller holds the state lock."""
-    chat = fresh_conversation(state.get(key, {}), profile_id, sent, previous_summary=previous_summary, carry=carry)
+    chat = fresh_conversation(state.get(key, {}), profile_id, sent, carry=carry)
     save_chat(state, key, chat)
 
 
-def fresh_conversation(previous, profile_id, sent, *, previous_summary="", carry=None):
+def fresh_conversation(previous, profile_id, sent, *, carry=None):
     chat = deepcopy(previous)
     conversations.start_new(chat, profile_id)
-    if previous_summary:
-        chat["previous_summary"] = previous_summary
     if sent:
         chat["new_at"] = sent
     if carry:

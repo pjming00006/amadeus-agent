@@ -16,7 +16,7 @@ import named_profiles
 import route_dispatch
 from chat import owner_notice
 from chat import chat_handoff, chat_idle, chat_selection, conversations, transcript_record
-from chat.chat_history import remember, with_summary
+from chat.chat_history import remember
 from chat.chat_reply import limit_note, parse_reply, profile_error
 from chat.text_turn import InboundText
 from chat.notice_format import notice
@@ -287,10 +287,10 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
                  inbound: InboundText | None = None):
     """Advance a stalled chat turn to id_, its plan's next eligible profile (route target), at once: no button. A new
     conversation on that profile gets a pending handoff pointer to the stalled one (chat_handoff.pointer, chaining
-    its own "from", on the same login or another one) and its previous_summary; its first turn runs the owner's
-    stalled message (with its attachments) with that history from the transcript store before it
-    (chat_handoff.at_turn), as after Switch model ▸. A profile that fails preflight or also refuses safely walks on
-    (continue_route); the end of the walk leaves one notice and the message stalled. why: the Reason line."""
+    its own "from", on the same login or another one); its first turn runs the owner's stalled message (with its
+    attachments) with that history from the transcript store before it (chat_handoff.at_turn), as after Switch
+    model ▸. A profile that fails preflight or also refuses safely walks on (continue_route); the end of the walk
+    leaves one notice and the message stalled. why: the Reason line."""
     chat_id = msg["chat_id"]
 
     def record(outcome, reason=None):
@@ -355,15 +355,13 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
             record("refused", "superseded")
             return "refused", "superseded"
         # The history goes through the transcript store (the pointer), never twice: not the chat-state history.
-        summary = current.get("previous_summary")
         last = stalled.get("message", stalled.get("text"))  # the owner's own message, not the stalled prompt
         brief = stalled.get("brief") or last
         t = conversations.now()
         handoff = chat_handoff.pointer(current, old_label, t)
         fresh = deepcopy(current)
         fresh.pop("stalled", None)
-        conversations.start_new(fresh, id_, t, title=current.get("title"), history=[], handoff=handoff,
-                                **({"previous_summary": summary} if summary else {}))
+        conversations.start_new(fresh, id_, t, title=current.get("title"), history=[], handoff=handoff)
         tb.save_chat(state, key, fresh)
         turn.committed = False
     turn.conv_id = fresh["conv_id"]
@@ -380,7 +378,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": attachment_count}
     with_history, history_note, carried = chat_handoff.at_turn(key, handoff)
-    prompt = with_history(with_summary(last or "", summary))
+    prompt = with_history(last or "")
 
     def attempt(sel, step):
         step.started()
@@ -416,10 +414,8 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
         if limit is not None:  # the same stalled message: the next hop runs it again (continue_route)
             chat["stalled"] = dict(stalled, resets=limit.get("resets"), route=route)
         else:
-            if trace.get("outcome") != "error":
-                chat.pop("previous_summary", None)
-                if carried and chat_handoff.pending(chat):
-                    chat["handoff"] = chat_handoff.done(chat["handoff"])
+            if trace.get("outcome") != "error" and carried and chat_handoff.pending(chat):
+                chat["handoff"] = chat_handoff.done(chat["handoff"])
             if last:
                 remember(chat, "user", brief)
             remember(chat, "assistant", reply, id_)
