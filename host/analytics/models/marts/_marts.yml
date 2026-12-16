@@ -37,6 +37,16 @@ models:
       - name: searches
         data_tests: [not_null]
 
+  - name: mart_memory_files
+    description: >-
+      One row per shared agent-memory file name in tool events - reads, writes, sessions, first and last local
+      day; "*" is the whole folder, "other" a subfolder or odd name.
+    columns:
+      - name: file
+        data_tests: [not_null, unique]
+      - name: reads
+        data_tests: [not_null]
+
   - name: fct_usage
     description: Additive usage records with one row per non-local CLI invocation or gateway call linked to a local trace.
 

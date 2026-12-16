@@ -73,7 +73,8 @@ warning to stderr (the tool's exit code is unchanged).
 contents, file names (from forwarded mail or anywhere else) or full addresses. Allowed: counts, sizes, file
 extensions, recipient domains, external vs allowlisted counts, attachment count/bytes, body length, sendas
 bot/me, draft/request ids, Gmail message ids, Drive path depth, provider/model/session ids, token counts and
-cost. The root tools' own logs in `/srv/agent/secrets` (`email.log`, `mail.log`, `drive.log`) keep the details,
+cost. One exception (owner decision 2026-12-16): tool events name the shared agent-memory files a call
+touched (basenames only, see `memory_files` below), so memory use can be analysed from traces. The root tools' own logs in `/srv/agent/secrets` (`email.log`, `mail.log`, `drive.log`) keep the details,
 root-only, as before.
 
 **Turn event** (`type: "turn"`), one per `provider_chat` call:
@@ -260,7 +261,7 @@ runner, PR sync/validate, the pre-push guard):
 | `duration_ms` | Claude: its own `duration_ms` if the hook input has one, else PostToolUse minus PreToolUse; Codex: `item.started` to `item.completed` (null if there was no start item); null for `denied` and `unfinished` |
 | `outcome`, `reason` | `ok` \| `error` (Claude: PostToolUseFailure or an interrupted Bash; Codex: failed status, non-zero exit code or an MCP error; reason `interrupted` or null) \| `denied` (never ran; reason `classifier`: auto mode's classifier (Claude's PermissionDenied hook), `permission`: a permission prompt nobody approved (Claude) or Codex's approval policy declined it, `blocked`: no result and no prompt, so a deny rule or another hook stopped it (Claude, decided at Stop)) \| `unfinished` (reason `unfinished`: started, no result ever came: session ended or killed mid-call, Codex stream ended before `item.completed`). Reasons are fixed codes; the classifier's or user's text is never stored. Events before this change may have Codex's old reason `declined` with `error` |
 | `input_chars`, `response_chars` | size of the tool input (JSON) and of the response / error / command output in characters; never the text |
-| `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call |
+| `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call; `memory_files`, `memory_op` when the call touched the shared agent memory (below) |
 
 Program names, never arguments: `sudo ra-email --to …` is `ra-email`, `X=1 timeout 5 git push` is `git`,
 Codex's `bash -lc '…'` wrapper is unwrapped. `tracing.shell_programs` is a small quote-aware scanner, not a
@@ -277,6 +278,22 @@ and the name check below backs that up:
 Known limits: commands inside `$(…)`/backticks aren't listed; a real program name used where the scanner
 expects a command (e.g. a `case` pattern that happens to be `ls`) would be recorded as that program, never as
 any other word. Grep/Glob patterns, WebFetch URLs and search queries are content and are not stored.
+
+**Memory files** (`lib/tracing/memory_files.py`): a call that names a file directly in the shared agent-memory
+folder (`agent_memory.memory_dir()`, `~/agent-memory`, and the folder behind it if that is a symlink) adds
+`memory_files` (sorted unique basenames, at most 20) and `memory_op` (`read` \| `write`) to `meta`; other
+calls get neither key. Only names matching `[A-Za-z0-9._-]+\.md` are kept: the folder itself, a glob in it or
+Grep/Glob/LS over it is `"*"`, a subfolder or any other name is `"other"`; never other paths, content or
+command text. Covered: Claude's Read, NotebookRead, Grep, Glob, LS (read) and Write, Edit, MultiEdit,
+NotebookEdit (write); shell calls of both providers (Claude Bash, Codex `command_execution`) whose arguments
+or redirection targets resolve into the folder as an absolute path, `~/…`, `$HOME/…` or `${HOME}/…` (also
+after `--opt=`), and Codex `file_change` paths (write). A shell call is `write` if a known writer touches the
+file (a redirection into the folder, `sed -i`, `perl -i`, `tee`, `mv`, `rm`, `touch`, `truncate`, the last
+argument of `cp`/`install`/`rsync`/`ln`), else `read`; `cd`, `echo` and `printf` arguments don't count.
+Missed (accepted, followup): relative paths after `cd`, variables other than `HOME`, scripts that open the files
+themselves, text the scanner can't parse. The warehouse has them as `stg_tool_calls.memory_files` /
+`memory_op` (per-day counts: `unnest(memory_files)` by `event_date`) and `marts.mart_memory_files` (per file:
+reads, writes, sessions, first and last day).
 
 - **Claude:** `providers/claude/tool_hook.py` (markers: `lib/tracing/tool_markers.py`), a hook on PreToolUse, PostToolUse, PostToolUseFailure,
   PermissionRequest, PermissionDenied, Stop, SubagentStop and SessionEnd (matcher `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
@@ -373,6 +390,7 @@ flowchart LR
   u --> m
   u --> j["mart_dev_job_usage"]
   sa --> rc["mart_recall_daily"]
+  sc --> mf["mart_memory_files"]
   f --> m
   m --> r["agentctl traces report<br/>(Telegram text)"]
 ```
@@ -412,6 +430,8 @@ flowchart LR
 - **`marts.mart_recall_daily`** has one row per local day with `recall` use: searches, shows, zero-hit
   searches, the four age buckets summed over successful searches, the largest `oldest_hit_days`, summed
   `result_chars` and failed runs. It is for judging later whether 90 days of transcripts is enough.
+- **`marts.mart_memory_files`** has one row per shared agent-memory file name in tool events (`*` the whole
+  folder, `other` a subfolder or odd name): reads, writes, distinct CLI sessions, first and last local day.
 - **`marts.mart_daily_agent_metrics`** groups requests, turns, CLI cost, observed token sums, p50/p95
   turn latency (all and Telegram), error, usage-limit and fallback rates (per turn), tool calls and
   failure rate (Remote Control's included), action counts by type (map), refused/failed actions, and the share
