@@ -6,8 +6,8 @@ import math
 import host_config
 from gateway import model_gateway
 from model_capabilities import (
-    BRIDGE_DEADLINE, BRIDGE_TIMEOUT_POLICY, Domain, Effort, GatewaySetup, Reading, RunSettings, Setting, Tool,
-    known, native,
+    BRIDGE_DEADLINE, BRIDGE_TIMEOUT_POLICY, COMPACT_SETTING, Domain, Effort, GatewaySetup, Reading, RunSettings,
+    Setting, Tool, adapter, known, native,
 )
 from chat.chat_turn import RUN_TIMEOUT
 
@@ -49,6 +49,15 @@ def timeout(provider, cfg):
                    known(900, LOCAL), override, effective, BRIDGE_TIMEOUT_POLICY)
 
 
+def client_window(client, alias):
+    """The alias's window from the gateway client file (context_windows), or None."""
+    aliases = member(client, "aliases")
+    if not (isinstance(aliases, dict) and alias is not None and alias in aliases):
+        return None
+    window = member(member(client, "context_windows"), alias)
+    return math.floor(window) if type(window) in (int, float) and 1024 <= window <= (2**63 - 1) // 2 else None
+
+
 def gateway_setup(client, alias) -> Reading[GatewaySetup]:
     if alias is None:
         return Reading("unknown", "No allowlisted gateway alias")
@@ -77,8 +86,7 @@ class Gateway:
         aliases = member(client, "aliases")
         has_alias = isinstance(aliases, dict) and alias is not None and alias in aliases
         setup = gateway_setup(client, alias)
-        window = member(member(client, "context_windows"), alias) if has_alias else None
-        window = math.floor(window) if type(window) in (int, float) and 1024 <= window <= (2**63 - 1) // 2 else None
+        window = client_window(client, alias)
         default = model.get("context_window")
         text_only = member(client, "text_only")
         if has_alias and isinstance(text_only, list):
@@ -112,6 +120,24 @@ class Gateway:
             compaction_threshold_percent=native(Domain("unsupported", LOCAL)),
             turn_timeout_seconds=deadline,
         ), known(tools, tools_source), setup
+
+    def launch_window(self, destination):
+        """Codex doesn't know a gateway model's window: the client file's, passed per run."""
+        return client_window(model_gateway.client(), destination.alias)
+
+    def chat_launch(self, destination, compact_at, window, *, configured_window=None):
+        """Set a client-configured window and use the shared Codex compaction flag."""
+        items = ["-c", f"model_context_window={configured_window}"] if configured_window else []
+        return items + adapter("codex").chat_launch(destination, compact_at, window)
+
+    def chat_settings(self, report, compact_at, window):
+        settings = report.settings
+        if report.destination.account is not None or (report.gateway_setup and
+                                                      report.gateway_setup.value != "configured"):
+            return settings
+        point = known(compact_at, COMPACT_SETTING)
+        return replace(settings, compaction_threshold_tokens=replace(
+            settings.compaction_threshold_tokens, runtime_override=point, effective=point))
 
 
 ADAPTER = Gateway({"local-qwen": "local-qwen", "luna": "local-luna",

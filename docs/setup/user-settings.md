@@ -18,6 +18,9 @@ asks for your approval. Proposals use the shared approval key. If the install ha
 - Send `/settings set tasks_max 30` to edit a quota. Use the key shown under its value.
 - The agent can run `sudo ra-settings propose tasks_max 30`. Apply the signed card to make the change.
 
+`chat_compact_at_tokens` (default 200,000) sets the requested compaction point, capped at 2/3 of the model's
+window when known. It applies from the next chat turn. See [Chat compaction](../architecture/chat-compaction.md).
+
 A tighter limit is refused when existing commitments exceed it. For example, four live schedules
 prevent lowering the task quota to three. Apply checks again in case more work was accepted after
 the card was posted. Recent usage remains in its original window. Running dev jobs and GPU boots

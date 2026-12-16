@@ -1374,7 +1374,8 @@ class WiringTest(unittest.TestCase):
         ro = claude.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("else", 1)[0]
         self.assertIn("--strict-mcp-config", ro)
         codex = (HOST / "providers/codex/provider.sh").read_text()
-        ro = codex.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("else", 1)[0]
+        chat = codex.split("\ncodex_chat() {", 1)[1]
+        ro = chat.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("\n  else", 1)[0]
         self.assertIn('mcp_servers.$mcp.enabled=false', ro)
 
     def test_codex_mcp_names_lists_every_server(self):

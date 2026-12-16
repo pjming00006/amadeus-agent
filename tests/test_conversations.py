@@ -1670,8 +1670,8 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "0"}}), 0)
         self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "45"}}), 45)
         self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "x"}}), 30)
-        for value, expected in (("", 120_000), ("invalid", 120_000), ("0", 0), ("160000", 160_000)):
-            self.assertEqual(chat_idle.nudge_tokens({"settings": {"chat_context_nudge_tokens": value}}), expected)
+        # The size nudge follows the conversation's compaction point (tests/test_chat_compaction.py NudgeTest).
+        self.assertEqual(chat_idle.nudge_tokens({"compact_at": 200_000}), 250_000)
 
 
 class TelegramSendIdsTest(unittest.TestCase):

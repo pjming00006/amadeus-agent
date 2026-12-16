@@ -39,6 +39,7 @@ unrelated changes don't edit the same file.
   - [DeepSeek provider (`deepseek`: Codex on the model gateway, DeepSeek's API)](architecture/deepseek-provider.md#deepseek-provider-deepseek-codex-on-the-model-gateway-deepseeks-api)
   - [Model capabilities and settings](architecture/model-capabilities.md#model-capabilities-and-settings)
   - [Context budget](architecture/context-budget.md#context-budget)
+  - [Chat compaction](architecture/chat-compaction.md#chat-compaction)
   - [Host instructions (core + on-demand tool files)](architecture/host-instructions.md#host-instructions-core--on-demand-tool-files)
   - [User settings](architecture/user-settings.md)
   - [Job routing](architecture/routing.md#job-routing)

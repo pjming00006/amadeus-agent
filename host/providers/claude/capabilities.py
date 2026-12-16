@@ -1,9 +1,20 @@
 """Claude Code capabilities. Upstream documentation is independent of the installed CLI."""
 
-from model_capabilities import Domain, Reading, RunSettings, bridge_timeout, known, native
+from dataclasses import replace
+import math
+
+from model_capabilities import COMPACT_SETTING, Domain, Reading, RunSettings, bridge_timeout, known, native
 
 ENV = "https://code.claude.com/docs/en/env-vars"
 MODELS = "https://code.claude.com/docs/en/model-config"
+# Auto-compaction at a percent of the window, honoured in -p --resume mode (verified with Claude Code 2.x).
+# The CLI can compact later: 3% of a 1M window was observed at 54,000 to 67,000 tokens. See chat-compaction.md.
+AUTOCOMPACT = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
+
+
+def autocompact_percent(compact_at, window):
+    """The requested compaction point as a percent of the window, rounded up and clamped to 1-95."""
+    return max(1, min(95, math.ceil(compact_at * 100 / window)))
 
 
 class Claude:
@@ -21,6 +32,21 @@ class Claude:
             known(("shell", "read_files", "image_input", "document_input"), "providers/claude/provider.sh"),
             None,
         )
+
+    def launch_window(self, destination):
+        return None  # the CLI reports it: result modelUsage.<model>.contextWindow (provider.sh claude_parse)
+
+    def chat_launch(self, destination, compact_at, window, *, configured_window=None):
+        """No window observed yet: the CLI's own default."""
+        return [f"{AUTOCOMPACT}={autocompact_percent(compact_at, window)}"] if window else []
+
+    def chat_settings(self, report, compact_at, window):
+        settings = report.settings
+        if not window:
+            return settings
+        percent = known(autocompact_percent(compact_at, window), COMPACT_SETTING)
+        return replace(settings, compaction_threshold_percent=replace(
+            settings.compaction_threshold_percent, runtime_override=percent, effective=percent))
 
 
 ADAPTER = Claude()

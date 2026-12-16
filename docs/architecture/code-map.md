@@ -56,8 +56,11 @@ host/lib/route_dispatch.py  the one fallback dispatcher: plan() / saved() build 
                             walks it and advances only on a replay-safe refusal (tests/test_route_dispatch.py)
 host/rootlib/ra_common/destinations.py   built-in destination registry and ID validation, bundled with the wake bot
 host/bin/agent-capabilities read-only JSON reports by built-in destination ID, also shown under /agent
-host/lib/model_capabilities.py shared typed settings vocabulary and read-only provider adapters
-host/providers/<name>/capabilities.py capability facts and observed launch settings
+host/lib/model_capabilities.py shared typed settings vocabulary and read-only provider adapters; observed context
+                            windows per profile and the chat compaction point
+host/providers/<name>/capabilities.py capability facts and observed launch settings; chat_launch maps the chat
+                            compaction point to the CLI (docs/architecture/chat-compaction.md)
+host/providers/codex/rollout.py  the context window and last call size from a Codex session's rollout file
 host/lib/chat/capability_card.py Telegram capability card backed by the same reports
 host/lib/named_profiles.py  root-approved profile catalog for routing, capability reports and launch defaults;
                             ra_common/agent_profiles.py owns the on-disk format and retired IDs
