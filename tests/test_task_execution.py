@@ -1,6 +1,5 @@
 """Task preference resolution, launch translation, fallback and attempt analytics."""
 
-from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import os
@@ -8,24 +7,28 @@ import pathlib
 import subprocess
 import tempfile
 import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
-import unittest
 from unittest import mock
 
-import support
 import accounts
 import execution_settings as settings
 import host_config
 import job_routes
 import named_profiles
+import support
 import task_alerts
+import task_preferences
 from ra_common import agent_profiles, destinations
+
 support.stub_boto3()
-from chat import turn_core as bridge  # noqa: E402
-from gateway import model_gateway  # noqa: E402
-from test_trace_analytics import HAVE_DBT, query, run_cli  # noqa: E402
-from tracing import tracing  # noqa: E402
+from chat import task_execution
+from chat import turn_core as bridge
+from gateway import model_gateway
+from test_trace_analytics import HAVE_DBT, query, run_cli
+from tracing import tracing
 
 
 class ExecutionSettingsTest(unittest.TestCase):
@@ -167,6 +170,27 @@ class ExecutionSettingsTest(unittest.TestCase):
         required = {"requires": ["reasoning_effort_control"]}
         self.assertEqual(settings.resolve({}, required, settings.Policy(1800)).missing, tuple(required["requires"]))
 
+    def test_effort_validation_and_resolution_follow_destination_choices(self):
+        for effort in ("xhigh", "max", "ultra"):
+            with self.subTest(validation_effort=effort):
+                self.assertEqual(task_preferences.validate({"reasoning_effort": effort}),
+                                 {"reasoning_effort": effort})
+        cases = (("codex-alt", "xhigh", "xhigh", None),
+                 ("codex-alt", "max", "max", None),
+                 ("codex-alt", "ultra", "ultra", None),
+                 ("claude-alt", "max", "max", None),
+                 ("claude-alt", "ultra", None, "control_unverified"),
+                 ("deepseek-pro", "high", None, "control_unverified"))
+        with mock.patch.object(task_execution.host_config, "load", return_value={}):
+            for destination_id, effort, expected, reason in cases:
+                with self.subTest(destination=destination_id, effort=effort):
+                    destination = destinations.BUILTINS[destinations.Ref(destination_id)]
+                    resolved, config = task_execution.prepare(
+                        destination, {}, 1800, {"reasoning_effort": effort})
+                    self.assertEqual(resolved.effective["launch_reasoning_effort"], expected)
+                    self.assertEqual(resolved.reasons.get("reasoning_effort"), reason)
+                    self.assertEqual(config["effective"]["launch_reasoning_effort"], expected)
+
     def test_fingerprint_measures_allowlisted_effective_configuration(self):
         policy = settings.Policy(1800, effort_control=True)
         base = settings.resolve({}, {"reasoning_effort": "high"}, policy).effective
@@ -190,22 +214,43 @@ class ExecutionSettingsTest(unittest.TestCase):
                               'printf "{}\\n"\n')
             script.chmod(0o755)
             trace = bin_dir / "arguments"
-            env = dict(PATH=f"{bin_dir}:/usr/bin:/bin", HOME=directory, RA_WORKDIR=directory,
-                       RA_REASONING_EFFORT="high", RA_TASK_KIND="task", RA_MODEL="test-alias", OUT=str(trace))
-            for provider, call, cli_arg in (
-                ("claude", "provider_chat", "--effort\nhigh"),
-                ("codex", 'codex_chat() { printf "%s\\n" "$@" > "$OUT"; '
-                 'printf "env=%s\\n" "${RA_REASONING_EFFORT-unset}" >> "$OUT"; }; provider_chat',
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": directory, "RA_WORKDIR": directory,
+                   "RA_TASK_KIND": "task", "RA_MODEL": "test-alias", "OUT": str(trace)}
+            for provider, effort, call, cli_arg in (
+                ("claude", "high", "provider_chat", "--effort\nhigh"),
+                ("claude", "xhigh", "provider_chat", "--effort\nxhigh"),
+                ("codex", "high", ('codex_chat() { printf "%s\\n" "$@" > "$OUT"; '
+                                    'printf "env=%s\\n" "${RA_REASONING_EFFORT-unset}" >> "$OUT"; }; provider_chat'),
                  '-c\nmodel_reasoning_effort="high"'),
+                ("codex", "xhigh", ('codex_chat() { printf "%s\\n" "$@" > "$OUT"; '
+                                     'printf "env=%s\\n" "${RA_REASONING_EFFORT-unset}" >> "$OUT"; }; provider_chat'),
+                 '-c\nmodel_reasoning_effort="xhigh"'),
+                ("codex", "max", ('codex_chat() { printf "%s\\n" "$@" > "$OUT"; '
+                                   'printf "env=%s\\n" "${RA_REASONING_EFFORT-unset}" >> "$OUT"; }; provider_chat'),
+                 '-c\nmodel_reasoning_effort="max"'),
+                ("codex", "ultra", ('codex_chat() { printf "%s\\n" "$@" > "$OUT"; '
+                                     'printf "env=%s\\n" "${RA_REASONING_EFFORT-unset}" >> "$OUT"; }; provider_chat'),
+                 '-c\nmodel_reasoning_effort="ultra"'),
             ):
                 command = ["bash", "-c", accounts.provider_script(provider, call, root)]
                 for kind, model in (("task", "test-alias"), ("", "test-alias"), ("mail", "test-alias"), ("", "")):
                     with self.subTest(provider=provider, kind=kind, model=model):
-                        subprocess.run(command, input="prompt", text=True, env=env | {"RA_TASK_KIND": kind, "RA_MODEL": model},
+                        subprocess.run(command, input="prompt", text=True,
+                                       env=env | {"RA_REASONING_EFFORT": effort, "RA_TASK_KIND": kind, "RA_MODEL": model},
                                        check=True, capture_output=True)
                         self.assertIn(cli_arg, trace.read_text())
                         self.assertEqual("test-alias" in trace.read_text(), bool(model))
                         self.assertIn("env=unset", trace.read_text())
+            command = ["bash", "-c", accounts.provider_script(
+                "codex", 'codex_chat() { printf "%s\\n" "$@" > "$OUT"; }; provider_chat', root)]
+            subprocess.run(command, input="prompt", text=True,
+                           env=env | {"RA_REASONING_EFFORT": "ultra", "RA_READONLY": "1"},
+                           check=True, capture_output=True)
+            self.assertNotIn("model_reasoning_effort", trace.read_text())
+            command = ["bash", "-c", accounts.provider_script("claude", "provider_chat", root)]
+            subprocess.run(command, input="prompt", text=True,
+                           env=env | {"RA_REASONING_EFFORT": "ultra"}, check=True, capture_output=True)
+            self.assertNotIn("--effort", trace.read_text())
 
 
 class TaskAttemptTest(unittest.TestCase):

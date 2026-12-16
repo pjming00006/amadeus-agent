@@ -95,8 +95,9 @@ To update an active task, ask for the change by task ID. The bot sends a card to
 with the current and proposed values. Tap **Confirm** to apply them to future firings.
 The task keeps its schedule and delivery chat.
 
-- **Reasoning effort** → low, medium or high on Claude Code and native Codex. The result shows the CLI
-  override. A model's internal reasoning effort may be unknown. The gateway currently skips this preference.
+- **Reasoning effort** → Codex accepts low, medium, high, xhigh, max and ultra. Claude Code accepts the
+  levels its selected model reports, up to max. The result shows the CLI override. A model's internal
+  reasoning effort may be unknown. The gateway currently skips this preference.
 - **Timeout** → seconds. The bridge enforces the requested timeout up to the lower of its own
   limit and the provider's known limit.
 - **Require reasoning control** → eligible destinations must expose a per-invocation reasoning effort control.
