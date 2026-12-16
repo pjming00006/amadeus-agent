@@ -19,7 +19,7 @@ import support
 from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import bridge_controls, chat_handoff, chat_idle, settings_barrier, transcript_record  # noqa: E402
+from chat import bridge_controls, chat_handoff, chat_idle, settings_barrier  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
 from chat import telegram_api  # noqa: E402
@@ -1054,20 +1054,7 @@ class BridgeControlsTest(ConversationTestBase):
     def transcripts(self):
         """The protected transcript store as a plain directory: the bridge's records (transcript_record) land in it
         and chat_handoff reads it. -> its day file (one day: the tests run within it)."""
-        store = pathlib.Path(self.tmp.name) / "transcripts"
-        store.mkdir()
-        day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
-
-        def append(payload, trace_id):
-            if not store.exists():  # a test took the store away
-                return 0
-            with day.open("ab") as f:
-                f.write(payload + b"\n")
-            return 0
-
-        self.enterContext(mock.patch.object(transcript_record, "_append", append))
-        self.enterContext(mock.patch.object(chat_handoff, "STORE", store))
-        return day
+        return support.file_transcripts(self, self.tmp.name)
 
     def tapped(self):
         """run_pending for a Switch model ▸ profile tap: no provider runs."""

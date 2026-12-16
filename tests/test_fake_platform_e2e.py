@@ -54,7 +54,7 @@ import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
 from chat import bridge_controls, chat_bridge  # noqa: E402
-from chat import chat_handoff, chat_idle, chat_titles, telegram_api, telegram_notices, transcript_record  # noqa: E402
+from chat import chat_idle, chat_titles, telegram_api, telegram_notices  # noqa: E402
 from chat import turn_core as tb  # noqa: E402
 
 import fakechat  # noqa: E402
@@ -574,16 +574,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         bridge, which starts a new conversation on that profile and says so, with no provider run; the owner's next
         message goes there with the history from the transcript store quoted before it. No Telegram code on either
         side."""
-        store = pathlib.Path(self.home) / "transcripts"
-        store.mkdir()
-
-        def append(payload, trace_id):
-            with (store / time.strftime("%Y-%m-%d.jsonl", time.gmtime())).open("ab") as f:
-                f.write(payload + b"\n")
-            return 0
-
-        self.stack.enter_context(mock.patch.object(transcript_record, "_append", append))
-        self.stack.enter_context(mock.patch.object(chat_handoff, "STORE", store))
+        support.file_transcripts(self, self.home)
         dm = self.world.dm()
         self.say("hi")
         self.run_bridge("the chat turn")
@@ -653,16 +644,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         """The current profile hits its usage limit mid-chat: the bridge switches to the next profile in the plan at
         once, with no buttons, says so, and the same message is answered there with the earlier turns quoted from the
         transcript store. No Telegram code on either side."""
-        store = pathlib.Path(self.home) / "transcripts"
-        store.mkdir()
-
-        def append(payload, trace_id):
-            with (store / time.strftime("%Y-%m-%d.jsonl", time.gmtime())).open("ab") as f:
-                f.write(payload + b"\n")
-            return 0
-
-        self.stack.enter_context(mock.patch.object(transcript_record, "_append", append))
-        self.stack.enter_context(mock.patch.object(chat_handoff, "STORE", store))
+        support.file_transcripts(self, self.home)
         dm = self.world.dm()
         self.say("hi")
         self.run_bridge("the chat turn")

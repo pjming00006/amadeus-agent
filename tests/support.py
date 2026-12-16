@@ -359,6 +359,29 @@ atexit.register(shutil.rmtree, TRANSCRIPTS, True)
 chat_handoff.STORE = TRANSCRIPTS  # empty: a profile switch carries nothing unless a test writes day files
 
 
+def file_transcripts(test, root):
+    """The protected transcript store as a plain directory under root, for one test: the bridge's records
+    (transcript_record) land in today's day file and chat_handoff reads it, so a profile switch's next turn quotes
+    the turns before it. -> that day file (the tests run within one day). A test may take the store away."""
+    import time
+    from unittest import mock
+
+    store = pathlib.Path(root) / "transcripts"
+    store.mkdir()
+    day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
+
+    def append(payload, trace_id):
+        if not store.exists():
+            return 0
+        with day.open("ab") as f:
+            f.write(payload + b"\n")
+        return 0
+
+    test.enterContext(mock.patch.object(transcript_record, "_append", append))
+    test.enterContext(mock.patch.object(chat_handoff, "STORE", store))
+    return day
+
+
 MAIL_TURNS = pathlib.Path(tempfile.mkdtemp(prefix="ra-mail-turns-"))
 atexit.register(shutil.rmtree, MAIL_TURNS, True)
 
