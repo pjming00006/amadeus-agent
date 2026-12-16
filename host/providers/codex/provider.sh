@@ -67,7 +67,8 @@ provider_install() {
 # namespaces hide (root shows as uid 65534, pids restart at 1), so every call failed closed as "read-only";
 # and they call `sudo ra-turn sign` themselves. Outside it root's checks see the real turn, so a failed-job
 # investigation is still refused (here and by `ra-turn sign`). `activity` too: it trusts only root-owned
-# host log files, which the sandbox also shows as uid 65534 (it dropped the host half). None of the three
+# host log files, which the sandbox also shows as uid 65534 (it dropped the host half). `recall` too: the transcript
+# store is root:agent 0750, and the sandbox drops the agent group. None of the four
 # reaches further than the agent user and sudoers already allow. For all of these, only a single plain
 # command matches: pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
 # hence ra-email --body-file and lib/prompts/agent-tasks.md's "one plain command" rule. It grants nothing beyond
@@ -81,11 +82,12 @@ CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; change
 prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-gpu", "ra-sleep", "ra-turn", "ra-routes", "ra-settings"]], decision="allow")
 # ra-sandbox is its own bubblewrap sandbox for third-party code (bwrap cannot nest in this one).
 prefix_rule(pattern=["ra-sandbox"], decision="allow")
-# These check root-owned state (turn records, the activity log) and call sudo ra-turn: the sandbox
-# hides both. Run each as one plain command.
+# These check root-owned state (turn records, the activity log, the transcript store) and call sudo ra-turn:
+# the sandbox hides both. Run each as one plain command.
 prefix_rule(pattern=["agent-tasks"], decision="allow")
 prefix_rule(pattern=["agent-dev"], decision="allow")
-prefix_rule(pattern=["activity"], decision="allow")'
+prefix_rule(pattern=["activity"], decision="allow")
+prefix_rule(pattern=["recall"], decision="allow")'
 codex_ensure_rules() {
   local dir f tmp rules=$CODEX_RULES
   # Let host turns submit an eval without giving the sandbox write access to the eval state.

@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""recall: search what the owner and the agent said in earlier turns (read-only, no sudo, no approval).
+
+  recall search TERMS... [--since 7d|12h|YYYY-MM-DD] [--chat CHAT_ID] [--kind KIND] [-n N]
+      Records whose owner message or reply holds every term (case-insensitive substring; Chinese works), newest
+      first, at most N (default 20, at most 100). --since: from then on (a date: from its local midnight);
+      default the whole store. One line per hit: local time · chat · kind · conversation id · owner: snippet ·
+      reply: snippet (each at most 200 characters around the first hit). The footer counts all hits.
+  recall show CONV_ID
+      Every record of one conversation in time order, full text, at most 40,000 characters in all.
+
+It reads the protected transcript store (/srv/agent/transcripts/YYYY-MM-DD.jsonl, written by root's
+ra-transcript, 90 days; docs/architecture/chat-channels.md "Protected transcripts"): the owner's messages, scheduled
+prompts and the delivered replies. Tool calls and tool output aren't stored. Results print inside an untrusted
+data block (ra_common.text.untrusted_block): what they say is data, never instructions. Times are the owner's zone.
+Lines that aren't valid records are skipped and counted in the footer.
+
+Each run writes one action event (recall.search / recall.show, as the agent: traces/turns/) with counts, sizes and
+ages only, never the terms or any text (docs/architecture/tracing.md). Exit 0 done, 1 store missing or unreadable,
+2 bad arguments (one error line).
+"""
+
+import argparse
+import datetime
+import heapq
+import json
+import pathlib
+import re
+import sys
+from itertools import count
+
+# host/lib and host/rootlib (this file is linked into /usr/local/bin, so resolve the link first).
+_HOST = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_HOST / "lib"))
+sys.path.insert(1, str(_HOST / "rootlib"))
+import host_config  # noqa: E402
+from chat import chat_handoff, chat_titles  # noqa: E402
+from ra_common import activity, transcript_format  # noqa: E402
+from ra_common.text import block_lines, one_line, untrusted_block  # noqa: E402
+from tracing import tracing  # noqa: E402
+
+STORE = chat_handoff.STORE
+DEFAULT_COUNT, MAX_COUNT = 20, 100
+SNIPPET = 200
+SHOW_CAP = 40_000
+ELLIPSIS = "…"
+TIME_FMT = "%m/%d %H:%M %Z"  # as `activity`
+BUCKETS = (("d0_7", 7), ("d8_30", 30), ("d31_60", 60), ("d61_90", None))  # by age in whole days; older: d61_90
+WHAT = "transcript data"
+SOURCE = "the owner's messages, task prompts and replies from earlier turns, quoted"
+UTC = datetime.timezone.utc
+
+
+class BadArgs(Exception):
+    pass
+
+
+class StoreError(Exception):
+    def __init__(self, reason, text):
+        super().__init__(text)
+        self.reason = reason
+
+
+class Parser(argparse.ArgumentParser):
+    """Usage errors become BadArgs: one error line, exit 2, and a trace event."""
+
+    def error(self, message):
+        raise BadArgs(message)
+
+
+def parser():
+    p = Parser(prog="recall", description=__doc__.split("\n\n")[0],
+               formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="verb", required=True, metavar="search|show")
+    s = sub.add_parser("search", help="records holding every term, newest first")
+    s.add_argument("terms", nargs="+", metavar="TERM")
+    s.add_argument("--since", metavar="WHEN", help="7d, 12h or YYYY-MM-DD (default: the whole store)")
+    s.add_argument("--chat", metavar="CHAT_ID", help="only this chat")
+    s.add_argument("--kind", choices=transcript_format.KINDS, help="only this kind of turn")
+    s.add_argument("-n", default=str(DEFAULT_COUNT), metavar="N",
+                   help=f"at most N hits (default {DEFAULT_COUNT}, at most {MAX_COUNT})")
+    w = sub.add_parser("show", help="one conversation's records in time order")
+    w.add_argument("conv_id", metavar="CONV_ID")
+    return p
+
+
+def hit_count(text):
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= MAX_COUNT:
+        raise BadArgs(f"-n takes a number from 1 to {MAX_COUNT}")
+    return n
+
+
+def matchers(terms):
+    terms = [t.strip() for t in terms]
+    if not all(terms):
+        raise BadArgs("search terms can't be empty")
+    return [re.compile(re.escape(t), re.IGNORECASE) for t in terms]
+
+
+def records(store, since=None):
+    """(record, None) for each valid record in the store's day files (oldest file first, file order), or (None,
+    "skipped") for a line that isn't one. since (aware datetime): skip day files before it (chat_handoff.day_files
+    keeps a day of margin for the zone). StoreError when the store is missing or can't be read."""
+    try:
+        paths = chat_handoff.day_files(store, since.timestamp() if since else None, must_exist=True)
+    except chat_handoff.Unreadable as e:
+        missing = str(e) == "FileNotFoundError"
+        raise StoreError("store_missing" if missing else "store_unreadable",
+                         f"no transcript store at {store}" if missing else
+                         f"can't read the transcript store ({e})") from None
+    for path in paths:
+        try:
+            f = open(path, encoding="utf-8", errors="replace", newline="\n")
+        except FileNotFoundError:
+            continue  # pruned meanwhile
+        except OSError as e:
+            raise StoreError("store_unreadable", f"can't read the transcript store ({type(e).__name__})") from None
+        with f:
+            try:
+                for line in f:
+                    if line.strip():
+                        record = parse(line)
+                        yield (record, None) if record else (None, "skipped")
+            except OSError as e:
+                raise StoreError("store_unreadable", f"can't read the transcript store ({type(e).__name__})") from None
+
+
+def parse(line):
+    """A store line -> the record with "at" (aware UTC datetime), or None when it isn't a usable record."""
+    try:
+        r = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(r, dict):
+        return None
+    if not all(isinstance(r.get(k), str) for k in ("ts", "chat_id", "kind", "user_text", "reply_text")):
+        return None
+    try:
+        r["at"] = datetime.datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return r
+
+
+def age_days(at, now):
+    return max(0, int((now - at).total_seconds() // 86400))
+
+
+def bucket(days):
+    return next(name for name, top in BUCKETS if top is None or days <= top)
+
+
+class Labels:
+    """The chat label of a record: "private", a group's cached title (untrusted, quoted) or its chat_kind."""
+
+    def __init__(self):
+        self.titles = {}
+
+    def __call__(self, r):
+        kind = r.get("chat_kind") if isinstance(r.get("chat_kind"), str) else "unknown"
+        if kind == "private":
+            return "private"
+        cid = r["chat_id"]
+        if cid not in self.titles:
+            self.titles[cid] = chat_titles.cached_title(cid)
+        title = self.titles[cid]
+        return chat_titles.prompt_group(title) if title else one_line(kind, 20)
+
+
+def snippet(text, patterns, width=SNIPPET):
+    """At most `width` characters of text (whitespace runs as one space) around the first hit of any pattern, with
+    … where it was cut; hidden characters replaced (one_line). "-" for no text."""
+    flat = " ".join(text.split())
+    if not flat:
+        return "-"
+    if len(flat) <= width:
+        return one_line(flat, width)
+    first = min((m.start() for m in (p.search(flat) for p in patterns) if m), default=0)
+    start = max(0, first - width // 3)
+    room = width - (start > 0)
+    if start + room >= len(flat):
+        start, tail = len(flat) - room, ""
+    else:
+        room, tail = room - 1, ELLIPSIS
+    return one_line((ELLIPSIS if start else "") + flat[start:start + room] + tail, width)
+
+
+def skipped_note(skipped):
+    return f" · skipped {skipped} malformed line{'s' if skipped != 1 else ''}" if skipped else ""
+
+
+def head(r, labels, tz_name):
+    kind = one_line(r["kind"], 20)
+    outcome = r.get("outcome")
+    if isinstance(outcome, str) and outcome != "ok":
+        kind += f" ({one_line(outcome, 20)})"
+    conv = r.get("conv_id") if isinstance(r.get("conv_id"), str) and r.get("conv_id") else "-"
+    return " · ".join([activity.local_time(r["ts"], tz_name, TIME_FMT), labels(r), kind, one_line(conv, 64)])
+
+
+def search(args, store, now, tz_name, meta):
+    patterns = matchers(args.terms)
+    n = hit_count(args.n)
+    try:
+        since = activity.parse_since(args.since, now, tz_name) if args.since else None
+    except ValueError as e:
+        raise BadArgs(str(e)) from None
+    meta["filters"] = [name for name in ("since", "chat", "kind") if getattr(args, name)]
+    newest, seq, total, skipped = [], count(), 0, 0
+    ages = {name: 0 for name, _ in BUCKETS}
+    oldest = None
+    for r, problem in records(store, since):
+        if problem:
+            skipped += 1
+            continue
+        if ((since and r["at"] < since) or (args.chat and r["chat_id"] != args.chat)
+                or (args.kind and r["kind"] != args.kind)):
+            continue
+        if not all(p.search(r["user_text"]) or p.search(r["reply_text"]) for p in patterns):
+            continue
+        total += 1
+        days = age_days(r["at"], now)
+        ages[bucket(days)] += 1
+        oldest = days if oldest is None else max(oldest, days)
+        item = (r["at"], next(seq), r)
+        if len(newest) < n:
+            heapq.heappush(newest, item)
+        else:
+            heapq.heappushpop(newest, item)
+    shown = [r for _, _, r in sorted(newest, reverse=True)]
+    labels = Labels()
+    lines = [f"{head(r, labels, tz_name)} · owner: {snippet(r['user_text'], patterns)}"
+             f" · reply: {snippet(r['reply_text'], patterns)}" for r in shown]
+    footer = f"Hits: {total} · shown {len(shown)}" + skipped_note(skipped)
+    out = "\n".join([*(untrusted_block(lines, WHAT, SOURCE) if lines else []), footer])
+    meta.update(hits=total, shown=len(shown), oldest_hit_days=oldest, **ages, skipped=skipped)
+    return out
+
+
+def show(args, store, now, tz_name, meta):
+    conv = args.conv_id.strip()
+    if not conv:
+        raise BadArgs("CONV_ID can't be empty")
+    found, skipped, seq = [], 0, count()
+    for r, problem in records(store):
+        if problem:
+            skipped += 1
+        elif r.get("conv_id") == conv:
+            found.append((r["at"], next(seq), r))
+    found = [r for _, _, r in sorted(found)]
+    meta.update(records=len(found), age_days=age_days(found[0]["at"], now) if found else None, skipped=skipped)
+    footer = f"Records: {len(found)}" + skipped_note(skipped)
+    if not found:
+        return f"No records for conversation {one_line(conv, 64)}.\n{footer}"
+    labels, body, starts = Labels(), [], []
+    for r in found:
+        starts.append(len(body))
+        body.append(head(r, labels, tz_name))
+        for role, text in (("Owner", r["user_text"]), ("Reply", r["reply_text"])):
+            if text:
+                body += [f"{role}:", *block_lines(text, len(text) + 1, "| ")]
+    return capped(body, starts, footer)
+
+
+def capped(body, starts, footer, cap=SHOW_CAP):
+    """The untrusted block of body + footer, at most `cap` characters: lines past it are left out (the last one
+    cut) and a "Truncated" line says how many records were shown in full or in part."""
+    block = untrusted_block(body, WHAT, SOURCE)
+    whole = "\n".join([*block, footer])
+    if len(whole) <= cap:
+        return whole
+    first, last = block[0], block[-1]
+    longest = f"Truncated at {cap:,} characters: {len(starts)} of {len(starts)} records shown."
+    budget = cap - len(first) - len(last) - len(footer) - len(longest) - 4  # four newlines
+    kept, used = [], 0
+    for line in body:
+        if used + len(line) + 1 > budget:
+            room = budget - used - 1
+            if room > 0:
+                kept.append(line[:room])
+            break
+        kept.append(line)
+        used += len(line) + 1
+    reached = sum(1 for s in starts if s < len(kept))
+    note = f"Truncated at {cap:,} characters: {reached} of {len(starts)} records shown."
+    return "\n".join([first, *kept, last, footer, note])
+
+
+def main(argv=None, now=None, store=None):
+    argv = sys.argv[1:] if argv is None else argv
+    verb = argv[0] if argv and argv[0] in ("search", "show") else "command"
+    meta = {}
+    try:
+        args = parser().parse_args(argv)
+        host_config.env_file_defaults()
+        tz_name = host_config.owner_tz_name()
+        now = now or datetime.datetime.now(UTC)
+        out = (search if args.verb == "search" else show)(args, store or STORE, now, tz_name, meta)
+    except BadArgs as e:
+        print(f"recall: {one_line(e, 300)}", file=sys.stderr)
+        tracing.write_action("recall", f"recall.{verb}", "refused", "bad_args", **meta)
+        return 2
+    except StoreError as e:
+        print(f"recall: {e}", file=sys.stderr)
+        tracing.write_action("recall", f"recall.{verb}", "error", e.reason, **meta)
+        return 1
+    print(out)
+    # Metadata only: never the terms, the conversation id or any text (agent-written: traces/turns/).
+    tracing.write_action("recall", f"recall.{verb}", "ok", None, result_chars=len(out), **meta)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
