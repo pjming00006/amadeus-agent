@@ -614,9 +614,12 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.tap(answer.id, "codex-main")
         body = self.chat_bodies()[-1]
         self.assertEqual(body, {"command": "switch_model", "chat_id": dm, "user_id": OWNER, "token": "codex-main",
-                                "label": "codex-main", "trace_id": body["trace_id"], "platform": "fakechat"})
+                                "label": "codex-main", "message_id": answer.id, "trace_id": body["trace_id"],
+                                "platform": "fakechat"})
         self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "🔀 Switching to codex-main…"))
         self.run_bridge("the switch tap")
+        self.until(lambda: not menu_shown(), "the menu closed after the switch")
+        self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions], [REPLY_ROW])
         self.assertEqual(self.agent.turns, 1, "the tap runs no provider")
         chat = self.bridge.state[dm]
         self.assertNotEqual(chat["conv_id"], old_conv)

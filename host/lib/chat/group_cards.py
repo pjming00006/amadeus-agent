@@ -564,6 +564,7 @@ class GroupCards:
                 return "refused", "switch_refused"
             if change:
                 change.finish("ok")
+        done = True
         if action in ("clear", "resend"):
             item = self.todos.get(target)
             if not item or item.get("chat") != key or item.get("state") != "open":
@@ -572,15 +573,21 @@ class GroupCards:
                 outcome, reason = self.clear_todo(target, trace)
                 tracing.write_action("bridge", "group_card.todo_clear", outcome, reason, trace, via="pin",
                                      task_id=item["task"], occurrence=target)
+                done = outcome == "ok"
             else:
-                self.send_todo_card(target, trace)
+                done = self.send_todo_card(target, trace)
+        # A final choice that worked (go, clear, resend) closes the menu: the card goes back to its main view. One
+        # that failed keeps the view, so another tap is one away.
         if action == "page":
             st["page"] = int(target)
         elif action == "open":
             st.update(view="todo", todo=target)
-        elif action == "todos" or (action == "back" and view == "todo") or action == "clear":
+        elif action == "todos" or (action == "back" and view == "todo"):
             st.update(view="todos", page=0 if action == "todos" else st.get("page", 0))
-        elif action != "resend":
+        elif action in ("clear", "resend"):
+            if done:
+                st.update(view="main", page=0)
+        else:
             st.update(view=action if action in ("conversations", "usage") else "main")
         st["revision"] = None
         self.save()
