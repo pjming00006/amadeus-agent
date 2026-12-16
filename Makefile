@@ -21,7 +21,7 @@ $(if $(TF_PLUGIN_CACHE_DIR),$(shell mkdir -p "$(TF_PLUGIN_CACHE_DIR)"))
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
 # A host/bin file that is neither fails validate instead of going unchecked.
 HASH      := \#
-LINT_FILES = $(wildcard host/bin/* host/lib/* host/lib/*/* host/llm-eval/* host/rootlib/*/* host/providers/*/* host/mcp/servers/*/* scripts/* laptop/*/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
+LINT_FILES = $(wildcard export/* host/bin/* host/lib/* host/lib/*/* host/llm-eval/* host/rootlib/*/* host/providers/*/* host/mcp/servers/*/* scripts/* laptop/*/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
 lint_kind  = $(shell for f in $(LINT_FILES); do [ -f "$$f" ] || continue; case "$$f" in \
                (*.sh) k=sh ;; (*.py) k=py ;; \
                (*) case "$$(head -n1 "$$f")" in ('$(HASH)!'*python*) k=py ;; ('$(HASH)!'*sh | '$(HASH)!'*sh' '*) k=sh ;; (*) k=other ;; esac ;; esac; \
@@ -80,6 +80,11 @@ dev-lock: ## Re-pin requirements-dev.txt from requirements-dev.in
 .PHONY: whoami
 whoami: ## Show which AWS identity make will use
 	$(VENV)/bin/aws sts get-caller-identity --query Arn --output text
+
+##@ Public export
+.PHONY: export
+export: ## On the host: build the sanitized public copy + report in ~/export-build (OUT=dir; export/README.md)
+	$(VENV)/bin/python export/build.py $(if $(OUT),--out "$(OUT)")
 
 ##@ Infrastructure
 .PHONY: bootstrap

@@ -4,14 +4,23 @@
 #
 #    pip-compile --output-file=requirements-dev.txt --strip-extras requirements-dev.in
 #
-botocore==1.44.19
+boto3==1.44.19
     # via -r requirements-dev.in
+botocore==1.44.19
+    # via
+    #   -r requirements-dev.in
+    #   boto3
+    #   s3transfer
 build==1.4.4
     # via pip-tools
 click==8.1.8
     # via pip-tools
+git-filter-repo==2.47.0
+    # via -r requirements-dev.in
 jmespath==1.1.0
-    # via botocore
+    # via
+    #   boto3
+    #   botocore
 packaging==26.3
     # via
     #   build
@@ -28,6 +37,8 @@ pyyaml==6.0.3
     # via -r requirements-dev.in
 ruff==0.17.6
     # via -r requirements-dev.in
+s3transfer==0.19.4
+    # via boto3
 shellcheck-py==0.11.0.1
     # via -r requirements-dev.in
 six==1.17.0
