@@ -29,7 +29,7 @@ models:
 
   - name: mart_recall_daily
     description: >-
-      One row per local day with a recall run - searches, shows, zero-hit searches, hits by age bucket, the oldest
+      One row per local day with a recall run - searches, day listings, shows, zero-hit searches, hits by age bucket, the oldest
       hit reached and printed characters, from the agent's recall.* action events.
     columns:
       - name: metric_date

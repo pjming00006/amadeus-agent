@@ -109,7 +109,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - The GPU model box, `sudo ra-gpu`: gpu.md
 - A failed Telegram `/deploy`, `deploy-logs`: deploy-logs.md
 - What the owner approved, tapped or triggered, `activity`: activity.md
-- What the owner and you said in earlier turns (last 90 days), `recall search|show`: recall.md
+- What the owner and you said in earlier turns (last 90 days), `recall search|day|show`: recall.md
 
 # Scheduled runs
 
