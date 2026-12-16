@@ -1227,7 +1227,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.say("second", sent=(t + 1) * 1000)
         block = chat_handoff.with_handoff("", "claude-main", [("second", "claude: second", "claude-main")],
                                           True)
-        with mock.patch.object(chat_handoff, "CAP_TOKENS", -(-len(block) // 4)):
+        with self.handoff_cap(-(-len(block) // 4)):  # the owner's handoff_history_tokens, lower than 100K
             self.switch((t + 2) * 1000)
             self.tapped()
             self.assertIn("Carrying: 1 turn (oldest cut)\n", self.tg.texts()[-1])
@@ -1236,6 +1236,27 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertTrue(prompt.startswith(self.HEADING.format("claude-main", "; the oldest turns were cut to fit")))
         self.assertEqual(prompt, block + "third")
         self.assertTrue(day.exists())
+
+    def handoff_cap(self, tokens):
+        """The owner's handoff_history_tokens setting as `tokens` (other settings keep their defaults)."""
+        limit = host_config.operational_limit
+        return mock.patch.object(host_config, "operational_limit", lambda key, fallback=None: (
+            tokens if key == chat_handoff.CAP_SETTING else limit(key, fallback)))
+
+    def test_switch_model_cap_is_read_again_when_the_history_is_carried(self):
+        """The setting is read at the tap (the count in the notice) and again at the carrying turn: lowered in
+        between, the carry cuts the oldest turn the tap still counted; at the default 100K nothing is cut."""
+        self.transcripts()
+        t = self.idle_chat()
+        self.say("second", sent=(t + 1) * 1000)
+        self.switch((t + 2) * 1000)
+        self.tapped()
+        self.assertIn("Carrying: 2 turns\n", self.tg.texts()[-1])
+        block = chat_handoff.with_handoff("", "claude-main", [("second", "claude: second", "claude-main")],
+                                          True)
+        with self.handoff_cap(-(-len(block) // 4)):
+            self.say("third", sent=(t + 3) * 1000)
+        self.assertEqual(self.calls[-1][2], block + "third")
 
     def test_switch_model_closes_the_menu_only_when_it_switched(self):
         """A profile tap that switches puts the tapped answer's buttons back to the reply buttons, like ◂ Back

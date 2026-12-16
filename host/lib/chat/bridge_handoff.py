@@ -140,7 +140,7 @@ class Handoff:
             history, cut = chat_handoff.turns(chat_id, [*(chat.get("handoff") or {}).get("from", []),
                                                         turn.conv_id],
                                               since=chat_handoff.pointer(chat, old_label, turn.sent)["since"],
-                                              label=old_label)
+                                              label=old_label, cap_tokens=chat_handoff.cap_setting())
         except chat_handoff.Unreadable:
             return record("error", "transcripts_unreadable")
         if not history:

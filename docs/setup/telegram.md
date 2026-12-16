@@ -127,6 +127,11 @@ each additional 80,000 tokens, once per level in each conversation. It skips siz
 size is unknown. `agent_settings.chat_context_nudge_tokens` is no longer used.
 Details: [Chat compaction](../architecture/chat-compaction.md#chat-compaction).
 
+**Carried history.** `handoff_history_tokens` (default 100,000) caps the earlier turns that **Switch model ▸** and the
+usage-limit fallback carry, counted as characters / 4, oldest cut first. Change it with
+`/settings set handoff_history_tokens 150000`. A value above the new profile's compaction point
+(`chat_compact_at_tokens`, at most 2/3 of its window) makes that first turn compact soon.
+
 - **New Conversation** starts fresh on the same agent and account.
 - **New + Summary** asks the current agent for a short summary. The first message you send in the new
   conversation gets it as context. If the summary fails, the bot tells you why and the chat stays in the
