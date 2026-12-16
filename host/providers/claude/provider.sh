@@ -282,7 +282,7 @@ provider_chat() {
   fi
   if [ "${RA_READONLY:-}" != 1 ]; then
     case "${RA_REASONING_EFFORT:-}" in
-      low|medium|high) args+=(--effort "$RA_REASONING_EFFORT") ;;
+      low|medium|high|xhigh|max) args+=(--effort "$RA_REASONING_EFFORT") ;;
     esac
   fi
   unset RA_REASONING_EFFORT

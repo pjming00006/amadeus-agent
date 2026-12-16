@@ -8,8 +8,9 @@ import host_config
 import job_routes
 import model_capabilities
 import task_preferences
-from chat import chat_selection
 from tracing import tracing
+
+from chat import chat_selection
 
 
 def destination_for(agent, account, model, root):
@@ -20,6 +21,9 @@ def destination_for(agent, account, model, root):
 
 def prepare(destination, preferences, bridge_timeout, defaults=None):
     """Resolve settings for the selected attempt using the provider's capability report."""
+    defaults = task_preferences.validate(defaults or {})
+    preferences = task_preferences.validate(preferences)
+    requested_effort = (defaults | preferences).get("reasoning_effort")
     target = model_capabilities.Destination(destination.ref.id, destination.agent, destination.account, destination.alias)
     report = model_capabilities.describe(target, host_config.load())
     values = report.settings
@@ -29,12 +33,13 @@ def prepare(destination, preferences, bridge_timeout, defaults=None):
         provider_timeout = deadline.provider_default
     effort = values.reasoning_effort.domain
     # The native adapters forward the task effort. Acceptance by the selected model remains unknown.
+    # Check the requested value, rather than every globally valid value: providers advertise different domains.
     effort_control = (report.binding == "login" and effort.status in ("supported", "model_dependent")
-                      and set(task_preferences.EFFORTS).issubset(effort.choices))
+                      and (requested_effort is None or requested_effort in effort.choices))
     policy = execution_settings.Policy(bridge_timeout, provider_timeout.value, effort_control,
                                        values.context_window_tokens.effective.value,
                                        values.compaction_threshold_tokens.effective.value)
-    resolved = execution_settings.resolve(defaults or {}, preferences, policy)
+    resolved = execution_settings.resolve(defaults, preferences, policy)
     config = execution_settings.snapshot(target.id, target.provider, target.account, report.observed_model_alias,
                                          resolved.effective)
     return resolved, config
