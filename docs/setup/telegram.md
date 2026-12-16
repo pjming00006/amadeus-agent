@@ -106,19 +106,17 @@ under 50k tokens (the numbers come from the last turn's metrics; when the agent 
 out: Codex reports neither cost nor its number of model calls, so its notices have no numbers and aren't skipped
 for small conversations).
 
-**New Conversation / New + Summary / Switch model ▸.** Every agent answer has these three buttons on its last
-message. They act on whatever conversation is current when you tap, wherever the answer is: **New Conversation**
-does exactly what `/new` does; **New + Summary** waits for a running answer to finish, has the agent summarize the
-current conversation, then starts a new one that gets the summary with your next message (with nothing to
-summarize yet it just says so). **Switch model ▸** turns the answer's buttons into a menu of the profiles `/new`
-takes (the current one marked ▶) and **◂ Back**. Tapping a profile (owner only) switches to it right away, without
-running anything: the bot starts a new conversation on that profile, says how many turns it carries, and the
-menu closes back to the three buttons. Your next
-message there goes to the new profile with the earlier messages and replies (from the protected transcripts, no tool
-output) quoted before it, as an ordinary turn with the usual tools. If the bot can't switch (nothing to carry over,
-or the transcripts can't be read) it says "❌ Not switched" or "❌ Nothing to carry over", the chat stays where it
-was and the menu stays open for another pick. Buttons from before this change (on old idle notices) only
-say they are out of date.
+**New Conversation / Switch model ▸.** Every agent answer has these two buttons on its last message. They act on
+whatever conversation is current when you tap, wherever the answer is: **New Conversation** does exactly what `/new`
+does. **Switch model ▸** turns the answer's buttons into a menu of the profiles `/new` takes (the current one marked
+▶) and **◂ Back**. Tapping a profile (owner only) switches to it right away, without running anything: the bot starts
+a new conversation on that profile, says how many turns it carries, and the menu closes back to the two buttons. Your
+next message there goes to the new profile with the earlier messages and replies (from the protected transcripts, no
+tool output) quoted before it, as an ordinary turn with the usual tools. If the bot can't switch (nothing to carry
+over, or the transcripts can't be read) it says "❌ Not switched" or "❌ Nothing to carry over", the chat stays where it
+was and the menu stays open for another pick. The older token buttons on old idle notices only say they are out of
+date. **New + Summary** was removed (long chats compact by themselves, and Switch model ▸ carries the history to
+another profile): on an older answer or idle card its button only says "This button was removed." and does nothing.
 
 **Long conversations.** `chat_compact_at_tokens` (default 200,000) sets the requested compaction point, capped
 at 2/3 of the model's window when known. Change it with `/settings set chat_compact_at_tokens 150000`.
@@ -132,12 +130,8 @@ usage-limit fallback carry, counted as characters / 4, oldest cut first. Change 
 `/settings set handoff_history_tokens 150000`. A value above the new profile's compaction point
 (`chat_compact_at_tokens`, at most 2/3 of its window) makes that first turn compact soon.
 
-- **New Conversation** starts fresh on the same agent and account.
-- **New + Summary** asks the current agent for a short summary. The first message you send in the new
-  conversation gets it as context. If the summary fails, the bot tells you why and the chat stays in the
-  current conversation.
-
-Reply to an old message to return to its conversation after using either button.
+**New Conversation** starts fresh on the same agent and account. Reply to an old message to return to its
+conversation after using either button.
 
 #### Files: photos and documents
 

@@ -54,7 +54,7 @@ import telegram_bot  # noqa: E402
 import telegram_cards  # noqa: E402
 import telegram_chats  # noqa: E402
 from ra_common import instance_switches  # noqa: E402
-from chat import bridge_controls, chat_bridge  # noqa: E402
+from chat import chat_bridge  # noqa: E402
 from chat import chat_idle, chat_titles, telegram_api, telegram_notices  # noqa: E402
 from chat import turn_core as tb  # noqa: E402
 
@@ -69,9 +69,8 @@ class TelegramCalled(AssertionError):
     pass
 
 
-SUMMARY_PROMPT = bridge_controls.SUMMARY_PROMPT.read_text().strip()
 # The reply buttons on every agent answer (bridge_buttons.reply_buttons()), as (command, label).
-REPLY_ROW = [("new", "New Conversation"), ("new_summary", "New + Summary"), ("switch_menu", "Switch model ▸")]
+REPLY_ROW = [("new", "New Conversation"), ("switch_menu", "Switch model ▸")]
 TELEGRAM = []  # every Telegram send path the code under test reached (step h), recorded before it raises
 NETWORK = []   # every socket call it made (step h), recorded before it raises
 
@@ -235,8 +234,6 @@ class Agent:
                     "resets": "9pm (UTC)", "safe_retry": "quota"}
         if env.get("RA_TASK_KIND") == "task":
             return "The build is green."
-        if SUMMARY_PROMPT in prompt:  # New + Summary's turn in the current session
-            return "We said hello."
         if "[Record of this conversation before the switch" in prompt:  # Switch model ▸ or a fallback
             return "You said hi; I said hello."
         if "answer, then check" in prompt and env.get("RA_REPLY_TEXTS") == "1":  # an answer, a tool, a closing line
@@ -537,46 +534,40 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         # h) nothing reached a Telegram send path or a socket, even caught, and the fake was asked for nothing it lacks
         self.assert_nothing_reached_telegram()
 
-    def test_new_summary_tap_on_an_answer(self):
+    def test_new_conversation_tap_on_an_answer(self):
         """The host's answer carries the stateless pair as neutral (command, label) buttons on fakechat; the owner's
-        New + Summary tap goes through the Lambda's reply buttons to the bridge (bridge_buttons), which summarizes the
-        conversation current then and starts a new one carrying the summary. No Telegram code on either side."""
+        New Conversation tap goes through the Lambda's reply buttons to the bridge (bridge_buttons), which starts a
+        new conversation as /new does. No Telegram code on either side."""
         dm = self.world.dm()
         self.say("hi")
         self.run_bridge("the chat turn")
         [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
         self.assertEqual(answer.text, "Hello from the agent.")
         self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions], [REPLY_ROW])
-        before = self.bridge.state[dm]
-        old_conv, old_session = before["conv_id"], before["session"]
+        old_conv = self.bridge.state[dm]["conv_id"]
+        route_env = {k: v for k, v in os.environ.items() if not k.startswith("RA_")}
+        result = subprocess.run(["bash", "-c", '. "$1"; chat_compaction_turn', "bash",
+                                 str(support.ROOT / "host/lib/common.sh")],
+                                env={**route_env, **self.agent.envs[-1]}, timeout=5)
+        self.assertEqual(result.returncode, 0, "the chat turn is a compaction turn")
 
         with mock.patch.object(chat_bridge.bridge_buttons, "handle", wraps=chat_bridge.bridge_buttons.handle) as routed:
-            self.tap(answer.id, "New + Summary")
+            self.tap(answer.id, "New Conversation")
             body = self.chat_bodies()[-1]
-            self.assertEqual(body, {"command": "new_summary", "chat_id": dm, "user_id": OWNER,
+            self.assertEqual(body, {"command": "new", "chat_id": dm, "user_id": OWNER,
                                     "trace_id": body["trace_id"], "platform": "fakechat"}, "the envelope only")
-            self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "⏳ Summarizing the conversation…"))
-            self.run_bridge("the summary turn")
-        self.assertEqual([c.args[1]["command"] for c in routed.call_args_list], ["new_summary"])
-        self.assertEqual(self.agent.turns, 2)
-        self.assertIn(SUMMARY_PROMPT, self.agent.prompts[-1])
-        self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
-        self.assertEqual(self.agent.envs[-1]["RA_CONV_ID"], old_conv)
-        for env, expected in zip(self.agent.envs, (0, 1), strict=True):
-            route_env = {k: v for k, v in os.environ.items() if not k.startswith("RA_")}
-            result = subprocess.run(["bash", "-c", '. "$1"; chat_compaction_turn', "bash",
-                                     str(support.ROOT / "host/lib/common.sh")],
-                                    env={**route_env, **env}, timeout=5)
-            self.assertEqual(result.returncode, expected)
+            self.assertEqual(self.world.toasts[-1], (answer.id, OWNER, "🆕 Starting a new conversation…"))
+            self.run_bridge("the new conversation")
+        self.assertEqual([c.args[1]["command"] for c in routed.call_args_list], ["new"])
+        self.assertEqual(self.agent.turns, 1, "no agent turn")
         chat = self.bridge.state[dm]
         self.assertNotEqual(chat["conv_id"], old_conv)
         self.assertFalse(chat.get("session"), chat)
-        self.assertEqual(chat.get("previous_summary"), "We said hello.")
-        self.assertIn(chat["convs"][old_conv]["session"], (old_session, f"s-{self.agent.turns}"))
+        self.assertIn(old_conv, chat["convs"])
         notice = self.world.in_chat(dm, "host")[-1]
-        self.assertIn("Summarized", notice.text)
+        self.assertTrue(notice.text.startswith("🆕 New conversation"), notice.text)
         self.assertEqual(notice.actions, ())
-        self.assertEqual(answer.actions[0][1].command, "new_summary", "the tapped answer keeps its buttons")
+        self.assertEqual(answer.actions[0][0].command, "new", "the tapped answer keeps its buttons")
         self.assert_nothing_reached_telegram()
 
     def test_a_chat_reply_carries_every_message_of_the_turn(self):
@@ -595,7 +586,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assert_nothing_reached_telegram()
 
     def test_switch_model_tap_on_an_answer(self):
-        """Switch model ▸ on fakechat: the answer's three buttons, the profile menu drawn on it by the host (the
+        """Switch model ▸ on fakechat: the answer's two buttons, the profile menu drawn on it by the host (the
         current profile marked, then Back), Back and the menu again, then a profile's tap through the Lambda to the
         bridge, which starts a new conversation on that profile and says so, with no provider run; the owner's next
         message goes there with the history from the transcript store quoted before it. No Telegram code on either
