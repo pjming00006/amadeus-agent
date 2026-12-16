@@ -119,8 +119,8 @@ def chat_button_ok(tap, verb, arg):
 def reply_envelope(tap, command, trace_id, **extra):
     """The queue body for a reply button: the command, the chat, the user, the trace and the platform that routes it.
     Nothing else from the tapped answer (no date, reply reference or group flag): the command acts on the chat, and
-    its notices are new messages, not replies to that answer. extra: the answer's message id for the menu and Back
-    (they redraw its buttons), a profile button's ID and label."""
+    its notices are new messages, not replies to that answer. extra: the answer's message id for the menu, Back and
+    a profile button (they redraw its buttons), a profile button's ID and label."""
     return {"command": command, "chat_id": cards.bridge_chat(tap), "user_id": tap.actor, "trace_id": trace_id,
             **extra, "platform": tap.platform}
 
@@ -178,8 +178,8 @@ def handle_switch_callback(tap):
     "token": <profile ID>, "label": <the tapped label>} for the bridge, which hands the chat's current conversation
     to that profile in the chat's turn lane (host bridge_handoff.run_switch_model). Owner only, as /new PROFILE. The
     label can't be checked here (the profile names are the host's, and may be any word, "Retry" too): one non-blank
-    label; the bridge checks it is the menu's own for that profile. The answer keeps its buttons; the result is a
-    toast."""
+    label; the bridge checks it is the menu's own for that profile. The envelope names the tapped answer too: a switch
+    that works closes its menu back to the reply buttons (a failed one leaves it open). The result is a toast."""
     user_id = tap.actor
     profile = SWITCH_DATA.fullmatch(tap.data)[1]
     trace_id = activity.new_trace_id()
@@ -197,7 +197,8 @@ def handle_switch_callback(tap):
         print(f"chat callback {tap.data} under no label")
         record("refused", "not the bridge's own button")
         return cards.ack(tap, NOT_OWN_CARD)
-    return queue_reply_tap(tap, reply_envelope(tap, SWITCH, trace_id, token=profile, label=label), record,
+    menu = {"message_id": tap.message} if tap.message not in (None, "") else {}
+    return queue_reply_tap(tap, reply_envelope(tap, SWITCH, trace_id, token=profile, label=label, **menu), record,
                            f"🔀 Switching to {label.removeprefix('▶ ')}…", f"switch to {profile}")
 
 

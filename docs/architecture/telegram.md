@@ -577,7 +577,10 @@ fires as `{"group_card_event": "todo_fire"}` with its text and scheduled time; n
 (`lib/chat/todos.py`, state in `todos.json`, written only by the worker) keeps one occurrence per
 (task, scheduled time), sends its **⏰ To-do** card with **Clear** through `chat_delivery`
 (private fallbacks explain how to move the to-do), and lists the group's open ones under the pinned card's **To-dos** menu (5 per page,
-**Previous** / **Next**, an item opens its detail with **Clear**, **Resend** and **Back**).
+**Previous** / **Next**, an item opens its detail with **Clear**, **Resend** and **Back**). A final choice that
+works (**Clear**, **Resend**, or a conversation picked under **Conversations**) closes the menu: the card goes back
+to its main view. A Resend whose card reached nobody keeps the to-do's detail open; navigation (**To-dos**, a page,
+an item, **Back**) works as before.
 
 - The occurrence is saved before its card goes out. A retried firing, an SQS re-delivery or a restart finds it and
   sends nothing; a card Telegram refused leaves the queue message for another try. A cleared occurrence stays as a

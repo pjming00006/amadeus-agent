@@ -314,7 +314,10 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   empty one on that profile, with no session and a handoff pointer `handoff` = `{"from": [conv_id, ...], "since",
   "label", "pending": true}`: "from" is the switched-from conversation's own "from" plus its `conv_id`, so A → B → C
   carries A's and B's turns. A "🔀 Switched profile" notice says how many turns go along (and whether the oldest were
-  cut) and that the owner's next message goes to that profile with them.
+  cut) and that the owner's next message goes to that profile with them. The menu then closes like ◂ Back: the tap
+  carries the answer's `message_id` and the tapped answer's buttons go back to the three reply buttons
+  (`close_switch_menu`). A failed edit is logged and leaves the menu open; the switch stands. A refused or dropped
+  tap leaves the menu open, so the owner can pick another profile.
 - The owner's next message in that conversation (`turn_core.chat_turn`, like `previous_summary`; also the first turn
   of a usage-limit fallback, which builds the same pointer, on any login: `chat_turn.switch_agent`) is a normal turn
   with the usual tools. The history goes before the message:
@@ -332,7 +335,8 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   128 KiB per-argument limit. A tap refused (not the owner, an out-of-date label, an unknown profile, the store
   unreadable): "❌ Not switched" with the profile and why, and the chat stays where it was. The conversation changed
   meanwhile (a `/new`) or the bridge stopped: dropped, silently for a `/new`. `chat.handoff_switch` records the
-  result.
+  result; an ok one has `menu` in its metadata (`closed`, or why the menu stayed open: `no_message`, `edit_failed`,
+  `edit_error`).
 
 Telegram's data for them is `chat:model`, `chat:back` and `chat:sw:<profile ID>` (profile IDs are at most 32
 bytes, under the 64-byte limit); the Lambda checks Switch model ▸ and ◂ Back by label, and a profile's tap by the

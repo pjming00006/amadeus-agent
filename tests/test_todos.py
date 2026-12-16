@@ -273,13 +273,25 @@ class TodoCardTest(unittest.TestCase):
         self.assertEqual(self.cards.todos.get(target)["state"], "open")
         original = self.todo_cards()[5]["ids"][-1]
         self.tg.sent_cards.pop((FIRST, original), None)  # the original message is gone
+        in_todo = self.card()["revision"]
         self.tap(f"resend:{target}")
         resent = self.todo_cards()[-1]
         self.assertEqual(resent["buttons"], [("Clear", f"todo:clear:{target}")])
+        self.assertEqual(self.card()["view"], "main", "a resend that worked closes the menu")
+        self.assertIn("To-dos: 7 open", self.message()["text"])
+        self.tap(f"clear:{target}", revision=in_todo)  # the closed menu's Clear: refused
+        self.assertEqual(self.cards.todos.get(target)["state"], "open")
+        self.tap("todos")
+        self.tap("page:1")
+        self.tap(f"open:{target}")
         self.tap(f"clear:{target}")
         item = self.cards.todos.get(target)
         self.assertEqual(item["state"], "cleared")
         self.assertEqual(len(self.edits(resent["ids"][-1])), 1, "the resent card is marked too")
+        self.assertEqual(self.card()["view"], "main", "a clear that worked closes the menu")
+        self.assertIn("To-dos: 6 open", self.message()["text"])
+        self.tap("todos")
+        self.tap("page:1")
         self.assertIn("Open: 6", self.message()["text"])
         self.assertNotIn("12/06", self.message()["text"])
         before = self.card()["revision"]
@@ -292,6 +304,22 @@ class TodoCardTest(unittest.TestCase):
         self.flush()
         self.tap("back")
         self.assertIn("To-dos: 7 open", self.message()["text"])
+
+    def test_pinned_menu_resend_that_fails_keeps_the_to_do_open(self):
+        """A Resend that reaches nobody keeps the menu on that to-do, so another tap is one away."""
+        self.promote()
+        self.fire()
+        target = self.oid()
+        self.tap("todos")
+        self.tap(f"open:{target}")
+        with mock.patch.object(self.cards, "send_todo_card", return_value=False) as send:
+            self.tap(f"resend:{target}")
+        send.assert_called_once()
+        self.assertEqual((self.card()["view"], self.card()["todo"]), ("todo", target))
+        self.assertIn("Due: Mon Dec 7 09:00 PST", self.message()["text"])
+        self.tap(f"resend:{target}")
+        self.assertEqual(len(self.todo_cards()), 2)
+        self.assertEqual(self.card()["view"], "main")
 
     def test_menu_is_scoped_to_its_group(self):
         self.promote()

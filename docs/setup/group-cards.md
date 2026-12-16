@@ -10,7 +10,8 @@
 
 A fired to-do (see [Scheduled tasks](scheduled-tasks.md)) shows as **To-dos: N open** on the card. Tap **To-dos**
 for the list (5 per page), then an item for its text and due time. **Clear** removes it from the card and marks its
-**⏰ To-do** message `✅ Cleared`. **Resend** posts its card again (with **Clear**) if the message is gone. The
+**⏰ To-do** message `✅ Cleared`. **Resend** posts its card again (with **Clear**) if the message is gone. Either
+one, once it works, returns the card to its main view; a Resend that fails keeps the to-do open for another tap. The
 card's own **Clear** works the same; a tap while the host sleeps waits and starts the host. A recurring to-do lists
 each firing separately; clearing one doesn't stop the next. Uncleared to-dos never expire.
 
@@ -45,6 +46,7 @@ Delete it if it appeared, then send `/overview off` and `/overview on` to retry.
 - To-dos: ask the agent in the group for a to-do a few minutes ahead, tap **Confirm**, and wait for the
   **⏰ To-do** card. Check the pinned card shows **To-dos: 1 open**. Tap **Clear** on the to-do card: it gets
   `✅ Cleared` and leaves the pinned card. Make a second one; when it fires, open **To-dos**, tap it, tap
-  **Resend** (a new card with **Clear** arrives), then **Clear** in the menu: both cards get `✅ Cleared`. Tap
+  **Resend** (a new card with **Clear** arrives and the pinned card returns to its main view), then open the to-do
+  again and tap **Clear** in the menu: both cards get `✅ Cleared` and the card returns to its main view. Tap
   the old **Clear** again and confirm nothing changes.
 - Send `/overview off` and confirm the card is unpinned and the other pin stays in place.
