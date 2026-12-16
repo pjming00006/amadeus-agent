@@ -105,7 +105,8 @@ from chat import mail_turns
 from chat import chat_files, chat_quotes
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
-from chat import owner_notice, task_execution, transcript_record, unattended_turn
+from chat import chat_reply, owner_notice, task_execution, transcript_record, unattended_turn
+from chat import turn_channel as turn_channel_api
 from chat.notice_format import notice
 from chat import bridge_buttons
 from chat.bridge_controls import COMMANDS, command_name  # noqa: F401
@@ -220,7 +221,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
               task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False,
               replay_check=None, sandbox=None, reply_texts=False):
     """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace. reply_texts: an
-    owner chat turn, whose reply is every assistant message of the turn (RA_REPLY_TEXTS, chat_reply.joined_reply)."""
+    owner chat turn, whose reply has every assistant message of the turn (RA_REPLY_TEXTS, chat_reply.Reply)."""
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
                                 message_chars=len(text or ""))
@@ -306,6 +307,16 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
 
 def labeled(profile, reply):
     return f"[{profile}] {reply}"
+
+
+def answer_of(reply, decorate):
+    """An owner chat turn's reply as the channel gets it -> (text, process). text: the final answer through
+    decorate (the profile label, notes); process: turn_channel.Process with the earlier messages kept
+    (chat_reply.Reply), whose joined text goes through decorate too, or None when there are none."""
+    kept = getattr(reply, "process", ())
+    if not kept:
+        return decorate(str(reply)), None
+    return decorate(reply.final), turn_channel_api.Process(tuple(kept), decorate(str(reply)))
 
 
 # --- Messages ----------------------------------------------------------------
@@ -459,7 +470,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     route = None
     if ordered:
         selected, route = plan_route(route_state, selected, registry, account)
-    # reply_texts: the owner sees every assistant message of the turn, not only the last (chat_reply.joined_reply).
+    # reply_texts: the owner sees the final answer and the turn's earlier messages (chat_reply.Reply, answer_of).
     options = dict(named_profiles.launch_args(profiles, dest), ordered=True, reply_texts=True)
     if not unavailable:
         if not dest:
@@ -566,16 +577,20 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     if not commit_turn(state, key, turn, agent, account, session, "turn", update):
         record("aborted")
         return
-    ids, parts, display, outcome, buttons = [], [], "", "error", None
+    ids, parts, display, outcome, buttons, process = [], [], "", "error", None, None
     try:
         if limit is not None:
             if route is None:
                 limit_notice(channel, msg, label, limit, note=fallback_note, last=history_note)
         else:
-            display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
-            display = chat_handoff.with_noted(history_note, display)
+            def decorate(text):
+                plain = failed or profile_id == chat_selection.legacy_id(default_agent())
+                return chat_handoff.with_noted(history_note, text if plain else labeled(label, text))
+            display, process = answer_of(reply, decorate)
             buttons = answer_buttons(channel, failed)
-            ids, parts = send_turn_reply(channel, msg, display, inbound, buttons=buttons)
+            answer = send_turn_reply(channel, msg, display, inbound, buttons=buttons, process=process)
+            ids, parts = answer.ids, answer.parts
+            chat_reply.reply_event(trace["trace_id"], reply, truncated=answer.process_truncated)
         outcome = transcript_record.reply_outcome(trace, limited=limit is not None, delivered=bool(ids))
         conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
         conversations.save_reply(state, key, turn.lock, save_state, conv, ids, reply, parts, bool(buttons))
@@ -585,7 +600,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                                   last=history_note)
     finally:
         if not turn.transcript_recorded:  # An automatic fallback can finish and record this turn.
-            record(outcome, transcript_record.delivered_text(parts, display) if ids else "")
+            record(outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
 

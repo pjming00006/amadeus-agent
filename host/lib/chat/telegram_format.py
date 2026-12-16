@@ -414,6 +414,39 @@ def chunks(text, limit=4000):
     return [(part.html, part.plain) for part in message_chunks(text, limit)]
 
 
+PROCESS_LABEL = "Earlier messages"
+PROCESS_CUT = "… older part cut"
+
+
+def process_block(body, cut=False):
+    """An owner chat turn's earlier messages (Markdown, already capped: chat_reply.capped_process) as one part: a
+    bold label line, then the messages in an expandable blockquote (Bot API "blockquote expandable"; Telegram
+    shows its first lines and the owner taps to open it). Inside it, lines keep their inline formatting; headings
+    are bold, quote markers and code fences are dropped (a blockquote can't hold another block). cut: the older
+    part was left out, marked on the first line. The part adds nothing to the transcript spans (the bridge keeps
+    the joined text, lib/chat/transcript_record.py delivered_text)."""
+    lines, fenced = [], False
+    for line in body.split("\n"):
+        if FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            lines.append(esc(line))
+            continue
+        heading = HEADING.match(line)
+        if heading:
+            lines.append(f"<b>{inline(heading.group(1))}</b>")
+            continue
+        lines.append(paragraph_line(QUOTE.sub("", line, count=1)))
+    inner = "\n".join(lines).strip("\n")
+    if not balanced(inner):
+        inner = esc(body)
+    mark = f"<i>{esc(PROCESS_CUT)}</i>\n" if cut else ""
+    rendered = f"<b>{esc(PROCESS_LABEL)}</b>\n<blockquote expandable>{mark}{inner}</blockquote>"
+    plain = f"{PROCESS_LABEL}\n" + (f"{PROCESS_CUT}\n" if cut else "") + body
+    return MessageChunk(rendered, plain, "", "")
+
+
 def to_html(text):
     """The whole reply as one HTML string (no length limit)."""
     return "\n\n".join(h for h, _ in chunks(text, limit=1 << 30))

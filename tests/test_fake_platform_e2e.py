@@ -237,7 +237,8 @@ class Agent:
         if "[Record of this conversation before the switch" in prompt:  # Switch model ▸ or a fallback
             return "You said hi; I said hello."
         if "answer, then check" in prompt and env.get("RA_REPLY_TEXTS") == "1":  # an answer, a tool, a closing line
-            return {"text": "Checked, all good.", "texts": ["The answer is 42.", "Checked, all good."]}
+            return {"text": "Checked, all good.", "texts": ["The answer is 42.", "The answer is 42.",
+                                                            "Checked, all **good**", "Checked, all good."]}
         if "remind me" in prompt.lower():
             out = self.agent_tasks(env, "create", "--at", self.world.at.strftime("%Y-%m-%d %H:%M"),
                                    "--summary", self.world.at.strftime("%a %b %-d, %H:%M"),
@@ -571,18 +572,19 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assert_nothing_reached_telegram()
 
     def test_a_chat_reply_carries_every_message_of_the_turn(self):
-        """An owner chat turn where the agent writes an answer, runs a tool, then writes a closing line: one reply
-        with both texts in order, and the transcript store records that same reply."""
+        """An owner chat turn where the agent writes an answer (twice), runs a tool, drafts the closing line, then
+        writes it: fakechat has no collapsible block, so one reply with the answer and the closing line once each, in
+        order (the repeat and the draft dropped), and the transcript store records that same reply."""
         day = support.file_transcripts(self, self.home)
         dm = self.world.dm()
         self.say("answer, then check")
         self.run_bridge("the chat turn")
         self.assertEqual(self.agent.envs[-1]["RA_REPLY_TEXTS"], "1")
         [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
-        self.assertIn("The answer is 42.\n\nChecked, all good.", answer.text)
-        self.assertEqual(answer.text.count("Checked, all good."), 1)
+        self.assertTrue(answer.text.endswith("The answer is 42.\n\nChecked, all good."), answer.text)
+        self.assertEqual((answer.text.count("The answer is 42."), answer.text.count("Checked, all")), (1, 1))
         [stored] = [json.loads(ln) for ln in day.read_text().splitlines()]
-        self.assertIn("The answer is 42.\n\nChecked, all good.", stored["reply_text"])
+        self.assertEqual(stored["reply_text"], answer.text)
         self.assert_nothing_reached_telegram()
 
     def test_switch_model_tap_on_an_answer(self):

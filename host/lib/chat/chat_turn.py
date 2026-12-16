@@ -15,7 +15,7 @@ import job_routes
 import named_profiles
 import route_dispatch
 from chat import owner_notice
-from chat import chat_handoff, chat_idle, chat_selection, conversations, transcript_record
+from chat import chat_handoff, chat_idle, chat_reply, chat_selection, conversations, transcript_record
 from chat.chat_history import remember
 from chat.chat_reply import limit_note, parse_reply, profile_error
 from chat.text_turn import InboundText
@@ -424,20 +424,24 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
         append("aborted")
         return
-    display, ids, parts, outcome = "", [], [], "error"
+    display, ids, parts, outcome, process = "", [], [], "error", None
     try:
         if limit is not None:
             outcome = transcript_record.reply_outcome(trace, limited=True)
             return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
                                   inbound=inbound, last=history_note)
-        display = chat_handoff.with_noted(history_note, reply if failed else tb.labeled(label, reply))
+        display, process = tb.answer_of(reply, lambda text: chat_handoff.with_noted(
+            history_note, text if failed else tb.labeled(label, text)))
         buttons = tb.answer_buttons(channel, failed)
-        ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons)
+        answer = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons,
+                                    process=process)
+        ids, parts = answer.ids, answer.parts
+        chat_reply.reply_event(trace["trace_id"], reply, truncated=answer.process_truncated)
         outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
         conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts, bool(buttons))
     finally:
         if not turn.transcript_recorded:
-            append(outcome, transcript_record.delivered_text(parts, display) if ids else "")
+            append(outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
 
