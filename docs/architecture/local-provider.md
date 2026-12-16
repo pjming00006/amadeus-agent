@@ -64,10 +64,13 @@ rewrite):
 - `model_context_window=<window>`: the alias's `context_window` in `host/gateway/models.json`, passed through the
   gateway's client file (`context_windows`). For `local-qwen` it's 45056, the box's `MAX_MODEL_LEN`
   (`scripts/gpu-model/settings.env`); `tests/test_gpu_model.py` keeps the two equal, so change both together.
-- `model_auto_compact_token_limit=<2/3 of it>` (30,037): Codex compacts the conversation past that.
+- `model_auto_compact_token_limit=<2/3 of it>` (30,037): Codex compacts the conversation past that. Chat turns
+  use the owner's `chat_compact_at_tokens` instead, with 2/3 of the window as the upper bound
+  ([Chat compaction](chat-compaction.md#compaction-point)). Other turns keep 2/3.
 
 Both option names are in the pinned Codex 0.173.0 binary's config schema (checked in the binary, not run
-against the model). An alias without a `context_window` (`luna`) gets neither: Codex's own values. If the box
+against the model). An alias without a `context_window` (`luna`) gets no window: Codex's own. On a chat turn it
+still gets the compaction point, at most 128,000; on other turns neither option. If the box
 falls back to the 16-bit KV cache (`FALLBACK_MAX_MODEL_LEN` 28,672), the threshold is above the real window and a
 long conversation can still hit vLLM's limit (a plain 4xx error).
 

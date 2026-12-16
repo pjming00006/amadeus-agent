@@ -300,10 +300,37 @@ provider_chat() {
     fi
     bin=claude
   fi
+  # Chat turns: auto-compaction at the profile's compaction point, as a percent of the window this profile's
+  # last chat turn reported (capabilities.py chat_launch; none before a window is known: the CLI's default).
+  local compact=() item
+  chat_compaction_launch claude "${RA_MODEL:-}"
+  for item in "${CHAT_COMPACT_ITEMS[@]}"; do
+    if [[ "$item" =~ ^CLAUDE_[A-Z_]+=[0-9]+$ ]]; then compact+=("$item"); fi
+  done
+  if [ -z "$CHAT_COMPACT_AT" ]; then
+    claude_chat_run "$bin" -- "${args[@]}"
+    return
+  fi
+  local out rc=0
+  out=$(claude_chat_run "$bin" "${compact[@]}" -- "${args[@]}") || rc=$?
+  chat_compaction_finish claude "${RA_MODEL:-}" "$CHAT_COMPACT_AT" "$CHAT_COMPACT_WINDOW" <<<"$out"
+  return "$rc"
+}
+
+# claude_chat_run BIN [VAR=value...] -- ARG...: the CLI with the dev-job guard PATH and any extra environment,
+# message from $msg -> the provider_chat JSON line.
+claude_chat_run() {
+  local bin=$1 vars=()
+  shift
+  while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Z_]+= ]]; do
+    vars+=("$1")
+    shift
+  done
+  [ "${1:-}" = -- ] && shift
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" < <(printf '%s' "$msg")
+    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "${vars[@]}" "$bin" "$@" < <(printf '%s' "$msg")
   else
-    claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" < <(printf '%s' "$msg") | claude_chat_json
+    claude_chat_command env "PATH=$(cli_guard_path)" "${vars[@]}" "$bin" "$@" < <(printf '%s' "$msg") | claude_chat_json
   fi
 }
 
@@ -540,6 +567,10 @@ claude_parse() {
                    (.modelUsage | to_entries | max_by(.value.costUSD // 0) | .key?) else null end)
                 // (if $ENV.RA_READONLY == "1" and ($ENV.RA_MODEL // "") != "" then $ENV.RA_MODEL else null end)),
         duration_ms, num_turns, total_cost_usd,
+        # The window the CLI used, the main model one (chat compaction, lib/model_capabilities.py).
+        context_window: ((.modelUsage | if type == "object" then
+                            (to_entries | max_by(.value.costUSD // 0) | .value.contextWindow?) else null end
+                          | numbers | floor) // null),
         usage: ((.usage // {}) as $u | {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}

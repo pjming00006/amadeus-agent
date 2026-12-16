@@ -17,6 +17,7 @@
   reads an empty temporary store (TRANSCRIPTS), never /srv/agent/transcripts
 - lib/chat/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - host_config.TF_PLUGIN_CACHE (the shared Terraform provider cache) -> a temporary dir
+- lib/model_capabilities.py: observed context windows (WINDOWS) -> a temporary file
 - lib/devjobs/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
 - lib/mcp_host/mcp_runtime.py: download progress stays out of unattended stderr and is available to test captures
@@ -482,6 +483,20 @@ def write_routes(rules, changed=1, *, chain=None):
 
 
 _isolate_job_routes()
+
+CONTEXT_WINDOWS = pathlib.Path(tempfile.mkdtemp(prefix="ra-context-windows-"))
+atexit.register(shutil.rmtree, CONTEXT_WINDOWS, True)
+
+
+def _isolate_context_windows():
+    """lib/model_capabilities.py keeps observed context windows per profile in a throwaway file, never the host's
+    ~/.local/state/remote-agent/context-windows.json."""
+    import model_capabilities  # host/lib
+
+    model_capabilities.WINDOWS = CONTEXT_WINDOWS / "context-windows.json"
+
+
+_isolate_context_windows()
 
 
 def point_traces(mod):
