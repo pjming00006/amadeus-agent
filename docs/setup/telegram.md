@@ -114,9 +114,9 @@ a new conversation on that profile, says how many turns it carries, and the menu
 next message there goes to the new profile with the earlier messages and replies (from the protected transcripts, no
 tool output) quoted before it, as an ordinary turn with the usual tools. If the bot can't switch (nothing to carry
 over, or the transcripts can't be read) it says "❌ Not switched" or "❌ Nothing to carry over", the chat stays where it
-was and the menu stays open for another pick. Buttons from before this change (on old idle notices) only say they are
-out of date. **New + Summary** was removed (long chats compact by themselves, and Switch model ▸ carries the history
-to another profile): on an older answer its button only says "This button was removed." and does nothing.
+was and the menu stays open for another pick. The older token buttons on old idle notices only say they are out of
+date. **New + Summary** was removed (long chats compact by themselves, and Switch model ▸ carries the history to
+another profile): on an older answer or idle card its button only says "This button was removed." and does nothing.
 
 **Long conversations.** `chat_compact_at_tokens` (default 200,000) sets the requested compaction point, capped
 at 2/3 of the model's window when known. Change it with `/settings set chat_compact_at_tokens 150000`.
