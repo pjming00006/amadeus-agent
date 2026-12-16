@@ -4,9 +4,11 @@ Chat compaction (docs/architecture/chat-compaction.md): each provider adapter re
 CLI used for a chat turn ("context_window" in the provider_chat metrics). record_window() keeps the last one
 per profile (provider, account, model), so a new conversation on that profile starts with it. compact_at()
 turns the owner's chat_compact_at_tokens setting into the profile's compaction point, and each adapter's
-chat_launch() maps that point to its CLI's flag or environment variable. Run as a script by provider.sh
-(lib/common.sh chat_compaction): `launch PROVIDER ACCOUNT MODEL [WINDOW]` prints the compaction point, the window (0 =
-unknown), then the adapter's launch items, one per line; `record PROVIDER ACCOUNT MODEL WINDOW` saves an observed window.
+chat_launch() maps that point to its CLI's flag or environment variable. Run by provider.sh through
+lib/common.sh chat_compaction:
+  launch PROVIDER ACCOUNT MODEL [WINDOW]   the compaction point, the window (0 = unknown), then the adapter's
+                                           launch items, one per line
+  record PROVIDER ACCOUNT MODEL WINDOW     saves an observed window (a chat.context_window action event)
 """
 
 from dataclasses import dataclass, field, replace
@@ -23,6 +25,7 @@ import host_config
 import named_profiles
 from chat import chat_selection, chat_turn
 from ra_common import destinations
+from tracing import tracing
 
 PROVIDERS = ("claude", "codex", "deepseek", "local")
 T = TypeVar("T")
@@ -231,11 +234,13 @@ def main(argv=None):
         print("\n".join([str(point), str(window or 0), *items]))
         return 0
     if len(args) == 5 and args[0] == "record":
-        try:
-            window = int(args[4])
-        except ValueError:
+        provider = args[1] if args[1] in PROVIDERS else None
+        window = int(args[4]) if args[4].isdecimal() else None
+        if not record_window(*args[1:4], window):
+            tracing.write_action("chat", "chat.context_window", "refused", "invalid_window", provider=provider)
             return 2
-        return 0 if record_window(*args[1:4], window) else 2
+        tracing.write_action("chat", "chat.context_window", "ok", None, provider=provider, window=window)
+        return 0
     print("usage: model_capabilities.py launch PROVIDER ACCOUNT MODEL [WINDOW] | record PROVIDER ACCOUNT MODEL WINDOW",
           file=sys.stderr)
     return 2

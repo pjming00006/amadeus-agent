@@ -129,6 +129,13 @@ class ObservedWindowTest(unittest.TestCase):
                          (0, "200000\n1000000\nCLAUDE_AUTOCOMPACT_PCT_OVERRIDE=20\n"))
         self.assertEqual(self.run_main("record", "claude", "main", "m-a", "x")[0], 2)
         self.assertEqual(self.run_main("launch")[0], 2)
+        events = [json.loads(line)
+                  for f in (pathlib.Path(os.environ["RA_TRACES"]) / "turns").glob("*.jsonl")
+                  for line in f.read_text().splitlines() if '"chat.context_window"' in line]
+        self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in events[-2:]], [
+            ("ok", None, {"provider": "claude", "window": 1_000_000}),
+            ("refused", "invalid_window", {"provider": "claude"}),
+        ], "metadata only: no model or account names")
 
     def run_main(self, *args):
         import contextlib
