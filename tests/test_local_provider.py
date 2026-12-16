@@ -371,7 +371,7 @@ class LocalChatTest(GatewayChatHarness):
         self.chat()
         self.assertFalse([a for a in self.args() if "context_window" in a], "a bad value is left out")
 
-    def box_down_turn(self, state, text=None):
+    def box_down_turn(self, state, text=None, **env):
         self.gpu.write_text("#!/bin/sh\n")
         self.gpu.chmod(0o755)
         events = [{"type": "thread.started", "thread_id": "t1"}]
@@ -381,7 +381,7 @@ class LocalChatTest(GatewayChatHarness):
                                                                    "which may cause temporary errors."}})
         self.events(events)
         return self.chat(RA_GPU_READY="1", FAKE_CODEX_RC="1",
-                         FAKE_GPU_STATUS=json.dumps({"state": state}) if state else "")
+                         FAKE_GPU_STATUS=json.dumps({"state": state}) if state else "", **env)
 
     def test_box_gone_mid_turn_says_so(self):
         out = self.box_down_turn("stopped")
@@ -398,6 +398,14 @@ class LocalChatTest(GatewayChatHarness):
         self.assertNotIn("unavailable", out)
         self.assertTrue(out["text"].startswith("Stopping the GPU box now."))
         self.assertIn("The local model box is stopping, so this turn ended here.", out["text"])
+
+    def test_box_stopped_note_ends_the_chat_reply_texts_too(self):
+        # An owner chat turn (RA_REPLY_TEXTS=1): the note is on the last text, so the joined reply has it once.
+        out = self.box_down_turn("stopping", text="Stopping the GPU box now.", RA_REPLY_TEXTS="1")
+        self.assertEqual(out["texts"], [out["text"]])
+        reply = chat_reply.parse_reply("local", 0, json.dumps(out), "")[1]
+        self.assertEqual(reply.count("so this turn ended here"), 1)
+        self.assertTrue(reply.startswith("Stopping the GPU box now."))
 
     def test_healthy_or_unknown_box_keeps_codex_error(self):
         for state in ("healthy", None, "absent"):

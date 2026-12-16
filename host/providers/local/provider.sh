@@ -250,13 +250,16 @@ local_box_state() {
 # local_box_down STATE: a failed turn's JSON line (stdin) when the GPU box isn't healthy (STATE) -> a clear line
 # instead of Codex's own text for a backend that's gone (with a stopped box it said "We're currently
 # experiencing high demand"). A reply the model already gave (e.g. before its own `sudo ra-gpu stop`) is kept,
-# with one line saying the turn ended there, and doesn't fall back (no repeat of its tool calls elsewhere);
+# with one line saying the turn ended there (also on the last of "texts", RA_REPLY_TEXTS), and doesn't fall back
+# (no repeat of its tool calls elsewhere);
 # without one the turn falls back, like any turn whose model went away.
 local_box_down() {
   jq -c --arg st "$1" '
     if (.text // "") != "" then
       del(.unavailable, .safe_retry) | .error = null
-      | .text += "\n\n_The local model box is \($st), so this turn ended here._"
+      | "\n\n_The local model box is \($st), so this turn ended here._" as $note
+      | .text += $note
+      | if (.texts | type) == "array" and (.texts | length) > 0 then .texts[-1] += $note else . end
     else
       .error = "the local model box is \($st): the model couldn'"'"'t be reached"
       | .unavailable = "the GPU box is \($st)"

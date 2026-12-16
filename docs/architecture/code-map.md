@@ -22,7 +22,8 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
                             provider_features for images/documents/usage;
                             provider_chat prints {"session_id","text","error"} (+ optional "metrics" for
-                            the turn trace event, lib/tracing/tracing.py; "texts" with RA_REPLY_TEXTS=1) and, on a usage limit,
+                            the turn trace event, lib/tracing/tracing.py; "texts" with RA_REPLY_TEXTS=1: owner chat
+                            turns, whose reply is all of them, and dev-job reviews) and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header;
                             ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
 host/providers/<name>/cli-pin.json  the CLI's pinned version + sha256s (scripts/cli-pin.py, make cli-pin; installed
@@ -79,7 +80,8 @@ host/lib/devjobs/dev_job_decision.py owner decisions on finished dev jobs, 4 h l
 host/lib/prompts/job-decision.md    the read-only decision turn (findings in an untrusted block)
 host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/devjobs/dev_job_routing.py   dev profile readiness and replay-safe first-turn fallback
-host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
+host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit, joined_reply: a chat turn's
+                            "texts" as one reply) + the NO_UPDATE rule for task runs
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
 host/bin/ra-settings             Show runtime settings or propose an owner-approved change
 host/rootlib/ra_common/user_settings.py  Settings registry and conditional S3 storage shared by Lambda and host

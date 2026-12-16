@@ -120,7 +120,7 @@ Dev jobs reuse `provider_chat` with four extra variables: `RA_CLI_GUARD` (stubs 
 [Background dev jobs](dev-jobs.md#background-dev-jobs)), `RA_WORKDIR` (the job's git worktree), `RA_REPLY_TEXTS=1` for
 reviews (the reply line gets `"texts"`, every assistant message of the turn: Claude switches to
 `--output-format stream-json --verbose` for it, subagents' messages left out; Codex lists its `agent_message`
-items) and `RA_READONLY=1` for the reviewer. For Claude, this limits tools to Read, Grep, Glob and Bash.
+items; owner chat turns ask for it too, [Turn channel](chat-channels.md#turn-channel)) and `RA_READONLY=1` for the reviewer. For Claude, this limits tools to Read, Grep, Glob and Bash.
 `--permission-mode dontAsk` and the allowlist limit shell commands to `git diff/log/show/status` and
 `make validate`. Claude uses the profile's review pin, then `agent_settings.review_model`, then
 `claude-opus-5-5`.
