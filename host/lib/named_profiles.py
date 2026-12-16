@@ -63,12 +63,13 @@ def task_list_catalog():
 
 
 def report(destination, config):
-    """Project the stable resolved ID and binding into the capability report."""
+    """Project the stable resolved ID and binding into the capability report, as a chat turn on the profile
+    launches (observed window, chat compaction point)."""
     import model_capabilities
 
     target = model_capabilities.Destination(destination.ref.id, destination.agent, destination.account,
                                             destination.alias)
-    return model_capabilities.describe(target, config)
+    return model_capabilities.chat_report(model_capabilities.describe(target, config))
 
 
 def launch_args(profiles, destination):

@@ -433,9 +433,10 @@ refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `
 recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
 reply starts a new idle period.
 
-A reply at or above `agent_settings.chat_context_nudge_tokens` (default `120000`, `0` = off) uses that same
-edit path immediately. Each conversation keeps the highest threshold it reached, starting at the setting and
-increasing in steps of 80,000. A reply can pass several thresholds and shows one nudge for the highest.
+A reply whose context passes the conversation's compaction point by 25% (compaction evidently isn't working; see
+[Chat compaction](chat-compaction.md#long-chat-nudge)) uses that same edit path immediately. Each conversation
+keeps the highest threshold it reached, starting there and increasing in steps of 80,000. The old
+`agent_settings.chat_context_nudge_tokens` is ignored. A reply can pass several thresholds and shows one nudge for the highest.
 Unknown context skips the nudge. The size nudge counts as the notice for that reply. It writes a
 `chat.context_nudge` action with the threshold, token estimate and delivery mode. A subsequent chat turn
 receives `[Context: ~150K tokens per call]` under the time and chat headers if the previous reply's estimate

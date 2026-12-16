@@ -89,7 +89,8 @@ Estimated spend this month: $0.64 · 12 calls
 The estimate covers traced model calls at the published rates as of 2026-12-07.
 
 **Context window: 262,144 tokens** (256K) for both, though DeepSeek serves 1M. Codex compacts at 2/3 of it
-(174,762). Why not more:
+(174,762), or earlier in chats when `chat_compact_at_tokens` is lower ([Chat compaction](chat-compaction.md)).
+Why not more:
 
 - Every model call resends the whole prompt. At peak, 175K uncached input tokens cost about $0.05 for Flash or
   $0.23 for Pro. A longer window means fewer, larger calls against the daily budget.

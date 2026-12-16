@@ -4,7 +4,8 @@ A conversation's every turn re-reads all of its context, and after a long pause 
 prompt cache has expired, so a new topic sent into an old conversation costs the most. When the
 chat's current conversation has had no new owner message for chat_idle_notice_minutes (agent_settings,
 default 30, 0 = off) after the agent's last reply, the bridge shows ONE notice per idle period.
-Size nudges use the same delivery and state immediately after a reply crosses a new threshold.
+Size nudges use the same delivery and state immediately after a reply crosses a new threshold: past the
+conversation's compaction point + 25% (nudge_tokens), so they only fire when compaction isn't working.
 
 The notices have no buttons of their own: every agent answer already carries the stateless "New Conversation" and
 "New + Summary" pair on its last part (lib/chat/bridge_buttons.py reply_buttons(); a tap acts on the chat as it is
@@ -20,7 +21,7 @@ Skipped: no session yet, a turn running or waiting for that chat, or the last tu
 under MIN_CONTEXT_TOKENS. The numbers come from the last turn's "metrics" (provider_chat, see
 lib/tracing/tracing.py); unknown ones are left out. State in the chat (survives a restart):
   last_reply (conversation)   epoch of the agent's last reply; a new one starts a new idle period
-  ctx (conversation)          {"tokens", "cost"} of the last turn
+  ctx (conversation)          {"tokens", "cost", "window", "compact_at"} of the last turn (context_of)
   reply_msg (chat)            the last reply's last part as sent (lib/chat/conversations.py reply_sent)
   idle (chat)                 {"at", "conv", "reply"}: the notice shown for that conversation's last_reply
   context_nudge (conversation)  last threshold reached by a size notice
@@ -50,21 +51,35 @@ def minutes(cfg=None):
     return host_config.chat_idle_notice_minutes(cfg)
 
 
-def nudge_tokens(cfg=None):
-    return host_config.nonnegative_setting("chat_context_nudge_tokens", 120_000, cfg)
+def nudge_tokens(ctx=None):
+    """The context size past which the size nudge fires: the conversation's compaction point (the one its last
+    turn launched with, else min(default setting, 2/3 of its window)) + 25%, i.e. compaction evidently isn't
+    working. The old fixed threshold, agent_settings.chat_context_nudge_tokens, is ignored."""
+    import model_capabilities  # not at import: model_capabilities -> chat_turn -> this module
+
+    ctx = ctx if isinstance(ctx, dict) else {}
+    point = ctx.get("compact_at")
+    if not (type(point) is int and point > 0):
+        point = model_capabilities.compact_at(model_capabilities.COMPACT_DEFAULT, ctx.get("window"))
+    return model_capabilities.nudge_at(point)
 
 
 def context_of(metrics):
-    """{"tokens", "cost"} from a turn's metrics (either may be None). tokens ~ the prompt size of
-    one model call: input + cache reads + cache writes, divided by the turn's model calls
-    (num_turns). Without num_turns (Codex: its usage sums every model call of the turn, so one
-    tool-heavy turn would look huge) the size is unknown. Codex reports cached tokens as part of
-    input_tokens (claude doesn't), so cache reads are only added when they're larger than input."""
+    """{"tokens", "cost", "window", "compact_at"} from a turn's metrics (any may be None). tokens ~ the prompt size
+    of one model call: the last call's input when the provider reports it (context_tokens: Codex, from its
+    rollout), else input + cache reads + cache writes, divided by the turn's model calls (num_turns). Without
+    either (Codex's usage sums every model call of the turn, so one tool-heavy turn would look huge) the size is
+    unknown. Codex reports cached tokens as part of input_tokens (claude doesn't), so cache reads are only added
+    when they're larger than input. window: the context window the CLI used; compact_at: the chat compaction point
+    the turn launched with (lib/model_capabilities.py)."""
     m = metrics if isinstance(metrics, dict) else {}
     u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
 
     def num(v):
         return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else 0
+
+    def count(v):
+        return v if type(v) is int and v > 0 else None
 
     inp, read, write = num(u.get("input_tokens")), num(u.get("cache_read_input_tokens")), \
         num(u.get("cache_creation_input_tokens"))
@@ -72,8 +87,13 @@ def context_of(metrics):
     calls = m.get("num_turns")
     calls = calls if isinstance(calls, int) and not isinstance(calls, bool) and calls > 0 else None
     cost = m.get("total_cost_usd")
-    return {"tokens": int(total / calls) if total and calls else None,
-            "cost": round(cost, 2) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None}
+    tokens = count(m.get("context_tokens"))
+    out = {"tokens": tokens or (int(total / calls) if total and calls else None),
+           "cost": round(cost, 2) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None}
+    for key, field in (("window", "context_window"), ("compact_at", "compact_at_tokens")):
+        if count(m.get(field)):
+            out[key] = m[field]
+    return out
 
 
 def owner_wrote_since(chat, t):
@@ -190,12 +210,11 @@ def show(notices, chat_id, info, target, trace_id, threshold=None):
 
 def nudge(notices, state, key, turn, save, chat_id, conv, trace_id):
     """Check the just-sent reply and share the idle notice's delivery path."""
-    limit = nudge_tokens()
     with turn.lock:
         chat = state.get(key) or {}
         if chat.get("conv_id") != conv or not chat.get("session") or owner_wrote_since(chat, chat.get("last_reply")):
             return
-        threshold = nudge_threshold(chat, limit)
+        threshold = nudge_threshold(chat, nudge_tokens(chat.get("ctx")))
         if threshold is None:
             return
         t, info = time.time(), dict(chat["ctx"])
