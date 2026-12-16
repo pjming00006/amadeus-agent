@@ -20,7 +20,8 @@ thread_id (the turn event's session_id), else the resumed id. tool_use_id: the i
 within a session only; join on trace_id + session_id).
 
 Same privacy rule as Claude's hook: program names (Codex's `bash -lc '...'` wrapper unwrapped), never
-arguments or output; extensions and counts for file changes; the MCP server and tool; sizes in chars.
+arguments or output; extensions and counts for file changes; the MCP server and tool; sizes in chars;
+the names of shared agent-memory files a command or file change touched (lib/tracing/memory_files.py).
 
 Never loses or changes the stream: every line is written out as it came, before it is looked at, and
 any parsing or writing error is swallowed. If this script can't even start, provider_chat falls back
@@ -34,6 +35,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "lib"))
+from tracing import memory_files  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 PROVIDERS = ("codex", "local", "deepseek")  # the providers that run Codex (a fixed set: the name goes into the events)
@@ -89,6 +91,7 @@ class Tracer:
                 ok = ok and exit_code == 0
             meta.update(program=tracing.main_program(progs), programs=progs,
                         command_chars=len(cmd) if isinstance(cmd, str) else None)
+            meta.update(memory_files.for_command(cmd))  # shared memory file names only
             response = item.get("aggregated_output")
         elif kind == "file":
             changes = [c for c in item.get("changes") or [] if isinstance(c, dict)]
@@ -98,6 +101,7 @@ class Tracer:
                 k = tracing.safe_name(c.get("kind")) or "other"
                 kinds[k] = kinds.get(k, 0) + 1
             meta.update(files=len(changes), exts=tracing.exts_of(paths), changes=kinds)
+            meta.update(memory_files.for_paths(paths))
         elif kind == "mcp":
             server = tracing.safe_name(item.get("server"), tracing.TOOL_NAME)
             tool = tracing.safe_name(item.get("tool"), tracing.TOOL_NAME)
