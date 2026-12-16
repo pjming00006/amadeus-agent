@@ -82,7 +82,7 @@ REGISTRY.update({
     "decision_wakes": quota("Decision wakes", 6, 0, 100, "per rolling 24 h, at least 10 minutes per conversation"),
     # Chat turns only; host/lib/model_capabilities.py caps it at 2/3 of the profile's observed window.
     "chat_compact_at_tokens": quota("Chat compaction", 200_000, 20_000, 1_000_000,
-                                    "tokens per call before a chat compacts, at most 2/3 of the model's window"),
+                                    "target tokens per call for compaction, at most 2/3 of a known window"),
 })
 
 # Protocol and tool ceilings are shared with enforcement. They have no write keys.

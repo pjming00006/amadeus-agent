@@ -152,7 +152,7 @@ def compact_at(setting, window):
 
 
 def nudge_at(point):
-    """Context size past which compaction evidently isn't working."""
+    """The first context size that is at least 25% above the requested compaction point."""
     return math.ceil(point * NUDGE_MARGIN)
 
 

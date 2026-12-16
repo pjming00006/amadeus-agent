@@ -4,8 +4,8 @@ A conversation's every turn re-reads all of its context, and after a long pause 
 prompt cache has expired, so a new topic sent into an old conversation costs the most. When the
 chat's current conversation has had no new owner message for chat_idle_notice_minutes (agent_settings,
 default 30, 0 = off) after the agent's last reply, the bridge shows ONE notice per idle period.
-Size nudges use the same delivery and state immediately after a reply crosses a new threshold: past the
-conversation's compaction point + 25% (nudge_tokens), so they only fire when compaction isn't working.
+Size nudges use the same delivery and state when a reply's context size is at least 25% above the
+requested compaction point (nudge_tokens).
 
 The notices have no buttons of their own: every agent answer already carries the stateless "New Conversation" and
 "New + Summary" pair on its last part (lib/chat/bridge_buttons.py reply_buttons(); a tap acts on the chat as it is
@@ -53,8 +53,8 @@ def minutes(cfg=None):
 
 def nudge_tokens(ctx=None):
     """The context size past which the size nudge fires: the conversation's compaction point (the one its last
-    turn launched with, else min(default setting, 2/3 of its window)) + 25%, i.e. compaction evidently isn't
-    working. The old fixed threshold, agent_settings.chat_context_nudge_tokens, is ignored."""
+    turn launched with, else the default capped by the window if known or 128,000 if unknown) + 25%.
+    The old fixed threshold, agent_settings.chat_context_nudge_tokens, is ignored."""
     import model_capabilities  # not at import: model_capabilities -> chat_turn -> this module
 
     ctx = ctx if isinstance(ctx, dict) else {}
