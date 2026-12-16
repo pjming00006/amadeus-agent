@@ -1134,7 +1134,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.switch((t + 2) * 1000)
         with mock.patch.object(tb.tracing, "write_action") as actions:
             self.tapped()
-        actions.assert_any_call("bridge", "chat.handoff_switch", "ok", None, "t_0123456789abcdef")
+        actions.assert_any_call("bridge", "chat.handoff_switch", "ok", None, "t_0123456789abcdef", menu="no_message")
         chat = self.chat()
         self.assertNotEqual(chat["conv_id"], old)
         self.assertEqual((chat["profile_id"], chat["session"]), ("codex-main", None))
@@ -1236,6 +1236,47 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertTrue(prompt.startswith(self.HEADING.format("claude-main", "; the oldest turns were cut to fit")))
         self.assertEqual(prompt, block + "third")
         self.assertTrue(day.exists())
+
+    def test_switch_model_closes_the_menu_only_when_it_switched(self):
+        """A profile tap that switches puts the tapped answer's buttons back to the reply buttons, like ◂ Back
+        (chat.handoff_switch says so in its metadata); a refused one leaves the menu open for another tap; a failed
+        edit leaves it open too, and the switch stands."""
+        self.transcripts()
+        t = self.idle_chat()
+        answer, conv = self.last_reply_id(), self.chat()["conv_id"]
+        edits = lambda: list(self.tg.__dict__.get("button_edits", []))  # noqa: E731
+        actions = self.enterContext(mock.patch.object(tb.tracing, "write_action"))
+        switches = lambda: [(c.args[2:4], c.kwargs) for c in actions.call_args_list  # noqa: E731
+                            if c.args[1] == "chat.handoff_switch"]
+        self.bridge.allowed = {USER, "43"}
+        for at, extra in ((1, {"user_id": "43"}), (2, {"label": "claude-main"}),
+                          (3, {"profile": "nosuch", "label": "nosuch"})):
+            self.switch((t + at) * 1000, message_id=answer, **extra)
+            self.tapped()
+        self.assertEqual(edits(), [], "a refused tap leaves the menu")
+        self.assertEqual(self.chat()["conv_id"], conv)
+        self.switch((t + 4) * 1000, message_id=answer)
+        self.tapped()
+        self.assertNotEqual(self.chat()["conv_id"], conv)
+        self.assertEqual(edits(), [(1, answer, REPLY_ROW)])
+        self.assertEqual(switches()[-1], (("ok", None), {"menu": "closed"}))
+        self.assertTrue(self.tg.texts()[-1].startswith("🔀 Switched profile"), self.tg.texts()[-1])
+        conv = self.chat()["conv_id"]
+        self.say("more", sent=(t + 5) * 1000)
+        with mock.patch.object(self.bridge.notices, "edit_buttons", return_value=False):
+            self.switch((t + 6) * 1000, profile="claude-main", label="claude-main", message_id=answer)
+            self.tapped()
+        self.assertNotEqual(self.chat()["conv_id"], conv, "the switch stands")
+        self.assertEqual(switches()[-1], (("ok", None), {"menu": "edit_failed"}))
+        self.assertTrue(self.tg.texts()[-1].startswith("🔀 Switched profile"), self.tg.texts()[-1])
+        conv = self.chat()["conv_id"]
+        self.say("again", sent=(t + 7) * 1000)
+        with mock.patch.object(self.bridge.notices, "edit_buttons", side_effect=RuntimeError("gone")):
+            self.switch((t + 8) * 1000, message_id=answer)
+            self.tapped()
+        self.assertNotEqual(self.chat()["conv_id"], conv, "the switch stands")
+        self.assertEqual(switches()[-1], (("ok", None), {"menu": "edit_error"}))
+        self.assertEqual(edits(), [(1, answer, REPLY_ROW)])
 
     def test_switch_model_quotes_every_line(self):
         """Every line of the carried history is quoted, whatever ends it: LF, CR LF, a lone CR, U+2028."""
@@ -1846,13 +1887,14 @@ class LambdaButtonsTest(unittest.TestCase):
                 self.assertEqual(self.queued, [])
 
     def test_switch_model_profile_tap(self):
-        """A profile's button (chat:sw:<profile ID>): owner only; queued with the profile ID and the tapped label,
-        which the bridge checks against its menu (a profile may be named like another button: "Retry"); no label is
-        refused."""
+        """A profile's button (chat:sw:<profile ID>): owner only; queued with the profile ID, the tapped label,
+        which the bridge checks against its menu (a profile may be named like another button: "Retry"), and the
+        tapped answer's message id (a switch that works closes its menu); no label is refused."""
         self.tap("chat:sw:codex-main", label="Codex · main")
         body, = self.queued
         self.assertEqual(body, {"command": "switch_model", "chat_id": 1, "user_id": USER, "token": "codex-main",
-                                "label": "Codex · main", "trace_id": body["trace_id"], "platform": "telegram"})
+                                "label": "Codex · main", "message_id": 7, "trace_id": body["trace_id"],
+                                "platform": "telegram"})
         self.assertEqual(self.api[-1], ("answerCallbackQuery",
                                         {"callback_query_id": "cb", "text": "🔀 Switching to Codex · main…"}))
         tap = self.h.activity.RECORDED[-1]

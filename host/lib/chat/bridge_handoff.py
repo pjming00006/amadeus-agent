@@ -57,21 +57,36 @@ class Handoff:
 
     def hide_switch_menu(self, body):
         """◂ Back: the answer's buttons go back to the reply buttons. Traced as chat.switch_back."""
-        def back():
-            chat_id, message_id = body["chat_id"], body.get("message_id")
-            if message_id in (None, ""):
-                return "refused", "no_message"
-            done = self.notices.edit_buttons(owner_notice.Origin(chat_id), message_id, bridge_buttons.reply_buttons())
-            return ("ok", None) if done else ("error", "edit_failed")
+        return traced("chat.switch_back", body, lambda: self.reply_buttons_back(body))
 
-        return traced("chat.switch_back", body, back)
+    def reply_buttons_back(self, body):
+        """The tapped answer's (body's message_id) buttons back to the three reply buttons: ◂ Back, and a profile tap
+        that switched. -> (outcome, reason)."""
+        chat_id, message_id = body["chat_id"], body.get("message_id")
+        if message_id in (None, ""):
+            return "refused", "no_message"
+        done = self.notices.edit_buttons(owner_notice.Origin(chat_id), message_id, bridge_buttons.reply_buttons())
+        return ("ok", None) if done else ("error", "edit_failed")
+
+    def close_switch_menu(self, body):
+        """After a switch: the profile menu closes like ◂ Back. A failed edit is logged and leaves the menu open; the
+        switch stands. -> "closed" or why not (a reason code for chat.handoff_switch's metadata)."""
+        try:
+            outcome, reason = self.reply_buttons_back(body)
+        except Exception as e:  # noqa: BLE001
+            outcome, reason = "error", "edit_error"
+            log(f"couldn't close the Switch model menu: {type(e).__name__}")
+        if outcome != "ok":
+            log(f"Switch model menu left open: {reason}")
+        return "closed" if outcome == "ok" else reason
 
     @host_config.turn_settings()
     def run_switch_model(self, body, turn):
         """A profile's button in the Switch model ▸ menu: in the chat's worker lane (like New + Summary), switch the
         conversation current when the worker takes the tap to that profile (switch_model). Owner only. No provider
-        runs: the history goes with the owner's next message. Superseded (the conversation changed meanwhile) is
-        dropped silently; any other failure says "Not switched" and the chat stays where it is."""
+        runs: the history goes with the owner's next message, and the tapped answer's menu closes back to the reply
+        buttons (close_switch_menu). Superseded (the conversation changed meanwhile) is dropped silently; any other
+        failure says "Not switched", and the chat and the open menu stay as they are."""
         why = {}
         try:
             outcome, reason = self.switch_model(body, turn, why)
@@ -93,8 +108,8 @@ class Handoff:
         trace = {"trace_id": body["trace_id"], "entry": "telegram"}
         id_ = str(body.get("token") or "")
 
-        def record(outcome, reason=None):
-            tracing.write_action("bridge", "chat.handoff_switch", outcome, reason, trace["trace_id"])
+        def record(outcome, reason=None, **meta):
+            tracing.write_action("bridge", "chat.handoff_switch", outcome, reason, trace["trace_id"], **meta)
             return outcome, reason
 
         if str(body.get("user_id")) != str(self.owner):  # as /new PROFILE (cmd_new)
@@ -142,7 +157,7 @@ class Handoff:
             conversations.record(fresh, tb.default_agent(), None)
             tb.save_chat(self.state, key, fresh)
             turn.committed = True
-        record("ok")
+        record("ok", menu=self.close_switch_menu(body))
         try:
             self.notices.send_text(owner_notice.Origin(chat_id),
                                    chat_handoff.switched(dest.label, old_label, len(history), cut))
