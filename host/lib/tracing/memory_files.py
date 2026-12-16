@@ -119,6 +119,11 @@ def _candidates(word):
         yield word.split("=", 1)[1]
 
 
+def _is_option(word):
+    """A command-line option such as -c or --in-place (a leading dash)."""
+    return word[:1] == "-"
+
+
 def _segment(words, redirects, dirs, home, read, written, depth):
     i = 0
     while i < len(words) and ((not words[i][1] and words[i][0] in tr.KEYWORDS) or tr.ASSIGNMENT.match(words[i][0])):
@@ -140,7 +145,7 @@ def _segment(words, redirects, dirs, home, read, written, depth):
     base, rest = args[0].rpartition("/")[2], args[1:]
     if base in tr.SHELLS and depth < 2:
         for j, a in enumerate(rest):
-            if not a.startswith("-") or a.startswith("--") or a == "-":
+            if not _is_option(a) or a[:2] == "--" or a == "-":
                 break
             if "c" in a[1:] and j + 1 < len(rest):
                 _command(rest[j + 1], dirs, home, read, written, depth + 1)
@@ -150,7 +155,7 @@ def _segment(words, redirects, dirs, home, read, written, depth):
     hits = [(k, n) for k, a in enumerate(rest) for n in {classify(c, dirs, home) for c in _candidates(a)} if n]
     if not hits:
         return
-    files = [k for k, a in enumerate(rest) if not a.startswith("-")]
+    files = [k for k, a in enumerate(rest) if not _is_option(a)]
     in_place = base in IN_PLACE and any(IN_PLACE_OPT.fullmatch(a) for a in rest)
     for k, n in hits:
         if base in WRITERS or in_place or (base in TARGET_WRITERS and files and k == files[-1]):
