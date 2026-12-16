@@ -1,14 +1,15 @@
 """Exercise named profiles through the existing signed routing approval path."""
 
-from dataclasses import replace
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import test_job_routes as routing
 import named_profiles
+import task_preferences
+import test_job_routes as routing
 from ra_common import Failed, Refused, agent_profiles, destinations
 from ra_common.destinations import Ref
 
@@ -21,7 +22,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
     def setUp(self):
         super().setUp()
         # Stub only the predecessor interfaces. The approval token comes from the real wake bot.
-        preferences = SimpleNamespace(validate=dict, summary=lambda value: json.dumps(value, sort_keys=True))
+        preferences = task_preferences
         for name, replacement in {"profile_modules": lambda: (destinations, preferences),
                                   "profile_settings": lambda: preferences}.items():
             patch = mock.patch.object(self.rt, name, replacement)
@@ -96,6 +97,13 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.assertFalse(any("more-time" in str(e) for e in routing.root_actions()))
         self.assertTrue(any(e.get("action") == "rename" and e.get("outcome") == "done"
                             for e in routing.routes_activity()))
+
+    def test_codex_profile_accepts_extended_reasoning_efforts(self):
+        for effort in ("xhigh", "max", "ultra"):
+            with self.subTest(effort=effort):
+                profile = self.set_profile("create", "codex-alt", f"focused-{effort}",
+                                           json.dumps({"reasoning_effort": effort}))
+                self.assertEqual(self.rt.load_profiles()[profile].defaults, {"reasoning_effort": effort})
 
     def test_commands_and_proposals_match_a_profile_named_like_a_provider(self):
         id_ = self.set_profile("create", "claude-alt", "Codex")

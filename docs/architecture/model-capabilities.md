@@ -29,8 +29,9 @@ The card reads the saved pin without making a model call.
 `settings` describes the harness and host:
 
 - `reasoning_effort` is the model-dependent level. The DeepSeek backend documents
-  `none`, `low`, `high`, and `max`, with `high` as its default. The installed Codex and
-  gateway request path still needs verification before it can apply or report effective effort.
+  `none`, `low`, `high`, and `max`, with `high` as its default. Scheduled tasks and profile
+  defaults forward a declared Codex level to its CLI; the gateway currently skips this preference,
+  and a model's internal effective effort can remain unknown.
   [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/).
 - `context_window_tokens` is the window the client uses to size its context.
   DeepSeek publishes a 1,048,576-token model limit. The gateway bundle supplies a smaller
