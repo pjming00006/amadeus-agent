@@ -38,6 +38,7 @@ turn `kind`, `conv_id`, `agent`, `profile_id`, and `trace_id`. The timestamp use
 the activity log's ISO 8601 UTC format with `Z`.
 `user_text` stores the owner's message or the unattended prompt. Job decision records
 store the job label and the owner's task. `reply_text` stores the delivered reply.
+An owner chat turn's reply is every assistant message of the turn, joined as described under `send_answer`.
 For a reply split into several messages, Telegram provides continuous text for
 redaction. For failures, refusals and silent completions, `reply_text` is empty and
 `outcome` records what happened.
@@ -187,7 +188,15 @@ chat is named by platform and id (`turn_core.chat_line`), never looked up on Tel
 
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
   notices, usage-limit notices and file errors are sent this way.
-- **`send_answer`.** Sends the agent's Markdown in as many messages as the platform needs. It returns
+- **`send_answer`.** Sends the agent's Markdown in as many messages as the platform needs. In an owner chat
+  turn (`turn_core.chat_turn`, and the automatic fallback's next profile) that Markdown is every assistant
+  message the agent wrote in the turn, before, between and after its tool calls, not only the last one. The
+  provider runs with `RA_REPLY_TEXTS=1` and returns them as `"texts"`. `chat_reply.joined_reply` joins the
+  non-empty texts in order with a blank line between them. It drops a text that repeats the one before it and
+  keeps the final message last. With no texts, the reply is the final message as before. Only a successful run
+  delivers: the texts of a failed, limited or abandoned run are dropped. Subagents' messages stay out.
+  Scheduled tasks, follow-ups, check-ins, mail turns, decision turns and dev jobs keep the final message only,
+  because their `NO_UPDATE` rule needs the whole reply to be `NO_UPDATE`. It returns
   the message ids and the parts as the chat shows them. The bridge saves the ids, so a reply to an old
   message resumes its conversation. `buttons` (neutral `CommandButton`s, or None) go on the last part only. The
   idle notice edits the last part.

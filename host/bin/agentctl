@@ -25,9 +25,10 @@
 #                           (the bridge then offers to continue with a chat_fallback provider)
 #                           Optional "metrics" ({model, duration_ms, num_turns, total_cost_usd,
 #                           usage}) feeds the turn trace event (lib/tracing/tracing.py); RA_TRACE_ID is set.
-#                           With RA_REPLY_TEXTS=1 (dev-job reviews) also "texts": the text of every
-#                           assistant message of the turn, in order (the reviewer's verdict may be in
-#                           an earlier one).
+#                           With RA_REPLY_TEXTS=1 (owner chat turns, dev-job reviews) also "texts": the
+#                           text of every assistant message of the turn, in order (a chat reply is all of
+#                           them, lib/chat/chat_reply.py joined_reply; a reviewer's verdict may be in an
+#                           earlier one).
 #
 # Secondary chat providers: agent_settings.chat_fallback = "codex" (comma-separated)
 # lists extra providers that `install` installs too (provider_install as the agent
