@@ -487,6 +487,9 @@ tests/                      offline Python tests (fake SQS/Telegram), run by `ma
                             fakechat.py: a made-up chat platform (Lambda adapters + host turn channel), the reference for
                             a new platform, driven end to end by test_fake_platform_e2e.py (chat-channels.md "Adding a platform")
 scripts/test_runner.py      unittest runner for `make test` with per-test timings and structured results (docs/setup/testing.md)
+export/build.py             `make export` (host, by hand): sanitized public copy of this repo with its rewritten history
+                            (git filter-repo + gitleaks, deterministic, fail closed); rules in export/rules/; private
+                            repo only: export/ and tests/test_export.py are dropped from the export (export/README.md)
 scripts/validate-step.sh    quiet `make validate` output, with the unittest summary and full diagnostics on failure
 docs/ARCHITECTURE.md        index of the architecture reference (overview + links): update docs/architecture/<topic>.md
                             when the architecture changes; a new subsystem gets its own file + one index line
