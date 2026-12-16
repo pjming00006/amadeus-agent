@@ -310,11 +310,38 @@ class WriterTest(unittest.TestCase):
         with mock.patch.object(self.tool.sys, "stdin", stream):
             self.assertEqual(self.tool.main(["append"]), 0)
         self.assertEqual(json.loads(self.day.read_text())["ts"], value["ts"])
+        written = len(self.day.read_bytes())
         self.assertEqual(self.tool.main(["prune"]), 0)
-        self.assertEqual(trace.call_args_list, [mock.call("ra-transcript", action="transcript.append", meta={"days_removed": 0}),
-                                                mock.call("ra-transcript", action="transcript.prune", meta={"days_removed": 0})])
+        self.assertEqual(trace.call_args_list, [
+            mock.call("ra-transcript", action="transcript.append",
+                      meta={"days_removed": 0, "bytes": written, "scrubbed": 0}),
+            mock.call("ra-transcript", action="transcript.prune", meta={"days_removed": 0})])
         activity.assert_called_once_with("chat", "transcript_prune", "done", actor="system",
                                          details={"days_removed": 0}, tool="ra-transcript")
+
+    def test_append_meta_counts_written_bytes_and_every_redaction(self):
+        token = "sk-" + "abc123" * 6
+        stats = {}
+        self.tool.store("append", BytesIO(json.dumps(record(
+            conv_id=token, user_text=f"{token} and ghp_{'a' * 30}", reply_text="Card 4111 1111 1111 1111 12/28",
+            attachments={"count": 1, "paths": [f"/uploads/{token}"]})).encode()),
+            base=self.base, gid=os.getegid(), now=NOW, stats=stats)
+        self.assertEqual(stats, {"bytes": len(self.day.read_bytes()), "scrubbed": 5})
+        self.assertNotIn(token, self.day.read_text())
+        clean = {}
+        self.tool.store("append", BytesIO(json.dumps(record()).encode()), base=self.base, gid=os.getegid(), now=NOW,
+                        stats=clean)
+        self.assertEqual(clean["scrubbed"], 0)
+        self.assertEqual(sum(map(len, self.day.read_bytes().splitlines(keepends=True))),
+                         stats["bytes"] + clean["bytes"])
+
+    def test_scrub_counted_counts_redactions_not_digit_runs(self):
+        self.assertEqual(transcript_scrub.scrub_counted("Order 123456 on 2026-12-12"), ("Order 123456 on 2026-12-12", 0))
+        self.assertEqual(transcript_scrub.scrub_counted("4111 1111 1111 1111 and 5555555555554444"),
+                         ("[redacted] and [redacted]", 2))
+        self.assertEqual(transcript_scrub.scrub_counted("4111111111111111", cards=False), ("4111111111111111", 0))
+        text = "Bearer `abcdefghijklmnop1234` AKIAABCDEFGHIJKLMNOP"
+        self.assertEqual(transcript_scrub.scrub_counted(text), (transcript_scrub.scrub(text), 2))
 
     def test_cli_refuses_invalid_input_and_reports_store_failure(self):
         self.enterContext(mock.patch.object(self.tool, "STORE", self.base))

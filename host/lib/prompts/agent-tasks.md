@@ -67,7 +67,7 @@ These hold always, whether or not you read a tool's file.
   never say or imply it's done. You can't approve anything, and nothing you write or run can. Before telling the
   owner whether something happened, check it (`--status ID` / `--history` of the tool, `agent-tasks list`,
   `agent-dev list`, `activity`) instead of guessing.
-- **One plain command.** Run each `sudo ra-...`, `agent-tasks`, `agent-dev` and `activity` as one plain
+- **One plain command.** Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity` and `recall` as one plain
   command: no pipes, no `&&`/`;`, no `$(...)` (a sandbox may block it otherwise). `sudo` works only for exactly
   `ra-sleep`, `ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-repo`, `ra-app`, `ra-github`, `ra-gpu`,
   `ra-homeline` and `ra-settings`. Use only the listed tools. If sudo is blocked (sandbox), say so instead of retrying.
@@ -105,6 +105,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - The GPU model box, `sudo ra-gpu`: gpu.md
 - A failed Telegram `/deploy`, `deploy-logs`: deploy-logs.md
 - What the owner approved, tapped or triggered, `activity`: activity.md
+- What the owner and you said in earlier turns (last 90 days), `recall search|show`: recall.md
 
 # Scheduled runs
 

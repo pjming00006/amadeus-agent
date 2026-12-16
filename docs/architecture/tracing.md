@@ -162,7 +162,8 @@ runner, PR sync/validate, the pre-push guard):
   `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.logs`, `github.compare`,
   `github.issues`, `github.issue` (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.continue_job`, `turn.check_job`,
-  `turn.verify_job`, `turn.migrate_job` (ra-turn); `gateway.secret` (sealed gateway key setup, with the key name only); `homeline.on`,
+  `turn.verify_job`, `turn.migrate_job` (ra-turn); `transcript.append` (meta `bytes`: the written line's size,
+  `scrubbed`: secret-shape replacements; `days_removed` when it pruned) and `transcript.prune` (ra-transcript); `gateway.secret` (sealed gateway key setup, with the key name only); `homeline.on`,
   `homeline.off`, `laptop_browser.on`, `laptop_browser.off` (meta `via`: telegram / cli),
   `laptop_browser.status`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
   `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event
@@ -201,6 +202,13 @@ runner, PR sync/validate, the pre-push guard):
   [CI results](../setup/ci-results.md) for fields and analytics. `git.push_refused` (tool
   `git`: the pre-push guard refused a push to main/master; reason `protected_branch`, the caller's
   `RA_TRACE_ID`, no ref or branch names; written with `tracing.py action`, best effort).
+  `recall.search` (tool `recall`: a search of the protected transcripts; meta `hits`, `shown`,
+  `oldest_hit_days`, age buckets over all hits `d0_7`, `d8_30`, `d31_60`, `d61_90` (older records not yet pruned
+  count as `d61_90`), `result_chars`, `filters` (the names of `since` / `chat` / `kind` used), `skipped`
+  (malformed lines)) and `recall.show` (one conversation: meta `records`, `result_chars`, `age_days` of its
+  oldest record, `skipped`); refused `bad_args`, error `store_missing` / `store_unreadable` (`recall.command`
+  when no subcommand was given). Never the terms, conversation ids or any text
+  ([chat-channels](chat-channels.md#searching-transcripts-recall)).
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
@@ -359,6 +367,7 @@ flowchart LR
   sc --> m
   u --> m
   u --> j["mart_dev_job_usage"]
+  sa --> rc["mart_recall_daily"]
   f --> m
   m --> r["agentctl traces report<br/>(Telegram text)"]
 ```
@@ -395,13 +404,16 @@ flowchart LR
   [usage guide](../setup/traces.md#token-sources-and-coverage).
 - **`marts.mart_dev_job_usage`** totals usage and coverage by job ID and phase.
   **`marts.fct_trace_stages`** exposes individual turn, queue, runner, tool and gateway timing events.
+- **`marts.mart_recall_daily`** has one row per local day with `recall` use: searches, shows, zero-hit
+  searches, the four age buckets summed over successful searches, the largest `oldest_hit_days`, summed
+  `result_chars` and failed runs. It is for judging later whether 90 days of transcripts is enough.
 - **`marts.mart_daily_agent_metrics`** groups requests, turns, CLI cost, observed token sums, p50/p95
   turn latency (all and Telegram), error, usage-limit and fallback rates (per turn), tool calls and
   failure rate (Remote Control's included), action counts by type (map), refused/failed actions, and the share
   of emails needing approval (drafts proposed for a tap / those + direct sends; an approved draft's own
   `email.send` isn't counted twice). Rates are NULL on a day with nothing to divide by; the report re-divides
   the sums for its window and takes percentiles from the underlying turns and runs.
-- **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and `metric_date`, not_null on
+- **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and each daily mart's `metric_date`, not_null on
   the keys and outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report
   shows "Data checks: N warnings"): a newer event schema must not stop the marts from building.
 - **Install**: `agentctl install` (every deploy) runs `trace_analytics.py install` as the agent: a venv at

@@ -76,9 +76,27 @@ RULES = (
 _COMPILED = tuple((re.compile(pattern), replacement) for pattern, replacement in RULES)
 
 
-def scrub(text, *, cards=True):
+def scrub_counted(text, *, cards=True):
+    """(scrubbed text, number of redactions): each matched secret shape and each redacted card number count once."""
+    total = 0
     for pattern, replacement in _COMPILED:
-        if not cards and replacement is card_replacement:
-            continue
-        text = pattern.sub(replacement, text)
-    return text
+        if replacement is card_replacement:
+            if not cards:
+                continue
+            redacted = []  # a digit run can hold no card (unchanged) or several
+
+            def counted(match):
+                out = card_replacement(match)
+                redacted.append(out.count(REDACTED))  # the run itself is digits and separators only
+                return out
+
+            text = pattern.sub(counted, text)
+            total += sum(redacted)
+        else:
+            text, n = pattern.subn(replacement, text)
+            total += n
+    return text, total
+
+
+def scrub(text, *, cards=True):
+    return scrub_counted(text, cards=cards)[0]

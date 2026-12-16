@@ -118,6 +118,7 @@ host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in p
                             lean = prompts/agent-tasks-lean.md + agent-memory-lean.md (local: small context window);
                             both load only the core: each tool's rules are prompts/host-tools/<name>.md, read on demand
 host/lib/prompts/host-tools/checkins.md guidance for setting a one-time question about the owner's plan
+host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall` (vs `activity`)
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -219,7 +220,8 @@ host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: 
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
 host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls; turns/ actions only
                             from the agent families in macros/action_families.sql) ->
-                            fct_traces -> mart_daily_agent_metrics; CI marts read ci.run from the files
+                            fct_traces -> mart_daily_agent_metrics; mart_recall_daily (recall.* actions);
+                            CI marts read ci.run from the files
                             (macros/ci_runs.sql); hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
@@ -302,6 +304,9 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             Telegram command, deploy results): this host's root-written half + the Lambda's
                             S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log",
                             "Writers": the one helper per writer, all through activity_event.make)
+host/bin/recall             on the host, no sudo: search / show the protected transcripts (what was said in earlier
+                            turns), read-only, output as untrusted data, metadata-only recall.* actions
+                            (docs/architecture/chat-channels.md "Searching transcripts")
 host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
@@ -443,7 +448,7 @@ host/bin/ra-routes          root-owned copy in /usr/local/bin: agent may sudo it
                             Discard card, refused from email, scheduled, follow-up and jobfail turns (turn.py records
                             "mail" and "task" too); changed only by the owner's Lambda-signed /routes set|reset
                             (wake-bot routes.py) or Approve tap (email_approval KINDS "routes"))
-host/rootlib/ra_common/transcript_scrub.py  shared secret-shape rules for the transcript writer
+host/rootlib/ra_common/transcript_scrub.py  shared secret-shape rules for the transcript writer (scrub_counted: + count)
 host/rootlib/ra_common/transcript_format.py  shared transcript encoding and byte limits
 host/bin/ra-transcript      root transcript append and 90-day pruning, in agentctl SERVICE_TOOLS
 host/bin/ra-idle            root-owned copy in /usr/local/bin, sudo for the bridge only (agentctl SERVICE_TOOLS): the

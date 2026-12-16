@@ -8,6 +8,7 @@ INPUT_BYTES = 2 * 1024 * 1024
 RECORD_BYTES = 256 * 1024
 TRUNCATED = "\n[truncated]"
 TEXT_FIELDS = ("user_text", "reply_text")
+KINDS = ("chat", "task", "followup", "mail", "jobfail", "decision")  # a record's turn kind
 
 
 def encode(record):
@@ -15,8 +16,12 @@ def encode(record):
 
 
 def scrub_text(record):
+    """Scrub the text fields in place -> the number of redactions."""
+    total = 0
     for key in TEXT_FIELDS:
-        record[key] = transcript_scrub.scrub(record[key])
+        record[key], n = transcript_scrub.scrub_counted(record[key])
+        total += n
+    return total
 
 
 def truncate(text, budget):
