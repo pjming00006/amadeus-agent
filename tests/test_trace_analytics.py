@@ -408,6 +408,39 @@ class DbtMissingDirsTest(unittest.TestCase):
             self.assertEqual(query(base, "select metric_date from marts.mart_daily_agent_metrics"),
                              [{"metric_date": "2026-12-11"}])
 
+    def test_recall_mart(self):
+        """mart_recall_daily: one row per local day of recall use, from the agent's recall.* actions in turns/."""
+        d1, d2 = "2026-12-14T10:00:00.000-08:00", "2026-12-15T23:30:00.000-08:00"
+        search = dict(filters=[], shown=1, skipped=0)
+        events = [
+            agent_action(d1, "t_00000000000000a1", "recall", "recall.search", hits=3, oldest_hit_days=40, d0_7=1,
+                         d8_30=1, d31_60=1, d61_90=0, result_chars=500, **search),
+            agent_action(d1, "t_00000000000000a2", "recall", "recall.search", hits=0, oldest_hit_days=None, d0_7=0,
+                         d8_30=0, d31_60=0, d61_90=0, result_chars=20, **search),
+            agent_action(d1, "t_00000000000000a3", "recall", "recall.show", records=4, age_days=2, skipped=0,
+                         result_chars=1000),
+            agent_action(d1, "t_00000000000000a4", "recall", "recall.search", "refused", "bad_args"),
+            agent_action(d2, "t_00000000000000a5", "recall", "recall.search", hits=2, oldest_hit_days=88, d0_7=0,
+                         d8_30=0, d31_60=0, d61_90=2, result_chars=300, **search),
+            agent_action(d2, "t_00000000000000a6", "recall", "recall.show", records=1, age_days=0, skipped=0,
+                         result_chars=9),
+        ]
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base}), \
+                mock.patch.object(ta.owner_tz, "installed", return_value="America/Los_Angeles"):
+            turns = pathlib.Path(base) / "turns"
+            turns.mkdir()
+            (turns / "2026-12-15.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            ok, _, tail = ta.build()
+            self.assertTrue(ok, tail)
+            rows = query(base, "select * from marts.mart_recall_daily order by metric_date")
+        self.assertEqual(rows, [
+            {"metric_date": "2026-12-14", "searches": 2, "shows": 1, "zero_hit_searches": 1, "hits_d0_7": 1,
+             "hits_d8_30": 1, "hits_d31_60": 1, "hits_d61_90": 0, "max_oldest_hit_days": 40, "result_chars": 1520,
+             "failed": 1},
+            {"metric_date": "2026-12-15", "searches": 1, "shows": 1, "zero_hit_searches": 0, "hits_d0_7": 0,
+             "hits_d8_30": 0, "hits_d31_60": 0, "hits_d61_90": 2, "max_oldest_hit_days": 88, "result_chars": 309,
+             "failed": 0}])
+
     def test_missing_tools_and_actions_dirs(self):
         with tempfile.TemporaryDirectory() as d:
             write_fixture(d, skip=("tools", "actions"))
