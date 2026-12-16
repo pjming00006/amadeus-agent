@@ -157,6 +157,8 @@ every saved path, with the album's caption.
 #### Chat fallback
 
 Set the order with `/routes set chain PROFILE …` and the chat mode with `/routes set chat down|top|none`.
-After a verified usage-limit rejection, **Continue with** replays the message on the offered profile in
-a new conversation. The switch notice includes a `/new PROFILE` command to go back.
+When a profile hits its usage limit (or refuses another way that is safe to retry), the bot switches to the next
+profile in the chain by itself and answers the same message there, in a new conversation that carries the earlier
+turns, on any login. The switch notice says why and includes a `/new PROFILE` command to go back. With no profile
+left, you get a "⏳ Usage limit reached" notice with the reset time; send the message again later.
 [Fallback settings](routing.md#chat-fallback)

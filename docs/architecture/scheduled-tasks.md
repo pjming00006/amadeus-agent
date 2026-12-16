@@ -177,12 +177,12 @@ main thread and the worker can't overwrite each other out of order:
 | Event (bridge) | Marker |
 |---|---|
 | a task is queued (also a forwarded-email turn from `ra-mail archive`, id `mail-…`, or a failed job's investigation, id `jobfail-…`) | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
-| a message from the owner reaches the bridge (chat text, any command the Lambda routes to the bridge: `BRIDGE`/`BRIDGE_IF_UP` in `COMMANDS` of `terraform/modules/wake-bot/src/handler.py`, today `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`; a "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
+| a message from the owner reaches the bridge (chat text, any command the Lambda routes to the bridge: `BRIDGE`/`BRIDGE_IF_UP` in `COMMANDS` of `terraform/modules/wake-bot/src/handler.py`, today `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`; a reply-button tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
 | a task turn ends with nothing else waiting | `task` with `finished_at` and the owner's last activity |
 | the bridge (re)starts with a `busy` marker (restart or power-off mid-task) | `chat` at that time, so a stale `human_at` isn't reused |
 
 Commands the Lambda handles alone (`LAMBDA` in `COMMANDS`: `/wake`, `/status`, `/at`, `/every`, `/tasks`,
-`/cancel`, `/deploy`, `/bill`, ...; task and deploy buttons, "Wait") never reach the bridge and don't touch the
+`/cancel`, `/deploy`, `/bill`, ...; task and deploy buttons) never reach the bridge and don't touch the
 marker, so `/wake` right after a task doesn't keep the host on. Owner activity from before a task still gets the
 full `idle_stop_minutes`; anything after it puts the normal clock back. Transcripts
 written while a task is queued or running count as the task's, so Remote Control use only during the task

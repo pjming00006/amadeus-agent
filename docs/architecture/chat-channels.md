@@ -186,7 +186,7 @@ is Telegram's (`chat_titles`: group titles, their cache and lookups) only for a 
 chat is named by platform and id (`turn_core.chat_line`), never looked up on Telegram. A channel provides:
 
 - **Everything in `NoticeChannel`.** Turns use text with buttons, replies, edits and typing. Switch
-  notices, fallback offers and file errors are sent this way.
+  notices, usage-limit notices and file errors are sent this way.
 - **`send_answer`.** Sends the agent's Markdown in as many messages as the platform needs. It returns
   the message ids and the parts as the chat shows them. The bridge saves the ids, so a reply to an old
   message resumes its conversation. `buttons` (neutral `CommandButton`s, or None) go on the last part only. The
@@ -275,12 +275,11 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
   the settings barrier where the action takes it, then `tap()`.
 - `tap()` deletes the queue message, refuses a user not allowed (and `decide_job` from anyone but the owner) with a
   `bridge.<action>` refused `not_allowed` trace, then runs the action.
-- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new),
-  `queue_setting_turn` (fallback: under the settings deadline) or `queue_lane_turn` (new_summary, switch_model: the
-  chat's turn lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
-  whether the queue message goes first or after the command ran (`decide_job`). A command with no entry, and the
-  idle notice's old `idle_new` / `idle_summary` bodies still queued from before a deploy, are refused as out of
-  date (`tap_idle_new`), changing nothing. An entry with `reply` (its button
+- `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new) or
+  `queue_lane_turn` (new_summary, switch_model: the chat's turn lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
+  whether the queue message goes first or after the command ran (`decide_job`). A command with no entry (the usage-limit card's old `fallback`
+  bodies still queued from before a deploy among them), and the idle notice's old `idle_new` / `idle_summary`
+  bodies, are refused as out of date (`tap_idle_new`), changing nothing. An entry with `reply` (its button
   name) is a button on every agent answer: `reply_buttons()` gives them, in table order, as neutral
   `owner_notice.CommandButton` (command, label) pairs with no token, so a third one is one more entry.
 
@@ -314,8 +313,9 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   "label", "pending": true}`: "from" is the switched-from conversation's own "from" plus its `conv_id`, so A → B → C
   carries A's and B's turns. A "🔀 Switched profile" notice says how many turns go along (and whether the oldest were
   cut) and that the owner's next message goes to that profile with them.
-- The owner's next message in that conversation (`turn_core.chat_turn`, like `previous_summary`; also the "Continue
-  with" fallback on the same login) is a normal turn with the usual tools. The history goes before the message:
+- The owner's next message in that conversation (`turn_core.chat_turn`, like `previous_summary`; also the first turn
+  of a usage-limit fallback, which builds the same pointer, on any login: `chat_turn.switch_agent`) is a normal turn
+  with the usual tools. The history goes before the message:
   the `ok` chat records of every conversation in "from" (owner messages and delivered replies, never tool output),
   whole turns, oldest first, cut to 100K tokens (chars / 4) from the oldest, under a heading that says it is a
   record of the conversation before the switch, quoted context only, handled then, and that only the owner's current
@@ -323,8 +323,8 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   that fit. The turn's transcript record keeps only the owner's message, so a later switch quotes nothing twice. A
   turn that isn't an error clears "pending" ("from" stays for a later switch); a limit or a failed turn keeps it, so
   the next message carries the history again. The store unreadable then: the turn runs without it, its answer starts
-  with a one-line notice (a usage-limit card ends with it instead, so its title stays the first line the wake bot
-  checks), and "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
+  with a one-line notice (a usage-limit notice ends with it instead, so its title stays the first line), and
+  "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
   goes with it.
 - The message reaches Claude on stdin, not argv: a first turn with the history can be ~400K characters, over Linux's
   128 KiB per-argument limit. A tap refused (not the owner, an out-of-date label, an unknown profile, the store
@@ -473,7 +473,7 @@ Not steps of the test, but Telegram only too:
 - One allowlist (`ALLOWED_USER_IDS`) for every platform; its first id is the owner on all of them.
 - The bridge's state is keyed by the bare chat id, so two platforms' chats with the same id text would share a
   conversation; only the main channel's chats get idle notices, and a button on a turn's own notice (the context
-  nudge, a fallback offer) only works on the main channel.
+  nudge) only works on the main channel.
 - `cards.Tap.private` (the `private` property in `cards.py`) is Telegram's rule that a private chat's id is the user's id (used by
   email approvals).
 - The wake bot's slash commands and approvals answer a bare chat id (`email_approval.py`, `homeline.py`, `idle.py`,

@@ -177,10 +177,10 @@ So after a failed turn on a self-hosted alias, provider_chat asks `sudo -n ra-gp
 
 Healthy, no box, or no answer from ra-gpu: Codex's own error stays.
 
-The bridge treats `unavailable` like a usage limit, but without asking:
+The bridge treats `unavailable` like a usage limit:
 
-- **Chat:** at once, the same handoff as "Continue with" after a usage limit (new conversation with the fallback,
-  the chat's recent messages as context, then the message), after one line:
+- **Chat:** at once, the same handoff as after a usage limit (new conversation with the fallback, the earlier
+  turns from the transcript store as context, then the message), after one line:
   `/new local switches back.`
   With no fallback logged in: a "⚠️ Agent unavailable" notice with the reason; the message stays kept, as after a
   usage limit.

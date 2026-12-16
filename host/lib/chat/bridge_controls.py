@@ -77,8 +77,8 @@ SUMMARY_MAX_CHARS, SUMMARY_MAX_WORDS = 2400, 300
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
 # of them as soon as they arrive (Bridge.command), even while an agent turn runs, so none
-# waits behind one. Anything else starting with "/" gets UNKNOWN at once. Only chat text,
-# "Continue with" taps and scheduled tasks go to the worker. Which commands reach the bridge
+# waits behind one. Anything else starting with "/" gets UNKNOWN at once. Only chat text and
+# scheduled tasks go to the worker. Which commands reach the bridge
 # at all is the Lambda's table (COMMANDS in terraform/modules/wake-bot/src/handler.py).
 #   new     resets the chat now (and picks its agent/account): stops its running turn, drops
 #           its waiting messages

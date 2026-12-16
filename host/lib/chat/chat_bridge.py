@@ -36,7 +36,7 @@ log = host_config.log
 # A main loop and MAX_TURNS workers, so a long agent turn doesn't hold up commands like /host or /new,
 # or another chat:
 #   main loop (Bridge.poll)  long-polls SQS. Slash commands (COMMANDS) are answered right
-#                            away; chat text, "Continue with" taps and scheduled tasks are
+#                            away; chat text, reply-button taps and scheduled tasks are
 #                            added to `pending` (and forwarded-email turns: lib/chat/mail_turns.py).
 #   workers (Bridge.work)    MAX_TURNS threads (lib/chat/bridge_workers.py): each takes the next pending
 #                            message pick() allows: one turn per chat at a time and in order,
