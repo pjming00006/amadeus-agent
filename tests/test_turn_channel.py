@@ -2,11 +2,12 @@
 
 SameAsBeforeTest replays queued messages (tests/turn_replay.py) and compares them with tests/fixtures/chat_turns.json,
 which the same script recorded from the code at cefb683. AnotherChannelTest runs turns on a channel that isn't Telegram.
-The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py) was re-recorded into it from the code
-that added it: the reply_markup on each answer's last sendMessage, and the idle and long conversation cases' edits and
+The stateless reply buttons (lib/chat/bridge_buttons.py), then New Conversation and New + Summary, were
+re-recorded into it from the code that added them: the reply_markup on each answer's last sendMessage, and the idle and long conversation cases' edits and
 saved idle state (no token, nothing to take off later), and the saved reply_msg's "buttons" (whether the answer
 carries the pair: false on the failed provider's error reply). Switch model ▸ (lib/chat/chat_handoff.py) was added
-to that row later: each recorded row of the pair gained it (the reply_markup rows above, and nothing else). The
+to that row later: each recorded row of the pair gained it (the reply_markup rows above, and nothing else). When New +
+Summary was removed, its button left each of those rows the same way, and nothing else changed. The
 automatic usage-limit fallback (lib/chat/chat_turn.py switch_agent) replaced the four Continue / Wait rows ("usage limit
 with a fallback offer", "Continue tap", "Continue tap, and that profile is limited too", "Continue tap on an old
 button") with two rows recorded from the code that made it ("usage limit switches profile by itself", "usage limit,
@@ -26,7 +27,6 @@ from chat import turn_core as tb
 FIXTURE = json.loads((support.ROOT / "tests/fixtures/chat_turns.json").read_text())
 # The reply buttons on every answer (lib/chat/bridge_buttons.py reply_buttons()) as Telegram draws them.
 REPLY_ROW = {"inline_keyboard": [[{"text": "New Conversation", "callback_data": "chat:new"},
-                                  {"text": "New + Summary", "callback_data": "chat:newsum"},
                                   {"text": "Switch model ▸", "callback_data": "chat:model"}]]}
 
 

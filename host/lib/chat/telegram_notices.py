@@ -46,8 +46,7 @@ def _chat(destination):
 
 # A neutral CommandButton's callback data (the Lambda parses it: wake-bot handler.CALLBACKS). {token} is the button's.
 # Telegram takes at most 64 bytes: a profile ID is at most 32 (ra_common.destinations.ID), so chat:sw:<id> fits.
-CALLBACK_DATA = {"decide_job": "jobdecision:{token}", "new": "chat:new", "new_summary": "chat:newsum",
-                 "switch_menu": "chat:model", "switch_back": "chat:back", "switch_model": "chat:sw:{token}"}
+CALLBACK_DATA = {"decide_job": "jobdecision:{token}", "new": "chat:new", "switch_menu": "chat:model", "switch_back": "chat:back", "switch_model": "chat:sw:{token}"}
 CALLBACK_BYTES = 64
 
 

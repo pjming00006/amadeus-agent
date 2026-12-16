@@ -134,7 +134,7 @@ pinned_download() {
 }
 
 # Chat compaction (lib/model_capabilities.py, docs/architecture/chat-compaction.md). Chat turns only: not
-# New + Summary (unordered), tasks, follow-ups, mail, decision or failure turns, dev jobs or reviewers.
+# tasks, follow-ups, mail, decision or failure turns, dev jobs or reviewers.
 chat_compaction_turn() {
   [ "${RA_ORDERED_ROUTE:-}" = 1 ] && [ -n "${RA_CONV_ID:-}" ] && [ -z "${RA_TASK_KIND:-}" ] &&
     [ "${RA_READONLY:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]

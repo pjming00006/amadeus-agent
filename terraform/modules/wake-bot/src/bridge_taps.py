@@ -2,7 +2,7 @@
 
 Five button prefixes, each taken as a neutral cards.Tap (telegram_cards.parse makes it; CALLBACKS in handler.py
 routes it here):
-  chat:...         handle_chat_callback: New Conversation / New + Summary / Switch model ▸ (and its profile menu) on
+  chat:...         handle_chat_callback: New Conversation / Switch model ▸ (and its profile menu) on
                    every agent answer, reply-switch Stay in Previous, a /chats number,
                    a failed dev job's Retry; chat:capabilities (handle_capabilities_callback) and the PR conflicts
                    card's Sync #N / Ignore (handle_sync_callback)
@@ -40,21 +40,20 @@ CARD_OUT_OF_DATE = "Card out of date. Nothing was queued; a new card comes if a 
 # envelope names that message (the toast is the host's wake note, if any).
 REPLY_VERBS = {
     "new": ("new", "new_conversation", "new_conversation", "🆕 Starting a new conversation…"),
-    "newsum": ("new_summary", "new_summary", "new_with_summary", "⏳ Summarizing the conversation…"),
     "model": ("switch_menu", "switch_model", "switch_model_menu", ""),
     "back": ("switch_back", "back", "switch_model_back", ""),
 }
 MENU_VERBS = ("model", "back")
-REPLY_DATA = re.compile(r"chat:(new|newsum|model|back)")
+REPLY_DATA = re.compile(r"chat:(new|model|back)")
 # A profile's button in that menu: its stable profile ID (host ra_common.destinations.ID), owner only.
 SWITCH_DATA = re.compile(r"chat:sw:([a-z][a-z0-9_-]{0,31})")
 SWITCH = "switch_model"
 
 
 def reply_data(command, token=""):
-    """The tap data this Lambda takes for a reply button's bridge command ("new", "new_summary", "switch_menu",
-    "switch_back", or "switch_model" with its profile ID as token): what a platform's adapter parses that button's
-    tap to (Telegram: the callback data host telegram_notices.CALLBACK_DATA draws)."""
+    """The tap data this Lambda takes for a reply button's bridge command ("new", "switch_menu", "switch_back", or
+    "switch_model" with its profile ID as token): what a platform's adapter parses that button's tap to (Telegram:
+    the callback data host telegram_notices.CALLBACK_DATA draws)."""
     if command == SWITCH:
         return f"chat:sw:{token}"
     return next(f"chat:{verb}" for verb, spec in REPLY_VERBS.items() if spec[0] == command)
@@ -66,6 +65,10 @@ def reply_data(command, token=""):
 OLD_NOTICE_DATA = re.compile(r"chat:(?:(?:idlenew|idlesummary):[0-9a-f]{1,16}|fallback:[a-z0-9_-]{1,32}(?::[0-9a-f]{8})?|"
                              r"wait)")
 BUTTON_OUT_OF_DATE = "⚠️ Button out of date. Nothing changed."
+# New + Summary, on answers and idle cards sent before it was removed (owner decision 2026-12-15): a toast, nothing
+# queued.
+REMOVED_DATA = "chat:newsum"
+BUTTON_REMOVED = "This button was removed."
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "capabilities": re.compile(r"🤖 (?:Agents|Chat profile)"),
@@ -126,14 +129,13 @@ def reply_envelope(tap, command, trace_id, **extra):
 
 
 def handle_reply_callback(tap):
-    """New Conversation (chat:new) / New + Summary (chat:newsum) / Switch model ▸ (chat:model, and its menu's Back,
-    chat:back) on every agent answer and the idle card: queue {"command": "new" | "new_summary" | "switch_menu" |
-    "switch_back"} with the chat, user and a new trace id (reply_envelope; the menu and Back with the answer's message
-    id, as they redraw its buttons). No state in the button: the bridge acts on whatever conversation is current when
-    it handles the tap. Accepted from an allowed user, in a chat, under the bridge's own label for that verb (BUTTON
-    names): the agent can't make a look-alike do anything else, and a copy only starts a new conversation, as /new
-    would, or opens the menu. The answer keeps its text (New / New + Summary: and its buttons); the result is a
-    toast."""
+    """New Conversation (chat:new) / Switch model ▸ (chat:model, and its menu's Back, chat:back) on every agent
+    answer and the idle card: queue {"command": "new" | "switch_menu" | "switch_back"} with the chat, user and a new
+    trace id (reply_envelope; the menu and Back with the answer's message id, as they redraw its buttons). No state in
+    the button: the bridge acts on whatever conversation is current when it handles the tap. Accepted from an allowed
+    user, in a chat, under the bridge's own label for that verb (BUTTON names): the agent can't make a look-alike do
+    anything else, and a copy only starts a new conversation, as /new would, or opens the menu. The answer keeps its
+    text (New Conversation: and its buttons); the result is a toast."""
     user_id = tap.actor
     verb = REPLY_DATA.fullmatch(tap.data)[1]
     command, label, action, result = REPLY_VERBS[verb]
@@ -204,7 +206,8 @@ def handle_switch_callback(tap):
 
 def handle_chat_callback(tap):
     """Buttons the bridge puts under its messages:
-    chat:new, chat:newsum  handle_reply_callback (every agent answer)
+    chat:new               handle_reply_callback (every agent answer)
+    chat:newsum            New + Summary, removed: a toast, nothing queued (anyone else: "Not allowed.")
     chat:model, chat:back  handle_reply_callback: Switch model ▸ opens the profile menu on the answer, Back closes it
     chat:sw:<profile ID>   handle_switch_callback: hand the conversation to that profile (owner only)
     chat:idlenew:..., chat:idlesummary:..., chat:fallback:..., chat:wait  buttons the bridge no longer sends:
@@ -220,6 +223,9 @@ def handle_chat_callback(tap):
         return handle_reply_callback(tap)
     if SWITCH_DATA.fullmatch(data):
         return handle_switch_callback(tap)
+    if data == REMOVED_DATA and tap.actor in h.ALLOWED_USER_IDS and tap.place:
+        activity.record("chat", "tap", "refused", actor=h.who(tap.actor), subject="button removed")
+        return cards.ack(tap, BUTTON_REMOVED)
     if OLD_NOTICE_DATA.fullmatch(data) and tap.actor in h.ALLOWED_USER_IDS and tap.place:
         activity.record("chat", "tap", "refused", actor=h.who(tap.actor), subject="out of date")
         return cards.ack(tap, BUTTON_OUT_OF_DATE)
