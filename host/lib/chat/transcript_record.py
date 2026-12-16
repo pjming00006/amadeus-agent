@@ -19,13 +19,16 @@ def reply_outcome(trace, *, limited=False, delivered=False):
     return "ok" if delivered else "delivery_failed"
 
 
-def delivered_text(parts, fallback):
-    """Use continuous text when the adapter provides it. None signals incomplete delivery."""
+def delivered_text(parts, fallback, process=None):
+    """Use continuous text when the adapter provides it. None signals incomplete delivery. process
+    (turn_channel.Process): an answer with earlier messages keeps its joined text (the final answer and the kept
+    earlier messages, as a channel without a collapsible block sends it), whatever the channel showed."""
     if not parts:
-        return fallback
+        return process.joined if process else fallback
     if "transcript_text" in parts[0]:
-        return parts[0]["transcript_text"]
-    return "\n".join(part["text"] for part in parts)
+        text = parts[0]["transcript_text"]
+        return process.joined if process and text is not None else text
+    return process.joined if process else "\n".join(part["text"] for part in parts)
 
 
 def _append(payload, trace_id):

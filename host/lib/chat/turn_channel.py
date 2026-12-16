@@ -17,10 +17,24 @@ class ShownPart(TypedDict):
 
 @dataclass(frozen=True)
 class Answer:
-    """What arrived of an agent's answer. Empty when nothing did."""
+    """What arrived of an agent's answer. Empty when nothing did. process_truncated: the channel showed only the
+    newest part of the process (chat_reply.capped_process)."""
 
     ids: list = field(default_factory=list)
     parts: list[ShownPart] = field(default_factory=list)
+    process_truncated: bool = False
+
+
+@dataclass(frozen=True)
+class Process:
+    """The earlier assistant messages of an owner chat turn that go with its final answer (chat_reply.Reply).
+
+    texts: the kept messages, oldest first, Markdown. joined: the whole answer as one Markdown text (the
+    process, then the final answer, with the same label and notes), which a channel without a collapsible block
+    sends instead of the final answer, and which the transcript store keeps."""
+
+    texts: tuple[str, ...]
+    joined: str
 
 
 class TurnChannel(NoticeChannel, Protocol):
@@ -33,10 +47,13 @@ class TurnChannel(NoticeChannel, Protocol):
     label: str  # the platform's name in messages to the owner
     download_limit: int  # bytes of the largest file download() can fetch
 
-    def send_answer(self, destination: DirectTarget, text: str, *, reply_to=None, buttons=None) -> Answer:
+    def send_answer(self, destination: DirectTarget, text: str, *, reply_to=None, buttons=None,
+                    process: Process | None = None) -> Answer:
         """Send the agent's Markdown in as many messages as it needs, the first one replying to reply_to. buttons
         (owner_notice.CommandButtons, lib/chat/bridge_buttons.py reply_buttons()) go on the last part only; a tap
-        on one comes back to the bridge as {"command": <its command>}."""
+        on one comes back to the bridge as {"command": <its command>}. process (None when there is none): the
+        turn's earlier messages; a channel with a collapsible block shows them in one, collapsed, before text
+        (the final answer, shown in full); any other channel sends process.joined instead of text."""
         ...
 
     def download(self, file_id: str, out: BinaryIO) -> int:

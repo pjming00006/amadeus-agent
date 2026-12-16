@@ -7,15 +7,20 @@ reply text without echoed chat metadata, limit or None). limit: {"resets"} for a
 fallback; an unavailable one in a chat without asking (lib/chat/turn_core.py chat_turn).
 
 Owner chat turns run the provider with RA_REPLY_TEXTS=1, so a successful line also has "texts", every assistant
-message of the turn in order; the reply is all of them (joined_reply), not only the final one. Other turns
-(tasks, follow-ups, mail, decisions, dev jobs) don't ask for "texts" and keep the final message only.
+message of the turn in order. The reply is structured (Reply): the final answer, plus the earlier messages that
+add something (the process); the channel shows the process collapsed, or joined before the final
+(turn_channel.TurnChannel.send_answer). Other turns (tasks, follow-ups, mail, decisions, dev jobs) don't ask for
+"texts" and keep the final message only.
 
 NO_UPDATE: a scheduled run (task or agent-tasks follow-up) whose whole reply is NO_UPDATE has
 nothing worth telling the owner; the bridge logs it and sends nothing (lib/prompts/agent-tasks.md).
 """
 
+import difflib
+import html
 import json
 import re
+import unicodedata
 
 # The provider_chat replay contract. Capability refusals also use it at bridge preflight.
 SAFE_RETRY_REASONS = ("quota", "auth", "capacity", "provider_preflight", "start_failed",
@@ -47,24 +52,132 @@ def usage_limit(text):
     return {"resets": resets}
 
 
-def joined_reply(final, texts):
-    """The reply of a turn whose provider line has "texts": the non-empty texts in order, a blank line between
-    them, without repeating a text right after itself. The final message is always last: added unless it is the
-    last text or the whole joined body already (compared with whitespace collapsed, as a provider may join a
-    message's text blocks differently). No texts: the final message alone."""
-    final = final or ""
-    body = []
-    for t in texts if isinstance(texts, list) else ():
-        if isinstance(t, str) and t.strip() and (not body or body[-1].strip() != t.strip()):
-            body.append(t.strip("\n"))
-    if not body:
-        return final
+class Reply(str):
+    """An owner chat turn's reply (provider_chat line with "texts"). Its string value is the joined text a channel
+    without a collapsible block sends (the kept process texts, then the final answer, a blank line between);
+    final: the turn's final answer, always shown in full; process: the earlier assistant messages kept, oldest
+    first; stats: counts for the reply event (reply_event)."""
 
-    def flat(s):
-        return " ".join(s.split())
-    if flat(final) and flat(final) not in (flat(body[-1]), flat("\n\n".join(body))):
-        body.append(final.strip("\n"))
-    return "\n\n".join(body)
+    def __new__(cls, final, process=(), stats=None):
+        self = super().__new__(cls, "\n\n".join([*process, final]))
+        self.final, self.process, self.stats = final, tuple(process), dict(stats or {})
+        return self
+
+    def __reduce__(self):
+        return Reply, (self.final, self.process, self.stats)
+
+
+SIMILAR = 0.9  # a process text this similar to the final (difflib ratio) is a draft of it
+INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff\ufffd]")
+MARKUP_TAG = re.compile(r"</?[A-Za-z][^<>]*>")
+MD_LINK = re.compile(r"!?\[([^\[\]\n]*)\]\([^()\s]*\)")
+MD_LIST = re.compile(r"^\s*(?:[-*+\u2022]|\d+[.)])\s+", re.M)
+MD_MARKS = re.compile(r"[*_~`#>|]")
+LOOSE_SPACE = re.compile(r" (?=[^0-9A-Za-z ])|(?<=[^0-9A-Za-z ]) ")  # next to CJK or punctuation: layout only
+# What NFKC leaves: CJK punctuation and curly quotes, as their ASCII counterparts.
+PUNCT = str.maketrans({"\u3002": ".", "\u3001": ",", "\u300c": '"', "\u300d": '"', "\u300e": '"',
+                       "\u300f": '"', "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+                       "\u2014": "-", "\u2013": "-", "\u3010": "[", "\u3011": "]"})
+
+
+def normalized(text):
+    """A text as compared for dedupe: no Markdown or HTML markup, full-width punctuation as half-width, no
+    zero-width or replacement characters, whitespace collapsed (and none next to CJK or punctuation)."""
+    text = unicodedata.normalize("NFKC", text or "")
+    text = INVISIBLE.sub("", text)
+    text = html.unescape(MARKUP_TAG.sub("", text))
+    text = MD_LIST.sub("", MD_LINK.sub(r"\1", text))
+    text = MD_MARKS.sub("", text).translate(PUNCT)
+    return LOOSE_SPACE.sub("", " ".join(text.split()))
+
+
+def drop_rule(text, final):
+    """Why a process text (both normalized) adds nothing to the final: "equal", "contained", "similar", or None."""
+    if text == final:
+        return "equal"
+    if text in final:  # also an empty one (markup only)
+        return "contained"
+    match = difflib.SequenceMatcher(None, text, final, autojunk=False)
+    if match.real_quick_ratio() >= SIMILAR and match.quick_ratio() >= SIMILAR and match.ratio() >= SIMILAR:
+        return "similar"
+    return None
+
+
+def repaired(final, last):
+    """The final message as the turn's last assistant text has it, when the final differs from it only where it
+    has U+FFFD replacement characters. A CLI can cut a multi-byte character when it builds its result text (the
+    claude "result" of 2026-12-16: three U+FFFD for one CJK character), which made the final look like a new text."""
+    if "\ufffd" not in final or "\ufffd" in last:
+        return None
+    pattern = "".join(f"(?:.{{1,{len(piece)}}}?)" if piece.startswith("\ufffd") else re.escape(piece)
+                      for piece in re.split("(\ufffd+)", final.strip()) if piece)
+    return last if re.fullmatch(pattern, last.strip(), re.S) else None
+
+
+def structured(final, texts):
+    """The reply of a turn whose provider line has "texts" -> Reply, or the final text alone (str) when there are no
+    texts. The final answer is the result's text (or the last text when the result has none, or a broken copy of
+    it: repaired); the process is the earlier non-empty texts, in order, without the ones that add nothing: equal
+    to, contained in or similar to the final once normalized, or a repeat of the text before."""
+    final = final or ""
+    texts = [t.strip("\n") for t in (texts if isinstance(texts, list) else ()) if isinstance(t, str) and t.strip()]
+    if not texts:
+        return final
+    stats = dict.fromkeys(("process_kept", "process_dropped_equal", "process_dropped_contained",
+                           "process_dropped_similar", "process_dropped_repeat", "process_chars"), 0)
+    if not final.strip():
+        final = texts[-1]
+    elif (fixed := repaired(final, texts[-1])) is not None:
+        final, stats["final_repaired"] = fixed, 1
+    final = final.strip("\n")
+    if " ".join(texts[-1].split()) == " ".join(final.split()):
+        texts.pop()  # the final message itself
+    target, process, previous = normalized(final), [], None
+    for text in texts:
+        if previous is not None and previous.strip() == text.strip():
+            stats["process_dropped_repeat"] += 1
+            continue
+        previous = text
+        rule = drop_rule(normalized(text), target)
+        if rule:
+            stats[f"process_dropped_{rule}"] += 1
+        else:
+            process.append(text)
+    stats["process_kept"], stats["process_chars"] = len(process), sum(len(t) for t in process)
+    return Reply(final, process, stats)
+
+
+def joined_reply(final, texts):
+    """structured() as one text: what a channel without a collapsible block sends."""
+    return str(structured(final, texts))
+
+
+def reply_event(trace_id, reply, *, truncated=False):
+    """The bridge.reply action of an owner chat turn with earlier messages (kept or dropped) or a repaired final:
+    counts only, never text. truncated: the channel showed only the newest part of the process."""
+    stats = getattr(reply, "stats", None)
+    if not stats or not any(v for k, v in stats.items() if k != "process_chars"):
+        return
+    from tracing import tracing
+
+    tracing.write_action("bridge", "bridge.reply", "ok", None, trace_id, **stats,
+                         process_truncated=bool(truncated) and bool(reply.process))
+
+
+PROCESS_CAP = 1500  # characters of earlier messages a collapsible block shows (the newest part)
+
+
+def capped_process(texts, limit=PROCESS_CAP):
+    """The process texts as one Markdown text of about `limit` characters at most -> (text, cut). A cut keeps the
+    newest part, from a line start when one is near."""
+    body = "\n\n".join(texts)
+    if len(body) <= limit:
+        return body, False
+    tail = body[-limit:]
+    line = tail.find("\n")
+    if 0 <= line < limit // 3:
+        tail = tail[line + 1:]
+    return tail.strip("\n"), True
 
 
 def parse_reply(agent, returncode, stdout, stderr):
@@ -90,8 +203,12 @@ def parse_reply(agent, returncode, stdout, stderr):
         limit["safe_retry"] = out["safe_retry"]
     if out.get("error"):
         return out.get("session_id"), f"{agent} error: {out['error']}", limit
-    text = joined_reply(out.get("text"), out["texts"]) if "texts" in out else out.get("text")
-    return out.get("session_id"), NOW_LINE.sub("", text or "", count=1), limit
+    if "texts" in out:
+        texts = out["texts"] if isinstance(out["texts"], list) else []
+        if texts and isinstance(texts[0], str):  # the echoed chat metadata is at the start of the first message
+            texts = [NOW_LINE.sub("", texts[0], count=1), *texts[1:]]
+        return out.get("session_id"), structured(NOW_LINE.sub("", out.get("text") or "", count=1), texts), limit
+    return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
 def unavailable_before_dispatch(agent, why, ordered, reason="provider_preflight"):
