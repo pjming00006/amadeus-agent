@@ -487,7 +487,7 @@ TELEGRAM_CONFIGURED=false SLACK_SWITCH=false MEMORY_TIMEZONE=America/New_York ME
 systemctl() {
   if [ "$1" = cat ]; then test -f "$SYSTEMD_DIR/$2"; else printf '%s\n' "$*" >&2; fi
 }
-for fn in install_chat_units deploy_note install_report_timer install_mail_archive_timer install_gpu_stop_unit; do
+for fn in install_chat_units deploy_note install_report_timer install_mail_archive_timer install_retention_timer install_gpu_stop_unit; do
   eval "$fn() { :; }"
 done
 running_jobs() { return 1; }

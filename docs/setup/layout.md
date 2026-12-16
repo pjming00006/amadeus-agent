@@ -40,6 +40,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/shared-memory.sh  one ~/agent-memory + instructions file for all agents (run by agentctl install)
   lib/agent_memory.py   memory rules (lib/prompts/agent-memory.md) for providers without native memory
   lib/memory-backup.sh  nightly git backup of ~/agent-memory to a private repo (systemd timer, no LLM)
+  lib/raw_log_retention.py  nightly prune of raw CLI session logs (systemd timer, no LLM)
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/prompts/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/activity          lets the agent read the activity log: what you approved, tapped or triggered (read-only)
@@ -72,7 +73,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage, mcp.py for MCP
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer,
                         -memory-backup.timer (nightly memory backup), -mail-archive.timer (forwarded-email
-                        archive), ra-mcp@.service (one shared MCP server)
+                        archive), -raw-log-retention.timer (nightly raw CLI log prune), ra-mcp@.service (one shared MCP server)
 scripts/                laptop-side helpers (dev-setup, wake-setup, deploy-setup, repo-add, email-approval-key, ssm-exec,
                         mcp-lock, app-add, app-secret, home-line-setup)
 laptop/home-proxy/      the Mac end of the browser's home line (stdlib proxy + launchd agent; make home-proxy-*)

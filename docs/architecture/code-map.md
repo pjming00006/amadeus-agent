@@ -31,6 +31,8 @@ host/providers/<name>/cli-pin.json  the CLI's pinned version + sha256s (scripts/
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
 host/providers/claude/route_trace.py  appends redacted event summaries for Claude's unverified ordered failures
 host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_host/mcp_sync.py)
+host/providers/<name>/retention.py  optional: the CLI's raw session logs in one account dir and how to turn its own
+                            cleanup off (lib/raw_log_retention.py); local and deepseek load codex's
 host/providers/local/       Codex on the model gateway (docs/architecture/local-provider.md): sources codex/provider.sh,
                             own CODEX_HOME (.codex-local), gateway_config.py (the [model_providers.ra-gateway] table),
                             "unavailable" -> the bridge's automatic fallback; USES_MODEL_GATEWAY=1 (agentctl
@@ -124,6 +126,9 @@ host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/mast
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
                             as the agent (agentctl clone, and every agentctl install for root's repo list), keeps
                             another pre-push as pre-push.local, holds EXEMPT (repos that push main on purpose)
+host/lib/raw_log_retention.py  nightly raw CLI log prune (systemd/remote-agent-raw-log-retention.timer, no LLM):
+                            sessions older than raw_log_retention_days in every account dir, via
+                            providers/<name>/retention.py; sets Claude's cleanupPeriodDays to 3650 (cli-settings)
 host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspace/remote-agent-memory (push, never
                             force; secret-looking files held back); systemd/remote-agent-memory-backup.timer, no LLM;
                             seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)

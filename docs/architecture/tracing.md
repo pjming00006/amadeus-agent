@@ -223,6 +223,10 @@ runner, PR sync/validate, the pre-push guard):
   `sandbox.fetch`, `sandbox.review`, `sandbox.run` carry the caller's trace ID and fixed outcome codes.
   `memory_backup.readme`, `memory_backup.prepare` (refusals and errors), `memory_backup.commit` and
   `memory_backup.push` share a trace ID within each backup run.
+  `raw-log-retention` `prune` / `dry_run` (one per nightly or manual run of lib/raw_log_retention.py: meta `days`,
+  `source` setting / override, `homes_failed`, and per kind `claude_*` / `codex_*` `homes`, `files`, `bytes`,
+  `errors`; error `setting_unavailable` or `home_failed`) and `cli_settings` (agentctl install: `homes`,
+  `homes_failed`). Never paths or session ids ([chat-channels](chat-channels.md#raw-cli-log-retention)).
   Job routing ([routing](routing.md)): `route.resolve` (tool `bridge` for chats, fresh email turns, tasks,
   follow-ups and failed-job investigations, `dev_job` for a dev job's first turn, `agent-dev` for new dev jobs:
   meta `kind`, `agent`, `account`, `agent_source` / `account_source` explicit / route / default, `strict`,

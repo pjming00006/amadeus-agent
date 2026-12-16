@@ -1,0 +1,18 @@
+[Unit]
+Description=Prune raw agent CLI session logs older than raw_log_retention_days (lib/raw_log_retention.py)
+Wants=network-online.target
+After=network-online.target srv-agent.mount
+RequiresMountsFor=/srv/agent
+
+[Service]
+Type=oneshot
+User=@AGENT_USER@
+WorkingDirectory=/srv/agent/home
+Environment=HOME=/srv/agent/home
+EnvironmentFile=/etc/remote-agent/env
+ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/raw_log_retention.py
+# Seconds of file work (one settings read, then lstat and unlink in the account dirs). No LLM, no chat
+# message. Not activity for idle-check: it writes no agent transcripts.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
