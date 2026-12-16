@@ -32,8 +32,8 @@ window unknown and preserves the last known launch value.
 
 ## Compaction point
 
-The owner setting `chat_compact_at_tokens` (user settings, default 200,000, range 20,000 to 1,000,000) gives the
-compaction point. Per profile:
+The owner setting `chat_compact_at_tokens` (user settings, default 200,000, range 20,000 to 1,000,000) sets the
+requested compaction point. Per profile:
 
 - Window known: the setting, at most 2/3 of the window.
 - Window unknown: the setting, at most 128,000.
@@ -51,16 +51,16 @@ turn. If it can't be read, the default applies.
 
 Known limits (accepted as follow-ups):
 
-- Claude Code may compact later than requested. A live run requested 30,000 tokens (3% of 1 million) and
-  compacted between about 54,000 and 67,000 tokens.
+- Claude Code may compact later than requested. In a live run with a 30,000-token request (3% of 1 million),
+  Claude Code compacted between about 54,000 and 67,000 tokens. A delayed compaction can let the context reach
+  the nudge threshold first.
 - A profile whose CLI never reports a window keeps the 128,000-token cap on its compaction point.
 
 ## Long-chat nudge
 
-The nudge fires when a turn's context size exceeds the conversation's compaction point by 25% or more, so it only
-shows when compaction isn't working. After that it fires at each further 80,000 tokens. The context size is
-the last call's input where the provider reports it (Codex), else the turn's prompt tokens divided by its model
-calls (Claude). Unknown sizes skip the nudge.
+The nudge fires when a turn's context size is at least 25% above the requested compaction point. After that it
+fires at each further 80,000 tokens. For Codex the context size is the last call's input. For Claude it is the
+turn's prompt tokens divided by its model calls. Unknown sizes skip the nudge.
 
 The old fixed threshold `agent_settings.chat_context_nudge_tokens` is ignored. Old configs that still set it
 keep working.

@@ -13,7 +13,7 @@ AUTOCOMPACT = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 
 
 def autocompact_percent(compact_at, window):
-    """The percent of the window that reaches the compaction point, rounded up, 1-95."""
+    """The requested compaction point as a percent of the window, rounded up and clamped to 1-95."""
     return max(1, min(95, math.ceil(compact_at * 100 / window)))
 
 
