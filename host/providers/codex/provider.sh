@@ -240,7 +240,45 @@ provider_chat() {
     esac
   fi
   unset RA_REASONING_EFFORT
-  codex_chat "$model" "${1:-}" "${effort[@]}"
+  # Chat turns: auto-compaction at the profile's compaction point (capabilities.py chat_launch). Its window is
+  # the one this profile's last chat turn reported (codex_observe); unknown, the point is at most 128K.
+  local compact=()
+  chat_compaction_launch codex "$model"
+  if [ -z "$CHAT_COMPACT_AT" ]; then
+    codex_chat "$model" "${1:-}" "${effort[@]}"
+    return
+  fi
+  mapfile -t compact < <(codex_compact_items "${CHAT_COMPACT_ITEMS[@]}")
+  codex_chat "$model" "${1:-}" "${effort[@]}" "${compact[@]}" |
+    chat_compaction_finish codex "$model" "$CHAT_COMPACT_AT" "$CHAT_CACHED_WINDOW"
+}
+
+# codex_compact_items ITEM...: the -c pairs among the chat compaction launch items that set Codex's window or
+# auto-compaction limit (anything else is dropped), one per line.
+codex_compact_items() {
+  while [ "$#" -ge 2 ]; do
+    if [ "$1" = -c ] && [[ "$2" =~ ^model_(auto_compact_token_limit|context_window)=[0-9]+$ ]]; then
+      printf '%s\n' "$1" "$2"
+    fi
+    shift 2
+  done
+}
+
+# codex_observe: the provider_chat JSON line (stdin) with metrics.context_window and metrics.context_tokens (the
+# last model call's input) from the session's rollout file (rollout.py). A failed turn may have exited before
+# writing a rollout event, so leave its metrics alone.
+codex_observe() {
+  local line sid home obs merged
+  line=$(cat)
+  [ -n "$line" ] || return 0
+  sid=$(jq -r 'select(.error == null) | .session_id | strings' <<<"$line" 2>/dev/null) || sid=""
+  if [ -n "$sid" ] && home=$(account_dir 2>/dev/null) &&
+    obs=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/rollout.py" "$home" "$sid" 2>/dev/null) &&
+    merged=$(jq -c --argjson o "$obs" 'if (.metrics | type) == "object"
+        then .metrics += (($o | objects) // {} | with_entries(select(.value != null))) else . end' <<<"$line" 2>/dev/null); then
+    line=$merged
+  fi
+  printf '%s\n' "$line"
 }
 
 # codex_chat MODEL SESSION [EXEC_OPTION...]: the shared Codex turn, with optional extra exec flags for gateways.
@@ -327,7 +365,11 @@ codex_chat() {
   [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "$bin")
   out=$(PATH=$(cli_guard_path) "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
   CODEX_RC=$rc
-  codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
+  if chat_compaction_turn; then
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe
+  else
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
+  fi
   rm -f "$err"
 }
 

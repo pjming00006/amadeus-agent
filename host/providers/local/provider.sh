@@ -30,8 +30,9 @@
 # Context window: Codex doesn't know the self-hosted model, so it assumes a huge window (it logged
 # model_context_window 258400 against vLLM's 45056) and never compacts. Every run gets the alias's real window
 # from the gateway's client file (context_windows, from host/gateway/models.json, which a test keeps equal to the
-# GPU box's MAX_MODEL_LEN) and an auto-compact threshold at 2/3 of it (local_context_args). Per run (-c), not in
-# config.toml: an alias change needs no rewrite.
+# GPU box's MAX_MODEL_LEN) and an auto-compact threshold: on chat turns the owner's chat_compact_at_tokens, at
+# most 2/3 of the window (chat_compaction_launch), on other turns 2/3 of it (local_context_args). Per run (-c),
+# not in config.toml: an alias change needs no rewrite.
 #
 # Lean prompt (lib/prompt_profile.py): the self-hosted model's context window is small, so chat turns get the
 # short instructions (lib/prompts/agent-tasks-lean.md + agent-memory-lean.md, no MEMORY.md index inline) and
@@ -135,13 +136,24 @@ local_self_hosted() {
   jq -e --arg a "$1" '(.self_hosted // []) | index($a) != null' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1
 }
 
+# local_window ALIAS: the alias's context window from the gateway's client file (nothing when it has none, e.g.
+# luna: Codex's own default).
+local_window() {
+  local window
+  window=$(jq -r --arg a "$1" '(.context_windows // {})[$a] // empty | numbers | floor' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null) ||
+    return 0
+  [[ "$window" =~ ^[0-9]+$ ]] && [ "$window" -ge 1024 ] || return 0
+  printf '%s' "$window"
+}
+
 # local_context_args ALIAS: the -c options that tell Codex the alias's real context window and compact at 2/3
-# of it, one per line (nothing when the client file has no window for the alias, e.g. luna: Codex's own
-# default). Option names checked in the pinned Codex 0.173.0 binary's config schema.
+# of it, one per line (nothing without a window). Turns other than chat turns, and chat turns whose compaction
+# helper failed; chat turns compact at the owner's chat_compact_at_tokens, at most 2/3 of the window
+# (lib/common.sh chat_compaction_launch). Option names checked in the pinned Codex 0.173.0 binary's config schema.
 local_context_args() {
   local window
-  window=$(jq -r --arg a "$1" '(.context_windows // {})[$a] // empty | numbers | floor' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null)
-  [[ "$window" =~ ^[0-9]+$ ]] && [ "$window" -ge 1024 ] || return 0
+  window=$(local_window "$1")
+  [ -n "$window" ] || return 0
   printf '%s\n' -c "model_context_window=$window" -c "model_auto_compact_token_limit=$((window * 2 / 3))"
 }
 
@@ -349,9 +361,17 @@ provider_chat() {
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
   fi
-  local minutes tmp window_args trace_args=()
+  local minutes tmp item configured_window="" window_args trace_args=()
   minutes=$(local_turn_minutes)
-  mapfile -t window_args < <(local_context_args "$alias")
+  chat_compaction_launch "$LOCAL_AGENT" "$alias" "$(local_window "$alias")"
+  if [ -n "$CHAT_COMPACT_AT" ]; then
+    mapfile -t window_args < <(codex_compact_items "${CHAT_COMPACT_ITEMS[@]}")
+    for item in "${window_args[@]}"; do
+      if [[ "$item" == model_context_window=* ]]; then configured_window=${item#*=}; fi
+    done
+  else
+    mapfile -t window_args < <(local_context_args "$alias")
+  fi
   if [[ "${RA_ATTEMPT_ID:-}" =~ ^t_[0-9a-f]{8,32}$ ]]; then
     trace_args=(-c "model_providers.$LOCAL_PROVIDER_ID.env_http_headers={x-ra-trace-id=\"RA_TRACE_ID\",x-ra-attempt-id=\"RA_ATTEMPT_ID\"}")
   fi
@@ -369,6 +389,10 @@ provider_chat() {
   if [ "$(jq -r '.error // empty' <<<"$out")" != "" ] && local_self_hosted "$alias" &&
     state=$(local_box_state) && [ -n "$state" ] && [ "$state" != healthy ] && [ "$state" != absent ]; then
     out=$(local_box_down "$state" <<<"$out")
+  fi
+  if [ -n "$CHAT_COMPACT_AT" ]; then
+    out=$(chat_compaction_finish "$LOCAL_AGENT" "$alias" "$CHAT_COMPACT_AT" "$CHAT_CACHED_WINDOW" \
+      "$configured_window" <<<"$out")
   fi
   printf '%s\n' "$out"
 }

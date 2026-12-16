@@ -132,3 +132,58 @@ pinned_download() {
     return 1
   fi
 }
+
+# Chat compaction (lib/model_capabilities.py, docs/architecture/chat-compaction.md). Chat turns only: not
+# New + Summary (unordered), tasks, follow-ups, mail, decision or failure turns, dev jobs or reviewers.
+chat_compaction_turn() {
+  [ "${RA_ORDERED_ROUTE:-}" = 1 ] && [ -n "${RA_CONV_ID:-}" ] && [ -z "${RA_TASK_KIND:-}" ] &&
+    [ "${RA_READONLY:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]
+}
+
+# chat_compaction launch|record PROVIDER MODEL [WINDOW]: model_capabilities.py for this profile (the login is
+# RA_ACCOUNT; MODEL "" = the CLI's or host setting's). launch prints the compaction point, the window (0 = unknown)
+# and then the CLI's launch items, one per line; nothing when the helper failed (the CLI's own default then).
+chat_compaction() {
+  local lib; lib=$(dirname "${BASH_SOURCE[0]}")
+  python3 -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import model_capabilities
+sys.exit(model_capabilities.main(sys.argv[2:]))' "$lib" "$1" "$2" "${RA_ACCOUNT:-main}" "${@:3}" 2>/dev/null
+}
+
+# chat_compaction_finish PROVIDER MODEL POINT CACHED_WINDOW [CONFIGURED_WINDOW]: add the launch point and
+# prefer the explicitly configured window over a CLI observation. Save any window that differs from the cache.
+chat_compaction_finish() {
+  local line tagged window
+  line=$(cat)
+  [ -n "$line" ] || return 0
+  if [[ "$3" =~ ^[0-9]+$ ]] &&
+    tagged=$(jq -c --argjson c "$3" --arg w "${5:-}" '
+      if (.metrics | type) == "object" then
+        .metrics.compact_at_tokens = $c | if $w != "" then .metrics.context_window = ($w | tonumber) else . end
+      else . end' \
+      <<<"$line" 2>/dev/null); then
+    line=$tagged
+  fi
+  window=$(jq -r 'try (.metrics.context_window | numbers | floor) catch empty' <<<"$line" 2>/dev/null | tail -1) || window=""
+  if [[ "$window" =~ ^[0-9]+$ ]] && [ "$window" != "${4:-0}" ]; then
+    chat_compaction record "$1" "$2" "$window" || true
+  fi
+  printf '%s\n' "$line"
+}
+
+# chat_compaction_launch PROVIDER MODEL [WINDOW]: sets CHAT_COMPACT_AT, CHAT_CACHED_WINDOW (0 = unknown)
+# and CHAT_COMPACT_ITEMS (flags or environment assignments). They stay empty outside chat or on helper failure.
+# shellcheck disable=SC2034 # the CHAT_COMPACT_* variables are read by provider.sh
+chat_compaction_launch() {
+  CHAT_COMPACT_AT=""
+  CHAT_CACHED_WINDOW=""
+  CHAT_COMPACT_ITEMS=()
+  chat_compaction_turn || return 0
+  local out=()
+  mapfile -t out < <(chat_compaction launch "$1" "$2" "${@:3}")
+  [[ "${out[0]:-}" =~ ^[0-9]+$ ]] && [[ "${out[1]:-}" =~ ^[0-9]+$ ]] || return 0
+  CHAT_COMPACT_AT=${out[0]}
+  CHAT_CACHED_WINDOW=${out[1]}
+  CHAT_COMPACT_ITEMS=("${out[@]:2}")
+}

@@ -155,6 +155,9 @@ provider_last_activity() {
 # chars of history: lib/chat/chat_handoff.py).
 
 CLAUDE_MODEL_REFUSAL="^(There.s|There is) an issue with the selected model|^Model .+ (is not (available|supported)|is not allowed)|^API Error: (400|403|404) .*([Mm]odel not found|do not have access to (the |this )?model|model_not_found|not_found_error.*model:)"
+CLAUDE_MAIN_MODELS_JQ='def main_models:
+  [.[] | objects | select(.type == "assistant" and .parent_tool_use_id == null and .agent_id == null and .error == null)
+   | .message? | objects | .model | select(type == "string" and length > 0 and . != "<synthetic>")] | unique;'
 
 claude_probe_is_unmanaged() {
   # Non-interactive safe mode and disableAllHooks both leave managed hooks active.
@@ -223,11 +226,9 @@ provider_probe_model() {
   fi
   rm -f "$err"
   [ "$rc" = 0 ] || return 1
-  observed=$(jq -esr '
+  observed=$(jq -esr "$CLAUDE_MAIN_MODELS_JQ"'
     select(.[-1].type == "result" and .[-1].subtype == "success" and .[-1].is_error == false)
-    | [.[] | select(.type == "assistant" and .parent_tool_use_id == null and .error == null)
-        | .message.model | select(type == "string" and length > 0 and . != "<synthetic>")]
-    | unique | select(length == 1) | .[0]' 2>/dev/null <<<"$out") || return 1
+    | main_models | select(length == 1) | .[0]' 2>/dev/null <<<"$out") || return 1
   # Family aliases resolve to versioned IDs. Refuse documented substitutions even within a family.
   case "$model" in
     best) model=opus ;;
@@ -300,10 +301,37 @@ provider_chat() {
     fi
     bin=claude
   fi
+  # Chat turns: auto-compaction at the profile's compaction point, as a percent of the window this profile's
+  # last chat turn reported (capabilities.py chat_launch; none before a window is known: the CLI's default).
+  local compact=() item
+  chat_compaction_launch claude "${RA_MODEL:-}"
+  for item in "${CHAT_COMPACT_ITEMS[@]}"; do
+    if [[ "$item" =~ ^CLAUDE_[A-Z_]+=[0-9]+$ ]]; then compact+=("$item"); fi
+  done
+  if [ -z "$CHAT_COMPACT_AT" ]; then
+    claude_chat_run "$bin" -- "${args[@]}"
+    return
+  fi
+  local out rc=0
+  out=$(claude_chat_run "$bin" "${compact[@]}" -- "${args[@]}") || rc=$?
+  chat_compaction_finish claude "${RA_MODEL:-}" "$CHAT_COMPACT_AT" "$CHAT_CACHED_WINDOW" <<<"$out"
+  return "$rc"
+}
+
+# claude_chat_run BIN [VAR=value...] -- ARG...: the CLI with the dev-job guard PATH and any extra environment,
+# message from $msg -> the provider_chat JSON line.
+claude_chat_run() {
+  local bin=$1 vars=()
+  shift
+  while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Z_]+= ]]; do
+    vars+=("$1")
+    shift
+  done
+  [ "${1:-}" = -- ] && shift
   if [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
-    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" < <(printf '%s' "$msg")
+    claude_chat_json claude_chat_command env "PATH=$(cli_guard_path)" "${vars[@]}" "$bin" "$@" < <(printf '%s' "$msg")
   else
-    claude_chat_command env "PATH=$(cli_guard_path)" "$bin" "${args[@]}" < <(printf '%s' "$msg") | claude_chat_json
+    claude_chat_command env "PATH=$(cli_guard_path)" "${vars[@]}" "$bin" "$@" < <(printf '%s' "$msg") | claude_chat_json
   fi
 }
 
@@ -350,7 +378,7 @@ claude_guard_rules() {
 # "resets" when the subscription's usage limit is hit, e.g. "You've hit your 5-hour limit ·
 # resets 9pm (UTC)" or the weekly one ("You've hit your weekly limit · resets Mon 9pm (UTC)").
 # "metrics" (turn trace event, lib/tracing/tracing.py): the result's cost, duration, turns and token usage;
-# model = the modelUsage entry that cost the most (the main model; helpers like Haiku cost less).
+# Ordered chat identifies the main model from its assistant events. Unordered turns retain the cost estimate.
 # Input: the one result object (--output-format json) or the event stream (stream-json, RA_REPLY_TEXTS=1),
 # whose last "result" event is that same object; no result at all prints nothing (the caller's error).
 # "texts" (RA_REPLY_TEXTS=1 only): the text of every assistant message of the turn, in order; subagents'
@@ -372,7 +400,7 @@ claude_chat_json() {
 }
 
 claude_parse() {
-  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" "$@" '
+  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" "$@" "$CLAUDE_MAIN_MODELS_JQ"'
     # Match known quota wording for classification.
     def quota_label:
       if type == "string" then
@@ -529,6 +557,7 @@ claude_parse() {
       end;
     def reply($stream; $ordered):
     [$stream[] | objects] as $ev
+    | ($ev | main_models | if length == 1 then .[0] else null end) as $main_model
     | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
         | .message? | objects | .content? | arrays | .[] | objects | select(.type == "text") | .text | select(. != "")]) as $texts
     | ([$ev[] | select(.type == "result" or (has("type") | not))] | last) as $result
@@ -536,10 +565,15 @@ claude_parse() {
       $result
     | {session_id, text: .result, error: (if .is_error then (terminal_text // .subtype // "Provider error") else null end),
       metrics: {
-        model: ((if (.modelUsage | type) == "object" then
+        model: ((if $ordered then $main_model
+                 elif (.modelUsage | type) == "object" then
                    (.modelUsage | to_entries | max_by(.value.costUSD // 0) | .key?) else null end)
                 // (if $ENV.RA_READONLY == "1" and ($ENV.RA_MODEL // "") != "" then $ENV.RA_MODEL else null end)),
         duration_ms, num_turns, total_cost_usd,
+        # The window the CLI used, the main model one (chat compaction, lib/model_capabilities.py).
+        context_window: ((if $main_model != null then
+                            .modelUsage | objects | .[$main_model] | objects | .contextWindow | numbers | floor
+                          else null end) // null),
         usage: ((.usage // {}) as $u | {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}

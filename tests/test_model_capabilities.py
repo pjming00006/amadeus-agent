@@ -54,7 +54,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(data["selectable_logins"], [])
         self.assertEqual(data["binding"], "gateway")
         self.assertEqual(data["gateway_setup"]["value"], "configured")
-        self.assertEqual(data["model_context_limit_tokens"]["value"], 1_048_576)
+        self.assertEqual(data["model_context_limit_tokens"]["value"], 262_143)
         fields = data["settings"]
         self.assertEqual(fields["reasoning_effort"]["domain"]["choices"], ["none", "low", "high", "max"])
         self.assertEqual(fields["reasoning_effort"]["effective"]["status"], "unknown")

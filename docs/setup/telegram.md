@@ -119,10 +119,12 @@ or the transcripts can't be read) it says "❌ Not switched" or "❌ Nothing to 
 was. Buttons from before this change (on old idle notices) only
 say they are out of date.
 
-**Long conversations.** Set `agent_settings.chat_context_nudge_tokens` to the threshold in tokens per model
-call (default `"120000"`, `"0"` turns it off). The bot adds the same line to the reply immediately at the
-threshold and at each additional 80,000 tokens, once per level in each conversation. It skips size nudges
-when the provider doesn't report enough metrics, as with Codex.
+**Long conversations.** `chat_compact_at_tokens` (default 200,000) sets the requested compaction point, capped
+at 2/3 of the model's window when known. Change it with `/settings set chat_compact_at_tokens 150000`.
+Claude Code may compact later. The bot adds the same line to a reply at 25% above the requested point and at
+each additional 80,000 tokens, once per level in each conversation. It skips size nudges when the context
+size is unknown. `agent_settings.chat_context_nudge_tokens` is no longer used.
+Details: [Chat compaction](../architecture/chat-compaction.md#chat-compaction).
 
 - **New Conversation** starts fresh on the same agent and account.
 - **New + Summary** asks the current agent for a short summary. The first message you send in the new
