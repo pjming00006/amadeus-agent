@@ -96,8 +96,8 @@ in the current one. A task result's conversation never becomes current by itself
 an old, long conversation is the most expensive place for a new topic. After `chat_idle_notice_minutes`
 (`agent_settings`, default 30, `"0"` = off) without a new message since the agent's last reply (any message
 counts, even one that hit the usage limit), the bot adds one line to the end of its last reply, once per idle
-period: "💤 Idle 35 min · context ~170k · last reply $0.62", under the reply's New Conversation and New +
-Summary buttons. It edits that
+period: "💤 Idle 35 min · context ~170k · last reply $0.62", under the reply's New Conversation, New +
+Summary and Switch model ▸ buttons. It edits that
 reply instead of sending a message, so your phone gets no notification at all. Only when the reply can't be
 edited (it's over 48 h old, the line wouldn't fit, or Telegram refuses) does it send a silent "💤 Conversation
 idle" message with the same buttons. The next reply starts a new idle period. No idle notice while a reply
@@ -106,11 +106,18 @@ under 50k tokens (the numbers come from the last turn's metrics; when the agent 
 out: Codex reports neither cost nor its number of model calls, so its notices have no numbers and aren't skipped
 for small conversations).
 
-**New Conversation / New + Summary.** Every agent answer has these two buttons on its last message. They act on
-whatever conversation is current when you tap, wherever the answer is: **New Conversation** does exactly what
-`/new` does; **New + Summary** waits for a running answer to finish, has the agent summarize the current
-conversation, then starts a new one that gets the summary with your next message (with nothing to summarize yet it
-just says so). Buttons from before this change (on old idle notices) only say they are out of date.
+**New Conversation / New + Summary / Switch model ▸.** Every agent answer has these three buttons on its last
+message. They act on whatever conversation is current when you tap, wherever the answer is: **New Conversation**
+does exactly what `/new` does; **New + Summary** waits for a running answer to finish, has the agent summarize the
+current conversation, then starts a new one that gets the summary with your next message (with nothing to
+summarize yet it just says so). **Switch model ▸** turns the answer's buttons into a menu of the profiles `/new`
+takes (the current one marked ▶) and **◂ Back**. Tapping a profile (owner only) switches to it right away, without
+running anything: the bot starts a new conversation on that profile and says how many turns it carries. Your next
+message there goes to the new profile with the earlier messages and replies (from the protected transcripts, no tool
+output) quoted before it, as an ordinary turn with the usual tools. If the bot can't switch (nothing to carry over,
+or the transcripts can't be read) it says "❌ Not switched" or "❌ Nothing to carry over" and the chat stays where it
+was. Buttons from before this change (on old idle notices) only
+say they are out of date.
 
 **Long conversations.** Set `agent_settings.chat_context_nudge_tokens` to the threshold in tokens per model
 call (default `"120000"`, `"0"` turns it off). The bot adds the same line to the reply immediately at the

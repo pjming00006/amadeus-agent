@@ -259,15 +259,16 @@ cards, and `/deploy` buttons. Command replies and plain notices (such as "Host i
   style for the first line, and a plain send. It would split a long answer at the platform's
   own limit, counted the platform's way, and deliver the parts in order.
 
-The host bridge still draws its own buttons (peer mail, PR sync, the answers' New Conversation / New + Summary,
-conversation cards, job release). Only their wake-bot label checks use the adapter's `tapped_labels`.
+The host bridge still draws its own buttons (peer mail, PR sync, the answers' New Conversation / New + Summary /
+Switch model ▸ and its profile menu, conversation cards, job release). Only their wake-bot label checks use the adapter's `tapped_labels`.
 The host model in `chat/owner_notice.py` is not in the Lambda bundle, so the wake bot has its own
 card model with the same meaning.
 
 ### Where host button taps enter
 
 Taps on those host buttons reach the host as a queue body `{"command": <action>, "chat_id", "user_id", "token",
-"trace_id"}` (the Lambda's `bridge_taps.py`; New Conversation and New + Summary carry no token). The queue loop (`chat_bridge.py`) hands each one to
+"trace_id"}` (the Lambda's `bridge_taps.py`; New Conversation and New + Summary carry no token, Switch model ▸ and
+◂ Back carry the answer's `message_id`, a profile's button its profile ID as the token and the tapped `label`). The queue loop (`chat_bridge.py`) hands each one to
 `host/lib/chat/bridge_buttons.py`, the one platform-neutral entry:
 
 - `handle(bridge, body, mid, receipt, sent)` returns False for a body that isn't a host button tap. Otherwise it runs
@@ -275,8 +276,8 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
 - `tap()` deletes the queue message, refuses a user not allowed (and `decide_job` from anyone but the owner) with a
   `bridge.<action>` refused `not_allowed` trace, then runs the action.
 - `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new),
-  `queue_setting_turn` (fallback: under the settings deadline) or `queue_lane_turn` (new_summary: the chat's turn
-  lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
+  `queue_setting_turn` (fallback: under the settings deadline) or `queue_lane_turn` (new_summary, switch_model: the
+  chat's turn lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
   whether the queue message goes first or after the command ran (`decide_job`). A command with no entry, and the
   idle notice's old `idle_new` / `idle_summary` bodies still queued from before a deploy, are refused as out of
   date (`tap_idle_new`), changing nothing. An entry with `reply` (its button
@@ -284,17 +285,57 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
   `owner_notice.CommandButton` (command, label) pairs with no token, so a third one is one more entry.
 
 **Buttons on every answer.** The last part of each agent answer of a chat turn (not notices, cards, errors, task
-or follow-up deliveries) carries New Conversation (`new`) and New + Summary (`new_summary`): `turn_core.answer_buttons`
+or follow-up deliveries) carries New Conversation (`new`), New + Summary (`new_summary`) and Switch model ▸
+(`switch_menu`, below): `turn_core.answer_buttons`
 hands them to the channel's `send_answer(buttons=...)`, on the main channel only (another channel's turns can't
 take host button taps). They hold no state: `new` is exactly `/new` on the chat as it is when the tap is handled,
 `new_summary` runs one summary turn in the chat's lane after any running turn, with no settings deadline, on the
 conversation current when the worker takes it, also when the tap arrives after a newer `/new` ("Nothing to
 summarize" with no session). The idle and size notices add only their info line to that answer (the saved `reply_msg` says whether
-that answer carries the pair; the edit sends it again only then, so an error reply gets the line and no buttons); the silent
-idle card, their fallback, carries the same pair. Each platform draws them its own way: Telegram's callback
-data (`chat:new`, `chat:newsum`) lives in `telegram_notices.CALLBACK_DATA` on the host and in `bridge_taps.py`
+that answer carries the reply buttons; the edit sends all three again only then, so an error reply gets the line and no
+buttons); the silent idle card, their fallback, carries the same three buttons. Each platform draws them its own way:
+Telegram's callback data (`chat:new`, `chat:newsum`) lives in `telegram_notices.CALLBACK_DATA` on the host and in `bridge_taps.py`
 (`REPLY_VERBS`, `reply_data()`) in the Lambda, which checks the label, the allowlist and that it's in a chat. The
 idle notice's older token buttons (`chat:idlenew`, `chat:idlesummary`) are refused as out of date.
+
+**Switch model ▸** (`host/lib/chat/chat_handoff.py`) hands the conversation to another profile when the current one
+can't go on (New + Summary asks the current model, so it fails at a usage limit). Three neutral actions, each an
+(action, label, arg) `CommandButton`:
+
+- `switch_menu` (Switch model ▸): the host redraws the tapped answer's buttons (`edit_buttons`) as `menu()`: one
+  button per profile `/new <profile>` takes (the catalog's profiles whose provider runs here), the current one marked
+  `▶ `, then ◂ Back. The catalog unreadable: a short notice, the buttons stay.
+- `switch_back` (◂ Back): the answer's buttons go back to the three reply buttons.
+- `switch_model` (a profile's button, its ID as the token): owner only, like `/new <profile>`; in the chat's turn lane
+  like `new_summary`, on the conversation current then. Lazy (owner decision 2026-12-15): no provider runs. The tap
+  counts the turns it would carry from the transcript store; nothing there: "Nothing to carry over" (use
+  `/new <profile>`). Otherwise it parks the conversation (a reply to an old answer goes back to it) and starts an
+  empty one on that profile, with no session and a handoff pointer `handoff` = `{"from": [conv_id, ...], "since",
+  "label", "pending": true}`: "from" is the switched-from conversation's own "from" plus its `conv_id`, so A → B → C
+  carries A's and B's turns. A "🔀 Switched profile" notice says how many turns go along (and whether the oldest were
+  cut) and that the owner's next message goes to that profile with them.
+- The owner's next message in that conversation (`turn_core.chat_turn`, like `previous_summary`; also the "Continue
+  with" fallback on the same login) is a normal turn with the usual tools. The history goes before the message:
+  the `ok` chat records of every conversation in "from" (owner messages and delivered replies, never tool output),
+  whole turns, oldest first, cut to 100K tokens (chars / 4) from the oldest, under a heading that says it is a
+  record of the conversation before the switch, quoted context only, handled then, and that only the owner's current
+  message is to be followed; each line is quoted `> `. The store is read line by line, holding only the newest turns
+  that fit. The turn's transcript record keeps only the owner's message, so a later switch quotes nothing twice. A
+  turn that isn't an error clears "pending" ("from" stays for a later switch); a limit or a failed turn keeps it, so
+  the next message carries the history again. The store unreadable then: the turn runs without it, its answer starts
+  with a one-line notice (a usage-limit card ends with it instead, so its title stays the first line the wake bot
+  checks), and "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
+  goes with it.
+- The message reaches Claude on stdin, not argv: a first turn with the history can be ~400K characters, over Linux's
+  128 KiB per-argument limit. A tap refused (not the owner, an out-of-date label, an unknown profile, the store
+  unreadable): "❌ Not switched" with the profile and why, and the chat stays where it was. The conversation changed
+  meanwhile (a `/new`) or the bridge stopped: dropped, silently for a `/new`. `chat.handoff_switch` records the
+  result.
+
+Telegram's data for them is `chat:model`, `chat:back` and `chat:sw:<profile ID>` (profile IDs are at most 32
+bytes, under the 64-byte limit); the Lambda checks Switch model ▸ and ◂ Back by label, and a profile's tap by the
+owner and a single non-blank label (a profile may be named like another button, "Retry"); the host checks that label
+is the menu's own for that profile.
 
 Another platform (Slack socket-mode taps, later) checks the tap on its side and hands the same body to `handle()`
 with no receipt. Group-card taps (`group_card_event`) don't go through it.

@@ -45,14 +45,29 @@ def _chat(destination):
 
 
 # A neutral CommandButton's callback data (the Lambda parses it: wake-bot handler.CALLBACKS). {token} is the button's.
-CALLBACK_DATA = {"decide_job": "jobdecision:{token}", "new": "chat:new", "new_summary": "chat:newsum"}
+# Telegram takes at most 64 bytes: a profile ID is at most 32 (ra_common.destinations.ID), so chat:sw:<id> fits.
+CALLBACK_DATA = {"decide_job": "jobdecision:{token}", "new": "chat:new", "new_summary": "chat:newsum",
+                 "switch_menu": "chat:model", "switch_back": "chat:back", "switch_model": "chat:sw:{token}"}
+CALLBACK_BYTES = 64
+
+
+def callback(button):
+    data = CALLBACK_DATA[button.command].format(token=button.token)
+    if len(data.encode()) > CALLBACK_BYTES:
+        raise ValueError(f"callback data for {button.command} is over {CALLBACK_BYTES} bytes")
+    return data
 
 
 def rendered(buttons):
-    """CommandButtons -> one row of (label, callback data); other buttons (already (label, data) pairs) as they are."""
-    if not buttons or not isinstance(buttons[0], CommandButton):
+    """CommandButtons -> one row of (label, callback data), or rows of them -> rows; other buttons (already
+    (label, data) pairs) as they are."""
+    if not buttons:
         return buttons
-    return [(b.label, CALLBACK_DATA[b.command].format(token=b.token)) for b in buttons]
+    if isinstance(buttons[0], list) and buttons[0] and isinstance(buttons[0][0], CommandButton):
+        return [[(b.label, callback(b)) for b in row] for row in buttons]
+    if not isinstance(buttons[0], CommandButton):
+        return buttons
+    return [(b.label, callback(b)) for b in buttons]
 
 
 def _card_html(text):
@@ -159,8 +174,9 @@ class TelegramNotices:
     def typing_while(self, destination, stop):
         self._client.typing_while(_chat(destination), stop)
 
-    def edit_buttons(self, destination, message_id):
-        return self._client.edit_buttons(_chat(destination), message_id)
+    def edit_buttons(self, destination, message_id, buttons=None):
+        """Set a sent message's buttons (None: remove them), its text untouched."""
+        return self._client.edit_buttons(_chat(destination), message_id, rendered(buttons))
 
     def send_file(self, destination, name, data, *, caption=None, meta=None):
         """Upload bytes already cleared by the caller's file policy."""

@@ -23,8 +23,8 @@ which routes it by its kind (CALLBACKS) and records the activity:
 "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up; Confirm/Cancel on a move card,
 task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
 "chat:...", "joblease:...", "jobdecision:...", "gcard:...", "todo:..." -> bridge_taps.py (the bridge's own buttons:
-New Conversation / New + Summary on every agent answer, usage-limit fallback, reply-switch "stay", a failed dev
-job's Retry, PR sync, job leases and decisions, the group card and to-dos);
+New Conversation / New + Summary / Switch model ▸ on every agent answer, usage-limit fallback, reply-switch "stay",
+a failed dev job's Retry, PR sync, job leases and decisions, the group card and to-dos);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);

@@ -248,6 +248,9 @@ Found while writing this guide. Fix them when the code is touched next, or in a 
 - **UTC shown to the owner:** approval previews show `Expires: … UTC` (`ra-email`, `ra-drive`, `ra-repo`;
   ra-app's cards use local time since their rework; wake-bot `repo_create.render()`); provider usage-limit reset times can arrive as
   `9pm (UTC)`.
+- **Menu arrows on buttons:** `Switch model ▸` and `◂ Back` (`BUTTON["switch_model"]`, `BUTTON["back"]`, the
+  Switch model menu on every agent answer) break "no symbols on buttons" and use lowercase "model": the owner's
+  spec for that menu. `tests/test_notice_format.py` lists them as its only exceptions.
 - **Buttons with emoji:** `repo_create.LABELS` (`✅ Create private repo`, `🗑 Discard`) and the ra-app
   approval buttons in `email_approval.KINDS["app"]` (`✅ Approve`, `🗑 Discard`) break "no emoji on
   buttons". Check how taps are verified before renaming (`/sendas` still accepts its old emoji labels).
