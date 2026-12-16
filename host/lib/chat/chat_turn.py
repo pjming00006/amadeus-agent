@@ -461,7 +461,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
         if limit is not None:
             outcome = transcript_record.reply_outcome(trace, limited=True)
             return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
-                                  inbound=inbound, first=history_note)
+                                  inbound=inbound, last=history_note)
         display = chat_handoff.with_noted(history_note, reply if failed else tb.labeled(label, reply))
         buttons = tb.answer_buttons(channel, failed)
         ids, parts = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons)
@@ -475,10 +475,10 @@ def switch_agent(tb, channel, state, key, msg, agents, turn=None, why=None, trac
 
 
 def continue_route(tb, channel, state, key, msg, agents, turn, route, profile, limit, note, trace_id, *,
-                   inbound: InboundText | None = None, first=None):
+                   inbound: InboundText | None = None, last=None):
     if limit.get("unavailable") and route.get("target"):
         return switch_agent(tb, channel, state, key, dict(msg, agent=route["target"], route_offer=route["offer"]),
                             agents, turn, route["reason"], trace_id, inbound=inbound)
-    tb.offer_fallback(channel, msg, profile, limit, routed=route, note=note, first=first)
+    tb.offer_fallback(channel, msg, profile, limit, routed=route, note=note, last=last)
     if limit.get("unavailable"):
         return "refused", "profile_unavailable"

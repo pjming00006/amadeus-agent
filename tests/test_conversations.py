@@ -1307,7 +1307,8 @@ class BridgeControlsTest(ConversationTestBase):
     def test_switch_model_store_unreadable_at_the_next_message(self):
         """The store can't be read when the owner's next message comes (here its directory is gone, through the
         real reader): the turn runs without the history, its answer starts with a one-line notice, and the pointer
-        stays pending for the next message. A usage limit then: the limit notice starts with the same line."""
+        stays pending for the next message. A usage limit then: the limit notice keeps its title first and ends with
+        the same line (the wake bot checks the title before it accepts the card's buttons)."""
         day = self.transcripts()
         store = day.parent
         t = self.idle_chat()
@@ -1324,7 +1325,9 @@ class BridgeControlsTest(ConversationTestBase):
         self.limited.add("codex")
         self.say("still there?", sent=(t + 3) * 1000)
         self.limited.clear()
-        self.assertTrue(self.tg.texts()[-1].startswith(note + "\n\n⏳ Usage limit reached"), self.tg.texts()[-1])
+        limited = self.tg.texts()[-1]
+        self.assertTrue(limited.startswith("⏳ Usage limit reached\n"), limited)
+        self.assertTrue(limited.endswith("\n\n" + note), limited)
         self.assertTrue(self.chat()["handoff"]["pending"])
         store.with_name("away").rename(store)
         self.say("again", sent=(t + 4) * 1000)

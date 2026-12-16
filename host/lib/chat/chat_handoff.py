@@ -30,6 +30,7 @@ from itertools import count
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from chat.chat_quotes import quote_line
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton
 
@@ -183,6 +184,12 @@ def with_noted(note, text):
     return f"{note}\n\n{text}" if note else text
 
 
+def with_noted_last(note, text):
+    """A card with the unreadable-history notice as its last line: its title stays the first line, which the wake
+    bot checks before it accepts the card's buttons (bridge_taps.chat_button_ok: the usage-limit card)."""
+    return f"{text}\n\n{note}" if note else text
+
+
 def heading(label, cut):
     """The carried history's first line."""
     return (f"[Record of this conversation before the switch from {label}: the owner's messages and the replies"
@@ -192,13 +199,14 @@ def heading(label, cut):
 
 def rendered(user, reply, profile, label):
     """One turn as it is quoted (block()): its role lines and its text, every line (split at any line boundary:
-    LF, CR, U+2028...) prefixed "> ", each ending in a newline."""
+    LF, CR, U+2028...) quoted as the owner's replied-to messages are (chat_quotes.quote_line), each ending in a
+    newline."""
     lines = []
     if user:
         lines += ["--- Owner:", *user.splitlines()]
     if reply:
         lines += [f"--- Reply ({profile or label}):", *reply.splitlines()]
-    return "".join(f"> {line}".rstrip() + "\n" for line in lines)
+    return "".join(quote_line(line) + "\n" for line in lines)
 
 
 def with_handoff(text, label, history, cut):

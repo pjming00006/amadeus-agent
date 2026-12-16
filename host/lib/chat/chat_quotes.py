@@ -92,9 +92,15 @@ def strip_label(quoted, agents):
     return re.sub(rf"\A\[(?:{names})(?: \([a-z0-9_-]{{1,32}}\))?\] ", "", quoted, count=1)
 
 
+def quote_line(line):
+    """One line as it is quoted to the agent: "> " in front, no trailing space (with_quote, and the Switch model ▸
+    history, chat_handoff.rendered)."""
+    return f"> {line}".rstrip()
+
+
 def with_quote(text, heading, lines):
     """Put labeled quote lines before the owner's text."""
-    block = "\n".join([heading] + [f"> {line}".rstrip() for line in lines])
+    block = "\n".join([heading] + [quote_line(line) for line in lines])
     return f"{block}\n\n{text}" if text else block
 
 

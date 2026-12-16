@@ -1148,6 +1148,49 @@ class LambdaCallbackTest(unittest.TestCase):
         self.tap("chat:fallback:codex", label="Continue with codex (main)")
         self.assertEqual(len(self.queued), 1)
 
+    def test_usage_limit_card_with_an_unreadable_history_warning(self):
+        """A Switch model ▸ history that couldn't be read ends the usage-limit card with its warning (offer_fallback's
+        last), so the card's title stays its first line: the card the host renders, tapped through the webhook, queues
+        its offer on Continue with and is answered on Wait. The same warning above the title isn't the card."""
+        from chat import chat_handoff
+        h, bt = self.h, self.bt
+        h.secret = lambda name: "s3cret"
+        warning = chat_handoff.UNREADABLE.format(label="Claude (alt)")
+        tg = FakeTelegram()
+        tb.offer_fallback(notice_sender(tg), {"chat_id": 1, "message_id": 3}, "pro", {"resets": "9pm"},
+                          routed={"label": "Review", "target": "codex-alt", "offer": "deadbeef"}, last=warning)
+        sent = tg.sent[-1]
+        self.assertTrue(sent["text"].startswith("⏳ Usage limit reached\n"), sent["text"])
+        self.assertTrue(sent["text"].endswith("\nProfile ID: codex-alt\n\n" + warning), sent["text"])
+        tb.offer_fallback(notice_sender(tg), {"chat_id": 1, "message_id": 3}, "pro", {"resets": "9pm"},
+                          last=warning)
+        self.assertTrue(tg.sent[-1]["text"].startswith("⏳ Usage limit reached\n"), tg.sent[-1]["text"])
+        self.assertTrue(tg.sent[-1]["text"].endswith("\n\n" + warning), tg.sent[-1]["text"])
+
+        def webhook(label, data, text=sent["text"]):
+            rows = [[{"text": t, "callback_data": d} for t, d in sent["buttons"]]]
+            cq = {"id": "cb1", "data": data, "from": {"id": int(USER)},
+                  "message": {"message_id": 7, "chat": {"id": 1}, "text": text,
+                              "reply_markup": {"inline_keyboard": rows}}}
+            self.tb.handle_telegram({"body": json.dumps({"callback_query": cq})},
+                                    {"x-telegram-bot-api-secret-token": "s3cret"})
+
+        (cont, cont_data), (wait, wait_data) = sent["buttons"]
+        self.assertEqual((cont, cont_data, wait, wait_data),
+                         ("Continue with Review", "chat:fallback:codex-alt:deadbeef", "Wait", "chat:wait"))
+        webhook(cont, cont_data)
+        [delivery] = self.queued
+        self.assertEqual((delivery["command"], delivery["agent"], delivery["route_offer"]),
+                         ("fallback", "codex-alt", "deadbeef"))
+        webhook(wait, wait_data)
+        self.assertEqual(self.api[-1][1]["text"], "⏳ Waiting: send your message again after the reset")
+        self.queued.clear()
+        above = warning + "\n\n" + sent["text"].removesuffix("\n\n" + warning)
+        for label, data in sent["buttons"]:
+            webhook(label, data, above)
+            self.assertEqual(self.api[-1][1]["text"], bt.NOT_OWN_CARD)
+        self.assertEqual(self.queued, [])
+
     def test_webhook_routes_chat_prefix_but_not_task_buttons(self):
         h = self.h
         h.secret = lambda name: "s3cret"

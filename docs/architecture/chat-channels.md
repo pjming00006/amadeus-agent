@@ -323,7 +323,8 @@ can't go on (New + Summary asks the current model, so it fails at a usage limit)
   that fit. The turn's transcript record keeps only the owner's message, so a later switch quotes nothing twice. A
   turn that isn't an error clears "pending" ("from" stays for a later switch); a limit or a failed turn keeps it, so
   the next message carries the history again. The store unreadable then: the turn runs without it, its answer starts
-  with a one-line notice, and "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
+  with a one-line notice (a usage-limit card ends with it instead, so its title stays the first line the wake bot
+  checks), and "pending" stays. A `/new` after the tap parks the empty conversation, so the pointer
   goes with it.
 - The message reaches Claude on stdin, not argv: a first turn with the history can be ~400K characters, over Linux's
   128 KiB per-argument limit. A tap refused (not the owner, an out-of-date label, an unknown profile, the store
