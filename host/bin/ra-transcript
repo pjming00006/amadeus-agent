@@ -84,7 +84,7 @@ KEEP_DAYS = 90
 IDENTIFIERS = ("platform", "chat_id", "conv_id", "agent", "profile_id", "trace_id")
 TEXT_FIELDS = transcript_format.TEXT_FIELDS
 FIELDS = {*IDENTIFIERS, *TEXT_FIELDS, "v", "ts", "chat_kind", "kind", "outcome", "attachments"}
-KINDS = ("chat", "task", "followup", "mail", "jobfail", "decision")
+KINDS = transcript_format.KINDS
 OUTCOMES = ("ok", "error", "refused", "aborted", "no_update", "delivery_failed")
 DAY_FILE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl")
 
@@ -114,16 +114,21 @@ def valid_record(record):
                     for p in attached["paths"]))
 
 
-def record_line(record):
-    """Validate, scrub and cap the written line, including JSON overhead and the newline."""
+def record_line(record, stats=None):
+    """Validate, scrub and cap the written line, including JSON overhead and the newline. stats (a dict) gets
+    "scrubbed": the number of redactions in the whole record."""
     if not valid_record(record):
         raise ValueError("Invalid transcript record.")
     out = record.copy()
+    scrubbed = 0
     for key in IDENTIFIERS:
-        out[key] = transcript_scrub.scrub(record[key], cards=False)
-    transcript_format.scrub_text(out)
-    out["attachments"] = dict(record["attachments"], paths=[transcript_scrub.scrub(p)
-                                                            for p in record["attachments"]["paths"]])
+        out[key], n = transcript_scrub.scrub_counted(record[key], cards=False)
+        scrubbed += n
+    scrubbed += transcript_format.scrub_text(out)
+    paths = [transcript_scrub.scrub_counted(p) for p in record["attachments"]["paths"]]
+    out["attachments"] = dict(record["attachments"], paths=[p for p, _ in paths])
+    if stats is not None:
+        stats["scrubbed"] = scrubbed + sum(n for _, n in paths)
     return transcript_format.capped(out) + b"\n"
 
 
@@ -185,15 +190,18 @@ def append_line(directory, today, line, gid):
         os.close(fd)
 
 
-def store(verb, stream, *, base, gid, now):
-    """The CLI supplies fixed production paths. Tests inject a directory, clock and group here."""
+def store(verb, stream, *, base, gid, now, stats=None):
+    """The CLI supplies fixed production paths. Tests inject a directory, clock and group here. stats (a dict) gets
+    an appended record's "bytes" (the written line) and "scrubbed" (redactions) once it is written."""
     today = now.date()
-    line = None
+    line, counts = None, {}
     if verb == "append":
-        line = record_line(json.loads(files.read_limited(stream, transcript_format.INPUT_BYTES)))
+        line = record_line(json.loads(files.read_limited(stream, transcript_format.INPUT_BYTES)), counts)
     with locked_store(base, gid) as directory:
         if line is not None:
             append_line(directory, today, line, gid)
+            if stats is not None:
+                stats.update(bytes=len(line), scrubbed=counts["scrubbed"])
         try:
             return prune_days(base, today, force=verb == "prune")
         except (OSError, Failed):
@@ -218,8 +226,9 @@ def main(argv):
         # Unwritable ancestors prevent the agent from replacing the store itself.
         for parent in reversed(STORE.parents):
             files.check_private(parent, "dir")
+        stats = {}
         removed = store(verb, sys.stdin.buffer, base=STORE, gid=grp.getgrnam("agent").gr_gid,
-                        now=datetime.now(owner_tz.zone()))
+                        now=datetime.now(owner_tz.zone()), stats=stats)
     except (ValueError, RecursionError, files.FileTooLarge):
         trace_write("ra-transcript", 3, action=action, reason="invalid_record")
         print("ra-transcript: refused: Invalid transcript record or size.", file=sys.stderr)
@@ -231,7 +240,8 @@ def main(argv):
     if verb == "prune":
         activity.record("chat", "transcript_prune", "done", actor="system",
                         details={"days_removed": removed}, tool="ra-transcript")
-    trace_write("ra-transcript", action=action, meta={"days_removed": removed} if removed is not None else {})
+    meta = {"days_removed": removed} if removed is not None else {}
+    trace_write("ra-transcript", action=action, meta={**meta, **stats})  # stats: an append's bytes and scrubbed
     print("Transcript recorded." if verb == "append" else f"Removed {removed} expired transcript day files.")
     return 0
 

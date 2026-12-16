@@ -27,6 +27,16 @@ models:
       - name: cost_usd
         data_tests: [not_null]
 
+  - name: mart_recall_daily
+    description: >-
+      One row per local day with a recall run - searches, shows, zero-hit searches, hits by age bucket, the oldest
+      hit reached and printed characters, from the agent's recall.* action events.
+    columns:
+      - name: metric_date
+        data_tests: [not_null, unique]
+      - name: searches
+        data_tests: [not_null]
+
   - name: fct_usage
     description: Additive usage records with one row per non-local CLI invocation or gateway call linked to a local trace.
 

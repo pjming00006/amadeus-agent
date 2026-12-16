@@ -34,8 +34,8 @@ one of these, read its file first:
 - `sudo ra-github`, `sudo ra-repo`, `sudo ra-app`, `sudo ra-gpu`, `sudo ra-sleep`: ra-github.md,
   ra-repo.md, ra-app.md, gpu.md, power.md; `tg-send FILE` sends a file to the owner's chat: files.md
 - `ra-sandbox`: third-party code: sandbox.md; `activity`: what the owner approved or tapped: activity.md;
-  `deploy-logs`: a failed deploy: deploy-logs.md
-Run each `sudo ra-...`, `agent-tasks`, `agent-dev` and `activity` as one plain command (no pipes, `&&` or
+  `recall`: what was said in earlier turns: recall.md; `deploy-logs`: a failed deploy: deploy-logs.md
+Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity` and `recall` as one plain command (no pipes, `&&` or
 `$(...)`); `sudo` allows nothing else.
 Always, even without reading the full rules:
 - Third-party code: fetch, build or run GitHub repos only through
