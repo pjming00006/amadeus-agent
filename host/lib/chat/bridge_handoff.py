@@ -60,7 +60,7 @@ class Handoff:
         return traced("chat.switch_back", body, lambda: self.reply_buttons_back(body))
 
     def reply_buttons_back(self, body):
-        """The tapped answer's (body's message_id) buttons back to the three reply buttons: ◂ Back, and a profile tap
+        """The tapped answer's (body's message_id) buttons back to the two reply buttons: ◂ Back, and a profile tap
         that switched. -> (outcome, reason)."""
         chat_id, message_id = body["chat_id"], body.get("message_id")
         if message_id in (None, ""):
@@ -82,7 +82,7 @@ class Handoff:
 
     @host_config.turn_settings()
     def run_switch_model(self, body, turn):
-        """A profile's button in the Switch model ▸ menu: in the chat's worker lane (like New + Summary), switch the
+        """A profile's button in the Switch model ▸ menu: in the chat's worker lane, switch the
         conversation current when the worker takes the tap to that profile (switch_model). Owner only. No provider
         runs: the history goes with the owner's next message, and the tapped answer's menu closes back to the reply
         buttons (close_switch_menu). Superseded (the conversation changed meanwhile) is dropped silently; any other

@@ -1,15 +1,15 @@
 """Switch model ▸ on every agent answer: hand the current conversation to another profile through the transcript
-store (docs/architecture/chat-channels.md "Protected transcripts"), for when the current model can't go on (New +
-Summary asks the current model, so it fails at a usage limit).
+store (docs/architecture/chat-channels.md "Protected transcripts"), for when the current model can't go on, at a usage
+limit for example.
 
 Three neutral actions, each a (action, label, arg) button (owner_notice.CommandButton: command, label, token); the
 chat adapter draws them (telegram_notices.CALLBACK_DATA) and the Lambda parses them (bridge_taps.REPLY_VERBS and
 SWITCH_DATA). lib/chat/bridge_buttons.py ACTIONS routes the taps:
   MENU    "Switch model ▸": the tapped answer's buttons become menu(): one button per profile /new PROFILE takes
           (the catalog's profiles whose provider runs on this host), the current one marked, then "◂ Back"
-  BACK    "◂ Back": the answer's buttons go back to the three reply buttons
-  SWITCH  a profile's button (arg: its stable ID): bridge_handoff.run_switch_model, in the chat's turn lane like New +
-          Summary, owner only. Lazy (owner decision 2026-12-15): the tap runs no provider. It counts the turns it
+  BACK    "◂ Back": the answer's buttons go back to the two reply buttons
+  SWITCH  a profile's button (arg: its stable ID): bridge_handoff.run_switch_model, in the chat's turn lane, owner
+          only. Lazy (owner decision 2026-12-15): the tap runs no provider. It counts the turns it
           would carry (turns(): nothing to carry is refused), parks the conversation and starts a new one on the
           picked profile with no session and a handoff pointer (pointer()). The owner's next message in it carries
           the history (lib/chat/turn_core.py chat_turn: carry(), with_handoff()) in a normal turn with tools. A
@@ -225,8 +225,8 @@ def rendered(user, reply, profile, label):
 
 
 def with_handoff(text, label, history, cut):
-    """The owner's message with the carried history quoted before it (like chat_history.with_summary): the heading,
-    the turns (rendered()), an empty line, the message. turns() budgets exactly this block."""
+    """The owner's message with the carried history quoted before it: the heading, the turns (rendered()), an empty
+    line, the message. turns() budgets exactly this block."""
     if not history:
         return text
     return heading(label, cut) + "\n" + "".join(rendered(*turn, label) for turn in history) + "\n" + text

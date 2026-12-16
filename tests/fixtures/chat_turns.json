@@ -28,10 +28,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -129,10 +125,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -249,10 +241,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -360,10 +348,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -486,10 +470,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -594,10 +574,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -645,10 +621,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -712,10 +684,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -904,10 +872,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -955,10 +919,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -1044,10 +1004,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -1234,10 +1190,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -1285,10 +1237,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -1392,10 +1340,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -1584,10 +1528,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -1699,10 +1639,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -1812,10 +1748,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -1935,10 +1867,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -2076,10 +2004,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -2351,10 +2275,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -2405,10 +2325,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -2808,10 +2724,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -2958,10 +2870,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -3133,10 +3041,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -3158,10 +3062,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -3197,10 +3097,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -3340,10 +3236,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -3365,10 +3257,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",
@@ -3484,10 +3372,6 @@
           "callback_data": "chat:new"
          },
          {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
           "text": "Switch model ▸",
           "callback_data": "chat:model"
          }
@@ -3513,10 +3397,6 @@
          {
           "text": "New Conversation",
           "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
          },
          {
           "text": "Switch model ▸",

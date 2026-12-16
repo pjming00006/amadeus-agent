@@ -4,7 +4,9 @@ tests/fixtures/bridge_taps.json holds one tap per case (owner taps that work, an
 wrong chat, a forged or out-of-date card, the host off, the queue down) with what the Lambda did for it at main
 5d30195, before these handlers took the neutral tap (cards.Tap) in bridge_taps.py; the chat:new / chat:newsum rows,
 and the idle notice's old chat:idlenew / chat:idlesummary taps now refused as out of date, replaced its five idle rows
-(recorded from the stateless reply buttons' change; their queue body is the command envelope only). The usage-limit
+(recorded from the stateless reply buttons' change; their queue body is the command envelope only). The chat:newsum
+rows were re-recorded when New + Summary was removed: an old card's tap gets the "This button was removed." toast and
+queues nothing, and the chat:new rows' cards lost that button. The usage-limit
 card's chat:fallback / chat:wait rows ("chat fallback...", "chat wait...") were re-recorded when the chat began to
 switch profile by itself: each old tap is now refused as out of date (the no-message and someone-else rows are as
 main recorded them). "log" lists
