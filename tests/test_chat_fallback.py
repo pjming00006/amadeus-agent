@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 import types
 import unittest
 from unittest import mock
@@ -23,7 +22,7 @@ import task_alerts
 from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import chat_handoff, chat_turn, transcript_record, turn_core as tb  # noqa: E402
+from chat import chat_handoff, chat_turn, turn_core as tb  # noqa: E402
 from chat.chat_turn import set_current_turn  # noqa: E402
 from tracing import tracing  # noqa: E402
 
@@ -576,26 +575,40 @@ class BridgeFallbackTest(unittest.TestCase):
         and chat_handoff reads it, so a switch's next turn quotes the turns before it. Replies get message ids: only
         a delivered reply is an ok record."""
         self.tg = FakeTelegram(ids=True)
-        store = pathlib.Path(self.tmp.name) / "transcripts"
-        store.mkdir()
-        day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
+        support.file_transcripts(self, self.tmp.name)
 
-        def append(payload, trace_id):
-            with day.open("ab") as f:
-                f.write(payload + b"\n")
-            return 0
+    def bridge(self):
+        """The host Bridge over this chat state (no threads: run_pending takes the worker's part), for taps that go
+        through the real queue and worker: Switch model ▸ (bridge_buttons -> bridge_handoff.run_switch_model)."""
+        from chat import chat_bridge, chat_idle
+        from chat.settings_barrier import Change
 
-        self.enterContext(mock.patch.object(transcript_record, "_append", append))
-        self.enterContext(mock.patch.object(chat_handoff, "STORE", store))
+        class SQS:
+            def delete_message(self, QueueUrl, ReceiptHandle):
+                pass
 
-    def switch_model(self, profile):
-        """What a Switch model ▸ profile tap saves (bridge_handoff.run_switch_model; its tap is tested in
-        tests/test_conversations.py): a new conversation on that profile with a pending pointer to this one."""
-        current = self.state["1"]
-        old_label = tb.chat_selection.name(tb.chat_selection.profile_id(current, "claude"))
-        fresh = tb.fresh_conversation(current, profile, None)
-        fresh["handoff"] = chat_handoff.pointer(current, old_label, fresh["created"])
-        tb.save_chat(self.state, "1", fresh)
+        self.enterContext(mock.patch.object(Change, "threaded", Change.run))
+        self.enterContext(mock.patch.object(chat_idle, "minutes", lambda cfg=None: 30))
+        self.enterContext(mock.patch.object(chat_idle, "nudge_tokens", lambda cfg=None: 0))
+        self.seq = 0
+        return chat_bridge.Bridge(notice_sender(self.tg), SQS(), "q", {USER}, self.state, owner=USER)
+
+    def through(self, bridge, body):
+        """body queued for the bridge and run by its worker, as a real queue message."""
+        self.seq += 1
+        bridge.dispatch({"MessageId": f"m{self.seq}", "ReceiptHandle": f"h{self.seq}",
+                         "Body": json.dumps(dict({"chat_id": 1, "user_id": USER, "message_id": self.seq}, **body)),
+                         "Attributes": {"SentTimestamp": str(10 ** 12 + self.seq)}})
+        while bridge.pending:
+            item, turn = bridge.next_message()
+            bridge.handle_message(item["body"], turn)
+            bridge.finished(turn, item["body"])
+
+    def switch_model(self, bridge, profile):
+        """The owner's tap on that profile's button in the Switch model ▸ menu."""
+        self.through(bridge, {"command": "switch_model", "token": profile, "label": profile,
+                              "trace_id": "t_0123456789abcdef"})
+        self.assertEqual(self.state["1"]["profile_id"], profile, self.tg.texts()[-3:])
 
     def handoff_prompts(self):
         """The prompts that quoted a carried history."""
@@ -681,22 +694,26 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertIn("/new claude-alt switches back", self.tg.texts()[-2])
 
     def test_fallback_chains_a_pending_switch_model_pointer(self):
-        """The live repro: cmain turns -> Switch model ▸ dflash -> a dflash turn -> Switch model ▸ calt -> calt's first turn hits
-        its usage limit (its pointer still pending) -> the fallback on another account quotes the cmain and dflash turns,
-        each once."""
+        """The live repro, through the real bridge worker: cmain turns -> Switch model ▸ dflash (deepseek-flash) -> a dflash
+        turn -> Switch model ▸ calt (claude-alt) -> calt's first turn hits its usage limit (its pointer still pending)
+        -> the fallback on another account (claude-main) quotes the cmain and dflash turns, each once."""
         self.transcripts()
         self.set_chain(["claude-alt", "claude-main"])
         tb.chat_agents = lambda: ["claude", "codex", "deepseek"]
-        self.say("cmain one")
-        self.say("cmain two")
+        self.enterContext(mock.patch.object(tb.chat_selection, "check_work_dir"))  # the alt login's directory
+        bridge = self.bridge()
+        self.through(bridge, {"text": "cmain one"})
+        self.through(bridge, {"text": "cmain two"})
         cmain = self.state["1"]["conv_id"]
-        self.switch_model("deepseek-pro")
-        self.say("dflash one")
+        self.switch_model(bridge, "deepseek-flash")
+        self.through(bridge, {"text": "dflash one"})
         dflash = self.state["1"]["conv_id"]
+        self.assertEqual(self.calls[-1][0], "deepseek")
         self.assertEqual(len(self.handoff_prompts()), 1, "dflash's turn carried the cmain turns")
-        self.switch_model("claude-alt")
+        self.switch_model(bridge, "claude-alt")
         calt = self.state["1"]["conv_id"]
-        self.assertTrue(chat_handoff.pending(self.state["1"]))
+        self.assertTrue(chat_handoff.pending(self.state["1"]), "the tap saved a pending pointer")
+        self.assertEqual(self.state["1"]["handoff"]["from"], [cmain, dflash])
         real = self.fake_agent
 
         def fake(agent, session, text, *a, account=None, **k):
@@ -706,20 +723,55 @@ class BridgeFallbackTest(unittest.TestCase):
             return real(agent, session, text, *a, account=account, **k)
 
         with mock.patch.object(tb, "run_agent", side_effect=fake):
-            self.say("calt one")
+            self.through(bridge, {"text": "calt one"})
+        self.assertIn("Reason: claude-alt hit its usage limit", self.tg.texts()[-2])
         prompt = self.calls[-1][2]
         self.assertEqual(self.calls[-1][:2], ("claude", None))
         self.assertNotIn("No earlier messages", prompt)
         for owner in ("cmain one", "cmain two", "dflash one"):
             self.assertEqual(prompt.count(f"> --- Owner:\n> {owner}\n"), 1, owner)
         self.assertEqual(prompt.count("> --- Reply (claude-main):\n"), 2)
-        self.assertEqual(prompt.count("> --- Reply (deepseek-pro):\n"), 1)
+        self.assertEqual(prompt.count("> --- Reply (deepseek-flash):\n"), 1)
         self.assertNotIn("> calt one", prompt, "calt's failed turn isn't a turn")
         self.assertTrue(prompt.endswith("\n\nccw one"), prompt)
         chat = self.state["1"]
         self.assertEqual(chat["profile_id"], "claude-main")
         self.assertEqual(chat["handoff"]["from"], [cmain, dflash, calt])
         self.assertNotIn("pending", chat["handoff"])
+
+    def test_fallback_error_keeps_the_pointer_pending(self):
+        """The fallback profile answers with an ordinary provider error (no limit): its pointer stays pending, so the
+        next message carries the history again, once, and only an answered turn clears it."""
+        self.transcripts()
+        self.say("before the limit")
+        old = self.state["1"]["conv_id"]
+        self.limited.add("claude")
+        real = self.fake_agent
+
+        def broken(agent, session, text, *a, trace=None, **k):
+            if agent == "codex":
+                self.calls.append((agent, session, text))
+                trace["outcome"], trace["reason"] = "error", None
+                return session, "codex error: something broke", None
+            return real(agent, session, text, *a, trace=trace, **k)
+
+        with mock.patch.object(tb, "run_agent", side_effect=broken):
+            self.say("question")
+        chat = self.state["1"]
+        self.assertEqual((chat["profile_id"], self.calls[-1][0]), ("codex-main", "codex"))
+        self.assertIn("> before the limit\n", self.calls[-1][2])
+        self.assertTrue(chat_handoff.pending(chat), "an error turn keeps the pointer pending")
+        self.assertEqual(chat["handoff"]["from"], [old])
+        calls = len(self.calls)
+        self.say("again")
+        prompt = self.calls[-1][2]
+        self.assertEqual(len(self.calls), calls + 1)
+        self.assertEqual(self.calls[-1][0], "codex")
+        self.assertEqual(prompt.count("> --- Owner:\n> before the limit\n"), 1)
+        self.assertTrue(prompt.endswith("\n\nagain"), prompt)
+        self.assertNotIn("pending", self.state["1"]["handoff"], "the answered turn cleared it")
+        self.say("thanks")
+        self.assertNotIn("[Record of this conversation", self.calls[-1][2])
 
     def test_walk_a_b_c_chains_from(self):
         """A safe refusal on the fallback walks on: A -> B -> C, and C's pointer covers A and B."""

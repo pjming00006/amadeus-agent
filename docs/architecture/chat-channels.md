@@ -277,9 +277,11 @@ Taps on those host buttons reach the host as a queue body `{"command": <action>,
   `bridge.<action>` refused `not_allowed` trace, then runs the action.
 - `ACTIONS` is the one table: per action its call, whether it goes through `start_setting` (stay, go, new) or
   `queue_lane_turn` (new_summary, switch_model: the chat's turn lane with no settings deadline), runs on a thread, answers through `answer()`, is owner-only, and
-  whether the queue message goes first or after the command ran (`decide_job`). A command with no entry (the usage-limit card's old `fallback`
-  bodies still queued from before a deploy among them), and the idle notice's old `idle_new` / `idle_summary`
-  bodies, are refused as out of date (`tap_idle_new`), changing nothing. An entry with `reply` (its button
+  whether the queue message goes first or after the command ran (`decide_job`). The idle notice's old `idle_new` / `idle_summary` bodies
+  still queued from before a deploy are refused as out of date (`tap_idle_new`), changing nothing. A command with no
+  entry isn't a button tap: a usage-limit card's old `fallback` body queued before a deploy goes on as a chat
+  message with no text, which `turn_core.handle` drops (`noop`, `empty_message`); an old card's Continue with / Wait
+  tapped after the deploy is refused by the wake-bot Lambda as out of date and never queued. An entry with `reply` (its button
   name) is a button on every agent answer: `reply_buttons()` gives them, in table order, as neutral
   `owner_notice.CommandButton` (command, label) pairs with no token, so a third one is one more entry.
 
