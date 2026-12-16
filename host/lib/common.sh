@@ -134,9 +134,10 @@ pinned_download() {
 }
 
 # Chat compaction (lib/model_capabilities.py, docs/architecture/chat-compaction.md). Chat turns only: not
-# scheduled tasks, follow-ups, mail, decision or failure turns (RA_TASK_KIND), dev jobs (RA_CLI_GUARD) or reviewers.
+# New + Summary (unordered), tasks, follow-ups, mail, decision or failure turns, dev jobs or reviewers.
 chat_compaction_turn() {
-  [ -n "${RA_CONV_ID:-}" ] && [ -z "${RA_TASK_KIND:-}" ] && [ "${RA_READONLY:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]
+  [ "${RA_ORDERED_ROUTE:-}" = 1 ] && [ -n "${RA_CONV_ID:-}" ] && [ -z "${RA_TASK_KIND:-}" ] &&
+    [ "${RA_READONLY:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]
 }
 
 # chat_compaction launch|record PROVIDER MODEL [WINDOW]: model_capabilities.py for this profile (the login is
@@ -150,15 +151,17 @@ import model_capabilities
 sys.exit(model_capabilities.main(sys.argv[2:]))' "$lib" "$1" "$2" "${RA_ACCOUNT:-main}" "${@:3}" 2>/dev/null
 }
 
-# chat_compaction_finish PROVIDER MODEL POINT LAUNCH_WINDOW: the provider_chat JSON line (stdin) with the
-# compaction point the turn launched with in metrics.compact_at_tokens; a reported metrics.context_window that
-# differs from LAUNCH_WINDOW is saved for the profile.
+# chat_compaction_finish PROVIDER MODEL POINT CACHED_WINDOW [CONFIGURED_WINDOW]: add the launch point and
+# prefer the explicitly configured window over a CLI observation. Save any window that differs from the cache.
 chat_compaction_finish() {
   local line tagged window
   line=$(cat)
   [ -n "$line" ] || return 0
   if [[ "$3" =~ ^[0-9]+$ ]] &&
-    tagged=$(jq -c --argjson c "$3" 'if (.metrics | type) == "object" then .metrics.compact_at_tokens = $c else . end' \
+    tagged=$(jq -c --argjson c "$3" --arg w "${5:-}" '
+      if (.metrics | type) == "object" then
+        .metrics.compact_at_tokens = $c | if $w != "" then .metrics.context_window = ($w | tonumber) else . end
+      else . end' \
       <<<"$line" 2>/dev/null); then
     line=$tagged
   fi
@@ -169,20 +172,18 @@ chat_compaction_finish() {
   printf '%s\n' "$line"
 }
 
-# chat_compaction_launch PROVIDER MODEL [WINDOW]: sets CHAT_COMPACT_AT (the compaction point), CHAT_COMPACT_WINDOW (0 =
-# unknown) and the CHAT_COMPACT_ITEMS array (the CLI's flags or VAR=value assignments) for a chat turn; all
-# empty for other turns, or when the helper failed (the CLI's own default then). WINDOW: the one the provider
-# configures itself (a gateway alias's); else the one observed on the profile's last chat turn.
+# chat_compaction_launch PROVIDER MODEL [WINDOW]: sets CHAT_COMPACT_AT, CHAT_CACHED_WINDOW (0 = unknown)
+# and CHAT_COMPACT_ITEMS (flags or environment assignments). They stay empty outside chat or on helper failure.
 # shellcheck disable=SC2034 # the CHAT_COMPACT_* variables are read by provider.sh
 chat_compaction_launch() {
   CHAT_COMPACT_AT=""
-  CHAT_COMPACT_WINDOW=""
+  CHAT_CACHED_WINDOW=""
   CHAT_COMPACT_ITEMS=()
   chat_compaction_turn || return 0
   local out=()
   mapfile -t out < <(chat_compaction launch "$1" "$2" "${@:3}")
   [[ "${out[0]:-}" =~ ^[0-9]+$ ]] && [[ "${out[1]:-}" =~ ^[0-9]+$ ]] || return 0
   CHAT_COMPACT_AT=${out[0]}
-  CHAT_COMPACT_WINDOW=${out[1]}
+  CHAT_CACHED_WINDOW=${out[1]}
   CHAT_COMPACT_ITEMS=("${out[@]:2}")
 }

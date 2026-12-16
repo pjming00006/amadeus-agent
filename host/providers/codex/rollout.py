@@ -40,20 +40,25 @@ def rollout_file(home, session):
 def from_lines(lines):
     """{"context_window", "context_tokens"} from the newest token_count event in lines (oldest first)."""
     for line in reversed(lines):
-        if b'"token_count"' not in line:
+        if not any(label in line for label in (b'"token_count"', b'"task_started"', b'"turn_started"')):
             continue
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        payload = event.get("payload") if isinstance(event, dict) else None
-        info = payload.get("info") if isinstance(payload, dict) and payload.get("type") == "token_count" else None
+        if not isinstance(event, dict) or event.get("type") != "event_msg":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("type") in ("task_started", "turn_started"):
+            return {"context_window": None, "context_tokens": None}
+        info = payload.get("info") if payload.get("type") == "token_count" else None
         if not isinstance(info, dict):
             continue
         last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
         window = count(info.get("model_context_window"), 1024)
-        if window is not None:
-            return {"context_window": window, "context_tokens": count(last.get("input_tokens"))}
+        return {"context_window": window, "context_tokens": count(last.get("input_tokens"))}
     return None
 
 

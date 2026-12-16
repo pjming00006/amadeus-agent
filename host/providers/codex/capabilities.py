@@ -36,7 +36,7 @@ class Codex:
     def launch_window(self, destination):
         return None  # the CLI reports it in the session's rollout (rollout.py)
 
-    def chat_launch(self, destination, compact_at, window):
+    def chat_launch(self, destination, compact_at, window, *, configured_window=None):
         return compact_args(compact_at)
 
     def chat_settings(self, report, compact_at, window):

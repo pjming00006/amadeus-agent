@@ -69,8 +69,8 @@ rewrite):
   ([Chat compaction](chat-compaction.md#compaction-point)). Other turns keep 2/3.
 
 Both option names are in the pinned Codex 0.173.0 binary's config schema (checked in the binary, not run
-against the model). An alias without a `context_window` (`luna`) gets no window: Codex's own. On a chat turn it
-still gets the compaction point, at most 128,000; on other turns neither option. If the box
+against the model). An alias without a configured window (`luna`) uses the CLI's window. Its chat compaction
+point uses the last window reported by the CLI, with the 128,000-token cap while the window is unknown. If the box
 falls back to the 16-bit KV cache (`FALLBACK_MAX_MODEL_LEN` 28,672), the threshold is above the real window and a
 long conversation can still hit vLLM's limit (a plain 4xx error).
 

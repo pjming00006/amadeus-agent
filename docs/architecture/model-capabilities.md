@@ -45,11 +45,11 @@ The card reads the saved pin without making a model call.
   [Claude Code auto-compaction](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction).
 - `compaction_threshold_tokens` is Codex's token trigger for automatic history compaction.
   The gateway providers pass two-thirds of the configured client window, rounded down.
-- `/agent` and `agent-capabilities` show a profile as a chat turn launches it (`chat_report`): the window the
-  CLI reported on the profile's last chat turn (source: observed), and the chat compaction point from
-  `chat_compact_at_tokens` as Claude's percent or Codex's token trigger. See
-  [Chat compaction](chat-compaction.md). Scheduled tasks use the plain report.
   [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
+- `/agent` and `agent-capabilities` show a profile as a chat turn launches it (`chat_report`): the window the
+  gateway configures or the CLI last reported, and the chat compaction point from `chat_compact_at_tokens` as
+  Claude's percent or Codex's token trigger. Scheduled tasks use the plain report.
+  [Chat compaction](chat-compaction.md).
 - `turn_timeout_seconds` is the configured deadline for a bridge turn. The bridge caps it
   at 1,800 seconds. Gateway providers also have a 900-second launch default and accept a
   positive whole-minute host setting. The bridge cap and gateway timer start at different

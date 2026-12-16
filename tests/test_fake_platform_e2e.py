@@ -28,6 +28,7 @@ import os
 import pathlib
 import _socket
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -557,6 +558,13 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(self.agent.turns, 2)
         self.assertIn(SUMMARY_PROMPT, self.agent.prompts[-1])
         self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
+        self.assertEqual(self.agent.envs[-1]["RA_CONV_ID"], old_conv)
+        for env, expected in zip(self.agent.envs, (0, 1), strict=True):
+            route_env = {k: v for k, v in os.environ.items() if not k.startswith("RA_")}
+            result = subprocess.run(["bash", "-c", '. "$1"; chat_compaction_turn', "bash",
+                                     str(support.ROOT / "host/lib/common.sh")],
+                                    env={**route_env, **env}, timeout=5)
+            self.assertEqual(result.returncode, expected)
         chat = self.bridge.state[dm]
         self.assertNotEqual(chat["conv_id"], old_conv)
         self.assertFalse(chat.get("session"), chat)
