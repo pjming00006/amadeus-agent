@@ -70,9 +70,13 @@ capped at 40,000 characters with a `Truncated` line. Output sits inside an
 instructions. A missing store or bad arguments give one error line and exit 1 or 2.
 There is no index or ranking; each run reads the day files line by line.
 
-The agent's guidance is `host/lib/prompts/host-tools/recall.md`: use it when the owner
-refers to an earlier conversation that memory doesn't cover, before a lesson and while
-consolidating memory. `recall` shows what was said; `activity` shows what was approved and
+The agent's guidance is `host/lib/prompts/host-tools/recall.md`: use it when the owner's
+message builds on something the current conversation doesn't show and memory doesn't cover
+(an explicit "上次" or just "下一步" or an unknown plan), before a lesson and while
+consolidating memory. The always-loaded core (and the lean prompt) carries the same
+"Earlier context" rule, so the agent searches on its own without reading recall.md first;
+no earlier turns are injected (owner decision 2026-12-16; `mart_recall_daily` shows how
+often it searches and hits). `recall` shows what was said; `activity` shows what was approved and
 done. Codex runs `recall` outside its sandbox (an exec-policy prefix rule), because the
 sandbox drops the `agent` group the store needs.
 

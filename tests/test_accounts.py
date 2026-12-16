@@ -212,7 +212,8 @@ class NoDirectAccessTest(unittest.TestCase):
         hits = []
         for path in sorted((ROOT / "host").rglob("*")):
             rel = str(path.relative_to(ROOT))
-            if not path.is_file() or rel in self.ALLOWED_FILES or rel.startswith("host/skills/"):
+            if (not path.is_file() or rel in self.ALLOWED_FILES or rel.startswith("host/skills/")
+                    or "__pycache__" in path.parts):  # compiled caches, not source
                 continue
             for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
                 code = line.strip()
