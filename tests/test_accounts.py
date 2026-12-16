@@ -319,7 +319,7 @@ class BridgeAccountTest(TempHome):
         self.tg, self.state = FakeTelegram(), {}
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None,
-                   trace=None, task_kind=None, *, model=None, destination=None, ordered=False):
+                   trace=None, task_kind=None, *, model=None, destination=None, ordered=False, reply_texts=False):
         self.calls.append((agent, session, account))
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
