@@ -361,11 +361,14 @@ provider_chat() {
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
   fi
-  local minutes tmp window_args trace_args=()
+  local minutes tmp item configured_window="" window_args trace_args=()
   minutes=$(local_turn_minutes)
   chat_compaction_launch "$LOCAL_AGENT" "$alias" "$(local_window "$alias")"
   if [ -n "$CHAT_COMPACT_AT" ]; then
     mapfile -t window_args < <(codex_compact_items "${CHAT_COMPACT_ITEMS[@]}")
+    for item in "${window_args[@]}"; do
+      if [[ "$item" == model_context_window=* ]]; then configured_window=${item#*=}; fi
+    done
   else
     mapfile -t window_args < <(local_context_args "$alias")
   fi
@@ -388,7 +391,8 @@ provider_chat() {
     out=$(local_box_down "$state" <<<"$out")
   fi
   if [ -n "$CHAT_COMPACT_AT" ]; then
-    out=$(chat_compaction_finish "$LOCAL_AGENT" "$alias" "$CHAT_COMPACT_AT" "$CHAT_COMPACT_WINDOW" <<<"$out")
+    out=$(chat_compaction_finish "$LOCAL_AGENT" "$alias" "$CHAT_COMPACT_AT" "$CHAT_CACHED_WINDOW" \
+      "$configured_window" <<<"$out")
   fi
   printf '%s\n' "$out"
 }

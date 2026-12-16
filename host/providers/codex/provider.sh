@@ -243,14 +243,14 @@ provider_chat() {
   # Chat turns: auto-compaction at the profile's compaction point (capabilities.py chat_launch). Its window is
   # the one this profile's last chat turn reported (codex_observe); unknown, the point is at most 128K.
   local compact=()
-  chat_compaction_launch codex "${RA_MODEL:-}"
+  chat_compaction_launch codex "$model"
   if [ -z "$CHAT_COMPACT_AT" ]; then
     codex_chat "$model" "${1:-}" "${effort[@]}"
     return
   fi
   mapfile -t compact < <(codex_compact_items "${CHAT_COMPACT_ITEMS[@]}")
   codex_chat "$model" "${1:-}" "${effort[@]}" "${compact[@]}" |
-    chat_compaction_finish codex "${RA_MODEL:-}" "$CHAT_COMPACT_AT" "$CHAT_COMPACT_WINDOW"
+    chat_compaction_finish codex "$model" "$CHAT_COMPACT_AT" "$CHAT_CACHED_WINDOW"
 }
 
 # codex_compact_items ITEM...: the -c pairs among the chat compaction launch items that set Codex's window or
@@ -265,13 +265,13 @@ codex_compact_items() {
 }
 
 # codex_observe: the provider_chat JSON line (stdin) with metrics.context_window and metrics.context_tokens (the
-# last model call's input) from the session's rollout file (rollout.py): exec --json prints neither. Unchanged
-# when they're unknown.
+# last model call's input) from the session's rollout file (rollout.py). A failed turn may have exited before
+# writing a rollout event, so leave its metrics alone.
 codex_observe() {
   local line sid home obs merged
   line=$(cat)
   [ -n "$line" ] || return 0
-  sid=$(jq -r '(.session_id // empty) | strings' <<<"$line" 2>/dev/null) || sid=""
+  sid=$(jq -r 'select(.error == null) | .session_id | strings' <<<"$line" 2>/dev/null) || sid=""
   if [ -n "$sid" ] && home=$(account_dir 2>/dev/null) &&
     obs=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/rollout.py" "$home" "$sid" 2>/dev/null) &&
     merged=$(jq -c --argjson o "$obs" 'if (.metrics | type) == "object"

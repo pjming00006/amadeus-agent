@@ -125,9 +125,9 @@ class Gateway:
         """Codex doesn't know a gateway model's window: the client file's, passed per run."""
         return client_window(model_gateway.client(), destination.alias)
 
-    def chat_launch(self, destination, compact_at, window):
-        """The real window, and the compaction point (at most 2/3 of it) as for any Codex profile."""
-        items = ["-c", f"model_context_window={window}"] if window else []
+    def chat_launch(self, destination, compact_at, window, *, configured_window=None):
+        """Set a client-configured window and use the shared Codex compaction flag."""
+        items = ["-c", f"model_context_window={configured_window}"] if configured_window else []
         return items + adapter("codex").chat_launch(destination, compact_at, window)
 
     def chat_settings(self, report, compact_at, window):

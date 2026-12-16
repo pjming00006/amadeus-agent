@@ -115,11 +115,18 @@ class ObservedWindowTest(unittest.TestCase):
     def test_gateway_uses_its_configured_window(self):
         caps.record_window("local", "main", "local-qwen", 999_999, self.path)
         self.assertEqual(caps.chat_launch("local", "main", "local-qwen", 45_056, setting=200_000, path=self.path),
-                         (30_037, 45_056, ["-c", "model_context_window=45056",
+                         (30_037, 999_999, ["-c", "model_context_window=45056",
                                            "-c", "model_auto_compact_token_limit=30037"]))
         self.assertEqual(caps.chat_launch("deepseek", "main", "deepseek-flash", 262_144, setting=100_000,
                                           path=self.path)[2],
                          ["-c", "model_context_window=262144", "-c", "model_auto_compact_token_limit=100000"])
+
+    def test_gateway_without_a_window_override_uses_reported_size_only_for_compaction(self):
+        caps.record_window("local", None, "luna", 258_400, self.path)
+        client = {"aliases": {"luna": None}, "context_windows": {"luna": 45_056}}
+        with mock.patch("gateway.model_gateway.client", return_value=client):
+            self.assertEqual(caps.chat_launch("local", None, "luna", 0, setting=200_000, path=self.path),
+                             (172_266, 258_400, ["-c", "model_auto_compact_token_limit=172266"]))
 
     def test_main(self):
         out = self.run_main("launch", "claude", "main", "m-a")
@@ -128,13 +135,16 @@ class ObservedWindowTest(unittest.TestCase):
         self.assertEqual(self.run_main("launch", "claude", "main", "m-a"),
                          (0, "200000\n1000000\nCLAUDE_AUTOCOMPACT_PCT_OVERRIDE=20\n"))
         self.assertEqual(self.run_main("record", "claude", "main", "m-a", "x")[0], 2)
+        with mock.patch.object(caps.host_config, "write_json", side_effect=OSError):
+            self.assertEqual(self.run_main("record", "claude", "main", "m-a", "200000")[0], 1)
         self.assertEqual(self.run_main("launch")[0], 2)
         events = [json.loads(line)
                   for f in (pathlib.Path(os.environ["RA_TRACES"]) / "turns").glob("*.jsonl")
                   for line in f.read_text().splitlines() if '"chat.context_window"' in line]
-        self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in events[-2:]], [
+        self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in events[-3:]], [
             ("ok", None, {"provider": "claude", "window": 1_000_000}),
             ("refused", "invalid_window", {"provider": "claude"}),
+            ("error", "write_failed", {"provider": "claude"}),
         ], "metadata only: no model or account names")
 
     def run_main(self, *args):
@@ -153,9 +163,10 @@ class ChatReportTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.path = self.tmp / "windows.json"
 
-    def report(self, provider, account, alias):
-        report = caps.describe(caps.Destination("p1", provider, account, alias), {})
-        return caps.chat_report(report, setting=200_000, path=self.path)
+    def report(self, provider, account, alias, cfg=None):
+        cfg = cfg or {}
+        report = caps.describe(caps.Destination("p1", provider, account, alias), cfg)
+        return caps.chat_report(report, setting=200_000, path=self.path, cfg=cfg)
 
     def test_claude_shows_the_observed_window_and_percent(self):
         unknown = self.report("claude", "main", "m-a")
@@ -183,6 +194,17 @@ class ChatReportTest(unittest.TestCase):
         plain = caps.describe(caps.Destination("p1", "codex", "alt", "gpt-6-luna"), {})
         self.assertEqual(plain.settings.compaction_threshold_tokens.effective.status, "unknown")
 
+    def test_gateway_reports_the_configured_window(self):
+        caps.record_window("local", None, "local-qwen", 999_999, self.path)
+        for provider, alias, window in (("local", "local-qwen", 45_056), ("deepseek", "deepseek-flash", 262_144)):
+            client = {"aliases": {alias: None}, "context_windows": {alias: window},
+                      "base_url": "http://localhost", "api_key": "test"}
+            with mock.patch("gateway.model_gateway.client", return_value=client), self.subTest(provider=provider):
+                report = self.report(provider, None, alias)
+                self.assertEqual(report.model_context_limit_tokens, caps.known(window, caps.OBSERVED))
+                self.assertEqual(report.settings.context_window_tokens.effective.value, window)
+                self.assertEqual(report.settings.compaction_threshold_tokens.effective.value, window * 2 // 3)
+
 
 class RolloutTest(unittest.TestCase):
     def setUp(self):
@@ -205,6 +227,18 @@ class RolloutTest(unittest.TestCase):
         self.assertEqual(self.rollout.observe(self.home, SESSION), empty)
         self.assertEqual(self.rollout.observe(self.home, "../etc"), empty)
         write_rollout(self.home, SESSION, [{"type": "event_msg", "payload": {"type": "token_count", "info": None}}])
+        self.assertEqual(self.rollout.observe(self.home, SESSION), empty)
+
+    def test_latest_usage_can_omit_the_window(self):
+        latest = token_count(475_000, 61_000)
+        del latest["payload"]["info"]["model_context_window"]
+        write_rollout(self.home, SESSION, [token_count(258_400, 40_000), latest])
+        self.assertEqual(self.rollout.observe(self.home, SESSION), {"context_window": None, "context_tokens": 61_000})
+
+    def test_does_not_read_usage_from_the_previous_turn(self):
+        empty = {"context_window": None, "context_tokens": None}
+        write_rollout(self.home, SESSION, [token_count(258_400, 40_000),
+                      {"type": "event_msg", "payload": {"type": "task_started"}}])
         self.assertEqual(self.rollout.observe(self.home, SESSION), empty)
 
     def test_long_file_reads_further_back(self):
@@ -243,7 +277,7 @@ class NudgeTest(unittest.TestCase):
 
 def chat_env():
     """A chat turn's environment for the real provider.sh, offline (AWS_REGION empty: the setting's default)."""
-    return {"RA_CONV_ID": "c0ffee01", "AWS_REGION": ""}
+    return {"RA_CONV_ID": "c0ffee01", "RA_ORDERED_ROUTE": "1", "AWS_REGION": ""}
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -279,13 +313,47 @@ class CodexChatTest(GatewayChatHarness):
 
     def test_other_turns_keep_the_cli_default(self):
         write_rollout(self.tmp / ".codex", SESSION, [token_count(475_000, 61_000)])
-        for extra in ({"RA_TASK_KIND": "task"}, {"RA_CONV_ID": ""}, {"RA_READONLY": "1"}):
+        for extra in ({"RA_TASK_KIND": "task"}, {"RA_CONV_ID": ""}, {"RA_READONLY": "1"}, {"RA_ORDERED_ROUTE": ""}):
             with self.subTest(extra=extra):
                 out = self.chat(session=SESSION, **{**chat_env(), **extra})
                 self.assertFalse([a for a in self.args() if "auto_compact" in a])
                 self.assertNotIn("compact_at_tokens", out["metrics"])
                 self.assertNotIn("context_window", out["metrics"])
         self.assertEqual(self.windows(), {})
+
+    def test_failed_resume_does_not_read_a_previous_turns_window(self):
+        write_rollout(self.tmp / ".codex", SESSION, [token_count(475_000, 61_000)])
+        self.events([{"type": "turn.failed", "error": {"message": "session could not start"}}])
+        out = self.chat(session=SESSION, FAKE_CODEX_RC="1", **chat_env())
+        self.assertNotIn("context_window", out["metrics"])
+        self.assertEqual(self.windows(), {})
+
+    def test_host_model_change_with_no_profile_override(self):
+        path = self.tmp / ".local/state/remote-agent/context-windows.json"
+        write_rollout(self.tmp / ".codex", SESSION, [token_count(475_000, 61_000)])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("RA_MODEL", None)
+            for model, window, point in (("gpt-6.2-sol", 475_000, 200_000), ("other-model", None, 128_000)):
+                settings = {"codex_model": model}
+                cfg = {"settings": settings}
+                dest = caps.Destination("p1", "codex", "main", None)
+                if window is None:
+                    # The first turn on the new model has no usage to record.
+                    write_rollout(self.tmp / ".codex", SESSION, [])
+                self.chat(settings=settings, **chat_env())
+                self.assertEqual(self.args()[self.args().index("-m") + 1], model)
+                if window is not None:
+                    self.chat(settings=settings, **chat_env())
+                self.assertIn(f"model_auto_compact_token_limit={point}", self.args())
+                report = caps.chat_report(caps.describe(dest, cfg), setting=200_000, path=path, cfg=cfg)
+                self.assertEqual(report.model_context_limit_tokens.value, window)
+                self.assertEqual(report.settings.compaction_threshold_tokens.effective.value, point)
+        self.assertEqual(set(self.windows()), {"codex/personal/gpt-6.2-sol"})
+        write_rollout(self.tmp / ".codex", SESSION, [token_count(150_000, 61_000)])
+        self.chat(settings=settings, RA_MODEL="", **chat_env())
+        report = caps.chat_report(caps.describe(dest, cfg), setting=200_000, path=path, cfg=cfg)
+        self.assertEqual(report.model_context_limit_tokens.value, 150_000)
+        self.assertEqual(report.settings.compaction_threshold_tokens.effective.value, 100_000)
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -296,9 +364,21 @@ class LocalChatCompactionTest(GatewayChatHarness):
         self.assertIn("model_context_window=45056", args)
         self.assertIn("model_auto_compact_token_limit=30037", args)
         self.assertEqual(out["metrics"]["compact_at_tokens"], 30_037)
+        self.assertEqual(chat_idle.context_of(out["metrics"])["window"], 45_056)
         self.chat(settings={"local_model_alias": "luna"}, **chat_env())
         self.assertIn("model_auto_compact_token_limit=128000", self.args(), "no window: at most 128K")
         self.assertFalse([a for a in self.args() if "context_window" in a])
+
+    def test_configured_window_wins_over_rollout_and_keeps_input_size(self):
+        self.events([{"type": "thread.started", "thread_id": SESSION},
+                     {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}},
+                     {"type": "turn.completed", "usage": {"input_tokens": 900_000, "output_tokens": 2}}])
+        write_rollout(self.tmp / self.ACCOUNT_DIR, SESSION, [token_count(475_000, 41_000)])
+        out = self.chat(**chat_env())
+        self.assertEqual(chat_idle.context_of(out["metrics"]),
+                         {"tokens": 41_000, "cost": None, "window": 45_056, "compact_at": 30_037})
+        path = self.tmp / ".local/state/remote-agent/context-windows.json"
+        self.assertEqual(caps.observed_window("local", None, "local-qwen", path), 45_056)
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -316,13 +396,16 @@ class ClaudeChatTest(unittest.TestCase):
             'cat "$HOME/result"\n')
         (self.bin / "claude").chmod(0o755)
 
-    def result(self, model, window):
+    def result(self, model, window, ambiguous=False):
         usage = {model: {"costUSD": 0.5, "contextWindow": window, "outputTokens": 3},
-                 "helper-model": {"costUSD": 0.01, "contextWindow": 200_000, "outputTokens": 1}}
-        (self.tmp / "result").write_text(json.dumps({
+                 "helper-model": {"costUSD": 1, "contextWindow": 400_000, "outputTokens": 100}}
+        events = [{"type": "assistant", "parent_tool_use_id": None, "message": {"model": model}},
+                  {"type": "assistant", "parent_tool_use_id": None if ambiguous else "toolu_1",
+                   "message": {"model": "helper-model"}}, {
             "type": "result", "is_error": False, "result": "hi", "session_id": "s1", "num_turns": 2,
-            "duration_ms": 10, "total_cost_usd": 0.51, "modelUsage": usage,
-            "usage": {"input_tokens": 5, "cache_read_input_tokens": 90_000, "output_tokens": 3}}))
+            "duration_ms": 10, "total_cost_usd": 1.5, "modelUsage": usage,
+            "usage": {"input_tokens": 5, "cache_read_input_tokens": 90_000, "output_tokens": 3}}]
+        (self.tmp / "result").write_text("".join(json.dumps(e) + "\n" for e in events))
 
     def chat(self, model, **env):
         cfg = self.tmp / "config.json"
@@ -341,6 +424,7 @@ class ClaudeChatTest(unittest.TestCase):
         self.result("model-a", 1_000_000)
         out, pct = self.chat("model-a")
         self.assertEqual(pct, "unset", "no window observed yet: the CLI's default")
+        self.assertEqual(out["metrics"]["model"], "model-a")
         self.assertEqual(out["metrics"]["context_window"], 1_000_000, "the main model's, not the helper's")
         self.assertEqual(out["metrics"]["compact_at_tokens"], 128_000)
         self.assertEqual(chat_idle.context_of(out["metrics"])["window"], 1_000_000)
@@ -352,6 +436,12 @@ class ClaudeChatTest(unittest.TestCase):
         self.assertEqual((pct, out["metrics"]["compact_at_tokens"]), ("67", 133_333))
         _, pct = self.chat("model-a", RA_TASK_KIND="task")
         self.assertEqual(pct, "unset", "chat turns only")
+
+    def test_ambiguous_main_model_leaves_the_window_unknown(self):
+        self.result("model-a", 1_000_000, ambiguous=True)
+        out, _ = self.chat("model-a")
+        self.assertIsNone(out["metrics"]["context_window"])
+        self.assertFalse((self.tmp / ".local/state/remote-agent/context-windows.json").exists())
 
     def test_no_model_usage_keeps_the_line(self):
         (self.tmp / "result").write_text(json.dumps({"type": "result", "is_error": False, "result": "hi",

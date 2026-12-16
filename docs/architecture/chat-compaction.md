@@ -4,25 +4,28 @@ Goal: one chat conversation that never needs a reset. Within one model, the CLI'
 going. Across models, the lazy handoff carries the history (Switch model, chat fallback).
 
 Every profile can use any model, so nothing assumes a model per provider. Each value below is per profile, from
-the model the CLI actually used. Chat turns only: scheduled tasks, follow-ups, mail, decision and failure turns,
-dev jobs and reviewers keep their CLI's defaults. The gateway providers keep 2/3 of the window for those turns.
+the model the CLI actually used. New + Summary, scheduled tasks, follow-ups, mail, decision and failure turns,
+dev jobs and reviewers keep their previous CLI settings. The gateway providers keep 2/3 of the configured
+window for those turns.
 
 ## Observed window
 
 Each provider adapter reports the context window its CLI used for a chat turn as `context_window` in the
 `provider_chat` metrics. Where it comes from:
 
-- Claude: the result JSON's `modelUsage.<model>.contextWindow`, for the model with the highest cost (the main
-  model, not a helper). `claude_parse` in `host/providers/claude/provider.sh`.
-- Codex: the session's rollout file, the newest `token_count` event's `model_context_window`
-  (`host/providers/codex/rollout.py`). `exec --json` doesn't print it. The same event's `last_token_usage`
-  gives `context_tokens`, the size of the last model call.
-- `local` and `deepseek`: the alias's window from the gateway client file (`context_windows`).
+- Claude reads `modelUsage.<model>.contextWindow` from the result. It identifies the model from the top-level
+  assistant events in the chat stream. The window stays unknown if the events identify multiple models or none.
+- Codex reads `model_context_window` and `last_token_usage.input_tokens` independently from the turn's latest
+  rollout usage event. The input count gives the size of the last model call.
+- `local` and `deepseek` report the window passed to Codex from the gateway client file (`context_windows`).
+  When the client file has no window, the rollout can supply it. Rollout usage can supply the last call's input
+  count either way.
 
 The bridge keeps it with the conversation's `ctx` (`chat_idle.context_of`). `lib/model_capabilities.py` also
 keeps the last window per profile in `~/.local/state/remote-agent/context-windows.json`, keyed by provider,
-login and model. A new conversation on the same profile starts with it. A CLI that reports no window leaves
-it unknown: it is never guessed from a model name.
+login and launch model, including the host's `codex_model` when the profile leaves the model unset. A new
+conversation on the same profile starts with the saved window. A missing observation leaves that turn's
+window unknown and preserves the last known launch value.
 
 `/agent` shows the observed window as the model context limit and CLI context window
 (`model_capabilities.chat_report`). Scheduled task reports and their execution snapshots don't use it.
@@ -48,8 +51,9 @@ turn. If it can't be read, the default applies.
 
 Known limits (accepted as follow-ups):
 
-- Claude Code may compact later than the percent asks. A live run with 3% of 1M compacted at 54K-67K, not 30K.
-- A profile whose CLI never reports a window stays at 128,000.
+- Claude Code may compact later than requested. A live run requested 30,000 tokens (3% of 1 million) and
+  compacted between about 54,000 and 67,000 tokens.
+- A profile whose CLI never reports a window keeps the 128,000-token cap on its compaction point.
 
 ## Long-chat nudge
 

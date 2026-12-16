@@ -69,7 +69,7 @@ def report(destination, config):
 
     target = model_capabilities.Destination(destination.ref.id, destination.agent, destination.account,
                                             destination.alias)
-    return model_capabilities.chat_report(model_capabilities.describe(target, config))
+    return model_capabilities.chat_report(model_capabilities.describe(target, config), cfg=config)
 
 
 def launch_args(profiles, destination):

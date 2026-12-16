@@ -8,6 +8,7 @@ from model_capabilities import COMPACT_SETTING, Domain, Reading, RunSettings, br
 ENV = "https://code.claude.com/docs/en/env-vars"
 MODELS = "https://code.claude.com/docs/en/model-config"
 # Auto-compaction at a percent of the window, honoured in -p --resume mode (verified with Claude Code 2.x).
+# The CLI can compact later: 3% of a 1M window was observed at 54,000 to 67,000 tokens. See chat-compaction.md.
 AUTOCOMPACT = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 
 
@@ -35,7 +36,7 @@ class Claude:
     def launch_window(self, destination):
         return None  # the CLI reports it: result modelUsage.<model>.contextWindow (provider.sh claude_parse)
 
-    def chat_launch(self, destination, compact_at, window):
+    def chat_launch(self, destination, compact_at, window, *, configured_window=None):
         """No window observed yet: the CLI's own default."""
         return [f"{AUTOCOMPACT}={autocompact_percent(compact_at, window)}"] if window else []
 
