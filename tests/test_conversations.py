@@ -19,8 +19,7 @@ import support
 from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import bridge_controls, chat_handoff, chat_idle, settings_barrier, transcript_record  # noqa: E402
-from chat.chat_history import handoff_prompt  # noqa: E402
+from chat import bridge_controls, chat_handoff, chat_idle, settings_barrier  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
 from chat import telegram_api  # noqa: E402
@@ -1055,20 +1054,7 @@ class BridgeControlsTest(ConversationTestBase):
     def transcripts(self):
         """The protected transcript store as a plain directory: the bridge's records (transcript_record) land in it
         and chat_handoff reads it. -> its day file (one day: the tests run within it)."""
-        store = pathlib.Path(self.tmp.name) / "transcripts"
-        store.mkdir()
-        day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
-
-        def append(payload, trace_id):
-            if not store.exists():  # a test took the store away
-                return 0
-            with day.open("ab") as f:
-                f.write(payload + b"\n")
-            return 0
-
-        self.enterContext(mock.patch.object(transcript_record, "_append", append))
-        self.enterContext(mock.patch.object(chat_handoff, "STORE", store))
-        return day
+        return support.file_transcripts(self, self.tmp.name)
 
     def tapped(self):
         """run_pending for a Switch model ▸ profile tap: no provider runs."""
@@ -1662,13 +1648,11 @@ class ContextTest(unittest.TestCase):
                 self.assertEqual(chat_idle.nudge_threshold({"ctx": {"tokens": tokens}, "context_nudge": seen},
                                                           limit), due)
 
-    def test_echo_and_fallback_history_strip_context_metadata(self):
+    def test_echo_strips_context_metadata(self):
         headers = '[Now: today]\n[Chat: group "A [Group]"]\n[Context: ~150K tokens per call]\n'
         for text in (headers, "[Context: ~150K tokens per call]\n"):
             out = json.dumps({"text": text + "Done."})
             self.assertEqual(tb.parse_reply("claude", 0, out, "")[1], "Done.")
-        old = {"role": "assistant", "text": headers + "Done."}
-        self.assertNotIn("[Context:", handoff_prompt("claude", [old], "question"))
 
     def test_context_of(self):
         claude = {"usage": {"input_tokens": 10, "cache_read_input_tokens": 150_000,

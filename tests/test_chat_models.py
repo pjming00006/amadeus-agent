@@ -252,63 +252,6 @@ class SettingsBarrierTest(BridgeBase):
         self.assertNotEqual(conv, "current")
         self.assertEqual(texts.count("❌ Not changed, still using deepseek-flash"), 1)
 
-    def test_continue_releases_chat_while_attachment_preflight_is_stalled(self):
-        checking = threading.Event()
-        checked = threading.Event()
-        self.state["1"] = {"profile_id": FLASH, "stalled": {
-            "needs": ["images"], "route": {"offer": "test", "target": "codex-main",
-                                          "remaining": [], "mode": "down", "label": "codex-main"},
-        }}
-        target = tb.job_routes.problem
-        budgets = []
-
-        def readiness(selection, *args, **kwargs):
-            if selection.agent == "codex":
-                budgets.append(kwargs["login_timeout"])
-                return None
-            return target(selection, *args, **kwargs)
-
-        def features(agent, model, *, timeout):
-            budgets.append(timeout)
-            checking.set()
-            if not self.release.wait(2):
-                raise AssertionError("test did not release preflight")
-            return {"images"}
-
-        run_change = settings_barrier.Change.run
-
-        def run(change, operation):
-            try:
-                run_change(change, operation)
-            finally:
-                checked.set()
-
-        with (mock.patch.object(settings_barrier, "WAIT_SECONDS", 0.2),
-              mock.patch.object(settings_barrier.Change, "run", run),
-              mock.patch.object(tb.job_routes, "problem", side_effect=readiness),
-              mock.patch.object(tb, "agent_features", side_effect=features)):
-            self.ingest("", command="fallback", agent="codex-main", route_offer="test")
-            self.ingest("while checking")
-            item, turn = self.bridge.next_message()
-            timer = turn.change.timer
-            worker = threading.Thread(target=self.bridge.handle_message, args=(item["body"], turn), daemon=True)
-            worker.start()
-            try:
-                self.assertTrue(checking.wait(1))
-                self.assertTrue(worker.is_alive())
-                worker.join(1)
-                self.assertFalse(worker.is_alive())
-                self.bridge.finished(turn, item["body"])
-                self.run_pending()
-            finally:
-                self.release.set()
-                self.assertTrue(checked.wait(1))
-                timer.join(1)
-        self.assertEqual([(call["text"], call["model"]) for call in self.calls], [("while checking", FLASH)])
-        self.assertGreater(budgets[1], 0)
-        self.assertLessEqual(budgets[1], budgets[0])
-        self.assertEqual(self.tg.texts().count("❌ Not changed, still using deepseek-flash"), 1)
-
     def test_second_change_keeps_the_message_between_changes(self):
         entered = threading.Event()
         pick = cs.pick_new

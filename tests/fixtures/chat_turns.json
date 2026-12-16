@@ -2324,7 +2324,7 @@
     }
    }
   },
-  "usage limit with a fallback offer": {
+  "usage limit switches profile by itself": {
    "requests": [
     [
      "sendChatAction",
@@ -2369,215 +2369,6 @@
      {
       "chat_id": 42,
       "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "⏳ Usage limit reached\nProfile: claude-main\nResets: 9pm (UTC)\nNext profile: codex-main\nProfile ID: codex-main",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 20,
-       "allow_sending_without_reply": true
-      },
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "Continue with codex-main",
-          "callback_data": "chat:fallback:codex-main:$id1"
-         },
-         {
-          "text": "Wait",
-          "callback_data": "chat:wait"
-         }
-        ]
-       ]
-      },
-      "entities": [
-       {
-        "type": "bold",
-        "offset": 0,
-        "length": 21
-       }
-      ]
-     }
-    ]
-   ],
-   "runs": [
-    {
-     "agent": "claude",
-     "session": null,
-     "chat_id": 42,
-     "user_id": "42",
-     "prompt": "hello",
-     "images": [],
-     "account": "main",
-     "kind": null
-    },
-    {
-     "agent": "claude",
-     "session": "claude-session-1",
-     "chat_id": 42,
-     "user_id": "42",
-     "prompt": "plan my day",
-     "images": [],
-     "account": "main",
-     "kind": null
-    }
-   ],
-   "state": {
-    "42": {
-     "profile_id": "claude-main",
-     "session": "claude-session-1",
-     "conv_id": "$id2",
-     "created": "$time",
-     "last_active": "$time",
-     "owner_sent": 20,
-     "elsewhere": {
-      "$id2": "$time"
-     },
-     "history": [
-      {
-       "role": "user",
-       "text": "hello"
-      },
-      {
-       "role": "assistant",
-       "text": "claude answers: hello",
-       "profile_id": "claude-main"
-      }
-     ],
-     "title": "hello",
-     "last_reply": "$time",
-     "ctx": {
-      "tokens": null,
-      "cost": null
-     },
-     "msgs": {
-      "10": [
-       "$id2",
-       "$time"
-      ],
-      "1001": [
-       "$id2",
-       "$time",
-       "claude answers: hello"
-      ],
-      "20": [
-       "$id2",
-       "$time"
-      ]
-     },
-     "reply_msg": {
-      "conv": "$id2",
-      "reply": "$time",
-      "id": 1001,
-      "text": "claude answers: hello",
-      "html": true,
-      "buttons": true
-     },
-     "stalled": {
-      "text": "plan my day",
-      "resets": "9pm (UTC)",
-      "images": [],
-      "need": null,
-      "brief": "plan my day",
-      "trace_id": "$id3",
-      "needs": [],
-      "route": {
-       "mode": "down",
-       "remaining": [],
-       "start": "claude-main",
-       "target": "codex-main",
-       "label": "codex-main",
-       "offer": "$id1",
-       "reason": "claude-main hit its usage limit (resets 9pm (UTC))"
-      },
-      "message": "plan my day"
-     }
-    }
-   }
-  },
-  "Continue tap": {
-   "requests": [
-    [
-     "sendChatAction",
-     {
-      "chat_id": 42,
-      "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "claude answers: hello",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 10,
-       "allow_sending_without_reply": true
-      },
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "New Conversation",
-          "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
-          "text": "Switch model ▸",
-          "callback_data": "chat:model"
-         }
-        ]
-       ]
-      },
-      "parse_mode": "HTML"
-     }
-    ],
-    [
-     "sendChatAction",
-     {
-      "chat_id": 42,
-      "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "⏳ Usage limit reached\nProfile: claude-main\nResets: 9pm (UTC)\nNext profile: codex-main\nProfile ID: codex-main",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 20,
-       "allow_sending_without_reply": true
-      },
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "Continue with codex-main",
-          "callback_data": "chat:fallback:codex-main:$id1"
-         },
-         {
-          "text": "Wait",
-          "callback_data": "chat:wait"
-         }
-        ]
-       ]
-      },
-      "entities": [
-       {
-        "type": "bold",
-        "offset": 0,
-        "length": 21
-       }
-      ]
      }
     ],
     [
@@ -2656,7 +2447,7 @@
      "session": null,
      "chat_id": 42,
      "user_id": "42",
-     "prompt": "[Context handoff] This conversation was running on claude-main. The earlier messages are included as context. Answer the owner's latest message.\n\n=== Earlier conversation (oldest first) ===\n--- User:\nhello\n--- claude-main:\nclaude answers: hello\n=== End of earlier conversation ===\n\nThe user's latest message, not answered yet. Answer it now:\n\nplan my day",
+     "prompt": "plan my day",
      "images": [],
      "account": "main",
      "kind": null
@@ -2666,40 +2457,40 @@
     "42": {
      "owner_sent": 20,
      "elsewhere": {
-      "$id2": "$time"
+      "$id1": "$time"
      },
      "msgs": {
       "10": [
-       "$id2",
+       "$id1",
        "$time"
       ],
       "1001": [
-       "$id2",
+       "$id1",
        "$time",
        "claude answers: hello"
       ],
       "20": [
-       "$id2",
+       "$id1",
        "$time"
       ],
-      "1004": [
-       "$id3",
+      "1003": [
+       "$id2",
        "$time",
        "codex: done"
       ]
      },
      "reply_msg": {
-      "conv": "$id3",
+      "conv": "$id2",
       "reply": "$time",
-      "id": 1004,
+      "id": 1003,
       "text": "[codex-main] codex: done",
       "html": true,
       "buttons": true
      },
      "convs": {
-      "$id2": {
+      "$id1": {
        "profile_id": "claude-main",
-       "conv_id": "$id2",
+       "conv_id": "$id1",
        "session": "claude-session-1",
        "title": "hello",
        "created": "$time",
@@ -2722,22 +2513,13 @@
        }
       }
      },
-     "conv_id": "$id3",
+     "conv_id": "$id2",
      "profile_id": "codex-main",
      "session": "codex-session-3",
      "created": "$time",
      "last_active": "$time",
      "title": "hello",
      "history": [
-      {
-       "role": "user",
-       "text": "hello"
-      },
-      {
-       "role": "assistant",
-       "text": "claude answers: hello",
-       "profile_id": "claude-main"
-      },
       {
        "role": "user",
        "text": "plan my day"
@@ -2748,6 +2530,13 @@
        "profile_id": "codex-main"
       }
      ],
+     "handoff": {
+      "from": [
+       "$id1"
+      ],
+      "since": "$time",
+      "label": "claude-main"
+     },
      "last_reply": "$time",
      "ctx": {
       "tokens": null,
@@ -2756,46 +2545,13 @@
     }
    }
   },
-  "Continue tap, and that profile is limited too": {
+  "usage limit, and the next profile is limited too": {
    "requests": [
     [
      "sendChatAction",
      {
       "chat_id": 42,
       "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "⏳ Usage limit reached\nProfile: claude-main\nResets: 9pm (UTC)\nNext profile: codex-main\nProfile ID: codex-main",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 10,
-       "allow_sending_without_reply": true
-      },
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "Continue with codex-main",
-          "callback_data": "chat:fallback:codex-main:$id1"
-         },
-         {
-          "text": "Wait",
-          "callback_data": "chat:wait"
-         }
-        ]
-       ]
-      },
-      "entities": [
-       {
-        "type": "bold",
-        "offset": 0,
-        "length": 21
-       }
-      ]
      }
     ],
     [
@@ -2827,7 +2583,7 @@
       "text": "⏳ Usage limit reached\nProfile: codex-main\nResets: 9pm (UTC)\nGlobal chain exhausted.",
       "disable_web_page_preview": true,
       "reply_parameters": {
-       "message_id": 20,
+       "message_id": 10,
        "allow_sending_without_reply": true
       },
       "entities": [
@@ -2856,7 +2612,7 @@
      "session": null,
      "chat_id": 42,
      "user_id": "42",
-     "prompt": "[Context handoff] This conversation was running on claude-main. The earlier messages are included as context. Answer the owner's latest message.\n(No earlier messages were kept.)\n\nThe user's latest message, not answered yet. Answer it now:\n\nplan my day",
+     "prompt": "plan my day",
      "images": [],
      "account": "main",
      "kind": null
@@ -2866,323 +2622,55 @@
     "42": {
      "owner_sent": 10,
      "elsewhere": {
-      "$id2": "$time"
+      "$id1": "$time"
      },
      "msgs": {
       "10": [
-       "$id2",
+       "$id1",
        "$time"
       ]
      },
      "convs": {
-      "$id2": {
+      "$id1": {
        "profile_id": "claude-main",
-       "conv_id": "$id2",
+       "conv_id": "$id1",
        "session": "claude-session-1",
        "title": "plan my day",
        "created": "$time",
        "last_active": "$time"
       }
      },
-     "conv_id": "$id3",
+     "conv_id": "$id2",
      "profile_id": "codex-main",
      "session": "codex-session-2",
      "created": "$time",
      "last_active": "$time",
      "title": "plan my day",
      "history": [],
+     "handoff": {
+      "from": [
+       "$id1"
+      ],
+      "since": "$time",
+      "label": "claude-main",
+      "pending": true
+     },
      "stalled": {
       "text": "plan my day",
       "resets": "9pm (UTC)",
       "images": [],
       "need": null,
       "brief": "plan my day",
-      "trace_id": "$id4",
+      "trace_id": "$id3",
       "needs": [],
       "route": {
        "mode": "down",
        "remaining": [],
        "start": "claude-main",
        "label": "codex-main",
-       "offer": "$id1",
        "reason": "codex-main hit its usage limit (resets 9pm (UTC))"
       },
       "message": "plan my day"
-     }
-    }
-   }
-  },
-  "Continue tap on an old button": {
-   "requests": [
-    [
-     "sendChatAction",
-     {
-      "chat_id": 42,
-      "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "claude answers: hello",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 10,
-       "allow_sending_without_reply": true
-      },
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "New Conversation",
-          "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
-          "text": "Switch model ▸",
-          "callback_data": "chat:model"
-         }
-        ]
-       ]
-      },
-      "parse_mode": "HTML"
-     }
-    ],
-    [
-     "sendChatAction",
-     {
-      "chat_id": 42,
-      "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "⏳ Usage limit reached\nProfile: claude-main\nResets: 9pm (UTC)\nNext profile: codex-main\nProfile ID: codex-main",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 20,
-       "allow_sending_without_reply": true
-      },
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "Continue with codex-main",
-          "callback_data": "chat:fallback:codex-main:$id1"
-         },
-         {
-          "text": "Wait",
-          "callback_data": "chat:wait"
-         }
-        ]
-       ]
-      },
-      "entities": [
-       {
-        "type": "bold",
-        "offset": 0,
-        "length": 21
-       }
-      ]
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "🔀 Switched profile\nProfile: codex-main\nReason: claude-main hit its usage limit (resets 9pm (UTC))\n/new claude-main switches back.",
-      "disable_web_page_preview": true,
-      "entities": [
-       {
-        "type": "bold",
-        "offset": 0,
-        "length": 19
-       }
-      ]
-     }
-    ],
-    [
-     "sendChatAction",
-     {
-      "chat_id": 42,
-      "action": "typing"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "[codex-main] codex: done",
-      "disable_web_page_preview": true,
-      "reply_markup": {
-       "inline_keyboard": [
-        [
-         {
-          "text": "New Conversation",
-          "callback_data": "chat:new"
-         },
-         {
-          "text": "New + Summary",
-          "callback_data": "chat:newsum"
-         },
-         {
-          "text": "Switch model ▸",
-          "callback_data": "chat:model"
-         }
-        ]
-       ]
-      },
-      "parse_mode": "HTML"
-     }
-    ],
-    [
-     "sendMessage",
-     {
-      "chat_id": 42,
-      "text": "❌ Not changed, still using codex-main",
-      "disable_web_page_preview": true,
-      "reply_parameters": {
-       "message_id": 40,
-       "allow_sending_without_reply": true
-      },
-      "entities": [
-       {
-        "type": "bold",
-        "offset": 0,
-        "length": 41
-       }
-      ]
-     }
-    ]
-   ],
-   "runs": [
-    {
-     "agent": "claude",
-     "session": null,
-     "chat_id": 42,
-     "user_id": "42",
-     "prompt": "hello",
-     "images": [],
-     "account": "main",
-     "kind": null
-    },
-    {
-     "agent": "claude",
-     "session": "claude-session-1",
-     "chat_id": 42,
-     "user_id": "42",
-     "prompt": "plan my day",
-     "images": [],
-     "account": "main",
-     "kind": null
-    },
-    {
-     "agent": "codex",
-     "session": null,
-     "chat_id": 42,
-     "user_id": "42",
-     "prompt": "[Context handoff] This conversation was running on claude-main. The earlier messages are included as context. Answer the owner's latest message.\n\n=== Earlier conversation (oldest first) ===\n--- User:\nhello\n--- claude-main:\nclaude answers: hello\n=== End of earlier conversation ===\n\nThe user's latest message, not answered yet. Answer it now:\n\nplan my day",
-     "images": [],
-     "account": "main",
-     "kind": null
-    }
-   ],
-   "state": {
-    "42": {
-     "owner_sent": 20,
-     "elsewhere": {
-      "$id2": "$time"
-     },
-     "msgs": {
-      "10": [
-       "$id2",
-       "$time"
-      ],
-      "1001": [
-       "$id2",
-       "$time",
-       "claude answers: hello"
-      ],
-      "20": [
-       "$id2",
-       "$time"
-      ],
-      "1004": [
-       "$id3",
-       "$time",
-       "codex: done"
-      ]
-     },
-     "reply_msg": {
-      "conv": "$id3",
-      "reply": "$time",
-      "id": 1004,
-      "text": "[codex-main] codex: done",
-      "html": true,
-      "buttons": true
-     },
-     "convs": {
-      "$id2": {
-       "profile_id": "claude-main",
-       "conv_id": "$id2",
-       "session": "claude-session-1",
-       "title": "hello",
-       "created": "$time",
-       "last_active": "$time",
-       "last_reply": "$time",
-       "history": [
-        {
-         "role": "user",
-         "text": "hello"
-        },
-        {
-         "role": "assistant",
-         "text": "claude answers: hello",
-         "profile_id": "claude-main"
-        }
-       ],
-       "ctx": {
-        "tokens": null,
-        "cost": null
-       }
-      }
-     },
-     "conv_id": "$id3",
-     "profile_id": "codex-main",
-     "session": "codex-session-3",
-     "created": "$time",
-     "last_active": "$time",
-     "title": "hello",
-     "history": [
-      {
-       "role": "user",
-       "text": "hello"
-      },
-      {
-       "role": "assistant",
-       "text": "claude answers: hello",
-       "profile_id": "claude-main"
-      },
-      {
-       "role": "user",
-       "text": "plan my day"
-      },
-      {
-       "role": "assistant",
-       "text": "codex: done",
-       "profile_id": "codex-main"
-      }
-     ],
-     "last_reply": "$time",
-     "ctx": {
-      "tokens": null,
-      "cost": null
      }
     }
    }

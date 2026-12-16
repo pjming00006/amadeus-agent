@@ -5,17 +5,17 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
 
   top-level CONV_KEYS   the current conversation, including its stable profile_id and session.
                         gateway_work marks a pre-profile session on a legacy gateway login. handoff: the
-                        Switch model ▸ pointer to the conversations before the switch (lib/chat/chat_handoff.py),
-                        whose history the owner's next message carries.
+                        pointer a profile switch (Switch model ▸ or the usage-limit fallback) leaves to the
+                        conversations before it (lib/chat/chat_handoff.py), whose history the next turn carries.
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
-                        "Continue with", a reply-switch park the current one here; scheduled task
+                        a profile switch, a reply-switch park the current one here; scheduled task
                         runs register theirs here (never current until the owner replies to them); a
                         failed job's investigation adds its turn to the queuing one (add_turn)
   "msgs"                message index: {str(telegram message_id): [conv_id, epoch(, excerpt)]} for every
                         message that is part of a conversation (the owner's chat messages, agent
                         replies incl. every part of a split one, task results). The bot's messages carry
                         the start of the reply (excerpt) for owner reactions (lib/chat/chat_reactions.py). Not indexed:
-                        commands' answers, notices, buttons (fallback offer, idle notice, switch
+                        commands' answers, notices, buttons (usage-limit notice, idle notice, switch
                         notice), dev-job/deploy/email messages: replying to those stays put
   "switch"              the last reply-switch, for its "stay" button (chat:stay:<id>)
   "carry"               a quote waiting for the owner's next message: {"reply": reply_to, "conv_id", "sent"}.

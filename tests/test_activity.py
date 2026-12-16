@@ -357,7 +357,7 @@ def tap(data, user=99, text="t", markup=None):
 # One sample tap per CALLBACKS prefix (a user who isn't allowlisted: every handler must record its refusal).
 # A new prefix in handler.CALLBACKS fails test_every_prefix_has_a_sample until it gets one here.
 SAMPLES = {
-    "chat": "chat:wait",
+    "chat": "chat:retry:ab12cd",
     "joblease": "joblease:lease:ab12cd",
     "jobdecision": "jobdecision:ab12cd:continue",
     "gcard": "gcard:0123456789ab:usage",
@@ -530,7 +530,7 @@ class CallbackTest(LambdaBase):
     def test_a_handler_that_records_nothing_gets_the_fallback(self):
         quiet = {"chat": (lambda tap: h.http(200, "ok"), "chat")}
         with mock.patch.dict(h.CALLBACKS, quiet):
-            telegram_bot.handle_callback_query(tap("chat:wait", user=42), {})
+            telegram_bot.handle_callback_query(tap("chat:retry:ab12cd", user=42), {})
         (e,) = self.events()
         self.assertEqual((e["source"], e["action"], e["outcome"], e["actor"], e["details"]),
                          ("chat", "tap", "noop", "owner", {"prefix": "chat"}))
@@ -548,8 +548,6 @@ class CallbackTest(LambdaBase):
                                 (f"drive:s:{'c' * 12}:{'b' * 32}", "Share")):
                 telegram_bot.handle_callback_query(tap(data, 42, markup=support.approval_markup(data)),
                                         {"x-telegram-bot-api-secret-token": "s"})
-            telegram_bot.handle_callback_query(tap("chat:fallback:codex", 42, "⏳ Usage limit reached\nAgent: claude",
-                                        support.approval_markup("chat:fallback:codex", "Continue with codex")), {})
             telegram_bot.handle_callback_query(tap("chat:retry:ab12cd", 42, "🛠 Job ab12cd failed · Fix it\n\nWhy: …",
                                         support.approval_markup("chat:retry:ab12cd", "Retry")), {})
         got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
@@ -557,7 +555,6 @@ class CallbackTest(LambdaBase):
                                ("email", "dispatch", "done", "a" * 12, "system"),
                                ("drive", "share", "approved", "c" * 12, "owner"),
                                ("drive", "dispatch", "done", "c" * 12, "system"),
-                               ("chat", "fallback", "started", None, "owner"),
                                ("chat", "retry_job", "started", "ab12cd", "owner")])
 
     def test_chat_taps_are_recorded_after_the_queue_has_them(self):

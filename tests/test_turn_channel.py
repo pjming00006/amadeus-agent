@@ -6,8 +6,11 @@ The stateless New Conversation / New + Summary pair (lib/chat/bridge_buttons.py)
 that added it: the reply_markup on each answer's last sendMessage, and the idle and long conversation cases' edits and
 saved idle state (no token, nothing to take off later), and the saved reply_msg's "buttons" (whether the answer
 carries the pair: false on the failed provider's error reply). Switch model ▸ (lib/chat/chat_handoff.py) was added
-to that row later: each recorded row of the pair gained it (the reply_markup rows above, and nothing else); every other
-request, run and state is as cefb683 recorded it.
+to that row later: each recorded row of the pair gained it (the reply_markup rows above, and nothing else). The
+automatic usage-limit fallback (lib/chat/chat_turn.py switch_agent) replaced the four Continue / Wait rows ("usage limit
+with a fallback offer", "Continue tap", "Continue tap, and that profile is limited too", "Continue tap on an old
+button") with two rows recorded from the code that made it ("usage limit switches profile by itself", "usage limit,
+and the next profile is limited too"); every other request, run and state is as cefb683 recorded it.
 """
 
 import json
@@ -57,8 +60,10 @@ class SameAsBeforeTest(unittest.TestCase):
         self.assertEqual(len(FIXTURE["cases"]["album"]["runs"]), 1)
         self.assertIn("File not saved", sent("a file whose download fails")[0]["text"])
         self.assertIn("File saved, not read", sent("a file the profile can't read")[-1]["text"])
-        self.assertIn("reply_markup", sent("usage limit with a fallback offer")[-1])
-        self.assertIn("codex: done", sent("Continue tap")[-1]["text"])
+        switched, answer = sent("usage limit switches profile by itself")[-2:]
+        self.assertTrue(switched["text"].startswith("🔀 Switched profile\nProfile: codex-main"), switched["text"])
+        self.assertIn("codex: done", answer["text"])
+        self.assertIn("Global chain exhausted", sent("usage limit, and the next profile is limited too")[-1]["text"])
         self.assertIn("Reply failed", sent("failed provider")[0]["text"])
         self.assertNotIn("never sent", json.dumps(FIXTURE["cases"]["turn stopped by /new"]))
         self.assertIn("Daily news", sent("scheduled task result, then a reply to it")[0]["text"])
@@ -80,10 +85,10 @@ class SameAsBeforeTest(unittest.TestCase):
                                                           ("claude answers: something else", True)])
         self.assertEqual(markup("failed provider"), [("❌ Reply failed", False)])
         self.assertEqual([on for _, on in markup("scheduled task result, then a reply to it")], [False, False, True])
-        self.assertEqual([on for _, on in markup("usage limit with a fallback offer")], [True, False])
-        offer = [p for method, p in FIXTURE["cases"]["usage limit with a fallback offer"]["requests"]
-                 if method == "sendMessage"][-1]
-        self.assertNotIn("chat:new", json.dumps(offer))
+        self.assertEqual([on for _, on in markup("usage limit switches profile by itself")], [True, False, True])
+        notices = [p for method, p in FIXTURE["cases"]["usage limit, and the next profile is limited too"]["requests"]
+                   if method == "sendMessage"]
+        self.assertFalse([p for p in notices if "reply_markup" in p], "no buttons on the usage-limit notices")
 
 
 class RoomChannel:
@@ -187,14 +192,11 @@ class AnotherChannelTest(unittest.TestCase):
         self.assertTrue(entry["text"].startswith("📎 File saved, not read\n"), entry["text"])
         self.assertEqual(runs, [])
 
-    def test_fallback_offer_and_its_tap(self):
+    def test_usage_limit_switches_profile_on_this_channel(self):
         self.limited.add("claude")
         self.say("plan my day")
-        (offer,) = self.channel.log
-        self.assertEqual((offer["kind"], offer["chat"], offer["reply_to"]), ("text", self.ROOM, "note-1"))
-        _, _, profile, token = offer["buttons"][0][1].split(":")
-        self.say(message_id=None, command="fallback", agent=profile, route_offer=token)
-        switched, answer = self.channel.log[1:]
+        switched, answer = self.channel.log
+        self.assertEqual((switched["kind"], switched["chat"], switched["buttons"]), ("text", self.ROOM, None))
         self.assertTrue(switched["text"].startswith("🔀 Switched profile\nProfile: codex-main"), switched["text"])
         self.assertEqual((answer["kind"], answer["chat"], answer["text"], answer["reply_to"]),
                          ("answer", self.ROOM, "[codex-main] **codex** answers", None))

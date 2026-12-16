@@ -13,6 +13,10 @@ change meant to alter what an update does edits its case.
 
 Owner taps for task and settings: the task card cancels a stored task; the settings card is a settings tap from the
 owner whose request is no longer pending (the store has none), so it ends at the handler's own check.
+
+The four chat-prefix cases were usage-limit Continue with / Wait taps; when the chat began to switch profile by itself
+and those buttons went away, they were replaced by the same four situations with a job card's Retry tap (owner, someone
+else, in a group, in a group under a chat's card) and recorded from that change.
 """
 
 import contextlib

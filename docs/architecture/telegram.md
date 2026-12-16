@@ -21,7 +21,7 @@ flowchart TB
   auth -->|no| deny["'Not authorized, your ID is N'"]
   auth -->|yes| kind{"what is it?"}
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
-  kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
+  kind -->|"button tap chat:…"| chatcb["reply buttons, Stay, /chats, Retry → queue command<br/>old Continue with / Wait → out of date"]
   kind -->|"button tap email:… / sendas:… / drive:… / app:… / calendar:…"| emailcb["sign the email approval, Bot/Me choice, Drive share,<br/>app request or calendar change (HMAC)<br/>→ queue for the host's ra-email / ra-drive / ra-app / ra-calendar"]
   kind -->|"button tap repo:…"| repocb["check the stored proposal, create the private repo + deploy key on GitHub<br/>→ queue {repo_created} for ra-repo (clone)"]
   kind -->|"lambda: /sendas"| sendas["Bot / Me buttons<br/>(+ status request to the bridge if running)"]
@@ -87,7 +87,7 @@ flowchart LR
 - `/new [PROFILE] [-- message]` takes effect at once, even mid-turn: there's one current conversation per chat, so the
   bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
   sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
-  messages and "Continue with" taps from SQS, resets the chat (profile, conversation, history, stalled
+  messages from SQS, resets the chat (profile, conversation, history, stalled
   message; the old conversation is parked, reachable by reply) and replies "🆕 New conversation" + "Profile: X"
   ("Reply to an old message to go back to it." when the old one had anything, "Stopped the unfinished reply."
   if one was killed). A
@@ -114,7 +114,7 @@ flowchart LR
 - Every message to an agent (chat turns, handoffs, task prompts) starts with a fresh
   `[Now: Tuesday 2026-11-24 18:29 Europe/Paris]` line. `RA_INSTRUCTIONS` has the time too, but
   Codex applies its `developer_instructions` only when a conversation starts, so a resumed Codex chat
-  would otherwise see the time the conversation began. The line isn't stored in the fallback history,
+  would otherwise see the time the conversation began. The line isn't stored in the chat history,
   and a reply that echoes it has it stripped.
 
 - `/host` reads `/proc`, disk usage and load, dev jobs (`lib/devjobs/dev_jobs.py`), the deferred-restart flag and
@@ -167,7 +167,8 @@ flowchart LR
 The bridge keeps each chat's conversations in `~/.local/state/remote-agent/telegram-chats.json` and
 continues the current one with `--resume` until you send `/new` or reply to another one's message
 ([Conversations](#conversations-reply-to-switch)). Next to it, each chat keeps its last 10 messages
-(user and agent, each cut to 1500 characters) for a usage-limit handoff.
+(user and agent, each cut to 1500 characters) for `/chats` titles and whether a conversation is worth parking; a
+profile switch (Switch model ▸ or the usage-limit fallback) carries the history from the transcript store instead.
 
 ### Files (photos and documents)
 
@@ -230,7 +231,7 @@ owner's instructions:
 
 It's context only: the Lambda and the bridge route slash commands from the owner's own `text`, never from
 the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
-characters, so a usage-limit handoff still shows what the owner asked.
+characters, so a `/chats` title still shows what the owner asked.
 
 ### Emoji reactions
 
@@ -382,8 +383,7 @@ flowchart TD
   sw -.->|"tap chat:stay:&lt;id&gt; (Lambda → SQS)"| stay["main thread: abort the switched turn (like /new),<br/>switch back, queue the same prompt there"]
 ```
 
-The stay tap and the answers' New Conversation / New + Summary buttons arrive like the "Continue with" buttons:
-the Lambda's `handle_chat_callback` (`bridge_taps.py`, on the neutral `cards.Tap` like the other bridge buttons)
+The stay tap and the answers' New Conversation / New + Summary buttons arrive the same way: the Lambda's `handle_chat_callback` (`bridge_taps.py`, on the neutral `cards.Tap` like the other bridge buttons)
 queues `{"command": "stay", "token"}` or, for the answers' buttons, only the envelope
 `{"command": "new" | "new_summary", "chat_id", "user_id", "trace_id", "platform"}` (`reply_envelope`: nothing from
 the tapped answer, so their result and failure notices are new messages, not replies to it), and the bridge answers
@@ -392,8 +392,7 @@ them through `host/lib/chat/bridge_buttons.py` (`bridge_controls.py` has the han
 **Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
 message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
 `chat_button_ok` (`bridge_taps.py`: it reads the tap's labels and text, never Telegram's own fields) accepts a `chat:` tap only when the button carries the bridge's own label for that action
-(`Stay in Previous`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
-a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+(`Stay in Previous`, `Retry`, `Sync #N`, `Ignore`, a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `💬 Recent
 conversations` with that number); otherwise nothing is queued and the refusal is logged. `New Conversation` and
 `New + Summary` (`chat:new`, `chat:newsum`, on every agent answer), `Switch model ▸` and `◂ Back` (`chat:model`,
 `chat:back`) need only their own label and an allowed user in a chat (a profile in that menu, `chat:sw:<profile ID>`,
@@ -426,7 +425,7 @@ notice goes onto the agent's last reply instead: `editMessageText` appends one l
 (`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML), keeping the
 New Conversation / New + Summary pair the answer already has: the notice has no buttons of its own. Edits notify
 nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state: conversation, last reply, message
-id, text, html, and whether it carries the pair: an error reply gets the line and no buttons; set after an answered chat reply or "Continue with" handoff; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
+id, text, html, and whether it carries the pair: an error reply gets the line and no buttons; set after an answered chat reply, a fallback's answer included; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
 idle" card, with the same pair) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
 investigation's reply came last), the reply is over 48 h old, the text would pass 4096 characters, or Telegram
 refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
@@ -494,7 +493,7 @@ time) and an "Updated HH:MM" line. Bold labels (HTML), no tables (docs/STYLE.md)
 
 ### How agent replies look (Markdown → Telegram HTML)
 
-Agent replies (chat turns, the "Continue with" handoff and scheduled-task results: everything that goes
+Agent replies (chat turns, a usage-limit fallback's answer and scheduled-task results: everything that goes
 through `labeled()`) are sent with `tg.send(..., markdown=True)`. `host/lib/chat/telegram_format.py` (stdlib only,
 the same for every provider) turns the reply's Markdown into Telegram HTML (`parse_mode: "HTML"`):
 bold/italic/strike/`code`/links become tags, headings a bold line, `>` quotes a `<blockquote>`, bullets `•`,
@@ -519,8 +518,8 @@ Telegram) and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/sr
   through a `bold` message entity (plain text otherwise, so nothing needs escaping);
 - then details as `Label: value` lines with the same label names everywhere (From, To, Subject, Next run,
   Agent, Conversation, Reason...), never tables;
-- buttons are short Title Case words without emoji (`BUTTON`: Confirm, Cancel, Send, Discard, Share, Wait,
-  Stay in Previous, New Conversation, "Continue with X", "Deploy abc1234"); callback data never changed;
+- buttons are short Title Case words without emoji (`BUTTON`: Confirm, Cancel, Send, Discard, Share,
+  Stay in Previous, New Conversation, "Deploy abc1234"); callback data never changed;
 - after a tap the message gets `<emoji> <Result>` appended (`✅ Confirmed: ...`, `🗑 Cancelled`), keeping the
   title bold.
 
@@ -531,9 +530,17 @@ Telegram-facing module.
 
 ### Usage-limit fallback
 
-The bridge uses [chat fallback](routing.md#resolution-and-dispatch) after a verified rejection. The
-Continue button shows the next profile by name and carries its stable ID and stalled-turn token.
-The bridge checks both before replaying. The previous conversation stays reachable by reply.
+The bridge uses [chat fallback](routing.md#resolution-and-dispatch) after every replay-safe rejection, a usage limit
+included, for every profile: it switches to the next eligible profile at once, with no buttons, and runs the
+owner's stalled message there. The notice is "🔀 Switched profile" with `Profile`, `Reason` (for example
+`claude-alt hit its usage limit (resets 9pm)`) and the command that switches back. The new conversation gets the
+same handoff pointer as Switch model ▸ ([chat-channels.md](chat-channels.md#where-host-button-taps-enter)), on the same login or
+another, so its first turn quotes the earlier turns from the transcript store; a pending pointer of the old
+conversation (a Switch model ▸ whose first turn hit the limit) is chained, not dropped. `previous_summary` moves too.
+A fallback that refuses safely walks on (A → B → C, C's pointer covers A and B). With the chain used up, mode
+`none`, unreadable rules or profiles, or a refusal that isn't replay-safe, one notice ("⏳ Usage limit reached" or
+"⚠️ Profile unavailable", with Resets), no buttons, and the message stays stalled. The previous conversation stays
+reachable by reply. Old cards' Continue with / Wait taps (`chat:fallback:…`, `chat:wait`) are refused as out of date.
 
 ### Group conversation cards
 

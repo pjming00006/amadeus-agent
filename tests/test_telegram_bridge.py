@@ -462,14 +462,11 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("/new", sent=1000)
         self.pump(lambda: "🆕 New conversation\nProfile: legacy:fake:main" in self.tg.texts())
         self.sqs.send("old", sent=900)
-        self.sqs.send("", sent=950, command="fallback", agent="fake")  # an old Continue tap
         self.sqs.send("fresh", sent=1100)
         self.pump(lambda: "reply to fresh" in self.tg.texts())
         self.pump(lambda: not self.sqs.messages)
         self.assertEqual(self.agent_log, ["fresh"])
-        self.pump(lambda: "❌ Not changed, still using legacy:fake:main" in self.tg.texts())
-        self.assertCountEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main",
-                                              "❌ Not changed, still using legacy:fake:main", "reply to fresh"])
+        self.assertCountEqual(self.tg.texts(), ["🆕 New conversation\nProfile: legacy:fake:main", "reply to fresh"])
 
     def test_older_new_after_a_newer_new_is_ignored(self):
         tb.chat_agents = lambda: ["fake", "other"]
@@ -646,10 +643,6 @@ provider_chat() {
             tb.handle(notice_sender(tg), {USER}, state, {"chat_id": 1, "user_id": USER, "text": text})
         self.assertEqual(tg.texts(), ["hello", "hello"])
         self.assertEqual([h["text"] for h in state["1"]["history"]], ["one", "hello", "two", "hello"])
-        handoff = tb.handoff_prompt("fake", state["1"]["history"], "three")
-        self.assertNotIn("[Now:", handoff)
-        tb.run_agent("fake", None, handoff)
-        self.assertEqual((self.tmp / "stdin").read_text().count("[Now:"), 1)
 
     def test_abort_kills_the_whole_process_group(self):
         os.environ["SLOW"] = "1"

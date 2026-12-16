@@ -161,12 +161,13 @@ Codex review turns always use `--sandbox read-only --ignore-rules`.
 Chats store the profile ID with the session. The bridge maps legacy current and parked conversations to
 built-in IDs when it reads state. A rename changes the catalog label and preserves every reference.
 The bridge uses the chat mode to walk the configured chain after a safe retry signal.
-Preflight failures and verified capacity rejections advance automatically. Quota rejections offer a
-Continue button bound to the stalled message and exact destination ID. The remaining IDs are consumed in
+Preflight failures and every replay-safe rejection, quota included, advance automatically, with no button
+(owner decision 2026-12-15, for every profile, paid ones included). The remaining IDs are consumed in
 order across attempts. Replying to a parked conversation checks its saved destination before applying the
-chat fallback mode. Each fallback switch parks the previous conversation and starts a new session. History,
-summaries, reply quotes and reaction excerpts only travel between matching account bindings. A switch to
-another binding receives the owner's new message and attachments. The return command uses the original profile's current name.
+chat fallback mode. Each fallback switch parks the previous conversation and starts a new session. The new
+conversation gets a handoff pointer to the earlier ones (chaining a pending one), so its first turn quotes their
+turns from the transcript store on any binding; the summary moves too. That turn runs the owner's message and
+attachments, without the stalled turn's reply quote or reaction excerpts. The return command uses the original profile's current name.
 When the chain is unset, the bridge maps the install fallback setting to profile IDs.
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,

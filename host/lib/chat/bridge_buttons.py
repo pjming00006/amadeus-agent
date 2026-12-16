@@ -17,15 +17,13 @@ ACTIONS is the one table. Per action:
   via        "control" (bridge.control: traced with the action's name), "answer" (bridge.answer: fn's text is sent
              to the chat under `name`) or None (fn itself)
   barrier    for an allowed user: "setting" runs it through bridge.start_setting (stay, go, new: they change
-             the chat's conversation), "turn" queues it in the chat's turn lane through bridge.queue_setting_turn
-             (fallback: it runs an agent turn under the settings deadline), "lane" queues it in the chat's turn lane
+             the chat's conversation), "lane" queues it in the chat's turn lane
              through bridge.queue_lane_turn with no settings deadline (new_summary: it waits for any running turn,
              then acts on the conversation current then), None runs it now
   thread     run on its own short-lived thread (GitHub calls, dev-job commands)
   owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
   delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
              restart before it ran sees the tap again)
-  button     False for fallback: a tap from someone not allowed is no button tap (the loop goes on with it)
   reply      the BUTTON name of its label when the button goes on every agent answer (reply_buttons(): new,
              new_summary, switch_menu). Such a button carries no state: a tap acts on the chat as it is when the
              bridge handles it. Adding one: an entry here with reply set, its callback data in the chat adapter
@@ -51,7 +49,7 @@ from devjobs import dev_job_gates, job_failures, pr_sync
 from host_config import log
 from tracing import tracing
 
-SETTING, TURN, LANE = "setting", "turn", "lane"
+SETTING, LANE = "setting", "lane"
 FIRST, AFTER = "first", "after"
 
 
@@ -79,7 +77,6 @@ class Action:
     thread: bool = False
     owner_only: bool = False
     delete: str = FIRST
-    button: bool = True
     reply: str | None = None
 
 
@@ -121,7 +118,6 @@ ACTIONS = {
     chat_handoff.MENU: Action(lambda b, t: (b.show_switch_menu, t.body), thread=True, reply="switch_model"),
     chat_handoff.BACK: Action(lambda b, t: (b.hide_switch_menu, t.body), thread=True),
     chat_handoff.SWITCH: Action(lane_turn, barrier=LANE),
-    "fallback": Action(stale, barrier=TURN, button=False),  # its turn runs in dispatch_turn; tap() only refuses
     "go": Action(lambda b, t: (b.switch_to, t.body["chat_id"], t.token), barrier=SETTING),
     "retry_job": Action(retry_job, via="answer", name="retry", thread=True),
     "decide_job": Action(lambda b, t: (job_failures.tap_decision, b.notices, t.body), name="decide", thread=True,
@@ -134,7 +130,6 @@ ACTIONS = {
                           thread=True),
     "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
 }
-BUTTONS = tuple(action for action, spec in ACTIONS.items() if spec.button)
 
 
 def reply_buttons():
@@ -149,14 +144,9 @@ def handle(bridge, body, mid, receipt, sent):
     if spec is None:
         return False
     allowed = str(body.get("user_id")) in bridge.allowed
-    if spec.barrier == TURN and allowed:
-        bridge.queue_setting_turn(body, mid, receipt, sent)
-        return True
     if spec.barrier == LANE and allowed:
         bridge.queue_lane_turn(body, mid, receipt, sent)
         return True
-    if not spec.button:
-        return False
     if spec.barrier == SETTING and allowed:
         bridge.start_setting(body, sent, action, lambda: tap(bridge, body, mid, receipt, sent), receipt)
     else:

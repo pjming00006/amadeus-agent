@@ -19,10 +19,9 @@ class NoticeFormatTest(unittest.TestCase):
         menu_arrows = {"switch_model": "Switch model ▸", "back": "◂ Back"}  # docs/STYLE.md "Known inconsistencies"
         self.assertEqual({k: nf.BUTTON[k] for k in menu_arrows}, menu_arrows)
         plain = [v for k, v in nf.BUTTON.items() if k not in menu_arrows]
-        for label in [*plain, nf.sync_button(12), nf.continue_button("Codex")]:
+        for label in [*plain, nf.sync_button(12)]:
             self.assertRegex(label, r"^[A-Z][a-z]*( (?:in|with|of|\+|#\d+|[A-Z][a-z]*))*$")
         self.assertEqual(nf.sync_button(12), "Sync #12")
-        self.assertEqual(nf.continue_button("claude"), "Continue with claude")
 
     def test_md_escape_survives_markdown(self):
         label = "⏰ t1a2 · Check *PR* #12 [draft]"
