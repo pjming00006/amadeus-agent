@@ -3,7 +3,7 @@
 Five button prefixes, each taken as a neutral cards.Tap (telegram_cards.parse makes it; CALLBACKS in handler.py
 routes it here):
   chat:...         handle_chat_callback: New Conversation / New + Summary / Switch model ▸ (and its profile menu) on
-                   every agent answer, usage-limit fallback and Wait, reply-switch Stay in Previous, a /chats number,
+                   every agent answer, reply-switch Stay in Previous, a /chats number,
                    a failed dev job's Retry; chat:capabilities (handle_capabilities_callback) and the PR conflicts
                    card's Sync #N / Ignore (handle_sync_callback)
   joblease:...     handle_job_release_callback: Release on a job's lease or dependencies card
@@ -60,22 +60,21 @@ def reply_data(command, token=""):
     return next(f"chat:{verb}" for verb, spec in REPLY_VERBS.items() if spec[0] == command)
 
 
-# The idle notice's own buttons before every answer had the pair (they carried a one-time token): out of date.
-OLD_NOTICE_DATA = re.compile(r"chat:(?:idlenew|idlesummary):[0-9a-f]{1,16}")
+# Buttons the bridge no longer sends, refused as out of date: the idle notice's own pair from before every answer
+# had it (a one-time token), and the usage-limit card's Continue with <profile> and Wait (the chat now switches
+# profile by itself).
+OLD_NOTICE_DATA = re.compile(r"chat:(?:(?:idlenew|idlesummary):[0-9a-f]{1,16}|fallback:[a-z0-9_-]{1,32}(?::[0-9a-f]{8})?|"
+                             r"wait)")
 BUTTON_OUT_OF_DATE = "⚠️ Button out of date. Nothing changed."
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "capabilities": re.compile(r"🤖 (?:Agents|Chat profile)"),
-    "fallback": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),       # turn_core.offer_fallback
-    "wait": re.compile(r"⏳ Usage limit reached|⚠️ Profile unavailable"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
     "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
-CHAT_DATA = re.compile(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|go):([0-9a-f]{1,16})|"
-                       r"(retry):([a-z0-9]{6}))")
-ROUTED_FALLBACK_DATA = re.compile(r"(chat:fallback:[a-z0-9_-]{1,32}):([0-9a-f]{8})")
+CHAT_DATA = re.compile(r"chat:(?:(stay|go):([0-9a-f]{1,16})|(retry):([a-z0-9]{6}))")
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
 JOB_RELEASE_DATA = re.compile(r"joblease:(lease|after):([a-z0-9]{6})")
 JOB_DECISION_DATA = re.compile(r"jobdecision:([a-z0-9]{6}):([a-z0-9]+)")
@@ -111,15 +110,8 @@ def chat_button_ok(tap, verb, arg):
         want = lambda x: x == f"Sync #{arg}" and f"\n#{arg} · " in text  # noqa: E731
     elif verb == "go":
         want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
-    elif verb == "fallback":
-        if re.search(r":[0-9a-f]{8}$", tap.data) and f"Profile ID: {arg}" in text.splitlines():
-            offered = next((line.removeprefix("Next profile: ") for line in text.splitlines()
-                            if line.startswith("Next profile: ")), "")
-            want = f"Continue with {offered}".__eq__ if offered else lambda _: False
-        else:
-            want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
     else:
-        want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"],
+        want = {"stay": BUTTON["stay"],
                 "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
@@ -214,9 +206,8 @@ def handle_chat_callback(tap):
     chat:new, chat:newsum  handle_reply_callback (every agent answer)
     chat:model, chat:back  handle_reply_callback: Switch model ▸ opens the profile menu on the answer, Back closes it
     chat:sw:<profile ID>   handle_switch_callback: hand the conversation to that profile (owner only)
-    chat:idlenew:..., chat:idlesummary:...  the idle notice's old token buttons: refused as out of date
-    chat:fallback:<agent>[:<offer>]  queue a command to continue with the offered agent or destination
-    chat:wait              just acknowledge; the user sends the message again later
+    chat:idlenew:..., chat:idlesummary:..., chat:fallback:..., chat:wait  buttons the bridge no longer sends:
+                           refused as out of date
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
@@ -236,39 +227,29 @@ def handle_chat_callback(tap):
     if data.startswith(("chat:sync:", "chat:syncignore:")):
         return handle_sync_callback(tap)
     user_id = tap.actor
-    routed = ROUTED_FALLBACK_DATA.fullmatch(data)
-    m = CHAT_DATA.fullmatch(routed[1] if routed else data)
+    m = CHAT_DATA.fullmatch(data)
     if user_id not in h.ALLOWED_USER_IDS or not m or not tap.place:
         activity.record("chat", "tap", "refused", actor=h.who(user_id), subject="Not allowed")
         return cards.ack(tap, "Not allowed.")
     note = None
-    verb, token = (m[4], m[5]) if m[4] else (m[6], m[7])
-    if not chat_button_ok(tap, verb or ("fallback" if m[1] else "wait"), token or m[2]):
+    verb, token = (m[1], m[2]) if m[1] else (m[3], m[4])
+    if not chat_button_ok(tap, verb, token):
         print(f"chat callback {data} on a message that isn't the bridge's own card")
         activity.record("chat", "tap", "refused", actor=h.who(user_id), subject="not the bridge's own card")
         return cards.ack(tap, NOT_OWN_CARD)
-    action = {"retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
-
-    trace_id = activity.new_trace_id() if m[1] or verb else None
-    profile = next((line.removeprefix("Next profile: ") for line in (tap.text or "").splitlines()
-                    if line.startswith("Next profile: ")), m[2]) if routed else m[2]
+    action = {"retry": "retry_job"}.get(verb, verb)
+    trace_id = activity.new_trace_id()
 
     def record(outcome, **why):
-        activity.record("chat", action, outcome, token if verb == "retry" else None, h.who(user_id),
-                        f"continue with {profile}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
-                        {"profile_id" if routed else "agent": m[2], "conversation": token if verb in ("stay", "go") else None,
-                         "trace_id": trace_id, **why})
+        activity.record("chat", action, outcome, token if verb == "retry" else None, h.who(user_id), "",
+                        {"conversation": token if verb in ("stay", "go") else None, "trace_id": trace_id, **why})
 
-    if (m[1] or verb) and not h.CHAT_QUEUE_URL:
+    if not h.CHAT_QUEUE_URL:
         record("failed", reason="chat not set up")
         result = "⚠️ Telegram chat isn't set up"
-    elif m[1] or verb:
-        body = (cards.bridge_body(tap, token=token,
-                                  command={"retry": "retry_job"}.get(verb, verb)) if verb else
-                cards.bridge_body(tap, command="fallback", agent=m[2]))
+    else:
+        body = cards.bridge_body(tap, token=token, command=action)
         body["trace_id"] = trace_id
-        if routed:
-            body["route_offer"] = routed[2]
         try:
             note = h.queue_for_bridge(body)
         except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
@@ -277,10 +258,7 @@ def handle_chat_callback(tap):
             return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
         record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(tap)}…",
-                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {profile}…"}[verb]
-    else:
-        record("done")
-        result = "⏳ Waiting: send your message again after the reset"
+                  "retry": "🛠 Retrying the job…"}[verb]
     cards.toast(tap, result)
     return cards.append_result(tap, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 

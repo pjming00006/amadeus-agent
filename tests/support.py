@@ -13,7 +13,8 @@
 - lib/task_alerts.py: state files -> a temporary dir; send_email/list_tasks never run the real
   `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
   bridge test used to email the owner from every `make validate` on the host)
-- lib/chat/transcript_record.py: transcript appends stay offline, outside the real root store
+- lib/chat/transcript_record.py: transcript appends stay offline, outside the real root store; lib/chat/chat_handoff.py
+  reads an empty temporary store (TRANSCRIPTS), never /srv/agent/transcripts
 - lib/chat/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - host_config.TF_PLUGIN_CACHE (the shared Terraform provider cache) -> a temporary dir
 - lib/devjobs/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
@@ -350,9 +351,12 @@ TF_PLUGIN_CACHE = pathlib.Path(tempfile.mkdtemp(prefix="ra-tf-cache-"))
 atexit.register(shutil.rmtree, TF_PLUGIN_CACHE, True)
 _host_config.TF_PLUGIN_CACHE = TF_PLUGIN_CACHE
 
-from chat import transcript_record  # noqa: E402
+from chat import chat_handoff, transcript_record  # noqa: E402
 
 transcript_record._append = lambda _payload, _trace_id: 0
+TRANSCRIPTS = pathlib.Path(tempfile.mkdtemp(prefix="ra-transcripts-"))
+atexit.register(shutil.rmtree, TRANSCRIPTS, True)
+chat_handoff.STORE = TRANSCRIPTS  # empty: a profile switch carries nothing unless a test writes day files
 
 
 MAIL_TURNS = pathlib.Path(tempfile.mkdtemp(prefix="ra-mail-turns-"))

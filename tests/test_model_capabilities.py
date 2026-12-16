@@ -310,9 +310,7 @@ class TelegramTest(BridgeBase):
                 mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
                 mock.patch.object(tb.turn_record, "kill_strays"), \
                 mock.patch.object(tb, "collect", return_value=(reply, "", False)):
-            self.dispatch("hello", chat=42)
-            _, _, profile, offer = self.tg.last()[1][0][1].split(":")
-            self.dispatch("", chat=42, command="fallback", agent=profile, route_offer=offer)
+            self.dispatch("hello", chat=42)  # the limit switches to the next profile by itself
         launch.assert_called_once()
         self.assertEqual(self.state["42"]["profile_id"], "deepseek-pro")
         event, = [json.loads(line) for path in (self.tmp / "traces/turns").glob("*.jsonl")
@@ -325,7 +323,9 @@ class TelegramTest(BridgeBase):
         self.assert_read(self.tap(self.agent_card()), "deepseek-pro")
         self.assertIn("Profile: deepseek-pro", self.tg.texts()[-1])
 
-    def test_saved_gateway_work_falls_back_to_claude_work_with_context(self):
+    def test_saved_gateway_work_falls_back_to_claude_work_with_its_summary(self):
+        """The fallback carries the conversation's turns from the transcript store (none here) and its
+        previous_summary, never the chat-state history (tests/test_chat_fallback.py has the carried turns)."""
         self.state["42"] = {
             "agent": "deepseek", "account": "alt", "session": "saved-session",
             "history": [{"role": "user", "text": "Earlier Work message"}],
@@ -350,8 +350,9 @@ class TelegramTest(BridgeBase):
         self.assertEqual([call.args[:3] for call in launch.call_args_list],
                          [("deepseek", "alt", "saved-session"), ("claude", "alt", None)])
         prompt = collect.call_args.args[1]
-        for text in ("Earlier Work message", "Work conversation summary", "Unanswered Work message"):
+        for text in ("Work conversation summary", "Unanswered Work message"):
             self.assertIn(text, prompt)
+        self.assertNotIn("Earlier Work message", prompt)
         self.assertEqual(self.state["42"]["profile_id"], "claude-alt")
 
     def test_unknown_alias_and_disallowed_or_mislabeled_taps(self):

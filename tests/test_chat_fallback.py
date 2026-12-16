@@ -1,6 +1,6 @@
 """Offline tests for the usage-limit fallback: provider limit detection (claude, codex),
-the codex JSONL parser and flags, the bridge's fallback offer + history handoff, and the
-wake-bot Lambda routing the "Continue with ..." button to the chat queue.
+the codex JSONL parser and flags, the bridge's automatic profile switch + history handoff, and the
+wake-bot Lambda refusing the old usage-limit card's Continue with / Wait buttons as out of date.
 
 Provider tests run the real provider.sh functions with bash + jq and a fake `codex`
 on PATH; nothing talks to a real agent, AWS or Telegram.
@@ -12,8 +12,8 @@ import pathlib
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -23,7 +23,7 @@ import task_alerts
 from support import ROOT, FakeTelegram, notice_sender
 
 support.stub_boto3()
-from chat import chat_turn, turn_core as tb  # noqa: E402
+from chat import chat_handoff, chat_turn, transcript_record, turn_core as tb  # noqa: E402
 from chat.chat_turn import set_current_turn  # noqa: E402
 from tracing import tracing  # noqa: E402
 
@@ -571,10 +571,35 @@ class BridgeFallbackTest(unittest.TestCase):
             return
         tb.handle(notice_sender(self.tg), {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, **extra})
 
-    def tap_offer(self, callback=None):
-        callback = callback or self.tg.sent[-1]["buttons"][0][1]
-        _, _, profile, offer = callback.split(":")
-        self.say("", command="fallback", agent=profile, route_offer=offer)
+    def transcripts(self):
+        """The protected transcript store as a plain directory: the bridge's records (transcript_record) land in it
+        and chat_handoff reads it, so a switch's next turn quotes the turns before it. Replies get message ids: only
+        a delivered reply is an ok record."""
+        self.tg = FakeTelegram(ids=True)
+        store = pathlib.Path(self.tmp.name) / "transcripts"
+        store.mkdir()
+        day = store / (time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl")
+
+        def append(payload, trace_id):
+            with day.open("ab") as f:
+                f.write(payload + b"\n")
+            return 0
+
+        self.enterContext(mock.patch.object(transcript_record, "_append", append))
+        self.enterContext(mock.patch.object(chat_handoff, "STORE", store))
+
+    def switch_model(self, profile):
+        """What a Switch model ▸ profile tap saves (bridge_handoff.run_switch_model; its tap is tested in
+        tests/test_conversations.py): a new conversation on that profile with a pending pointer to this one."""
+        current = self.state["1"]
+        old_label = tb.chat_selection.name(tb.chat_selection.profile_id(current, "claude"))
+        fresh = tb.fresh_conversation(current, profile, None)
+        fresh["handoff"] = chat_handoff.pointer(current, old_label, fresh["created"])
+        tb.save_chat(self.state, "1", fresh)
+
+    def handoff_prompts(self):
+        """The prompts that quoted a carried history."""
+        return [text for _, _, text in self.calls if text.startswith("[Record of this conversation")]
 
     def test_history_is_rolling_and_truncated(self):
         chat = {}
@@ -584,99 +609,175 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertTrue(chat["history"][0]["text"].startswith("m5"))
         self.assertLessEqual(len(chat["history"][-1]["text"]), tb.HISTORY_CHARS + 10)
 
-    def test_limit_offers_fallback_then_handoff_carries_history(self):
+    def test_limit_switches_by_itself_and_carries_history_once(self):
+        """claude-main -> codex-main: the same login (main). The history comes from the transcript store
+        through the pointer, once: not also from the chat-state history."""
+        self.transcripts()
         self.say("what is 2+2")
         self.say("and 3+3")
         self.assertEqual(self.tg.texts()[-1], "claude says: and 3+3")  # default agent: no label
+        old = self.state["1"]["conv_id"]
         self.limited.add("claude")
         self.say("now summarize our chat")
 
-        text, buttons = self.tg.last()
-        self.assertEqual(text, "⏳ Usage limit reached\nProfile: claude-main\nResets: 9pm (UTC)"
-                               "\nNext profile: codex-main\nProfile ID: codex-main")
-        self.assertEqual(buttons[0][0], "Continue with codex-main")
-        self.assertEqual(buttons[1], ("Wait", "chat:wait"))
-        chat = self.state["1"]
-        self.assertEqual(chat["stalled"]["text"], "now summarize our chat")
-        self.assertEqual(len(chat["history"]), 4, "the unanswered message isn't history yet")
-
-        # The button tap comes back from the Lambda as a command message.
-        self.tap_offer()
+        self.assertIsNone(self.tg.sent[-2]["buttons"], "no Continue / Wait buttons")
+        self.assertFalse([t for t in self.tg.texts() if t.startswith("⏳")], "no usage-limit card")
+        switched, answer = self.tg.texts()[-2], self.tg.texts()[-1]
+        self.assertEqual(switched, "🔀 Switched profile\nProfile: codex-main\n"
+                                   "Reason: claude-main hit its usage limit (resets 9pm (UTC))\n"
+                                   "/new claude-main switches back.")
+        self.assertNotIn("Earlier context stays", switched)
+        self.assertTrue(answer.startswith("[codex-main] "), answer)
         agent, session, prompt = self.calls[-1]
         self.assertEqual((agent, session), ("codex", None), "fallback starts a new conversation")
-        self.assertIn("[Context handoff]", prompt)
-        self.assertIn("=== Earlier conversation", prompt)
-        self.assertLess(prompt.index("what is 2+2"), prompt.index("claude says: and 3+3"))
-        self.assertTrue(prompt.rstrip().endswith("now summarize our chat"))
-        switched, answer = self.tg.texts()[-2], self.tg.texts()[-1]
-        self.assertTrue(switched.startswith("🔀 Switched profile\nProfile: codex-main\nReason: "), switched)
-        self.assertIn("claude-main hit its usage limit (resets 9pm (UTC))", switched)
-        self.assertIn("/new claude-main switches back", switched)
-        self.assertTrue(answer.startswith("[codex-main] "), answer)
+        self.assertTrue(prompt.startswith("[Record of this conversation before the switch from claude-main"))
+        self.assertNotIn("[Context handoff]", prompt)
+        for line in ("> what is 2+2", "> and 3+3", "> claude says: and 3+3"):
+            self.assertEqual(prompt.count(line + "\n"), 1, line)
+        self.assertNotIn("> now summarize our chat", prompt, "the stalled try isn't a turn")
+        self.assertTrue(prompt.endswith("\n\nnow summarize our chat"), prompt)
 
         chat = self.state["1"]
         self.assertEqual((chat["profile_id"], chat["session"]), ("codex-main", "codex-s"))
         self.assertNotIn("stalled", chat)
-        self.assertEqual(chat["history"][-2], {"role": "user", "text": "now summarize our chat"})
+        self.assertEqual(chat["handoff"]["from"], [old])
+        self.assertNotIn("pending", chat["handoff"], "the answered turn carried it")
+        self.assertEqual(chat["history"][0], {"role": "user", "text": "now summarize our chat"})
 
-        # Follow-ups continue with codex; /new claude-main switches back.
+        # Follow-ups continue with codex, without the history again; /new claude-main switches back.
         self.say("thanks")
         self.assertEqual(self.calls[-1], ("codex", "codex-s", "thanks"))
         self.say("/new claude-main")
         self.assertEqual(self.state["1"]["profile_id"], "claude-main")
         self.assertEqual(json.loads(tb.STATE_FILE.read_text())["1"]["profile_id"], "claude-main")
 
+    def test_cross_account_switch_carries_the_pointer_and_the_summary(self):
+        """claude-alt -> claude-main: another login still gets the history and previous_summary."""
+        self.transcripts()
+        self.set_chain(["claude-alt", "claude-main"])
+        tb.new_conversation(self.state, "1", "claude-alt")
+        self.say("work question")
+        self.state["1"]["previous_summary"] = "work summary"
+        old = self.state["1"]["conv_id"]
+        accounts = []
+        real = self.fake_agent
+
+        def fake(agent, session, text, *a, account=None, **k):
+            accounts.append(account)
+            if account == "alt" and text.endswith("follow-up"):
+                return session, "limit", {"resets": "9pm (UTC)", "safe_retry": "quota"}
+            return real(agent, session, text, *a, account=account, **k)
+
+        with mock.patch.object(tb, "run_agent", side_effect=fake):
+            self.say("follow-up")
+        self.assertEqual(accounts, ["alt", "main"])
+        prompt = self.calls[-1][2]
+        self.assertIn("> work question\n", prompt)
+        self.assertIn("> work summary\n", prompt)
+        self.assertTrue(prompt.endswith("\n\nfollow-up"), prompt)
+        chat = self.state["1"]
+        self.assertEqual((chat["profile_id"], chat["handoff"]["from"]), ("claude-main", [old]))
+        self.assertNotIn("previous_summary", chat, "moved to the new conversation and used there")
+        self.assertIn("/new claude-alt switches back", self.tg.texts()[-2])
+
+    def test_fallback_chains_a_pending_switch_model_pointer(self):
+        """The live repro: cmain turns -> Switch model ▸ dflash -> a dflash turn -> Switch model ▸ calt -> calt's first turn hits
+        its usage limit (its pointer still pending) -> the fallback on another account quotes the cmain and dflash turns,
+        each once."""
+        self.transcripts()
+        self.set_chain(["claude-alt", "claude-main"])
+        tb.chat_agents = lambda: ["claude", "codex", "deepseek"]
+        self.say("cmain one")
+        self.say("cmain two")
+        cmain = self.state["1"]["conv_id"]
+        self.switch_model("deepseek-pro")
+        self.say("dflash one")
+        dflash = self.state["1"]["conv_id"]
+        self.assertEqual(len(self.handoff_prompts()), 1, "dflash's turn carried the cmain turns")
+        self.switch_model("claude-alt")
+        calt = self.state["1"]["conv_id"]
+        self.assertTrue(chat_handoff.pending(self.state["1"]))
+        real = self.fake_agent
+
+        def fake(agent, session, text, *a, account=None, **k):
+            if account == "alt":
+                self.calls.append((agent, session, text))
+                return session or "calt-s", "limit", {"resets": "9pm (UTC)", "safe_retry": "quota"}
+            return real(agent, session, text, *a, account=account, **k)
+
+        with mock.patch.object(tb, "run_agent", side_effect=fake):
+            self.say("calt one")
+        prompt = self.calls[-1][2]
+        self.assertEqual(self.calls[-1][:2], ("claude", None))
+        self.assertNotIn("No earlier messages", prompt)
+        for owner in ("cmain one", "cmain two", "dflash one"):
+            self.assertEqual(prompt.count(f"> --- Owner:\n> {owner}\n"), 1, owner)
+        self.assertEqual(prompt.count("> --- Reply (claude-main):\n"), 2)
+        self.assertEqual(prompt.count("> --- Reply (deepseek-pro):\n"), 1)
+        self.assertNotIn("> calt one", prompt, "calt's failed turn isn't a turn")
+        self.assertTrue(prompt.endswith("\n\nccw one"), prompt)
+        chat = self.state["1"]
+        self.assertEqual(chat["profile_id"], "claude-main")
+        self.assertEqual(chat["handoff"]["from"], [cmain, dflash, calt])
+        self.assertNotIn("pending", chat["handoff"])
+
+    def test_walk_a_b_c_chains_from(self):
+        """A safe refusal on the fallback walks on: A -> B -> C, and C's pointer covers A and B."""
+        self.transcripts()
+        self.set_chain(["claude-main", "codex-main", "claude-alt"])
+        self.say("on a")
+        a = self.state["1"]["conv_id"]
+        seen = []
+        real = self.fake_agent
+
+        def fake(agent, session, text, *args, account=None, **k):  # every main login is at its limit
+            seen.append(self.state["1"]["conv_id"])
+            if account == "main":
+                self.calls.append((agent, session, text))
+                return session, "limit", {"resets": "9pm (UTC)", "safe_retry": "quota"}
+            return real(agent, session, text, *args, account=account, **k)
+
+        with mock.patch.object(tb, "run_agent", side_effect=fake):
+            self.say("question")
+        b = seen[1]
+        chat = self.state["1"]
+        self.assertEqual(chat["profile_id"], "claude-alt")
+        self.assertEqual(chat["handoff"]["from"], [a, b])
+        self.assertNotIn(b, chat.get("convs", {}), "B never answered: nothing to park")
+        switched = [t for t in self.tg.texts() if t.startswith("🔀 Switched profile")]
+        self.assertEqual(len(switched), 2)
+        self.assertIn("Reason: codex-main hit its usage limit", switched[1])
+        self.assertIn("/new claude-main switches back", switched[1])
+        prompt = self.calls[-1][2]
+        self.assertEqual(prompt.count("> on a\n"), 1)
+        self.assertTrue(prompt.endswith("\n\nquestion"), prompt)
+
     def test_only_agent_replies_are_sent_as_markdown(self):
         self.say("hi")                                   # agent reply
         self.limited.add("claude")
-        self.say("more")                                 # limit notice + buttons (system)
-        self.tap_offer()  # "Switched to" (system), codex reply
-        self.assertEqual([s["markdown"] for s in self.tg.sent], [True, False, False, True])
+        self.say("more")                                 # "Switched profile" (system), codex reply
+        self.assertEqual([s["markdown"] for s in self.tg.sent], [True, False, True])
         self.assertTrue(self.tg.texts()[-1].startswith("[codex-main] "))
         self.fire("codex-main")
         self.assertEqual(self.tg.sent[-1]["markdown"], True, "scheduled-task result")
 
     def test_successful_turn_clears_stalled(self):
-        self.limited.add("claude")
+        self.limited.update({"claude", "codex"})
         self.say("first try")
         self.assertEqual(self.state["1"]["stalled"]["text"], "first try")
-        self.limited.discard("claude")
+        self.limited.clear()
         self.say("second try")
         self.assertNotIn("stalled", self.state["1"])
         self.assertNotIn("stalled", json.loads(tb.STATE_FILE.read_text())["1"])
 
     def test_new_drops_stalled(self):
-        self.limited.add("claude")
+        self.limited.update({"claude", "codex"})
         self.say("hi")
         self.assertIn("stalled", self.state["1"])
-        callback = self.tg.sent[-1]["buttons"][0][1]
+        self.assertIsNone(self.tg.last()[1], "no buttons")
         self.say("/new")
         self.assertNotIn("stalled", self.state["1"])
-        n = len(self.calls)
-        self.tap_offer(callback)
-        self.assertEqual(len(self.calls), n)
-        self.assertIn("out of date", self.tg.texts()[-1])
-        self.assertEqual(self.state["1"]["profile_id"], "claude-main")
-
-    def test_stale_continue_after_wait_changes_nothing(self):
-        self.say("hello")
-        self.limited.add("claude")
-        self.say("old question")
-        label, callback = self.tg.sent[-1]["buttons"][0]
-        self.assertEqual(label, "Continue with codex-main")
-        # The user taps Wait (nothing reaches the bridge), the limit resets, chatting goes on.
-        self.limited.discard("claude")
-        self.say("old question again")
-        before = json.loads(json.dumps(self.state))
-        n = len(self.calls)
-
-        self.tap_offer(callback)  # the old Continue button
-        self.assertEqual(len(self.calls), n, "no agent turn for a stale button")
-        self.assertEqual(self.state, before, "chat state untouched")
-        text = self.tg.texts()[-1]
-        self.assertIn("out of date", text)
-        chat = self.state["1"]
-        self.assertEqual((chat["profile_id"], chat["session"]), ("claude-main", "claude-s"))
+        self.assertEqual(self.state["1"]["profile_id"], "codex-main", "the last profile tried")
 
     def test_no_fallback_logged_in(self):
         tb.logged_in = lambda agent, account="main": False
@@ -699,13 +800,7 @@ class BridgeFallbackTest(unittest.TestCase):
         tb.new_conversation(self.state, "1", "claude-main", sent=500)
         self.limited.add("claude")
         self.say("hi")
-        self.tap_offer()
         self.assertEqual((self.state["1"]["profile_id"], self.state["1"]["new_at"]), ("codex-main", 500))
-
-    def test_fallback_command_from_unknown_user_is_ignored(self):
-        tb.handle(notice_sender(self.tg), {USER}, self.state,
-                  {"chat_id": 1, "user_id": "999", "text": "", "command": "fallback", "agent": "codex"})
-        self.assertEqual((self.tg.sent, self.calls), ([], []))
 
     def set_chain(self, chain, mode=None, profiles=None):
         tb.job_routes.load.return_value = {"chain": chain, "rules": {"chat": {"mode": mode}} if mode else {}}
@@ -713,6 +808,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.enterContext(mock.patch.object(tb.accounts, "logged_in", return_value=True))
 
     def test_chat_down_retries_verified_preflight_and_runs_same_account(self):
+        self.transcripts()
         self.set_chain(["claude-alt", "claude-main", "codex-main"])
         self.say("private history")
         with mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, *a, **k: agent != "claude"), \
@@ -848,9 +944,12 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual((chat["profile_id"], chat["session"]), ("claude-main", "parked-session"))
         self.assertIn("did not confirm a safe retry", self.tg.last()[0])
 
-    def test_chat_top_skips_original_and_keeps_login_history_private(self):
+    def test_chat_top_skips_original_and_carries_history_and_summary_to_every_login(self):
+        """Mode top: the original refuses, then codex-alt, then codex-main answers. Each new conversation gets
+        the history (transcript store) and previous_summary, whatever its login; the original try's per-turn context
+        (the reply quote, the owner's reactions) isn't carried, as after Switch model ▸."""
+        self.transcripts()
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
-        self.tg = FakeTelegram(ids=True)
         self.replies["personal history"] = "Earlier assistant excerpt"
         self.say("personal history")
         chat = self.state["1"]
@@ -869,11 +968,15 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertIn("Quoted personal reply", original)
         for handoff in run.call_args_list[1:]:
             prompt = handoff.args[2]
-            self.assertIn("answer this", prompt)
-            for private in ("personal history", "personal summary", "Earlier assistant excerpt",
-                            "Quoted personal reply"):
-                self.assertNotIn(private, prompt)
-        self.assertEqual(self.state["1"]["history"][-2]["text"], "answer this")
+            self.assertTrue(prompt.endswith("\n\nanswer this"), prompt)
+            self.assertEqual(prompt.count("> personal history\n"), 1)
+            self.assertEqual(prompt.count("> Earlier assistant excerpt\n"), 1)
+            self.assertEqual(prompt.count("> personal summary\n"), 1)
+            for context in ("reacted 👍", "Quoted personal reply"):
+                self.assertNotIn(context, prompt)
+        chat = self.state["1"]
+        self.assertTrue(chat["history"][0]["text"].endswith("answer this"))
+        self.assertNotIn("previous_summary", chat)
         switched = self.tg.texts()[-2]
         self.assertTrue(switched.startswith("🔀 Switched profile\nProfile: codex-main\nReason: "))
         self.assertIn("/new claude-main switches back", switched)
@@ -926,7 +1029,7 @@ class BridgeFallbackTest(unittest.TestCase):
             self.say("answer this", reply_to={"message_id": 42, "from": "bot", "text": "Previous reply"})
         self.assertEqual(self.calls[-1][:2], ("codex", "open-session"))
 
-    def test_chat_quota_offer_checks_message_and_launches_the_selected_profile(self):
+    def test_chat_quota_advances_to_the_named_profile_by_itself(self):
         from ra_common import agent_profiles, destinations
 
         original = agent_profiles.new_profile(
@@ -936,22 +1039,16 @@ class BridgeFallbackTest(unittest.TestCase):
         self.set_chain([original.id, fallback.id], profiles={original.id: original, fallback.id: fallback})
         self.state["1"] = dict(tb.new_chat("claude"), profile_id=original.id, session="old-session")
         failure = ("old-session", "usage limit", {"resets": None, "safe_retry": "quota"})
-        with mock.patch.object(tb, "run_agent", side_effect=[failure, failure, ("new-session", "done", None)]) as run:
+        with mock.patch.object(tb, "run_agent", side_effect=[failure, ("new-session", "done", None)]) as run:
             self.say("first message")
-            old_offer = self.tg.last()[1][0][1].split(":")[-1]
-            self.say("second message")
-            text, buttons = self.tg.last()
-            label, callback = buttons[0]
-            self.assertEqual(label, "Continue with Alternate")
-            self.assertIn("Next profile: Alternate", text)
-            offer = callback.split(":")[-1]
-            self.say("", command="fallback", agent=fallback.id, route_offer=old_offer)
-            self.assertEqual(run.call_count, 2)
-            self.say("", command="fallback", agent=fallback.id, route_offer=offer)
-        self.assertIn("second message", run.call_args.args[2])
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(run.call_args.args[2].endswith("first message"))
         self.assertEqual(run.call_args.kwargs["execution_defaults"], {"turn_timeout_seconds": 90})
         self.assertEqual(self.state["1"]["profile_id"], fallback.id)
-        self.assertIn(f"/new {original.name} switches back", self.tg.texts()[-2])
+        switched = self.tg.texts()[-2]
+        self.assertIn("Profile: Alternate\nReason: Main hit its usage limit", switched)
+        self.assertIn(f"/new {original.name} switches back", switched)
+        self.assertTrue(all(not s["buttons"] for s in self.tg.sent[:-1]), "no button before the answer")
 
     def test_chat_stops_at_none_or_exhaustion_and_after_unsafe_errors(self):
         for mode, safe, note in (
@@ -1057,13 +1154,13 @@ class BridgeFallbackTest(unittest.TestCase):
 
 
 class LambdaCallbackTest(unittest.TestCase):
-    """The wake-bot Lambda routes "chat:" button taps to the chat queue."""
+    """The wake-bot Lambda's "chat:" taps: the old usage-limit card's buttons are out of date."""
 
     @classmethod
     def setUpClass(cls):
         os.environ.update(INSTANCE_ID="i-1", SECRETS_PREFIX="/ra/secrets", ALLOWED_USER_IDS=USER,
                           CHAT_QUEUE_URL="https://sqs/q")
-        sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
+        support.add_wake_bot_src()
         import bridge_taps
         import handler
         import telegram_bot
@@ -1095,101 +1192,33 @@ class LambdaCallbackTest(unittest.TestCase):
             "message": {"message_id": 7, "chat": {"id": 1}, "text": text,
                         "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data}]]}}})
 
-    def test_continue_queues_a_fallback_command(self):
-        r = self.tap("chat:fallback:codex")
-        delivery, = self.queued
-        self.assertEqual(delivery["trace_id"], self.h.activity.RECORDED[-1]["details"]["trace_id"])
-        self.assertEqual({k: v for k, v in delivery.items() if k != "trace_id"},
-                         {"chat_id": 1, "user_id": USER, "text": "", "command": "fallback",
-                          "agent": "codex", "message_id": 7, "date": None})
-        body = json.loads(r["body"])
-        self.assertEqual(body["method"], "editMessageText")
-        self.assertIn("Continuing with codex", body["text"])
-        self.assertEqual(self.api[0][0], "answerCallbackQuery")
-
-    def test_continue_preserves_the_routed_offer(self):
-        self.tap("chat:fallback:codex-alt:deadbeef", label="Continue with codex-alt")
-        delivery, = self.queued
-        self.assertEqual((delivery["command"], delivery["agent"], delivery["route_offer"]),
-                         ("fallback", "codex-alt", "deadbeef"))
-
-    def test_named_offer_checks_the_visible_label_and_stable_id(self):
-        data = "chat:fallback:codex-alt:deadbeef"
-        text = "⏳ Usage limit reached\nProfile: pro\nNext profile: Review\nProfile ID: codex-alt"
-        self.tap(data, label="Continue with Other", text=text)
-        self.assertFalse(self.queued)
-        response = self.tap(data, label="Continue with Review", text=text)
-        [delivery] = self.queued
-        self.assertEqual(delivery["agent"], "codex-alt")
-        self.assertEqual(delivery["route_offer"], "deadbeef")
-        self.assertIn("Continuing with Review", json.loads(response["body"])["text"])
-
-    def test_wait_and_bad_input(self):
-        self.tap("chat:wait")
-        self.assertEqual(self.queued, [])
-        self.assertEqual("⏳ Waiting: send your message again after the reset", self.api[-1][1]["text"])
+    def test_old_continue_and_wait_buttons_are_out_of_date(self):
+        """The usage-limit card no longer has buttons (the chat switches by itself): a card sent before the deploy
+        queues nothing, from the owner or anyone else."""
+        for data in ("chat:fallback:codex", "chat:fallback:codex-alt:deadbeef", "chat:wait"):
+            with self.subTest(data=data):
+                self.tap(data)
+                self.assertEqual(self.api[-1][1]["text"], self.bt.BUTTON_OUT_OF_DATE)
         for data, user in (("chat:fallback:codex", "999"), ("chat:fallback:../x", USER), ("chat:rm", USER)):
             self.tap(data, user)
             self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.assertEqual(self.queued, [])
 
-    def test_look_alike_buttons_do_nothing(self):
-        """The agent has the bot token: a "Wait" label on a fallback button, or a fallback button under its
-        own message, queues nothing."""
-        self.tap("chat:fallback:codex", label="Wait")
-        self.tap("chat:fallback:codex", label="Continue with codexx")
-        self.chat_tap({"id": "cb1", "data": "chat:fallback:codex", "from": {"id": int(USER)},
-                                     "message": {"message_id": 7, "chat": {"id": 1}, "text": "Lunch at noon?",
-                                                 "reply_markup": {"inline_keyboard": [[
-                                                     {"text": "Continue with codex",
-                                                      "callback_data": "chat:fallback:codex"}]]}}})
-        self.assertEqual(self.queued, [])
-        self.assertTrue(all(p["text"] == self.bt.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
-        self.tap("chat:fallback:codex", label="Continue with codex (main)")
-        self.assertEqual(len(self.queued), 1)
-
-    def test_usage_limit_card_with_an_unreadable_history_warning(self):
-        """A Switch model ▸ history that couldn't be read ends the usage-limit card with its warning (offer_fallback's
-        last), so the card's title stays its first line: the card the host renders, tapped through the webhook, queues
-        its offer on Continue with and is answered on Wait. The same warning above the title isn't the card."""
+    def test_usage_limit_notice_with_an_unreadable_history_warning(self):
+        """A Switch model ▸ history that couldn't be read ends the usage-limit notice with its warning, so its title
+        stays its first line; the notice has no buttons."""
         from chat import chat_handoff
-        h, bt = self.h, self.bt
-        h.secret = lambda name: "s3cret"
         warning = chat_handoff.UNREADABLE.format(label="Claude (alt)")
         tg = FakeTelegram()
-        tb.offer_fallback(notice_sender(tg), {"chat_id": 1, "message_id": 3}, "pro", {"resets": "9pm"},
-                          routed={"label": "Review", "target": "codex-alt", "offer": "deadbeef"}, last=warning)
+        tb.limit_notice(notice_sender(tg), {"chat_id": 1, "message_id": 3}, "pro", {"resets": "9pm"},
+                        note="Global chain exhausted.", last=warning)
         sent = tg.sent[-1]
-        self.assertTrue(sent["text"].startswith("⏳ Usage limit reached\n"), sent["text"])
-        self.assertTrue(sent["text"].endswith("\nProfile ID: codex-alt\n\n" + warning), sent["text"])
-        tb.offer_fallback(notice_sender(tg), {"chat_id": 1, "message_id": 3}, "pro", {"resets": "9pm"},
-                          last=warning)
-        self.assertTrue(tg.sent[-1]["text"].startswith("⏳ Usage limit reached\n"), tg.sent[-1]["text"])
-        self.assertTrue(tg.sent[-1]["text"].endswith("\n\n" + warning), tg.sent[-1]["text"])
-
-        def webhook(label, data, text=sent["text"]):
-            rows = [[{"text": t, "callback_data": d} for t, d in sent["buttons"]]]
-            cq = {"id": "cb1", "data": data, "from": {"id": int(USER)},
-                  "message": {"message_id": 7, "chat": {"id": 1}, "text": text,
-                              "reply_markup": {"inline_keyboard": rows}}}
-            self.tb.handle_telegram({"body": json.dumps({"callback_query": cq})},
-                                    {"x-telegram-bot-api-secret-token": "s3cret"})
-
-        (cont, cont_data), (wait, wait_data) = sent["buttons"]
-        self.assertEqual((cont, cont_data, wait, wait_data),
-                         ("Continue with Review", "chat:fallback:codex-alt:deadbeef", "Wait", "chat:wait"))
-        webhook(cont, cont_data)
-        [delivery] = self.queued
-        self.assertEqual((delivery["command"], delivery["agent"], delivery["route_offer"]),
-                         ("fallback", "codex-alt", "deadbeef"))
-        webhook(wait, wait_data)
-        self.assertEqual(self.api[-1][1]["text"], "⏳ Waiting: send your message again after the reset")
-        self.queued.clear()
-        above = warning + "\n\n" + sent["text"].removesuffix("\n\n" + warning)
-        for label, data in sent["buttons"]:
-            webhook(label, data, above)
-            self.assertEqual(self.api[-1][1]["text"], bt.NOT_OWN_CARD)
-        self.assertEqual(self.queued, [])
+        self.assertEqual(sent["text"], "⏳ Usage limit reached\nProfile: pro\nResets: 9pm\nGlobal chain exhausted."
+                                       "\n\n" + warning)
+        self.assertIsNone(sent["buttons"])
+        tb.limit_notice(notice_sender(tg), {"chat_id": 1, "message_id": 3}, "pro",
+                        {"unavailable": "at capacity", "resets": "9pm"})
+        self.assertEqual(tg.sent[-1]["text"], "⚠️ Profile unavailable\nProfile: pro\nReason: at capacity")
 
     def test_webhook_routes_chat_prefix_but_not_task_buttons(self):
         h = self.h
@@ -1199,9 +1228,9 @@ class LambdaCallbackTest(unittest.TestCase):
         saved = bt.handle_chat_callback
         self.addCleanup(setattr, bt, "handle_chat_callback", saved)
         bt.handle_chat_callback = lambda tap: called.append(tap.data) or h.http(200, "ok")
-        event = {"body": json.dumps({"callback_query": {"id": "c", "data": "chat:wait"}})}
+        event = {"body": json.dumps({"callback_query": {"id": "c", "data": "chat:new"}})}
         self.tb.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
-        self.assertEqual(called, ["chat:wait"])
+        self.assertEqual(called, ["chat:new"])
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")

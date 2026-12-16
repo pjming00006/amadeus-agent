@@ -185,8 +185,8 @@ def with_noted(note, text):
 
 
 def with_noted_last(note, text):
-    """A card with the unreadable-history notice as its last line: its title stays the first line, which the wake
-    bot checks before it accepts the card's buttons (bridge_taps.chat_button_ok: the usage-limit card)."""
+    """A notice with the unreadable-history notice as its last line, so its title stays the first line (the
+    usage-limit notice: lib/chat/turn_core.limit_notice)."""
     return f"{text}\n\n{note}" if note else text
 
 

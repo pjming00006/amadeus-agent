@@ -27,9 +27,11 @@ active), so `agentctl idle-check` can stop the host after task_idle_stop_minutes
 Keep-awake hold: while turns are queued or running the bridge keeps one hold (Workers.awake_tick,
 lib/awake_holds.py), which `agentctl idle-check` counts as activity.
 
-Chat fallback starts a new conversation on another profile after a verified rejection. A quota
-refusal offers a Continue button bound to the stalled turn and the target ID. Context is carried
-only between matching logins. The switch notice names the profile to return to with /new.
+Chat fallback: a replay-safe refusal (quota included) or a preflight skip switches the chat at once to the next
+eligible profile of the message's plan (lib/chat/chat_turn.py continue_route), on any login: a new conversation
+with a handoff pointer to the stalled one, whose history goes with the stalled message through the transcript store
+(lib/chat/chat_handoff.py), as after Switch model ▸. The switch notice names the profile to return to with /new. At
+the end of the walk one notice (limit_notice), no buttons; the message stays stalled.
 
 Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) and new repos the owner
 approved (ra-repo) go to lib/chat/email_relay.py.
@@ -91,9 +93,9 @@ from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_re
 from chat.chat_reply import profile_error, start_failure, unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_turn import (attempt_of, continue_route, guard_replay, keep_for_stay, load_route_state, plan_route, ran,
-                            provider_result, run_with_typing, switch_agent as switch_chat_agent)
+                            provider_result, run_with_typing)
 from chat.chat_turn import dispatch as dispatch_chat
-from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
+from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import chat_handoff
 from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
@@ -105,7 +107,7 @@ from chat import chat_files, chat_quotes
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import owner_notice, task_execution, transcript_record, unattended_turn
-from chat.notice_format import BUTTON, continue_button, notice
+from chat.notice_format import notice
 from chat import bridge_buttons
 from chat.bridge_controls import COMMANDS, command_name  # noqa: F401
 from chat.chat_quotes import send_turn_reply
@@ -126,7 +128,7 @@ def default_agent():
 
 
 def fallback_agents():
-    """agent_settings.chat_fallback: providers to offer when an agent hits its usage limit."""
+    """agent_settings.chat_fallback: providers the chat falls back to when an agent hits its usage limit."""
     return host_config.chat_fallback()
 
 
@@ -264,7 +266,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                model=None, execution=None, ordered=False, replay_check=None, sandbox=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
-    check_abort = turn and (unattended or turn.change is not None)
+    check_abort = turn and unattended
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
@@ -319,8 +321,7 @@ def new_chat(agent=None, account=accounts.DEFAULT):
 
 @host_config.turn_settings()
 def handle(channel, allowed, state, msg, turn=None):
-    """Runs one message on the worker thread: a chat turn, a "Continue with <agent>" tap
-    (command "fallback") or a scheduled task. Slash commands never get here: the main
+    """Runs one message on the worker thread: a chat turn or a scheduled task. Slash commands never get here: the main
     loop answers them (Bridge.command). channel: turn_channel.TurnChannel, the platform the turn talks to.
     turn: see Turn (left out in some tests)."""
     chat_id, text = msg["chat_id"], (msg.get("text") or "").strip()
@@ -342,8 +343,6 @@ def handle(channel, allowed, state, msg, turn=None):
         return job_failures.run(sys.modules[__name__], channel, agents, msg, state, turn.lock, allowed=allowed)
     if msg.get("mail"):
         return mail_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
-    if msg.get("command") == "fallback":
-        return switch_agent(channel, state, key, msg, agents, turn)
     inbound = None
     if text and not (msg.get("command") or msg.get("here") or text.startswith("/")
                      or msg.get("file") or msg.get("files") or msg.get("media_group_id")):
@@ -544,7 +543,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
 
     def update(chat):
         nonlocal conv
-        if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
+        if limit is not None:  # keep the unanswered message (and its file) for the fallback's next hop
             chat["stalled"] = {"text": prompt, "resets": limit.get("resets"), "images": images,
                                "need": need, "brief": brief, "trace_id": trace["trace_id"]}
             if saved_files or route is not None:
@@ -559,7 +558,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 chat["stalled"]["attachment_count"] = attachments
                 chat["stalled"]["caption"] = user_text
         else:
-            chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
+            chat.pop("stalled", None)  # answered
             if trace.get("outcome") != "error":
                 chat.pop("previous_summary", None)
                 if carried and chat_handoff.pending(chat):
@@ -575,7 +574,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     try:
         if limit is not None:
             if route is None:
-                offer_fallback(channel, msg, label, limit, note=fallback_note, last=history_note)
+                limit_notice(channel, msg, label, limit, note=fallback_note, last=history_note)
         else:
             display = reply if failed or profile_id == chat_selection.legacy_id(default_agent()) else labeled(label, reply)
             display = chat_handoff.with_noted(history_note, display)
@@ -622,32 +621,20 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
                                      marked if platform else update, save_state)
 
 
-def offer_fallback(channel, msg, profile, limit, *, routed=None, note=None, last=None):
-    """Offer a retry bound to this stalled turn and its target profile ID. last: a line the notice ends with (a
-    Switch model ▸ history that couldn't be read: chat_handoff.at_turn), after its fields: the title stays first."""
+def limit_notice(channel, msg, profile, limit, *, note=None, last=None):
+    """The one notice for a stalled turn the fallback can't move on (chain exhausted, fallback off, rules or profiles
+    unreadable, a refusal that isn't replay-safe): no buttons. note: why it stopped. last: a line the notice ends with
+    (a carried history that couldn't be read: chat_handoff.at_turn), after its fields: the title stays first."""
     if limit.get("unavailable"):
         head = notice("⚠️ Profile unavailable", ("Profile", profile), ("Reason", limit["unavailable"]))
     else:
         head = notice("⏳ Usage limit reached", ("Profile", profile), ("Resets", limit.get("resets")))
-    if routed and routed.get("target"):
-        id_ = routed["target"]
-        channel.send_text(owner_notice.Origin(msg["chat_id"]),
-                          chat_handoff.with_noted_last(last, notice(head, ("Next profile", routed["label"]),
-                                                                ("Profile ID", id_))),
-                          reply_to=msg.get("message_id"),
-                          buttons=[(continue_button(routed["label"]), f"chat:fallback:{id_}:{routed['offer']}"),
-                                   (BUTTON["wait"], "chat:wait")])
-        return
     channel.send_text(owner_notice.Origin(msg["chat_id"]), chat_handoff.with_noted_last(last, notice(head, note)),
                       reply_to=msg.get("message_id"))
 
 
-def switch_agent(channel, *args, **kwargs):
-    return switch_chat_agent(sys.modules[__name__], channel, *args, **kwargs)
-
-
 def older_than_new(state, key, turn):
-    """True for a chat message or "Continue with" tap sent before the chat's latest /new
+    """True for a chat message sent before the chat's latest /new
     (SQS can deliver it after the /new): it belongs to the thrown-away conversation."""
     new_at = (state.get(key) or {}).get("new_at") or 0
     if turn.sent and turn.sent < new_at:

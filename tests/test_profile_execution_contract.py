@@ -235,6 +235,7 @@ class ProfileDispatchTest(unittest.TestCase):
 
         support.stub_boto3()
         from chat import turn_core as bridge
+        from chat import chat_turn
         from ra_common import destinations
         from tracing import tracing
 
@@ -245,7 +246,7 @@ class ProfileDispatchTest(unittest.TestCase):
         bridge.conversations.start_new(state["42"], profile.id,
                                        history=[{"role": "user", "text": "past work context"}])
         state["42"]["stalled"] = {"text": "question", "message": "question", "trace_id": trace_id,
-                                  "route": {"offer": "deadbeef", "target": "deepseek-pro", "remaining": [],
+                                  "route": {"target": "deepseek-pro", "remaining": [],
                                             "mode": "top", "reason": "quota"}}
         tg = support.FakeTelegram()
 
@@ -267,8 +268,8 @@ class ProfileDispatchTest(unittest.TestCase):
                 mock.patch.object(bridge, "instructions", return_value=""), \
                 mock.patch.object(bridge.turn_record, "kill_strays"), \
                 mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
-            bridge.switch_agent(notice_sender(tg), state, "42", {"chat_id": 42, "user_id": 42, "agent": "deepseek-pro",
-                                               "route_offer": "deadbeef"}, ["deepseek"])
+            chat_turn.switch_agent(bridge, notice_sender(tg), state, "42", {"chat_id": 42, "user_id": 42}, ["deepseek"],
+                                   bridge.Turn("42"), "deepseek-pro", "Work Research hit its usage limit", trace_id)
 
         self.assertIn("/new Work Research switches back.", tg.texts()[0])
         self.assertNotIn("main", tg.texts()[0])

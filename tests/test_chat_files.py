@@ -312,8 +312,6 @@ class BridgeFileTest(unittest.TestCase):
         self.say("what is it?", file={"kind": "photo", "file_id": "p"})
         image = self.calls[0][2]
         self.assertEqual(len(image), 1)
-        _, _, target, offer = self.tg.last()[1][0][1].split(":")
-        self.say("", command="fallback", agent=target, route_offer=offer)
         agent_name, text, images = self.calls[-1]
         self.assertEqual((agent_name, images), ("codex", image), "the fallback gets the photo attached")
         self.assertIn(image[0], text)
