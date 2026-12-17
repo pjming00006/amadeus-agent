@@ -165,25 +165,25 @@ class InstallTest(TempRoot):
         self.assertFalse((self.home / ".alpha/skills/notes").exists())
 
 
-class WorkAccountTest(TempRoot):
-    def test_linked_work_dir_is_covered_by_personal(self):
+class AltAccountTest(TempRoot):
+    def test_linked_alt_dir_is_covered_by_main(self):
         (self.home / ".alpha/skills").mkdir(parents=True)
-        (self.home / ".alpha-work").mkdir()
-        (self.home / ".alpha-work/skills").symlink_to(self.home / ".alpha/skills")
+        (self.home / ".alpha-alt").mkdir()
+        (self.home / ".alpha-alt/skills").symlink_to(self.home / ".alpha/skills")
         self.assertEqual(skills.targets(["alpha"], home=self.home, root=self.root),
                          [self.home / ".alpha/skills"])
         self.install("alpha")
-        self.assertTrue((self.home / ".alpha-work/skills/demo/SKILL.md").is_file())
+        self.assertTrue((self.home / ".alpha-alt/skills/demo/SKILL.md").is_file())
 
-    def test_real_work_skills_dir_gets_its_own_copy(self):
-        (self.home / ".alpha-work/skills").mkdir(parents=True)
+    def test_real_alt_skills_dir_gets_its_own_copy(self):
+        (self.home / ".alpha-alt/skills").mkdir(parents=True)
         self.install("alpha")
-        self.assertTrue((self.home / ".alpha-work/skills/demo/SKILL.md").is_file())
-        self.assertFalse((self.home / ".alpha-work/skills").is_symlink())
+        self.assertTrue((self.home / ".alpha-alt/skills/demo/SKILL.md").is_file())
+        self.assertFalse((self.home / ".alpha-alt/skills").is_symlink())
 
-    def test_missing_work_dir_is_not_created(self):
+    def test_missing_alt_dir_is_not_created(self):
         self.install("alpha")
-        self.assertFalse((self.home / ".alpha-work").exists())
+        self.assertFalse((self.home / ".alpha-alt").exists())
 
 
 class StatusAndCliTest(TempRoot):
@@ -258,13 +258,13 @@ class StatusAndCliTest(TempRoot):
 
 
 class WiringTest(unittest.TestCase):
-    def test_agentctl_installs_skills_before_linking_work_accounts(self):
+    def test_agentctl_installs_skills_before_linking_alt_accounts(self):
         text = (ROOT / "host/bin/agentctl").read_text()
         body = re.search(r"^cmd_install\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
-        self.assertLess(body.index("ensure_skills"), body.index("refresh_work_accounts"))
+        self.assertLess(body.index("ensure_skills"), body.index("refresh_extra_accounts"))
         self.assertIn('python3 -I "$1/lib/skills.py" install', text)
 
-    def test_claude_and_codex_opt_in_and_share_skills_with_work(self):
+    def test_claude_and_codex_opt_in_and_share_skills_with_alt(self):
         for p in ("claude", "codex"):
             text = (ROOT / f"host/providers/{p}/provider.sh").read_text()
             self.assertEqual(skills.skills_subdir(p), "skills")

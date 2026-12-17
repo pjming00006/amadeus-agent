@@ -10,8 +10,8 @@ the dir. Symlinks are skipped, never followed (the job deletes nothing through t
 
 cli_cleanup_off(home) sets cleanupPeriodDays to 3650 in the account's settings.json, so Claude's own sweep never
 runs before the host's. Claude refuses 0 and has no off switch; 3650 days is effectively off. Every other key is
-kept (tool_hook.update_settings, as the tool trace hooks are added); a alt account's settings.json links the
-personal one, so both get it.
+kept (tool_hook.update_settings, as the tool trace hooks are added); another account's settings.json links the
+default one, so every account gets it.
 """
 
 import importlib.util

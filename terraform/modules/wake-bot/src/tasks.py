@@ -1071,7 +1071,7 @@ def as_dict(s, t, now=None, inspect_settings=False):
         prefs = task_settings.effective(s, t, state)
         routing = task_settings.routing(t, state)
     legacy = "profile_id" not in routing and any(key in routing for key in ("agent", "account", "account_source"))
-    profile = legacy_task_pin(routing) if legacy else routing.get("profile_id")
+    profile = legacy_task_pin(routing, task_settings.ACCOUNTS) if legacy else routing.get("profile_id")
     # Pending Confirm text must still match what was sent. Current lists resolve the ID on the host.
     name = task_profile_name(profile, t.get("profile_name")) if not inspect_settings else None
     return {
@@ -1106,7 +1106,7 @@ def legacy_confirm_label(task):
     account = task.get("account")
     if agent == "auto":
         agent = "default agent when it runs"
-    if not account or account == "main" or (
+    if not account or account == task_settings.ACCOUNTS[0] or (
         PROFILE_ID.fullmatch(agent) and task.get("account_source") != "explicit"
     ):
         return agent
@@ -1354,7 +1354,7 @@ def run_request(req):
             for schedule, task in list_all():
                 state, _ = task_settings.read(schedule, task) if is_agent_task(schedule, task) else ({}, None)
                 routing = task_settings.routing(task, state)
-                if id_ in (routing.get("profile_id"), legacy_task_pin(routing), (state.get("proposal") or {}).get("profile_id")):
+                if id_ in (routing.get("profile_id"), legacy_task_pin(routing, task_settings.ACCOUNTS), (state.get("proposal") or {}).get("profile_id")):
                     references.append(task["id"])
             return {"ok": True, "tasks": sorted(references)}
         if action == "chats":
@@ -1629,7 +1629,7 @@ def confirm_text(d, warning, legacy_label=None):
 
 def request_pin(req):
     """Keep a signed pin from an in-flight request during a bundle update."""
-    return req["profile_id"] if "profile_id" in req else legacy_task_pin(req)
+    return req["profile_id"] if "profile_id" in req else legacy_task_pin(req, task_settings.ACCOUNTS)
 
 
 def create_request(req):

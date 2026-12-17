@@ -155,14 +155,14 @@ class Retention(unittest.TestCase):
 
     def test_cleanup_period_set_idempotently_keeping_other_keys(self):
         c = self.claude_home()
-        work = self.home / ".claude-alt"
-        work.mkdir()
-        (work / "settings.json").symlink_to(c / "settings.json")
+        alt = self.home / ".claude-alt"
+        alt.mkdir()
+        (alt / "settings.json").symlink_to(c / "settings.json")
         self.assertEqual(self.run_job()[0], 0, self.stderr)
         settings = json.loads((c / "settings.json").read_text())
         self.assertEqual(settings, {"permissions": {"allow": ["Bash(ls)"]}, "hooks": {"Stop": []},
                                     "cleanupPeriodDays": 3650})
-        self.assertTrue((work / "settings.json").is_symlink(), "written through the alt account's link")
+        self.assertTrue((alt / "settings.json").is_symlink(), "written through the alt account's link")
         before = (c / "settings.json").stat().st_mtime_ns
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(raw_log_retention.cli_settings(self.home, HOST), 0)

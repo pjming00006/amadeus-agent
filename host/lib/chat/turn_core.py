@@ -132,8 +132,8 @@ def fallback_agents():
     return host_config.chat_fallback()
 
 
-def logged_in(agent, account=accounts.DEFAULT):
-    return accounts.logged_in(agent, account)
+def logged_in(agent, account=None):
+    return accounts.logged_in(agent, account or accounts.default())
 
 
 def chat_agents():
@@ -223,7 +223,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace. reply_texts: an
     owner chat turn, whose reply has every assistant message of the turn (RA_REPLY_TEXTS, chat_reply.Reply)."""
     caller, trace = trace, dict(trace or {}, provider=agent,
-                                account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
+                                account=job_routes.binding(agent, account or accounts.default(), RA_ROOT),
                                 message_chars=len(text or ""))
     trace.update(Turn.queue_of(turn or current_turn()))  # queue_ms, slot_wait_ms, concurrency (Bridge.next_message)
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
@@ -289,8 +289,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
             execution.clear()
         return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
     try:
-        legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
-        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
+        legacy_resume = not task_kind and accounts.saved_gateway_session(agent, account, session, RA_ROOT)
+        p = accounts.start_chat(agent, account or accounts.default(), session, extra, RA_ROOT,
                                 legacy_gateway_resume=legacy_resume, errors="replace")
     except (ValueError, OSError) as e:
         return start_failure(agent, e, unattended, ordered and not task_kind)
@@ -324,8 +324,8 @@ def answer_of(reply, decorate):
 UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 
 
-def new_chat(agent=None, account=accounts.DEFAULT):
-    return {"profile_id": chat_selection.legacy_id(agent or default_agent(), account), "session": None}
+def new_chat(agent=None, account=None):
+    return {"profile_id": chat_selection.legacy_id(agent or default_agent(), account or accounts.default()), "session": None}
 
 
 @host_config.turn_settings()
@@ -475,9 +475,9 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     if not unavailable:
         if not dest:
             unavailable = "The profile is unavailable."
-        elif accounts.saved_gateway_work(agent, account, session, RA_ROOT):
+        elif accounts.saved_gateway_session(agent, account, session, RA_ROOT):
             try:
-                chat_selection.check_work_dir(agent, account, RA_ROOT)
+                chat_selection.check_account_dir(agent, account, RA_ROOT)
                 options.pop("destination", None)
             except ValueError as e:
                 unavailable = str(e)

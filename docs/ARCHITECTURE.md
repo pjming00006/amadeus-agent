@@ -14,7 +14,7 @@ unrelated changes don't edit the same file.
   - [Shared MCP servers (extra tools for every agent)](architecture/mcp.md#shared-mcp-servers-extra-tools-for-every-agent)
   - [Browser home line (optional)](architecture/mcp.md#browser-home-line-optional)
   - [Skills](architecture/skills.md#skills)
-  - [Accounts (main / alt)](architecture/accounts.md#accounts-personal--work)
+  - [Login accounts](architecture/accounts.md#login-accounts)
   - [Background dev jobs](architecture/dev-jobs.md#background-dev-jobs)
     - [Read-only turns](architecture/dev-jobs.md#read-only-turns)
   - [Email (Gmail, send-only)](architecture/email.md#email-gmail-send-only)

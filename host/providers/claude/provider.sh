@@ -18,7 +18,7 @@
 # Accounts (lib/accounts.py): CLAUDE_CONFIG_DIR moves everything Claude Code keeps per user:
 # .credentials.json, settings.json, CLAUDE.md, projects/ (session transcripts), history, and
 # also the ~/.claude.json state file (onboarding, trust, oauthAccount), which then lives
-# inside the dir. That's why the main account runs with the variable unset.
+# inside the dir. That's why the default account runs with the variable unset.
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_ENV=CLAUDE_CONFIG_DIR
 # shellcheck disable=SC2034 # routing and accounts read this capability
@@ -73,8 +73,8 @@ claude_install_pinned() {
 # Tool trace events (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing"): tool_hook.py on PreToolUse/PostToolUse/
 # PostToolUseFailure plus PermissionRequest/PermissionDenied/Stop/SubagentStop/SessionEnd (denied and
 # unfinished calls), added to the account's settings.json with every
-# other key kept (idempotent). install runs on the main account; a alt account's settings.json
-# is a symlink to it (provider_account_setup), so both accounts and Remote Control get them.
+# other key kept (idempotent). install runs on the default account; another account's settings.json
+# is a symlink to it (provider_account_setup), so every account and Remote Control get them.
 # agent_settings.tool_trace = "off" takes them out again.
 claude_tool_hooks() {
   local dir action=install
@@ -84,7 +84,7 @@ claude_tool_hooks() {
 }
 
 provider_login() {
-  echo "== Step 1/2: sign in with your Claude subscription (account: ${RA_ACCOUNT:-main})."
+  echo "== Step 1/2: sign in with your Claude subscription (account: ${RA_ACCOUNT:-default})."
   echo "   Copy the URL into your laptop browser, then paste the code back here."
   echo "   Use a private browser window if your browser is signed in to another Claude account."
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
@@ -104,8 +104,8 @@ provider_login() {
 
 provider_status() {
   local dir; dir=$(account_dir) || return 1
-  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "claude (${RA_ACCOUNT:-main}): not logged in"; return 1; }
-  claude auth status --text 2>/dev/null || echo "claude (${RA_ACCOUNT:-main}): credentials present"
+  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "claude (${RA_ACCOUNT:-default}): not logged in"; return 1; }
+  claude auth status --text 2>/dev/null || echo "claude (${RA_ACCOUNT:-default}): credentials present"
 }
 
 provider_serve() {
@@ -127,7 +127,7 @@ provider_serve() {
 # images and PDFs (text files too) from a local path. usage: providers/claude/usage.py.
 provider_features() { echo "images documents usage"; }
 
-# A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
+# A new non-default account dir gets the default account's non-secret setup as symlinks (lib/common.sh
 # share_into): global CLAUDE.md (-> ~/agent-memory/INSTRUCTIONS.md), settings.json (permissions,
 # autoMemoryDirectory = the shared ~/agent-memory, the tool trace hooks), skills, agents, commands. Never the login
 # (.credentials.json) or the .claude.json state (it holds the signed-in account).
@@ -203,7 +203,7 @@ provider_probe_model() {
     [ "$CLAUDE_CONFIG_DIR" = "$dir" ] || return 4
     binding=(env "CLAUDE_CONFIG_DIR=$dir")
   else
-    # Personal uses Claude's default layout, including ~/.claude.json.
+    # The default account uses Claude's default layout, including ~/.claude.json.
     [ "$dir" = "$HOME/$ACCOUNT_DIR" ] || return 4
   fi
   # 4 = skipped: managed policy (Team/Enterprise) or an unrecognized login. No pinned-CLI flag turns off

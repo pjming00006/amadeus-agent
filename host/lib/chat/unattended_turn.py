@@ -13,6 +13,7 @@ run.chat_gone(delivery) (task_alerts: the failure email) is told.
 The bridge's functions are reached through `tb` (the bridge module), so tests that patch them still work.
 """
 
+import accounts
 import job_routes
 import named_profiles
 import route_dispatch
@@ -216,7 +217,7 @@ def task_pin(task):
     if "profile_id" in task:
         return task["profile_id"]
     if any(key in task for key in ("agent", "account", "account_source")):
-        pin = destinations.legacy_task_pin(task)
+        pin = destinations.legacy_task_pin(task, accounts.names())
         hint = " Check whether its old login was intentional." if not pin and (
             destinations.legacy_task_account_unverified(task)) else ""
         log(f"warning: task {task.get('id')} uses legacy routing (profile {pin or 'default'}). Recreate it.{hint}")

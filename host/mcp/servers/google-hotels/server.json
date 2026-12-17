@@ -33,9 +33,5 @@
     "local",
     "deepseek"
   ],
-  "accounts": [
-    "main",
-    "alt"
-  ],
   "notes": "Unofficial: calls Google Hotels' own web endpoint (no API key, no login, no Google account). Approved by the owner on 2026-12-03 for low-volume, read-only personal use. ratelimit is omitted (sdist-only; the install takes wheels only) and server.py provides the two names stays imports from it. STAYS_RPS 2 (upstream default 10): every agent shares one IP. Prices are cash prices as Google showed them at search time (see docs/MCP.md, Google Hotels)."
 }

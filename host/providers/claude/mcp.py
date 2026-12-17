@@ -1,12 +1,12 @@
 """Claude Code: MCP server registration for lib/mcp_host/mcp_sync.py (contract in its docstring).
 
-Servers: user scope, i.e. "mcpServers" in the account's state file: "<personal dir name>.json" in
-$HOME for the main account (CLAUDE_CONFIG_DIR unset), the same name inside the work dir for the
-alt account (CLAUDE_CONFIG_DIR set). Same place `claude mcp add --scope user` writes; every session of the account loads it
+Servers: user scope, i.e. "mcpServers" in the account's state file: "<default dir name>.json" in
+$HOME for the default account (CLAUDE_CONFIG_DIR unset), the same name inside the account dir for
+any other account (CLAUDE_CONFIG_DIR set). Same place `claude mcp add --scope user` writes; every session of the account loads it
 (`claude -p` chats, tasks and dev jobs, Remote Control). Entry: {"type": "http", "url": ...}.
 
-Permissions: the account's settings.json "permissions" (a alt account's is a symlink to the
-personal one, written through): allow "mcp__<name>" (all its tools) or one "mcp__<name>__<tool>"
+Permissions: the account's settings.json "permissions" (another account's is a symlink to the
+default one, written through): allow "mcp__<name>" (all its tools) or one "mcp__<name>__<tool>"
 per allowed tool; deny "mcp__<name>__<tool>" per denied tool. Headless runs then never stop at a
 permission prompt for them.
 
@@ -18,14 +18,14 @@ rules still use the ownership ledger.
 
 import json
 
-# lib/mcp_host/mcp_sync.py: link the main account's settings into a alt account that has none. The
+# lib/mcp_host/mcp_sync.py: link the default account's settings into another account that has none. The
 # file stays shared; the per-account state below keeps each account's rules apart.
 SHARED = ("settings.json",)
 
 
 def state_file(ctx):
-    name = f"{ctx.personal_dir.name}.json"
-    return ctx.home / name if ctx.account == "main" else ctx.account_dir / name
+    name = f"{ctx.default_dir.name}.json"
+    return ctx.home / name if ctx.account_dir == ctx.default_dir else ctx.account_dir / name
 
 
 def _load(ctx, path):

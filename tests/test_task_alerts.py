@@ -165,7 +165,7 @@ class AlertTest(unittest.TestCase):
         text = self.tg.sent[-1]["text"]
         self.assertTrue(text.startswith('**⏰ t1 · Daily digest**\n↪️ Sent here: task t1 chat "Trips" is not usable '
                                         r"\(bot removed\); Ask the agent to move the task to the group\."
-                                        "\nRan on claude\\-personal\\.\n\nall good"), text)
+                                        "\nRan on claude\\-main\\.\n\nall good"), text)
         self.assertEqual(self.reports, [(("task", "t1"), "-1009", self.KICKED)], "the Lambda records it")
         self.assertIn(str(self.tg.sent[-1]["ids"][0]), state[USER]["msgs"], "the owner replies to it to go on")
         self.assertNotIn("-1009", state)

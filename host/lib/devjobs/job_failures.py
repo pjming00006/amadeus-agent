@@ -541,8 +541,8 @@ def resumable(state, lock, chat_id, job, agents):
         conv = conversations.get(state.get(str(chat_id)) or {}, cid)
     if not conv or not conv.get("session") or conv.get("gateway_work"):
         return None
-    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.DEFAULT
-    if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.DEFAULT):
+    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.default()
+    if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.default()):
         return None
     return cid, agent, account, conv["session"], chat_selection.chat_model(conv), conv.get("profile_id")
 

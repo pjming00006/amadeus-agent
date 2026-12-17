@@ -384,7 +384,7 @@ class Fixture:
         stack.enter_context(turn_replay.offline(self.home, None, None, log=self.log))
         swap(tb, instructions=lambda *a, **k: "")
         swap(tb.gpu_wake, before_turn=lambda *a, **k: None)
-        swap(tb.accounts, saved_gateway_work=lambda *a, **k: False, start_chat=self.agent.start)
+        swap(tb.accounts, saved_gateway_session=lambda *a, **k: False, start_chat=self.agent.start)
         stack.enter_context(mock.patch.object(tb, "NOTICES", tb.NOTICES))  # Bridge sets it
         self.open_bridge(fakechat.Channel(self.world))
 

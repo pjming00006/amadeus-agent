@@ -174,7 +174,7 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
 - **Links:** a bare URL on its own `Link: <url>` line; link previews off. In agent replies a Markdown
   link is fine.
 - **Agent/account labels:** `claude (main)`, `codex (alt)` (`accounts.label()`). A reply from a
-  non-default agent or non-main account starts with `[codex]` or `[claude (alt)]` (`labeled()`).
+  non-default agent or non-default account starts with `[codex]` or `[claude (alt)]` (`labeled()`).
 - **Quoted titles:** conversation titles in straight double quotes: `Conversation: "Hotel in Kyoto"`.
 
 ## 6. Agent replies (chat and scheduled runs)

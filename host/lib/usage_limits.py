@@ -19,7 +19,7 @@ and returning
      "limited": True | absent,                       # the provider says the limit is reached
      "as_of": epoch, "as_of_label": "last Codex run" # data isn't live (a cached snapshot)
      "note": "..." | absent,                         # one extra line
-     "logged_out": True | absent,                    # no login in that dir (work blocks are hidden)
+     "logged_out": True | absent,                    # no login in that dir (non-default blocks are hidden)
      "error": "..." | None,
      "not_applicable": "<why>" | absent,               # no usage limits at all: "usage: not applicable (why)"
      "lines": ["Spend this month: $1.20", ...] | absent,
@@ -187,13 +187,13 @@ def block(name, display, result, now, tz, current, fallbacks, account=None, is_c
 
 
 def targets(name, home, root):
-    """[(account or None, config dir)] to query for one provider: personal always, work if its dir exists."""
+    """[(account or None, config dir)] to query for one provider: the default account always, another if its dir exists."""
     if not accounts.spec(name, root):
         return [(None, home)]
     out = []
-    for acct in accounts.ACCOUNTS:
+    for acct in accounts.names():
         d = accounts.config_dir(name, acct, home, root)
-        if acct == accounts.DEFAULT or d.is_dir():
+        if acct == accounts.default() or d.is_dir():
             out.append((acct, d))
     return out
 
@@ -214,7 +214,7 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
     account where it has one)."""
     now = time.time() if now is None else now
     home = pathlib.Path.home() if home is None else home
-    current_account = current_account or accounts.DEFAULT
+    current_account = current_account or accounts.default()
 
     tz = zone(tz_name)
     mods = {name: load_for_report(name, root) for name in providers}
@@ -233,11 +233,11 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
         pool.shutdown(wait=False, cancel_futures=True)
 
     shown = [(name, acct) for name, acct, _ in jobs
-             if acct in (None, accounts.DEFAULT) or not (results[(name, acct)] or {}).get("logged_out")]
-    by_binding = {(agent, acct or accounts.DEFAULT): results[(agent, acct)] for agent, acct in shown}
+             if acct in (None, accounts.default()) or not (results[(name, acct)] or {}).get("logged_out")]
+    by_binding = {(agent, acct or accounts.default()): results[(agent, acct)] for agent, acct in shown}
     chain = job_routes.ui_chain()
     entries = [d for d in job_routes.ui_destinations(providers, root)
-               if (d.agent, d.binding) in by_binding or d.ref.id in (chain or ())]
+               if (d.agent, d.binding(accounts.default())) in by_binding or d.ref.id in (chain or ())]
     return destination_report(entries, chain, by_binding, current, current_account,
                               current_model, fallbacks, now, tz, root)
 
@@ -261,9 +261,9 @@ def destination_report(entries, chain, results, current, account, alias, fallbac
         out.append("Global chain: empty")
     shared = set()
     for dest, rank in job_routes.ordered(entries, chain):
-        key = dest.agent, dest.binding
+        key = dest.agent, dest.binding(accounts.default())
         marks = []
-        if dest.agent in fallbacks and dest.binding == accounts.pick(dest.agent, account, root) and (
+        if dest.agent in fallbacks and dest.binding(accounts.default()) == accounts.pick(dest.agent, account, root) and (
             not dest.alias or dest.alias == chat_selection.default_model(dest.agent, root)
         ):
             marks.append("usage-limit fallback")

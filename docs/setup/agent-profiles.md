@@ -4,7 +4,7 @@ A profile has a stable ID and an editable name. Use its name or ID in commands. 
 ignoring case. New names use 1–32 letters, digits, hyphens or underscores and start with a letter.
 Names are unique among active profiles. Built-in IDs stay reserved.
 
-- `/profiles` lists names and IDs. Built-ins start with names like `claude-alt` and `deepseek-pro`.
+- `/profiles` lists names and IDs. Built-ins start with names like `claude-main` and `deepseek-pro`.
 - `/profiles rename deepseek-pro pro` proposes a short name for the built-in. Tap **Approve** to save it.
 - `/profiles create pro pro-long` proposes another profile with the same execution destination.
 - `/new pro` switches this chat. A bare `/new` starts fresh on its current profile. `/agent` shows readiness
@@ -21,9 +21,9 @@ From an interactive chat, an agent can propose edits with `sudo ra-routes profil
 
 ```sh
 sudo ra-routes profiles propose create pro long '{"turn_timeout_seconds":120}'
-sudo ra-routes profiles propose create claude-alt calt-sonnet --model sonnet
-sudo ra-routes profiles propose model calt-sonnet haiku
-sudo ra-routes profiles propose model calt-sonnet --clear
+sudo ra-routes profiles propose create claude-alt alt-sonnet --model sonnet
+sudo ra-routes profiles propose model alt-sonnet haiku
+sudo ra-routes profiles propose model alt-sonnet --clear
 sudo ra-routes profiles propose settings long '{}'
 sudo ra-routes profiles propose retire long
 sudo ra-routes profiles references PROFILE_ID

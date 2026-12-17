@@ -82,22 +82,23 @@ cli_guard_names() {
 
 # The account's config dir (lib/accounts.py env sets RA_ACCOUNT_DIR, plus RA_ACCOUNT and the CLI's
 # own config-dir variable). provider.sh reads the CLI's files only through this, never via a
-# hard-coded ~/.<cli> path, so the same code serves the personal and the alt account.
+# hard-coded ~/.<cli> path, so the same code serves every configured account.
 account_dir() {
   [ -n "${RA_ACCOUNT_DIR:-}" ] || { echo "RA_ACCOUNT_DIR not set: run provider functions via agentctl or lib/accounts.py" >&2; return 1; }
   printf '%s' "$RA_ACCOUNT_DIR"
 }
 
-# share_into NAME...: for a alt account, links each NAME in the personal dir (RA_PERSONAL_DIR)
-# into the account dir: non-secret setup (instructions, settings, skills) the agent needs in both.
+# share_into NAME...: for an account other than the default, links each NAME in the default account's
+# dir (RA_DEFAULT_ACCOUNT_DIR) into the account dir: non-secret setup (instructions, settings, skills)
+# the agent needs in each.
 # Missing sources are skipped; a regular file already there is left alone (logged). Never pass a
 # login file: credentials are never shared or copied between accounts.
 share_into() {
   local dir src dst name
   dir=$(account_dir) || return 1
-  [ "${RA_ACCOUNT:-main}" != main ] || return 0
+  [ -n "${RA_DEFAULT_ACCOUNT_DIR:-}" ] && [ "$dir" != "$RA_DEFAULT_ACCOUNT_DIR" ] || return 0
   for name in "$@"; do
-    src="$RA_PERSONAL_DIR/$name" dst="$dir/$name"
+    src="$RA_DEFAULT_ACCOUNT_DIR/$name" dst="$dir/$name"
     [ -e "$src" ] || continue
     if [ -L "$dst" ]; then
       [ "$(readlink "$dst")" = "$src" ] || ln -sfn "$src" "$dst"
@@ -148,7 +149,7 @@ chat_compaction() {
   python3 -I -B -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import model_capabilities
-sys.exit(model_capabilities.main(sys.argv[2:]))' "$lib" "$1" "$2" "${RA_ACCOUNT:-main}" "${@:3}" 2>/dev/null
+sys.exit(model_capabilities.main(sys.argv[2:]))' "$lib" "$1" "$2" "${RA_ACCOUNT:-}" "${@:3}" 2>/dev/null
 }
 
 # chat_compaction_finish PROVIDER MODEL POINT CACHED_WINDOW [CONFIGURED_WINDOW]: add the launch point and

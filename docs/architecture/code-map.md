@@ -25,7 +25,7 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             the turn trace event, lib/tracing/tracing.py; "texts" with RA_REPLY_TEXTS=1: owner chat
                             turns, whose reply is all of them, and dev-job reviews) and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header;
-                            ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
+                            ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a non-default account)
 host/providers/<name>/cli-pin.json  the CLI's pinned version + sha256s (scripts/cli-pin.py, make cli-pin; installed
                             only through common.sh pinned_download; .github/workflows/cli-pin.yml checks weekly)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
@@ -48,7 +48,7 @@ host/lib/common.sh          shell helpers every provider.sh gets (setting, workd
                             account_dir, share_into)
 host/lib/needrestart.conf   -> /etc/needrestart/conf.d (agentctl install): needrestart never restarts our units;
                             host apt-get runs only via agentctl apt_get / mcp_runtime.apt_get (NEEDRESTART_MODE=l)
-host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
+host/lib/accounts.py        login accounts (agent_settings.accounts): the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
                             CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), pick/from_env, logged_in.
                             No host-wide "active" account: each chat selects a profile (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
@@ -57,7 +57,8 @@ host/lib/job_routes.py      plans background attempts from stable destination ID
                             preflight checks, route traces and shared Telegram ordering (docs/architecture/routing.md)
 host/lib/route_dispatch.py  the one fallback dispatcher: plan() / saved() build each entry's candidate chain, dispatch()
                             walks it and advances only on a replay-safe refusal (tests/test_route_dispatch.py)
-host/rootlib/ra_common/destinations.py   built-in destination registry and ID validation, bundled with the wake bot
+host/rootlib/ra_common/destinations.py   built-in destination registry (from the account list) and ID validation, bundled with the wake bot
+host/rootlib/ra_common/account_list.py   the install's login account names (agent_settings.accounts in config.json), default first
 host/bin/agent-capabilities read-only JSON reports by built-in destination ID, also shown under /agent
 host/lib/model_capabilities.py shared typed settings vocabulary and read-only provider adapters; observed context
                             windows per profile and the chat compaction point

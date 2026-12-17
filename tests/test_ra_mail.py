@@ -1604,7 +1604,7 @@ class ArchiveTest(Base):
         listing = rm.cmd_delegations(self.NOW + 5)
         self.assertIn(f"{'a' * 12} · {entry.name} · sent", listing)
         self.assertIn("waiting for Gmail's Message-ID", listing)
-        self.assertIn("back to: private chat, conversation 0a1b2c3d (claude, personal)", listing)
+        self.assertIn("back to: private chat, conversation 0a1b2c3d (claude, main)", listing)
         with self.assertRaises(rm.Refused):
             rm.cmd_close_delegation("../x", self.NOW + 6)
         with self.assertRaises(rm.Refused):

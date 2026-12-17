@@ -11,7 +11,8 @@ from ra_common import approval, signed
 support.add_wake_bot_src()
 import owner_decision  # noqa: E402
 
-# Recorded by running the original signers in origin/main at 2cd26193e38c46893fa7c3cc4ae418833eae77c4.
+# Recorded by running the original signers in origin/main at 2cd26193e38c46893fa7c3cc4ae418833eae77c4 (the routes
+# commands re-signed with the same signer after their account value became a neutral example name).
 # Settings signatures pin the new protocol. Button MACs are short base64url strings.
 GOLDEN = json.loads((support.ROOT / "tests/fixtures/owner_decisions.json").read_text())
 KEY = bytes(range(32))

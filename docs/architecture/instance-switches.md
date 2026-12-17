@@ -27,7 +27,7 @@ enable the nightly push and supply `repo` as a private GitHub `owner/name`. An e
 memory section defaults to backup off. Omitting the entire section keeps the legacy
 shared folder, backup checkout and Pacific schedule.
 
-## Personal install
+## Full install
 
 ```json
 {
@@ -52,7 +52,7 @@ shared folder, backup checkout and Pacific schedule.
 Telegram needs its [wake-bot chat settings](../setup/telegram.md) and bot token in SSM.
 Slack needs the [Slack pilot settings and credentials](../setup/slack-pilot.md).
 
-## Work install
+## Slack-only install
 
 ```json
 {
@@ -154,13 +154,13 @@ a different repository or path, complete those steps and remove `/srv/agent/vaul
 as root. Review skill backups and shared memory for old references. The host refreshes the
 generated notes paragraph in the memory README and preserves owner edits and instructions.
 
-### First upgrade on the personal host
+### First upgrade on an existing host
 
 The previous updater rejects the new key before fetching the bundle. From the merged
 checkout, run `make apply` on the laptop to publish the new bundle. Then use `make shell`
 to open SSM and run `sudo /usr/local/sbin/remote-agent-fetch`. Before installing that
 bundle, use `sudoedit /etc/remote-agent/instance.json` to add the `vault` section from the
-personal example above. Keep the existing channel and MCP selections and file permissions.
+full example above. Keep the existing channel and MCP selections and file permissions.
 Check `agentctl instance-switches`, then run `sudo agentctl install` and
 `sudo agentctl health-check`. Later releases can use the normal deploy command.
 

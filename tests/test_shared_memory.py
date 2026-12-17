@@ -145,44 +145,52 @@ class SharedMemoryScript(unittest.TestCase):
         self.assertEqual((self.mem / "INSTRUCTIONS.md").read_text(), "shared\n")
 
 
-    def test_disable_and_reenable_with_standalone_work_settings(self):
+    def test_disable_and_reenable_with_standalone_alt_settings(self):
         native = self.projects / "old/memory"
         write(native / "note.md", "Keep this")
         claude = self.home / ".claude"
         write(claude / "settings.json", '{"theme":"dark"}')
         write(claude / "CLAUDE.md", "Shared instructions")
         self.run_script()
-        work = self.home / ".claude-alt"
-        write(work / "settings.json", json.dumps({"autoMemoryDirectory": str(self.mem), "theme": "light"}))
-        (work / "CLAUDE.md").symlink_to(claude / "CLAUDE.md")
-        codex_work = self.home / ".codex-alt/AGENTS.md"
-        write(codex_work, "Separate instructions")
-        self.run_script("disabled")
-        self.run_script("disabled")
-        for provider, theme in ((claude, "dark"), (work, "light")):
+        alt = self.home / ".claude-alt"
+        write(alt / "settings.json", json.dumps({"autoMemoryDirectory": str(self.mem), "theme": "light"}))
+        (alt / "CLAUDE.md").symlink_to(claude / "CLAUDE.md")
+        codex_alt = self.home / ".codex-alt/AGENTS.md"
+        write(codex_alt, "Separate instructions")
+        self.run_script("disabled", "alt")
+        self.run_script("disabled", "alt")
+        for provider, theme in ((claude, "dark"), (alt, "light")):
             self.assertEqual(json.loads((provider / "settings.json").read_text()), {"theme": theme})
             self.assertFalse((provider / "CLAUDE.md").is_symlink())
         self.assertFalse(native.is_symlink())
         self.assertFalse((self.home / ".codex/AGENTS.md").is_symlink())
-        self.assertEqual(codex_work.read_text(), "Separate instructions")
+        self.assertEqual(codex_alt.read_text(), "Separate instructions")
         self.assertEqual((self.mem / "note.md").read_text(), "Keep this")
         self.assertEqual((self.mem / "INSTRUCTIONS.md").read_text(), "Shared instructions")
-        self.run_script("enabled")
-        for provider, theme in ((claude, "dark"), (work, "light")):
+        self.run_script("enabled", "alt")
+        for provider, theme in ((claude, "dark"), (alt, "light")):
             self.assertEqual(json.loads((provider / "settings.json").read_text()),
                              {"theme": theme, "autoMemoryDirectory": str(self.mem)})
 
-    def test_disable_and_reenable_with_linked_work_settings(self):
+    def test_disable_and_reenable_with_linked_alt_settings(self):
+        self.run_script("enabled", "alt")
+        main = self.home / ".claude/settings.json"
+        alt = self.home / ".claude-alt/settings.json"
+        alt.parent.mkdir()
+        alt.symlink_to(main)
+        self.run_script("disabled", "alt")
+        self.assertEqual(json.loads(alt.read_text()), {})
+        self.run_script("enabled", "alt")
+        self.assertTrue(alt.is_symlink())
+        self.assertEqual(json.loads(alt.read_text()), {"autoMemoryDirectory": str(self.mem)})
+
+    def test_only_listed_accounts_are_touched(self):
+        """The script handles the default dirs plus the account names agentctl passes; a bad name is ignored."""
         self.run_script("enabled")
-        personal = self.home / ".claude/settings.json"
-        work = self.home / ".claude-alt/settings.json"
-        work.parent.mkdir()
-        work.symlink_to(main)
-        self.run_script("disabled")
-        self.assertEqual(json.loads(work.read_text()), {})
-        self.run_script("enabled")
-        self.assertTrue(work.is_symlink())
-        self.assertEqual(json.loads(work.read_text()), {"autoMemoryDirectory": str(self.mem)})
+        other = self.home / ".claude-other/settings.json"
+        write(other, json.dumps({"autoMemoryDirectory": str(self.mem)}))
+        self.assertIn("ignoring account name '../x'", self.run_script("disabled", "alt", "../x"))
+        self.assertEqual(json.loads(other.read_text()), {"autoMemoryDirectory": str(self.mem)}, "not listed")
 
     def test_fresh_disabled_install_does_not_create_shared_memory(self):
         self.run_script("disabled")

@@ -9,6 +9,9 @@ CHAT = "chat"
 FALLBACK_MODES = ("down", "top", "none")
 MAX_CHAIN = 24
 BINDINGS = re.compile(r"^ACCOUNT_BINDINGS=(single|multi)\s*$", re.M)
+ACCOUNT = re.compile(r"[a-z][a-z0-9]{0,15}")  # an account name: a dir suffix and a profile ID part
+FALLBACK_ACCOUNTS = ("main",)  # an install without agent_settings.accounts has one login per provider
+MULTI_ACCOUNT_AGENTS = ("claude", "codex")  # the built-in profiles with one ID per configured account
 CHAT_MODELS = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]*)"\s*$', re.M)
 MODEL_WORD = re.compile(r"[a-z0-9]+")
 MODEL_ALIAS = re.compile(r"[a-z0-9_.-]{1,96}")
@@ -50,37 +53,53 @@ class Destination:
     def label(self):
         return self.name or (f"{self.agent} ({self.account})" if self.account else self.agent)
 
-    @property
-    def binding(self):
-        """Adapter compatibility for providers with a single credential binding."""
-        return self.account or "main"
+    def binding(self, default_account):
+        """The login this profile uses: its account, else the install's default (first) account."""
+        return self.account or default_account
 
 
 def builtin(id_, agent, account=None, alias=None, name=None):
     return Destination(Ref(id_), agent, account, alias, name)
 
 
-# IDs are persisted. Display names, login bindings and aliases may evolve independently.
-BUILTINS = {
-    d.ref: d for d in (
-        builtin("claude-main", "claude", "main"),
-        builtin("claude-alt", "claude", "alt"),
-        builtin("codex-main", "codex", "main"),
-        builtin("codex-alt", "codex", "alt"),
-        builtin("deepseek-flash", "deepseek", alias="deepseek-flash", name="DeepSeek Flash"),
-        builtin("deepseek-pro", "deepseek", alias="deepseek-pro", name="DeepSeek Pro"),
-        builtin("local", "local"),
-    )
-}
+def parse_accounts(value):
+    """agent_settings.accounts as a tuple of names, order kept: a comma-separated string (like every
+    agent_settings value) or a list. Invalid names and repeats are dropped; none left -> FALLBACK_ACCOUNTS.
+    The first name is the default account."""
+    items = value.split(",") if isinstance(value, str) else value if isinstance(value, (list, tuple)) else ()
+    names = [str(v).strip() for v in items if isinstance(v, str)]
+    return tuple(dict.fromkeys(n for n in names if ACCOUNT.fullmatch(n))) or FALLBACK_ACCOUNTS
+
+
+def builtins(accounts):
+    """The built-in profiles for an install with these accounts (parse_accounts). IDs are persisted:
+    <agent>-<account> for each multi-account agent and account, then the gateway profiles. Display names,
+    login bindings and aliases may evolve independently."""
+    return {
+        d.ref: d for d in (
+            *(builtin(f"{agent}-{account}", agent, account) for agent in MULTI_ACCOUNT_AGENTS for account in accounts),
+            builtin("deepseek-flash", "deepseek", alias="deepseek-flash", name="DeepSeek Flash"),
+            builtin("deepseek-pro", "deepseek", alias="deepseek-pro", name="DeepSeek Pro"),
+            builtin("local", "local"),
+        )
+    }
+
+
+def install_builtins():
+    """builtins() for this install's configured accounts. Host code and root tools only: the wake bot has no
+    install config and always passes a registry."""
+    from ra_common import account_list
+
+    return account_list.builtins()
 
 
 def resolve(ref, registry=None):
     """Registry entries supplied by the caller must come from trusted configuration."""
-    return (BUILTINS if registry is None else registry).get(ref)
+    return (install_builtins() if registry is None else registry).get(ref)
 
 
 def find(agent, account, alias=None, *, registry=None):
-    return next((d for d in (BUILTINS if registry is None else registry).values()
+    return next((d for d in (install_builtins() if registry is None else registry).values()
                  if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
 
 
@@ -129,8 +148,9 @@ def task_list_text(heading, cards, catalog=None):
     return "\n\n".join(blocks)
 
 
-def legacy_task_pin(task):
-    """Keep verified older pins. Explicit main logins omitted the account field."""
+def legacy_task_pin(task, accounts):
+    """Keep verified older pins. accounts: the install's (parse_accounts). Explicit default-account logins
+    omitted the account field."""
     agent = task.get("agent")
     if not isinstance(agent, str) or not agent or agent == "auto":
         return None
@@ -138,11 +158,12 @@ def legacy_task_pin(task):
         return agent
     if task.get("account_source") != "explicit":
         return None
-    account = task.get("account") or "main"
-    if account == "main" and agent in ("local", "deepseek"):
-        target = resolve(Ref("local" if agent == "local" else "deepseek-flash"))
+    account = task.get("account") or accounts[0]
+    registry = builtins(accounts)
+    if account == accounts[0] and agent in ("local", "deepseek"):
+        target = resolve(Ref("local" if agent == "local" else "deepseek-flash"), registry)
     else:
-        target = find(agent, account)
+        target = find(agent, account, registry=registry)
     return target.ref.id if target else None
 
 

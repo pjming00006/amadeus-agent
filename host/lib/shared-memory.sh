@@ -10,6 +10,8 @@
 #   3. move ~/.claude/CLAUDE.md (if a regular file) to ~/agent-memory/INSTRUCTIONS.md and
 #      link ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md to it. Never creates its contents.
 # Nothing is ever deleted unless an identical copy is already in ~/agent-memory.
+# Usage: shared-memory.sh [enabled|legacy|disabled] [ACCOUNT...]: the ACCOUNTs are the install's accounts
+# other than the default (agent_settings.accounts), whose dirs are ~/.claude-ACCOUNT and ~/.codex-ACCOUNT.
 # RA_MEMORY_DIR overrides the folder (tests).
 set -euo pipefail
 
@@ -19,12 +21,18 @@ INSTR=$MEM/INSTRUCTIONS.md
 
 log() { printf '[shared-memory] %s\n' "$*" >&2; }
 
+claude_dirs=("$HOME/.claude") codex_dirs=("$HOME/.codex")
+for account in "${@:2}"; do
+  [[ "$account" =~ ^[a-z][a-z0-9]{0,15}$ ]] || { log "ignoring account name '$account'"; continue; }
+  claude_dirs+=("$HOME/.claude-$account") codex_dirs+=("$HOME/.codex-$account")
+done
+
 # Remove the wiring created by this script while preserving the shared files and
-# unrelated provider settings. Alt accounts may have their own settings files.
+# unrelated provider settings. Other accounts may have their own settings files.
 if [ "${1:-}" = disabled ]; then
   shared=$(realpath -m -- "$MEM")
   shopt -s nullglob
-  for settings in "$HOME"/.claude{,-work}/settings.json; do
+  for settings in "${claude_dirs[@]/%//settings.json}"; do
     [ -s "$settings" ] || continue
     settings=$(realpath -- "$settings")
     current=$(jq -r 'if type == "object" then .autoMemoryDirectory // empty else error("Expected a JSON object") end' "$settings")
@@ -39,8 +47,12 @@ if [ "${1:-}" = disabled ]; then
       fi
     fi
   done
-  for link in "$HOME"/.claude{-work,}/CLAUDE.md "$HOME"/.codex{-work,}/AGENTS.md \
-              "$HOME"/.claude{,-work}/projects/*/memory; do
+  # Other accounts' instruction links first: they may point at the default one, which is unlinked after them.
+  links=()
+  for d in "${claude_dirs[@]:1}" "${claude_dirs[0]}"; do links+=("$d/CLAUDE.md"); done
+  for d in "${codex_dirs[@]:1}" "${codex_dirs[0]}"; do links+=("$d/AGENTS.md"); done
+  for d in "${claude_dirs[@]}"; do links+=("$d"/projects/*/memory); done
+  for link in "${links[@]}"; do
     if [ -L "$link" ]; then
       current=$(realpath -m -- "$link")
       if [[ "$current" = "$shared" || "$current" = "$shared/"* ]]; then rm -- "$link"; fi
@@ -55,11 +67,14 @@ chmod 700 "$MEM"
 [ -e "$INDEX" ] || : >"$INDEX"
 
 mkdir -p "$HOME/.claude"
-personal_settings=$HOME/.claude/settings.json
-settings_files=("$personal_settings")
-work_settings=$HOME/.claude-alt/settings.json
-if [ "${1:-}" = enabled ] && [ -f "$work_settings" ] && ! [ "$work_settings" -ef "$personal_settings" ]; then
-  settings_files+=("$work_settings")
+default_settings=$HOME/.claude/settings.json
+settings_files=("$default_settings")
+if [ "${1:-}" = enabled ]; then
+  for d in "${claude_dirs[@]:1}"; do
+    if [ -f "$d/settings.json" ] && ! [ "$d/settings.json" -ef "$default_settings" ]; then
+      settings_files+=("$d/settings.json")
+    fi
+  done
 fi
 for settings in "${settings_files[@]}"; do
   if [ "${1:-}" = enabled ]; then settings=$(realpath -m -- "$settings"); fi

@@ -68,10 +68,6 @@
     "local",
     "deepseek"
   ],
-  "accounts": [
-    "main",
-    "alt"
-  ],
   "startup_timeout_sec": 30,
   "notes": "Our own server on Playwright (pinned wheel) + a pinned Chrome Headless Shell zip and a pinned full Chrome for Testing zip (same version), unpacked by agentctl install (lib/mcp_host/mcp_runtime.py), never fetched at first call. Chromium's traffic goes only through sandbox_net's filtering proxy (public addresses, ports 80/443); the unit also denies private ranges (unit.IPAddressDeny). One headless Chromium; each MCP session gets its own context (cookies, storage, page, its own filtering proxy), at most 3 at once, each closed after 5 idle minutes, Chromium with the last one. Fresh profile per start, no downloads. Full browser (full_browser.py): a page the headless shell got blocked on is retried once in full Chrome headed on a private Xvfb display (xvfb, xauth, fonts-noto-core, GTK and Vulkan from apt), in this unit, as its user, through the same proxy and rules; one page at a time, started on demand, stopped after 5 idle minutes. Memory (t4g.medium, ~2.5 GB free): headless idle ~120 MB, a page 225-600 MB; full Chrome idle ~300 MB + Xvfb 15 MB, a heavy page up to ~1.0 GB (measured 2026-12-04, scripts/browser-experiment/results/REPORT.md). memory_max 2048M fits one full-browser page plus one busy headless tab plus Python and Playwright's drivers (~1.8 GB); MemoryHigh 1800M throttles before the cap. Home line (optional, owner-switched): a page blocked in both may be retried once through the owner's Mac (home_line.py; its config comes as a systemd credential from ra-homeline --install, which also allows the Mac's Tailscale address in a drop-in); state (budget, outbox) in {state}. Both Chromiums run with their own sandbox (\"chromium_sandbox\": an AppArmor userns profile per binary, the unit allows user/pid/net namespaces, chroot and seccomp); the browser checks it before every new context and refuses to browse without it. Bump the pins after a Chrome security release: scripts/chromium-pin.sh <version>. See docs/MCP.md, Browser."
 }
