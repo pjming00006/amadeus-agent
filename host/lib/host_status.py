@@ -71,7 +71,7 @@ def provider_last_activity(provider):
     best = 0
     for account in accounts.accounts_of(provider, RA_ROOT):
         d = accounts.config_dir(provider, account, root=RA_ROOT)
-        if account != accounts.DEFAULT and not (d and d.is_dir()):
+        if account != accounts.default() and not (d and d.is_dir()):
             continue
         try:
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=5,

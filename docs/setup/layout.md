@@ -16,7 +16,7 @@ docs/MCP.md             shared MCP servers (extra agent tools): how they work, h
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
-  lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME)
+  lib/accounts.py       login accounts (agent_settings.accounts): (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME)
   lib/host_config.py    shared Python helpers (config.json, chat_fallback, /etc/remote-agent/env, boto3 clients,
                         the /<name>/chat config, time zone, atomic JSON writes, log)
   lib/chat/telegram_bridge.py  Telegram chat bridge startup (SQS → agent → Bot API)

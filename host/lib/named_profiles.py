@@ -79,7 +79,7 @@ def launch_args(profiles, destination):
     id_ = destination.ref.id
     options = {"destination": destination}
     if destination.sandbox:
-        # Old gateway Work sessions omit the destination to keep their legacy login directory.
+        # Old gateway sessions of a non-default account omit the destination to keep their legacy login directory.
         options["sandbox"] = destination.sandbox
     if not agent_profiles.PROFILE_ID.fullmatch(id_):
         return options

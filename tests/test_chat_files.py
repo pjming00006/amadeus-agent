@@ -489,7 +489,7 @@ class CodexImageFlagTest(unittest.TestCase):
         fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$HOME/args"; cat >/dev/null\n'
                         'echo \'{"type":"thread.started","thread_id":"t"}\'; echo \'{"type":"turn.completed"}\'\n')
         fake.chmod(0o755)
-        (self.tmp / "alt").mkdir()
+        (self.tmp / "workdir").mkdir()
         (self.tmp / "files/2026-11-26").mkdir(parents=True)
         self.img = self.tmp / "files/2026-11-26/photo.jpg"
         self.img.write_bytes(b"x")
@@ -498,7 +498,7 @@ class CodexImageFlagTest(unittest.TestCase):
         cfg = self.tmp / "config.json"
         cfg.write_text("{}")
         provider_call("codex", f"provider_chat '{session}'", "hi",
-                      env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.tmp / "alt"),
+                      env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.tmp / "workdir"),
                            "RA_IMAGES": f"{self.img}\n{self.tmp}/missing.jpg\n", "RA_READONLY": "",
                            "RA_INSTRUCTIONS": "", **env})
         return (self.tmp / "args").read_text().splitlines()

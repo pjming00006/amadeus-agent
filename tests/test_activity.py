@@ -758,7 +758,7 @@ class BridgeCommandTest(LambdaBase):
     def test_state_changing_commands(self):
         queued = []
         with mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)):
-            self.send("/new codex work book the hotel please")
+            self.send("/new codex alt book the hotel please")
             self.send("/stopjob AB12CD")
             self.send("/here what about Friday?", reply=True)
             self.send("/chats 2")

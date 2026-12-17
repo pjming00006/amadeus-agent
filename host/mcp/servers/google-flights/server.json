@@ -37,9 +37,5 @@
     "local",
     "deepseek"
   ],
-  "accounts": [
-    "main",
-    "alt"
-  ],
   "notes": "Unofficial: scrapes Google Flights' own web endpoints (no API key, no login, no Google account). Approved by the owner on 2026-11-29 for low-volume, read-only personal use. get_booking_options is denied: broken upstream (Google now needs a browser-signed x-goog-batchexecute-bgr header, punitarani/fli#223). ratelimit is omitted: flights declares it but never imports it, and it is sdist-only (the install takes wheels only). Prices are cash fares as Google showed them at search time; each result carries a Google Flights booking_url (see docs/MCP.md, Google Flights)."
 }

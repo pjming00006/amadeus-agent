@@ -4,7 +4,7 @@
   metadata only (no command arguments, file names, contents or responses), exit 0 and no stdout whatever
   happens, trace_id + session_id for the join with turn events
 - installing the hooks into settings.json: idempotent, keeps everything else, updates its own entry in
-  place, uninstall, through a alt account's symlink, via provider.sh (tool_trace setting)
+  place, uninstall, through an alt account's symlink, via provider.sh (tool_trace setting)
 - Codex (providers/codex/tool_trace.py): exec --json items -> tool events, the stream passes through
   byte for byte, and provider_chat keeps codex's exit code and reply
 - shell_programs (program names only) and pruning of tools/ and stale start markers
@@ -342,14 +342,14 @@ class InstallTest(unittest.TestCase):
             self.assertIn("left alone", r.stderr)
             self.assertEqual(self.settings.read_text(), text)
 
-    def test_writes_through_a_work_accounts_symlink(self):
-        work = self.tmp / ".claude-alt"
-        work.mkdir()
+    def test_writes_through_an_alt_accounts_symlink(self):
+        alt = self.tmp / ".claude-alt"
+        alt.mkdir()
         self.settings.parent.mkdir()
         self.settings.write_text('{"a": 1}')
-        (work / "settings.json").symlink_to(self.settings)
-        tool_hook.install(work / "settings.json")
-        self.assertTrue((work / "settings.json").is_symlink())
+        (alt / "settings.json").symlink_to(self.settings)
+        tool_hook.install(alt / "settings.json")
+        self.assertTrue((alt / "settings.json").is_symlink())
         self.assertEqual(json.loads(self.settings.read_text())["a"], 1)
         self.assertIn("hooks", json.loads(self.settings.read_text()))
 
@@ -484,7 +484,7 @@ class CodexProviderChatTest(TracesDir):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         (self.tmp / ".local/bin").mkdir(parents=True)
-        (self.tmp / "alt").mkdir()
+        (self.tmp / "workdir").mkdir()
 
     def chat(self, rc=0, settings=None):
         fake = self.tmp / ".local/bin/codex"
@@ -497,7 +497,7 @@ class CodexProviderChatTest(TracesDir):
                   "provider_chat ''")
         p = subprocess.run(["bash", "-c", script], input="hi", capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, HOME=str(self.tmp), RA_CONFIG=str(cfg), RA_TRACE_ID=TID,
-                                    RA_WORKDIR=str(self.tmp / "alt"), RA_ACCOUNT_DIR=str(self.tmp / ".codex")))
+                                    RA_WORKDIR=str(self.tmp / "workdir"), RA_ACCOUNT_DIR=str(self.tmp / ".codex")))
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout.strip().splitlines()[-1])
 
@@ -519,7 +519,7 @@ class CodexProviderChatTest(TracesDir):
                   "provider_chat ''")
         r = subprocess.run(["bash", "-c", script], input="hi", capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, HOME=str(self.tmp), RA_CONFIG=str(cfg),
-                                    RA_WORKDIR=str(self.tmp / "alt"), RA_ACCOUNT_DIR=str(self.tmp / ".codex")))
+                                    RA_WORKDIR=str(self.tmp / "workdir"), RA_ACCOUNT_DIR=str(self.tmp / ".codex")))
         self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["error"], "codex exited 7 without a reply")
 
     def test_setting_off_writes_nothing(self):

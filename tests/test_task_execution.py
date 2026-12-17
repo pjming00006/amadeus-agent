@@ -184,7 +184,7 @@ class ExecutionSettingsTest(unittest.TestCase):
         with mock.patch.object(task_execution.host_config, "load", return_value={}):
             for destination_id, effort, expected, reason in cases:
                 with self.subTest(destination=destination_id, effort=effort):
-                    destination = destinations.BUILTINS[destinations.Ref(destination_id)]
+                    destination = destinations.install_builtins()[destinations.Ref(destination_id)]
                     resolved, config = task_execution.prepare(
                         destination, {}, 1800, {"reasoning_effort": effort})
                     self.assertEqual(resolved.effective["launch_reasoning_effort"], expected)
@@ -256,7 +256,7 @@ class ExecutionSettingsTest(unittest.TestCase):
 class TaskAttemptTest(unittest.TestCase):
     def test_native_profile_model_reaches_chat_and_background_attempts(self):
         for provider, model in (("claude", "sonnet"), ("codex", "gpt-test-mini")):
-            base = destinations.BUILTINS[destinations.Ref(f"{provider}-alt")]
+            base = destinations.install_builtins()[destinations.Ref(f"{provider}-alt")]
             profile = agent_profiles.new_profile("model-test", base, {}, {})
             sandbox = "danger-full-access" if provider == "codex" else None
             profile = agent_profiles.prepare_edit(profile, alias=model, sandbox=sandbox)
@@ -397,7 +397,7 @@ class TaskAttemptTest(unittest.TestCase):
         notice, = notices
         self.assertIn("Global chain exhausted.", notice)
 
-    def test_ordered_legacy_deepseek_personal_can_use_exact_gateway_destination(self):
+    def test_ordered_legacy_deepseek_main_can_use_exact_gateway_destination(self):
         route = {"rules": {}, "chain": ["deepseek-flash"]}
         msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
         task = {"id": "t1234", "agent": "deepseek", "account": "main"}

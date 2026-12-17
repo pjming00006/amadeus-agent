@@ -44,7 +44,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [User settings](docs/setup/user-settings.md)
   - [Instance switches](docs/architecture/instance-switches.md)
   - [Slack mention pilot](docs/setup/slack-pilot.md)
-  - [Main and alt accounts](docs/setup/accounts.md#personal-and-alt-accounts)
+  - [Login accounts](docs/setup/accounts.md#login-accounts)
   - [Job routing (/routes)](docs/setup/routing.md#job-routing-routes)
     - [Smoke test after deploy](docs/setup/routing.md#smoke-test-after-deploy)
   - [Named agent profiles](docs/setup/agent-profiles.md)

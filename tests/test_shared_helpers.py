@@ -101,7 +101,7 @@ class ProviderScriptTest(unittest.TestCase):
         p = accounts.start_chat("fake", "main", "sess-1", {"RA_X": "extra"}, self.root)
         out, _ = p.communicate("hello\n", timeout=10)
         self.assertEqual(json.loads(out)["text"], "hello|sess-1|extra")
-        with self.assertRaises(ValueError):  # no ACCOUNT_ENV in provider.sh: personal only
+        with self.assertRaises(ValueError):  # no ACCOUNT_ENV in provider.sh: default account only
             accounts.start_chat("fake", "alt", None, {}, self.root)
 
     def test_no_hand_built_provider_scripts(self):

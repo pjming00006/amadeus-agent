@@ -134,7 +134,7 @@ codex_install_helpers() {
 }
 
 provider_login() {
-  echo "Sign in with your ChatGPT account (account: ${RA_ACCOUNT:-main}). Open the link in a"
+  echo "Sign in with your ChatGPT account (account: ${RA_ACCOUNT:-default}). Open the link in a"
   echo "PRIVATE browser window: device login tends to fail in a window signed in to another"
   echo "OpenAI account."
   codex login --device-auth
@@ -142,11 +142,11 @@ provider_login() {
 
 provider_status() {
   local dir; dir=$(account_dir) || return 1
-  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "codex (${RA_ACCOUNT:-main}): not logged in"; return 1; }
+  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "codex (${RA_ACCOUNT:-default}): not logged in"; return 1; }
   codex login status 2>&1
 }
 
-# A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
+# A new non-default account dir gets the default account's non-secret setup as symlinks (lib/common.sh
 # share_into): AGENTS.md (-> ~/agent-memory/INSTRUCTIONS.md), config.toml if there is one, skills.
 # Never auth.json.
 provider_account_setup() {

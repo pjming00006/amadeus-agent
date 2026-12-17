@@ -23,7 +23,8 @@ variable "agent_provider" {
 variable "agent_settings" {
   description = <<-EOT
     Free-form settings (all strings) passed to the host as JSON and read by provider.sh via `setting <key>`.
-    Unknown keys are ignored. Provider-neutral: workdir (sessions' start dir under the agent home),
+    Unknown keys are ignored. Provider-neutral: accounts (login account names, comma-separated, default first;
+    default "main"), workdir (sessions' start dir under the agent home),
     chat_fallback (extra chat-only providers), chat_idle_notice_minutes (Telegram idle notice, default 30, 0 = off),
     chat_context_nudge_tokens (ignored: the size nudge follows the chat_compact_at_tokens user setting),
     dev_jobs_parallel (dev jobs at once, default 2), dev_jobs_min_free_mb (memory for a second job, default 1200),

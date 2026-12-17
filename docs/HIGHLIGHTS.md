@@ -126,7 +126,7 @@ DuckDB + dbt for metrics. A nightly review checks that new features actually emi
 The host runs Claude Code by default and Codex as fallback; memory, skills, MCP servers and instructions are
 written so any agent CLI can use them. Switching provider is a config change.
 
-Work runs on named profiles: an agent plus an account, like `claude-alt` or `deepseek-pro` (DeepSeek
+Work runs on named profiles: an agent plus an account, like `claude-main` or `deepseek-pro` (DeepSeek
 runs through the Codex CLI and the model gateway). A scheduled task, email turn or dev job starts on its
 own pin, else its kind's default, else the top of one global fallback chain. It moves down the chain only
 after a verified refusal (quota, capacity, login) before any tool ran or output was produced, so nothing

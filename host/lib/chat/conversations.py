@@ -4,7 +4,7 @@ message belongs to, so replying to an old message continues that message's conve
 Chat state (one entry per Telegram chat in telegram-chats.json):
 
   top-level CONV_KEYS   the current conversation, including its stable profile_id and session.
-                        gateway_work marks a pre-profile session on a legacy gateway login. handoff: the
+                        gateway_work: the account of a pre-profile session on a legacy gateway login. handoff: the
                         pointer a profile switch (Switch model ▸ or the usage-limit fallback) leaves to the
                         conversations before it (lib/chat/chat_handoff.py), whose history the next turn carries.
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
@@ -100,11 +100,11 @@ def ensure(chat, default_agent, t=None):
 
 def migrate_profile(conv, default_agent=None):
     """Normalize a legacy current or parked conversation without moving its session."""
-    from accounts import saved_gateway_work
+    from accounts import saved_gateway_session
 
     conv["profile_id"] = chat_selection.profile_id(conv, default_agent)
-    if saved_gateway_work(conv.get("agent"), conv.get("account"), conv.get("session")):
-        conv["gateway_work"] = True
+    if saved_gateway_session(conv.get("agent"), conv.get("account"), conv.get("session")):
+        conv["gateway_work"] = conv["account"]  # the account whose dir holds the session
     for field in ("agent", "account", "model"):
         conv.pop(field, None)
 

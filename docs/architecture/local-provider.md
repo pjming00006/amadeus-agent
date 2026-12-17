@@ -142,8 +142,8 @@ Codex's shell commands don't get it: their environment leaves out `*KEY*` names 
 
 **Accounts.** `ACCOUNT_DIR=.codex-local`: its own `CODEX_HOME` (`~/.codex-local`), so its sessions, config and
 rules never mix with the codex provider's ChatGPT login in `~/.codex`. lib/accounts.py leaves `CODEX_HOME`
-unset for a main account (that would be the CLI's default dir), so the provider always sets it itself.
-There is no alt login; a `work` account just gets its own empty dir.
+unset for the default account (that would be the CLI's default dir), so the provider always sets it itself.
+There is no other login; another account would just get its own empty dir.
 
 **Memory.** It does not declare `provider_native_memory`, so every chat turn and dev job gets the shared-memory
 rules in its instructions (`lib/agent_memory.py`; `tests/test_local_provider.py` checks it): the lean ones,

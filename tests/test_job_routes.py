@@ -96,8 +96,8 @@ class RulesFileTest(unittest.TestCase):
         P = routes.support_problem
         self.assertIsNone(P("email", "deepseek", "main", provider("deepseek")))
         self.assertEqual(P("dev", "deepseek", "main", provider("deepseek")), "deepseek doesn't run dev jobs")
-        solo = "provider_chat() {\n  :\n}\n"  # no ACCOUNT_ENV line: personal only
-        self.assertEqual(P("email", "solo", "alt", solo), "solo has only the main account")
+        solo = "provider_chat() {\n  :\n}\n"  # no ACCOUNT_ENV line: default account only
+        self.assertEqual(P("email", "solo", "alt", solo), "solo has only the default account")
         self.assertEqual(P("email", "mute", "main", "provider_status() { :; }\n"),
                          "mute can't run headless (no provider_chat)")
         self.assertIsNone(P("dev", "codex", "alt", provider("codex")))
@@ -161,7 +161,7 @@ class ResolveTest(unittest.TestCase):
     def test_profiles_rank_by_id_across_rename_and_shared_tuple(self):
         builtin = destinations.resolve(destinations.Ref("codex-main"))
         first, second = destinations.Ref("profile-a"), destinations.Ref("profile-b")
-        registry = {**destinations.BUILTINS, first: replace(builtin, ref=first, name="First"),
+        registry = {**destinations.install_builtins(), first: replace(builtin, ref=first, name="First"),
                     second: replace(builtin, ref=second, name="Second")}
         state = {"chain": [first.id, second.id, "codex-main"], "rules": {"task": {"ref": second.id}}}
         for name in ("Second", "Renamed"):
@@ -644,7 +644,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(support.agent_actions("route.status")[-1]["reason"], "unreadable")
 
     def test_status_resolves_active_profiles_and_local_aliases_and_shows_retired_references(self):
-        target = destinations.BUILTINS[destinations.Ref("claude-main")]
+        target = destinations.install_builtins()[destinations.Ref("claude-main")]
         active = agent_profiles.new_profile("Research", target, {}, {})
         retired = replace(agent_profiles.new_profile("Old", target, {}, {active.id: active}), retired=True)
         profiles = {p.id: p for p in (active, retired)}

@@ -22,7 +22,7 @@ that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl instal
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](email.md#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 or another chat's reply is still running, unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
-exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-github ...`
+exec-policy rule (`~/.codex/rules/remote-agent.rules`; every other account has its own in `~/.codex-NAME`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-github ...`
 outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
 so the agents are told to run these as one plain command. If it ever fails, send `/sleep`.
 

@@ -106,7 +106,7 @@ def dev_capable(agent, root=None):
 
 
 def binding(agent, account, root=None):
-    return None if accounts.single_binding(agent, root or RA_ROOT) and account in (None, accounts.DEFAULT) else account
+    return None if accounts.single_binding(agent, root or RA_ROOT) and account in (None, accounts.default()) else account
 
 
 def destination(agent, account, alias=None, root=None, *, registry=None):
@@ -135,7 +135,7 @@ def make_selection(kind, dest, asrc, csrc, rule=None, ordered=False, ref=None, b
     effective = chat_selection.destination_model(dest, root or RA_ROOT) if alias else None
     if alias and not effective:
         blocked = blocked or "model alias isn't available"
-    return Selection(kind, dest.agent if dest else "", dest.binding if dest else accounts.DEFAULT, asrc, csrc, rule,
+    return Selection(kind, dest.agent if dest else "", dest.binding(accounts.default()) if dest else accounts.default(), asrc, csrc, rule,
                      dest, AttemptSettings(alias, effective), blocked, ordered, ref or (dest.ref if dest else None))
 
 
@@ -151,10 +151,10 @@ def plan(kind, default_agent, *, pin=None, state=None, root=None, registry=None)
     mode = (rule or {}).get("mode", "down")
     chain = state.get("chain")
     if not chain:
-        default = destination(default_agent, accounts.DEFAULT, chat_selection.default_model(default_agent, root),
+        default = destination(default_agent, accounts.default(), chat_selection.default_model(default_agent, root),
                               root, registry=registry)
         chain = [default.ref.id]
-        registry = {**(destinations.BUILTINS if registry is None else registry), default.ref: default}
+        registry = {**(destinations.install_builtins() if registry is None else registry), default.ref: default}
 
     if pin:
         start = (destinations.Ref(pin), "pin", None)
@@ -215,8 +215,8 @@ def problem(sel, agents=None, check_login=True, root=None, *, login_timeout=None
         return sel.blocked
     if not sel.strict:
         return None
-    # The legacy provider checks use personal for a single gateway credential.
-    login = sel.account or accounts.DEFAULT
+    # The legacy provider checks use the default account for a single gateway credential.
+    login = sel.account or accounts.default()
     why = routes.support_problem(CHAIN_ONLY.get(sel.kind, sel.kind), sel.agent, login, provider_text(sel.agent, root))
     if why:
         return why
@@ -244,7 +244,7 @@ def skip_code(sel, agents=None, root=None):
         if sel.settings.requested_alias and not sel.settings.effective_alias:
             return "alias_unavailable"
         return "profile_unavailable"
-    if routes.support_problem(CHAIN_ONLY.get(sel.kind, sel.kind), sel.agent, sel.account or accounts.DEFAULT, provider_text(sel.agent, root)):
+    if routes.support_problem(CHAIN_ONLY.get(sel.kind, sel.kind), sel.agent, sel.account or accounts.default(), provider_text(sel.agent, root)):
         return "unsupported"
     if agents is not None and sel.agent not in agents:
         return "provider_unavailable"

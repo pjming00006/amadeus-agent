@@ -51,7 +51,7 @@ def homes(home=None, root=accounts.RA_ROOT):
         adapter = accounts.load_provider_module(provider, "retention", root)
         if adapter is None:
             continue
-        for account in accounts.ACCOUNTS:  # every login dir present, also a work dir no longer selectable
+        for account in accounts.names():  # every login dir present, also one no longer selectable
             d = accounts.config_dir(provider, account, home, root)
             if d is None or d.is_symlink() or not d.is_dir():
                 continue

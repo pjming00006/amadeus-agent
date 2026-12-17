@@ -469,7 +469,7 @@ class BridgeModelTest(BridgeBase):
         self.assertIn("Profile: deepseek-pro", self.notices()[-1])
 
     def test_new_keeps_profile_until_an_explicit_destination(self):
-        base = destinations.BUILTINS[destinations.Ref(PRO)]
+        base = destinations.install_builtins()[destinations.Ref(PRO)]
         profile = agent_profiles.new_profile("pro-long", base, {}, {})
         with mock.patch.object(tb.named_profiles, "load", return_value={profile.id: profile}), \
                 mock.patch.object(accounts, "logged_in", return_value=True) as login:
@@ -482,7 +482,7 @@ class BridgeModelTest(BridgeBase):
         self.assertEqual(self.state["1"]["profile_id"], PRO)
 
     def test_unavailable_custom_profile_keeps_running_and_queued_turns(self):
-        base = destinations.BUILTINS[destinations.Ref(PRO)]
+        base = destinations.install_builtins()[destinations.Ref(PRO)]
         profiles = {}
         for dest, name in ((base, "expired"), (destinations.Destination(base.ref, base.agent, None, "missing"),
                                                "missing-model")):
@@ -508,7 +508,7 @@ class BridgeModelTest(BridgeBase):
         self.assertEqual(login.call_args.kwargs["model"], PRO)
 
     def test_runtime_error_uses_renamed_profile(self):
-        base = destinations.BUILTINS[destinations.Ref(PRO)]
+        base = destinations.install_builtins()[destinations.Ref(PRO)]
         profile = agent_profiles.Profile(PRO, "pro", base.agent, base.account, base.alias, {})
 
         def fail(*args, trace, **kwargs):
@@ -528,7 +528,7 @@ class BridgeModelTest(BridgeBase):
                                                                      "model": PRO, "session": "d"}}}}))
         chat = tb.load_state()["1"]
         self.assertEqual((chat["profile_id"], chat["session"]), ("claude-alt", "s"))
-        self.assertEqual(chat["convs"]["old"], {"profile_id": PRO, "session": "d", "gateway_work": True})
+        self.assertEqual(chat["convs"]["old"], {"profile_id": PRO, "session": "d", "gateway_work": "alt"})
         self.assertTrue({"agent", "account", "model"}.isdisjoint(chat))
 
     def test_two_chats_use_two_models_at_once(self):
