@@ -220,10 +220,10 @@ class RolloutTest(unittest.TestCase):
             token_count(475_000, 61_000),
             {"type": "event_msg", "payload": {"type": "agent_message"}},
         ])
-        self.assertEqual(self.rollout.observe(self.home, SESSION), {"context_window": 475_000, "context_tokens": 61_000})
+        self.assertEqual(self.rollout.observe(self.home, SESSION), {"context_window": 475_000, "context_tokens": 61_000, "model": None, "turn_usage": None})
 
     def test_unknown(self):
-        empty = {"context_window": None, "context_tokens": None}
+        empty = {"context_window": None, "context_tokens": None, "model": None, "turn_usage": None}
         self.assertEqual(self.rollout.observe(self.home, SESSION), empty)
         self.assertEqual(self.rollout.observe(self.home, "../etc"), empty)
         write_rollout(self.home, SESSION, [{"type": "event_msg", "payload": {"type": "token_count", "info": None}}])
@@ -233,10 +233,10 @@ class RolloutTest(unittest.TestCase):
         latest = token_count(475_000, 61_000)
         del latest["payload"]["info"]["model_context_window"]
         write_rollout(self.home, SESSION, [token_count(258_400, 40_000), latest])
-        self.assertEqual(self.rollout.observe(self.home, SESSION), {"context_window": None, "context_tokens": 61_000})
+        self.assertEqual(self.rollout.observe(self.home, SESSION), {"context_window": None, "context_tokens": 61_000, "model": None, "turn_usage": None})
 
     def test_does_not_read_usage_from_the_previous_turn(self):
-        empty = {"context_window": None, "context_tokens": None}
+        empty = {"context_window": None, "context_tokens": None, "model": None, "turn_usage": None}
         write_rollout(self.home, SESSION, [token_count(258_400, 40_000),
                       {"type": "event_msg", "payload": {"type": "task_started"}}])
         self.assertEqual(self.rollout.observe(self.home, SESSION), empty)
@@ -245,6 +245,37 @@ class RolloutTest(unittest.TestCase):
         events = [token_count(249_036, 30_000)] + [{"type": "response_item", "payload": {"text": "x" * 1000}}] * 1500
         write_rollout(self.home, SESSION, events)
         self.assertEqual(self.rollout.observe(self.home, SESSION)["context_window"], 249_036)
+
+    def test_model_from_the_newest_turn_context(self):
+        events = [{"type": "turn_context", "payload": {"model": "model-a"}}, token_count(258_400, 40_000),
+                  {"type": "event_msg", "payload": {"type": "task_started"}},
+                  {"type": "turn_context", "payload": {"model": "model-b"}},
+                  {"type": "event_msg", "payload": {"type": "agent_message"}}]
+        write_rollout(self.home, SESSION, events)
+        self.assertEqual(self.rollout.observe(self.home, SESSION)["model"], "model-b")
+        write_rollout(self.home, SESSION, [{"type": "turn_context", "payload": {"model": "bad model\n"}}])
+        self.assertIsNone(self.rollout.observe(self.home, SESSION)["model"])
+
+    def test_turn_usage_is_the_newest_turns_own(self):
+        def record(turn, n):
+            return {"type": "token_usage_record", "payload": {"turn_id": turn, "turn_token_usage": {
+                "input_tokens": n, "cached_input_tokens": n // 2, "output_tokens": 7},
+                "thread_token_usage": {"input_tokens": 10 * n, "cached_input_tokens": 0, "output_tokens": 70}}}
+        first = [{"type": "turn_context", "payload": {"turn_id": "u1", "model": "model-a"}}, record("u1", 100)]
+        write_rollout(self.home, SESSION, first + [
+            {"type": "turn_context", "payload": {"turn_id": "u2", "model": "model-a"}}, record("u2", 200),
+            record("u2", 300), {"type": "event_msg", "payload": {"type": "task_complete"}}])
+        self.assertEqual(self.rollout.observe(self.home, SESSION)["turn_usage"],
+                         {"input_tokens": 300, "cached_input_tokens": 150, "output_tokens": 7})
+        write_rollout(self.home, SESSION, first + [
+            {"type": "turn_context", "payload": {"turn_id": "u2", "model": "model-a"}}])
+        self.assertIsNone(self.rollout.observe(self.home, SESSION)["turn_usage"], "not the previous turn's")
+
+    def test_long_turn_reads_further_back_for_the_model(self):
+        events = [{"type": "turn_context", "payload": {"model": "model-a"}}, token_count(249_036, 30_000)]
+        write_rollout(self.home, SESSION, events + [{"type": "response_item", "payload": {"text": "x" * 1000}}] * 1500
+                      + [token_count(249_036, 31_000)])
+        self.assertEqual(self.rollout.observe(self.home, SESSION)["model"], "model-a")
 
 
 class NudgeTest(unittest.TestCase):
@@ -320,6 +351,31 @@ class CodexChatTest(GatewayChatHarness):
                 self.assertNotIn("compact_at_tokens", out["metrics"])
                 self.assertNotIn("context_window", out["metrics"])
         self.assertEqual(self.windows(), {})
+
+    def test_every_turn_takes_an_unnamed_model_from_the_rollout(self):
+        write_rollout(self.tmp / ".codex", SESSION, [{"type": "turn_context", "payload": {"model": "model-b"}},
+                                                     token_count(475_000, 61_000)])
+        for extra in ({"RA_TASK_KIND": "task"}, {}):
+            with self.subTest(extra=extra):
+                out = self.chat(session=SESSION, **{**chat_env(), **extra})
+                self.assertEqual(out["metrics"]["model"], "model-b")
+        out = self.chat(session=SESSION, RA_MODEL="model-c", **{**chat_env(), "RA_TASK_KIND": "task"})
+        self.assertEqual(out["metrics"]["model"], "model-c", "a configured model stays")
+
+    def test_cost_usage_is_the_turns_own_tokens(self):
+        out = self.chat(**chat_env())
+        self.assertEqual(out["metrics"]["cost_usage"], out["metrics"]["usage"], "a new session: usage is the turn's")
+        out = self.chat(session=SESSION, **chat_env())
+        self.assertIsNone(out["metrics"]["cost_usage"], "resumed, no rollout: the thread total isn't priced")
+        write_rollout(self.tmp / ".codex", SESSION, [
+            {"type": "turn_context", "payload": {"turn_id": "u1", "model": "model-b"}},
+            {"type": "token_usage_record", "payload": {"turn_id": "u1", "turn_token_usage": {
+                "input_tokens": 5000, "cached_input_tokens": 4000, "output_tokens": 2}}}])
+        out = self.chat(session=SESSION, **chat_env())
+        self.assertEqual(out["metrics"]["cost_usage"], {"input_tokens": 5000, "output_tokens": 2,
+                                                         "cache_read_input_tokens": 4000,
+                                                         "cache_creation_input_tokens": None})
+        self.assertEqual(out["metrics"]["usage"]["input_tokens"], 900_000, "usage stays as the CLI said")
 
     def test_failed_resume_does_not_read_a_previous_turns_window(self):
         write_rollout(self.tmp / ".codex", SESSION, [token_count(475_000, 61_000)])

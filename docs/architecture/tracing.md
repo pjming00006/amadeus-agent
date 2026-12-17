@@ -86,9 +86,11 @@ root-only, as before.
 | `role`, `round` | Dev jobs use `dev`, `review` or `sync` and the review round (0 = the first dev turn). Older sync turns can be `dev`. |
 | `task_id`, `job_id` | task, mail batch or dev job ID, when present |
 | `origin_trace_id` | optional proposal trace on a later scheduled or decision turn |
-| `provider`, `account`, `model` | agent (`claude`, `codex`), the account name (`agent_settings.accounts`), model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
+| `provider`, `account`, `model` | agent (a `host/providers/<name>/` directory), the account name (`agent_settings.accounts`), model if known (Claude: the `modelUsage` entry that cost most; Codex-based providers: a `model rerouted` notice, else the configured model, else the `turn_context` model in the session's rollout file (`providers/codex/rollout.py`); `CLI-managed` or null when none of these says) |
 | `session_id`, `resumed` | CLI conversation id and whether the caller supplied an existing session. Older events lack `resumed`. |
-| `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
+| `duration_ms`, `num_turns` | from Claude's result JSON; null for Codex |
+| `total_cost_usd`, `cost_kind`, `cost_status` | USD for the turn and how it was found ([Per-turn LLM cost](cost.md#per-turn-llm-cost), `lib/tracing/turn_cost.py`). `cost_kind`: `reported` (the CLI said it), `billed_estimate` (a metered API priced from the tokens), `subscription_equivalent` (a subscription login priced at the API list price; nobody is billed per token). `cost_status`: `reported` or `priced` when there is a cost, else why not: `unknown_model`, `unpriced_model`, `no_usage`, `price_error`. Older events have neither field. |
+| `cost_usage` | optional, same keys as `usage`: the tokens the cost was priced from when the provider's `usage` is a running session total (Codex: the turn's own tokens from the rollout file; null when unknown, then `cost_status` is `no_usage`). Absent: `usage` was priced. |
 | `wall_ms` | wall time of the call measured by the caller (every provider) |
 | `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | CLI usage. Claude reports cache reads and writes separately from its input counter. Codex includes cache reads in input and returns thread totals in `turn.completed.usage`. The host parser leaves Codex's cache writes null. [Token sources and coverage](../setup/traces.md#token-sources-and-coverage) |
 | `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel; reason `new`, or `stopping` when the bridge stopped mid-turn); reason e.g. `timeout`, `provider_error`, `start_failed` |

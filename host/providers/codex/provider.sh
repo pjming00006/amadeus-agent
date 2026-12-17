@@ -266,18 +266,29 @@ codex_compact_items() {
   done
 }
 
-# codex_observe: the provider_chat JSON line (stdin) with metrics.context_window and metrics.context_tokens (the
-# last model call's input) from the session's rollout file (rollout.py). A failed turn may have exited before
-# writing a rollout event, so leave its metrics alone.
+# codex_observe [model]: the provider_chat JSON line (stdin) with what the session's rollout file says
+# (rollout.py): metrics.model when the turn didn't name one (null or "CLI-managed"; a configured model or a
+# "model rerouted" notice stays), metrics.cost_usage (the turn's own tokens), and, without "model" (chat
+# compaction turns), metrics.context_window and metrics.context_tokens (the last model call's input). A failed
+# turn may have exited before writing a rollout event, so leave its metrics alone.
 codex_observe() {
-  local line sid home obs merged
+  local mode=${1:-full} line sid home obs merged
   line=$(cat)
   [ -n "$line" ] || return 0
   sid=$(jq -r 'select(.error == null) | .session_id | strings' <<<"$line" 2>/dev/null) || sid=""
   if [ -n "$sid" ] && home=$(account_dir 2>/dev/null) &&
     obs=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/rollout.py" "$home" "$sid" 2>/dev/null) &&
-    merged=$(jq -c --argjson o "$obs" 'if (.metrics | type) == "object"
-        then .metrics += (($o | objects) // {} | with_entries(select(.value != null))) else . end' <<<"$line" 2>/dev/null); then
+    merged=$(jq -c --argjson o "$obs" --arg mode "$mode" '(($o | objects) // {}) as $o
+      | if (.metrics | type) == "object" then
+          .metrics += ($o | with_entries(select(.value != null and $mode == "full"
+                                                and (.key == "context_window" or .key == "context_tokens"))))
+          | if (.metrics.model == null or .metrics.model == "CLI-managed") and ($o.model | type) == "string"
+            then .metrics.model = $o.model else . end
+          | if ($o.turn_usage | type) == "object" then .metrics.cost_usage = {
+              input_tokens: $o.turn_usage.input_tokens, output_tokens: $o.turn_usage.output_tokens,
+              cache_read_input_tokens: $o.turn_usage.cached_input_tokens, cache_creation_input_tokens: null}
+            else . end
+        else . end' <<<"$line" 2>/dev/null); then
     line=$merged
   fi
   printf '%s\n' "$line"
@@ -370,7 +381,7 @@ codex_chat() {
   if chat_compaction_turn; then
     codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe
   else
-    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe model
   fi
   rm -f "$err"
 }
@@ -406,7 +417,8 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 #   {"type":"turn.completed"}                         success
 #   {"type":"turn.failed","error":{"message"}} / {"type":"error","message"}   failure
 #   {"type":"turn.completed","usage":{input_tokens,cached_input_tokens,output_tokens}}  -> "metrics"
-#                                                     (turn trace event, lib/tracing/tracing.py; the rest stays null)
+#                                                     (turn trace event, lib/tracing/tracing.py; the rest stays null).
+#                                                     The thread's running total, not the turn's.
 # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): "texts", every agent_message of the turn, in order.
 # Ordered retry uses the final turn.failed message in a pre-tool stream. The pinned exec schema has no
 # structured error code, so match the specific messages emitted by its protocol error formatter.
@@ -445,10 +457,13 @@ codex_parse() {
           | last) // (if $model == "" then "CLI-managed" else $model end)
        elif $model != "" then $model else null end) as $metric_model
     | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error,
-       metrics: {model: $metric_model, duration_ms: null, num_turns: null,
-                 total_cost_usd: null,
-                 usage: {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
-                         cache_read_input_tokens: $u.cached_input_tokens, cache_creation_input_tokens: null}}}
+       metrics: ({input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
+                  cache_read_input_tokens: $u.cached_input_tokens, cache_creation_input_tokens: null} as $usage
+                 | {model: $metric_model, duration_ms: null, num_turns: null,
+                    total_cost_usd: null, usage: $usage,
+                    # the tokens a turn cost (lib/tracing/turn_cost.py): usage is the thread total, so it is
+                    # the turn alone only on a new session; codex_observe reads a resumed turn from the rollout
+                    cost_usage: (if $resume == "" then $usage else null end)})}
     | if $ENV.RA_REPLY_TEXTS == "1" then
         . + {texts: [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text
                      | strings | select(. != "")]}
