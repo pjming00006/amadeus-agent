@@ -3,7 +3,7 @@
 
 Run by `agentctl install` (and `agentctl mcp sync`) AS THE AGENT USER; idempotent, like
 lib/shared-memory.sh. For each provider with a providers/<name>/mcp.py and each of its accounts
-that has a config dir (lib/accounts.py: main always, work once `login --account alt` made it):
+that has a config dir (lib/accounts.py: the default account always, another once `login --account NAME` made it):
   - every enabled server meant for (provider, account) is written into the CLI's user-level MCP
     config, with its tools auto-approved (only the managed servers' tools, honouring allow/deny);
   - servers this script added earlier and that are now disabled or gone are removed again;
@@ -15,20 +15,20 @@ providers/<name>/mcp.py contract (provider-specific file formats stay in the pro
   sync(ctx, servers, state) -> state   write the config; return the new state to keep
   registered(ctx) -> set of names      MCP server names the account's config has (any origin)
   prune(ctx, blocked, state) -> state   remove explicitly disabled server names, including stale entries
-  SHARED (optional)                    files the alt account links from the main one; linked
+  SHARED (optional)                    files another account links from the default one; linked
                                        first when missing (lib/common.sh share_into does the same)
   config_file(ctx) (optional)          the one file sync writes: accounts where it is the same real
-                                       file (the default alt-account symlink) are synced ONCE, with
+                                       file (the default symlink of another account) are synced ONCE, with
                                        the union of their servers (per-account filters can't apply
                                        to a shared file); the state is kept for each of them
-ctx: account, account_dir, personal_dir, home (pathlib.Path), log(msg), write_text(path, text)
+ctx: account, account_dir, default_dir (the default account's), home (pathlib.Path), log(msg), write_text(path, text)
      (atomic, keeps the mode and follows a symlink to its target), read_text(path) -> str or None.
 servers: [{"name", "runtime", "url", "allow", "deny", "startup_timeout_sec", "headers", "trace_header"}], the wanted ones.
 state: what this provider's sync returned last time for this account (JSON; {} at first), kept
 in ~/.local/state/remote-agent/mcp-sync.json, so it can tell its own entries from the owner's.
 
   mcp_sync.py sync PROVIDER...     register (agentctl passes the main + chat_fallback providers)
-  mcp_sync.py status PROVIDER...   "name: claude personal, codex personal" lines
+  mcp_sync.py status PROVIDER...   "name: claude main, codex main" lines
 
 Stdlib only.
 """
@@ -68,8 +68,8 @@ def read_text(path):
 
 
 def write_text(path, text, *, private=False):
-    """Atomic write to path's real file (a alt account's settings may be a symlink to the
-    personal one: write through it, never replace the link), keeping the file's mode."""
+    """Atomic write to path's real file (another account's settings may be a symlink to the
+    default one: write through it, never replace the link), keeping the file's mode."""
     real = pathlib.Path(os.path.realpath(path))
     real.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=real.parent, delete=False) as tmp:
@@ -84,12 +84,12 @@ def write_text(path, text, *, private=False):
 
 
 def share(ctx, name):
-    """For a alt account without its own NAME: link the main account's NAME into it first
-    (what lib/common.sh share_into does at `login --account alt`), so a setting written here
+    """For a non-default account without its own NAME: link the default account's NAME into it first
+    (what lib/common.sh share_into does at `login --account NAME`), so a setting written here
     stays shared instead of becoming a separate file that share_into then warns about."""
-    if ctx.account == accounts.DEFAULT:
+    if ctx.account == accounts.default():
         return
-    dst, src = ctx.account_dir / name, ctx.personal_dir / name
+    dst, src = ctx.account_dir / name, ctx.default_dir / name
     if not dst.exists() and not dst.is_symlink() and src.is_file():
         dst.symlink_to(src)
         log(f"linked {dst} -> {src}")
@@ -99,26 +99,27 @@ def load_provider(name, root=RA_ROOT):
     return accounts.load_provider_module(name, "mcp", root)
 
 
-def contexts(provider, home=None, root=RA_ROOT, *, include_old_work=False):
-    """(account, ctx) for each account of the provider whose config dir exists."""
+def contexts(provider, home=None, root=RA_ROOT, *, include_unselectable=False):
+    """(account, ctx) for each account of the provider whose config dir exists. include_unselectable: also
+    every configured account's dir the provider no longer selects (left over from older bindings)."""
     home = pathlib.Path.home() if home is None else pathlib.Path(home)
-    personal = accounts.config_dir(provider, accounts.DEFAULT, home, root)
-    for account in accounts.ACCOUNTS if include_old_work else accounts.accounts_of(provider, root):
+    default_dir = accounts.config_dir(provider, accounts.default(), home, root)
+    for account in accounts.names() if include_unselectable else accounts.accounts_of(provider, root):
         d = accounts.config_dir(provider, account, home, root)
-        if d is None or not d.is_dir() or (account != accounts.DEFAULT and d.is_symlink()):
+        if d is None or not d.is_dir() or (account != accounts.default() and d.is_symlink()):
             continue
-        ctx = types.SimpleNamespace(account=account, account_dir=d, personal_dir=personal, home=home,
+        ctx = types.SimpleNamespace(account=account, account_dir=d, default_dir=default_dir, home=home,
                                     log=log, write_text=write_text, read_text=read_text)
         yield account, ctx
 
 
-def groups(mod, provider, home=None, root=RA_ROOT, *, include_old_work=False):
+def groups(mod, provider, home=None, root=RA_ROOT, *, include_unselectable=False):
     """The provider's accounts as [[(account, ctx), ...]]: one group per config file. With
-    mod.config_file(ctx) (codex), accounts whose file is the same real file (a alt account links
-    the personal one, lib/common.sh share_into) form one group and are synced once. mod.SHARED
-    names are linked into a alt account that has none first, as share_into would."""
+    mod.config_file(ctx) (codex), accounts whose file is the same real file (another account links
+    the default one, lib/common.sh share_into) form one group and are synced once. mod.SHARED
+    names are linked into a non-default account that has none first, as share_into would."""
     out, by_file = [], {}
-    for account, ctx in contexts(provider, home, root, include_old_work=include_old_work):
+    for account, ctx in contexts(provider, home, root, include_unselectable=include_unselectable):
         for name in getattr(mod, "SHARED", ()):
             share(ctx, name)
         key = os.path.realpath(mod.config_file(ctx)) if hasattr(mod, "config_file") else None
@@ -166,7 +167,7 @@ def sync(providers, home=None, root=RA_ROOT, *, clear=False):
         if mod is None:
             log(f"{p}: no providers/{p}/mcp.py; its agents get no MCP servers")
             continue
-        for group in groups(mod, p, home, root, include_old_work=bool(blocked)):
+        for group in groups(mod, p, home, root, include_unselectable=bool(blocked)):
             keys = [f"{p}/{a}" for a, _ in group]
             ctx = group[0][1]
             prev = {}
@@ -206,7 +207,7 @@ def sync(providers, home=None, root=RA_ROOT, *, clear=False):
 
 
 def registrations(providers, home=None, root=RA_ROOT):
-    """{server name: ["claude personal", ...]} for every registry server."""
+    """{server name: ["claude main", ...]} for every registry server."""
     out = {s["name"]: [] for s in reg.load(root, allowlist=reg.instance_allowlist(root))}
     for p in dict.fromkeys(providers):
         mod = load_provider(p, root)

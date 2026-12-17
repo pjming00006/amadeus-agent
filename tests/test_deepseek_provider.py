@@ -244,7 +244,7 @@ exit 3
         from ra_common import agent_profiles, destinations
         from tracing import tracing
 
-        pro = destinations.BUILTINS[destinations.Ref("deepseek-pro")]
+        pro = destinations.install_builtins()[destinations.Ref("deepseek-pro")]
         long = agent_profiles.new_profile("Long", pro, {"turn_timeout_seconds": 90}, {})
         standard = agent_profiles.new_profile("Standard", pro, {"turn_timeout_seconds": 60}, {long.id: long})
         catalog = {p.id: p for p in (long, standard)}

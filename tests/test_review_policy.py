@@ -23,7 +23,7 @@ class ReviewPolicyTest(unittest.TestCase):
                 self.assertIn(facts["rule"], POLICY.select([facts["file"]]) | {"none"})
 
     def test_selects_multiple_areas_and_keeps_global_rules(self):
-        global_rules = {"R-LEGACY-1", "R-STRICT-1", "R-TEST-1"}
+        global_rules = {"R-LEGACY-1", "R-PRIV-1", "R-STRICT-1", "R-TEST-1"}
         self.assertEqual(POLICY.select([]), global_rules)
         self.assertEqual(POLICY.select(["README.md", "host/bin/activity.bak", "host/lib/prompts/folder/review-fix.md"]),
                          global_rules)
@@ -57,6 +57,7 @@ class ReviewPolicyTest(unittest.TestCase):
         self.assertEqual(POLICY.grade({**facts, "effect": "functional", "policy_case": "wrong_chat"}, ""), "major")
         self.assertEqual(POLICY.grade({**facts, "effect": "docs", "policy_case": "broken_deploy"}, ""), "blocker")
         self.assertEqual(POLICY.grade({**facts, "effect": "functional", "policy_case": "merge_conflict"}, ""), "blocker")
+        self.assertEqual(POLICY.grade({**facts, "effect": "docs", "policy_case": "owner_setup_disclosure"}, ""), "blocker")
         self.assertEqual(POLICY.grade({**facts, "effect": "observability", "policy_case": "required_record"}, ""),
                          "followup")
 

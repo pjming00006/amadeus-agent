@@ -447,7 +447,7 @@ class TapTest(GitCase):
         profile_id = "p-" + "1" * 24
         earlier.update(route_id="codex-alt", run_profile_id=profile_id)
         dev_jobs.save_job(earlier)
-        target = types.SimpleNamespace(agent="claude", binding="main")
+        target = types.SimpleNamespace(agent="claude", binding=lambda default: "main")
         with mock.patch.object(pr_sync.named_profiles, "resolve_pin", return_value=target) as resolve:
             self.assertTrue(self.tap(f"{card}:76").startswith("🛠 Sync job queued"))
         resolve.assert_called_once_with(profile_id)

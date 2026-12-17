@@ -190,12 +190,12 @@ class BeginTest(unittest.TestCase):
     def test_a_peer_mail_turn_carries_its_conversation(self):
         """origin_of(): what ra-email records as where a peer reply goes back, from root's record only."""
         with self.assertRaisesRegex(Refused, "has no origin"):
-            turn.begin("followup", self.child.pid, os.geteuid(), *self.bridge, self.turns, origin="42/0a1b2c3d/personal/claude")
+            turn.begin("followup", self.child.pid, os.geteuid(), *self.bridge, self.turns, origin="42/0a1b2c3d/main/claude")
         with self.assertRaisesRegex(Refused, "CHAT/CONV/ACCOUNT/AGENT"):
-            turn.begin("peer_mail", self.child.pid, os.geteuid(), *self.bridge, self.turns, origin="42/../personal/claude")
+            turn.begin("peer_mail", self.child.pid, os.geteuid(), *self.bridge, self.turns, origin="42/../main/claude")
         self.assertIsNone(turn.origin_of(self.child.pid, self.turns))
         turn.begin("peer_mail", self.child.pid, os.geteuid(), *self.bridge, self.turns,
-                   origin="-100123/0a1b2c3d/work/codex")
+                   origin="-100123/0a1b2c3d/alt/codex")
         self.assertEqual(turn.kind_of(self.child.pid, self.turns), "peer_mail")
         self.assertEqual(turn.origin_of(self.child.pid, self.turns),
                          {"chat": "-100123", "conv": "0a1b2c3d", "account": "alt", "agent": "codex"})
@@ -496,7 +496,7 @@ class BridgeRecordsTest(unittest.TestCase):
         self.assertIsNone(turn_record.started(p, "peer_mail", run=run, env=dict(env, RA_CONV_ID=None)))
         self.assertIsNone(turn_record.started(p, "followup", run=run, env=env))
         base = ["sudo", "-n", "/usr/local/bin/ra-turn", "begin"]
-        self.assertEqual(seen, [base + ["peer_mail", "123", "42/0a1b2c3d/personal/claude"],
+        self.assertEqual(seen, [base + ["peer_mail", "123", "42/0a1b2c3d/main/claude"],
                                 base + ["peer_mail", "123"], base + ["followup", "123"]])
 
     def test_a_jobfail_turn_that_cannot_be_recorded_does_not_run(self):

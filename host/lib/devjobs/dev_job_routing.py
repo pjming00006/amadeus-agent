@@ -61,7 +61,7 @@ class RouteSteps:
             except Failed as e:
                 self.fail(str(e))
             dest = registry.get(destinations.Ref(self.route_id))
-        if dest is None or (dest.agent, dest.binding) != (self.agent, self.account):
+        if dest is None or (dest.agent, dest.binding(accounts.default())) != (self.agent, self.account):
             self.fail("The selected profile is unavailable or its login changed.")
         return accounts.codex_sandbox(self.agent, dest.sandbox)
 

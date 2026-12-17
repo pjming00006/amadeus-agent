@@ -491,13 +491,13 @@ class QuotaCacheTest(unittest.TestCase):
         cache = usage_limits.AccountCache()
         t = 1796580000
         with mock.patch.object(usage_limits, "query", query):
-            personal = cache.get("codex", "main", t)
-            self.assertEqual(cache.get("codex", "main", t + 1), personal)
+            main = cache.get("codex", "main", t)
+            self.assertEqual(cache.get("codex", "main", t + 1), main)
             cache.get("codex", "alt", t + 1)
             self.assertEqual(query.call_count, 2)
             self.assertNotEqual(query.call_args_list[0].args[2], query.call_args_list[1].args[2])
             stale = cache.get("codex", "main", t + cache.FRESH)
-            self.assertEqual(stale, (*personal[:2], True))
+            self.assertEqual(stale, (*main[:2], True))
             lines = usage_limits.account_lines(stale, t, usage_limits.zone("America/Los_Angeles"))
             self.assertIn("stale", lines[0])
             self.assertIn("PST", lines[1])

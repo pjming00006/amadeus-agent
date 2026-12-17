@@ -11,7 +11,7 @@ as a document (sendDocument); at most 50 MB (the Bot API's upload limit). Runs a
 no sudo: only files that user can read. Refused (exit 3, nothing sent): executables and scripts
 (ra-email's blocked extensions plus shell/Python/etc. scripts, files starting with "#!" or an
 executable header), obvious secrets (.env, credentials, private keys, ~/.ssh, ~/.aws,
-every agent CLI login and alt account dir (lib/accounts.py secret_paths), /srv/agent/secrets...), directories, devices.
+every agent CLI login and non-default account dir (lib/accounts.py secret_paths), /srv/agent/secrets...), directories, devices.
 The list is lib/file_policy.py, shared with ra-drive's uploads.
 
 The chat is never chosen by the caller: it's the owner's private chat, RA_CHAT_ID only if it's one

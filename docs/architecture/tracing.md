@@ -86,7 +86,7 @@ root-only, as before.
 | `role`, `round` | Dev jobs use `dev`, `review` or `sync` and the review round (0 = the first dev turn). Older sync turns can be `dev`. |
 | `task_id`, `job_id` | task, mail batch or dev job ID, when present |
 | `origin_trace_id` | optional proposal trace on a later scheduled or decision turn |
-| `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
+| `provider`, `account`, `model` | agent (`claude`, `codex`), the account name (`agent_settings.accounts`), model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
 | `session_id`, `resumed` | CLI conversation id and whether the caller supplied an existing session. Older events lack `resumed`. |
 | `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
 | `wall_ms` | wall time of the call measured by the caller (every provider) |
@@ -301,9 +301,9 @@ themselves, text the scanner can't parse. The warehouse has them as `stg_tool_ca
 reads, writes, sessions, first and last day).
 
 - **Claude:** `providers/claude/tool_hook.py` (markers: `lib/tracing/tool_markers.py`), a hook on PreToolUse, PostToolUse, PostToolUseFailure,
-  PermissionRequest, PermissionDenied, Stop, SubagentStop and SessionEnd (matcher `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
-  own handler is added or updated, everything else stays; `agent_settings.tool_trace = "off"` takes it out). A
-  alt account's `settings.json` is a symlink to it, so every account and Remote Control session gets it. Pre
+  PermissionRequest, PermissionDenied, Stop, SubagentStop and SessionEnd (matcher `*`, 10 s timeout) that `provider_install` adds to the default account's `settings.json` (idempotent: only its
+  own handler is added or updated, everything else stays; `agent_settings.tool_trace = "off"` takes it out). Another
+  account's `settings.json` is a symlink to it, so every account and Remote Control session gets it. Pre
   writes a start marker to `tools/.pending/<tool_use_id>` (start time plus the event's metadata: session,
   subagent id, tool name, kind, meta; never input), Post takes it and writes the event. Calls without a result
   are written down from their marker: PermissionDenied writes `denied`/`classifier` at once (and leaves a `done`

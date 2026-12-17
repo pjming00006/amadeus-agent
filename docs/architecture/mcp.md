@@ -12,7 +12,7 @@ flowchart LR
   reg["host/mcp/servers/&lt;name&gt;/<br/>server.json + lock"] --> rt["lib/mcp_host/mcp_runtime.py install<br/>(root, agentctl install)"]
   rt --> unit["ra-mcp@&lt;name&gt;.service<br/>user ra-mcp · 127.0.0.1:&lt;port&gt;/mcp<br/>(stdio servers behind mcp-proxy)"]
   reg --> sync["lib/mcp_host/mcp_sync.py<br/>(agent user) + providers/*/mcp.py"]
-  sync --> acc["claude main/alt: user-scope mcpServers + permissions<br/>codex main/alt: marked [mcp_servers.*] tables in config.toml"]
+  sync --> acc["claude, every account: user-scope mcpServers + permissions<br/>codex, every account: marked [mcp_servers.*] tables in config.toml"]
   acc -->|"chats, tasks, dev jobs,<br/>Remote Control"| unit
 ```
 
@@ -32,7 +32,7 @@ flowchart LR
   clicks. One Chromium, a private context per MCP session (at most 3 at once), each closed after 5 idle
   minutes, Chromium with the last one ([MCP.md, Browser](../MCP.md#browser)).
 - Registration is idempotent and removes only what it added; hand-added servers, tables and rules stay
-  (a alt account sharing the main `config.toml` gets the union of both accounts' servers). It runs at
+  (an account sharing the default `config.toml` gets the union of both accounts' servers). It runs at
   every install and after `agentctl login`. Dev-job reviewers load no MCP servers. Tool
   approvals (Claude `permissions.allow`/`deny`, Codex `default_tools_approval_mode = "approve"` +
   `enabled_tools`/`disabled_tools`) are only for the managed servers' allowed tools, so headless runs don't block.

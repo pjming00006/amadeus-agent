@@ -482,6 +482,17 @@ class TasksTest(unittest.TestCase):
                 self.assertTrue(d["legacy_routing"])
                 self.assertEqual(d.get("legacy_account_unverified", False), unverified)
 
+    def test_old_pins_follow_the_hosts_account_list(self):
+        """The Lambda maps older pins with the host's accounts (ACCOUNTS env): a name it doesn't list maps to none."""
+        self.assertEqual(tasks.task_settings.ACCOUNTS, tuple(support.TEST_ACCOUNTS))
+        schedule = tasks.schedule_store.Schedule("t1", "cron(0 9 ? * MON-FRI *)", enabled=True)
+        task = {"id": "t1", "summary": "x", "prompt": "p", "agent": "claude", "account_source": "explicit"}
+        with mock.patch.object(tasks.task_settings, "ACCOUNTS", ("solo",)):
+            self.assertEqual(tasks.as_dict(schedule, task)["profile"], "claude-solo")
+            self.assertEqual(tasks.as_dict(schedule, task | {"account": "alt"})["profile"], "default")
+            self.assertEqual(tasks.legacy_confirm_label(task | {"account": "solo"}), "claude")
+            self.assertEqual(tasks.legacy_confirm_label(task | {"account": "alt"}), "claude · alt account")
+
     def test_create_is_unchanged(self):
         # Normal create: t<hex>, DISABLED, kept until a one-time run fires, Confirm + Cancel, no kind in the input.
         out = self.create(at="2026-11-25 09:00", summary="Tomorrow 09:00")
@@ -888,7 +899,7 @@ class TasksTest(unittest.TestCase):
         )
         self.enterContext(mock.patch.object(tasks.activity, "BUCKET", "test"))
         self.enterContext(mock.patch.object(tasks.activity, "s3", return_value=s3))
-        out = self.create(at="2026-11-24 20:30", profile_id="claude-alt", profile_name="work-long",
+        out = self.create(at="2026-11-24 20:30", profile_id="claude-alt", profile_name="alt-long",
                           preferences={"reasoning_effort": "low"})
         tid = out["id"]
         create_card = self.confirmation(out)
@@ -942,7 +953,7 @@ class TasksTest(unittest.TestCase):
             failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
         self.assertFalse(failed["ok"])
         second, = newer
-        self.assertIn("Current profile: work-long · claude-alt", second["message"]["text"])
+        self.assertIn("Current profile: alt-long · claude-alt", second["message"]["text"])
         self.assertIn("Proposed profile: quick · codex-main", second["message"]["text"])
         tasks.handle_callback(telegram_cards.parse(first))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")

@@ -45,7 +45,7 @@ def destination_model(dest, root=None):
 def legacy_id(agent, account=None, model=None):
     """Map an older provider/login/model tuple to its built-in profile."""
     registry = named_profiles.registry({})
-    account = accounts.DEFAULT if account is None else account
+    account = accounts.default() if account is None else account
     if accounts.single_binding(agent):
         account = None
     alias = model_env(agent, model)
@@ -76,7 +76,7 @@ def target(id_, registry):
         parts = id_.split(":")
         if len(parts) >= 2 and destinations.ID.fullmatch(parts[1]):
             agent = parts[1]
-            login = parts[2] if len(parts) > 2 and parts[2] in accounts.ACCOUNTS else None
+            login = parts[2] if len(parts) > 2 and parts[2] in accounts.names() else None
             alias = parts[-1] if len(parts) > (3 if login else 2) else None
             return destinations.Destination(destinations.Ref(id_), agent, login, alias, id_)
     return dest
@@ -140,8 +140,8 @@ def pick_new(chat, agents, selector, default, registry):
             raise Refused(f"{dest.label} cannot use its configured model.")
         if job_routes.problem(selection, agents):
             raise Refused(f"The login or model for {dest.label} is unavailable.")
-    elif dest.account == "alt":
-        check_work_dir(dest.agent, dest.account, accounts.RA_ROOT)
+    elif dest.account not in (None, accounts.default()):
+        check_account_dir(dest.agent, dest.account, accounts.RA_ROOT)
     return dest
 
 
@@ -152,7 +152,7 @@ def chat_agent(chat, default=None):
 
 def chat_account(chat, default=None):
     dest = current(chat, default)
-    return dest.binding if dest else accounts.DEFAULT
+    return dest.binding(accounts.default()) if dest else accounts.default()
 
 
 def chat_model(chat, agent=None, root=None):
@@ -162,13 +162,15 @@ def chat_model(chat, agent=None, root=None):
 
 def resume_account(chat, default=None, registry=None):
     dest = current(chat, default, registry)
-    if chat.get("gateway_work") or (dest and accounts.saved_gateway_work(dest.agent, chat.get("account"),
-                                                                         chat.get("session"))):
-        return "alt"
+    if dest and accounts.saved_gateway_session(dest.agent, chat.get("account"), chat.get("session")):
+        return chat["account"]
+    if flag := chat.get("gateway_work"):
+        # The saved session's account; older records stored True, from when a second account was the only other one.
+        return flag if isinstance(flag, str) else next(iter(accounts.names()[1:]), None)
     return dest.account if dest else None
 
 
-def check_work_dir(agent, account, root):
+def check_account_dir(agent, account, root):
     d = accounts.config_dir(agent, account, root=root)
     if d is None or not d.is_dir():
         raise ValueError("The profile login is unavailable.")
@@ -178,8 +180,9 @@ def check_resume(conv):
     dest = current(conv)
     if dest is None:
         raise ValueError("The profile is unavailable.")
-    if resume_account(conv) == "alt":
-        check_work_dir(dest.agent, "alt", accounts.RA_ROOT)
+    account = resume_account(conv)
+    if account not in (None, accounts.default()):
+        check_account_dir(dest.agent, account, accounts.RA_ROOT)
 
 
 def fallback_ids(state, id_, registry, account=None):
@@ -227,7 +230,7 @@ def agent_report(chat, agents, default, checker=None):
         if d.agent not in agents:
             return "Unavailable"
         if checker is not None:
-            return "Ready" if checker(d.agent, d.binding) else "Login unavailable"
+            return "Ready" if checker(d.agent, d.binding(accounts.default())) else "Login unavailable"
         sel = job_routes.make_selection("chat", d, "selected", "selected", ordered=True)
         return "Unavailable" if job_routes.problem(sel, agents) else "Ready"
 

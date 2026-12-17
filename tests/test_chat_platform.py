@@ -45,7 +45,7 @@ class TurnPlatformTest(unittest.TestCase):
 
         with mock.patch.object(tb, "NOTICES", notices), mock.patch.object(tb, "instructions", return_value=""), \
                 mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
-                mock.patch.object(tb.accounts, "saved_gateway_work", return_value=False), \
+                mock.patch.object(tb.accounts, "saved_gateway_session", return_value=False), \
                 mock.patch.object(tb.accounts, "start_chat", side_effect=start):
             tb._run_agent("claude", None, "hi", chat_id, 42, None, (), None, "t_0123456789abcdef")
         return seen

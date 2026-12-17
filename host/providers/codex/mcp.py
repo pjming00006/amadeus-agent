@@ -1,7 +1,7 @@
 """Codex: MCP server registration for lib/mcp_host/mcp_sync.py (contract in its docstring).
 
-Servers go into the account's config.toml ($CODEX_HOME/config.toml; a alt account's is by
-default a symlink to the personal one, written through) as one table each, marked by a comment:
+Servers go into the account's config.toml ($CODEX_HOME/config.toml; another account's is by
+default a symlink to the default one, written through) as one table each, marked by a comment:
 
     # remote-agent MCP server nitan (host/mcp/servers; changes are overwritten)
     [mcp_servers.nitan]
@@ -24,7 +24,7 @@ import tomllib
 MARK = "# remote-agent MCP server {name} (host/mcp/servers; changes are overwritten)"
 MARK_RE = re.compile(r"^# remote-agent MCP server ([A-Za-z0-9_-]+) \(host/mcp/servers; changes are overwritten\)\s*$")
 
-# lib/mcp_host/mcp_sync.py: link the main account's file into a alt account that has none.
+# lib/mcp_host/mcp_sync.py: link the default account's file into another account that has none.
 SHARED = ("config.toml",)
 
 

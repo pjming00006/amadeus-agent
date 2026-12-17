@@ -2,8 +2,8 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 
 ## MCP servers (extra tools for the agents)
 
-The host runs shared [MCP](https://modelcontextprotocol.io) servers that every agent (claude, codex), account
-(personal, work) and context (Telegram chats, scheduled tasks, dev jobs, Remote Control) can use. The first one,
+The host runs shared [MCP](https://modelcontextprotocol.io) servers that every agent (claude, codex), login
+account and context (Telegram chats, scheduled tasks, dev jobs, Remote Control) can use. The first one,
 `nitan`, searches and reads the 美卡论坛 forum (uscardforum.com), read-only and without a login (through
 upstream's curl_cffi Cloudflare bypass, in its own locked Python env: see [docs/MCP.md](../MCP.md#nitan-uscardforumcom)).
 `seats-aero` is seats.aero's official hosted server (award availability, points prices, transfer partners):

@@ -303,12 +303,12 @@ class AgentctlTest(unittest.TestCase):
             home = pathlib.Path(d, "home")
             ws = home / "workspace"
             ws.mkdir(parents=True)
-            for name in ("remote-agent", "personalAccounting", "personal-notes"):
+            for name in ("remote-agent", "personalAccounting", "main-notes"):
                 git(d, "init", "-q", "-b", "main", str(ws / name))
             (ws / "personalAccounting/.git/hooks/pre-push").write_text(LEGACY)
-            (ws / "personal-notes/.git/hooks/pre-push").write_text(LEGACY)
+            (ws / "main-notes/.git/hooks/pre-push").write_text(LEGACY)
             repos = pathlib.Path(d, "repos")
-            repos.write_text("o/remote-agent\no/personalAccounting\no/personal-notes\no/not-cloned\no/..\nbad line\n")
+            repos.write_text("o/remote-agent\no/personalAccounting\no/main-notes\no/not-cloned\no/..\nbad line\n")
             script = (f"AGENT_USER=agent; AGENT_HOME='{home}'; RA_ROOT='{ROOT / 'host'}'; GITHUB_REPOS_FILE='{repos}'\n"
                       'log() { echo "LOG $*"; }\n'
                       'sudo() { [ "$1 $2 $3" = "-u agent -H" ] || exit 9; shift 3; "$@"; }\n'
@@ -318,7 +318,7 @@ class AgentctlTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             for name in ("remote-agent", "personalAccounting"):
                 self.assertEqual((ws / name / ".git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
-            self.assertEqual((ws / "personal-notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
+            self.assertEqual((ws / "main-notes/.git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
             self.assertNotIn("LOG", r.stdout)  # no warnings: not-cloned and bad lines are skipped quietly
 
     def test_install_without_a_repo_list(self):

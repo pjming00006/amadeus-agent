@@ -6,8 +6,8 @@ Code, Codex) is the *MCP client*: it connects to the server, lists its tools and
 One server works with every MCP client, so we set it up once and every agent on the host can use it.
 
 This host runs MCP servers centrally. You add a server by dropping **one directory** into
-`host/mcp/servers/` and deploying. After that, every provider (claude, codex), every account (main,
-work) and every context (Telegram chats, scheduled tasks, dev jobs, Remote Control sessions) can call it.
+`host/mcp/servers/` and deploying. After that, every provider (claude, codex), every login account
+and every context (Telegram chats, scheduled tasks, dev jobs, Remote Control sessions) can call it.
 
 - [How it works](#how-it-works)
 - [Add a new MCP server](#add-a-new-mcp-server) (step by step)
@@ -33,8 +33,8 @@ flowchart LR
     inst["agentctl install<br/>lib/mcp_host/mcp_runtime.py install (root)"]
     unit["ra-mcp@&lt;name&gt;.service<br/>user ra-mcp, 127.0.0.1:&lt;port&gt;"]
     sync["lib/mcp_host/mcp_sync.py (agent user)"]
-    cc["claude main / alt<br/>user-scope mcpServers + permissions"]
-    cx["codex main / alt<br/>[mcp_servers.&lt;name&gt;] in config.toml"]
+    cc["claude, every account<br/>user-scope mcpServers + permissions"]
+    cx["codex, every account<br/>[mcp_servers.&lt;name&gt;] in config.toml"]
   end
   reg --> inst
   pins --> inst
@@ -68,7 +68,7 @@ flowchart LR
    touches servers, tables or rules you (or Codex itself) added, even with the same name and wherever they
    sit in the file. A Codex merge that would change anything else in `config.toml` is refused (logged).
 
-   A new account (`sudo agentctl login ... --account alt`) is registered right after the login.
+   A new account (`sudo agentctl login ... --account NAME`) is registered right after the login.
 
 Headless runs (`claude -p`, `codex exec`) load user-level MCP servers by themselves, and the approvals mean
 no tool call waits for a prompt nobody can answer. Agents see the tools as `mcp__<name>__<tool>` (Claude)
@@ -155,9 +155,9 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
    server, starts `ra-mcp@weather`, and registers it in every account. No agent restart is needed: new
    chats, tasks and jobs see it right away; an open Remote Control session sees it after you start a new one.
 7. **Verify**: `make shell`, then `sudo agentctl mcp status`: unit `active`, `listening on 127.0.0.1`,
-   `health: ok, N tools`, and `registered in claude personal, claude work, codex personal, ...`. Then ask
+   `health: ok, N tools`, and `registered in claude main, claude alt, codex main, ...`. Then ask
    the agent in Telegram something that needs the tool, from a claude and a codex chat
-   (`/new claude personal`, `/new codex`, ...).
+   (`/new claude-main`, `/new codex`, ...).
 
 ## server.json reference
 
@@ -191,7 +191,7 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `url`, `headers` | remote | the hosted server's `https://` endpoint, non-secret headers |
 | `tools.allow` | no | only these tools are auto-approved (Codex loads only these). Without it, all are |
 | `tools.deny` | no | never callable (Claude deny rule, Codex `disabled_tools`) |
-| `providers`, `accounts` | no | who gets it; default every provider, `["main", "alt"]` |
+| `providers`, `accounts` | no | who gets it; default every provider and every configured account |
 | `startup_timeout_sec` | no | passed to Codex |
 | `source`, `notes`, `_comment` | no | free text: where it comes from, how you verified it |
 
@@ -199,9 +199,9 @@ Prefer an `allow` list: a tool that a later version adds is then not auto-approv
 (`agentctl mcp status` notes such tools).
 
 `accounts` filters: Claude's servers are per account, so they always apply there. Codex keeps them in
-`config.toml`, which a alt account links from the main one by default: accounts sharing that file are
-synced once with the **union** of their servers (a `["main"]` server then shows up in Codex work too).
-Give the alt account its own `config.toml` (replace the link with a copy) if the filter must hold for Codex.
+`config.toml`, which another account links from the default one by default: accounts sharing that file are
+synced once with the **union** of their servers (a `["main"]` server then shows up in Codex `alt` too).
+Give the other account its own `config.toml` (replace the link with a copy) if the filter must hold for Codex.
 
 **Hosted (remote) servers** need only registration, nothing runs here: no unit, no port, no lock file.
 `agentctl mcp status` probes the URL anonymously (so it lists only the tools an anonymous client gets) and
@@ -285,7 +285,7 @@ assumes both can be hostile:
 | not `registered` in an account | `sudo agentctl mcp sync` (a running Claude can rewrite its state file; re-sync is safe) |
 | agent says it has no such tool | start a new chat (`/new`): MCP servers load when a session starts |
 | a tool returns `HTTP 403` | the server's Cloudflare bypass (if any) stopped working: see the server's section below |
-| alt account missing | it gets the servers once it exists: `sudo agentctl login <p> --account alt`, then `sudo agentctl mcp sync` |
+| another account missing | it gets the servers once it exists: `sudo agentctl login <p> --account NAME`, then `sudo agentctl mcp sync` |
 
 `agentctl status` and Telegram `/host` show one `MCP: <name> active` line; `agentctl logs` includes the units.
 
@@ -401,13 +401,13 @@ sudo -iu agent
 cd ~
 ```
 
-**Claude, personal** (`~/.claude.json` + `~/.claude/`):
+**Claude, default account** (`~/.claude.json` + `~/.claude/`):
 
 ```sh
 claude mcp login --no-browser seats-aero
 ```
 
-**Claude, work** (the same, with the alt account's config dir; that's how `agentctl` selects it,
+**Claude, another account** (the same, with that account's config dir, e.g. `alt`; that's how `agentctl` selects it,
 `lib/accounts.py`):
 
 ```sh
@@ -422,8 +422,8 @@ option), so the consent screen will list alert creation too; that's what the fol
 The token goes into that account's `.credentials.json` (`~/.claude/` or `~/.claude-alt/`); `tg-send`
 already refuses those files.
 
-**Codex, main and alt** (`CODEX_HOME` per account; the alt account's `config.toml` is a link to the
-personal one, but its tokens are its own). Codex can **request read scopes only**, so alert/settings
+**Codex, every account** (`CODEX_HOME` per account; another account's `config.toml` is a link to the
+default one, but its tokens are its own). Codex can **request read scopes only**, so alert/settings
 writes are refused by seats.aero itself, whatever tool is called (if seats.aero's consent screen still
 lists write access, it ignored the request: say so in the follow-up PR):
 
@@ -450,7 +450,7 @@ CLAUDE_CONFIG_DIR=~/.claude-alt claude mcp get seats-aero
 
 Then in `claude` (and `CLAUDE_CONFIG_DIR=~/.claude-alt claude`) type `/mcp`, pick `seats-aero`: it shows
 *authenticated* and **View tools** lists every tool the login unlocked. Finally ask an agent in Telegram
-(`/new claude`, `/new codex`, and the alt accounts) to "call seats-aero get_capabilities": with Pro its
+(`/new claude`, `/new codex`, and the other accounts) to "call seats-aero get_capabilities": with Pro its
 `scope` lists more than `seats.reference.read seats.awards.read` and `live_search` is `true`.
 `sudo agentctl mcp status` still shows the anonymous 8 tools: its probe never uses your login.
 

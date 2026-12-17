@@ -28,9 +28,5 @@
     "local",
     "deepseek"
   ],
-  "accounts": [
-    "main",
-    "alt"
-  ],
   "notes": "Data: seats.aero's cached award availability (mileage programs' award space as seats.aero last checked it, so results carry an age; not live unless a Pro live search is used) plus reference data (airports, routes, transfer partners). Anonymous (no login): departures within 60 days, 1000 requests per IP per day, shared by every agent on this host. Pro (the owner's subscription) needs an OAuth login per CLI account (docs/MCP.md, seats.aero): a year out, live search, deals, United upgrade space, alerts; live searches use the Pro account's own allowance, so agents should prefer cached get_flights and live-search only when asked. Only the 8 anonymous read-only tools are auto-approved. Pro-only tools are NOT in allow: Codex doesn't load them, Claude asks (or its auto mode decides). Alert tools (create/update/expire alerts) WRITE to the owner's seats.aero account: once their names are known after the first Pro login, list them in tools.deny (follow-up PR) and add the read-only Pro tools (live search, deals, upgrade space) to allow. No headers, never a token in the repo: the CLIs keep their own OAuth tokens per account."
 }

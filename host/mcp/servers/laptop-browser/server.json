@@ -37,10 +37,6 @@
     "local",
     "deepseek"
   ],
-  "accounts": [
-    "main",
-    "alt"
-  ],
   "startup_timeout_sec": 30,
   "notes": "Enabled, but every tool refuses until the owner sends /laptop on in Telegram (the switch: /var/lib/ra-homeline/laptop-switch.json, written by ra-homeline; missing = off). No browser runs here: it talks to laptop/agent-browser/agent_browser.py on the owner's Mac over Tailscale, with its own token (ra-homeline --install: a systemd credential readable only by ra-mcp-laptop-browser, and a drop-in that allows only the Mac's address through the template's tailnet deny). Tool calls and sessions go to its outbox in {state} as metadata only; ra-homeline --spool-laptop (systemd/remote-agent-laptop-browser.path) turns them into trace events and activity-log lines. See docs/architecture/laptop-browser.md."
 }

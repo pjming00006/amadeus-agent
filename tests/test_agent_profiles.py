@@ -13,7 +13,7 @@ import test_job_routes as routing
 from ra_common import Failed, Refused, agent_profiles, destinations
 from ra_common.destinations import Ref
 
-PRO = destinations.BUILTINS[Ref("deepseek-pro")]
+PRO = destinations.install_builtins()[Ref("deepseek-pro")]
 
 
 class AgentProfilesTest(routing.RaRoutesBase):
@@ -252,8 +252,8 @@ class AgentProfilesTest(routing.RaRoutesBase):
 
     def test_sandbox_change_waits_for_owner_approval_and_can_be_cleared(self):
         with mock.patch.object(self.rt, "probe_profile_model", return_value="checked"):
-            id_ = self.set_profile("create", "codex-alt", "work-dev", "--review-model", "gpt-review")
-        args = ("profiles", "propose", "sandbox", "work-dev", "danger-full-access")
+            id_ = self.set_profile("create", "codex-alt", "alt-dev", "--review-model", "gpt-review")
+        args = ("profiles", "propose", "sandbox", "alt-dev", "danger-full-access")
         with mock.patch.object(self.rt, "profile_host_settings", return_value={"codex_chat_sandbox": "read-only"}):
             self.assertEqual(self.run_it(*args)[0], 0)
             self.assertIn("Sandbox: read-only (default)", self.shown[-1]["text"])
@@ -266,14 +266,14 @@ class AgentProfilesTest(routing.RaRoutesBase):
             dest = named_profiles.resolve_pin(id_, profiles)
             self.assertEqual(dest.sandbox, "danger-full-access")
             self.assertEqual(dest.review_model, "gpt-review")
-            self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access", self.run_it("profiles")[1])
-            self.assertIn(f"work-dev · {id_} · Sandbox: danger-full-access",
+            self.assertIn(f"alt-dev · {id_} · Sandbox: danger-full-access", self.run_it("profiles")[1])
+            self.assertIn(f"alt-dev · {id_} · Sandbox: danger-full-access",
                           named_profiles.route_status(profiles, self.rt.load_rules(), named_profiles.registry(profiles)))
             self.set_profile("sandbox", id_, "--clear")
             cleared = self.rt.load_profiles()[id_]
             self.assertIsNone(cleared.sandbox)
             self.assertEqual(cleared.review_model, "gpt-review")
-            self.assertIn(f"work-dev · {id_} · Sandbox: read-only", self.run_it("profiles")[1])
+            self.assertIn(f"alt-dev · {id_} · Sandbox: read-only", self.run_it("profiles")[1])
 
     def test_clear_requires_fresh_preview_when_the_inherited_sandbox_changes(self):
         profile_id = "codex-alt"
@@ -300,7 +300,7 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.set_profile("sandbox", "deepseek-pro", "workspace-write")
         profiles = self.rt.load_profiles()
         self.assertEqual(named_profiles.resolve_pin("deepseek-pro", profiles).sandbox, "workspace-write")
-        profile = agent_profiles.new_profile("dev", destinations.BUILTINS[Ref("codex-alt")], {}, {})
+        profile = agent_profiles.new_profile("dev", destinations.install_builtins()[Ref("codex-alt")], {}, {})
         legacy = profile.record()
         self.assertNotIn("sandbox", legacy)
         self.assertEqual(agent_profiles.decode(legacy, dict), profile)

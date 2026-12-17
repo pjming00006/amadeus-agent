@@ -1,7 +1,7 @@
 """Which local files may leave this host: one refusal list for tg-send (Telegram) and ra-drive (Google Drive).
 
   check_name(path, home)   refuse executables/scripts by extension and obvious secrets by name or location
-                           (.env, keys, credentials, ~/.ssh, ~/.aws, every agent CLI login and alt account dir,
+                           (.env, keys, credentials, ~/.ssh, ~/.aws, every agent CLI login and non-default account dir,
                            /srv/agent/secrets, ...); checks the name as given and the real file behind links.
                            Returns the resolved path.
   check_content(head)      refuse executables by their first bytes ("#!" scripts, ELF, PE, Mach-O)

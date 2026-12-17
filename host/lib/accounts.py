@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
 """Accounts: one login per (provider, account), and which one each caller uses.
 
-Two accounts per provider: "main" (the original logins) and "alt" (the owner's second
-accounts, mainly for simple dev jobs). Isolation is by each CLI's config-dir env var, declared
-in its provider.sh (three plain lines, the only place that knows the CLI's directory):
+The account names come from the install's config (agent_settings.accounts, an ordered comma-separated
+list; ra_common/account_list.py). The first is the default account; unset, the install has one account
+named `main`. Isolation is by each CLI's config-dir env var, declared in its provider.sh (plain lines,
+the only place that knows the CLI's directory):
 
     ACCOUNT_ENV=CLAUDE_CONFIG_DIR       # env var that moves the CLI's whole config dir
-    ACCOUNT_DIR=.claude                 # its default dir under $HOME (= the main account)
+    ACCOUNT_DIR=.claude                 # its default dir under $HOME (= the default account)
     ACCOUNT_CREDENTIALS=.credentials.json   # login file inside it (tg-send refuses it)
-    ACCOUNT_BINDINGS=multi         # the provider allows distinct main and alt logins
+    ACCOUNT_BINDINGS=multi              # the provider allows a distinct login per configured account
 
-Gateway providers use ACCOUNT_BINDINGS=single. Their dedicated directory is for the CLI, and personal
-is only the adapter sentinel.
+Gateway providers use ACCOUNT_BINDINGS=single. Their dedicated directory is for the CLI, and the
+default account is only the adapter sentinel.
 
-personal: the default dir, and the env var is REMOVED (not set to the default: CLAUDE_CONFIG_DIR
-          also moves ~/.claude.json, so setting it to ~/.claude would lose the personal state);
-work:     ~/<ACCOUNT_DIR>-work (mode 700), env var set to it.
+default:  the default dir, and the env var is REMOVED (not set to the default: CLAUDE_CONFIG_DIR
+          also moves ~/.claude.json, so setting it to ~/.claude would lose the default state);
+other N:  ~/<ACCOUNT_DIR>-N (mode 700), env var set to it.
 
 Every caller gets its environment from env() (Python) or `accounts.py env` (shell: agentctl):
-RA_ACCOUNT, RA_ACCOUNT_DIR (provider.sh reads it through common.sh account_dir), RA_PERSONAL_DIR
-(where a work dir links its shared, non-secret setup from) and the CLI's own variable.
+RA_ACCOUNT, RA_ACCOUNT_DIR (provider.sh reads it through common.sh account_dir), RA_DEFAULT_ACCOUNT_DIR
+(where another account's dir links its shared, non-secret setup from) and the CLI's own variable.
 
 Chat profiles select the login for each conversation. Background routing resolves its own profile.
 Remote Control (agentctl serve) uses
-agent_settings.remote_control_account (default main).
+agent_settings.remote_control_account (default: the default account).
 
 Stdlib only; never reads or prints credentials (logged_in() asks provider_status).
 """
@@ -47,10 +48,10 @@ RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _ROOTLIB = str(RA_ROOT / "rootlib")
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
-from ra_common import agent_profiles, destinations  # noqa: E402
+from ra_common import account_list, agent_profiles, destinations  # noqa: E402
 
-ACCOUNTS = ("main", "alt")
-DEFAULT = "main"
+names = account_list.names  # () -> the configured account names, default first
+default = account_list.default  # () -> the default account
 SPEC_RE = re.compile(r"^(ACCOUNT_ENV|ACCOUNT_DIR|ACCOUNT_CREDENTIALS)=([A-Za-z0-9_.-]+)\s*$", re.M)
 
 
@@ -90,8 +91,8 @@ def spec(provider, root=RA_ROOT):
 
 
 def check(account):
-    if account not in ACCOUNTS:
-        raise ValueError(f"unknown account '{account}' (use {' or '.join(ACCOUNTS)})")
+    if account not in names():
+        raise ValueError(f"unknown account '{account}' (use {' or '.join(names())})")
     return account
 
 
@@ -104,14 +105,14 @@ def single_binding(provider, root=RA_ROOT):
     return binding_kind(provider, root) == "single"
 
 
-def saved_gateway_work(provider, account, session, root=RA_ROOT):
-    """Before single bindings, gateway Work sessions lived in the provider's Work directory."""
-    return bool(session) and account == "alt" and single_binding(provider, root)
+def saved_gateway_session(provider, account, session, root=RA_ROOT):
+    """Before single bindings, gateway sessions of another account lived in that account's directory."""
+    return bool(session) and account in names() and account != default() and single_binding(provider, root)
 
 
 def accounts_of(provider, root=RA_ROOT):
     """Adapter bindings supported by this provider."""
-    return ACCOUNTS if binding_kind(provider, root) == "multi" and spec(provider, root) else (DEFAULT,)
+    return names() if binding_kind(provider, root) == "multi" and spec(provider, root) else (default(),)
 
 
 def config_dir(provider, account, home=None, root=RA_ROOT):
@@ -120,7 +121,7 @@ def config_dir(provider, account, home=None, root=RA_ROOT):
     if not s:
         return None
     home = pathlib.Path.home() if home is None else pathlib.Path(home)
-    return home / (s["dir"] if check(account) == DEFAULT else f"{s['dir']}-alt")
+    return home / (s["dir"] if check(account) == default() else f"{s['dir']}-{account}")
 
 
 def env(provider, account, base=None, home=None, root=RA_ROOT):
@@ -129,7 +130,7 @@ def env(provider, account, base=None, home=None, root=RA_ROOT):
     if account not in accounts_of(provider, root):
         if single_binding(provider, root):
             raise ValueError(f"{provider} has no selectable account")
-        raise ValueError(f"{provider} has only the main account")
+        raise ValueError(f"{provider} has only the default account")
     return _binding_env(provider, account, base, home, root)
 
 
@@ -138,16 +139,16 @@ def _binding_env(provider, account, base, home, root):
     out["RA_ACCOUNT"] = account
     s = spec(provider, root)
     if not s:
-        if account != DEFAULT:
-            raise ValueError(f"{provider} has only the main account")
+        if account != default():
+            raise ValueError(f"{provider} has only the default account")
         out.pop("RA_ACCOUNT_DIR", None)
-        out.pop("RA_PERSONAL_DIR", None)
+        out.pop("RA_DEFAULT_ACCOUNT_DIR", None)
         return out
     d = config_dir(provider, account, home, root)
     out["RA_ACCOUNT_DIR"] = str(d)
-    out["RA_PERSONAL_DIR"] = str(config_dir(provider, DEFAULT, home, root))
-    if account == DEFAULT:
-        out.pop(s["env"], None)  # never inherit a work dir from the caller (e.g. a work session)
+    out["RA_DEFAULT_ACCOUNT_DIR"] = str(config_dir(provider, default(), home, root))
+    if account == default():
+        out.pop(s["env"], None)  # never inherit another account's dir from the caller (e.g. its session)
     else:
         out[s["env"]] = str(d)
     return out
@@ -156,54 +157,54 @@ def _binding_env(provider, account, base, home, root):
 def shell_env(provider, account, home=None, root=RA_ROOT):
     """env() as shell lines for `eval` (only the variables env() manages)."""
     s = spec(provider, root)
-    names = ["RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR"] + ([s["env"]] if s else [])
+    managed = ["RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_DEFAULT_ACCOUNT_DIR"] + ([s["env"]] if s else [])
     e = env(provider, account, base={}, home=home, root=root)
-    return "\n".join(f"export {n}={shlex.quote(e[n])}" if n in e else f"unset {n}" for n in names)
+    return "\n".join(f"export {n}={shlex.quote(e[n])}" if n in e else f"unset {n}" for n in managed)
 
 
 def secret_paths(home=None, root=RA_ROOT):
-    """Paths nothing may send, upload or copy (tg-send refuses them): every provider's personal
-    login file and its whole work dir (the alt login, plus state naming the alt account)."""
+    """Paths nothing may send, upload or copy (tg-send refuses them): every provider's default-account
+    login file and the whole dir of each other configured account (its login, plus state naming it)."""
     out = []
     for p in sorted((root / "providers").glob("*/provider.sh")):
         s = spec(p.parent.name, root)
         if not s:
             continue
         if s.get("credentials"):
-            out.append(config_dir(p.parent.name, DEFAULT, home, root) / s["credentials"])
-        out.append(config_dir(p.parent.name, "alt", home, root))
+            out.append(config_dir(p.parent.name, default(), home, root) / s["credentials"])
+        out.extend(config_dir(p.parent.name, a, home, root) for a in names()[1:])
     return out
 
 
 # --- Selection -----------------------------------------------------------------
 
 def pick(provider, wanted=None, root=RA_ROOT):
-    """wanted if the provider has that account, else main. For defaults that come from
-    elsewhere (the chat's account, RA_ACCOUNT): a codex chat on alt hands "alt" to a provider
-    that may have only personal."""
-    return wanted if wanted in accounts_of(provider, root) else DEFAULT
+    """wanted if the provider has that account, else the default. For defaults that come from
+    elsewhere (the chat's account, RA_ACCOUNT): a codex chat on a second account hands that account
+    to a provider that may have only the default one."""
+    return wanted if wanted in accounts_of(provider, root) else default()
 
 
 def from_env(provider, environ=None, root=RA_ROOT):
-    """The account of the chat turn this runs in (RA_ACCOUNT), for the provider; else personal."""
+    """The account of the chat turn this runs in (RA_ACCOUNT), for the provider; else the default."""
     return pick(provider, (os.environ if environ is None else environ).get("RA_ACCOUNT"), root)
 
 
 def service_account(cfg=None):
-    """Remote Control's account: agent_settings.remote_control_account, default main."""
-    a = str(host_config.settings(cfg).get("remote_control_account") or DEFAULT).strip()
-    return a if a in ACCOUNTS else DEFAULT
+    """Remote Control's account: agent_settings.remote_control_account, else the default account."""
+    a = str(host_config.settings(cfg).get("remote_control_account") or default()).strip()
+    return a if a in names() else default()
 
 
 def label(provider, account):
-    if single_binding(provider) and account in (None, DEFAULT):
+    if single_binding(provider) and account in (None, default()):
         return provider
-    return f"{provider} ({account or DEFAULT})"
+    return f"{provider} ({account or default()})"
 
 
 def login_hint(provider, account):
     return (f"Log in once from an SSM shell (make shell): sudo agentctl login {provider}"
-            + ("" if account == DEFAULT else f" --account {account}"))
+            + ("" if account == default() else f" --account {account}"))
 
 
 # --- Login state -----------------------------------------------------------------
@@ -247,11 +248,11 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_ga
     env() (a None value unsets that variable). Raises ValueError (the provider lacks the account) or OSError (couldn't start).
     Shared by the chat bridge's turns and dev jobs. A jobfail or followup turn (RA_TASK_KIND) is recorded by root
     before the caller writes the prompt (lib/tracing/turn_record.py); OSError when a read-only one couldn't be.
-    The bridge may opt in to the saved gateway Work directory when it has a session ID to resume."""
-    if legacy_gateway_resume and saved_gateway_work(provider, account, session, root):
+    The bridge may opt in to a saved gateway session's account directory when it has a session ID to resume."""
+    if legacy_gateway_resume and saved_gateway_session(provider, account, session, root):
         d = config_dir(provider, account, root=root)
         if d is None or not d.is_dir():
-            raise ValueError("the saved gateway Work directory is missing")
+            raise ValueError("the saved gateway session's account directory is missing")
         e = _binding_env(provider, account, None, None, root)
     else:
         e = env(provider, account, root=root)
@@ -275,7 +276,7 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_ga
 def logged_in(provider, account, root=RA_ROOT, timeout=30, *, model=None, require_ready=False):
     """Check provider_status. Ordered dev routing also asks gateway providers to verify alias readiness."""
     d = config_dir(provider, account, root=root)
-    if account != DEFAULT and (d is None or not d.is_dir()):
+    if account != default() and (d is None or not d.is_dir()):
         return False
     try:
         environ = env(provider, account, root=root)
@@ -295,7 +296,7 @@ def require_logged_in(provider, account, root=RA_ROOT):
     """Raises ValueError with how to log in when (provider, account) can't be used."""
     check(account)
     if account not in accounts_of(provider, root):
-        raise ValueError(f"{provider} has only the main account.")
+        raise ValueError(f"{provider} has only the default account.")
     if not logged_in(provider, account, root):
         raise ValueError(f"{label(provider, account)} isn't logged in. {login_hint(provider, account)}")
 
@@ -306,12 +307,12 @@ def probe_model(provider, account, model, root=RA_ROOT):
     from ra_common.agent_profiles import MODEL, NATIVE_MODEL_AGENTS
     from tracing import tracing
 
-    if provider not in NATIVE_MODEL_AGENTS or account not in ACCOUNTS or not MODEL.fullmatch(model):
+    if provider not in NATIVE_MODEL_AGENTS or account not in names() or not MODEL.fullmatch(model):
         return 1
     started = time.monotonic()
     code, reason = 1, "start_failed"
     try:
-        if account != DEFAULT:
+        if account != default():
             directory = config_dir(provider, account, root=root)
             if directory is None or not directory.is_dir():
                 return 1
@@ -339,9 +340,11 @@ def probe_model(provider, account, model, root=RA_ROOT):
 
 
 def main(argv):
-    """accounts.py env PROVIDER ACCOUNT | service | dir PROVIDER ACCOUNT | probe PROVIDER ACCOUNT MODEL"""
+    """accounts.py env PROVIDER ACCOUNT | names | service | dir PROVIDER ACCOUNT | probe PROVIDER ACCOUNT MODEL"""
     try:
-        if len(argv) == 3 and argv[0] == "env":
+        if len(argv) == 1 and argv[0] == "names":
+            print("\n".join(names()))
+        elif len(argv) == 3 and argv[0] == "env":
             print(shell_env(argv[1], argv[2]))
         elif len(argv) == 1 and argv[0] == "service":
             print(service_account())

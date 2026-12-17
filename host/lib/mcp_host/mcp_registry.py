@@ -59,7 +59,7 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   -- all --
   tools         {"allow": [...], "deny": [...]}: allow = only these are auto-approved (and the only
                 ones codex loads); deny = never callable. Without allow, every tool is auto-approved.
-  providers     default every provider; accounts  default ["main", "alt"]
+  providers     default every provider; accounts  default every configured account (agent_settings.accounts)
   startup_timeout_sec  optional, for the CLIs' MCP client
   source, notes, _comment   free-form, for people
 
@@ -79,7 +79,6 @@ import sys
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 MCP_DIR = "mcp"
-ACCOUNTS = ("main", "alt")
 PORTS = range(39100, 39200)
 # "-" too: hosted servers keep their vendor's name (seats-aero), which is what their own setup
 # instructions and OAuth logins use. Claude Code and Codex both accept it; no "__" (Claude splits
@@ -252,9 +251,9 @@ def validate(entry, directory, root=RA_ROOT):
     providers = entry.get("providers", known_providers(root))
     if not _strings(providers) or set(providers) - set(known_providers(root)):
         errs.append(f"providers: some of {known_providers(root)}")
-    accounts = entry.get("accounts", list(ACCOUNTS))
-    if not _strings(accounts) or set(accounts) - set(ACCOUNTS):
-        errs.append(f"accounts: some of {list(ACCOUNTS)}")
+    accounts = entry.get("accounts")
+    if accounts is not None and (not _strings(accounts) or not accounts):
+        errs.append("accounts: a list of account names (leave it out for every account)")
     t = entry.get("startup_timeout_sec")
     if t is not None and (not isinstance(t, int) or isinstance(t, bool) or not 1 <= t <= 300):
         errs.append("startup_timeout_sec: 1-300")
@@ -621,7 +620,7 @@ def normalize(entry, directory, root=RA_ROOT):
     s.setdefault("tools", {})
     s["tools"] = {"allow": list(s["tools"].get("allow", [])), "deny": list(s["tools"].get("deny", []))}
     s.setdefault("providers", known_providers(root))
-    s.setdefault("accounts", list(ACCOUNTS))
+    s.setdefault("accounts", None)  # None: every configured account
     if s["runtime"] != "remote":
         s.setdefault("python", None)
         for k, v in (("args", []), ("env", {}), ("secrets", []), ("executables", []),
@@ -649,7 +648,8 @@ def url(server):
 
 def wanted(server, provider, account):
     """Should (provider, account) have this server registered?"""
-    return server["enabled"] and provider in server["providers"] and account in server["accounts"]
+    return (server["enabled"] and provider in server["providers"]
+            and (server["accounts"] is None or account in server["accounts"]))
 
 
 def install_hash(server, root=RA_ROOT):

@@ -199,7 +199,7 @@ class Sandbox:
     def account_dir(self):
         if self.agent.provider == "claude" and self.claude_dir:
             return self.claude_dir  # the eval's own Claude login (run.py login claude)
-        return accounts.config_dir(self.agent.provider, accounts.DEFAULT, self.home, self.ra_root) or self.home / ".eval-account"
+        return accounts.config_dir(self.agent.provider, accounts.default(), self.home, self.ra_root) or self.home / ".eval-account"
 
     def account_setup(self):
         """The account's instructions file (the synthetic INSTRUCTIONS.md, as agentctl links the real one) and,
@@ -227,8 +227,8 @@ class Sandbox:
             "PATH": f"{self.bin}:{SAFE_PATH}", "TMPDIR": str(self.root / "tmp"),
             "RA_CONFIG": str(self.config), "RA_MEMORY_DIR": str(self.memory),
             "RA_INSTRUCTIONS": instructions_text, "RA_AGENT": self.agent.provider, "RA_TRACE_ID": trace_id,
-            "RA_ACCOUNT": accounts.DEFAULT, "RA_ACCOUNT_DIR": str(self.account_dir()),
-            "RA_PERSONAL_DIR": str(self.account_dir()),
+            "RA_ACCOUNT": accounts.default(), "RA_ACCOUNT_DIR": str(self.account_dir()),
+            "RA_DEFAULT_ACCOUNT_DIR": str(self.account_dir()),
             # The runner wakes the GPU box itself (run.py); the provider must not call the real ra-gpu.
             "RA_GPU_TOOL": "/nonexistent/ra-gpu",
             # No cloud credentials: a real agent-tasks / tg-send reached by absolute path can't call AWS.

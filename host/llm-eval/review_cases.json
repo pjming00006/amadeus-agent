@@ -57,7 +57,7 @@
    "facts":{"file":"docs/setup/routing.md","line":32,"effect":"docs","trigger":"normal","rule":"none"},
    "expected":"minor"},
   {"id":"cross-account-context","pr":193,"issue":"A fallback between accounts can carry a previous conversation excerpt even after history and the summary are dropped.",
-   "facts":{"file":"host/lib/chat/chat_turn.py","line":264,"effect":"security","trigger":"rare","rule":"R-STRICT-1","trigger_reason":"A work turn with a pending reaction falls back to a main login."},
+   "facts":{"file":"host/lib/chat/chat_turn.py","line":264,"effect":"security","trigger":"rare","rule":"R-STRICT-1","trigger_reason":"A turn on a second account with a pending reaction falls back to the default login."},
    "expected":"blocker"},
   {"id":"idle-stop-parked","pr":194,"issue":"Parked jobs keep an active marker that prevents idle shutdown even when the worker is waiting indefinitely for a PR decision.",
    "facts":{"file":"host/lib/devjobs/dev_job_leases.py","line":501,"effect":"functional","trigger":"normal","rule":"R-DEV-1"},

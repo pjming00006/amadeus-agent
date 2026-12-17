@@ -91,13 +91,13 @@ class CliTest(unittest.TestCase):
                                         "deepseek-flash", "deepseek-pro", "local", "local-qwen", "local-luna",
                                         "local-deepseek-flash", "local-deepseek-pro"})
         self.assertEqual(reports["codex-alt"]["alias_source"], "cli_managed")
-        work = reports["claude-alt"]
-        self.assertEqual(work["destination"]["account"], "alt")
-        self.assertEqual(work["selectable_logins"], ["main", "alt"])
-        self.assertEqual(work["model_context_limit_tokens"]["status"], "unknown")
-        self.assertEqual(work["installed_cli"]["status"], "unknown")
-        self.assertEqual(work["settings"]["compaction_window_tokens"]["domain"]["minimum"], 100_000)
-        self.assertEqual(work["settings"]["compaction_threshold_percent"]["domain"]["maximum"], 100)
+        alt = reports["claude-alt"]
+        self.assertEqual(alt["destination"]["account"], "alt")
+        self.assertEqual(alt["selectable_logins"], ["main", "alt"])
+        self.assertEqual(alt["model_context_limit_tokens"]["status"], "unknown")
+        self.assertEqual(alt["installed_cli"]["status"], "unknown")
+        self.assertEqual(alt["settings"]["compaction_window_tokens"]["domain"]["minimum"], 100_000)
+        self.assertEqual(alt["settings"]["compaction_threshold_percent"]["domain"]["maximum"], 100)
         self.assertEqual(reports["codex-alt"]["settings"]["compaction_threshold_tokens"]["domain"]["status"],
                          "supported")
         self.assertIn("image_input", reports["deepseek-flash"]["available_tools"]["value"])
@@ -266,15 +266,15 @@ class TelegramTest(BridgeBase):
             assert_launch("deepseek", "main", ".codex-deepseek", "", "deepseek-pro")
 
     def test_old_button_reads_legacy_gateway_binding_after_chat_changes(self):
-        work = self.tmp / "alt"
-        work.mkdir()
-        with mock.patch.object(tb.accounts, "config_dir", return_value=work):
+        alt = self.tmp / "alt"
+        alt.mkdir()
+        with mock.patch.object(tb.accounts, "config_dir", return_value=alt):
             self.dispatch("/new claude-alt", chat=42)
         card = self.agent_card()
         self.assertIn("claude-alt", card["text"])
         self.assert_read(self.tap(card), "claude-alt")
         self.assertIn("Profile: claude-alt", self.tg.texts()[-1])
-        # The legacy Personal spelling selects the same shared credential from a Work chat.
+        # The legacy default-account spelling selects the same shared credential from an alt chat.
         self.dispatch("/new deepseek-pro", chat=42)
         self.assertEqual(self.state["42"]["profile_id"], "deepseek-pro")
         # The old button reads the live selection, including the stored compatibility account.
@@ -286,7 +286,7 @@ class TelegramTest(BridgeBase):
         self.assertNotIn("main", text)
         self.assertIn("Profile: deepseek-pro\n", self.agent_card()["text"])
 
-    def test_personal_gateway_fallback_launch_and_capability_trace(self):
+    def test_main_gateway_fallback_launch_and_capability_trace(self):
         self.use_config({"deepseek_model_alias": "deepseek-pro"})
         self.dispatch("/new claude-main", chat=42)
 
@@ -323,7 +323,7 @@ class TelegramTest(BridgeBase):
         self.assert_read(self.tap(self.agent_card()), "deepseek-pro")
         self.assertIn("Profile: deepseek-pro", self.tg.texts()[-1])
 
-    def test_saved_gateway_work_falls_back_to_claude_work(self):
+    def test_saved_gateway_session_falls_back_to_claude_alt(self):
         """The fallback carries the conversation's turns from the transcript store (none here), never the chat-state
         history (tests/test_chat_fallback.py has the carried turns) or a saved previous_summary."""
         self.state["42"] = {
@@ -334,7 +334,7 @@ class TelegramTest(BridgeBase):
         gateway_result = json.dumps({"error": "Gateway offline", "unavailable": "Gateway offline", "safe_retry": "capacity"})
         claude_result = json.dumps({"session_id": "claude-alt-session", "text": "Work reply"})
 
-        with mock.patch.object(tb.chat_selection, "check_work_dir"), \
+        with mock.patch.object(tb.chat_selection, "check_account_dir"), \
                 mock.patch.object(tb.host_config, "chat_fallback", return_value=["claude"]), \
                 mock.patch.object(tb.accounts, "logged_in", return_value=True) as ready, \
                 mock.patch.object(tb, "run_agent", REAL_RUN_AGENT), \

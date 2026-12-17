@@ -11,7 +11,7 @@ budgets, with a dated snapshot the nightly review can read. Deterministic: no LL
 One item per kind of turn or shared part, each with `chars`, estimated `tokens` and the `estimator` used:
 
 - `chat.full.<agent>`: a full-profile chat turn of each installed agent (`claude`, `codex`, `local`; installed
-  = its main account dir exists), with one entry per part in `parts`:
+  = its default account dir exists), with one entry per part in `parts`:
   - Codex-based agents (`codex`, `local`): Codex's base prompt, skills list, permissions + environment (from
     the newest session file in the account's `CODEX_HOME`; "no session yet" before the first turn), the host
     instructions, the memory rules + `MEMORY.md` index, the global `AGENTS.md`, Codex's built-in tools (a

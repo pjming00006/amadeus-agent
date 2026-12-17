@@ -51,9 +51,5 @@
     "local",
     "deepseek"
   ],
-  "accounts": [
-    "main",
-    "alt"
-  ],
   "notes": "No forum login: never set NITAN_USERNAME/NITAN_PASSWORD or a user API key (the server's HOME is read-only, so its /auth page can't save one). Cloudflare bypass: approved by the owner on 2026-11-27 for this read-only, no-login, low-volume use. Upstream's curl_cffi wrapper (Chrome TLS impersonation) runs on {python}, this server's own hash-locked venv (python-requirements.txt). cloudscraper is not installed (Cloudflare answers it with 403 from the AWS IP, and upstream's default 'both' mode doesn't fall through to curl_cffi on a 403), so --bypass_method curl_cffi; the startup import check then logs a harmless 'Python dependencies are not fully installed' warning. If the bypass fails, upstream falls back to plain fetch and the tool returns the HTTP error (see docs/MCP.md, Nitan)."
 }
