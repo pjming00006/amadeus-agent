@@ -29,6 +29,8 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
 host/providers/<name>/cli-pin.json  the CLI's pinned version + sha256s (scripts/cli-pin.py, make cli-pin; installed
                             only through common.sh pinned_download; .github/workflows/cli-pin.yml checks weekly)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
+host/providers/<name>/cost.py   optional: how its turns are priced (cost kind, token meaning, own price(); contract in
+                            lib/tracing/turn_cost.py)
 host/providers/claude/route_trace.py  appends redacted event summaries for Claude's unverified ordered failures
 host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_host/mcp_sync.py)
 host/providers/<name>/retention.py  optional: the CLI's raw session logs in one account dir and how to turn its own
@@ -64,7 +66,7 @@ host/lib/model_capabilities.py shared typed settings vocabulary and read-only pr
                             windows per profile and the chat compaction point
 host/providers/<name>/capabilities.py capability facts and observed launch settings; chat_launch maps the chat
                             compaction point to the CLI (docs/architecture/chat-compaction.md)
-host/providers/codex/rollout.py  the context window and last call size from a Codex session's rollout file
+host/providers/codex/rollout.py  the context window, last call size and model from a Codex session's rollout file
 host/lib/chat/capability_card.py Telegram capability card backed by the same reports
 host/lib/named_profiles.py  root-approved profile catalog for routing, capability reports and launch defaults;
                             ra_common/agent_profiles.py owns the on-disk format and retired IDs
@@ -224,6 +226,8 @@ host/lib/tracing/tracing.py         trace ids (RA_TRACE_ID, kept through sudo fo
                             denied/unfinished calls too (lib/tracing/tool_markers.py: Claude's start markers in tools/.pending,
                             turned into events at Stop/SessionEnd or by `tracing.py flush-pending`);
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
+host/lib/tracing/turn_cost.py      a turn's total_cost_usd, cost_kind and cost_status: the CLI's cost, a provider's cost.py
+                            or the price data (gateway/model_prices.json, gateway/models.json); docs/architecture/cost.md
 host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
 host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls; turns/ actions only
@@ -279,6 +283,7 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
                             tailnet (ra-homeline --install: credential + drop-in; --spool-laptop: its outbox ->
                             trace events + activity); docs/architecture/laptop-browser.md
 host/gateway/               the model gateway (docs/architecture/model-gateway.md): models.json (aliases -> backends),
+                            model_prices.json (list prices for models CLIs call directly: turn costs),
                             litellm.json (the pin + "omit") -> requirements.txt (hash-locked: scripts/mcp-lock.sh gateway)
 host/lib/gateway/           model_gateway.py (root: install from agentctl, config from agent_settings, root-only keys
                             via `make gateway-secret`, status/brief, client file for harnesses), gateway_hooks.py

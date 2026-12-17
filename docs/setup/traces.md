@@ -126,7 +126,7 @@ order by cohort, run_kind, starting_provider, starting_model"
 
 `starting_provider` and `starting_model` come from the first turn. A missing model stays null even if a
 later turn reports a model. Claude reports the model with the largest cost for the invocation and Codex
-supplies a configured model when known. The per-run query also lists the providers, models and gateway
+supplies a configured model, else the one its session's rollout file names. The per-run query also lists the providers, models and gateway
 aliases observed across the full route. The cohort query groups automatic fallback with runs that started
 on the same provider and model. Its token and timing distributions cover the whole run, including any
 fallback work. Manual Telegram continuation starts a separate trace and has its own group. A fallback-only

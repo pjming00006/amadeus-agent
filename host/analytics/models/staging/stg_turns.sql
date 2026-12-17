@@ -5,6 +5,7 @@
   'entry': 'VARCHAR', 'role': 'VARCHAR', 'round': 'INTEGER', 'task_id': 'VARCHAR', 'job_id': 'VARCHAR',
   'provider': 'VARCHAR', 'account': 'VARCHAR', 'model': 'VARCHAR', 'session_id': 'VARCHAR', 'resumed': 'BOOLEAN',
   'duration_ms': 'BIGINT', 'wall_ms': 'BIGINT', 'num_turns': 'INTEGER', 'total_cost_usd': 'DOUBLE',
+  'cost_kind': 'VARCHAR', 'cost_status': 'VARCHAR',
   'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT, cache_read_input_tokens BIGINT, cache_creation_input_tokens BIGINT)',
   'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'fallback': 'BOOLEAN', 'message_chars': 'BIGINT', 'attachments': 'INTEGER',
   'attempt_id': 'VARCHAR', 'execution_config_id': 'VARCHAR', 'destination_id': 'VARCHAR', 'execution': 'JSON',
@@ -38,6 +39,9 @@ select
   wall_ms,
   num_turns,
   total_cost_usd as cost_usd,
+  -- reported / billed_estimate / subscription_equivalent, and why a cost is null (lib/tracing/turn_cost.py)
+  cost_kind,
+  cost_status,
   usage.input_tokens as reported_input_tokens,
   case
     when provider = 'codex' or provider in {{ gateway_providers() }} then

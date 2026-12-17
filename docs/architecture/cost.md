@@ -38,3 +38,36 @@ tail; `task_idle_stop_minutes = 0` brings that back). The idle tail is `idle_sto
 after the last activity. A lower value saves a little
 per wake; a higher one avoids waiting for boots. `envs/account` emails you when **total** account spend
 passes $25 and $50 in a month (an always-on host alone now passes $25).
+
+### Per-turn LLM cost
+
+Every turn event (traces `turns/`, [Tracing](tracing.md)) records `total_cost_usd` with a `cost_kind`, so
+reports can sum like with like:
+
+- `reported`: the agent CLI reported the cost itself.
+- `billed_estimate`: a metered API (for example a model behind the model gateway) priced from the turn's tokens.
+  Close to the bill, but the vendor's bill is the real number.
+- `subscription_equivalent`: a subscription login priced at the API list price for the same tokens. An estimate
+  of the value used; nobody is billed per token.
+
+`cost_status` says why a cost is null: `unknown_model` (the turn didn't say which model ran), `unpriced_model`
+(no price data), `no_usage` (no token counts), `price_error`. The trace is written either way.
+
+One provider-neutral step prices a turn (`host/lib/tracing/turn_cost.py`): the CLI's own cost, else the
+provider's optional hook `host/providers/<name>/cost.py` (`COST_KIND`, `INPUT_INCLUDES_CACHE_READS`, an
+optional `price()`), else the price data. It prices the turn's `usage`, or `cost_usage` when the provider
+sets it because its `usage` is a running session total (Codex). Prices are data, never code, each with its source URL and read
+date:
+
+- `host/gateway/model_prices.json`: models agent CLIs call directly (list prices).
+- `host/gateway/models.json`: the gateway's aliases (`price_source`, `price_read`). The gateway meters calls
+  with the same rates and formula (`lib/gateway/gateway_pricing.py`); a test keeps a model priced in both files
+  at the same rates.
+
+To add a provider's prices: add its models to `model_prices.json` (or a gateway alias to `models.json`) with
+`cost_per_mtok` [input, output] in USD per million tokens, `cost_per_mtok_cache_hit` if cached input is
+cheaper, and `source` / `read`. If the provider isn't a subscription login, or its CLI counts input tokens
+without the cache reads, add `cost.py` to its directory. No tracing or chat code changes.
+
+Prices are standard-tier, short-context rates read on the date given; they go stale when a vendor changes
+them. Long-context surcharges aren't applied (a turn sums many requests).
