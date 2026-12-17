@@ -123,8 +123,10 @@ Parked conversations keep their profile IDs. The bridge passes the profile's mod
 - `LOCAL_ALIAS_DEFAULT`: the alias when the setting is unset.
 - `LOCAL_ALIASES`: the aliases the setting may name (empty: any).
 
-The GPU wake and the `local-model` feature follow the client file's `self_hosted` list, so a hosted alias never
-wakes the box. `providers/deepseek/mcp.py` runs `local/mcp.py`'s code with `PROVIDER = "deepseek"`. The literal
+Readiness is local's too: the same checks before each turn, including the wait for a gateway that is still
+starting ([model-gateway.md](model-gateway.md#readiness) "Readiness"). The GPU wake and the `local-model` feature
+follow the client file's `self_hosted` list, so a hosted alias never wakes the box.
+`providers/deepseek/mcp.py` runs `local/mcp.py`'s code with `PROVIDER = "deepseek"`. The literal
 lines other code greps for (`ACCOUNT_DIR=.codex-deepseek`, `USES_MODEL_GATEWAY=1`, `SKILLS_DIR`, `CLI_COMMAND`,
 `provider_chat()`) are in its own `provider.sh`. It has no `PROMPT_PROFILE` line, so it gets the full profile.
 

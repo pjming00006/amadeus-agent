@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import types
 import tomllib
 import unittest
@@ -268,6 +269,13 @@ class GatewayChatHarness(unittest.TestCase):
                            'printf "%s\\n" "CODEX_HOME=$CODEX_HOME" "KEY=$RA_GATEWAY_API_KEY" >"$HOME/env"\n'
                            'cat "$HOME/events"; exit "${FAKE_CODEX_RC:-0}"\n')
         self.gateway = self.liveness_server()
+        # ra-gateway.service's state for `systemctl is-active`: the Nth word of FAKE_GATEWAY_STATES for the Nth
+        # call, the last word after that (default inactive: no wait for a gateway that isn't answering).
+        self.fake("systemctl", 'printf "%s\\n" "$*" >>"$HOME/systemctl"\n'
+                               'read -ra states <<<"${FAKE_GATEWAY_STATES:-inactive}"\n'
+                               'i=$(($(wc -l <"$HOME/systemctl") - 1))\n'
+                               '[ "$i" -lt "${#states[@]}" ] || i=$((${#states[@]} - 1))\n'
+                               'echo "${states[$i]}"; [ "${states[$i]}" = active ]\n')
         self.fake("sudo", 'printf "%s\\n" "$@" >>"$HOME/sudo"\n'
                           '[ "$3" = status ] && printf "%s\\n" "${FAKE_GPU_STATUS:-}"\n'
                           'exit "${FAKE_SUDO_RC:-0}"\n')
@@ -306,12 +314,14 @@ class GatewayChatHarness(unittest.TestCase):
              "self_hosted": list(self_hosted), "trace_header": "x-ra-trace-id", "text_only": list(text_only),
              "context_windows": {"local-qwen": 45056} if windows is None else windows}))
 
-    def chat(self, settings=None, session="", **env):
+    def chat(self, settings=None, session="", prelude="", **env):
+        """provider_chat's JSON line (its stderr in self.stderr). PRELUDE: shell lines run after sourcing."""
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"provider": "claude", "settings": {"tool_trace": "off", **(settings or {})}}))
         base = {k: v for k, v in os.environ.items()
                 if k not in ("CODEX_HOME", "RA_GATEWAY_API_KEY", "RA_CODEX_SANDBOX")}
-        script = (f". '{ROOT}/host/lib/common.sh'; . '{self.PROVIDER_DIR}/provider.sh'; provider_chat '{session}'")
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{self.PROVIDER_DIR}/provider.sh'; {prelude}\n"
+                  f"provider_chat '{session}'")
         p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hello", capture_output=True,
                            text=True, timeout=60, env=dict(
                                base, HOME=str(self.tmp), PATH=f"{self.bin}:{base.get('PATH', '/usr/bin:/bin')}",
@@ -319,6 +329,7 @@ class GatewayChatHarness(unittest.TestCase):
                                RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"), RA_GPU_TOOL=str(self.gpu),
                                **env))
         self.assertEqual(p.returncode, 0, p.stderr)
+        self.stderr = p.stderr
         return json.loads(p.stdout.strip().splitlines()[-1])
 
     def args(self):
@@ -540,6 +551,98 @@ class LocalChatTest(GatewayChatHarness):
         self.assertNotIn("local-model", features("bad alias;x"))
         (self.tmp / "client.json").unlink()
         self.assertEqual(features("local-qwen"), ["images", "documents"], "gateway off: nothing to wake")
+
+
+WAITING = "waiting for the model gateway to start"
+FAST_WAIT = "LOCAL_GATEWAY_POLL_SECONDS=0.1"
+
+
+class GatewayStartWaitCases:
+    """local_gateway_wait, shared by every gateway provider: a first liveness probe that fails while
+    ra-gateway.service is active or activating polls until the gateway answers or the ceiling passes (patched
+    small here). Mixed into a GatewayChatHarness (tests/test_deepseek_provider.py runs them for deepseek)."""
+
+    def probe_server(self, answer_after=None):
+        """A /health/liveliness that answers 503 until ANSWER_AFTER seconds after its first probe (None: never),
+        then 200; the client file points at it. Returns the list of probe times."""
+        hits = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(time.monotonic())
+                ready = answer_after is not None and hits[-1] - hits[0] >= answer_after
+                self.send_response(200 if ready and self.path == "/health/liveliness" else 503)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        client = json.loads((self.tmp / "client.json").read_text())
+        client["base_url"] = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        (self.tmp / "client.json").write_text(json.dumps(client))
+        return hits
+
+    def systemctl_calls(self):
+        f = self.tmp / "systemctl"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_waits_for_a_starting_gateway_then_runs_the_turn(self):
+        for state in ("activating", "active"):
+            self.setUp()
+            hits = self.probe_server(answer_after=0.5)
+            out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=30; {FAST_WAIT}", FAKE_GATEWAY_STATES=state)
+            self.assertEqual((out["text"], out["error"]), ("hi from qwen", None), state)
+            self.assertNotIn("unavailable", out)
+            self.assertGreater(len(hits), 2, "polled until it answered")
+            self.assertEqual(self.stderr.count(WAITING), 1, self.stderr)
+            self.assertIn("is-active ra-gateway.service", self.systemctl_calls())
+            self.assertTrue((self.tmp / "args").exists(), "codex ran")
+
+    def test_gives_up_after_the_ceiling(self):
+        hits = self.probe_server(answer_after=None)
+        start = time.monotonic()
+        out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=1; {FAST_WAIT}", FAKE_GATEWAY_STATES="activating")
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited [1-3] s for it to start\)$")
+        self.assertEqual(out["error"], f"{self.agent()} isn't available: {out['unavailable']}")
+        self.assertGreater(len(hits), 2, "polled until the ceiling")
+        self.assertEqual(self.stderr.count(WAITING), 1, self.stderr)
+        self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+
+    def test_no_wait_when_the_unit_is_down(self):
+        for state in ("inactive", "failed", "unknown"):
+            self.setUp()
+            hits = self.probe_server(answer_after=None)
+            out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=30; {FAST_WAIT}", FAKE_GATEWAY_STATES=state)
+            self.assertEqual(out["unavailable"], "the model gateway isn't answering", state)  # as before
+            self.assertEqual(len(hits), 1, "one probe, no wait")
+            self.assertNotIn(WAITING, self.stderr)
+            self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+
+    def test_stops_waiting_when_the_unit_fails(self):
+        hits = self.probe_server(answer_after=None)
+        start = time.monotonic()
+        out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=60; {FAST_WAIT}",
+                        FAKE_GATEWAY_STATES="activating activating failed")
+        self.assertLess(time.monotonic() - start, 15, "didn't wait for the ceiling")
+        self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited \d+ s for it to start\)$")
+        self.assertEqual(len(hits), 3, "the first probe and one per poll while the unit was starting")
+        self.assertEqual(len(self.systemctl_calls()), 3)
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class LocalGatewayStartWaitTest(GatewayStartWaitCases, GatewayChatHarness):
+    def agent(self):
+        return "local"
+
+    def test_unit_name_is_the_gateways(self):
+        text = (LOCAL / "provider.sh").read_text()
+        self.assertIn(f"\nLOCAL_GATEWAY_UNIT={model_gateway.UNIT}\n", text)
+        self.assertIn("\nLOCAL_GATEWAY_START_SECONDS=120\n", text)
+        self.assertIn("\nLOCAL_GATEWAY_POLL_SECONDS=2\n", text)
 
 
 class ReplyParsingTest(unittest.TestCase):
