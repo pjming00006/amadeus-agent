@@ -172,6 +172,8 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None
         "fallback": bool(fallback), "message_chars": _int(message_chars), "attachments": _int(attachments) or 0,
         "queue_ms": _int(queue_ms), "slot_wait_ms": _int(slot_wait_ms), "concurrency": _int(concurrency),
     }
+    from tracing import turn_cost  # cost_kind, cost_status too; lazily: the gateway units don't load it
+    event.update(turn_cost.for_metrics(provider, event["model"], m, event["usage"], t or now()))
     if execution:
         event.update(execution=execution, attempt_id=execution["attempt_id"],
                      execution_config_id=execution["execution_config_id"], destination_id=execution["destination_id"])
