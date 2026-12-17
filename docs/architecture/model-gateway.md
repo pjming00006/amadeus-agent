@@ -217,6 +217,26 @@ release pipeline; both shipped Python startup hooks that stole credentials). So:
 - Dependabot only raises security updates for this lock (version updates go through the lock script).
 - Even so, the network rules above are the backstop: a bad release can't reach anything but the allowlisted APIs.
 
+#### Readiness
+
+`ra-gateway.service` is `Type=simple`, so systemd reports it active as soon as LiteLLM's process starts, while
+LiteLLM is still loading. A turn sent right after a host wake can land in that gap.
+
+Before each turn, every gateway provider (`local`, `deepseek`, and any provider that sources
+`providers/local/provider.sh`) runs the same check, `local_gateway_wait`:
+
+1. The liveness probe (`/health/liveliness`, no key) answers within 5 s: the turn runs.
+2. It doesn't, and `systemctl is-active ra-gateway.service` (no sudo) says `active` or `activating`: one stderr
+   line, `waiting for the model gateway to start`, then the probe again every 2 s (`LOCAL_GATEWAY_POLL_SECONDS`).
+   It stops when the probe answers (the turn runs), when 120 s have passed (`LOCAL_GATEWAY_START_SECONDS`), or
+   when the unit is no longer active or activating.
+3. Otherwise the turn falls back as before, with `the model gateway isn't answering`. After a wait the reason
+   adds `(waited <N> s for it to start)`.
+
+Nothing is sent to the owner while it waits. Accepted for now (owner decision 2026-12-17): the first turn after
+a wake is slower by the gateway's start time, and a gateway that takes longer than the ceiling still fails the
+turn.
+
 #### Status
 
 - `sudo agentctl gateway status` (`make gateway-status`): both units with memory, the liveness probe, each alias

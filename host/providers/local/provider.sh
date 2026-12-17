@@ -19,11 +19,12 @@
 # A provider that sources this file (providers/deepseek) reads the same settings under its own name
 # (LOCAL_AGENT below: deepseek_model_alias, ...).
 #
-# Not available -> fallback: when the gateway is off or not answering, the alias isn't set up (or the gateway
-# answers 5xx, e.g. its 503), the GPU box doesn't become healthy, or the turn times out, provider_chat prints
-# its JSON line with "unavailable": "<plain reason>" (and "error"); the bridge then runs the turn on
-# agent_settings.chat_fallback with one line saying why (lib/chat/telegram_bridge.py). There are no usage
-# limits: "limited" is never reported, and /usage says "not applicable" (usage.py).
+# Not available -> fallback: when the gateway is off or not answering (after waiting while it is still starting:
+# local_gateway_wait), the alias isn't set up (or the gateway answers 5xx, e.g. its 503), the GPU box doesn't
+# become healthy, or the turn times out, provider_chat prints its JSON line with "unavailable": "<plain reason>"
+# (and "error"); the bridge then runs the turn on agent_settings.chat_fallback with one line saying why
+# (lib/chat/telegram_bridge.py). There are no usage limits: "limited" is never reported, and /usage says "not
+# applicable" (usage.py).
 #
 # No provider_native_memory: the bridge appends the shared-memory rules (lib/agent_memory.py).
 #
@@ -176,7 +177,8 @@ local_gateway_ready() {
 }
 
 # local_ready ALIAS: exit 0 when a turn can go to the gateway; else prints the plain reason (exit 1).
-# Wakes the GPU box first for a self-hosted alias, when the wake tool is installed.
+# Wakes the GPU box first for a self-hosted alias, when the wake tool is installed, and waits for a gateway that
+# is still starting (local_gateway_wait).
 local_ready() {
   local alias=$1
   local_gateway_ready "$alias" || return 1
@@ -194,12 +196,51 @@ local_ready() {
       return 1
     fi
   fi
-  local base; base=$(local_client base_url)
-  if ! python3 -I -c 'import sys, urllib.request
-urllib.request.urlopen(sys.argv[1], timeout=5).close()' "${base%/v1}/health/liveliness" >/dev/null 2>&1; then
-    echo "the model gateway isn't answering"
-    return 1
+  local_gateway_wait "$(local_client base_url)"
+}
+
+# Waiting for a gateway that is just starting. ra-gateway.service is Type=simple, so systemd calls it active as
+# soon as LiteLLM's process starts, while LiteLLM is still loading (right after a host wake). A turn whose first
+# probe fails while the unit is active or activating polls the probe every LOCAL_GATEWAY_POLL_SECONDS until it
+# answers or LOCAL_GATEWAY_START_SECONDS have passed, then falls back as before. The ceiling is a bound on how
+# long a turn waits, not a measured start time: a gateway that takes longer still fails the turn. Constants, not
+# settings (tests set them after sourcing this file). The unit name is model_gateway.py's UNIT.
+LOCAL_GATEWAY_UNIT=ra-gateway.service
+LOCAL_GATEWAY_START_SECONDS=120
+LOCAL_GATEWAY_POLL_SECONDS=2
+
+# local_gateway_answers BASE_URL: exit 0 when the gateway's liveness probe (/health/liveliness, no key) answers
+# within 5 s.
+local_gateway_answers() {
+  python3 -I -c 'import sys, urllib.request
+urllib.request.urlopen(sys.argv[1], timeout=5).close()' "${1%/v1}/health/liveliness" >/dev/null 2>&1
+}
+
+# local_gateway_starting: exit 0 while ra-gateway.service is active or activating (`systemctl is-active`, which
+# any user may run: no sudo). No systemctl or no such unit counts as not starting.
+local_gateway_starting() {
+  local state
+  state=$(systemctl is-active "$LOCAL_GATEWAY_UNIT" 2>/dev/null) || true
+  case "$state" in active | activating) return 0 ;; esac
+  return 1
+}
+
+# local_gateway_wait BASE_URL: exit 0 once the gateway answers, waiting while it is just starting (above); else
+# prints the plain reason (exit 1), with how long it waited when it did. One stderr line when it waits.
+local_gateway_wait() {
+  local base=$1 start=$SECONDS waited=""
+  local_gateway_answers "$base" && return 0
+  if local_gateway_starting; then
+    echo "waiting for the model gateway to start" >&2
+    while [ $((SECONDS - start)) -lt "$LOCAL_GATEWAY_START_SECONDS" ]; do
+      sleep "$LOCAL_GATEWAY_POLL_SECONDS"
+      local_gateway_answers "$base" && return 0
+      local_gateway_starting || break
+    done
+    waited=" (waited $((SECONDS - start)) s for it to start)"
   fi
+  echo "the model gateway isn't answering$waited"
+  return 1
 }
 
 # The [model_providers.ra-gateway] table in the account's config.toml (base URL from the client file).
