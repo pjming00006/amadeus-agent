@@ -63,8 +63,9 @@ The host, not each CLI, decides how long raw CLI session logs stay. One owner se
 - **When:** `remote-agent-raw-log-retention.timer` runs `lib/raw_log_retention.py` as the agent user nightly at
   10:15 UTC. A run missed while the host was stopped runs after the next boot.
 - **Where:** every existing account dir of every provider with a `providers/<name>/retention.py` adapter. The
-  dirs come from each `provider.sh` (`ACCOUNT_DIR`, plus `-work`), so `~/.claude`, `~/.claude-alt`, `~/.codex`,
-  `~/.codex-alt`, `~/.codex-local` and `~/.codex-deepseek` today.
+  dirs come from each `provider.sh` (`ACCOUNT_DIR`, plus `-NAME` for every non-default account in
+  `agent_settings.accounts`), e.g. `~/.claude`, `~/.claude-NAME`, `~/.codex`, `~/.codex-NAME`, `~/.codex-local` and
+  `~/.codex-deepseek`.
 - **What:** Claude's per-session paths (`projects/<project>/<session>.jsonl` and `<session>/`,
   `file-history/<session>/`, `image-cache/<session>/`, `uploads/<session>/`, and the entries of `plans/`,
   `debug/`, `paste-cache/`, `session-env/`, `shell-snapshots/`, `tasks/`, `todos/`). Codex's

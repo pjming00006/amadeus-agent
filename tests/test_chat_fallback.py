@@ -471,7 +471,7 @@ class CodexChatFlagsTest(unittest.TestCase):
                                 {"type": "turn.completed"})
                         + "EOF\n")
         fake.chmod(0o755)
-        self.work = self.tmp / "alt"
+        self.work = self.tmp / "workdir"
         self.work.mkdir()
 
     def chat(self, settings=None, session="", **env):
@@ -673,8 +673,8 @@ class BridgeFallbackTest(unittest.TestCase):
         self.transcripts()
         self.set_chain(["claude-alt", "claude-main"])
         tb.new_conversation(self.state, "1", "claude-alt")
-        self.say("work question")
-        self.state["1"]["previous_summary"] = "work summary"
+        self.say("alt question")
+        self.state["1"]["previous_summary"] = "alt summary"
         old = self.state["1"]["conv_id"]
         accounts, prompts = [], []
         real = self.fake_agent
@@ -690,22 +690,23 @@ class BridgeFallbackTest(unittest.TestCase):
             self.say("follow-up")
         self.assertEqual(accounts, ["alt", "main"])
         for attempt in prompts:  # the original try on claude-alt and the fallback alike
-            self.assertNotIn("work summary", attempt)
+            self.assertNotIn("alt summary", attempt)
         prompt = self.calls[-1][2]
-        self.assertIn("> work question\n", prompt)
+        self.assertIn("> alt question\n", prompt)
         self.assertTrue(prompt.endswith("\n\nfollow-up"), prompt)
         chat = self.state["1"]
         self.assertEqual((chat["profile_id"], chat["handoff"]["from"]), ("claude-main", [old]))
         self.assertIn("/new claude-alt switches back", self.tg.texts()[-2])
 
     def test_fallback_chains_a_pending_switch_model_pointer(self):
-        """The live repro, through the real bridge worker: cmain turns -> Switch model ▸ dflash (deepseek-flash) -> a dflash
-        turn -> Switch model ▸ calt (claude-alt) -> calt's first turn hits its usage limit (its pointer still pending)
-        -> the fallback on another account (claude-main) quotes the cmain and dflash turns, each once."""
+        """Two switches in a row, through the real bridge worker: turns on claude-main -> Switch model ▸ deepseek-flash ->
+        a deepseek-flash turn -> Switch model ▸ claude-alt -> its first turn hits its usage limit (its pointer still
+        pending) -> the fallback on another account (claude-main) quotes the claude-main and deepseek-flash turns,
+        each once."""
         self.transcripts()
         self.set_chain(["claude-alt", "claude-main"])
         tb.chat_agents = lambda: ["claude", "codex", "deepseek"]
-        self.enterContext(mock.patch.object(tb.chat_selection, "check_work_dir"))  # the alt login's directory
+        self.enterContext(mock.patch.object(tb.chat_selection, "check_account_dir"))  # the alt login's directory
         bridge = self.bridge()
         self.through(bridge, {"text": "cmain one"})
         self.through(bridge, {"text": "cmain two"})
@@ -738,7 +739,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual(prompt.count("> --- Reply (claude-main):\n"), 2)
         self.assertEqual(prompt.count("> --- Reply (deepseek-flash):\n"), 1)
         self.assertNotIn("> calt one", prompt, "calt's failed turn isn't a turn")
-        self.assertTrue(prompt.endswith("\n\nccw one"), prompt)
+        self.assertTrue(prompt.endswith("\n\ncalt one"), prompt)
         chat = self.state["1"]
         self.assertEqual(chat["profile_id"], "claude-main")
         self.assertEqual(chat["handoff"]["from"], [cmain, dflash, calt])
@@ -787,7 +788,7 @@ class BridgeFallbackTest(unittest.TestCase):
         seen = []
         real = self.fake_agent
 
-        def fake(agent, session, text, *args, account=None, **k):  # every main login is at its limit
+        def fake(agent, session, text, *args, account=None, **k):  # every default-account login is at its limit
             seen.append(self.state["1"]["conv_id"])
             if account == "main":
                 self.calls.append((agent, session, text))
@@ -1007,30 +1008,30 @@ class BridgeFallbackTest(unittest.TestCase):
         owner's reactions) isn't carried, as after Switch model ▸. A saved previous_summary is ignored."""
         self.transcripts()
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
-        self.replies["personal history"] = "Earlier assistant excerpt"
-        self.say("personal history")
+        self.replies["main history"] = "Earlier assistant excerpt"
+        self.say("main history")
         chat = self.state["1"]
-        chat["previous_summary"] = "personal summary"
+        chat["previous_summary"] = "main summary"
         message_id, = self.tg.sent[-1]["ids"]
         self.assertIsNotNone(tb.chat_reactions.note(chat, {"message_id": message_id, "emoji": ["👍"]}))
         first = ("old-s", "at capacity", {"unavailable": "at capacity", "safe_retry": "capacity"})
         second = (None, "at capacity", {"unavailable": "at capacity", "safe_retry": "capacity"})
         with mock.patch.object(tb, "run_agent", side_effect=[first, second, ("new-s", "done", None)]) as run:
-            self.say("answer this", reply_to={"message_id": message_id, "from": "bot", "text": "Quoted personal reply"})
+            self.say("answer this", reply_to={"message_id": message_id, "from": "bot", "text": "Quoted main reply"})
         self.assertEqual([(c.args[0], c.kwargs["account"]) for c in run.call_args_list],
                          [("claude", "main"), ("codex", "alt"), ("codex", "main")])
         original = run.call_args_list[0].args[2]
         self.assertIn("reacted 👍", original)
         self.assertIn("Earlier assistant excerpt", original)
-        self.assertIn("Quoted personal reply", original)
-        self.assertNotIn("personal summary", original)
+        self.assertIn("Quoted main reply", original)
+        self.assertNotIn("main summary", original)
         for handoff in run.call_args_list[1:]:
             prompt = handoff.args[2]
             self.assertTrue(prompt.endswith("\n\nanswer this"), prompt)
-            self.assertEqual(prompt.count("> personal history\n"), 1)
+            self.assertEqual(prompt.count("> main history\n"), 1)
             self.assertEqual(prompt.count("> Earlier assistant excerpt\n"), 1)
-            self.assertNotIn("personal summary", prompt)
-            for context in ("reacted 👍", "Quoted personal reply"):
+            self.assertNotIn("main summary", prompt)
+            for context in ("reacted 👍", "Quoted main reply"):
                 self.assertNotIn(context, prompt)
         chat = self.state["1"]
         self.assertTrue(chat["history"][0]["text"].endswith("answer this"))
@@ -1038,23 +1039,23 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertTrue(switched.startswith("🔀 Switched profile\nProfile: codex-main\nReason: "))
         self.assertIn("/new claude-main switches back", switched)
 
-    def park_work_conversation(self):
-        self.state["1"] = dict(tb.new_chat("claude", "alt"), session="work-session")
+    def park_alt_conversation(self):
+        self.state["1"] = dict(tb.new_chat("claude", "alt"), session="alt-session")
         chat = tb.conversations.ensure(self.state["1"], "claude")
         original = chat["conv_id"]
-        tb.conversations.index(chat, [42], original, text="Private work reply")
+        tb.conversations.index(chat, [42], original, text="Private alt reply")
         tb.conversations.start_new(chat, "codex-main")
         chat["session"] = "open-session"
         return original
 
     def test_reply_to_unavailable_parked_destination_obeys_chat_mode(self):
-        reply = {"message_id": 42, "from": "bot", "text": "Private work reply"}
+        reply = {"message_id": 42, "from": "bot", "text": "Private alt reply"}
         for mode in ("none", "top"):
-            for missing in ("provider", "work directory"):
+            for missing in ("provider", "account directory"):
                 with self.subTest(mode=mode, missing=missing):
                     self.state.clear()
                     self.tg = FakeTelegram()
-                    original = self.park_work_conversation()
+                    original = self.park_alt_conversation()
                     agents = ["codex"] if missing == "provider" else ["claude", "codex"]
                     cfg = {"chain": ["codex-main", "claude-alt"], "rules": {"chat": {"mode": mode}}}
                     with mock.patch.object(tb.job_routes, "load", return_value=cfg), \
@@ -1076,12 +1077,12 @@ class BridgeFallbackTest(unittest.TestCase):
                         run.assert_called_once()
                         self.assertEqual(run.call_args.args[:2], ("codex", None))
                         self.assertIn("answer this", run.call_args.args[2])
-                        self.assertNotIn("Private work reply", run.call_args.args[2])
-                        self.assertEqual(self.state["1"]["convs"][original]["session"], "work-session")
+                        self.assertNotIn("Private alt reply", run.call_args.args[2])
+                        self.assertEqual(self.state["1"]["convs"][original]["session"], "alt-session")
                         self.assertIn("/new claude-alt switches back", self.tg.texts()[-2])
 
     def test_reply_to_unavailable_parked_destination_with_legacy_routing(self):
-        self.park_work_conversation()
+        self.park_alt_conversation()
         with mock.patch.object(tb, "chat_agents", return_value=["codex"]):
             self.say("answer this", reply_to={"message_id": 42, "from": "bot", "text": "Previous reply"})
         self.assertEqual(self.calls[-1][:2], ("codex", "open-session"))
@@ -1139,10 +1140,10 @@ class BridgeFallbackTest(unittest.TestCase):
 
     def test_auto_task_uses_the_default_agent_at_fire_time(self):
         text, buttons = self.fire()
-        self.assertEqual(text, "**⏰ t1 · Daily**\nRan on claude\\-personal\\.\n\nclaude says: run it")
+        self.assertEqual(text, "**⏰ t1 · Daily**\nRan on claude\\-main\\.\n\nclaude says: run it")
         self.assertIsNone(buttons)
         tb.default_agent = lambda: "codex"  # owner switched agent_provider since the task was made
-        self.assertEqual(self.fire()[0], "**⏰ t1 · Daily**\nRan on codex\\-personal\\.\n\ncodex says: run it")
+        self.assertEqual(self.fire()[0], "**⏰ t1 · Daily**\nRan on codex\\-main\\.\n\ncodex says: run it")
         self.assertEqual([c[0] for c in self.calls], ["claude", "codex"])
         self.assertEqual(self.state, {}, "tasks don't touch the chat's conversation")
 
@@ -1198,7 +1199,7 @@ class BridgeFallbackTest(unittest.TestCase):
         for reply in ("NO_UPDATE: the hotel hasn't replied", "No update", "claude error: NO_UPDATE"):
             self.replies["check"] = reply
             self.scheduled({"id": "t1", "summary": "Daily"}, "check")
-            self.assertEqual(self.tg.texts()[-1], f"**⏰ t1 · Daily**\nRan on claude\\-personal\\.\n\n{reply}")
+            self.assertEqual(self.tg.texts()[-1], f"**⏰ t1 · Daily**\nRan on claude\\-main\\.\n\n{reply}")
         self.replies["NO_UPDATE"] = "NO_UPDATE"
         self.say("NO_UPDATE")  # a chat reply is always sent
         self.assertEqual(self.tg.texts()[-1], "NO_UPDATE")
@@ -1367,7 +1368,7 @@ class UnattendedReplayTest(unittest.TestCase):
         return [(e["meta"]["position"], e["meta"]["candidate"], e["outcome"], e["reason"]) for e in events
                 if e.get("action") == "route.resolve" and e["outcome"] != "started"]
 
-    def test_work_limit_then_personal_limit_then_codex_work(self):
+    def test_alt_limit_then_main_limit_then_codex_alt(self):
         replies = {("claude", "alt"): self.claude(CLAUDE_EXTRA_STATUS,
                                                   claude_assistant(CLAUDE_WORK_LIMIT["result"], "rate_limit"),
                                                   terminal=CLAUDE_WORK_LIMIT),

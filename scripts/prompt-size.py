@@ -113,8 +113,9 @@ def tool_schema_chars(server):
 
 
 def mcp_servers(agent, profile, settings):
-    """The servers mcp_sync would register for the agent's main account with this profile."""
-    servers = mcp_sync.desired(mcp_registry.load(LIB.parent), agent, "main")
+    """The servers mcp_sync would register for the agent's default account with this profile."""
+    import accounts
+    servers = mcp_sync.desired(mcp_registry.load(LIB.parent), agent, accounts.default())
     mod = mcp_sync.load_provider(agent, LIB.parent)
     if mod is not None and hasattr(mod, "chosen"):
         keep = mod.chosen(dict(settings, **{f"{agent}_prompt_profile": profile}), profile)
@@ -130,10 +131,10 @@ def codex_based(agent):
 
 
 def instructions_file(agent, home=None):
-    """The CLI's own global instructions file in the main account dir (Claude: CLAUDE.md, Codex: AGENTS.md),
+    """The CLI's own global instructions file in the default account dir (Claude: CLAUDE.md, Codex: AGENTS.md),
     or None. On this host both link to the shared ~/agent-memory/INSTRUCTIONS.md (lib/shared-memory.sh)."""
     import accounts
-    d = accounts.config_dir(agent, accounts.DEFAULT, home)
+    d = accounts.config_dir(agent, accounts.default(), home)
     if d is None:
         return None
     f = d / ("AGENTS.md" if codex_based(agent) else "CLAUDE.md")
@@ -230,7 +231,7 @@ def table(agent, results):
 def main(argv=None):
     a = argparse.ArgumentParser(description="Measure a chat turn's prompt size per part")
     a.add_argument("--agent", default="local")
-    a.add_argument("--codex-home", help="default: the agent's personal CODEX_HOME (~/.codex-local for local)")
+    a.add_argument("--codex-home", help="default: the agent's default-account CODEX_HOME (~/.codex-local for local)")
     a.add_argument("--no-live", action="store_true", help="don't ask the MCP servers for their tools")
     args = a.parse_args(argv)
     import accounts
@@ -238,7 +239,7 @@ def main(argv=None):
         settings = host_config.settings()
     except (OSError, ValueError):
         settings = {}
-    home = args.codex_home or accounts.config_dir(args.agent, accounts.DEFAULT, pathlib.Path.home()) or \
+    home = args.codex_home or accounts.config_dir(args.agent, accounts.default(), pathlib.Path.home()) or \
         pathlib.Path(os.environ.get("CODEX_HOME", pathlib.Path.home() / ".codex"))
     session = session_parts(newest_session(home))
     results = {p: measure(args.agent, p, session, settings, not args.no_live) for p in prompt_profile.PROFILES}

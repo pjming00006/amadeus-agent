@@ -129,6 +129,12 @@ variable "agent_provider" {
   default     = ""
 }
 
+variable "accounts" {
+  description = "The host's agent_settings.accounts (comma-separated account names, default first), so older task pins map to the same profile IDs as on the host. \"\" = one account, main."
+  type        = string
+  default     = ""
+}
+
 variable "github_webhook_repos" {
   description = "owner/name of the repos whose GitHub webhook (POST <url>/github, make github-webhook) may ask the host to re-check its open agent PRs for conflicts (src/github_webhook.py). Anything else is refused before the secret is read. [] = webhook refuses everything."
   type        = list(string)

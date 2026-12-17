@@ -83,7 +83,7 @@ and search files. The other commands you may run are `git diff`, `git log`, `git
     follow-ups. Omit this field for any risk the brief does not explicitly accept.
   - `rule`: a relevant rule ID from the supplied policy, or `none`. The rule is a citation.
   - `policy_case` (optional): `money_or_owner_data`, `owner_data_loss`, `broken_deploy`, `merge_conflict`,
-    `wrong_chat` (delivery to the wrong chat),
+    `owner_setup_disclosure` (the diff describes the owner's real setup), `wrong_chat` (delivery to the wrong chat),
     `required_record` (the brief requires this metric or record), `required_behavior` (the brief requires
     handling this specific condition),
     `required_tests` (a failing check or missing coverage the brief requires), or `none`. Use the

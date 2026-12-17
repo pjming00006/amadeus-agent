@@ -596,7 +596,7 @@ class BridgeTest(Base):
 
     def test_a_resumed_correspondent_conversation_ignores_the_email_rule(self):
         self.route_email("codex", "alt")
-        self.test_resume_runs_in_the_original_conversation_with_the_reply_as_untrusted_data()  # claude, personal
+        self.test_resume_runs_in_the_original_conversation_with_the_reply_as_untrusted_data()  # claude, main
 
     def test_run_loop_ticks(self):
         spool_file([fwd()], t=int(time.time()))

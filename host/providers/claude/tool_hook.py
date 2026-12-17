@@ -267,7 +267,7 @@ def with_hooks(settings, cmd, enabled=True):
 
 def update_settings(path, change):
     """Apply change(settings) -> new settings to a settings.json. Writes only when something changes, through a
-    symlink (a alt account links the main file), keeping the file's mode and every other key. Returns
+    symlink (another account links the default file), keeping the file's mode and every other key. Returns
     "changed" / "unchanged"; raises on a file it can't parse. Also used by retention.py (cleanupPeriodDays)."""
     path = pathlib.Path(os.path.realpath(path))
     text = path.read_text() if path.exists() else ""

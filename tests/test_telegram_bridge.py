@@ -334,7 +334,7 @@ class BridgeTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertNotIn("second", self.agent_log)
         self.assertNotIn("reply to first", self.tg.texts(), "a killed turn sends nothing")
-        self.assertIn("**⏰ t1 · Daily**\nRan on fake \\(personal\\)\\.\n\nreply to do the task", self.tg.texts())
+        self.assertIn("**⏰ t1 · Daily**\nRan on fake \\(main\\)\\.\n\nreply to do the task", self.tg.texts())
         self.assertIn("reply to third", self.tg.texts())
         chat = self.chat_state()
         self.assertEqual({k: chat.get(k) for k in ("profile_id", "session", "new_at", "history", "title")},
@@ -349,7 +349,7 @@ class BridgeTest(unittest.TestCase):
         self.pump(lambda: "🆕 New conversation\nProfile: legacy:fake:main" in self.tg.texts())
         self.pump(lambda: len(self.tg.texts()) == 2)
         self.assertEqual(self.aborted, [])
-        self.assertEqual(self.tg.texts()[1], "**⏰ t1 · Daily**\nRan on fake \\(personal\\)\\.\n\nreply to do the task")
+        self.assertEqual(self.tg.texts()[1], "**⏰ t1 · Daily**\nRan on fake \\(main\\)\\.\n\nreply to do the task")
 
     def marker(self):
         return json.loads(self.marker_path.read_text())
@@ -493,7 +493,7 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
         self.sqs.send("second")
-        self.sqs.send("/new fake work")  # That profile is unknown or retired.
+        self.sqs.send("/new fake alt")  # That profile is unknown or retired.
         self.pump(lambda: "❌ Not changed, still using legacy:fake:main" in self.tg.texts())
         self.pump(lambda: "reply to second" in self.tg.texts())
         self.assertEqual((self.aborted, self.agent_log), ([], ["first", "second"]))
@@ -504,10 +504,10 @@ class BridgeTest(unittest.TestCase):
         self.agent_delay = 0.05
         self.bridge.state["1"] = {"agent": "fake", "account": "alt", "session": None, "new_at": 1000}
         self.sqs.send("/new claude-alt -- hello", sent=1000)
-        self.sqs.send("/new work", sent=900)  # older, redelivered
-        self.pump(lambda: "[legacy:fake:work] reply to hello" in self.tg.texts())
+        self.sqs.send("/new alt", sent=900)  # older, redelivered
+        self.pump(lambda: "[legacy:fake:alt] reply to hello" in self.tg.texts())
         self.pump(lambda: not self.sqs.messages)
-        self.assertEqual(self.tg.texts(), ["[legacy:fake:work] reply to hello"], "no 'Nothing changed' for a replay")
+        self.assertEqual(self.tg.texts(), ["[legacy:fake:alt] reply to hello"], "no 'Nothing changed' for a replay")
 
     def test_unknown_command_is_answered_immediately(self):
         self.sqs.send("first")

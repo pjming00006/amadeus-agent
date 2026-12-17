@@ -1,9 +1,9 @@
-"""Offline tests for main/alt accounts (host/lib/accounts.py and its callers).
+"""Offline tests for login accounts (host/lib/accounts.py and its callers).
 
 Env resolution per provider/account, provider.sh reading only the account dir, no hard-coded
 ~/.claude or ~/.codex left in host/, per-chat selection (/new [agent] [account], two chats on
 two accounts), agent-dev / agent-tasks defaults, the dev-job and chat
-env, the /agent and /usage labels, tg-send's refusal of work dirs. Fake CLIs in a temp HOME; no
+env, the /agent and /usage labels, tg-send's refusal of alt dirs. Fake CLIs in a temp HOME; no
 network, no AWS.
 """
 
@@ -25,6 +25,7 @@ from support import LIB, ROOT, FakeTelegram
 
 support.stub_boto3()
 import accounts  # noqa: E402
+from ra_common import account_list, destinations  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
 from chat import chat_selection as cs  # noqa: E402
@@ -39,11 +40,94 @@ class TempHome(unittest.TestCase):
         self.home = pathlib.Path(self.tmp.name)
 
 
+class AccountListTest(TempHome):
+    """agent_settings.accounts: the install's account names (ra_common/account_list.py), default first."""
+
+    def use(self, settings):
+        cfg = self.home / "config.json"
+        cfg.write_text(json.dumps({"settings": settings}))
+        self.enterContext(mock.patch.object(account_list, "CONFIG_FILE", str(cfg)))
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("RA_CONFIG", None)
+
+    def test_parse(self):
+        parse = destinations.parse_accounts
+        self.assertEqual(parse("first, second"), ("first", "second"))
+        self.assertEqual(parse(["first", "second"]), ("first", "second"), "a JSON list works too")
+        self.assertEqual(parse("b,a,b"), ("b", "a"), "order kept, repeats dropped")
+        self.assertEqual(parse("Bad,../x,a-b,1x,ok,toolongtoolongtool"), ("ok",), "invalid names dropped")
+        for empty in (None, "", " , ", [], 3, ["../x"]):
+            self.assertEqual(parse(empty), ("main",), empty)
+
+    def test_unset_means_one_main_account(self):
+        self.use({})
+        self.assertEqual((accounts.names(), accounts.default()), (("main",), "main"))
+        self.assertEqual(accounts.accounts_of("claude"), ("main",))
+        self.assertEqual(accounts.config_dir("claude", "main", self.home), self.home / ".claude")
+        with self.assertRaises(ValueError):
+            accounts.check("alt")
+        self.assertEqual([ref.id for ref in destinations.install_builtins()],
+                         ["claude-main", "codex-main", "deepseek-flash", "deepseek-pro", "local"])
+        self.assertEqual(accounts.service_account({"settings": {"remote_control_account": "alt"}}), "main")
+        self.assertIn(self.home / ".claude/.credentials.json", accounts.secret_paths(self.home))
+        self.assertEqual([p for p in accounts.secret_paths(self.home) if p.parent == self.home], [],
+                         "only default login files: no other account dir to refuse")
+
+    def test_a_listed_pair_keeps_the_pre_list_ids_dirs_and_env(self):
+        """Before the list, the code had exactly two names, the first the default. Any install that lists the same two
+        names gets the same built-in profiles (IDs, order, bindings), dirs and environment that code produced."""
+        for first, second in (("main", "alt"), ("own", "team"), ("p1", "w2")):
+            with self.subTest(first=first, second=second):
+                self.use({"accounts": f"{first},{second}"})
+                self.assertEqual((accounts.names(), accounts.default()), ((first, second), first))
+                self.assertEqual(accounts.accounts_of("claude"), (first, second))
+                self.assertEqual(accounts.accounts_of("deepseek"), (first,), "gateway: the default is the sentinel")
+                # The two-name registry as it was hard-coded, with the names filled in.
+                old = [(f"claude-{first}", "claude", first, None), (f"claude-{second}", "claude", second, None),
+                       (f"codex-{first}", "codex", first, None), (f"codex-{second}", "codex", second, None),
+                       ("deepseek-flash", "deepseek", None, "deepseek-flash"),
+                       ("deepseek-pro", "deepseek", None, "deepseek-pro"), ("local", "local", None, None)]
+                self.assertEqual([(r.id, d.agent, d.account, d.alias) for r, d in destinations.install_builtins().items()],
+                                 old)
+                for cli, var in (("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")):
+                    default_dir, other_dir = self.home / f".{cli}", self.home / f".{cli}-{second}"
+                    self.assertEqual(accounts.config_dir(cli, first, self.home), default_dir)
+                    self.assertEqual(accounts.config_dir(cli, second, self.home), other_dir)
+                    e = accounts.env(cli, first, base={var: "/inherited"}, home=self.home)
+                    self.assertEqual((e["RA_ACCOUNT"], e["RA_ACCOUNT_DIR"], var in e), (first, str(default_dir), False))
+                    e = accounts.env(cli, second, base={}, home=self.home)
+                    self.assertEqual((e["RA_ACCOUNT"], e["RA_ACCOUNT_DIR"], e[var]), (second, str(other_dir), str(other_dir)))
+                self.assertEqual(accounts.service_account({}), first)
+                self.assertEqual(accounts.service_account({"settings": {"remote_control_account": second}}), second)
+                self.assertIn(self.home / f".claude-{second}", accounts.secret_paths(self.home))
+                self.assertEqual(destinations.legacy_task_pin({"agent": "codex", "account_source": "explicit"},
+                                                              accounts.names()), f"codex-{first}")
+
+    def test_more_accounts_and_the_cli(self):
+        self.use({"accounts": "main,alt,third"})
+        self.assertEqual(accounts.config_dir("codex", "third", self.home), self.home / ".codex-third")
+        self.assertIn("claude-third", [ref.id for ref in destinations.install_builtins()])
+        cfg = self.home / "config.json"
+        p = subprocess.run([sys.executable, "-I", str(LIB / "accounts.py"), "names"], capture_output=True, text=True,
+                           env={"HOME": str(self.home), "RA_CONFIG": str(cfg)})
+        self.assertEqual(p.stdout.split(), ["main", "alt", "third"], p.stderr)
+
+    def test_root_ignores_ra_config(self):
+        """Root tools read only the install's config.json, never a caller-chosen RA_CONFIG."""
+        self.use({"accounts": "main,alt"})
+        other = self.home / "other.json"
+        other.write_text(json.dumps({"settings": {"accounts": "x"}}))
+        with mock.patch.dict(os.environ, {"RA_CONFIG": str(other)}):
+            self.assertEqual(account_list.names(), ("x",))
+            with mock.patch.object(account_list.os, "geteuid", return_value=0):
+                self.assertEqual(account_list.names(), ("main", "alt"))
+
+
 class EnvTest(TempHome):
-    def test_personal_uses_the_default_dir_and_unsets_the_variable(self):
+    def test_main_uses_the_default_dir_and_unsets_the_variable(self):
         base = {"PATH": "/bin", "CLAUDE_CONFIG_DIR": "/somewhere/else", "CODEX_HOME": "/x"}
         e = accounts.env("claude", "main", base=base, home=self.home)
-        self.assertNotIn("CLAUDE_CONFIG_DIR", e, "personal must not set (or inherit) CLAUDE_CONFIG_DIR")
+        self.assertNotIn("CLAUDE_CONFIG_DIR", e, "main must not set (or inherit) CLAUDE_CONFIG_DIR")
         self.assertEqual(e["RA_ACCOUNT"], "main")
         self.assertEqual(e["RA_ACCOUNT_DIR"], str(self.home / ".claude"))
         self.assertEqual(e["CODEX_HOME"], "/x", "only claude's own variable is touched")
@@ -52,18 +136,18 @@ class EnvTest(TempHome):
         self.assertEqual(e["RA_ACCOUNT_DIR"], str(self.home / ".codex"))
         self.assertEqual(e["PATH"], "/bin")
 
-    def test_work_sets_the_cli_variable(self):
+    def test_alt_sets_the_cli_variable(self):
         e = accounts.env("claude", "alt", base={}, home=self.home)
         self.assertEqual(e["CLAUDE_CONFIG_DIR"], str(self.home / ".claude-alt"))
         self.assertEqual(e["RA_ACCOUNT_DIR"], str(self.home / ".claude-alt"))
-        self.assertEqual(e["RA_PERSONAL_DIR"], str(self.home / ".claude"))
+        self.assertEqual(e["RA_DEFAULT_ACCOUNT_DIR"], str(self.home / ".claude"))
         e = accounts.env("codex", "alt", base={}, home=self.home)
         self.assertEqual(e["CODEX_HOME"], str(self.home / ".codex-alt"))
         self.assertEqual(e["RA_ACCOUNT"], "alt")
 
     def test_bad_account_and_provider_without_accounts(self):
         with self.assertRaises(ValueError):
-            accounts.env("claude", "other", base={}, home=self.home)
+            accounts.env("claude", "nope", base={}, home=self.home)
         root = self.home / "ra"
         support.write_provider(root, "plain", "provider_chat() { :; }\n")
         self.assertIsNone(accounts.spec("plain", root))
@@ -74,7 +158,7 @@ class EnvTest(TempHome):
             accounts.env("plain", "alt", base={}, root=root)
 
     def test_shell_env_matches(self):
-        for acct in accounts.ACCOUNTS:
+        for acct in accounts.names():
             script = accounts.shell_env("claude", acct, home=self.home)
             out = subprocess.run(["bash", "-c", f'{script}\necho "$RA_ACCOUNT|$RA_ACCOUNT_DIR|${{CLAUDE_CONFIG_DIR-unset}}"'],
                                  capture_output=True, text=True, env={"CLAUDE_CONFIG_DIR": "/inherited"}).stdout
@@ -83,11 +167,11 @@ class EnvTest(TempHome):
 
     def test_cli(self):
         p = subprocess.run([sys.executable, "-I", str(LIB / "accounts.py"), "env", "codex", "alt"],
-                           capture_output=True, text=True, env={"HOME": str(self.home)})
+                           capture_output=True, text=True, env={"HOME": str(self.home), "RA_CONFIG": support.ACCOUNTS_CONFIG})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(f"export CODEX_HOME={self.home}/.codex-alt", p.stdout)
         p = subprocess.run([sys.executable, "-I", str(LIB / "accounts.py"), "env", "codex", "nope"],
-                           capture_output=True, text=True, env={"HOME": str(self.home)})
+                           capture_output=True, text=True, env={"HOME": str(self.home), "RA_CONFIG": support.ACCOUNTS_CONFIG})
         self.assertEqual(p.returncode, 1)
         self.assertIn("unknown account", p.stderr)
 
@@ -103,7 +187,7 @@ class StateTest(TempHome):
         self.assertEqual(accounts.pick("claude", None), "main")
         self.assertEqual(accounts.pick("claude", "evil"), "main")
         with mock.patch.object(accounts, "spec", lambda provider, root=None: None):
-            self.assertEqual(accounts.pick("plain", "alt"), "main", "provider without a alt account")
+            self.assertEqual(accounts.pick("plain", "alt"), "main", "provider without an alt account")
         self.assertEqual(accounts.from_env("codex", {"RA_ACCOUNT": "alt"}), "alt")
         self.assertEqual(accounts.from_env("codex", {}), "main")
         self.assertFalse(hasattr(accounts, "set_active"), "no host-wide active account any more")
@@ -149,7 +233,7 @@ class ProviderShellTest(TempHome):
             self.login(provider, "alt")
             p = self.run_fn(provider, "alt", "provider_status")
             self.assertEqual(p.returncode, 0)
-            self.assertIn(f"/.{provider}-alt", p.stdout, "the CLI ran with the work dir")
+            self.assertIn(f"/.{provider}-alt", p.stdout, "the CLI ran with the alt dir")
 
     def test_logged_in_helper(self):
         self.assertFalse(accounts.logged_in("claude", "alt"))
@@ -173,36 +257,36 @@ class ProviderShellTest(TempHome):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("RA_ACCOUNT_DIR not set", p.stderr)
 
-    def test_work_setup_links_shared_files_never_credentials(self):
-        personal = self.home / ".claude"
-        personal.mkdir()
-        (personal / "settings.json").write_text('{"autoMemoryDirectory": "x"}')
-        (personal / ".credentials.json").write_text("SECRET")
-        (personal / "skills").mkdir()
+    def test_alt_setup_links_shared_files_never_credentials(self):
+        main = self.home / ".claude"
+        main.mkdir()
+        (main / "settings.json").write_text('{"autoMemoryDirectory": "x"}')
+        (main / ".credentials.json").write_text("SECRET")
+        (main / "skills").mkdir()
         mem = self.home / "agent-memory/INSTRUCTIONS.md"
         mem.parent.mkdir()
         mem.write_text("rules")
-        (personal / "CLAUDE.md").symlink_to(mem)
-        work = self.home / ".claude-alt"
-        work.mkdir(mode=0o700)
+        (main / "CLAUDE.md").symlink_to(mem)
+        alt = self.home / ".claude-alt"
+        alt.mkdir(mode=0o700)
         p = self.run_fn("claude", "alt", "provider_account_setup")
         self.assertEqual(p.returncode, 0, p.stderr)
         for name in ("settings.json", "skills", "CLAUDE.md"):
-            self.assertTrue((work / name).is_symlink(), name)
-            self.assertEqual(os.readlink(work / name), str(personal / name))
-        self.assertEqual((work / "CLAUDE.md").read_text(), "rules")
-        self.assertFalse((work / ".credentials.json").exists())
-        self.assertFalse((work / ".claude.json").exists())
-        # Idempotent, and a no-op for personal.
+            self.assertTrue((alt / name).is_symlink(), name)
+            self.assertEqual(os.readlink(alt / name), str(main / name))
+        self.assertEqual((alt / "CLAUDE.md").read_text(), "rules")
+        self.assertFalse((alt / ".credentials.json").exists())
+        self.assertFalse((alt / ".claude.json").exists())
+        # Idempotent, and a no-op for main.
         self.assertEqual(self.run_fn("claude", "alt", "provider_account_setup").returncode, 0)
         self.assertEqual(self.run_fn("claude", "main", "provider_account_setup").returncode, 0)
-        self.assertFalse((personal / "settings.json").is_symlink())
+        self.assertFalse((main / "settings.json").is_symlink())
 
 
 class NoDirectAccessTest(unittest.TestCase):
     """No host code reads ~/.claude or ~/.codex directly: everything goes through lib/accounts.py.
     Allowed: the ACCOUNT_DIR= declaration in provider.sh, accounts.py itself (docstring), comments,
-    and lib/shared-memory.sh (sets up the personal dirs the work dirs link to, and migrates them).
+    and lib/shared-memory.sh (sets up the default dirs the alt dirs link to, and migrates them).
     host/skills/ is skipped: skills are instructions the agent reads (they may name its own paths)."""
 
     PATTERN = re.compile(r"(?<![\w.])\.(claude|codex)(?![\w-])")
@@ -226,7 +310,7 @@ class NoDirectAccessTest(unittest.TestCase):
 
 class AgentctlRootSafetyTest(TempHome):
     """agentctl runs as root: Python only isolated (-I) and as the agent; the agent-controlled
-    work dir is created as the agent and refused when it's a symlink."""
+    alt dir is created as the agent and refused when it's a symlink."""
 
     TEXT = (ROOT / "host/bin/agentctl").read_text()
 
@@ -245,23 +329,24 @@ class AgentctlRootSafetyTest(TempHome):
         src = re.sub(r"(?m)^AGENT_USER=.*$", 'AGENT_USER=$(id -un)', src)
         src = re.sub(r"(?m)^AGENT_HOME=.*$", f"AGENT_HOME='{self.home}'", src)
         return subprocess.run(["bash", "-c", src + "\n" + snippet], capture_output=True, text=True,
-                              env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+                              env={"HOME": str(self.home), "PATH": os.environ["PATH"],
+                                   "RA_CONFIG": support.ACCOUNTS_CONFIG})
 
-    def test_work_dir_created_as_agent_mode_700(self):
-        p = self.agentctl("ensure_work_account codex")
+    def test_alt_dir_created_as_agent_mode_700(self):
+        p = self.agentctl("ensure_extra_account codex alt")
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.home / ".codex-alt"
         self.assertTrue(d.is_dir() and not d.is_symlink())
         self.assertEqual(d.stat().st_mode & 0o777, 0o700)
         d.chmod(0o755)
-        self.assertEqual(self.agentctl("ensure_work_account codex").returncode, 0)
+        self.assertEqual(self.agentctl("ensure_extra_account codex alt").returncode, 0)
         self.assertEqual(d.stat().st_mode & 0o777, 0o700, "re-tightened")
 
-    def test_symlinked_work_dir_is_refused(self):
+    def test_symlinked_alt_dir_is_refused(self):
         target = self.home / "elsewhere"
         target.mkdir(mode=0o755)
         (self.home / ".claude-alt").symlink_to(target)
-        p = self.agentctl("ensure_work_account claude")
+        p = self.agentctl("ensure_extra_account claude alt")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("is a symlink", p.stderr)
         self.assertEqual(target.stat().st_mode & 0o777, 0o755, "target untouched")
@@ -286,7 +371,7 @@ class ChatSelectionTest(TempHome):
             self.assertEqual(picked.ref.id, profile.id)
             self.assertEqual(cs.pick_new({"profile_id": picked.ref.id}, self.AGENTS, "", "codex", registry), picked)
         with self.assertRaises(Refused):
-            cs.pick_new({}, self.AGENTS, "claude work", "claude", registry)
+            cs.pick_new({}, self.AGENTS, "claude alt", "claude", registry)
 
     def test_agent_report(self):
         chat = {"agent": "claude", "account": "alt", "session": "s"}
@@ -342,15 +427,15 @@ class BridgeAccountTest(TempHome):
         self.say("four", chat=2)
         self.assertEqual(self.calls, [("claude", None, "main"), ("claude", None, "alt"),
                                       ("claude", "claude-main-s", "main"), ("claude", "claude-alt-s", "alt")])
-        self.assertEqual(self.tg.texts()[-1], "[claude-alt] hi from work")
-        self.assertEqual(self.tg.texts()[-2], "hi from personal")
+        self.assertEqual(self.tg.texts()[-1], "[claude-alt] hi from alt")
+        self.assertEqual(self.tg.texts()[-2], "hi from main")
 
     def test_new_switches_account_and_keeps_it(self):
-        self.say("personal secret")
+        self.say("main secret")
         self.assertEqual(self.new("/new claude-alt"), ("claude", "alt", ""))
         self.assertNotIn("history", self.state["1"])
         self.say("q")
-        self.assertEqual(self.calls[-1], ("claude", None, "alt"), "a personal session isn't resumed on work")
+        self.assertEqual(self.calls[-1], ("claude", None, "alt"), "a main session isn't resumed on alt")
         self.assertEqual(self.new("/new codex-main"), ("codex", "main", ""), "each profile has its own binding")
         self.assertEqual(self.new("/new claude-main"), ("claude", "main", ""))
 
@@ -362,7 +447,7 @@ class BridgeAccountTest(TempHome):
             self.new("/new codex-alt")
         self.assertEqual(self.state, before)
 
-    def test_old_chat_state_without_account_is_personal(self):
+    def test_old_chat_state_without_account_is_main(self):
         self.state["1"] = {"agent": "claude", "session": "old"}
         self.say("hi")
         self.assertEqual(self.calls, [("claude", "old", "main")])
@@ -442,7 +527,7 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(self.calls, [])
         self.assertIn("isn't logged in or ready", self.tg.texts()[-1])
 
-    def codex_personal_only(self):
+    def codex_main_only(self):
         real = accounts.accounts_of
         return mock.patch.object(accounts, "accounts_of",
                                  lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
@@ -587,7 +672,7 @@ class UsageLabelTest(TempHome):
         self.assertIn("▶ claude (alt) (max plan)\n5-hour: 10% used", text)
         self.assertNotIn("SECRET", text)
 
-    def test_work_dir_without_login_is_hidden(self):
+    def test_alt_dir_without_login_is_hidden(self):
         self.creds(".claude")
         (self.home / ".claude-alt").mkdir()
         text = self.report()
@@ -759,7 +844,7 @@ class DevJobAccountTest(TempHome):
         with self.assertRaisesRegex(dev_jobs.JobError, "doesn't run dev jobs"):
             self.launch(job)
 
-    def test_old_jobs_show_personal(self):
+    def test_old_jobs_show_main(self):
         self.assertIn("Selected profile: claude-main", dev_jobs.describe({"id": "abcdef", "status": "done",
                                                                      "agent": "claude", "task": "x"}, verbose=True))
 
@@ -788,7 +873,7 @@ class DevJobAccountTest(TempHome):
 
 
 class TgSendTest(unittest.TestCase):
-    def test_work_dirs_are_secret(self):
+    def test_alt_dirs_are_secret(self):
         tg_send = support.load_tool("tg-send")
         home = pathlib.Path.home()
         for p in (home / ".claude-alt", home / ".codex-alt", home / ".claude/.credentials.json",

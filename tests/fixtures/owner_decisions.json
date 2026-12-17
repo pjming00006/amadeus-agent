@@ -135,7 +135,7 @@
     "agent": "claude",
     "account": "main",
     "mode": "down",
-    "sig": "e3f311a5fbedc778d3036f338740f4a4565a2b0117f1065291b565ff17d7423d"
+    "sig": "9b8949c54ef46ce324f8a182a2b9e6950dbc5cfb7b2da61efe447fea337f5c11"
   },
   "routes_command_legacy": {
     "v": 1,
@@ -148,7 +148,7 @@
     "kind": "task",
     "agent": "claude",
     "account": "main",
-    "sig": "eef72f27a1b73f003f58998f41653abe5508af264a2843168549f9c9cd6016b6"
+    "sig": "f8b798ad1afaf843877902293de08ec987f97dfb1cf0607a1325e5b62018ca13"
   },
   "profiles_command": {
     "v": 1,

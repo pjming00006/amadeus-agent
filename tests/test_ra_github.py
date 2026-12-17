@@ -165,7 +165,7 @@ class FakeGitHubAPI:
         if self.no_checks and (p.endswith("/check-runs") or p.endswith("/status")):
             return self.reply(403, {"message": "Resource not accessible by integration"})
         if self.no_actions and "/actions/" in p:
-            return self.reply(403, {"message": "Resource not accessible by personal access token"})
+            return self.reply(403, {"message": "Resource not accessible by main access token"})
         if p.endswith("/check-runs"):
             return self.reply(200, {"check_runs": [
                 {"id": 501, "name": "validate", "status": "completed", "conclusion": "success",
@@ -336,7 +336,7 @@ class RepoAllowlistTest(Base):
 
     def test_disconnected_vault_is_excluded_from_the_allowlist(self):
         allow(self.tmp, "owner/repo", "Owner/Notes")
-        vault = {"enabled": False, "repo": "owner/notes", "clone_path": "/srv/personal-notes"}
+        vault = {"enabled": False, "repo": "owner/notes", "clone_path": "/srv/main-notes"}
         with mock.patch.object(rg.instance_switches, "load", return_value={"vault": vault}):
             self.assertEqual(rg.allowed_repos("owner"), ["owner/repo"])
             self.refused("prs", "notes")

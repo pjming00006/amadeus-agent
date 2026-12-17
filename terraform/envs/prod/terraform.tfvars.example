@@ -18,9 +18,12 @@ agent_provider = "claude"
 #   chat_fallback   = extra chat-only providers, comma-separated (e.g. "codex"): installed too, and
 #                     offered in Telegram when the main agent hits its usage limit. Log in once:
 #                     make shell, then: sudo agentctl login codex (README: "Chatting from Telegram")
-#   remote_control_account = personal (default) | work: which login Remote Control (agent_provider's
-#                     `remote-control` in tmux) uses. Each Telegram chat picks its own with /new
-#                     (tasks and dev jobs: the creating chat's) (README: "Main and alt accounts")
+#   accounts        = the login accounts, comma-separated, the default first (default "main"): every other
+#                     name N gets its own CLI login dir (~/.claude-N, ~/.codex-N) and the built-in profiles
+#                     claude-N and codex-N. Keep the names once in use (profile IDs). (README: "Login accounts")
+#   remote_control_account = which login account Remote Control (agent_provider's `remote-control` in tmux)
+#                     uses (default: the first of accounts). Each Telegram chat picks its own with /new
+#                     (tasks and dev jobs: the creating chat's)
 #   chat_idle_notice_minutes = Telegram: after this many minutes without a new message, one silent note that the
 #                     conversation is idle (and big), with buttons to start fresh (default "30", "0" = off)
 #                     (README: "Conversations: reply-to-switch and the idle notice")

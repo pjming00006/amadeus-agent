@@ -161,7 +161,7 @@ flowchart LR
   into one spool file in `/srv/agent/mail-turns/` (root-owned, group `agent` read-only: the agent can't forge
   an "owner's note"). The bridge (`lib/chat/mail_turns.py`) queues each new file once (`mail-turns.json` in its
   state dir, recorded before the turn runs) as a task-like turn through `lib/chat/unattended_turn.py`, the same code
-  as scheduled tasks: default agent, main account, fresh conversation, usage-limit fallback on the same
+  as scheduled tasks: default agent, default account, fresh conversation, usage-limit fallback on the same
   account, `NO_UPDATE` sends nothing, the result is parked as a conversation. The prompt
   (`lib/prompts/mail-turn.md`) gives each id, note and archive path, calls the note the owner's instruction and the
   forwarded content data only, and keeps sends, shares, payments, deletions and schedules on the approval flows.

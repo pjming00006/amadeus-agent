@@ -20,7 +20,7 @@ including the MCP tables providers/local/mcp.py writes; ours stays where it was 
 the marker whose name is ours (an older MCP sync dropped the marker); every copy of it is replaced by one, so
 a file that a second copy broke is repaired. A same-named table with another name is the owner's: nothing is
 written (exit 1). The result is parsed and checked before it replaces the file: exactly the old file with our
-table replaced. A symlinked file (a alt account's, lib/common.sh share_into) is
+table replaced. A symlinked file (another account's, lib/common.sh share_into) is
 written through. Stdlib only.
 """
 

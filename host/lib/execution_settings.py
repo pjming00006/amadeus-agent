@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 
+import accounts
 import task_preferences
 
 # Stable reference IDs and aliases must come from a trusted registry or capability report.
@@ -72,7 +73,7 @@ def snapshot(destination_id, provider, account, model_alias, effective):
         return value if isinstance(value, str) and IDENTIFIER.fullmatch(value) else None
 
     return {"destination_id": identifier(destination_id), "provider": identifier(provider),
-            "account": account if account in ("main", "alt") else None,
+            "account": account if account in accounts.names() else None,
             "model_alias": identifier(model_alias), "effective": values}
 
 

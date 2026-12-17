@@ -46,7 +46,7 @@ eval "codex_$(declare -f provider_install)"
 eval "codex_$(declare -f provider_check)"
 
 # Accounts (lib/accounts.py): its own CODEX_HOME, apart from the codex provider's, so its sessions, config
-# and rules never mix with the ChatGPT ones. lib/accounts.py leaves CODEX_HOME unset for the personal
+# and rules never mix with the ChatGPT ones. lib/accounts.py leaves CODEX_HOME unset for the default
 # account (the CLI's default dir), so local_home always sets it. No ACCOUNT_CREDENTIALS: nothing to log in to.
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_ENV=CODEX_HOME

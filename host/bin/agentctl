@@ -15,8 +15,8 @@
 #                           make $(memory_dir) writable (see providers/codex).
 #   provider_check          extra health lines for `agentctl status` (e.g. a sandbox self-test);
 #                           must work without root
-#   provider_account_setup  links the main account's non-secret setup into a new alt account
-#                           dir (lib/common.sh share_into); run at `login --account alt` and install
+#   provider_account_setup  links the default account's non-secret setup into another account's new
+#                           dir (lib/common.sh share_into); run at `login --account NAME` and install
 #   provider_chat           one headless chat turn for the Telegram bridge and dev jobs:
 #                           message on stdin (the bridge starts it with a "[Now: <local time>]"
 #                           line), optional conversation ID as $1; prints ONE JSON line
@@ -35,10 +35,10 @@
 # user). They serve Telegram chats only; Remote Control stays on agent_provider.
 # Log them in once from `make shell` (see README, "Chatting from Telegram").
 #
-# Accounts (lib/accounts.py): every provider function runs for one account, "main" (the
-# original login) or "alt"; `accounts.py env` sets RA_ACCOUNT, RA_ACCOUNT_DIR (common.sh
-# account_dir) and the CLI's config-dir variable (provider.sh ACCOUNT_ENV). Remote Control
-# (serve) uses agent_settings.remote_control_account (default main); each Telegram chat picks
+# Accounts (lib/accounts.py): every provider function runs for one account, one of the names in
+# agent_settings.accounts (default first; unset: one account, `main`); `accounts.py env` sets RA_ACCOUNT,
+# RA_ACCOUNT_DIR (common.sh account_dir) and the CLI's config-dir variable (provider.sh ACCOUNT_ENV).
+# Remote Control (serve) uses agent_settings.remote_control_account (default: the default account); each Telegram chat picks
 # its own (agent, account) with /new, and tasks and dev jobs default to the account of the chat
 # that created them.
 #
@@ -181,7 +181,7 @@ gateway_providers() {
   done
 }
 
-ACCOUNTS=(main alt)
+ACCOUNT_NAMES=()  # load_account_names: the configured account names, default first
 
 # lib/accounts.py, always AS THE AGENT USER and isolated (-I): agentctl runs as root (install,
 # idle-check), and a root python with the agent's HOME would load the agent-writable user
@@ -194,9 +194,23 @@ accounts_py() {
   fi
 }
 
-# Remote Control's account (agent_settings.remote_control_account, default main).
+# Fills ACCOUNT_NAMES from agent_settings.accounts (lib/accounts.py names), once per run.
+load_account_names() {
+  [ ${#ACCOUNT_NAMES[@]} -eq 0 ] || return 0
+  local out
+  out=$(accounts_py names) && [ -n "$out" ] || die "couldn't read the account names (lib/accounts.py names)"
+  mapfile -t ACCOUNT_NAMES <<<"$out"
+}
+
+# The default account: the first configured one.
+default_account() {
+  load_account_names
+  printf '%s' "${ACCOUNT_NAMES[0]}"
+}
+
+# Remote Control's account (agent_settings.remote_control_account, default: the default account).
 service_account() {
-  accounts_py service 2>/dev/null || echo personal
+  accounts_py service 2>/dev/null || default_account
 }
 
 # Run a provider function as the agent user, with config + helpers loaded, for the main
@@ -205,16 +219,24 @@ as_agent() {
   as_account "$(provider_name)" "$(service_account)" "$@"
 }
 
-# Same, for a given provider's main account.
+# Same, for a given provider's default account.
 as_provider() {
-  as_account "$1" personal "${@:2}"
+  as_account "$1" "$(default_account)" "${@:2}"
+}
+
+# Dies unless $1 is a configured account name.
+check_account() {
+  load_account_names
+  local a
+  for a in "${ACCOUNT_NAMES[@]}"; do [ "$a" != "$1" ] || return 0; done
+  die "unknown account '$1' (use ${ACCOUNT_NAMES[*]})"
 }
 
 # Same, for a given provider and account (lib/accounts.py env sets the account's variables).
 as_account() {
   local p=$1 acct=$2 fn=$3; shift 3
   [ -f "$RA_ROOT/providers/$p/provider.sh" ] || die "unknown provider '$p' (no providers/$p/provider.sh)"
-  case "$acct" in main | alt) ;; *) die "unknown account '$acct' (main or alt)" ;; esac
+  check_account "$acct"
   # sudo resets the environment: RA_LOGIN_SERVE (login of the Remote Control account) is passed along.
   local serve=""; [ "${RA_LOGIN_SERVE:-}" = 1 ] && serve="export RA_LOGIN_SERVE=1; "
   local cmd="set -euo pipefail; ${serve}ra_env=\$(python3 -I '$RA_ROOT/lib/accounts.py' env '$p' '$acct'); eval \"\$ra_env\"; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
@@ -420,12 +442,14 @@ ensure_shared_memory() {
   local mode=legacy
   if [ "$MEMORY_ENABLED" = false ]; then
     local rc=0
-    sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" disabled || rc=$?
+    load_account_names
+    sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" disabled "${ACCOUNT_NAMES[@]:1}" || rc=$?
     trace_memory_action memory.disconnect "$rc"
     return "$rc"
   fi
   [ "$MEMORY_CONFIGURED" = false ] || mode=enabled
-  if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" "$mode"; then
+  load_account_names
+  if ! sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" "$mode" "${ACCOUNT_NAMES[@]:1}"; then
     if [ "$mode" = legacy ]; then
       log "warning: shared memory setup failed; agents keep their old memory until the next install"
       return 0
@@ -911,8 +935,8 @@ ensure_sandbox() {
 
 # Repo skills (host/skills/<name>/, docs/ARCHITECTURE.md "Skills"): lib/skills.py (as the agent,
 # like mcp_sync) copies each into the skills dir of the main and chat_fallback providers (those whose
-# provider.sh sets SKILLS_DIR). Runs before refresh_work_accounts, which links a alt account's
-# skills dir to the personal one. Explicit instance policy makes setup errors fatal.
+# provider.sh sets SKILLS_DIR). Runs before refresh_extra_accounts, which links another account's
+# skills dir to the default one. Explicit instance policy makes setup errors fatal.
 ensure_skills() {
   mcp_providers
   # shellcheck disable=SC2016 # expanded by the agent-user shell
@@ -937,19 +961,20 @@ cmd_skills() {
 
 # Login selection is independent of the CLI config directory.
 provider_accounts() {
-  if grep -qx 'ACCOUNT_BINDINGS=multi' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
+  load_account_names
+  if grep -qx 'ACCOUNT_BINDINGS=multi' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNT_NAMES[@]}"; else echo "${ACCOUNT_NAMES[0]}"; fi
 }
 
-# The alt account's dir if it exists (created by `login --account alt`), else nothing.
-work_dir() {
+# A non-default account's dir if it exists (created by `login --account NAME`), else nothing.
+extra_dir() {
   local d
-  d=$(accounts_py dir "$1" work 2>/dev/null) || return 0
+  d=$(accounts_py dir "$1" "$2" 2>/dev/null) || return 0
   [ -n "$d" ] && [ -d "$d" ] && printf '%s' "$d"
   return 0
 }
 
-# Creates (or tightens) a alt account's dir, agent-owned and mode 700, and links the
-# main account's shared, non-secret setup into it (provider_account_setup).
+# Creates (or tightens) a non-default account's dir, agent-owned and mode 700, and links the
+# default account's shared, non-secret setup into it (provider_account_setup).
 # Runs a bash snippet as the agent user (directly when agentctl already is the agent).
 as_agent_cmd() {
   local snippet=$1; shift
@@ -960,25 +985,28 @@ as_agent_cmd() {
   fi
 }
 
-ensure_work_account() {
-  local p=$1 d
-  d=$(accounts_py dir "$p" alt) || die "$p has no alt account"
-  [ -n "$d" ] || die "$p has no alt account"
+ensure_extra_account() {
+  local p=$1 a=$2 d
+  d=$(accounts_py dir "$p" "$a") || die "$p has no account $a"
+  [ -n "$d" ] || die "$p has no account $a"
   # The agent controls this path: never touch it as root (a symlink to /etc would hand it over),
   # and refuse a symlink outright. mkdir/chmod run as the agent, so they can't reach root's files.
-  [ ! -L "$d" ] || die "$d is a symlink; remove it (a alt account dir must be a real directory)"
+  [ ! -L "$d" ] || die "$d is a symlink; remove it (an account dir must be a real directory)"
   # shellcheck disable=SC2016 # expanded by the agent-user shell
   as_agent_cmd 'set -e; [ ! -L "$1" ]; mkdir -p -m 700 -- "$1"; [ ! -L "$1" ] && [ -O "$1" ]; chmod 700 -- "$1"' "$d" ||
     die "couldn't create $d as $AGENT_USER (must be a real directory owned by $AGENT_USER)"
-  as_account "$p" work 'declare -F provider_account_setup >/dev/null || exit 0; provider_account_setup'
+  as_account "$p" "$a" 'declare -F provider_account_setup >/dev/null || exit 0; provider_account_setup'
 }
 
-# Existing alt accounts of the main and chat_fallback providers: refresh their shared setup.
-refresh_work_accounts() {
-  local p
+# Existing non-default accounts of the main and chat_fallback providers: refresh their shared setup.
+refresh_extra_accounts() {
+  local p a def
+  def=$(default_account)
   for p in $(provider_name) $(fallback_providers) $(route_providers); do
-    [ -n "$(work_dir "$p")" ] || continue
-    ensure_work_account "$p" || log "warning: refreshing $p's alt account setup failed"
+    for a in $(provider_accounts "$p"); do
+      [ "$a" != "$def" ] && [ -n "$(extra_dir "$p" "$a")" ] || continue
+      ensure_extra_account "$p" "$a" || log "warning: refreshing $p's $a account setup failed"
+    done
   done
 }
 
@@ -986,9 +1014,10 @@ fingerprint() { { hostname; cat "$CONFIG" "$SYSTEMD_DIR/$UNIT" 2>/dev/null; } | 
 
 # Epoch seconds of a provider's last activity over all its accounts with a dir (0 if unknown).
 provider_activity() {
-  local p=$1 best=0 t a
+  local p=$1 best=0 t a def
+  def=$(default_account)
   for a in $(provider_accounts "$p"); do
-    [ "$a" = personal ] || [ -n "$(work_dir "$p")" ] || continue
+    [ "$a" = "$def" ] || [ -n "$(extra_dir "$p" "$a")" ] || continue
     t=$(as_account "$p" "$a" provider_last_activity 2>/dev/null) || t=0
     [[ "$t" =~ ^[0-9]+$ ]] || t=0
     if [ "$t" -gt "$best" ]; then best=$t; fi
@@ -1093,9 +1122,9 @@ cmd_install() {
   ensure_git_hooks || return 1
   local skills_failed=0
   ensure_skills || skills_failed=1
-  refresh_work_accounts
+  refresh_extra_accounts
   log "installing provider $(provider_name)"
-  # Installing is account-independent: personal, so a work Remote Control account without a
+  # Installing is account-independent: the default account, so another Remote Control account without a
   # login (no dir yet; codex refuses a missing CODEX_HOME) can't fail the deploy.
   as_provider "$(provider_name)" provider_install
   local fb
@@ -1133,7 +1162,7 @@ cmd_install() {
   ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
     deploy_note not-logged-in "$UNIT"
-    if [ "$(service_account)" = personal ]; then
+    if [ "$(service_account)" = "$(default_account)" ]; then
       log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
     else
       log "Remote Control account $(service_account) not logged in yet: make shell, then: sudo agentctl login --account $(service_account)"
@@ -1312,24 +1341,25 @@ cmd_update() {
   exit 1
 }
 
-# agentctl login [provider] [--account main|alt]
+# agentctl login [provider] [--account NAME]
 cmd_login() {
   need_root login
-  local p="" acct=main
+  local p="" acct
+  acct=$(default_account)
   while [ $# -gt 0 ]; do
     case "$1" in
-      --account) acct=${2:-}; shift 2 || die "usage: agentctl login [provider] [--account main|alt]" ;;
+      --account) acct=${2:-}; shift 2 || die "usage: agentctl login [provider] [--account NAME]" ;;
       --account=*) acct=${1#--account=}; shift ;;
-      -*) die "usage: agentctl login [provider] [--account main|alt]" ;;
+      -*) die "usage: agentctl login [provider] [--account NAME]" ;;
       *) p=$1; shift ;;
     esac
   done
-  case "$acct" in main | alt) ;; *) die "unknown account '$acct' (main or alt)" ;; esac
+  check_account "$acct"
   [ -n "$p" ] || p=$(provider_name)
   [ -f "$RA_ROOT/providers/$p/provider.sh" ] || die "unknown provider '$p'"
   [ -t 0 ] || die "login is interactive; run it from an SSM session (make login)"
-  if [ "$acct" = work ]; then ensure_work_account "$p"; fi
-  # Any account Remote Control doesn't use (a chat_fallback provider, or the other account):
+  if [ "$acct" != "$(default_account)" ]; then ensure_extra_account "$p" "$acct"; fi
+  # Any account Remote Control doesn't use (a chat_fallback provider, or another account):
   # the main service keeps running.
   if [ "$p" != "$(provider_name)" ] || [ "$acct" != "$(service_account)" ]; then
     as_account "$p" "$acct" provider_login
@@ -1343,7 +1373,7 @@ cmd_login() {
   login_mcp_sync
 }
 
-# A login can create an account dir (alt, or a first personal one): give it the shared MCP
+# A login can create an account dir (another account's, or a first default one): give it the shared MCP
 # servers now instead of at the next deploy.
 login_mcp_sync() {
   mcp_sync || log "warning: MCP registration had errors (sudo agentctl mcp sync)"
@@ -1402,9 +1432,10 @@ memory_backup_status() {
 
 # "  claude alt: logged in" / "  claude alt: not logged in (sudo agentctl login claude --account alt)"
 account_status() {
-  local p=$1 a=$2 hint="sudo agentctl login $1"
-  [ "$a" = personal ] || hint+=" --account $a"
-  if { [ "$a" = personal ] || [ -n "$(work_dir "$p")" ]; } && as_account "$p" "$a" provider_status >/dev/null 2>&1; then
+  local p=$1 a=$2 hint="sudo agentctl login $1" def
+  def=$(default_account)
+  [ "$a" = "$def" ] || hint+=" --account $a"
+  if { [ "$a" = "$def" ] || [ -n "$(extra_dir "$p" "$a")" ]; } && as_account "$p" "$a" provider_status >/dev/null 2>&1; then
     echo "  $p $a: logged in"
   else
     echo "  $p $a: not logged in ($hint)"
@@ -1801,7 +1832,7 @@ case "${1:-}" in
   memory) cmd_memory_export "${@:2}" ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -u 'ra-gateway*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|instance-switches|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|memory export DIRECTORY|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|instance-switches|login [provider] [--account NAME]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|memory export DIRECTORY|restart|logs}" >&2
     exit 2
     ;;
 esac

@@ -634,7 +634,7 @@ def card_origins(card_id, pr=None):
 
 def queue_sync(card, pr, chat_id, trace_id=None):
     """Queue one sync job for PR `pr` of the card: the earlier job's task and selected profile when there is one
-    (else the host's default agent, personal). ValueError when that account isn't logged in or root didn't sign
+    (else the host's default agent on the default account). ValueError when that account isn't logged in or root didn't sign
     the job (dev_jobs.queue_job). trace_id: the tap's, the job's origin_trace_id."""
     dj = dev_jobs()
     cont = {"pr": pr["number"], "branch": pr["branch"]}
@@ -642,10 +642,10 @@ def queue_sync(card, pr, chat_id, trace_id=None):
     profile_id = earlier.get("run_profile_id") or (earlier.get("route_id") if earlier.get("sync") else None)
     if profile_id:
         target = named_profiles.resolve_pin(profile_id)
-        agent, account = target.agent, target.binding
+        agent, account = target.agent, target.binding(accounts.default())
     else:
         agent = earlier.get("agent") or host_config.default_agent()
-        account = dj.job_account(earlier) if earlier else accounts.DEFAULT
+        account = dj.job_account(earlier) if earlier else accounts.default()
     accounts.require_logged_in(agent, account)
     task = earlier.get("task") or f"PR #{pr['number']}: {pr['title']}"
     # Its lease (lib/devjobs/dev_job_leases.py): the PR's changed files, glob characters escaped (none known:

@@ -32,7 +32,7 @@ RECENT_FINISHED = 5
 
 
 def job_account(job):
-    return job.get("account") or accounts.DEFAULT
+    return job.get("account") or accounts.default()
 
 
 def parse_time(value):

@@ -48,7 +48,7 @@ triggers as normal if the affected workflow routinely encounters them.
 - **Docs, PR description or `Restart:` line** → `minor`. If following the instruction would break
   a deploy, grade it `blocker`.
 
-Broken deploys and merge conflicts are blockers. Require fixes for blockers and majors. Minors and
+Broken deploys, merge conflicts and disclosures of the owner's setup (`R-PRIV-1`) are blockers. Require fixes for blockers and majors. Minors and
 follow-ups can ship.
 
 ## Rules by area
@@ -86,6 +86,11 @@ follow-ups can ship.
   `"${a[@]}"` of a possibly empty array under `set -u`, no `mapfile` or `declare -A`). Grade a
   missed caller or incompatibility on the normal path as a functional bug in normal use; if it
   crashes a service the deploy health check covers, it is a broken deploy.
+- **R-PRIV-1 · Owner setup stays out of the repo.** `**`, including tests, fixtures, docs and
+  commit messages. Never describe the owner's real setup: their account names or kinds, employer,
+  profile short names, or which services or plans they use. Use neutral examples (`main`, `alt`,
+  `claude-alt`); per-install values come from config. A violation is a `blocker`, whatever its trigger
+  (policy case `owner_setup_disclosure`).
 - **R-STRICT-1 · Applies everywhere.** `**`. The severity rules above take precedence over every
   area allowance for security, sandbox boundaries, secrets, owner-only approvals, replay, duplicate
   or skipped side-effecting execution, money (including `ra-app` accounting), owner data (vault,
@@ -210,6 +215,7 @@ requirement for a particular rare condition applies to that finding alone.
         "laptop/**", "Makefile"]
     },
     "R-TEST-1": {"global": true, "globs": ["**"]},
+    "R-PRIV-1": {"global": true, "globs": ["**"]},
     "R-STRICT-1": {"global": true, "globs": ["**"]}
   },
   "matrix": {
@@ -225,6 +231,7 @@ requirement for a particular rare condition applies to that finding alone.
     "owner_data_loss": {"minimum": "blocker"},
     "broken_deploy": {"minimum": "blocker"},
     "merge_conflict": {"minimum": "blocker"},
+    "owner_setup_disclosure": {"minimum": "blocker"},
     "wrong_chat": {"trigger": "normal"},
     "required_record": {"effects": {"observability": "functional"}},
     "required_behavior": {"trigger": "normal", "effects": {"observability": "functional"}},

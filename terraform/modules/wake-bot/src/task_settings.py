@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import secrets
 import time
 
@@ -10,13 +11,15 @@ from botocore.exceptions import ClientError
 import activity
 import cards
 from activity_event import valid_trace_id
-from destinations import legacy_task_pin, task_profile_id, task_profile_label, task_profile_name
+from destinations import legacy_task_pin, parse_accounts, task_profile_id, task_profile_label, task_profile_name
 import email_approval
 import handler as h
 import schedule_store
 import task_preferences
 from tgfmt import BUTTON, notice
 
+# The host's account names (agent_settings.accounts, default first), for reading older task pins.
+ACCOUNTS = parse_accounts(os.environ.get("ACCOUNTS", ""))
 PREFIX = "task-settings/"
 TTL = 86400
 
@@ -90,7 +93,7 @@ def propose(schedule, task, req):
     pin_change = {}
     if "profile_id" in req:
         saved = routing(task, state)
-        old_pin = saved["profile_id"] if "profile_id" in saved else legacy_task_pin(saved)
+        old_pin = saved["profile_id"] if "profile_id" in saved else legacy_task_pin(saved, ACCOUNTS)
         new_pin = task_profile_id(req["profile_id"])
         if new_pin != old_pin or "profile_id" not in saved:
             pin_change = {"previous_profile": old_pin, "profile_id": new_pin,

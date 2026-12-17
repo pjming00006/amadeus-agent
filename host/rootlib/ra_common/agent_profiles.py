@@ -6,8 +6,8 @@ import os
 import re
 import secrets
 
-from ra_common import Failed, Refused, files, routes
-from ra_common.destinations import BUILTINS, ID, Ref, chat_models
+from ra_common import Failed, Refused, account_list, files, routes
+from ra_common.destinations import ID, Ref, chat_models
 from ra_common.text import hidden_char
 
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
@@ -46,7 +46,7 @@ class Profile:
 
 
 def validate_model(agent, account, value):
-    if agent not in NATIVE_MODEL_AGENTS or account not in routes.ACCOUNTS:
+    if agent not in NATIVE_MODEL_AGENTS or account not in account_list.names():
         raise ValueError("Model pins are supported for Claude and Codex profiles.")
     if value is not None and (not isinstance(value, str) or not MODEL.fullmatch(value)):
         raise ValueError("Use a model name of up to 96 letters, digits, dots, underscores or hyphens, starting with a letter or digit.")
@@ -79,7 +79,7 @@ def validate_name(value, profiles, id_=None):
     if not isinstance(value, str) or not ID.fullmatch(value.lower()) or not value.isascii():
         raise ValueError("Use 1 to 32 letters, digits, hyphens or underscores, starting with a letter.")
     name = value.casefold()
-    reserved = {ref.id for ref in BUILTINS} | set(LOCAL_DESTINATION_IDS.values())
+    reserved = {ref.id for ref in account_list.builtins()} | set(LOCAL_DESTINATION_IDS.values())
     if ((name != id_ and (name in reserved or PROFILE_ID.fullmatch(name)))
             or name == "empty"):
         raise ValueError("That profile name is reserved. Choose another name.")
@@ -135,10 +135,10 @@ def decode(record, validate_preferences):
     if not isinstance(record, dict) or record.keys() - optional != fields - optional:
         raise ValueError("Invalid profile record.")
     p = Profile(**record)
-    if (not isinstance(p.id, str) or not (PROFILE_ID.fullmatch(p.id) or Ref(p.id) in BUILTINS
+    if (not isinstance(p.id, str) or not (PROFILE_ID.fullmatch(p.id) or Ref(p.id) in account_list.builtins()
                                                     or p.id in LOCAL_DESTINATION_IDS.values())
             or not isinstance(p.agent, str) or not routes.AGENT.fullmatch(p.agent)
-            or p.account not in (None, *routes.ACCOUNTS)
+            or p.account not in (None, *account_list.names())
             or (p.alias is not None and (not isinstance(p.alias, str) or not ALIAS.fullmatch(p.alias)))
             or type(p.revision) is not int or p.revision < 1
             or type(p.retired) is not bool):
@@ -196,7 +196,7 @@ def save(directory, profiles):
 
 def builtins(destinations, local_provider):
     """Extend the shared catalog with the local adapter's declared exact aliases."""
-    result = {ref: replace(dest, name=ref.id) for ref, dest in destinations.BUILTINS.items()}
+    result = {ref: replace(dest, name=ref.id) for ref, dest in destinations.builtins(account_list.names()).items()}
     for model, alias in chat_models(local_provider).items():
         if model in LOCAL_DESTINATION_IDS:
             ref = destinations.Ref(LOCAL_DESTINATION_IDS[model])

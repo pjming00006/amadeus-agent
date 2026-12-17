@@ -80,7 +80,7 @@ import sandbox_net as _sandbox_net  # noqa: E402
 sys.modules.setdefault("ra_common.sandbox_net", _sandbox_net)
 ra_common.sandbox_net = _sandbox_net
 
-for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
+for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_DEFAULT_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
              "RA_CHAT_ID", "RA_PLATFORM", "RA_CONV_ID", "RA_TASK_KIND", "RA_AGENT"):
     os.environ.pop(_var, None)
 
@@ -137,6 +137,16 @@ ra_common.awake.SEEN_FILE = os.path.join(AWAKE, "run/awake-seen.json")
 ra_common.awake.OVERRIDE_DIR = os.path.join(AWAKE, "idle")
 ra_common.awake.OVERRIDE_FILE = os.path.join(AWAKE, "idle/settings.json")
 ra_common.awake.CONFIG_FILE = os.path.join(AWAKE, "config.json")
+
+# The install's login accounts (ra_common.account_list): two neutral ones, never the host's own config.json.
+# A test that needs another list writes its own file and points CONFIG_FILE (or a subprocess's RA_CONFIG) at it.
+import ra_common.account_list  # noqa: E402
+
+TEST_ACCOUNTS = ("main", "alt")
+ACCOUNTS_CONFIG = os.path.join(AWAKE, "accounts-config.json")
+with open(ACCOUNTS_CONFIG, "w", encoding="utf-8") as _f:
+    json.dump({"settings": {"accounts": ",".join(TEST_ACCOUNTS)}}, _f)
+ra_common.account_list.CONFIG_FILE = ACCOUNTS_CONFIG
 
 # Root's turn records (ra_common.turn): a throwaway dir that doesn't exist yet, so no test sees a live record of
 # the host (e.g. `make validate` from inside a read-only turn). The bridge's `sudo ra-turn begin` is recorded here.
@@ -563,6 +573,7 @@ def add_wake_bot_src():
     """Put the wake-bot Lambda's src/ first on sys.path; its activity log goes to LAMBDA_ACTIVITY."""
     from ra_common import destinations
     sys.modules.setdefault("destinations", destinations)  # Terraform includes this source in the zip
+    os.environ.setdefault("ACCOUNTS", ",".join(TEST_ACCOUNTS))  # Terraform passes agent_settings.accounts
     if str(WAKE_BOT_SRC) not in sys.path[:1]:
         sys.path.insert(0, str(WAKE_BOT_SRC))
     import activity  # the Lambda's (src/activity.py)

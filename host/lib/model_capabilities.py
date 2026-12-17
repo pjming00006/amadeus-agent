@@ -164,7 +164,7 @@ def compact_setting():
 
 def profile_key(provider, account, model):
     """The provider, login and resolved launch model (empty for a CLI-managed default)."""
-    return f"{provider}/{account or accounts.DEFAULT}/{model or ''}"
+    return f"{provider}/{account or accounts.default()}/{model or ''}"
 
 
 def _windows(path):
@@ -237,6 +237,8 @@ def chat_launch(provider, account, model, window=None, setting=None, path=None):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) >= 3 and not args[2]:
+        args[2] = accounts.default()  # RA_ACCOUNT unset: the default account
     if len(args) in (4, 5) and args[0] == "launch":
         window = None
         if len(args) == 5:
@@ -299,12 +301,12 @@ def selected(provider: str, account: str | None, model: str | None, cfg: dict, *
     own = chat_selection.model_env(provider, model)
     alias = own or chat_selection.default_model(provider, cfg=cfg)
     alias = alias if alias in chat_selection.models_of(provider).values() else None
-    binding = account if account in accounts.ACCOUNTS and account != accounts.DEFAULT else None
+    binding = account if account in accounts.names() and account != accounts.default() else None
     d = destinations.find(provider, binding, alias)
     source = ("conversation" if own else
               "host_setting" if host_model(cfg, f"{provider}_model_alias")[1] else "provider_default")
     return describe(Destination(d.ref.id if d else None, provider, binding, alias), cfg, source,
-                    saved_gateway=accounts.saved_gateway_work(provider, binding, session))
+                    saved_gateway=accounts.saved_gateway_session(provider, binding, session))
 
 
 def describe(destination: Destination, cfg: dict, alias_source: AliasSource | None = None, *,

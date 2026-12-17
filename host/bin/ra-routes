@@ -104,7 +104,7 @@ load_rootlib()
 
 
 from ra_common import Failed, Refused, user_settings  # noqa: E402
-from ra_common import activity, agent_profiles, approval, destinations, files, owner_tz, routes, turn, signed  # noqa: E402
+from ra_common import account_list, activity, agent_profiles, approval, destinations, files, owner_tz, routes, turn, signed  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.trace import TRACE, current_trace_id, link_request_trace, trace, trace_reason, trace_write  # noqa: E402
 
@@ -246,7 +246,7 @@ def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
         return
     if kind == destinations.CHAIN:
         refs = [destinations.Ref(id_) for id_ in split_chain(agent)]
-        registry = destinations.BUILTINS
+        registry = destinations.install_builtins()
         if any(ref not in registry for ref in refs):
             registry = routing_registry()
         if account or any(ref not in registry for ref in refs):
@@ -264,9 +264,9 @@ def check_change(op, kind, agent, account, mode="", *, resolve_names=True):
         raise Refused("That profile is unknown or retired. Use /profiles.")
     if kind == "dev" and dest and dest.alias and dest.agent not in agent_profiles.NATIVE_MODEL_AGENTS:
         raise Refused("Model aliases aren't supported for dev jobs.")
-    if dest and account and not (agent == dest.agent and dest.account is None and account == routes.DEFAULT_ACCOUNT):
+    if dest and account and not (agent == dest.agent and dest.account is None and account == account_list.default()):
         raise Refused("a destination ID includes its own account binding")
-    provider, binding = (dest.agent, dest.binding) if dest else (agent, account or routes.DEFAULT_ACCOUNT)
+    provider, binding = (dest.agent, dest.binding(account_list.default())) if dest else (agent, account or account_list.default())
     problem = routes.support_problem(kind, provider, binding, provider_text(provider))
     if problem:
         raise Refused(f"can't route {kind} to {dest.label if dest else routes.label(provider, binding)}: {problem}")
@@ -294,8 +294,8 @@ def new_rule(agent, account, dest=None):
     agent = agent.lower()
     dest = dest or destinations.resolve(destinations.Ref(agent))
     if not dest:
-        dest = destinations.find(agent, account or routes.DEFAULT_ACCOUNT)
-    return {"ref": dest.ref.id} if dest else {"agent": agent, "account": account or routes.DEFAULT_ACCOUNT}
+        dest = destinations.find(agent, account or account_list.default())
+    return {"ref": dest.ref.id} if dest else {"agent": agent, "account": account or account_list.default()}
 
 
 def status_lines(state):
@@ -673,7 +673,7 @@ def render_preview(meta, h):
             target = meta.get("profile_route_label")
             if target is None:
                 target = meta["agent"] if agent_profiles.PROFILE_ID.fullmatch(meta["agent"]) else (
-                    f"{meta['agent']} ({meta['account'] or routes.DEFAULT_ACCOUNT})")
+                    f"{meta['agent']} ({meta['account'] or account_list.default()})")
             new = f"{target} · strict" if meta["op"] == "set" else "default (as before, with its fallback)"
             if meta["op"] == "set":
                 extra.append("Strict: if it can't run there, it fails visibly; no other agent or account.")
@@ -850,7 +850,7 @@ def command_signing_input(t):
 COMMAND_SHAPE = {"v": lambda v: v == 1, "act": "routes".__eq__, "op": OPS.__contains__,
                  "kind": (*routes.RULE_KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: isinstance(v, str) and (not v or destinations.valid_profile_name(v)
                      or len(v) <= 800 and all(destinations.ID.fullmatch(x.lower()) for x in v.split(","))),
-                 "account": lambda v: v in ("", *routes.ACCOUNTS), "n": NONCE.fullmatch,
+                 "account": lambda v: v in ("", *account_list.names()), "n": NONCE.fullmatch,
                  "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
                  "sig": approval.HEX64}
 

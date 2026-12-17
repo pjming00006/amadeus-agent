@@ -16,7 +16,7 @@ from chat import chat_selection
 def destination_for(agent, account, model, root):
     """Resolve the legacy launch to the same destination identity used by ordered routing."""
     alias = model or chat_selection.default_model(agent, root)
-    return job_routes.destination(agent, account or accounts.DEFAULT, chat_selection.model_env(agent, alias, root), root)
+    return job_routes.destination(agent, account or accounts.default(), chat_selection.model_env(agent, alias, root), root)
 
 
 def prepare(destination, preferences, bridge_timeout, defaults=None):

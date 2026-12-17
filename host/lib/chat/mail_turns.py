@@ -256,7 +256,7 @@ def resume_problem(notices: "TelegramNotices", state, lock, owner, resume, agent
         return "conversation_gone", None
     if not conv.get("session"):
         return "no_session", None
-    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.DEFAULT
+    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.default()
     if agent not in agents or (resume.get("agent") and agent != resume["agent"]):
         return "agent_changed", None
     if account != resume.get("account"):

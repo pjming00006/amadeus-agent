@@ -272,7 +272,7 @@ class GatewayChatHarness(unittest.TestCase):
                           '[ "$3" = status ] && printf "%s\\n" "${FAKE_GPU_STATUS:-}"\n'
                           'exit "${FAKE_SUDO_RC:-0}"\n')
         self.gpu = self.tmp / "ra-gpu"
-        self.work = self.tmp / "alt"
+        self.work = self.tmp / "workdir"
         self.work.mkdir()
         self.events(EVENTS_OK)
         self.client({"local-qwen": None, "luna": None})
@@ -340,7 +340,7 @@ class LocalChatTest(GatewayChatHarness):
         self.assertEqual(args[-1], "-")
         self.assertEqual((self.tmp / "stdin").read_text().strip(), "hello")
         env = (self.tmp / "env").read_text().splitlines()
-        self.assertIn(f"CODEX_HOME={self.tmp / '.codex-local'}", env)  # its own dir, even on personal
+        self.assertIn(f"CODEX_HOME={self.tmp / '.codex-local'}", env)  # its own dir, even on main
         self.assertIn("KEY=client-key-1", env)
         conf = tomllib.loads((self.tmp / ".codex-local/config.toml").read_text())
         self.assertEqual(conf["model_providers"]["ra-gateway"]["base_url"], self.gateway)

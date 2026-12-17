@@ -13,15 +13,15 @@ flowchart LR
   bundle --> inst["lib/skills.py install<br/>(agent user, agentctl install)"]
   inst --> c["~/.claude/skills/&lt;name&gt;"]
   inst --> x["~/.codex/skills/&lt;name&gt;"]
-  c -.->|"share_into (symlinked dir)"| cw["~/.claude-alt/skills"]
-  x -.-> xw["~/.codex-alt/skills"]
+  c -.->|"share_into (symlinked dir)"| cw["~/.claude-NAME/skills"]
+  x -.-> xw["~/.codex-NAME/skills"]
 ```
 
 - Which providers: the main one and every `chat_fallback` one whose `provider.sh` sets `SKILLS_DIR=skills`
-  (the folder inside its account dir, `lib/accounts.py`; claude and codex do). A alt account's `skills` is a
-  symlink to the personal one (`provider_account_setup` → `share_into ... skills`), so it is covered; if it is
-  a real directory instead, it gets its own copy. `ensure_skills` runs before `refresh_work_accounts`, so the
-  personal dir exists when the link is made.
+  (the folder inside its account dir, `lib/accounts.py`; claude and codex do). Another account's `skills` is a
+  symlink to the default one (`provider_account_setup` → `share_into ... skills`), so it is covered; if it is
+  a real directory instead, it gets its own copy. `ensure_skills` runs before `refresh_extra_accounts`, so the
+  default dir exists when the link is made.
 - Each skill is a real copy (agent-owned, the repo's file modes, e.g. executable scripts), not a link into the
   root-owned bundle, so sandboxed CLIs can read it and a rollback can't leave dangling links.
 - Idempotent: identical contents are left alone (modes fixed if they drifted). Anything else with that name (a

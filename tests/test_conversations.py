@@ -418,7 +418,7 @@ class BridgeControlsTest(ConversationTestBase):
         return {"from": "bot", "name": None, "text": text, "partial": False, "media": None, "message_id": message_id}
 
     def work_home(self, name):
-        home = pathlib.Path(self.tmp.name) / "home"  # the alt account dir must exist for /new ... work
+        home = pathlib.Path(self.tmp.name) / "home"  # the alt account dir must exist for /new ... alt
         (home / name).mkdir(parents=True)
         saved = os.environ.get("HOME")
         self.addCleanup(os.environ.__setitem__, "HOME", saved)

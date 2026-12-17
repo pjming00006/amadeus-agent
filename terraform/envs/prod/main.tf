@@ -43,6 +43,7 @@ module "wake_bot" {
   host_parameter_prefix = "/${var.name}"
   idle_stop_minutes     = var.idle_stop_minutes
   agent_provider        = var.agent_provider
+  accounts              = lookup(var.agent_settings, "accounts", "")
   reserved_concurrency  = var.wake_bot_reserved_concurrency
 
   hosted_budget_defaults = {

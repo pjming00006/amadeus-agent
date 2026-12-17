@@ -7,9 +7,9 @@ copy host edits back into host/skills/ first.
 
 A provider opts in with `SKILLS_DIR=skills` in its provider.sh: the folder inside its account dir
 (lib/accounts.py) where the CLI looks for <name>/SKILL.md. Targets, per provider:
-  - the main account's <dir>/skills (created when missing);
-  - the alt account's <dir>/skills only when it is a real directory: by default it is a symlink
-    to the personal one (lib/common.sh share_into), which is then covered already.
+  - the default account's <dir>/skills (created when missing);
+  - another account's <dir>/skills only when it is a real directory: by default it is a symlink
+    to the default one (lib/common.sh share_into), which is then covered already.
 Per repo skill NAME in a target:
   - missing                      -> copied in;
   - a directory with the same files and contents -> left alone (file modes fixed to the repo's);
@@ -88,20 +88,20 @@ def skills_subdir(provider, root=RA_ROOT):
     return sub if sub and sub not in (".", "..") else None
 
 
-def targets(providers, home=None, root=RA_ROOT, *, include_old_work=False):
-    """Skills dirs to install into (pathlib.Path, deduplicated, personal ones first)."""
+def targets(providers, home=None, root=RA_ROOT, *, include_unselectable=False):
+    """Skills dirs to install into (pathlib.Path, deduplicated, default accounts first)."""
     out, seen = [], set()
     for p in providers:
         sub = skills_subdir(p, root)
         if not sub:
             continue
-        for acct in accounts.ACCOUNTS if include_old_work else accounts.accounts_of(p, root):
+        for acct in accounts.names() if include_unselectable else accounts.accounts_of(p, root):
             d = accounts.config_dir(p, acct, home=home, root=root)
             if d is None:
                 continue
             t = d / sub
-            if acct != accounts.DEFAULT and (t.is_symlink() or not t.is_dir()):
-                continue  # linked to the personal dir (share_into) or not set up: covered / skipped
+            if acct != accounts.default() and (t.is_symlink() or not t.is_dir()):
+                continue  # linked to the default dir (share_into) or not set up: covered / skipped
             key = os.path.realpath(t)
             if key not in seen:
                 seen.add(key)
@@ -243,7 +243,7 @@ def install(providers, home=None, root=RA_ROOT):
 
 def install_targets(skills, providers, home, root, disabled, reconcile):
     active = targets(providers, home=home, root=root)
-    old = targets(mcp_registry.known_providers(root), home=home, root=root, include_old_work=True) if reconcile else []
+    old = targets(mcp_registry.known_providers(root), home=home, root=root, include_unselectable=True) if reconcile else []
     destinations = dict.fromkeys(active + old)
     errors = 0
     for t in destinations:

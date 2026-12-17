@@ -7,10 +7,10 @@ host can verify for a normal bridge turn.
 Run `agent-capabilities` on the host for the full JSON report. Pass a profile name or ID to inspect one
 destination:
 
-- `agent-capabilities claude-alt` shows Claude's Alt login binding. Claude selects the
+- `agent-capabilities claude-alt` shows the Claude login binding of the `alt` account. Claude selects the
   model and its native defaults, so the current model and effective effort can be unknown.
 - `agent-capabilities deepseek-pro` shows the exact `deepseek-pro` alias and a null account.
-  The gateway supplies its single credential binding. The legacy stored `personal` value
+  The gateway supplies its single credential binding. A legacy stored default-account value
   maps to that binding in the report.
 
 The CLI, Telegram and routing use the same built-in IDs. The `local` report shows the
@@ -86,12 +86,12 @@ With the ordered chain from PR #185, `/agent` shows destination ranks and readin
 Without a chain, it shows gateway setup, Local readiness, and a readiness row for each DeepSeek alias.
 The status check reads the installed CLI and gateway setup without a model call.
 
-New DeepSeek chats use the shared gateway binding. The legacy `personal` spelling selects
-the same binding. A saved gateway Work session resumes from its existing provider Work
-directory, including when selected with `/chats` or by reply. Chat fallback uses the saved
-Alt binding for readiness and launch selection, and only carries history and summaries to a
+New DeepSeek chats use the shared gateway binding. The legacy default-account spelling selects
+the same binding. A saved gateway session of another account resumes from that account's existing
+provider directory, including when selected with `/chats` or by reply. Chat fallback uses the saved
+account binding for readiness and launch selection, and only carries history and summaries to a
 fallback on the same account. Its capability card shows the
-saved directory binding without a selectable destination ID. An explicit Work request for
+saved directory binding without a selectable destination ID. An explicit request for another account on
 a new gateway chat returns a copyable command for the requested alias.
 
 Task settings and unattended dispatch are covered by PR #187.

@@ -27,7 +27,7 @@ class ProfileContractTest(unittest.TestCase):
         from ra_common import destinations
 
         self.destinations = destinations
-        pro = destinations.BUILTINS[destinations.Ref("deepseek-pro")]
+        pro = destinations.install_builtins()[destinations.Ref("deepseek-pro")]
         first = agent_profiles.new_profile("Pro Max", pro, {"turn_timeout_seconds": 120}, {})
         second = agent_profiles.new_profile("Ordinary Pro", pro, {}, {first.id: first})
         self.first, self.second = first, second
@@ -65,7 +65,7 @@ class ProfileContractTest(unittest.TestCase):
         with mock.patch.object(host_config, "load", return_value={}):
             legacy = job_routes.from_rule({"agent": "deepseek", "account": "main"})
         self.assertIsNone(legacy.account)
-        self.assertIn(legacy.ref, self.destinations.BUILTINS)
+        self.assertIn(legacy.ref, self.destinations.install_builtins())
 
     def identity(self, profile, task=None):
         import execution_settings
@@ -230,7 +230,7 @@ class ProfileDispatchTest(unittest.TestCase):
             self.assertTrue(any(e.get("reason") == "profile_unavailable" and e["meta"]["candidate"] == second.id
                                 for e in events))
 
-    def test_work_profile_handoff_uses_gateway_alias_and_preserves_return_id(self):
+    def test_alt_profile_handoff_uses_gateway_alias_and_preserves_return_id(self):
         from types import SimpleNamespace
 
         support.stub_boto3()
@@ -239,7 +239,7 @@ class ProfileDispatchTest(unittest.TestCase):
         from ra_common import destinations
         from tracing import tracing
 
-        target = destinations.BUILTINS[destinations.Ref("claude-alt")]
+        target = destinations.install_builtins()[destinations.Ref("claude-alt")]
         profile = agent_profiles.new_profile("Work Research", target, {}, {})
         trace_id = tracing.new_trace_id()
         state, launches, events = {"42": {}}, [], []
@@ -293,7 +293,7 @@ class ProfileDispatchTest(unittest.TestCase):
         from tracing import tracing
 
         alias = "deepseek-pro"
-        target = destinations.BUILTINS[destinations.Ref(alias)]
+        target = destinations.install_builtins()[destinations.Ref(alias)]
         maximum = agent_profiles.new_profile("Pro Max", target, {"turn_timeout_seconds": 90}, {})
         ordinary = agent_profiles.new_profile("Pro", target, {"turn_timeout_seconds": 60}, {maximum.id: maximum})
         catalog = {p.id: p for p in (maximum, ordinary)}
@@ -353,7 +353,7 @@ class ProfileDispatchTest(unittest.TestCase):
         from tracing import tracing
 
         alias = "deepseek-pro"
-        target = destinations.BUILTINS[destinations.Ref(alias)]
+        target = destinations.install_builtins()[destinations.Ref(alias)]
         first = agent_profiles.new_profile("Pro Max", target, {"turn_timeout_seconds": 90}, {})
         second = agent_profiles.new_profile("Pro", target, {"turn_timeout_seconds": 60}, {first.id: first})
         catalog = {p.id: p for p in (first, second)}

@@ -199,7 +199,7 @@ def provider_features(ra_root, agent, known=FEATURES, model=None, *, timeout=10)
     words to keep (default: /agent's FEATURES; lib/chat/gpu_wake.py asks for its own). model: the conversation's
     model (RA_MODEL, lib/chat/chat_selection.py model_env; None: the provider's default, never inherited)."""
     script = accounts.provider_script(agent, "provider_features", ra_root, cd_home=False, optional=True)
-    env = accounts.with_launch_settings(accounts.env(agent, accounts.DEFAULT, root=ra_root))
+    env = accounts.with_launch_settings(accounts.env(agent, accounts.default(), root=ra_root))
     env.pop("RA_MODEL", None)
     if model:
         env["RA_MODEL"] = model

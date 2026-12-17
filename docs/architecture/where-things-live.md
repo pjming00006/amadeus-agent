@@ -13,7 +13,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 | Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |
 | Telegram allowlist, time zone, idle limits | `terraform.tfvars` (gitignored; keep a copy) | you |
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
-| Alt-account logins (`~/.claude-alt`, `~/.codex-alt`, 0700); chat state stores a profile ID | `/srv/agent` EBS volume | `sudo agentctl login <p> --account alt`; Telegram `/new PROFILE` |
+| Logins of non-default accounts (`~/.claude-NAME`, `~/.codex-NAME`, 0700; `agent_settings.accounts`); chat state stores a profile ID | `/srv/agent` EBS volume | `sudo agentctl login <p> --account NAME`; Telegram `/new PROFILE` |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |
@@ -39,7 +39,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 | MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](../MCP.md)) |
 | MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_host/mcp_runtime.py`) |
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
-| Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](../MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
+| Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-NAME}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-NAME}`) | you, once per account ([MCP.md](../MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | Agent skills | `host/skills/` in the repo → `~/.claude/skills/<name>`, `~/.codex/skills/<name>` (backups of replaced copies: `~/.claude/skills-backup/`, `~/.codex/skills-backup/`) | `agentctl install` (`lib/skills.py`) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_host/mcp_sync.py` |
 | Third-party repos (clones, metadata + review, scratch HOME/caches, net log) | `~/sandbox/OWNER__REPO`, `~/sandbox/.meta/`, `~/sandbox/.scratch/` on the EBS volume | `ra-sandbox fetch/review/run` |

@@ -89,11 +89,11 @@ def chat_item(agent, profile, rows):
 
 
 def agents(home=None):
-    """[(agent, installed)] for every provider in the repo: installed = its main account dir exists."""
+    """[(agent, installed)] for every provider in the repo: installed = its default account dir exists."""
     out = []
     for sh in sorted((ROOT / "host/providers").glob("*/provider.sh")):
         name = sh.parent.name
-        d = accounts.config_dir(name, accounts.DEFAULT, home)
+        d = accounts.config_dir(name, accounts.default(), home)
         out.append((name, d is not None and d.is_dir()))
     return out
 
@@ -120,7 +120,7 @@ def measure_all(settings, live=True, home=None, tool_chars=ps.tool_schema_chars)
             continue
         session = {}
         if ps.codex_based(agent):
-            session = ps.session_parts(ps.newest_session(accounts.config_dir(agent, accounts.DEFAULT, home)))
+            session = ps.session_parts(ps.newest_session(accounts.config_dir(agent, accounts.default(), home)))
         profiles = ["full"] + (["lean"] if prompt_profile.profile(agent, settings) == "lean" else [])
         for profile in profiles:
             rows = ps.measure(agent, profile, session, settings, live, tool_chars=chars_of, home=home)

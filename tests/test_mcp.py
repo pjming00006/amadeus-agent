@@ -145,7 +145,7 @@ class RealRegistryTest(unittest.TestCase):
         # exactly the 8 anonymous tools (all readOnlyHint): Pro and alert-writing tools aren't auto-approved
         self.assertEqual(sorted(s["tools"]["allow"]), SEATS_TOOLS)
         self.assertFalse([t for t in s["tools"]["allow"] if "alert" in t])
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], None))
         self.assertNotIn(s, reg.local(reg.load(HOST)))  # nothing to install or run here
 
     def test_google_flights_is_pinned_read_only_and_omits_ratelimit(self):
@@ -155,7 +155,7 @@ class RealRegistryTest(unittest.TestCase):
         self.assertFalse(s["state"])
         self.assertEqual(sorted(s["tools"]["allow"]), ["find_airports", "search_dates", "search_explore", "search_flights"])
         self.assertIn("get_booking_options", s["tools"]["deny"])  # broken upstream (fli#223)
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], None))
         self.assertEqual(s["source"]["commit"], "f43a92d85fcab34d80ea822c6cb0870aaeb33d90")
         req = HOST / "mcp/servers/google-flights/requirements.txt"
         names = reg.requirement_names(req.read_text())
@@ -172,7 +172,7 @@ class RealRegistryTest(unittest.TestCase):
         self.assertEqual(s["env"], {"STAYS_RPS": "2"})  # one shared IP: well under upstream's 10/s
         self.assertFalse(s["state"])
         self.assertEqual(sorted(s["tools"]["allow"]), ["get_hotel_details", "search_hotels", "search_hotels_with_details"])
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], None))
         self.assertEqual(s["source"]["commit"], "2b4717bed7c26401661d595046436eed77df2673")
         req = HOST / "mcp/servers/google-hotels/requirements.txt"
         names = reg.requirement_names(req.read_text())
@@ -231,7 +231,7 @@ class ValidationTest(TempRoot):
 
     def test_valid_server(self):
         self.assertEqual(self.errors(node_server()), [])
-        self.assertEqual(self.load()[0]["accounts"], ["main", "alt"])
+        self.assertIsNone(self.load()[0]["accounts"])  # every configured account
         self.assertEqual(self.load()[0]["providers"], ["claude", "codex", "deepseek", "local"])
 
     def test_unpinned_versions_are_rejected(self):
@@ -255,7 +255,7 @@ class ValidationTest(TempRoot):
         self.assertTrue(any("directory" in e for e in reg.validate(dict(node_server(), name="other"), d, self.root)))
         self.assertTrue(any("both" in e for e in self.errors(node_server(tools={"allow": ["a"], "deny": ["a"]}))))
         self.assertTrue(any("providers" in e for e in self.errors(node_server(providers=["gemini"]))))
-        self.assertTrue(any("accounts" in e for e in self.errors(node_server(accounts=["team"]))))
+        self.assertTrue(any("accounts" in e for e in self.errors(node_server(accounts=[]))))
         self.assertTrue(any("http" in e for e in self.errors({"name": "hosted", "description": "x", "enabled": True,
                                                               "runtime": "remote", "url": "http://x/mcp"})))
 
@@ -270,7 +270,7 @@ class ValidationTest(TempRoot):
     def test_remote_server(self):
         self.assertEqual(self.errors(remote_server()), [])
         s = self.load()[0]
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "deepseek", "local"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "deepseek", "local"], None))
         self.assertEqual(reg.local(self.load()), [])
         for bad in ({"port": 39150}, {"package": "x"}, {"secrets": ["X_TOKEN"]}):
             self.assertTrue(any("unknown keys" in e for e in self.errors(remote_server(**bad))), bad)
@@ -474,16 +474,16 @@ class SyncBase(TempRoot):
 
     def setUp(self):
         super().setUp()
-        self.claude, self.claude_work = self.home / ".claude", self.home / ".claude-alt"
-        self.codex, self.codex_work = self.home / ".codex", self.home / ".codex-alt"
-        for d in (self.claude, self.claude_work, self.codex, self.codex_work):
+        self.claude, self.claude_alt = self.home / ".claude", self.home / ".claude-alt"
+        self.codex, self.codex_alt = self.home / ".codex", self.home / ".codex-alt"
+        for d in (self.claude, self.claude_alt, self.codex, self.codex_alt):
             d.mkdir()
         self.write(self.home / ".claude.json", {"numStartups": 5, "mcpServers": {"mine": {"type": "stdio", "command": "x"}}})
-        self.write(self.claude_work / ".claude.json", {"oauthAccount": {"email": "w"}})
+        self.write(self.claude_alt / ".claude.json", {"oauthAccount": {"email": "w"}})
         self.write(self.claude / "settings.json", {"autoMemoryDirectory": "/m", "permissions": {"allow": ["Bash(ls:*)"]}})
-        (self.claude_work / "settings.json").symlink_to(self.claude / "settings.json")
+        (self.claude_alt / "settings.json").symlink_to(self.claude / "settings.json")
         (self.codex / "config.toml").write_text('model = "gpt-5"\n\n[mcp_servers.mine]\ncommand = "x"\n')
-        (self.codex_work / "config.toml").write_text('model = "o3"\n')
+        (self.codex_alt / "config.toml").write_text('model = "o3"\n')
         self.server = node_server()
         self.add(self.server)
 
@@ -498,18 +498,18 @@ class SyncBase(TempRoot):
         return failures, err.getvalue()
 
     def claude_cfg(self, account="main"):
-        p = self.home / ".claude.json" if account == "main" else self.claude_work / ".claude.json"
+        p = self.home / ".claude.json" if account == "main" else self.claude_alt / ".claude.json"
         return json.loads(p.read_text())
 
     def settings(self):
         return json.loads((self.claude / "settings.json").read_text())
 
     def codex_cfg(self, account="main"):
-        return tomllib.loads(((self.codex if account == "main" else self.codex_work) / "config.toml").read_text())
+        return tomllib.loads(((self.codex if account == "main" else self.codex_alt) / "config.toml").read_text())
 
     def snapshot(self):
-        files = [self.home / ".claude.json", self.claude_work / ".claude.json", self.claude / "settings.json",
-                 self.codex / "config.toml", self.codex_work / "config.toml"]
+        files = [self.home / ".claude.json", self.claude_alt / ".claude.json", self.claude / "settings.json",
+                 self.codex / "config.toml", self.codex_alt / "config.toml"]
         return {str(f): f.read_text() for f in files}
 
 
@@ -520,7 +520,7 @@ class SyncTest(SyncBase):
         self.assertEqual(self.sync()[0], 0)
         self.assertEqual(mcp_sync.sync(["codex"], home=self.home, root=self.root, clear=True), 0)
         self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["demo"],
-                         ["claude personal", "claude work"])
+                         ["claude main", "claude alt"])
         self.assertEqual(self.codex_cfg()["mcp_servers"]["mine"], {"command": "x"})
         self.assertEqual(self.sync()[0], 0)
         self.assertIn("demo", self.codex_cfg()["mcp_servers"])
@@ -670,12 +670,12 @@ class SyncTest(SyncBase):
         self.assertEqual(s["autoMemoryDirectory"], "/m")
         self.assertEqual(s["permissions"]["allow"], ["Bash(ls:*)", "mcp__demo__read"])
         self.assertEqual(s["permissions"]["deny"], ["mcp__demo__write"])
-        self.assertTrue((self.claude_work / "settings.json").is_symlink())  # written through, link kept
+        self.assertTrue((self.claude_alt / "settings.json").is_symlink())  # written through, link kept
         self.assertEqual(self.codex_cfg()["model"], "gpt-5")
         self.assertEqual(self.codex_cfg()["mcp_servers"]["mine"], {"command": "x"})
         self.assertEqual(self.codex_cfg("alt")["model"], "o3")
         self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["demo"],
-                         ["claude personal", "claude work", "codex personal", "codex work"])
+                         ["claude main", "claude alt", "codex main", "codex alt"])
 
     def test_remote_server_with_a_dash_in_its_name(self):
         self.add(remote_server())
@@ -691,7 +691,7 @@ class SyncTest(SyncBase):
         self.assertIn("mcp__seats-aero__get_flights", allow)
         self.assertNotIn("mcp__seats-aero", allow)  # never the whole server: Pro tools aren't approved
         self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["seats-aero"],
-                         ["claude personal", "claude work", "codex personal", "codex work"])
+                         ["claude main", "claude alt", "codex main", "codex alt"])
         before = self.snapshot()
         self.assertEqual(self.sync(), (0, ""))  # idempotent
         self.assertEqual(self.snapshot(), before)
@@ -726,7 +726,7 @@ class SyncTest(SyncBase):
         self.assertEqual(self.settings()["permissions"]["allow"], ["Bash(ls:*)"])
         self.assertEqual(self.settings()["permissions"]["deny"], [])
         self.assertEqual(self.codex_cfg()["mcp_servers"], {"mine": {"command": "x"}})
-        self.assertNotIn("remote-agent MCP", (self.codex_work / "config.toml").read_text())
+        self.assertNotIn("remote-agent MCP", (self.codex_alt / "config.toml").read_text())
         self.assertEqual(self.codex_cfg("alt"), {"model": "o3"})
 
     def test_deleted_server_is_removed(self):
@@ -737,7 +737,7 @@ class SyncTest(SyncBase):
         self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
 
     def test_hand_added_entries_are_never_touched(self):
-        # The owner defined "demo" themselves (claude personal, codex personal) and keeps a rule.
+        # The owner defined "demo" themselves (claude main, codex main) and keeps a rule.
         cfg = self.claude_cfg()
         cfg["mcpServers"]["demo"] = {"type": "http", "url": "http://elsewhere/mcp"}
         self.write(self.home / ".claude.json", cfg)
@@ -766,27 +766,27 @@ class SyncTest(SyncBase):
         self.assertEqual(self.claude_cfg()["mcpServers"]["demo"]["url"], "http://127.0.0.1:1/mcp")
 
     def test_accounts_and_providers_filters(self):
-        (self.claude_work / "settings.json").unlink()  # a alt account with its own settings
+        (self.claude_alt / "settings.json").unlink()  # an alt account with its own settings
         self.add(node_server(accounts=["main"], providers=["claude"]))
         self.sync()
         self.assertIn("demo", self.claude_cfg()["mcpServers"])
         self.assertNotIn("demo", self.claude_cfg("alt").get("mcpServers", {}))
         self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
 
-    def test_work_account_without_dir_is_skipped_then_added(self):
-        shutil.rmtree(self.codex_work)
+    def test_alt_account_without_dir_is_skipped_then_added(self):
+        shutil.rmtree(self.codex_alt)
         self.sync()
-        self.assertFalse(self.codex_work.exists())
-        self.codex_work.mkdir()
+        self.assertFalse(self.codex_alt.exists())
+        self.codex_alt.mkdir()
         self.sync()
         self.assertIn("demo", self.codex_cfg("alt")["mcp_servers"])
 
-    def test_work_account_gets_shared_settings_linked(self):
-        (self.claude_work / "settings.json").unlink()
-        (self.codex_work / "config.toml").unlink()
+    def test_alt_account_gets_shared_settings_linked(self):
+        (self.claude_alt / "settings.json").unlink()
+        (self.codex_alt / "config.toml").unlink()
         self.sync()
-        self.assertTrue((self.claude_work / "settings.json").is_symlink())
-        self.assertTrue((self.codex_work / "config.toml").is_symlink())
+        self.assertTrue((self.claude_alt / "settings.json").is_symlink())
+        self.assertTrue((self.codex_alt / "config.toml").is_symlink())
         self.assertIn("demo", self.codex_cfg("alt")["mcp_servers"])
 
     def test_missing_files_are_created(self):
@@ -804,7 +804,7 @@ class SyncTest(SyncBase):
         (self.codex / "config.toml").write_text("not = [valid\n")
         failures, log = self.sync()
         self.assertEqual(failures, 1)
-        self.assertIn("codex/personal", log)
+        self.assertIn("codex/main", log)
         self.assertEqual((self.codex / "config.toml").read_text(), "not = [valid\n")
         self.assertIn("demo", self.codex_cfg("alt")["mcp_servers"])  # other accounts still done
 
@@ -871,16 +871,16 @@ class CodexOwnershipTest(SyncBase):
         self.assertEqual(self.sync()[0], 0)
         self.assertEqual(self.codex_cfg()["mcp_servers"]["demo"]["url"], "http://127.0.0.1:39151/mcp")
 
-    def test_shared_work_config_gets_the_union_once(self):
-        (self.codex_work / "config.toml").unlink()
-        (self.codex_work / "config.toml").symlink_to(self.codex / "config.toml")
+    def test_shared_alt_config_gets_the_union_once(self):
+        (self.codex_alt / "config.toml").unlink()
+        (self.codex_alt / "config.toml").symlink_to(self.codex / "config.toml")
         for accts in (["main"], ["alt"]):
             self.add(node_server(accounts=accts))
             _, log = self.sync(["codex"])
             self.assertIn("demo", self.codex_cfg()["mcp_servers"], accts)
             self.assertLessEqual(log.count("MCP servers in"), 1, log)  # one write for both accounts
             self.assertEqual(self.sync(["codex"]), (0, ""), accts)  # stable
-            self.assertTrue((self.codex_work / "config.toml").is_symlink())
+            self.assertTrue((self.codex_alt / "config.toml").is_symlink())
         self.add(node_server(enabled=False))
         self.sync(["codex"])
         self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))

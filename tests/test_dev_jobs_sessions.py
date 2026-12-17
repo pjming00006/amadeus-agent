@@ -432,14 +432,14 @@ class ProviderGuardTest(unittest.TestCase):
             fake.write_text(f"#!/bin/bash\n{record}cat <<'EOF'\n{out}\nEOF\n")
             fake.chmod(0o755)
         self.guard = cli_guard.ensure(self.tmp / "guard")
-        (self.tmp / "alt").mkdir()
+        (self.tmp / "workdir").mkdir()
         (self.tmp / "config.json").write_text(json.dumps({"provider": "claude", "settings": {}}))
 
     def chat(self, provider, session="", guard=True, ro="", *, models=None, expected_rc=0, error=None, message="hi"):
         script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; "
                   f"provider_chat '{session}'")
         env = {k: v for k, v in os.environ.items() if k != "RA_CLI_GUARD"}
-        env.update(HOME=str(self.tmp), RA_CONFIG=str(self.tmp / "config.json"), RA_WORKDIR=str(self.tmp / "alt"),
+        env.update(HOME=str(self.tmp), RA_CONFIG=str(self.tmp / "config.json"), RA_WORKDIR=str(self.tmp / "workdir"),
                    RA_ACCOUNT_DIR=str(self.tmp / f".{provider}"), RA_READONLY=ro, RA_INSTRUCTIONS="rules")
         if guard:
             env["RA_CLI_GUARD"] = str(self.guard)

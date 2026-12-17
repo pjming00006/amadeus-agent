@@ -5,7 +5,7 @@ import os
 import re
 import stat
 
-from ra_common import Failed, destinations
+from ra_common import Failed, account_list, destinations
 
 ROUTES_DIR = "/srv/agent/routing"
 ROUTES_FILE = os.path.join(ROUTES_DIR, "routes.json")
@@ -14,8 +14,6 @@ RULE_KINDS = (*KINDS, destinations.CHAT)
 LABELS = {"email": "Fresh email turns", "task": "Scheduled tasks", "followup": "Follow-ups",
           "checkin": "Check-ins", "dev": "New dev jobs", "decision": "Dev job decisions",
           "chain": "Global chain", "chat": "Telegram chats"}
-ACCOUNTS = ("main", "alt")  # lib/accounts.py ACCOUNTS
-DEFAULT_ACCOUNT = "main"
 AGENT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 BY = re.compile(r"telegram:[0-9]{1,20}")
 VIA = re.compile(r"command|proposal:[0-9a-f]{12}")
@@ -48,7 +46,7 @@ def clean_rule(r, kind=None):
         if not isinstance(r["ref"], str) or not destinations.ID.fullmatch(r["ref"]):
             return None
         out = {"ref": r["ref"]}
-    elif AGENT.fullmatch(str(r.get("agent"))) and r.get("account") in ACCOUNTS:
+    elif AGENT.fullmatch(str(r.get("agent"))) and r.get("account") in account_list.names():
         out = {"agent": r["agent"], "account": r["account"]}
     else:
         return None
@@ -120,12 +118,12 @@ def load(path=None, owner=0):
 
 
 def provider_facts(provider_text):
-    """What a provider.sh says about itself: {"chat", "alt", "dev"}; None when there is no provider.sh."""
+    """What a provider.sh says about itself: {"chat", "multi", "single", "dev"}; None when there is no provider.sh."""
     if provider_text is None:
         return None
     binding = destinations.binding_kind(provider_text)
     return {"chat": bool(CHAT.search(provider_text)),
-            "alt": bool(binding == "multi" and ACCOUNT_ENV.search(provider_text)),
+            "multi": bool(binding == "multi" and ACCOUNT_ENV.search(provider_text)),
             "single": binding == "single",
             "dev": not NO_DEV_JOBS.search(provider_text)}
 
@@ -137,25 +135,26 @@ def support_problem(kind, agent, account, provider_text):
         return f"unknown kind {kind!r} (use {', '.join(KINDS)})"
     if not AGENT.fullmatch(str(agent)):
         return "not an agent name"
-    if account not in ACCOUNTS:
-        return f"unknown account {account!r} (use {' or '.join(ACCOUNTS)})"
+    names = account_list.names()
+    if account not in names:
+        return f"unknown account {account!r} (use {' or '.join(names)})"
     facts = provider_facts(provider_text)
     if facts is None:
         return f"no agent named {agent} on this host"
     if not facts["chat"]:
         return f"{agent} can't run headless (no provider_chat)"
-    if account == "alt" and facts["single"]:
+    if account != names[0] and facts["single"]:
         return f"{agent} has no selectable account"
-    if account != DEFAULT_ACCOUNT and not facts["alt"]:
-        return f"{agent} has only the main account"
+    if account != names[0] and not facts["multi"]:
+        return f"{agent} has only the default account"
     if kind == "dev" and not facts["dev"]:
         return f"{agent} doesn't run dev jobs"
     return None
 
 
 def label(agent, account):
-    return agent if agent in ("deepseek", "local") and account in (None, DEFAULT_ACCOUNT) else (
-        f"{agent} ({account or DEFAULT_ACCOUNT})")
+    default = account_list.default()
+    return agent if agent in ("deepseek", "local") and account in (None, default) else f"{agent} ({account or default})"
 
 
 def ref_label(id_, registry=None):
