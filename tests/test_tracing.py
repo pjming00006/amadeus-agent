@@ -127,7 +127,9 @@ class TurnEventTest(unittest.TestCase):
         self.assertEqual((e["model"], e["session_id"], e["fallback"], e["task_id"]), ("gpt-5.5", "th-9", True,
                                                                                        "abc123"))
         self.assertIsNone(e["duration_ms"])
-        self.assertIsNone(e["total_cost_usd"])
+        # list price of the same tokens (host/gateway/model_prices.json): 500 uncached in, 1000 cached, 80 out
+        self.assertEqual((e["total_cost_usd"], e["cost_kind"], e["cost_status"]),
+                         (0.0054, "subscription_equivalent", "priced"))
         line = provider_line("codex", "codex_parse '' 0 ''", CODEX_STREAM)  # no codex_model set
         self.assertIsNone(tracing.metrics_from_reply(line)["model"])
 

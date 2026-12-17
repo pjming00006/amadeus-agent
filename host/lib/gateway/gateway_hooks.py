@@ -28,7 +28,7 @@ if str(_LIB) not in sys.path:
     sys.path.append(str(_LIB))  # appended: never shadows a package of LiteLLM's venv
 from tracing import tracing  # noqa: E402
 from gateway import gateway_budget  # noqa: E402
-from gateway.gateway_pricing import DISCOUNT_SCHEDULES  # noqa: E402
+from gateway.gateway_pricing import cost_usd  # noqa: E402  (one price formula for the gateway and turn traces)
 
 KIND = "models"
 ALIASES_FILE = pathlib.Path(os.environ.get("RA_GATEWAY_ALIASES", "/etc/ra-gateway/aliases.json"))
@@ -177,25 +177,6 @@ def cache_hit_tokens(slo, tokens_in):
         if n is not None:
             return min(n, tokens_in)
     return None
-
-
-def cost_usd(alias_info, tokens_in, tokens_out, cache_hit=None, start=None):
-    """Price a call using its start time in epoch seconds. Missing timing uses peak rates."""
-    alias_info = alias_info or {}
-    rates = alias_info.get("cost_per_mtok")
-    if not (isinstance(rates, list) and len(rates) == 2) or _int(tokens_in) is None or _int(tokens_out) is None:
-        return None
-    miss_rate, output_rate = rates
-    hit_rate = alias_info.get("cost_per_mtok_cache_hit", miss_rate)
-    hits = min(_int(cache_hit) or 0, tokens_in) if "cost_per_mtok_cache_hit" in alias_info else 0
-    factor = 1.0
-    schedule = DISCOUNT_SCHEDULES.get(alias_info.get("discount_schedule"))
-    if schedule is not None and start is not None:
-        try:
-            factor = schedule(datetime.datetime.fromtimestamp(start, datetime.timezone.utc))
-        except (ValueError, OverflowError, OSError):
-            pass  # unusable timing also uses peak rates
-    return round(((tokens_in - hits) * miss_rate + hits * hit_rate + tokens_out * output_rate) * factor / 1_000_000, 8)
 
 
 def http_status(value):

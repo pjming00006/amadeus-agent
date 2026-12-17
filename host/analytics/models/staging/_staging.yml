@@ -29,6 +29,13 @@ models:
               arguments:
                 values: [ok, error, limited, aborted]
               config: {severity: warn}
+      - name: cost_kind
+        description: How cost_usd was found (lib/tracing/turn_cost.py); null on older events and unpriced turns.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [reported, billed_estimate, subscription_equivalent]
+              config: {severity: warn}
 
   - name: stg_actions
     description: >-
