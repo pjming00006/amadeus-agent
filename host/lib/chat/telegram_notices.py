@@ -23,6 +23,23 @@ PHOTO_EXTENSIONS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/
 TEXT_LIMIT = telegram_api.TG_LIMIT
 
 
+def _process_lead(texts):
+    """Keep the shared newest-tail and fence rules, then account for links and Telegram's HTML overhead."""
+    source = "\n\n".join(texts)
+    cap = chat_reply.PROCESS_CAP
+    while cap > 0:
+        body, cut = chat_reply.capped_process([source], cap)
+        if cut:
+            body = telegram_format.process_tail(source, body)
+        part = telegram_format.process_block(body, cut)
+        excess = telegram_format.size(part.html) - TEXT_LIMIT
+        if excess <= 0:
+            return part, cut
+        # Each & can expand to five units. Recheck the actual rendering after each smaller cut.
+        cap = min(cap, len(body)) - max(1, excess // 5)
+    return telegram_format.process_block("", True), True
+
+
 def configured_private(config, preferred=None):
     users = host_config.chat_users(config)
     if not users:
@@ -123,8 +140,7 @@ class TelegramNotices:
         turn's earlier messages, first, in one expandable blockquote (the newest part, chat_reply.capped_process)."""
         parts, extra, cut = [], {}, False
         if process and process.texts:
-            body, cut = chat_reply.capped_process(process.texts)
-            extra["lead"] = telegram_format.process_block(body, cut)
+            extra["lead"], cut = _process_lead(process.texts)
         ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,
                                 markdown=True, sent=parts, buttons=rendered(buttons), **extra)
         return Answer(list(ids or ()), parts, process_truncated=cut)

@@ -2,7 +2,7 @@
 
 chunks(text, limit) -> [(html, plain), ...]: one pair per Telegram message. `html` is always balanced
 (only tags this module writes; all other text escaped) and never cuts a block across messages; `plain`
-is the original Markdown of the same part, which Telegram.send() resends if the HTML is refused.
+is the same part's Markdown with safe link targets for retry if Telegram refuses the HTML.
 
 Blocks: ``` / ~~~ fences -> <pre> (with <code class="language-x"> when a language is given), GitHub pipe
 tables -> an aligned <pre> (display width: CJK/fullwidth/emoji count 2; a ─ rule under the header),
@@ -14,19 +14,27 @@ mailto, tg only). Bare URLs, snake_case, paths (a/_b_/c, *.py) and lone * stay l
 
 import html
 import re
+import string
 from typing import NamedTuple
 import unicodedata
 
 from chat.notice_format import MD_SPECIAL
 
 PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
-CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 BACKSLASH = re.compile(f"\\\\([{MD_SPECIAL}])")  # md_escape()'s escapes
-LINK = re.compile(r"\[([^\[\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
-# Ends before placeholders (\x00), CJK/fullwidth punctuation and trailing *_~ (so **https://…** is still bold).
-_NOT_URL = "\\s<>\"\\x00\u3000-\u303f\uff00-\uffef"
+PUNCT_ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + "])")
+# Recognize whole links on the source line, before escaping or measuring prefixes.
+# Allow angle brackets, spaces in paths, escaped delimiters and one pair of nested parentheses.
+LINK = (r"\[(?P<label>(?:\\.|[^\\\[\]\n]|\[(?:\\.|[^\\\[\]\n])*\])+)\]"
+        r"\((?P<target><[^<>\n]+>|(?:\\.|[^\\()\n]|\((?:\\.|[^\\()\n])*\))+)\)")
+# End before code, another link, CJK/fullwidth punctuation or trailing *_~ (so **https://…** is still bold).
+_NOT_URL = "\\s<>\"`\\[\\x00\u3000-\u303f\uff00-\uffef"
 URL = re.compile(f"(?:https?|mailto|tg):[^{_NOT_URL}]*[^{_NOT_URL}*_~]")
+# As before, a matched code span takes precedence over an escape on its opening backtick.
+INLINE = re.compile(r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)|"
+                    rf"(?!\\`.+`){PUNCT_ESCAPE.pattern}|{LINK}|(?P<url>{URL.pattern})")
 LINK_SCHEMES = ("http://", "https://", "mailto:", "tg:")
+OTHER_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 # Applied in this order to escaped text. Single-char markers need a non-word, non-path neighbour
 # outside (so snake_case, a/_b_/c and 2*3*4 stay literal) and a non-space one inside (lone * bullets).
 EMPHASIS = [
@@ -103,32 +111,57 @@ def balanced(fragment):
     return not stack
 
 
+def link_target(target):
+    """A supported URL, an empty string for local paths, or None for other schemes (keep literal)."""
+    target = target.strip()
+    if target.startswith("<") and target.endswith(">"):
+        target = target[1:-1]
+    target = PUNCT_ESCAPE.sub(r"\1", target)
+    if target.lower().startswith(LINK_SCHEMES):
+        return target.replace(" ", "%20")
+    if (not OTHER_SCHEME.match(target) or target.lower().startswith(("file:", "sandbox:"))
+            or re.match(r"^[a-zA-Z]:[/\\]", target)):
+        return ""
+    return None
+
+
+def fallback(text):
+    """Keep source Markdown, including code examples, but never retry a local link destination."""
+    def replace(m):
+        if m["url"]:
+            return PUNCT_ESCAPE.sub(r"\1", m["url"])
+        if m["target"]:
+            url = link_target(m["target"])
+            if url == "":
+                return inline(m["label"], plain=True)
+            if url:
+                label = inline(m["label"], plain=True) if PUNCT_ESCAPE.search(m["label"]) else m["label"]
+                return f"[{label}]({url})"
+        return m[0]
+
+    return INLINE.sub(replace, text)
+
+
 def inline(text, plain=False):
     """One line of Markdown -> Telegram HTML, or (plain=True) the same text without the markers."""
-    stash, raw = [], []  # rendered and plain text of each protected span
+    stash = []
 
-    def keep(out, text):
+    def protect(m):
+        if m["code"]:
+            body = m["code"].strip() or m["code"]
+            out = body if plain else f"<code>{esc(body)}</code>"
+        elif m["target"] and (url := link_target(m["target"])) is not None:
+            label = inline(m["label"], plain=True)  # no nested tags in the anchor
+            out = label if plain else esc(label)
+            if url and not plain:
+                out = f'<a href="{html.escape(url, quote=True)}">{out}</a>'
+        else:
+            body = PUNCT_ESCAPE.sub(r"\1", m[0])
+            out = body if plain else esc(body)
         stash.append(out)
-        raw.append(text)
         return f"\x00{len(stash) - 1}\x00"
 
-    def code(m):
-        body = m.group(2).strip() or m.group(2)
-        return keep(body if plain else f"<code>{esc(body)}</code>", body)
-
-    def link(m):
-        label, url = PLACEHOLDER.sub(lambda p: raw[int(p.group(1))], m.group(1)), m.group(2)
-        if not url.lower().startswith(LINK_SCHEMES) or "\x00" in url:
-            whole = PLACEHOLDER.sub(lambda p: raw[int(p.group(1))], m.group(0))
-            return keep(whole if plain else esc(whole), whole)
-        label = inline(label, plain=True)  # Telegram won't take code etc. inside a link: keep it simple
-        return keep(label if plain else f'<a href="{html.escape(url, quote=True)}">{esc(label)}</a>', label)
-
-    text = text.replace("\x00", "")
-    text = CODE_SPAN.sub(code, text)
-    text = BACKSLASH.sub(lambda m: keep(m.group(1) if plain else esc(m.group(1)), m.group(1)), text)
-    text = LINK.sub(link, text)
-    text = URL.sub(lambda m: keep(m.group(0) if plain else esc(m.group(0)), m.group(0)), text)
+    text = INLINE.sub(protect, text.replace("\x00", ""))
     if not plain:
         text = esc(text)
     for tag, pattern in EMPHASIS:
@@ -198,6 +231,11 @@ def render_table(header, sep, body):
 # --- Blocks ---------------------------------------------------------------------
 
 
+def closes_fence(line, mark):
+    stripped = line.strip()
+    return stripped.startswith(mark) and set(stripped) == {mark[0]}
+
+
 class Block:
     def __init__(self, kind, lines, src, lang=""):
         self.kind, self.lines, self.src, self.lang = kind, lines, src, lang
@@ -218,10 +256,10 @@ class Block:
     def source(self, lines):
         """Plain fallback text for a part of this block."""
         if self.kind == "quote":
-            return "\n".join("> " + line for line in lines)
+            return "\n".join("> " + fallback(line) for line in lines)
         if self.kind == "code":
             return "```" + self.lang + "\n" + "\n".join(lines) + "\n```"
-        return "\n".join(lines)
+        return "\n".join(lines if self.kind == "table" else map(fallback, lines))
 
 
 def parse(text):
@@ -245,8 +283,7 @@ def parse(text):
             flush()
             indent, mark, lang = fence.groups()
             body, j = [], i + 1
-            while j < len(lines) and not (lines[j].strip().startswith(mark[0] * len(mark))
-                                          and set(lines[j].strip()) == {mark[0]}):
+            while j < len(lines) and not closes_fence(lines[j], mark):
                 body.append(lines[j][len(indent):] if lines[j].startswith(indent) else lines[j])
                 j += 1
             blocks.append(Block("code", body, "\n".join(lines[i:j + 1]), lang))
@@ -291,24 +328,53 @@ def fits(block, lines, limit):
     return size(block.render(lines)) <= limit
 
 
-def split_line(block, line, limit):
-    """A single line whose rendering is over the limit -> pieces that each fit."""
-    pieces = []
-    while line:
-        if fits(block, [line], limit):
-            pieces.append(line)
-            break
-        lo, hi = 1, len(line) - 1
-        while lo < hi:  # largest prefix that fits
+def split_text(text, fits_piece, pattern=INLINE):
+    """Probe only complete spans. A single oversized span goes to the caller intact for literal splitting."""
+    if fits_piece(text):
+        yield text
+        return
+    spans = [m.span() for m in pattern.finditer(text)] if pattern else []
+
+    def boundary(pos):
+        for start, end in spans:
+            if start >= pos:
+                break
+            if pos < end:
+                return start
+        return pos
+
+    pos = 0
+    while pos < len(text):
+        lo, hi = pos, len(text)
+        while lo < hi:
             mid = (lo + hi + 1) // 2
-            lo, hi = (mid, hi) if fits(block, [line[:mid]], limit) else (lo, mid - 1)
-        cut = line.rfind(" ", lo * 3 // 4, lo)
-        cut = cut + 1 if cut > 0 else lo
-        while cut > 1 and not fits(block, [line[:cut]], limit):
-            cut -= 1
-        pieces.append(line[:cut])
-        line = line[cut:]
-    return pieces
+            end = boundary(mid)
+            if end == pos or fits_piece(text[pos:end]):
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = boundary(lo)
+        if cut == pos:
+            cut = lo + 1  # the first span alone is too large
+        elif cut < len(text):
+            space = text.rfind(" ", pos + (cut - pos) * 3 // 4, cut)
+            if space > pos and boundary(space + 1) == space + 1 and fits_piece(text[pos:space + 1]):
+                cut = space + 1
+        yield text[pos:cut]
+        pos = cut
+
+
+def plain_parts(text, limit, *, escape=False):
+    """Split retries by UTF-16 size. Keep a URL whole even when its Markdown wrapper cannot fit."""
+    def fits_piece(piece):
+        return size(esc(piece) if escape else piece) <= limit
+
+    for part in split_text(text, fits_piece):
+        if fits_piece(part):
+            yield part
+        else:
+            for piece in split_text(part, fits_piece, URL):
+                yield from split_text(piece, fits_piece, None)
 
 
 class MessageChunk(NamedTuple):
@@ -322,7 +388,8 @@ def block_parts(block, limit):
     """Yield delivered text and its transcript spans, including the source separators."""
     if fits(block, None, limit):
         rendered = block.render()
-        yield "\n\n", MessageChunk(rendered, block.src, rendered, block.src)
+        plain = block.src if block.kind == "code" else fallback(block.src)
+        yield "\n\n", MessageChunk(rendered, plain, rendered, plain)
         return
     groups, cur, separator = [], [], "\n\n"
     for line in block.lines:
@@ -333,7 +400,8 @@ def block_parts(block, limit):
         if fits(block, [line], limit):
             cur.append(line)
         else:
-            *full, last = split_line(block, line, limit)
+            pattern = None if block.kind in ("code", "table") else INLINE
+            *full, last = split_text(line, lambda piece: fits(block, [piece], limit), pattern)
             for piece in full:
                 groups.append((separator, [piece]))
                 separator = ""
@@ -368,34 +436,36 @@ def block_parts(block, limit):
         yield before, MessageChunk(rendered, plain, th, tp)
 
 
-def escaped_parts(text, limit):
-    """Plain text as escaped HTML parts (used only if a rendering came out unbalanced)."""
-    out = []
-    while text:
-        n = min(len(text), limit // 5 or 1)  # "&amp;" is the longest escape
-        out.append((esc(text[:n]), text[:n]))
-        text = text[n:]
-    return out
-
-
 def message_chunks(text, limit=4000):
     """Keep both send modes and the text they contribute across transport boundaries."""
     pieces = []
     for block in parse(text):
         for separator, part in block_parts(block, limit):
-            if balanced(part.html):
+            if size(part.html) <= limit and balanced(part.html):
                 pieces.append(part._replace(transcript_html=separator + part.transcript_html,
                                             transcript_plain=separator + part.transcript_plain))
             else:
-                for rendered, plain in escaped_parts(part.plain, limit):
-                    pieces.append(MessageChunk(rendered, plain, separator + rendered, separator + plain))
+                # A link can fit as text even when the anchor or HTML escapes alone would overflow.
+                literal = part.plain
+                link = INLINE.fullmatch(literal)
+                if link and link["target"] and (url := link_target(link["target"])):
+                    literal = f'{link["label"]} {url}'
+                for plain in plain_parts(literal, limit):
+                    rendered = esc(plain)
+                    html = rendered if size(rendered) <= limit else None
+                    pieces.append(MessageChunk(html, plain, separator + rendered, separator + plain))
                     separator = ""
-    out, current = [], []
+    out, current, used = [], [], 0
     for part in pieces:
-        if current and size("\n\n".join([piece.html for piece in current] + [part.html])) > limit:
+        length = size(part.html) if part.html is not None else 0
+        if current and (part.html is None or used + 2 + length > limit):
             out.append(combine_parts(current))
-            current = []
-        current.append(part)
+            current, used = [], 0
+        if part.html is None:
+            out.append(part)
+        else:
+            used += length + (2 if current else 0)
+            current.append(part)
     if current:
         out.append(combine_parts(current))
     if not out:
@@ -411,11 +481,44 @@ def combine_parts(parts):
 
 def chunks(text, limit=4000):
     """Markdown -> [(html, plain), ...], each html under `limit` (UTF-16 units), split between blocks."""
-    return [(part.html, part.plain) for part in message_chunks(text, limit)]
+    out = []
+    for part in message_chunks(text, limit):
+        if part.html is None:  # HTML-only caller, unlike send() which can keep this part intact as plain text.
+            out.extend((esc(p), p) for p in plain_parts(part.plain, limit, escape=True))
+        else:
+            out.append((part.html, part.plain))
+    return out
 
 
 PROCESS_LABEL = "Earlier messages"
 PROCESS_CUT = "… older part cut"
+
+
+def process_tail(source, tail):
+    """If the process cap landed inside a link or code block, resume just after it."""
+    if not tail:
+        return tail
+    start = len(source.rstrip("\n")) - len(tail)
+    line_start = source.rfind("\n", 0, start) + 1
+    # capped_process handles common backtick blocks. Also respect the adapter's tilde and longer fences.
+    fence = None
+    for line in source[:line_start].split("\n"):
+        if fence:
+            if closes_fence(line, fence):
+                fence = None
+        elif opening := FENCE.match(line):
+            fence = opening[2]
+    if fence:
+        for line in source[line_start:].splitlines(keepends=True):
+            line_start += len(line)
+            if closes_fence(line, fence):
+                return source[line_start:].strip("\n")
+        return fence + "\n" + tail  # still inside an unfinished example
+    line = source[line_start:start] + tail.partition("\n")[0]
+    for match in INLINE.finditer(line):
+        if match.start() < start - line_start < match.end():
+            return tail[match.end() - (start - line_start):].lstrip("\n")
+    return tail
 
 
 def process_block(body, cut=False):
@@ -425,25 +528,32 @@ def process_block(body, cut=False):
     are bold, quote markers and code fences are dropped (a blockquote can't hold another block). cut: the older
     part was left out, marked on the first line. The part adds nothing to the transcript spans (the bridge keeps
     the joined text, lib/chat/transcript_record.py delivered_text)."""
-    lines, fenced = [], False
+    lines, retry, fence = [], [], None
     for line in body.split("\n"):
-        if FENCE.match(line):
-            fenced = not fenced
+        if fence:
+            retry.append(line)
+            if closes_fence(line, fence):
+                fence = None
+            else:
+                lines.append(esc(line))
             continue
-        if fenced:
-            lines.append(esc(line))
+        if opening := FENCE.match(line):
+            retry.append(line)
+            fence = opening[2]
             continue
+        retry.append(fallback(line))
         heading = HEADING.match(line)
         if heading:
             lines.append(f"<b>{inline(heading.group(1))}</b>")
             continue
         lines.append(paragraph_line(QUOTE.sub("", line, count=1)))
     inner = "\n".join(lines).strip("\n")
+    safe = "\n".join(retry)
     if not balanced(inner):
-        inner = esc(body)
+        inner = esc(safe)
     mark = f"<i>{esc(PROCESS_CUT)}</i>\n" if cut else ""
     rendered = f"<b>{esc(PROCESS_LABEL)}</b>\n<blockquote expandable>{mark}{inner}</blockquote>"
-    plain = f"{PROCESS_LABEL}\n" + (f"{PROCESS_CUT}\n" if cut else "") + body
+    plain = f"{PROCESS_LABEL}\n" + (f"{PROCESS_CUT}\n" if cut else "") + safe
     return MessageChunk(rendered, plain, "", "")
 
 

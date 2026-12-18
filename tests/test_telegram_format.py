@@ -76,6 +76,22 @@ class InlineTest(unittest.TestCase):
 
     def test_only_safe_link_schemes(self):
         self.assertEqual(self.html("[x](javascript:alert(1))"), "[x](javascript:alert(1))")
+        for scheme in ("data:text/plain,x", "ftp://example.org", "javascript:alert(1)"):
+            self.assertNotIn("<a ", self.html(f"[x](<{scheme}>)"))
+        for url in ("http://example.org/a_(b)", "mailto:user@example.org", "tg://resolve?domain=test"):
+            self.assertEqual(self.html(f"[read]({url})"), f'<a href="{url}">read</a>')
+
+    def test_local_targets_are_labels_except_in_code(self):
+        for path in ("</workspace/example/Personal Site Build Brief.md>", "/tmp/Build Brief.md",
+                     "docs/Build Brief.md", "./Brief.md", "~/Brief.md", "file:///tmp/Brief.md",
+                     r"<C:\docs\Build Brief.md>"):
+            self.assertEqual(tf.chunks(f"[Build & review]({path})"), [("Build &amp; review", "Build & review")])
+        self.assertEqual(tf.chunks("[`docs[2]`](</tmp/docs[2].md>)"), [("docs[2]", "docs[2]")])
+        example = "[Brief](</tmp/Build Brief.md>)"
+        self.assertEqual(tf.chunks(f"`{example}`"),
+                         [("<code>[Brief](&lt;/tmp/Build Brief.md&gt;)</code>", f"`{example}`")])
+        fenced = f"```\n{example}\n```"
+        self.assertEqual(tf.chunks(fenced), [("<pre>[Brief](&lt;/tmp/Build Brief.md&gt;)</pre>", fenced)])
 
     def test_crossing_markers_never_produce_crossing_tags(self):
         out = self.html("**a *b** c* and _x **y_ z**")
@@ -207,6 +223,58 @@ class FakeTelegramAPI(telegram_api.Telegram):
 
 
 class SendTest(unittest.TestCase):
+    def test_link_moves_whole_before_rendering_a_long_line(self):
+        prefix = "中" * 3996
+        link = r"[完整 \[Build\] 🚀](https://github.com/example/docs/blob/main/a\_b/Brief%20v1.md?x=1&y=2)"
+        anchor = '<a href="https://github.com/example/docs/blob/main/a_b/Brief%20v1.md?x=1&amp;y=2">完整 [Build] 🚀</a>'
+        tg = FakeTelegramAPI()
+        tg.send(1, prefix + link + " done", markdown=True)
+        self.assertEqual([c["text"] for c in tg.calls], [prefix, anchor + " done"])
+        self.assertTrue(all(c.get("parse_mode") == "HTML" for c in tg.calls))
+
+    def test_link_label_spaces_and_bare_urls_are_not_split(self):
+        for link, expected in (("[a long label](https://example.org/a)",
+                                '<a href="https://example.org/a">a long label</a>'),
+                               ("https://example.org/a_b", "https://example.org/a_b")):
+            prefix = "🚀" * 1996
+            tg = FakeTelegramAPI()
+            tg.send(1, prefix + link, markdown=True)
+            self.assertEqual([c["text"] for c in tg.calls], [prefix, expected])
+
+    def test_oversized_anchor_keeps_a_url_that_fits_by_itself(self):
+        url = "https://example.org/".ljust(telegram_api.TG_LIMIT, "a")
+        tg = FakeTelegramAPI()
+        tg.send(1, f"[Read]({url})", markdown=True)
+        self.assertEqual([c["text"].strip() for c in tg.calls], ["Read", url])
+
+    def test_url_that_only_fits_as_plain_text_stays_whole_after_lead(self):
+        url = "https://example.org/?a=1" + "&b=2" * 600
+        tg = FakeTelegramAPI()
+        tg.send(1, f"[Read]({url})", markdown=True, lead=tf.process_block("Checking"))
+        lead, plain = tg.calls
+        self.assertIn("Earlier messages", lead["text"])
+        self.assertNotIn("parse_mode", plain)
+        self.assertEqual(plain["text"], f"Read {url}")
+
+    def test_escaped_link_and_literal_examples_survive_refusal(self):
+        tg = FakeTelegramAPI(refuse="<a ")
+        example = "[Example](</tmp/Local notes.md>)"
+        link = r"[A\&B 文件](<https://example.org/a\_b/文件%20v1.md>)"
+        tg.send(1, f"`{example}` {link}\n\n~~~\n{example}\n~~~", markdown=True)
+        html, plain = tg.calls
+        self.assertIn('<a href="https://example.org/a_b/文件%20v1.md">A&amp;B 文件</a>', html["text"])
+        self.assertNotIn("parse_mode", plain)
+        self.assertEqual(plain["text"], f"`{example}` [A&B 文件](https://example.org/a_b/文件%20v1.md)\n\n"
+                                        f"~~~\n{example}\n~~~")
+
+    def test_plain_retry_of_a_split_reply_keeps_links_and_hides_local_targets(self):
+        tg = FakeTelegramAPI(refuse="中")
+        prefix = "中" * 3996
+        tg.send(1, prefix + "[Brief](</tmp/Build Brief.md>)中" + r"[see](https://example.org/a\_b)", markdown=True)
+        self.assertEqual([c["text"] for c in tg.calls if "parse_mode" not in c],
+                         [prefix, "Brief中[see](https://example.org/a_b)"])
+        self.assertTrue(all("tmp" not in c["text"] for c in tg.calls))
+
     def test_plain_send_is_unchanged(self):
         tg = FakeTelegramAPI()
         tg.send(1, "**not converted** <x>", reply_to=7)

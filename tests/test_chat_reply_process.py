@@ -188,6 +188,65 @@ class TelegramBlockTest(unittest.TestCase):
     def test_no_process_is_a_final_only_reply(self):
         self.assertEqual(self.send("**Done.**", None)[0], self.send("**Done.**")[0])
 
+    def test_cut_inside_a_destination_drops_the_whole_link(self):
+        newest = "新" * 1480
+        for path in ("https://example.org/old/destination.md", "</workspace/example/Personal Site Build Brief.md>"):
+            process = turn_channel.Process((f"before [Old]({path}){newest}",), "joined")
+            calls, answer = self.send("Done", process)
+            self.assertTrue(answer.process_truncated)
+            self.assertEqual(calls[0]["text"], tf.process_block(newest, True).html + "\n\nDone")
+
+    def test_earlier_messages_fit_after_html_escaping_and_keep_the_newest(self):
+        process = turn_channel.Process(("&" * 1450 + " [Latest](https://example.org)",), "joined")
+        calls, answer = self.send("Done", process)
+        self.assertTrue(answer.process_truncated)
+        self.assertTrue(all(tf.size(c["text"]) <= telegram_api.TG_LIMIT for c in calls))
+        self.assertIn(tf.PROCESS_CUT, calls[0]["text"])
+        self.assertIn('<a href="https://example.org">Latest</a></blockquote>', calls[0]["text"])
+
+    def test_after_a_cut_in_code_the_next_link_is_outside_the_fence(self):
+        for mark in ("```", "~~~"):
+            example = mark + "\n" + "x" * 2000 + "\n" + mark
+            process = turn_channel.Process((example, "[Brief](/tmp/example.md)"), "joined")
+            calls, answer = self.send("Done", process)
+            self.assertTrue(answer.process_truncated)
+            self.assertEqual(calls[0]["text"], tf.process_block("Brief", True).html + "\n\nDone")
+
+    def test_combined_refusal_has_safe_plain_parts_and_preserves_delivery_records(self):
+        client = FakeClient()
+        local = "[Brief](</workspace/example/Build Brief.md>)"
+        earlier = f"Checking {local}\n```\n[x](/code)\n```"
+        process = turn_channel.Process((earlier,), "original joined answer")
+        prefix = "🚀" * 1200 + r"\_" * 750
+        link = "[Read this](https://example.org/" + "a" * 180 + ")"
+        final = f"{local} {prefix}{link}"
+        refused = {"ok": False, "description": "can't parse entities"}
+        with mock.patch.object(client, "call", side_effect=[refused, *(
+                {"ok": True, "result": {"message_id": n}} for n in (21, 22))]) as send:
+            answer = TelegramNotices(client).send_answer(Origin(1), final, process=process, reply_to=7,
+                                                         buttons=[("A", "a")])
+        html, first, last = [c.kwargs for c in send.call_args_list]
+        self.assertEqual(html["parse_mode"], "HTML")
+        self.assertIn("<blockquote expandable>", html["text"])
+        self.assertIn('<a href="https://example.org/', html["text"])
+        for call in (html, first, last):
+            self.assertNotIn("/workspace", call["text"])
+            self.assertLessEqual(tf.size(call["text"]), telegram_api.TG_LIMIT)
+        self.assertNotIn("parse_mode", first)
+        self.assertNotIn("parse_mode", last)
+        self.assertEqual(first["text"] + last["text"],
+                         f"Earlier messages\nChecking Brief\n```\n[x](/code)\n```\n\nBrief {prefix}{link}")
+        self.assertIn(link, last["text"])
+        self.assertIn("reply_parameters", first)
+        self.assertNotIn("reply_parameters", last)
+        self.assertNotIn("reply_markup", first)
+        self.assertIn("reply_markup", last)
+        self.assertEqual(answer.ids, [21, 22])
+        self.assertEqual([p["text"] for p in answer.parts], [first["text"], last["text"]])
+        self.assertFalse(any(p["html"] for p in answer.parts))
+        self.assertEqual(answer.parts[0]["transcript_text"], f"Brief {prefix}{link}")
+        self.assertEqual(transcript_record.delivered_text(answer.parts, final, process), process.joined)
+
 
 class AnswerTest(unittest.TestCase):
     def setUp(self):

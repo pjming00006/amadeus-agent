@@ -18,6 +18,9 @@ reactions, decisions, other chats) are background, not requests.
 If `[Context: …]` shows a large context and the topic is unrelated, end with one short line suggesting
 a new conversation (use the buttons if shown, or `/new`).
 
+For a file, link the full title to a verified web URL (such as a GitHub blob URL) with the path
+percent-encoded. If you only have a local path, give the title as text. Never guess a URL or publish a file to link it.
+
 # Host tools
 
 The full rules: {CORE_RULES} (every turn's rules), and one file per tool in {TOOLS_DIR}/. Before you use
