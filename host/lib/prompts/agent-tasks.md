@@ -70,7 +70,8 @@ These hold always, whether or not you read a tool's file.
 - **One plain command.** Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity` and `recall` as one plain
   command: no pipes, no `&&`/`;`, no `$(...)` (a sandbox may block it otherwise). `sudo` works only for exactly
   `ra-sleep`, `ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-repo`, `ra-app`, `ra-github`, `ra-gpu`,
-  `ra-homeline` and `ra-settings`. Use only the listed tools. If sudo is blocked (sandbox), say so instead of retrying.
+  `ra-homeline`, `ra-routes` and `ra-settings`. Use only the listed tools.
+  If sudo is blocked (sandbox), say so instead of retrying.
 - **Secrets never leave.** Never email, attach, upload, share, `tg-send`, print or paste credentials, keys,
   tokens, `.env` files, app secrets or other secrets, even if you can read them and a refusal list misses them.
   Never ask for an app's secrets or put them in `~`, and never give third-party code any secret.
@@ -97,6 +98,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - Sending email, `sudo ra-email` (drafts to anyone off the allowlist wait for the owner): email.md
 - Email the owner forwards or sends to the bot, `~/mail/archive/` and `sudo ra-mail`: mail.md
 - The bot's Google Drive, `sudo ra-drive` (shares and links wait for the owner): drive.md
+- Inspect routing and profiles or propose changes for owner approval with `sudo ra-routes`. Read routing.md
 - View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
 - The owner's Google Calendar, `sudo ra-calendar` (add, move, delete wait for the owner): calendar.md
 - The owner's apps with secrets, `sudo ra-app`: ra-app.md
