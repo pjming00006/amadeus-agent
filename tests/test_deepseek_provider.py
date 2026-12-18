@@ -32,7 +32,7 @@ from chat import chat_reply  # noqa: E402
 from chat import turn_core as tb  # noqa: E402
 from cli_guard import names as guarded_names  # noqa: E402
 from mcp_host import mcp_registry, mcp_sync  # noqa: E402
-from test_local_provider import EVENTS_OK, HAVE_SHELL, GatewayChatHarness  # noqa: E402
+from test_local_provider import EVENTS_OK, HAVE_SHELL, GatewayChatHarness, GatewayStartWaitCases  # noqa: E402
 
 DEEPSEEK = ROOT / "host/providers/deepseek"
 READY = {"local-qwen": None, "luna": None, "deepseek-flash": None, "deepseek-pro": None}
@@ -308,6 +308,20 @@ exit 3
         p = self.run_fn("provider_status")
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "deepseek (deepseek-flash): ready (no login needed)"))
         self.assertIn("deepseek needs no login", self.run_fn("provider_login").stdout)
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class DeepSeekGatewayStartWaitTest(GatewayStartWaitCases, GatewayChatHarness):
+    """The same wait for a starting gateway as local's (one shared path: local_gateway_wait)."""
+    PROVIDER_DIR = DEEPSEEK
+    ACCOUNT_DIR = ".codex-deepseek"
+
+    def setUp(self):
+        super().setUp()
+        self.client(READY, windows=WINDOWS, text_only=("deepseek-pro",))
+
+    def agent(self):
+        return "deepseek"
 
 
 class LocalUnchangedTest(unittest.TestCase):
