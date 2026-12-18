@@ -17,6 +17,9 @@ owner whose request is no longer pending (the store has none), so it ends at the
 The four chat-prefix cases were usage-limit Continue with / Wait taps; when the chat began to switch profile by itself
 and those buttons went away, they were replaced by the same four situations with a job card's Retry tap (owner, someone
 else, in a group, in a group under a chat's card) and recorded from that change.
+
+The two routes cases show a neutral profile name (alt); routes owner's approval hash and signature were recorded again
+for that text.
 """
 
 import contextlib

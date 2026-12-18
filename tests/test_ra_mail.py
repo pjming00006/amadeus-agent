@@ -37,10 +37,10 @@ ACCESS = "ya29.ACCESS-SECRET"
 GOOD_AR = ("mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=s1 header.b=abc;\r\n"
            "       spf=pass (google.com: domain of owner@example.com designates 1.2.3.4) smtp.mailfrom=owner@example.com;"
            "\r\n       dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=example.com")
-# The topmost Authentication-Results of the owner's own email that ra-mail refused on 2026-12-01.
+# The topmost Authentication-Results of a real Gmail message ra-mail refused on 2026-12-01 (address made up).
 REAL_AR = ('mx.google.com; dkim=pass header.i=@gmail.com header.s=20260707 header.b="UO+/Ag5G"; arc=pass (i=1); '
-           "spf=pass (google.com: domain of owner@example.com designates 209.85.220.41 as permitted sender) "
-           "smtp.mailfrom=owner@example.com; dmarc=pass (p=NONE sp=QUARANTINE dis=NONE) header.from=gmail.com; "
+           "spf=pass (google.com: domain of example.owner@gmail.com designates 209.85.220.41 as permitted sender) "
+           "smtp.mailfrom=example.owner@gmail.com; dmarc=pass (p=NONE sp=QUARANTINE dis=NONE) header.from=gmail.com; "
            "dara=pass header.i=@gmail.com")
 GMAIL_FWD = """Please book this, thanks!
 
@@ -267,8 +267,8 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(self.check(make_raw(ar=ar))[0])
 
     def test_gmail_quoted_header_b(self):
-        # The owner's own email of 2026-12-01, refused before: Gmail quotes header.b when it has '+' or '/'.
-        owner = "owner@example.com"
+        # Refused before (REAL_AR): Gmail quotes header.b when it has '+' or '/'.
+        owner = "example.owner@gmail.com"
         headers = [("From", f"Me <{owner}>"), ("Authentication-Results", REAL_AR)]
         self.assertEqual(rm.verify(headers, owner), (True, "dkim=pass d=gmail.com"))
         _, results = rm.parse_auth_results(REAL_AR)
@@ -278,14 +278,14 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(self.check(make_raw(ar=GOOD_AR.replace("header.b=abc", 'header.b="Ab+/9x="')))[0])
 
     def test_other_quoted_strings_still_refused(self):
-        owner = "owner@example.com"
+        owner = "example.owner@gmail.com"
         inj = "x; dkim=pass header.d=gmail.com; "
         base = REAL_AR.replace(" dkim=pass", " dkim=fail").replace("dmarc=pass", "dmarc=none")
         self.assertFalse(rm.verify([("From", owner), ("Authentication-Results", base)], owner)[0])
         for ar in (
             # quotes anywhere else: smtp.mailfrom, the SPF comment, header.i
-            base.replace("smtp.mailfrom=owner@example.com", f'smtp.mailfrom="{inj}"@evil.example'),
-            base.replace("domain of owner@example.com", f'domain of "{inj}"@evil.example'),
+            base.replace("smtp.mailfrom=example.owner@gmail.com", f'smtp.mailfrom="{inj}"@evil.example'),
+            base.replace("domain of example.owner@gmail.com", f'domain of "{inj}"@evil.example'),
             base.replace("header.i=@gmail.com header.s", 'header.i="@gmail.com" header.s'),
             # a quoted header.b with anything but base64 inside
             base.replace('header.b="UO+/Ag5G"', f'header.b="{inj}"'),
@@ -298,7 +298,7 @@ class VerifyTest(unittest.TestCase):
             base.replace('header.b="UO+/Ag5G"', 'HEADER.B="UO+/Ag5G"'),
             base.replace('header.b="UO+/Ag5G"', 'header.s="UO+/Ag5G"'),
             # header.b-shaped quotes inside a quoted string: the outer quotes are still there
-            base.replace("smtp.mailfrom=owner@example.com",
+            base.replace("smtp.mailfrom=example.owner@gmail.com",
                          f'smtp.mailfrom="a header.b="AAAA" {inj}"@evil.example'),
             # backslashes, in or out of the quotes
             base.replace('header.b="UO+/Ag5G"', 'header.b="UO\\+/Ag5G"'),

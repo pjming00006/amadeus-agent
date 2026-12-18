@@ -299,17 +299,17 @@ def bwrap_argv(fds, scratch, runtime, net, cmd):
     return argv
 
 
-def open_binds(alt):
+def open_binds(repo_dir):
     """O_PATH fds of the repo dir and its .git; refuses a .git that is a symlink or not a directory."""
     flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    wfd = os.open(work, flags)
+    wfd = os.open(repo_dir, flags)
     try:
         gfd = os.open(".git", flags, dir_fd=wfd)
     except FileNotFoundError:
         gfd = None
     except OSError:
         os.close(wfd)
-        raise Refused(f"{work}/.git is not a directory (a symlink?); fetch the repo again with --force")
+        raise Refused(f"{repo_dir}/.git is not a directory (a symlink?); fetch the repo again with --force")
     return wfd, gfd
 
 
@@ -391,7 +391,7 @@ def cmd_run(a):
             log = open(scratch / "net.log", "a", buffering=1)
             log.write(f"--- {now_iso()} {sandbox_net.printable(' '.join(a.cmd), 200)}\n")
             proxy = sandbox_net.Proxy(runtime / "proxy.sock", log=lambda line: log.write(line + "\n")).start()
-        fds = open_binds(alt)
+        fds = open_binds(repo_dir=work)
         argv = prefix + bwrap_argv(fds, scratch, runtime, net, a.cmd)
         meta["runs"] = int(meta.get("runs") or 0) + 1
         meta["last_run"] = {"at": now_iso(), "cmd": a.cmd[:20], "net": a.net}
