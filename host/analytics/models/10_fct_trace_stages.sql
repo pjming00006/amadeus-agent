@@ -1,6 +1,8 @@
+-- Observed turn, queue, runner, tool and model timing records keyed by trace ID. Stages can overlap.
 -- Timeline of observed stages. Items nest and can overlap. Keep untimed calls, including refusals.
+create or replace table marts.fct_trace_stages as
 with turns as (
-  select * from {{ ref('stg_turns') }} where trace_id is not null
+  select * from staging.stg_turns where trace_id is not null
 ),
 
 actions as (
@@ -11,7 +13,7 @@ actions as (
             else 'duration_ms'
           end as bigint) as duration_ms,
          try_cast(meta ->> 'queue_ms' as bigint) as queue_ms
-  from {{ ref('stg_actions') }}
+  from staging.stg_actions
   where trace_id is not null and action in ('dev_job.timing', 'dev_job.check', 'bridge.gpu_wake', 'browser.full_browser')
 )
 
@@ -27,11 +29,11 @@ select trace_id, attempt_id, event_at, 'bridge_queue' as stage, queue_ms as dura
 from turns where queue_ms is not null
 union all by name
 select trace_id, attempt_id, event_at, 'tool' as stage, tool_name as name, provider, session_id, outcome, reason, duration_ms
-from {{ ref('stg_tool_calls') }} where trace_id is not null
+from staging.stg_tool_calls where trace_id is not null
 union all by name
 select trace_id, attempt_id, event_at, 'model' as stage, call_type as name, backend as provider, alias as model,
        outcome, reason, latency_ms as duration_ms
-from {{ ref('stg_model_calls') }} where trace_id is not null
+from staging.stg_model_calls where trace_id is not null
 union all by name
 select trace_id, event_at, 'job_queue' as stage, queue_ms as duration_ms
 from actions where action = 'dev_job.timing' and queue_ms is not null

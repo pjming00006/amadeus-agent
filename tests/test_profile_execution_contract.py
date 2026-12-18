@@ -18,7 +18,7 @@ from ra_common import agent_profiles
 HAS_PREDECESSORS = all(find_spec(name) is not None for name in (
     "ra_common.destinations", "model_capabilities", "execution_settings", "task_preferences",
 ))
-MARTS = support.ROOT / "host/analytics/models/marts"
+MODELS = support.ROOT / "host/analytics/models"
 
 
 @unittest.skipUnless(HAS_PREDECESSORS, "requires ordered routing, capabilities and execution settings")
@@ -122,9 +122,10 @@ class ProfileContractTest(unittest.TestCase):
         import duckdb
 
         def sql(name):
-            template = (Path(MARTS) / (name + ".sql")).read_text()
-            template = re.sub(r"{{ ref\('([a-z_]+)'\) }}", r"\1", template)
-            return template.replace("{{ gateway_providers() }}", "('deepseek', 'local')")
+            """The model's select, reading the unqualified tables this test makes."""
+            (path,) = Path(MODELS).glob(f"[0-9]*_{name}.sql")
+            query = re.split(r"create or replace table \S+ as", path.read_text(), maxsplit=1)[1]
+            return re.sub(r"\b(?:staging|marts)\.(\w+)", r"\1", query)
 
         with duckdb.connect() as db:
             db.execute("""
@@ -342,10 +343,10 @@ class ProfileDispatchTest(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from types import SimpleNamespace
 
-        from test_trace_analytics import HAVE_DBT, query, run_cli
+        from test_trace_analytics import HAVE_DUCKDB, query, run_cli
 
-        if not HAVE_DBT:
-            self.skipTest("requires the installed dbt analytics runtime")
+        if not HAVE_DUCKDB:
+            self.skipTest("requires the installed trace analytics runtime")
         support.stub_boto3()
         from chat import turn_core as bridge
         from gateway import gateway_hooks

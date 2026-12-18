@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Trace analytics: DuckDB + dbt over the trace JSONL (docs/ARCHITECTURE.md "Tracing", "Analytics").
+"""Trace analytics: plain DuckDB SQL over the trace JSONL (docs/ARCHITECTURE.md "Tracing", "Analytics").
 
   trace_analytics.py install                  the pinned venv (analytics/requirements.txt), idempotent
-  trace_analytics.py build                    dbt build: staging -> fct_traces -> mart_daily_agent_metrics
+  trace_analytics.py build                    the models (staging -> fct_traces -> mart_daily_agent_metrics
+                                              and the rest), then the checks
   trace_analytics.py report [--days 7]        build, then a short summary for Telegram (bold label -> value)
                     [--no-build] [--json] [--today YYYY-MM-DD]
   trace_analytics.py sql [--json] "select ..."   one read-only query against the warehouse (or read_json on
@@ -10,11 +11,17 @@
   trace_analytics.py status                   install state and warehouse size
 
 Runs as the agent user (agentctl traces ... switches to it). Starts on the system python3 (stdlib
-only); report and sql re-run themselves on the venv's python, which has duckdb.
+only); build runs the SQL in a child on the venv's python, which has duckdb, and report and sql re-run
+themselves there.
+
+Models: analytics/models/NN_<name>.sql, run in file name order, each one `create or replace table` in
+the staging or marts schema. Checks: analytics/checks/NN_<name>.sql, one query per model that returns
+(check_name, severity, failures), run after that model's build. Both read the variables set_variables
+sets: the owner's time zone and the trace file globs.
 
 Paths: venv ~/.local/share/remote-agent/analytics/venv (RA_ANALYTICS_VENV), warehouse
-/srv/agent/traces/warehouse/warehouse.duckdb with dbt's target/ and logs/ next to it (RA_TRACES
-moves the whole base, like lib/tracing/tracing.py). The dbt project (analytics/) stays read-only.
+/srv/agent/traces/warehouse/warehouse.duckdb (RA_TRACES moves the whole base, like
+lib/tracing/tracing.py). analytics/ stays read-only.
 Metadata only, like the traces: the models read no content because the events hold none.
 """
 
@@ -30,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(RA_ROOT / "lib"))
@@ -37,6 +45,8 @@ from host_config import owner_tz  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 PROJECT = RA_ROOT / "analytics"
+MODELS = PROJECT / "models"
+CHECKS = PROJECT / "checks"
 REQUIREMENTS = PROJECT / "requirements.txt"
 STAMP = ".ra-requirements.sha256"
 SYSTEM_PYTHON = "/usr/bin/python3"
@@ -92,15 +102,14 @@ def installed(venv=None):
     try:
         ver = venv_python_version(venv)
         return bool(ver) and ((venv / STAMP).read_text().strip() == stamp_text(venv)
-                              and (venv / "bin/dbt").exists()
-                              and (venv / f"lib/python{ver}/site-packages").is_dir())
+                              and (venv / f"lib/python{ver}/site-packages/duckdb").is_dir())
     except OSError:
         return False
 
 
 @contextlib.contextmanager
 def locked(path, shared=False):
-    """flock on path (created if missing): one dbt build at a time, reads wait for a running build."""
+    """flock on path (created if missing): one build at a time, reads wait for a running build."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
@@ -123,7 +132,7 @@ def install(venv=None, python=None, run=subprocess.run):
     with locked(venv.parent / ".install.lock"):
         if installed(venv):
             return True
-        log(f"installing dbt-duckdb into {venv} (pinned, ~200 MB)")
+        log(f"installing duckdb into {venv} (pinned)")
         shutil.rmtree(venv, ignore_errors=True)
         try:
             # A venv path is baked into its scripts: build in place, never move it.
@@ -138,47 +147,126 @@ def install(venv=None, python=None, run=subprocess.run):
     return True
 
 
-# ---- dbt -----------------------------------------------------------------------------------------
+# ---- build ---------------------------------------------------------------------------------------
 
-def dbt_env(environ=None):
-    """A small, fixed environment for dbt: our paths, no telemetry, no version check over the network,
-    a capped log file."""
+TRACE_KINDS = ("turns", "actions", "tools", "models")
+TABLE_REF = re.compile(r"\b(?:staging|marts)\.(\w+)")
+# build()'s child: this file's run_build on the venv's python (not a CLI command).
+BUILD_CHILD = "import runpy, sys; sys.exit(runpy.run_path(sys.argv[1])['run_build'](sys.argv[2], sys.argv[3] or None))"
+
+
+def build_env(environ=None):
+    """A small, fixed environment for the build child: our paths and memory limit, nothing else."""
     environ = os.environ if environ is None else environ
-    wd = warehouse_dir()
     env = {k: environ[k] for k in ("HOME", "LANG", "LC_ALL", "TZ") if k in environ}
     env.update({
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "RA_TRACES": str(traces_base()),
-        "RA_WAREHOUSE": str(warehouse()),
         "RA_DUCKDB_MEMORY": environ.get("RA_DUCKDB_MEMORY") or MEMORY_LIMIT,
-        "DBT_PROFILES_DIR": str(PROJECT),
-        "DBT_TARGET_PATH": str(wd / "dbt/target"),
-        "DBT_LOG_PATH": str(wd / "dbt/logs"),
-        "DBT_LOG_FILE_MAX_BYTES": "1000000",
-        "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
-        "DBT_VERSION_CHECK": "false",
-        "DBT_USE_COLORS": "false",
-        "DBT_PRINTER_WIDTH": "100",
     })
     return env
 
 
 def build(venv=None, *, select=None):
-    """dbt build (models + tests). Returns (ok, warnings, output tail)."""
+    """Build the models and run their checks, in a child on the venv's python at nice 10, one build at a
+    time. select: one model, built with the models it reads. Returns (ok, warnings, output tail)."""
     venv = pathlib.Path(venv or venv_dir())
     if not installed(venv):
         return False, 0, NOT_INSTALLED
     warehouse_dir().mkdir(parents=True, exist_ok=True)
-    cmd = [str(venv / "bin/dbt"), "build", "--project-dir", str(PROJECT),
-           "--vars", json.dumps({"owner_timezone": owner_tz.installed()})]
-    if select:
-        cmd += ["--select", select]
+    cmd = [str(venv / "bin/python"), "-I", "-c", BUILD_CHILD, str(pathlib.Path(__file__).resolve()),
+           owner_tz.installed(), select or ""]
     with locked(warehouse_dir() / ".lock"):
-        p = subprocess.run(cmd, env=dbt_env(), capture_output=True, text=True, preexec_fn=lambda: os.nice(10))
+        p = subprocess.run(cmd, env=build_env(), capture_output=True, text=True, preexec_fn=lambda: os.nice(10))
     out = (p.stdout or "") + (p.stderr or "")
     m = re.search(r"\bWARN=(\d+)", out)
     tail = "\n".join(out.strip().splitlines()[-25:])
     return p.returncode == 0, int(m.group(1)) if m else 0, tail
+
+
+def model_files():
+    """{name: path} in build order (the NN_ prefix)."""
+    return {re.sub(r"^\d+_", "", f.stem): f for f in sorted(MODELS.glob("[0-9]*_*.sql"))}
+
+
+def strip_comments(sql):
+    return re.sub(r"--[^\n]*", "", sql)
+
+
+def selected_models(files, select=None):
+    """Every model, or select and the models it reads (recursively), in build order."""
+    if not select:
+        return list(files)
+    if select not in files:
+        raise SystemExit(f"unknown model: {select}")
+    reads = {name: set(TABLE_REF.findall(strip_comments(f.read_text()))) - {name} for name, f in files.items()}
+    want, todo = set(), [select]
+    while todo:
+        name = todo.pop()
+        if name not in want:
+            want.add(name)
+            todo += [r for r in reads[name] if r in files]
+    return [name for name in files if name in want]
+
+
+def trace_files(kind):
+    """The glob read_json reads for a kind, or /dev/null (no rows) while the directory has no file:
+    read_json fails on a glob that matches nothing."""
+    d = traces_base() / kind
+    return str(d / "*.jsonl") if any(d.glob("*.jsonl")) else "/dev/null"
+
+
+def set_variables(con, owner_timezone):
+    con.execute("set variable owner_timezone = ?", [owner_timezone])
+    for kind in TRACE_KINDS:
+        con.execute(f"set variable {kind}_files = ?", [trace_files(kind)])
+
+
+def connect_build():
+    """The build's read-write connection. Small limits for the t4g.medium (4 GB RAM, shared with the
+    agents): one thread, 256 MB, spill next to the warehouse. No extension downloads: json, parquet and
+    icu are built into the duckdb wheel. temp_directory is set once, when the database opens: DuckDB
+    refuses to switch it once a query has spilled."""
+    import duckdb
+    return duckdb.connect(str(warehouse()), config={
+        "memory_limit": os.environ.get("RA_DUCKDB_MEMORY") or MEMORY_LIMIT, "threads": 1,
+        "preserve_insertion_order": False, "temp_directory": f"{warehouse()}.tmp",
+        "autoinstall_known_extensions": False, "autoload_known_extensions": False})
+
+
+def run_build(owner_timezone, select=None, out=print):
+    """The build child: each selected model, then its checks. Every table is rebuilt from the raw files
+    (90 days of traces are small, and a full rebuild can't drift from the JSONL). A failing model stops
+    the build; a failing check fails it, or only warns where its severity is warn. Returns the exit code."""
+    import duckdb
+    files = model_files()
+    counts = {"PASS": 0, "WARN": 0, "ERROR": 0}
+    with connect_build() as con:
+        set_variables(con, owner_timezone)
+        con.execute("create schema if not exists staging; create schema if not exists marts")
+        for name in selected_models(files, select):
+            path = files[name]
+            sql = path.read_text()
+            table = re.search(r"create or replace table (\S+)", sql)[1]
+            started = time.monotonic()
+            try:
+                con.execute(sql)
+                rows = con.execute(f"select count(*) from {table}").fetchone()[0]
+            except duckdb.Error as e:
+                out(f"ERROR {name}: {e}")
+                counts["ERROR"] += 1
+                break
+            out(f"OK {table} ({rows} rows, {time.monotonic() - started:.1f} s)")
+            check = CHECKS / path.name
+            if not check.exists():
+                continue
+            for check_name, severity, failures in con.execute(check.read_text()).fetchall():
+                status = "PASS" if not failures else "WARN" if severity == "warn" else "ERROR"
+                counts[status] += 1
+                if failures:
+                    out(f"{'WARN' if status == 'WARN' else 'FAIL'} {check_name}: {failures} failing")
+    out("Done. " + " ".join(f"{k}={v}" for k, v in counts.items()) + f" TOTAL={sum(counts.values())}")
+    return 1 if counts["ERROR"] else 0
 
 
 # ---- metrics (needs duckdb: the venv's python) ---------------------------------------------------
@@ -414,7 +502,7 @@ def cmd_report(args):
     if not args.no_build:
         ok, warnings, tail = build()
         if not ok:
-            print(f"trace analytics: dbt build failed\n{tail}", file=sys.stderr)
+            print(f"trace analytics: build failed\n{tail}", file=sys.stderr)
             return 1
     need_warehouse()
     today = datetime.date.fromisoformat(args.today) if args.today else None
@@ -449,7 +537,7 @@ def cmd_ci_week(args, argv):
         reason = "dependency_unavailable"
         need_duckdb(argv)
         reason = "build_failed"
-        ok, _, tail = build(select="+mart_ci_tests")
+        ok, _, tail = build(select="mart_ci_tests")
         if not ok:
             print(tail, file=sys.stderr)
             return 1
@@ -490,10 +578,10 @@ def cmd_status(_args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    ap = argparse.ArgumentParser(prog="agentctl traces", description="DuckDB + dbt over the trace JSONL")
+    ap = argparse.ArgumentParser(prog="agentctl traces", description="DuckDB SQL over the trace JSONL")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("install", help="install the pinned dbt-duckdb venv (idempotent)")
-    sub.add_parser("build", help="dbt build (models + tests)")
+    sub.add_parser("install", help="install the pinned duckdb venv (idempotent)")
+    sub.add_parser("build", help="build the models and run the checks")
     r = sub.add_parser("report", help="build, then print a short summary")
     r.add_argument("--days", type=int, default=7)
     r.add_argument("--no-build", action="store_true", help="report from the last build")

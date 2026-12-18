@@ -3,20 +3,26 @@
 -- no files. trace_id is NULL for Remote Control sessions and SSM shells: they count in the daily
 -- tool numbers but belong to no trace. memory_files / memory_op: the shared agent-memory file names a call
 -- touched ("*" the whole folder, "other" anything else in it) and read | write; NULL for other calls.
-{% set cols = trace_base_columns() -%}
-{%- do cols.update({'provider': 'VARCHAR', 'session_id': 'VARCHAR', 'tool_use_id': 'VARCHAR',
-                    'tool_name': 'VARCHAR', 'kind': 'VARCHAR', 'duration_ms': 'BIGINT', 'outcome': 'VARCHAR',
-                    'reason': 'VARCHAR', 'attempt_id': 'VARCHAR', 'input_chars': 'BIGINT', 'response_chars': 'BIGINT', 'meta': 'JSON'}) %}
+-- Columns:
+--   memory_op: read | write when the call touched a shared agent-memory file (memory_files lists the names), else
+--     NULL.
+create or replace table staging.stg_tool_calls as
 
 with raw as (
-  select * from {{ read_traces('tools', cols) }}
+  select * from read_json(getvariable('tools_files'), format = 'newline_delimited', union_by_name = true,
+    ignore_errors = true, columns = {
+      'v': 'INTEGER', 'ts': 'VARCHAR', 'trace_id': 'VARCHAR', 'type': 'VARCHAR', 'provider': 'VARCHAR',
+      'session_id': 'VARCHAR', 'tool_use_id': 'VARCHAR', 'tool_name': 'VARCHAR', 'kind': 'VARCHAR',
+      'duration_ms': 'BIGINT', 'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'attempt_id': 'VARCHAR',
+      'input_chars': 'BIGINT', 'response_chars': 'BIGINT', 'meta': 'JSON'
+    })
 )
 
 select
   trace_id,
   attempt_id,
-  {{ event_at() }} as event_at,
-  {{ event_date() }} as event_date,
+  try_cast(ts as timestamptz) as event_at,
+  cast(timezone(getvariable('owner_timezone'), try_cast(ts as timestamptz)) as date) as event_date,
   v as schema_version,
   provider,
   session_id,
@@ -38,4 +44,5 @@ select
 from raw
 -- Rows without a parsable time or outcome are dropped (tools/ is agent-writable).
 where type = 'tool' and outcome is not null
-  and {{ event_date() }} is not null and {{ event_at() }} is not null
+  and try_cast(ts as timestamptz) is not null
+  and cast(timezone(getvariable('owner_timezone'), try_cast(ts as timestamptz)) as date) is not null
