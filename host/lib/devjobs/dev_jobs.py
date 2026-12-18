@@ -63,6 +63,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import cli_guard
+import execution_settings
 from chat import dev_chat, owner_notice
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
@@ -397,9 +398,10 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         job = self.job
         ensure_job_trace(job)
         started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None,
-                                           "sandbox": sandbox,
+                                           "sandbox": sandbox, "execution": None,
                                            "requested_model": self.review_model if readonly else self.model}
         try:
+            state["execution"] = self.turn_execution(readonly)
             sid, reply = self._agent_turn(session, text, workdir, rules, readonly, state)
             state["outcome"] = "ok"  # _agent_turn already noted the session id
             return sid, reply
@@ -413,7 +415,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                                account=self.account, role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000),
-                               requested_model=state["requested_model"], sandbox=sandbox)
+                               requested_model=state["requested_model"], sandbox=sandbox, execution=state["execution"])
             if state["outcome"] == "ok" and (model := metrics.get("model") or state["requested_model"]):
                 field = "run_review_model" if readonly else "run_dev_model"
                 if job.get(field) != model:
@@ -452,7 +454,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                      RA_READONLY="1" if accounts.read_only(readonly) else "", RA_REPLY_TEXTS="1" if readonly else "",
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
-        extra.update(RA_ORDERED_ROUTE="1" if self.ordered_start else None,
+        extra.update(execution_settings.launch_env(state["execution"]),
+                     RA_ORDERED_ROUTE="1" if self.ordered_start else None,
                      RA_UNATTENDED_ROUTE="1" if self.ordered_start else None,
                      RA_CODEX_SANDBOX=state["sandbox"],
                      RA_MODEL=self.model, RA_REVIEW_MODEL=self.review_model if readonly else None)

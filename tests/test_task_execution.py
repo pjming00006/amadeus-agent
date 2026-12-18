@@ -246,7 +246,7 @@ class ExecutionSettingsTest(unittest.TestCase):
             subprocess.run(command, input="prompt", text=True,
                            env=env | {"RA_REASONING_EFFORT": "ultra", "RA_READONLY": "1"},
                            check=True, capture_output=True)
-            self.assertNotIn("model_reasoning_effort", trace.read_text())
+            self.assertIn('model_reasoning_effort="ultra"', trace.read_text())
             command = ["bash", "-c", accounts.provider_script("claude", "provider_chat", root)]
             subprocess.run(command, input="prompt", text=True,
                            env=env | {"RA_REASONING_EFFORT": "ultra"}, check=True, capture_output=True)

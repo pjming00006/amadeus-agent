@@ -63,6 +63,15 @@ Use `--clear` in place of the model to restore the provider default. When creati
 - Dev fixes, syncs and fixes after a failed repo check use the dev model. If the account refuses the
   review model at launch, the job fails with the model name. `/job ID` shows the models after their turns run.
 
+**Reasoning effort.** Development, fixes, syncs and read-only reviews (including review-only jobs)
+use the selected [profile’s effort](agent-profiles.md). A fallback uses the next profile’s setting.
+Each turn checks the level against its own model. Without a setting, the CLI keeps its default.
+
+The turn trace records the request in `execution.requested.reasoning_effort` and the CLI setting
+in `execution.effective.launch_reasoning_effort`.
+An unsupported level is skipped with `control_unverified`. The trace leaves `execution.effective.reasoning_effort`
+unknown because passing the option does not confirm what the model used.
+
 Queue one complete feature per job. For a request with several separable features, queue them with
 `--after` to set the order up front. State non-goals and any rare cases that can wait.
 

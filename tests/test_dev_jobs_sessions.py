@@ -185,7 +185,8 @@ class FirstRouteTest(JobHarness):
                 self.assertNotIn("Always approve", instructions)
 
     def test_profile_models_follow_roles_on_one_binding(self):
-        profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini", {},
+        profile = agent_profiles.Profile("p-" + "1" * 24, "xalt-mini", "codex", "alt", "gpt-test-mini",
+                                         {"reasoning_effort": "high"},
                                          sandbox="danger-full-access", review_model="gpt-review")
         job = {"id": "abcdef", "agent": "codex", "account": "alt", "route_id": profile.id, "task": "Change",
                "trace_id": "t_0123456789abcdef"}
@@ -200,9 +201,9 @@ class FirstRouteTest(JobHarness):
                 mock.patch.object(dev_job_routing.usage_limits, "live_limit", return_value=None), \
                 mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
                 mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
-            for role in ("dev", "review", "sync", "dev"):
+            for role in ("dev", "review", "sync", "fix"):
                 if role == "sync":
-                    catalog[profile.id] = replace(profile, sandbox="workspace-write", alias="gpt-new")
+                    catalog[profile.id] = replace(profile, sandbox="workspace-write", alias="gpt-new", defaults={})
                 readonly = role == "review"
                 runner.phase = (role, 1)
                 self.assertEqual(runner.agent_turn(None, "Change", self.tmp, "rules", readonly), ("s", "done"))
@@ -211,7 +212,14 @@ class FirstRouteTest(JobHarness):
                 self.assertEqual(start.call_args.args[3]["RA_MODEL"], profile.alias)
                 self.assertEqual(start.call_args.args[3]["RA_REVIEW_MODEL"], profile.review_model if readonly else None)
                 self.assertEqual(trace.call_args.kwargs["requested_model"], profile.review_model if readonly else profile.alias)
-                self.assertEqual(trace.call_args.kwargs["role"], role)
+                self.assertEqual(trace.call_args.kwargs["role"], "dev" if role == "fix" else role)
+                execution = trace.call_args.kwargs["execution"]
+                self.assertEqual(execution["model_alias"], profile.review_model if readonly else profile.alias)
+                self.assertEqual(execution["requested"], {"reasoning_effort": "high"})
+                self.assertEqual(execution["effective"]["launch_reasoning_effort"], "high")
+                self.assertIsNone(execution["effective"]["reasoning_effort"])
+                self.assertEqual(start.call_args.args[3]["RA_REASONING_EFFORT"], "high")
+                self.assertEqual(start.call_args.args[3]["RA_ATTEMPT_ID"], execution["attempt_id"])
                 self.assertEqual(start.call_args.args[3]["RA_CODEX_SANDBOX"], sandbox)
                 self.assertEqual(trace.call_args.kwargs["sandbox"], sandbox)
         self.assertEqual(job["run_profile_id"], profile.id)
@@ -259,6 +267,35 @@ class FirstRouteTest(JobHarness):
             runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
         start.assert_called_once()
         self.assertEqual(trace.call_args.kwargs["reason"], "model_refused")
+
+    def test_review_only_fallback_resolves_effort_for_each_saved_profile(self):
+        first = agent_profiles.Profile("p-" + "1" * 24, "first", "codex", "main", None, {"reasoning_effort": "high"})
+        second = agent_profiles.Profile("p-" + "2" * 24, "second", "claude", "alt", None, {"reasoning_effort": "ultra"})
+        job = {"id": "abcdef", "agent": "codex", "account": "main", "route_id": first.id,
+               "route_remaining": [second.id], "trace_id": "t_0123456789abcdef", "task": "Review"}
+        saved = dev_job_routing.route_fields(job)
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        refused, ok = mock.Mock(returncode=1), mock.Mock(returncode=0)
+        refused.communicate.return_value = '{"error":"quota","limited":true,"safe_retry":"quota"}', ""
+        ok.communicate.return_value = '{"session_id":"s","text":"done"}', ""
+        with mock.patch.object(dev_job_routing.named_profiles, "load", return_value={p.id: p for p in (first, second)}), \
+                mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)), \
+                mock.patch.object(dev_jobs.host_config, "load", return_value={"settings": {"review_model": "review"}}), \
+                mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=[refused, ok, ok]) as start, \
+                mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
+            runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+            runner.agent_turn("s", "Review", self.tmp, "rules", readonly=True)
+        self.assertEqual(dev_job_routing.route_fields(job), saved)
+        self.assertEqual(job["run_profile_id"], second.id)
+        self.assertEqual([c.args[3]["RA_REASONING_EFFORT"] for c in start.call_args_list], ["high", None, None])
+        attempts = [c.kwargs["execution"] for c in trace.call_args_list]
+        self.assertEqual([a["destination_id"] for a in attempts], [first.id, second.id, second.id])
+        for attempt in attempts[1:]:
+            self.assertEqual(attempt["model_alias"], "review")
+            self.assertEqual(attempt["requested"], {"reasoning_effort": "ultra"})
+            self.assertEqual(attempt["reasons"], {"reasoning_effort": "control_unverified"})
+            self.assertIsNone(attempt["effective"]["launch_reasoning_effort"])
 
     def test_only_a_verified_first_turn_refusal_advances(self):
         for safe in (True, False):
@@ -438,7 +475,8 @@ class ProviderGuardTest(unittest.TestCase):
     def chat(self, provider, session="", guard=True, ro="", *, models=None, expected_rc=0, error=None, message="hi"):
         script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; "
                   f"provider_chat '{session}'")
-        env = {k: v for k, v in os.environ.items() if k != "RA_CLI_GUARD"}
+        inherited = {"RA_CLI_GUARD", "RA_MODEL", "RA_REVIEW_MODEL", "RA_CODEX_SANDBOX", "RA_REASONING_EFFORT"}
+        env = {k: v for k, v in os.environ.items() if k not in inherited}
         env.update(HOME=str(self.tmp), RA_CONFIG=str(self.tmp / "config.json"), RA_WORKDIR=str(self.tmp / "workdir"),
                    RA_ACCOUNT_DIR=str(self.tmp / f".{provider}"), RA_READONLY=ro, RA_INSTRUCTIONS="rules")
         if guard:
@@ -523,6 +561,39 @@ class ProviderGuardTest(unittest.TestCase):
         self.assertNotIn("--disable", args)
         self.assertNotIn(str(self.guard), path)
 
+    def test_job_effort_reaches_native_cli_and_clears_inherited_values(self):
+        env = {"HOME": str(self.tmp), "RA_CONFIG": str(self.tmp / "config.json"), "RA_REASONING_EFFORT": "low",
+               "RA_TRACES": str(self.tmp / "traces"), "RA_MEMORY_DIR": str(self.tmp)}
+        for agent, effort in (("codex", "ultra"), ("claude", "high"), ("claude", "ultra"), ("codex", None)):
+            defaults = {"reasoning_effort": effort} if effort else {}
+            profile = agent_profiles.Profile("p-" + "1" * 24, "example", agent, "main", "dev-pin", defaults,
+                                             review_model="review-pin")
+            job = {"id": "abcdef", "agent": agent, "account": "main", "route_id": profile.id,
+                   "trace_id": "t_0123456789abcdef", "task": "Change"}
+            with self.subTest(agent=agent, effort=effort), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(dev_jobs, "JOBS_DIR", self.tmp), \
+                    mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.guard), \
+                    mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
+                    mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)):
+                runner = dev_jobs.Runner(job, None, None)
+                self.addCleanup(runner.logf.close)
+                for readonly in (False, True):
+                    runner.agent_turn(None, "Change", self.tmp / "workdir", "rules", readonly)
+                    args = (self.tmp / "args").read_text().splitlines()
+                    self.assertIn("review-pin" if readonly else "dev-pin", args)
+                    if agent == "claude":
+                        self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--effort"],
+                                         ["high"] if effort == "high" else [])
+                        if readonly:
+                            self.assertIn("--strict-mcp-config", args)
+                            self.assertIn("dontAsk", args)
+                    else:
+                        self.assertEqual([arg for arg in args if arg.startswith("model_reasoning_effort=")],
+                                         ['model_reasoning_effort="ultra"'] if effort else [])
+                        if readonly:
+                            self.assertIn("--ignore-rules", args)
+                            self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+
     def test_reviewer_model_precedence(self):
         for settings, model_env, claude, codex in (
             ({}, {}, "claude-opus-5-5", None),
@@ -538,6 +609,9 @@ class ProviderGuardTest(unittest.TestCase):
                 for provider, flag, expected in (("claude", "--model", claude), ("codex", "-m", codex)):
                     args, _ = self.chat(provider, session="review-thread", ro="1", models=model_env)
                     self.assertEqual(args[args.index(flag) + 1] if flag in args else None, expected)
+                    adapter = dev_job_routing.model_capabilities.adapter(provider)
+                    self.assertEqual(adapter.job_model(settings, model_env.get("RA_MODEL"),
+                                                       model_env.get("RA_REVIEW_MODEL"), True), expected)
 
     def test_reviewer_refusals_name_the_selected_model(self):
         for provider, refusal, rc in (("claude", "There is an issue with the selected model", 1),

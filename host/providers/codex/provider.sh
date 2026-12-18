@@ -236,11 +236,9 @@ provider_chat() {
   if [ "${RA_READONLY:-}" = 1 ]; then
     model=${RA_REVIEW_MODEL:-$(setting codex_review_model "$model")}
   fi
-  if [ "${RA_READONLY:-}" != 1 ]; then
-    case "${RA_REASONING_EFFORT:-}" in
-      low|medium|high|xhigh|max|ultra) effort=(-c "model_reasoning_effort=\"$RA_REASONING_EFFORT\"") ;;
-    esac
-  fi
+  case "${RA_REASONING_EFFORT:-}" in
+    low|medium|high|xhigh|max|ultra) effort=(-c "model_reasoning_effort=\"$RA_REASONING_EFFORT\"") ;;
+  esac
   unset RA_REASONING_EFFORT
   # Chat turns: auto-compaction at the profile's compaction point (capabilities.py chat_launch). Its window is
   # the one this profile's last chat turn reported (codex_observe); unknown, the point is at most 128K.

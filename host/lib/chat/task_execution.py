@@ -31,11 +31,7 @@ def prepare(destination, preferences, bridge_timeout, defaults=None):
     provider_timeout = deadline.runtime_override
     if provider_timeout.status == "unset":
         provider_timeout = deadline.provider_default
-    effort = values.reasoning_effort.domain
-    # The native adapters forward the task effort. Acceptance by the selected model remains unknown.
-    # Check the requested value, rather than every globally valid value: providers advertise different domains.
-    effort_control = (report.binding == "login" and effort.status in ("supported", "model_dependent")
-                      and (requested_effort is None or requested_effort in effort.choices))
+    effort_control = execution_settings.effort_control(report, requested_effort)
     policy = execution_settings.Policy(bridge_timeout, provider_timeout.value, effort_control,
                                        values.context_window_tokens.effective.value,
                                        values.compaction_threshold_tokens.effective.value)
@@ -99,10 +95,8 @@ def begin(trace, caller, agent, account, model, destination, timeout, defaults, 
             caller.update(outcome="refused", reason=reason, execution=None)
         why = "This destination has no verified reasoning effort control."
         return None, None, (None, why, {"unavailable": why, "safe_retry": reason})
-    trace.update(account=config["account"], execution={
-        **config, "requested": resolved.requested, "sources": resolved.sources, "reasons": resolved.reasons,
-        "execution_config_id": execution_settings.fingerprint(config), "attempt_id": tracing.new_trace_id(),
-    })
+    trace.update(account=config["account"],
+                 execution=execution_settings.attempt_metadata(resolved, config, tracing.new_trace_id()))
     alias = destination.alias
     if alias is None and accounts.single_binding(agent, root):
         # The local registry entry follows the host's alias. Pin that alias for this launch.
@@ -113,6 +107,5 @@ def begin(trace, caller, agent, account, model, destination, timeout, defaults, 
 def launch_options(execution, env, bridge_timeout):
     """Apply the attempt's launch settings and return its bridge deadline."""
     effective = execution["effective"] if execution else {}
-    env.update(RA_ATTEMPT_ID=execution["attempt_id"] if execution else None,
-               RA_REASONING_EFFORT=effective.get("launch_reasoning_effort"))
+    env.update(execution_settings.launch_env(execution))
     return effective.get("bridge_timeout_seconds", bridge_timeout)
