@@ -1,0 +1,3 @@
+{"v": 1, "ts": "2026-11-21T09:02:00.000-08:00", "trace_id": "t_00000000000000a4", "type": "action", "writer": "root", "tool": "ra-email", "action": "email.propose", "outcome": "pending_approval", "reason": null, "meta": {"draft_id": "d1"}}
+{"v": 1, "ts": "2026-11-21T09:30:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-email", "action": "email.send", "outcome": "ok", "reason": null, "meta": {"via": "telegram_approval", "recipients": 1}}
+{"v": 1, "ts": "2026-11-21T09:40:00.000-08:00", "trace_id": "t_00000000000000a6", "type": "action", "writer": "root", "tool": "ra-drive", "action": "drive.put", "outcome": "refused", "reason": null, "meta": {"ext": ".sh"}}

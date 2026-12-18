@@ -1,0 +1,1 @@
+{"v": 1, "ts": "2026-11-20T10:01:00.000-08:00", "trace_id": "t_00000000000000a1", "type": "action", "writer": "root", "tool": "ra-email", "action": "email.send", "outcome": "ok", "reason": null, "meta": {"recipients": 1}}
