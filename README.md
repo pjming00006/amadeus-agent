@@ -1,13 +1,52 @@
-# remote-agent
+# amadeus-agent
 
-A low-cost AWS host that runs a coding agent (Claude Code by default) on your **subscription**,
-reachable from the **Claude app** (Remote Control) and from **Telegram**. It stops itself when idle and
-wakes from your phone. No inbound ports, no SSH keys: admin access is through AWS SSM Session Manager.
+A self-hosted personal AI agent with memory, driven from a chat app, that waits for the owner's approval tap
+before any risky action.
 
-New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does, why it's interesting, how to talk about it.
+The code, paths and commands still use the project's working name, `remote-agent`.
+
+```mermaid
+flowchart LR
+  phone["Phone<br/>chat app"] -->|webhook| lambda["Lambda<br/>wake bot"]
+  lambda -->|start| host
+  lambda --> queue[("SQS")]
+  sched["Scheduler"] --> lambda
+  queue --> bridge
+  subgraph host["EC2 host: no inbound ports, stops when idle"]
+    bridge["chat bridge"] --> agent["coding agent<br/>(Claude Code, Codex, gateway models)"]
+    agent --> memory[("shared memory")]
+    agent -->|narrow sudo| tools["root tools: email, calendar,<br/>Drive, repos, apps"]
+  end
+  tools -->|approval card| phone
+```
+
+- **Approval by construction:** the agent runs unprivileged; root-owned tools hold the credentials and only an
+  owner tap completes an outward action ([highlight 1](docs/HIGHLIGHTS.md#1-human-in-the-loop-by-construction-not-by-prompt),
+  [security boundaries](docs/architecture/security.md#7-security-boundaries)).
+- **Untrusted input stays data:** mail, web pages and third-party code are labelled, sandboxed and
+  egress-limited ([highlight 2](docs/HIGHLIGHTS.md#2-treating-every-input-as-untrusted)).
+- **Agents build it:** dev agents write PRs, reviewer agents grade them against a written review policy, the
+  owner merges and deploys from the phone with auto-rollback
+  ([highlight 3](docs/HIGHLIGHTS.md#3-agents-building-the-system-that-runs-them),
+  [shipping changes](docs/architecture/shipping.md#6-shipping-changes)).
+- **Traced end to end:** every turn, tool call and approval is a metadata-only trace event, queried with DuckDB
+  ([highlight 4](docs/HIGHLIGHTS.md#4-observability-for-agents-not-just-for-me),
+  [tracing](docs/architecture/tracing.md#tracing)).
+- **Neutral by design:** agent provider, chat platform and owner settings are swappable config
+  ([highlight 5](docs/HIGHLIGHTS.md#5-provider--and-platform-neutral-down-to-a-self-hosted-model)).
+
+How it fits together: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). How it was built: [HISTORY.md](HISTORY.md).
+License: [Apache-2.0](LICENSE).
+
+## Running it
+
+A low-cost AWS host runs the coding agent on your **subscription** (interactive login, no API keys), reachable
+from the **Claude app** (Remote Control) and from **Telegram**. It wakes from your phone. Admin access is through
+AWS SSM Session Manager, with no SSH keys.
 
 ## Docs
 
+- **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does and why it's interesting.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: how it fits together (routing, scheduling, power, deploys,
   security boundaries, costs); one file per subsystem in [docs/architecture/](docs/architecture/).
 - [docs/MCP.md](docs/MCP.md): shared MCP servers. [docs/STYLE.md](docs/STYLE.md): the style guide for

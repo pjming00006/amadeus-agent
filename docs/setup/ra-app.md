@@ -6,7 +6,8 @@ Some of your own repos need real secrets: bank access (Plaid), a Google service 
 untrusted content and can push to your repos (GitHub Free has no branch protection on private repos), so it must
 never hold those secrets, and code it can edit must not run with them until you approved that exact commit.
 `sudo ra-app` does both. It's a root-owned runner next to ra-drive, driven by one manifest per app in
-[`host/apps/`](../../host/apps/):
+`host/apps/` (a made-up example:
+[`tests/fixtures/ra_app/exampleLedger.json`](../../tests/fixtures/ra_app/exampleLedger.json)):
 
 ```
 sudo ra-app --list                       sudo ra-app APP status

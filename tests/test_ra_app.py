@@ -124,6 +124,13 @@ def mutate(**changes):
 
 DELETE = object()
 
+EXAMPLE_APPS = ROOT / "tests/fixtures/ra_app"
+
+
+def example_ledger():
+    """The made-up exampleLedger manifest (tests/fixtures/ra_app), validated."""
+    return ra.validate_manifest(json.loads((EXAMPLE_APPS / "exampleLedger.json").read_text()), "exampleLedger")
+
 
 class ManifestTest(unittest.TestCase):
     def test_owner_timezone_in_app_environment(self):
@@ -132,46 +139,46 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(ra.app_env(manifest, "/run/example", {}, "/usr/bin/python3")["TZ"], "Asia/Tokyo")
 
     def test_shipped_manifests_validate(self):
-        files = sorted((ROOT / "host/apps").glob("*.json"))
-        self.assertTrue(files)
-        for f in files:
-            m = ra.validate_manifest(json.loads(f.read_text()), f.stem)
-            self.assertTrue(m["user"].startswith("ra-app-"))
+        """Every manifest that ships in host/apps/ (there may be none) and every test manifest validates."""
+        fixtures = sorted(EXAMPLE_APPS.glob("*.json"))
+        self.assertTrue(fixtures)
+        for f in sorted((ROOT / "host/apps").glob("*.json")) + fixtures:
+            with self.subTest(manifest=f.name):
+                m = ra.validate_manifest(json.loads(f.read_text()), f.stem)
+                self.assertTrue(m["user"].startswith("ra-app-"))
 
-    def test_example_app(self):
-        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
-                                 "exampleApp")
-        self.assertEqual(m["repo"], "pjming00006/exampleApp")
+    def test_example_ledger(self):
+        m = example_ledger()
+        self.assertEqual(m["repo"], "example-owner/exampleLedger")
         kinds = {v: d["kind"] for v, d in m["verbs"].items()}
         self.assertEqual(kinds, {"sync": "read", "accounts": "read", "dry-run": "read", "review-pending": "read",
                                  "review-plan": "read", "search": "read", "apply": "approve", "review-apply": "approve"})
         self.assertEqual(m["verbs"]["apply"]["argv"][1:], ["run_monthly.py", "--apply", "--confirm", "{code}"])
         self.assertEqual(m["verbs"]["review-apply"]["argv"][1:],
-                         ["-m", "gsheets.review", "apply", "--confirm", "{code}"])
-        self.assertEqual(m["env"]["EXAMPLE_APP_USER_PATH"], {"data": ""})
-        self.assertEqual(m["env"]["GOOGLE_SERVICE_ACCOUNT_FILE"], {"secret_file": "google-service-account.json"})
-        self.assertEqual({f["path"] for f in m["files"]}, {".plaid/items.json", ".plaid/accounts.json"})
-        self.assertEqual(m["data_dirs"], ["INPUT_bankStatements", "OUTPUT", "AUDIT", "LOGS"])
+                         ["-m", "sheets.review", "apply", "--confirm", "{code}"])
+        self.assertEqual(m["env"]["LEDGER_DATA_PATH"], {"data": ""})
+        self.assertEqual(m["env"]["SHEETS_SERVICE_ACCOUNT_FILE"], {"secret_file": "sheets-service-account.json"})
+        self.assertEqual({f["path"] for f in m["files"]}, {".bank/items.json", ".bank/accounts.json"})
+        self.assertEqual(m["data_dirs"], ["INPUT_statements", "OUTPUT", "AUDIT", "LOGS"])
         self.assertEqual(ra.input_rel(m, "review_plan.json"), "AUDIT/review_plan.json")
         self.assertEqual(ra.parse_options(m, "sync", ["--month", "2026-10"]), ["--month", "2026-10"])
         import re
         for text in ("Re-run: python run_monthly.py --apply --confirm 7F3A9C", "Confirmation code: abcd1234"):
             self.assertTrue(re.search(m["verbs"]["apply"]["code"], text))
 
-    def test_example_app_search(self):
-        """search: read-only gsheets.search, every option checked; no value can pass as another flag."""
-        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
-                                 "exampleApp")
-        self.assertEqual(m["verbs"]["search"]["argv"][1:], ["-m", "gsheets.search"])
-        args = ["--merchant", "TRADER JOE'S", "--category=Food & Dining", "--card", "Amex-Gold",
+    def test_example_ledger_search(self):
+        """search: read-only sheets.search, every option checked; no value can pass as another flag."""
+        m = example_ledger()
+        self.assertEqual(m["verbs"]["search"]["argv"][1:], ["-m", "sheets.search"])
+        args = ["--merchant", "CORNER CAFE'S", "--category=Food & Dining", "--card", "Card-A",
                 "--min", "-12.5", "--max", "1000", "--since", "2026-01-01", "--until", "2026-12-31",
                 "--group", "merchant", "--limit", "50", "--subcategory", "Groceries/Market"]
         self.assertEqual(ra.parse_options(m, "search", args), [
-            "--merchant", "TRADER JOE'S", "--category", "Food & Dining", "--subcategory", "Groceries/Market",
-            "--card", "Amex-Gold", "--min", "-12.5", "--max", "1000", "--since", "2026-01-01",
+            "--merchant", "CORNER CAFE'S", "--category", "Food & Dining", "--subcategory", "Groceries/Market",
+            "--card", "Card-A", "--min", "-12.5", "--max", "1000", "--since", "2026-01-01",
             "--until", "2026-12-31", "--group", "merchant", "--limit", "50"])
-        self.assertEqual(ra.parse_options(m, "search", ["--merchant", "AMZN MKTP*2X/US. A-1"]),
-                         ["--merchant", "AMZN MKTP*2X/US. A-1"])
+        self.assertEqual(ra.parse_options(m, "search", ["--merchant", "SHOP MKT*2X/US. A-1"]),
+                         ["--merchant", "SHOP MKT*2X/US. A-1"])
         for args in (["--merchant", "--limit"], ["--merchant", "-x"], ["--merchant", " a"], ["--merchant", "a" * 41],
                      ["--merchant", "a;b"], ["--merchant", "$HOME"], ["--category", "--card"], ["--card", "a'b"],
                      ["--min", "--max"], ["--min", "1.234"], ["--min", "12345678"], ["--since", "2026-13-01"],
@@ -180,29 +187,27 @@ class ManifestTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ra.Refused):
                 ra.parse_options(m, "search", args)
 
-    def test_example_app_egress_watch_redact(self):
-        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
-                                 "exampleApp")
-        self.assertEqual(m["egress"], ["production.plaid.com", "oauth2.googleapis.com", "sheets.googleapis.com",
-                                       "www.googleapis.com"])
-        self.assertEqual(m["watch"], ["plaid_integration/", "gsheets/", "requirements.txt", "requirements.in"])
-        self.assertFalse(m["secrets"]["plaid-accounts.json"]["redact"], "card labels/names/masks, not credentials")
-        self.assertTrue(m["secrets"]["plaid-items.json"]["redact"], "access tokens stay redacted")
+    def test_example_ledger_egress_watch_redact(self):
+        m = example_ledger()
+        self.assertEqual(m["egress"], ["api.bank.example", "auth.sheets.example", "sheets.example",
+                                       "files.sheets.example"])
+        self.assertEqual(m["watch"], ["bank_sync/", "sheets/", "requirements.txt", "requirements.in"])
+        self.assertFalse(m["secrets"]["bank-accounts.json"]["redact"], "card labels/names/masks, not credentials")
+        self.assertTrue(m["secrets"]["bank-items.json"]["redact"], "access tokens stay redacted")
 
-    def test_example_app_card_summaries(self):
+    def test_example_ledger_card_summaries(self):
         """The upload's per-year line and approval code lead the apply card; AMOUNT CHECK and the rows-to-change
-        line lead review-apply's (lines as gsheets/upload.py and gsheets/review.py print them)."""
-        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
-                                 "exampleApp")
+        line lead review-apply's (lines as the app's upload and review steps print them)."""
+        m = example_ledger()
         upload = ("Reading statements...\n  RED  2026-11-02 SOME MERCHANT  12.00  odd\n"
                   "\n2026 logs: 75 rows to append (2 red, 39 yellow), 0 already in the sheet (807 existing rows); "
                   "total $7,709.15\n  RED  2026-11-03 OTHER 3.00  odd\n"
                   "\nDry run - nothing written (read-only access). 75 rows would be appended.\n"
-                  "Approval code: 7f3a9c1d   ->  python3 -m gsheets.upload --apply --confirm 7f3a9c1d\n")
+                  "Approval code: 7f3a9c1d   ->  python3 -m sheets.upload --apply --confirm 7f3a9c1d\n")
         self.assertEqual(ra.dry_run_highlights(m["verbs"]["apply"]["summary"], upload), [
             "2026 logs: 75 rows to append (2 red, 39 yellow), 0 already in the sheet (807 existing rows); "
             "total $7,709.15",
-            "Approval code: 7f3a9c1d   ->  python3 -m gsheets.upload --apply --confirm 7f3a9c1d"])
+            "Approval code: 7f3a9c1d   ->  python3 -m sheets.upload --apply --confirm 7f3a9c1d"])
         review = ("2026 logs latest batch rows 800-860 (LogDate 2026-11-30). 4 rows to change:\n"
                   "  ID   12  SOME MERCHANT  split\n"
                   "\nAMOUNT CHECK  batch total 7,709.15 -> 7,650.00  (change -59.15); rows 61 -> 62\n"

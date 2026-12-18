@@ -509,10 +509,10 @@ def diff_stats(base, tree):
     return out
 
 
-def score(repo, case, copy, base_tree, work, result, venv=None, run=subprocess.run):
+def score(repo, case, copy, base_tree, work_dir, result, venv=None, run=subprocess.run):
     """The agent's tree -> (checks, details). Checks as scoring.py's: hidden tests, regression tests, the turn
     without an error; "tests added" is an extra that never fails a case."""
-    work = pathlib.Path(alt)
+    work = pathlib.Path(work_dir)
     stats = diff_stats(base_tree, copy)
     tree = snapshot(copy, work / "tree", venv)
     overlay(repo, case, tree)
@@ -548,11 +548,11 @@ def test_detail(res):
 
 # ---- before / after check of a case (run.py verify) ----------------------------------------------
 
-def verify(repo, case, work, venv=None, run=subprocess.run):
+def verify(repo, case, work_dir, venv=None, run=subprocess.run):
     """A case must fail on its parent and pass on its merge: hidden tests fail on the parent's tree with them
     put in, pass on the merge's tree; regression modules pass on both; the copy leaks nothing.
     -> {"problems": [...], "before": ..., "after": ...}."""
-    work = pathlib.Path(alt)
+    work = pathlib.Path(work_dir)
     problems = list(history(repo, case))
     if problems:
         return {"problems": problems}
