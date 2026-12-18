@@ -50,6 +50,7 @@ class Message:
     album: str | None = None  # the same id on every file sent together
     replies: bool = False  # it answers or quotes a message, even one that left nothing to put in quote
     quote: Quote | None = None
+    quoted_or_forwarded: bool = False
 
 
 @dataclass(frozen=True)

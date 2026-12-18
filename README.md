@@ -87,6 +87,7 @@ AWS SSM Session Manager, with no SSH keys.
   - [Job routing (/routes)](docs/setup/routing.md#job-routing-routes)
     - [Smoke test after deploy](docs/setup/routing.md#smoke-test-after-deploy)
   - [Named agent profiles](docs/setup/agent-profiles.md)
+  - [Reasoning effort in chat](docs/setup/chat-reasoning.md)
   - [Agent CLI versions](docs/setup/cli-versions.md#agent-cli-versions)
   - [Switching agent provider](docs/setup/switching-provider.md#switching-agent-provider)
   - [Shared agent memory](docs/setup/memory.md#shared-agent-memory)

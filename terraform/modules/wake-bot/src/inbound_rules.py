@@ -14,6 +14,7 @@ import activity
 import cards
 import handler as h
 import inbound
+import reasoning_control
 from commands import HELP
 from tgfmt import notice
 
@@ -56,6 +57,13 @@ def handle_message(event, headers):
                                                           ("Limit", f"{file.limit // mb} MB (bot downloads)"),
                                                           "Nothing was sent to the agent."))
         return forward_to_chat(event, **group_order)  # a caption is never a command
+    if not event.quoted_or_forwarded and (control := reasoning_control.parse(text)):
+        if from_owner(event) and not event.as_chat:
+            return forward_command(event, control)
+        activity.record("chat", "reasoning", "refused", actor=h.who(user_id), details={"reason": "not_owner"})
+        return cards.answer(event.destination, notice("⛔ Owner only"))
+    if text.startswith("/") and h.command_name(text) == "reasoning":
+        return cards.answer(event.destination, notice("❌ Reasoning unchanged", "Send the command directly."))
     if not text.startswith("/"):
         return forward_to_chat(event, **group_order)  # chat: the agent answers, in order
     where, run = h.COMMANDS.get(h.command_name(text), (None, None))
@@ -109,9 +117,11 @@ def forward_to_chat(event, **extra):
 STOPJOB_ID = re.compile(r"[a-z0-9]{6}")
 
 
-def bridge_command_event(event):
+def bridge_command_event(event, control=None):
     """(action, outcome, request_id, subject, details) for a recorded bridge command, else None."""
     name, words = h.command_name(event.text), event.text.split()[1:]
+    if control:
+        return "reasoning", "started", None, "conversation reasoning", {"mode": control["mode"]}
     if name == "new":
         return "new", "started", None, "new conversation", {"args": bool(words), "reply": event.replies}
     if name == "stopjob":
@@ -140,7 +150,7 @@ def bridge_command_event(event):
     return None
 
 
-def forward_command(event):
+def forward_command(event, control=None):
     """Queue a bridge command and record changes when queued. /mailchat carries the event's order: the bridge orders
     routing changes by (date, update_id), as /peer does."""
     extra = {}
@@ -158,7 +168,9 @@ def forward_command(event):
             extra["update_id"] = event.order
     if name in ("new", "here", "chats", "where", "agent", "stopjob"):
         extra["trace_id"] = activity.new_trace_id()
-    recorded = bridge_command_event(event)
+    if control:
+        extra.update(reasoning=control, trace_id=activity.new_trace_id())
+    recorded = bridge_command_event(event, control)
     if not recorded or not h.CHAT_QUEUE_URL:
         return forward_to_chat(event, **extra)
     action, outcome, rid, subject, details = recorded

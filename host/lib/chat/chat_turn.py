@@ -14,7 +14,7 @@ from dataclasses import replace
 import job_routes
 import named_profiles
 import route_dispatch
-from chat import owner_notice
+from chat import owner_notice, reasoning
 from chat import chat_handoff, chat_idle, chat_reply, chat_selection, conversations, transcript_record
 from chat.chat_history import remember
 from chat.chat_reply import limit_note, parse_reply, profile_error
@@ -179,7 +179,12 @@ def run_with_typing(run_agent, notices, agent, session, text, msg, turn=None, im
             extra["trace"] = trace
         if model:
             extra["model"] = model
-        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
+        previous = turn.proc if turn else None
+        reply = run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
+        # A fallback reuses Turn. Only a newly started process received this attempt's CLI settings.
+        if turn and not turn.aborted and turn.proc is not previous and trace:
+            reasoning.launched(notices, msg, trace)
+        return reply
     finally:
         stop.set()
 
@@ -195,6 +200,8 @@ def keep_for_stay(tb, notices, state, key, msg, turn, sw, text, brief, images, n
         back = None if turn.aborted else conversations.keep_prompt(
             chat, sw, text, brief, images, need, message, saved_files=saved_files, reply_to=msg.get("reply_to"),
             attachment_count=attachment_count)
+        if switch.get("id") == sw and msg.get("reasoning"):
+            switch["once_effort"] = msg["reasoning"]["level"]
         sel = tb.current_selection(state, key, preserve_route=preserve_route) if back else None
         tb.save_state(state)
     if stay_trace_id:
@@ -377,6 +384,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     attachment_count = stalled.get("attachment_count", len(paths) or int(bool(needs)))
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": attachment_count}
+    reasoning.apply(trace, stalled.get("effort_override"))
     with_history, history_note, carried = chat_handoff.at_turn(key, handoff)
     prompt = with_history(last or "")
 
@@ -411,6 +419,8 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
 
     def update(chat):
         nonlocal conv
+        if "effort_launch" in trace:
+            chat["last_effort"] = trace["effort_launch"]
         if limit is not None:  # the same stalled message: the next hop runs it again (continue_route)
             chat["stalled"] = dict(stalled, resets=limit.get("resets"), route=route)
         else:

@@ -479,10 +479,18 @@ class CodexChatFlagsTest(unittest.TestCase):
         cfg.write_text(json.dumps({"provider": "claude", "settings": settings or {}}))
         out = provider_call("codex", f"provider_chat '{session}'", "hello\nthere",
                             env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.work),
+                                 "RA_MODEL": "", "RA_REASONING_EFFORT": env.get("effort", ""),
                                  "RA_ACCOUNT_DIR": str(self.tmp / ".codex"),
                                  "RA_INSTRUCTIONS": env.get("instr", ""), "RA_READONLY": env.get("ro", ""),
                                  "RA_CODEX_SANDBOX": env.get("sandbox", "")})
         return out, (self.tmp / "args").read_text().splitlines(), (self.tmp / "stdin").read_text()
+
+    def test_one_turn_effort_on_resume(self):
+        _, args, _ = self.chat(session="t-old", effort="ultra")
+        self.assertIn('model_reasoning_effort="ultra"', args)
+        self.assertEqual(args[-3:], ["resume", "t-old", "-"])
+        _, args, _ = self.chat(session="t-old")
+        self.assertFalse(any("model_reasoning_effort" in arg for arg in args))
 
     def test_new_chat_default_sandbox_and_instructions(self):
         out, args, stdin = self.chat(instr='Use "agent-tasks".\nTZ: UTC')

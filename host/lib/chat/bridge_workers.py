@@ -202,6 +202,10 @@ class Workers:
         finally:  # turn_core.commit_turn marks it when it commits; this covers a chat a turn wrote otherwise
             if getattr(turn, "channel", None) not in (None, self.notices):
                 self.mark_platform(turn.key, turn.channel.platform)
+        if body.get("reasoning"):
+            outcome, reason = result or (("refused", "superseded") if turn.aborted else ("ok", None))
+            tracing.write_action("bridge", "bridge.reasoning", outcome, reason, body["trace_id"],
+                                 mode=body["reasoning"]["mode"])
         if body.get("queued_here") is not True:
             return result
         if result is None:  # provider and fallback outcomes are in the turn events

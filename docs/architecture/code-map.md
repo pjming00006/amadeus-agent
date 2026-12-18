@@ -102,6 +102,7 @@ wake-bot/src/chats.py           Task destinations: platform + opaque chat id, th
 wake-bot/src/telegram_chats.py  Telegram adapter for chat lookups: id rules, title, membership, state, a replaced group's new id
 wake-bot/src/inbound.py         Incoming chat events: message, reaction, bot membership, group with a new id
 wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, command or chat, what is queued, recorded, refused
+wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
@@ -145,6 +146,7 @@ host/systemd/remote-agent-slack.service   opt-in always-on Slack service and pri
 host/lib/chat/telegram_bridge.py Telegram chat bridge startup: config checks, the Telegram channel, then the queue loop
 host/lib/chat/chat_bridge.py    platform-neutral queue loop (Bridge): SQS poll, dispatch, delete; ticks the chat features
 host/lib/chat/turn_core.py      platform-neutral turn core: chat state, run_agent, handle, chat_turn, usage-limit notice, tasks
+host/lib/chat/reasoning.py      conversation and one-turn reasoning settings, launch status and notices
 host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
 host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results

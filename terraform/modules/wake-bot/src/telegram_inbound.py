@@ -45,7 +45,8 @@ def parse(update):
 def message(msg, order=None):
     chat, file = msg.get("chat"), file_of(msg)
     chat_id = (chat or {}).get("id")
-    text = (msg.get("caption" if file else "text") or "").strip()
+    raw = msg.get("caption" if file else "text") or ""
+    text = raw.strip()
     if not chat_id or not (text or file):
         return None
     return inbound.Message(
@@ -54,7 +55,11 @@ def message(msg, order=None):
         as_chat=bool(msg.get("sender_chat")), file=file,
         album=str(msg["media_group_id"]) if msg.get("media_group_id") else None,
         replies=bool(msg.get("reply_to_message") or msg.get("external_reply") or msg.get("quote")),
-        quote=quote_of(msg))
+        quote=quote_of(msg),
+        quoted_or_forwarded=bool(msg.get("forward_origin") or msg.get("forward_date") or msg.get("via_bot")
+                                 or any(e.get("type") in ("blockquote", "expandable_blockquote", "code", "pre")
+                                        and e.get("offset", 0) <= len(raw) - len(raw.lstrip())
+                                        for e in msg.get("entities") or [])))
 
 
 def file_of(msg):

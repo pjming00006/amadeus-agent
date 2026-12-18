@@ -5,7 +5,7 @@ runs handle() on its workers; lib/chat/telegram_bridge.py builds the Telegram ch
 
 Each chat keeps a current conversation and its profile ID. /new PROFILE switches the selection.
 
-Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob, /overview ...) are answered straight
+Except for /reasoning, slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob, /overview ...) are answered straight
 away, even while an agent turn runs; /new also throws away the chat's unfinished turn. Agent work runs on MAX_TURNS
 worker threads: different chats run at the same time, one chat's turns stay in message order, one at a time (see
 "Main loop" in lib/chat/chat_bridge.py). Every message to an agent starts with a fresh "[Now: …]" line.
@@ -105,7 +105,7 @@ from chat import mail_turns
 from chat import chat_files, chat_quotes
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
-from chat import chat_reply, owner_notice, task_execution, transcript_record, unattended_turn
+from chat import chat_reply, owner_notice, reasoning, task_execution, transcript_record, unattended_turn
 from chat import turn_channel as turn_channel_api
 from chat.notice_format import notice
 from chat import bridge_buttons
@@ -330,8 +330,8 @@ def new_chat(agent=None, account=None):
 
 @host_config.turn_settings()
 def handle(channel, allowed, state, msg, turn=None):
-    """Runs one message on the worker thread: a chat turn or a scheduled task. Slash commands never get here: the main
-    loop answers them (Bridge.command). channel: turn_channel.TurnChannel, the platform the turn talks to.
+    """Runs one message on the worker thread: a chat turn or a scheduled task. Reasoning controls share the chat lane.
+    The main loop answers other commands (Bridge.command). channel: turn_channel.TurnChannel, the platform the turn talks to.
     turn: see Turn (left out in some tests)."""
     chat_id, text = msg["chat_id"], (msg.get("text") or "").strip()
     if str(msg.get("user_id")) not in allowed:
@@ -358,6 +358,8 @@ def handle(channel, allowed, state, msg, turn=None):
         inbound = chat_quotes.inbound_text(msg, RA_NAME, channel.platform)
         key, text = inbound.destination.chat_id, inbound.text
     trace_id = (inbound.trace_id if inbound else tracing.valid_trace_id(msg.get("trace_id"))) or tracing.new_trace_id()
+    if msg.get("reasoning") and not text:
+        return reasoning.control(sys.modules[__name__], channel, state, key, msg, turn)
     route_state = load_route_state(trace_id)
     preserve_route = route_state is None or route_state.get("chain") is not None
     if msg.get("command") == "stay":  # lib/chat/bridge_controls.py went back; run the same text here
@@ -521,6 +523,17 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         unavailable = "The profile is unavailable on this host."
     with_history, history_note, carried = chat_handoff.at_turn(key, handoff)
 
+    with turn.lock:
+        if turn.aborted or state[key].get("conv_id") != turn.conv_id:
+            return "refused", "superseded"
+        chat = state[key]
+        override = reasoning.snapshot(chat, msg)
+        if chat.get("next_effort"):
+            updated = dict(chat)
+            updated.pop("next_effort")
+            save_chat(state, key, updated)
+    reasoning.apply(trace, override)
+
     def attempt(sel, step):
         step.started()
         reply = run_with_typing(run_agent, channel, agent, session,
@@ -552,9 +565,13 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
 
     def update(chat):
         nonlocal conv
+        if "effort_launch" in trace:
+            chat["last_effort"] = trace["effort_launch"]
         if limit is not None:  # keep the unanswered message (and its file) for the fallback's next hop
             chat["stalled"] = {"text": prompt, "resets": limit.get("resets"), "images": images,
                                "need": need, "brief": brief, "trace_id": trace["trace_id"]}
+            if override:
+                chat["stalled"]["effort_override"] = override
             if saved_files or route is not None:
                 chat["stalled"]["needs"] = sorted(needs)
             if route is not None:
