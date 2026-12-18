@@ -49,7 +49,7 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
 - `host/mcp/` holds MCP server definitions, code and runtime pins.
 - `host/gateway/` holds the model gateway's registry and dependency pins.
 - `host/skills/` holds reusable agent skills.
-- `host/analytics/` holds the dbt trace analytics project.
+- `host/analytics/` holds the trace analytics SQL (models and checks, run by `host/lib/tracing/trace_analytics.py`).
 - `host/apps/` holds app manifests.
 - `laptop/` holds laptop-side services.
 - `scripts/` holds setup and maintenance helpers.

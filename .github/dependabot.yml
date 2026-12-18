@@ -22,10 +22,6 @@ updates:
     labels: [dependencies]
     commit-message:
       prefix: "deps"
-    ignore:
-      # 1.12 needs dbt-core-experimental-parser, which has no linux arm64 wheel (host/analytics/requirements.in)
-      - dependency-name: dbt-core
-        versions: [">=1.12"]
     groups:
       pip-minor-patch:
         applies-to: version-updates

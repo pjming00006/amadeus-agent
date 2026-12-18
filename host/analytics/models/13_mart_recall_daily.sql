@@ -1,14 +1,14 @@
--- One row per day in {{ var('owner_timezone') }} with a `recall` run (host/bin/recall: the agent searching the
+-- One row per day in the owner's time zone with a `recall` run (host/bin/recall: the agent searching the
 -- 90-day transcript store), to judge whether 90 days of transcripts is enough. Counts come from the agent's own
 -- recall.search / recall.day / recall.show action events in turns/ (agent-writable, so forgeable: see docs/architecture/tracing.md).
 --   searches, days, shows: runs that printed a result; zero_hit_searches: searches with no hit
 --   hits_d*: every hit of the day's searches by its age in days (not only the ones shown)
 --   max_oldest_hit_days: the oldest hit any search reached; result_chars: printed characters of all runs
 --   failed: runs refused (bad arguments) or failed (store missing or unreadable)
-
+create or replace table marts.mart_recall_daily as
 with recall as (
   select event_date, action, outcome, meta
-  from {{ ref('stg_actions') }}
+  from staging.stg_actions
   where writer = 'agent' and action_family = 'recall'
 ),
 

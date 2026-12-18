@@ -228,14 +228,16 @@ host/lib/tracing/tracing.py         trace ids (RA_TRACE_ID, kept through sudo fo
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
 host/lib/tracing/turn_cost.py      a turn's total_cost_usd, cost_kind and cost_status: the CLI's cost, a provider's cost.py
                             or the price data (gateway/model_prices.json, gateway/models.json); docs/architecture/cost.md
-host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
-                            dbt build of host/analytics, weekly summary (bold label -> value, no tables)
-host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls; turns/ actions only
-                            from the agent families in macros/action_families.sql) ->
+host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: pinned duckdb venv (agent user),
+                            builds host/analytics (models in file order, then checks), weekly summary
+                            (bold label -> value, no tables)
+host/analytics/             plain DuckDB SQL over the trace JSONL: models/NN_<name>.sql, staging (stg_turns/actions/
+                            tool_calls; turns/ actions only from the agent families listed in 02_stg_actions.sql) ->
                             fct_traces -> mart_daily_agent_metrics; mart_recall_daily (recall.* actions);
                             mart_memory_files (memory files in tool events);
-                            CI marts read ci.run from the files
-                            (macros/ci_runs.sql); hash-locked requirements.txt;
+                            CI marts read ci.run from the files with a typed meta;
+                            checks/NN_<name>.sql: not_null/unique/accepted_values per model;
+                            hash-locked requirements.txt (duckdb only);
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/awake_holds.py     keep-awake holds of the host's own services (bridge: turns queued/running; jobs worker:

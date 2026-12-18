@@ -6,17 +6,20 @@
 --   outcome: a terminal scheduled refusal, or the last turn's outcome.
 --            Other requests without a recorded turn have outcome no_turn.
 --   duration_ms: summed wall time of the trace's turns (what the caller waited).
-
+-- Columns:
+--   outcome: The last turn's outcome, refused for a schedule blocked before its first turn, or no_turn for other
+--     requests without a turn.
+create or replace table marts.fct_traces as
 with turns as (
-  select * from {{ ref('stg_turns') }} where trace_id is not null
+  select * from staging.stg_turns where trace_id is not null
 ),
 
 actions as (
-  select * from {{ ref('stg_actions') }} where trace_id is not null
+  select * from staging.stg_actions where trace_id is not null
 ),
 
 tools as (
-  select * from {{ ref('stg_tool_calls') }} where trace_id is not null
+  select * from staging.stg_tool_calls where trace_id is not null
 ),
 
 trace_ids as (
@@ -50,7 +53,7 @@ turn_agg as (
     count(*) as turn_count,
     sum(cost_usd) as total_cost_usd,
     count_if(cost_usd is null) as turns_without_cost,
-    count_if(provider in {{ gateway_providers() }}) as local_turns,
+    count_if(provider in ('local', 'deepseek')) as local_turns,
     count(wall_ms) as timed_turns,
     sum(wall_ms) as duration_ms,
     sum(duration_ms) as provider_duration_ms,
@@ -78,7 +81,7 @@ usage_agg as (
     sum(output_tokens) as output_tokens,
     sum(cache_read_tokens) as cache_read_tokens,
     sum(cache_creation_tokens) as cache_creation_tokens
-  from {{ ref('fct_usage') }}
+  from marts.fct_usage
   where trace_id is not null
   group by trace_id
 ),
@@ -95,7 +98,7 @@ model_agg as (
     sum(latency_ms) as model_duration_ms,
     sum(cost_usd) as gateway_cost_usd,
     count(cost_usd) as priced_model_calls
-  from {{ ref('stg_model_calls') }}
+  from staging.stg_model_calls
   where trace_id is not null
   group by trace_id
 ),

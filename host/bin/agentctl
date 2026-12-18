@@ -407,7 +407,7 @@ ensure_apps() {
 #   actions/  root:root 0755: the root ra-* tools' action events (the agent reads, can't forge or delete)
 #   turns/    agent 0755: the bridge's, task runner's and dev jobs' turn events, tg-send's action events
 #   tools/    agent 0755: one event per tool call (providers/claude/tool_hook.py, providers/codex/tool_trace.py)
-#   warehouse/ agent 0755: the DuckDB file + dbt target/logs of `agentctl traces` (lib/tracing/trace_analytics.py);
+#   warehouse/ agent 0755: the DuckDB file of `agentctl traces` (lib/tracing/trace_analytics.py);
 #             rebuilt from the JSONL on every build, never pruned (a few MB)
 # Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install (stale tool markers are
 # flushed into events first, as the agent).
@@ -550,9 +550,9 @@ mcp_sync() {
   fi
 }
 
-# Trace analytics (lib/tracing/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB +
-# dbt-duckdb in a pinned venv of the agent user (~/.local/share/remote-agent/analytics/venv, ~200 MB,
-# on the data volume so a rebuilt instance keeps it), the warehouse in $TRACES_DIR/warehouse.
+# Trace analytics (lib/tracing/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB in a
+# pinned venv of the agent user (~/.local/share/remote-agent/analytics/venv, ~80 MB, on the data volume so a
+# rebuilt instance keeps it), the warehouse in $TRACES_DIR/warehouse.
 #   agentctl traces install|build|report [--days N]|sql QUERY|status   (always as the agent user)
 cmd_traces() {
   # shellcheck disable=SC2016 # expanded by the agent-user shell

@@ -11,8 +11,9 @@ row count, and the warning count.
   `mart_ci_tests`' rolling 7- and 30-day windows give the same rows on any day.
 - `tokyo`: one turn with the owner time zone set to `Asia/Tokyo`.
 
-The expected files were captured once from the dbt build (dbt-core 1.11.17, dbt-duckdb 1.11.1,
-duckdb 2.0.1) on main at 33b1bdd, before the models became plain DuckDB SQL. Timestamps are UTC.
+The expected files were captured once on main at 33b1bdd, from the build these tables had before
+they became plain DuckDB SQL (see "History" under "Analytics" in docs/architecture/tracing.md).
+Timestamps are UTC.
 
 When a model change is meant to change its output, regenerate them with the current build and
 review the diff: `RA_UPDATE_GOLDEN=1 make test T="tests/test_trace_analytics.py"`.

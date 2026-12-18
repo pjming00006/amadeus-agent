@@ -1,21 +1,13 @@
 -- One row per Actions attempt or host pre-merge check. Use GitHub's completion time even if delivery was delayed.
--- Reads ci.run from the files with typed meta (macros/ci_runs.sql); stg_actions drops its large meta. The
+-- Reads ci.run from the files with a typed meta; stg_actions drops its large meta. The
 -- per-test lists stay out of this table (fct_ci_tests reads them from the files, one row per case): with every
 -- test id of every run, storing them, or sorting them in the windows below, took more memory than the build has.
-{%- set scalar_keys = ['completed_at', 'source', 'repo', 'pr', 'head_sha', 'base_sha', 'branch', 'dev_job', 'dev_job_id',
-  'workflow', 'job', 'event', 'run_id', 'attempt', 'job_id', 'job_status', 'pr_status', 'conclusion',
-  'workflow_conclusion', 'failed_step', 'duration_ms', 'job_duration_ms', 'failed_step_duration_ms', 'summary_status'] %}
-{%- set test_count_keys = ['ran', 'passed', 'failed_count', 'errors_count', 'skipped', 'duration_s'] %}
-{%- set small = trace_base_columns() %}
-{%- do small.update({'action': 'VARCHAR', 'outcome': 'VARCHAR', 'meta':
-  'STRUCT(' ~ scalar_keys | join(' VARCHAR, ') ~ ' VARCHAR, pr_numbers BIGINT[], tests STRUCT('
-  ~ test_count_keys | join(' VARCHAR, ') ~ ' VARCHAR, slowest JSON))'}) %}
-
+create or replace table marts.mart_ci_runs as
 with events as (
   select
     trace_id,
-    {{ event_at() }} as recorded_at,
-    coalesce(try_cast(meta.completed_at as timestamptz), {{ event_at() }}) as completed_at,
+    try_cast(ts as timestamptz) as recorded_at,
+    coalesce(try_cast(meta.completed_at as timestamptz), try_cast(ts as timestamptz)) as completed_at,
     meta.source,
     meta.repo,
     try_cast(meta.pr as bigint) as pr,
@@ -47,8 +39,23 @@ with events as (
     try_cast(meta.tests.skipped as integer) as skipped,
     try_cast(meta.tests.duration_s as double) as test_duration_s,
     meta.tests.slowest
-  from {{ read_traces('turns', small) }}
-  where {{ ci_run_where() }} and meta.source in ('github', 'host')
+  from read_json(getvariable('turns_files'), format = 'newline_delimited', union_by_name = true,
+    ignore_errors = true, columns = {
+      'v': 'INTEGER', 'ts': 'VARCHAR', 'trace_id': 'VARCHAR', 'type': 'VARCHAR', 'action': 'VARCHAR',
+      'outcome': 'VARCHAR',
+      'meta': 'STRUCT(completed_at VARCHAR, source VARCHAR, repo VARCHAR, pr VARCHAR, head_sha VARCHAR, '
+        'base_sha VARCHAR, branch VARCHAR, dev_job VARCHAR, dev_job_id VARCHAR, workflow VARCHAR, job '
+        'VARCHAR, event VARCHAR, run_id VARCHAR, attempt VARCHAR, job_id VARCHAR, job_status VARCHAR, '
+        'pr_status VARCHAR, conclusion VARCHAR, workflow_conclusion VARCHAR, failed_step VARCHAR, '
+        'duration_ms VARCHAR, job_duration_ms VARCHAR, failed_step_duration_ms VARCHAR, '
+        'summary_status VARCHAR, pr_numbers BIGINT[], tests STRUCT(ran VARCHAR, passed VARCHAR, '
+        'failed_count VARCHAR, errors_count VARCHAR, skipped VARCHAR, duration_s VARCHAR, slowest '
+        'JSON))'
+    })
+  where type = 'action' and action = 'ci.run' and outcome is not null
+    and try_cast(ts as timestamptz) is not null
+    and cast(timezone(getvariable('owner_timezone'), try_cast(ts as timestamptz)) as date) is not null
+    and meta.source in ('github', 'host')
 ), keyed as (
   select *,
     case when source = 'github' then concat_ws('/', source, repo, run_id, attempt)

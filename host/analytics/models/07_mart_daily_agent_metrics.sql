@@ -1,31 +1,31 @@
--- One row per day in {{ var('owner_timezone') }} with any event. Rates are NULL on a day with nothing
+-- One row per day in the owner's time zone with any event. Rates are NULL on a day with nothing
 -- to divide by; for a longer window, re-divide the summed counts (lib/tracing/trace_analytics.py does).
 --   latency: wall time of each provider_chat call (turn), all entries and Telegram only
 --   tool numbers: every tool call that day, Remote Control sessions included
 --   emails needing approval: drafts proposed for a Telegram tap, out of those plus direct sends
 --     (an approved draft's own email.send, via telegram_approval, isn't counted twice)
-
+create or replace table marts.mart_daily_agent_metrics as
 with turns as (
-  select * from {{ ref('stg_turns') }}
+  select * from staging.stg_turns
 ),
 
 actions as (
-  select * from {{ ref('stg_actions') }}
+  select * from staging.stg_actions
 ),
 
 tools as (
-  select * from {{ ref('stg_tool_calls') }}
+  select * from staging.stg_tool_calls
 ),
 
 traces as (
-  select * from {{ ref('fct_traces') }}
+  select * from marts.fct_traces
 ),
 
 days as (
   select event_date as metric_date from turns
   union select event_date from actions
   union select event_date from tools
-  union select event_date from {{ ref('stg_model_calls') }}
+  union select event_date from staging.stg_model_calls
 ),
 
 turn_day as (
@@ -62,7 +62,7 @@ usage_day as (
     count(output_tokens) as output_records_measured,
     count(cache_read_tokens) as cache_read_records_measured,
     count(cache_creation_tokens) as cache_write_records_measured
-  from {{ ref('fct_usage') }}
+  from marts.fct_usage
   group by event_date
 ),
 
@@ -131,14 +131,18 @@ select
   coalesce(turn_day.limited_turns, 0)::bigint as limited_turns,
   coalesce(turn_day.aborted_turns, 0)::bigint as aborted_turns,
   coalesce(turn_day.fallback_turns, 0)::bigint as fallback_turns,
-  {{ safe_ratio('turn_day.error_turns', 'turn_day.turns') }} as error_rate,
-  {{ safe_ratio('turn_day.limited_turns', 'turn_day.turns') }} as usage_limit_rate,
-  {{ safe_ratio('turn_day.fallback_turns', 'turn_day.turns') }} as fallback_rate,
+  case when coalesce(turn_day.turns, 0) = 0 then null
+    else (turn_day.error_turns)::double / (turn_day.turns) end as error_rate,
+  case when coalesce(turn_day.turns, 0) = 0 then null
+    else (turn_day.limited_turns)::double / (turn_day.turns) end as usage_limit_rate,
+  case when coalesce(turn_day.turns, 0) = 0 then null
+    else (turn_day.fallback_turns)::double / (turn_day.turns) end as fallback_rate,
   coalesce(tool_day.tool_calls, 0)::bigint as tool_calls,
   coalesce(tool_day.tool_errors, 0)::bigint as tool_errors,
   coalesce(tool_day.tool_denied, 0)::bigint as tool_denied,
   coalesce(tool_day.tool_unfinished, 0)::bigint as tool_unfinished,
-  {{ safe_ratio('tool_day.tool_errors', 'tool_day.tool_calls') }} as tool_failure_rate,
+  case when coalesce(tool_day.tool_calls, 0) = 0 then null
+    else (tool_day.tool_errors)::double / (tool_day.tool_calls) end as tool_failure_rate,
   coalesce(action_day.actions, 0)::bigint as actions,
   coalesce(action_day.action_counts, map()) as action_counts,
   coalesce(action_day.actions_refused, 0)::bigint as actions_refused,
@@ -146,8 +150,9 @@ select
   coalesce(action_day.emails_sent, 0)::bigint as emails_sent,
   coalesce(action_day.emails_sent_direct, 0)::bigint as emails_sent_direct,
   coalesce(action_day.emails_needing_approval, 0)::bigint as emails_needing_approval,
-  {{ safe_ratio('action_day.emails_needing_approval',
-                'action_day.emails_needing_approval + action_day.emails_sent_direct') }} as email_approval_share,
+  case when coalesce(action_day.emails_needing_approval + action_day.emails_sent_direct, 0) = 0 then null
+    else (action_day.emails_needing_approval)::double
+      / (action_day.emails_needing_approval + action_day.emails_sent_direct) end as email_approval_share,
   coalesce(action_day.files_sent, 0)::bigint as files_sent
 from days
 left join turn_day using (metric_date)
