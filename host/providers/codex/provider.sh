@@ -422,7 +422,7 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # structured error code, so match the specific messages emitted by its protocol error formatter.
 # Args: resumed session id (or ""), codex exit code, stderr tail, and model override (or "" = CLI-managed).
 codex_parse() {
-  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
+  provider_event_lines | jq -nc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
      --arg model_refusal "$CODEX_MODEL_REFUSAL" '
     def resets: ([capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first);
     def provider_status($status):
