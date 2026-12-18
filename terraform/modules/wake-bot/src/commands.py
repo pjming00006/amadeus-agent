@@ -53,6 +53,7 @@ HELP = (
     "/agent  current profile, fallback, readiness and View Capabilities\n"
     "/profiles  list profile names and IDs\n"
     "/profiles create PROFILE NAME | rename PROFILE NAME  request approval\n"
+    "/reasoning  show effort, or use once LEVEL [task], set LEVEL or reset\n"
     "/where  the current conversation and its profile\n"
     "/chats  the 5 most recent conversations with their first message; tap a number (or /chats 2) to switch\n"
     "/here [text]  (sent as a reply) answer in the current conversation, with the quote as context; "

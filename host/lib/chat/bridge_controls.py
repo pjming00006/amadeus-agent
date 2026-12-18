@@ -67,9 +67,9 @@ OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this ch
 
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
-# of them as soon as they arrive (Bridge.command), even while an agent turn runs, so none
-# waits behind one. Anything else starting with "/" gets UNKNOWN at once. Only chat text and
-# scheduled tasks go to the worker. Which commands reach the bridge
+# of them as soon as they arrive (Bridge.command), even while an agent turn runs, except /reasoning, which
+# runs in turn order so a one-shot cannot pass an earlier prompt. Unknown commands get UNKNOWN at once.
+# Which commands reach the bridge
 # at all is the Lambda's table (COMMANDS in terraform/modules/wake-bot/src/handler.py).
 #   new     resets the chat now (and picks its agent/account): stops its running turn, drops
 #           its waiting messages
@@ -80,7 +80,7 @@ OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this ch
 #   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
 #   chats   the recent conversations (lib/chat/conversations.py), or switches to one: inline; devchat: lib/chat/dev_chat.py
 #   overview  /overview [on|off]: the pinned overview in the owner's private chat (lib/chat/overview.py), own thread
-COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
+COMMANDS = {"new": "new", "reasoning": "reasoning", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
             "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
             "chats": "chats", "devchat": "devchat", "mailchat": "mailchat", "overview": "overview"}
 
@@ -198,6 +198,15 @@ class Controls:
         except Exception as e:  # noqa: BLE001
             log(f"error answering {name}: {e!r}")
 
+    def cmd_reasoning(self, body, mid, receipt, sent):
+        """Queue authenticated controls beside prompts, behind any pending settings change."""
+        if not body.get("reasoning") or str(body.get("user_id")) != str(self.owner):
+            self.delete(receipt)
+            tracing.write_action("bridge", "bridge.reasoning", "refused", "not_owner", body.get("trace_id"))
+            return
+        task = body["text"][body["reasoning"]["offset"]:]
+        self.queue_lane_turn(dict(body, text=task), mid, receipt, sent)
+
     def command(self, body, text, mid, receipt, sent):
         """A slash command: answered now, never queued behind an agent turn."""
         name = self.tb.command_name(text)
@@ -210,6 +219,8 @@ class Controls:
             log(f"ignored command from user {body.get('user_id')}")
             return
         how = self.tb.COMMANDS.get(name)
+        if how == "reasoning":
+            return self.cmd_reasoning(body, mid, receipt, sent)
         if how == "overview" and group_cards.group_id(body.get("chat_id")):
             cards = getattr(self, "group_cards", None)
             if not cards:
@@ -487,6 +498,8 @@ class Controls:
         confirm = self.setting_result("ok")
         for item in dropped:
             record_queued_here(item["body"], "refused", "superseded")
+            if item["body"].get("reasoning"):
+                tracing.write_action("bridge", "bridge.reasoning", "refused", "superseded", item["body"]["trace_id"])
             if item["body"].get("command") in LANE_ACTIONS:
                 tracing.write_action("bridge", LANE_ACTIONS[item["body"]["command"]], "refused", "superseded",
                                      item["body"].get("trace_id"))
@@ -588,7 +601,7 @@ class Controls:
                 rerun = None if sw.get("no_turn") else {
                     k: sw.get(k) for k in (
                         "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to",
-                        "attachment_count")}
+                        "attachment_count", "once_effort")}
                 back = conversations.go_back(chat, sw["id"])
 
             if back or later is not None:

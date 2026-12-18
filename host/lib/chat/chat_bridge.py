@@ -223,6 +223,8 @@ class Bridge(Controls, Handoff, Workers):
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
         if bridge_buttons.handle(self, body, mid, receipt, sent):  # host buttons: answered now or queued as a turn
             return
+        if body.get("reasoning") and not text.startswith("/"):
+            return self.cmd_reasoning(body, mid, receipt, sent)
         if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption
             body = dict(body, text="".join(text.split(None, 1)[1:]), here=True)
         elif not task and not body.get("file") and text.startswith("/"):  # other captions are never commands

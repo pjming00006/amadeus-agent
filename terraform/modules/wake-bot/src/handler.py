@@ -440,7 +440,7 @@ COMMANDS = {
     "idle": (LAMBDA, cmd_idle),
     "profiles": (LAMBDA, cmd_profiles),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
+    **dict.fromkeys(("new", "reasoning", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
                     (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }

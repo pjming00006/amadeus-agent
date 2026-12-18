@@ -19,13 +19,18 @@ def destination_for(agent, account, model, root):
     return job_routes.destination(agent, account or accounts.default(), chat_selection.model_env(agent, alias, root), root)
 
 
+def capabilities(destination):
+    target = model_capabilities.Destination(destination.ref.id, destination.agent, destination.account, destination.alias)
+    return model_capabilities.describe(target, host_config.load())
+
+
 def prepare(destination, preferences, bridge_timeout, defaults=None):
     """Resolve settings for the selected attempt using the provider's capability report."""
     defaults = task_preferences.validate(defaults or {})
     preferences = task_preferences.validate(preferences)
     requested_effort = (defaults | preferences).get("reasoning_effort")
-    target = model_capabilities.Destination(destination.ref.id, destination.agent, destination.account, destination.alias)
-    report = model_capabilities.describe(target, host_config.load())
+    report = capabilities(destination)
+    target = report.destination
     values = report.settings
     deadline = values.turn_timeout_seconds
     provider_timeout = deadline.runtime_override
@@ -87,6 +92,8 @@ def begin(trace, caller, agent, account, model, destination, timeout, defaults, 
     if destination.agent != agent:
         raise ValueError("The scheduled destination's provider does not match the launch provider.")
     resolved, config = prepare(destination, trace.get("preferences", {}), timeout, defaults)
+    if trace.get("effort_source"):
+        resolved.sources["reasoning_effort"] = trace["effort_source"]
     if resolved.missing:
         reason = "missing_reasoning_control"
         tracing.write_action("bridge", "bridge.task_settings", "refused", reason, trace["trace_id"],
