@@ -199,21 +199,37 @@ local_ready() {
   local_gateway_wait "$(local_client base_url)"
 }
 
-# Waiting for a gateway that is just starting. ra-gateway.service is Type=simple, so systemd calls it active as
-# soon as LiteLLM's process starts, while LiteLLM is still loading (right after a host wake). A turn whose first
-# probe fails while the unit is active or activating polls the probe every LOCAL_GATEWAY_POLL_SECONDS until it
-# answers or LOCAL_GATEWAY_START_SECONDS have passed, then falls back as before. The ceiling is a bound on how
-# long a turn waits, not a measured start time: a gateway that takes longer still fails the turn. Constants, not
-# settings (tests set them after sourcing this file). The unit name is model_gateway.py's UNIT.
+# Waiting for a gateway that is just starting. ra-gateway.service is Type=simple, so systemd calls it active as soon as
+# LiteLLM's process starts, while LiteLLM is still loading (right after a host wake). A turn whose first probe fails
+# while the unit is active or activating probes again about every LOCAL_GATEWAY_POLL_MS, each time only after the
+# unit still reads active or activating, until it answers or LOCAL_GATEWAY_START_SECONDS (counted from the first
+# probe) have passed; then it falls back as before. The ceiling is one deadline: no sleep or probe runs past it, and
+# an answer that comes after it doesn't count. It bounds how long a turn waits; it isn't a measured start time, so a
+# gateway that takes longer still fails the turn. Constants, not settings (tests set them after sourcing this file).
+# The unit name is model_gateway.py's UNIT.
 LOCAL_GATEWAY_UNIT=ra-gateway.service
 LOCAL_GATEWAY_START_SECONDS=120
-LOCAL_GATEWAY_POLL_SECONDS=2
+LOCAL_GATEWAY_POLL_MS=2000
 
-# local_gateway_answers BASE_URL: exit 0 when the gateway's liveness probe (/health/liveliness, no key) answers
-# within 5 s.
+# local_now_ms: the wall clock in milliseconds (same clock as the probe's time.time()).
+local_now_ms() {
+  date +%s%3N
+}
+
+# local_gateway_answers BASE_URL [DEADLINE_MS]: exit 0 when the gateway's liveness probe (/health/liveliness, no
+# key) answers within 5 s and, with DEADLINE_MS (local_now_ms time), before that deadline: the probe's timeout is
+# cut to the time left, and nothing is sent once it has passed.
 local_gateway_answers() {
-  python3 -I -c 'import sys, urllib.request
-urllib.request.urlopen(sys.argv[1], timeout=5).close()' "${1%/v1}/health/liveliness" >/dev/null 2>&1
+  python3 -I -c 'import sys, time, urllib.request
+timeout = 5.0
+deadline = float(sys.argv[2]) / 1000 if len(sys.argv) > 2 else None
+if deadline is not None:
+    timeout = min(timeout, deadline - time.time())
+    if timeout <= 0:
+        sys.exit(1)
+urllib.request.urlopen(sys.argv[1], timeout=timeout).close()
+if deadline is not None and time.time() > deadline:
+    sys.exit(1)' "${1%/v1}/health/liveliness" ${2:+"$2"} >/dev/null 2>&1
 }
 
 # local_gateway_starting: exit 0 while ra-gateway.service is active or activating (`systemctl is-active`, which
@@ -225,19 +241,30 @@ local_gateway_starting() {
   return 1
 }
 
+# local_sleep_ms MS: sleep that many milliseconds.
+local_sleep_ms() {
+  sleep "$(($1 / 1000)).$(printf '%03d' $(($1 % 1000)))"
+}
+
 # local_gateway_wait BASE_URL: exit 0 once the gateway answers, waiting while it is just starting (above); else
 # prints the plain reason (exit 1), with how long it waited when it did. One stderr line when it waits.
 local_gateway_wait() {
-  local base=$1 start=$SECONDS waited=""
+  local base=$1 start deadline next now waited=""
+  start=$(local_now_ms)
   local_gateway_answers "$base" && return 0
   if local_gateway_starting; then
     echo "waiting for the model gateway to start" >&2
-    while [ $((SECONDS - start)) -lt "$LOCAL_GATEWAY_START_SECONDS" ]; do
-      sleep "$LOCAL_GATEWAY_POLL_SECONDS"
-      local_gateway_answers "$base" && return 0
+    deadline=$((start + LOCAL_GATEWAY_START_SECONDS * 1000))
+    next=$((start + LOCAL_GATEWAY_POLL_MS)) # each probe is due LOCAL_GATEWAY_POLL_MS after the last one started
+    while :; do
+      [ "$next" -lt "$deadline" ] || break
+      now=$(local_now_ms)
+      [ "$now" -ge "$next" ] || local_sleep_ms $((next - now))
       local_gateway_starting || break
+      next=$(($(local_now_ms) + LOCAL_GATEWAY_POLL_MS))
+      local_gateway_answers "$base" "$deadline" && return 0
     done
-    waited=" (waited $((SECONDS - start)) s for it to start)"
+    waited=" (waited $((($(local_now_ms) - start + 500) / 1000)) s for it to start)"
   fi
   echo "the model gateway isn't answering$waited"
   return 1

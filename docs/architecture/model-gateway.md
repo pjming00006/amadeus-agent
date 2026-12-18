@@ -227,9 +227,11 @@ Before each turn, every gateway provider (`local`, `deepseek`, and any provider 
 
 1. The liveness probe (`/health/liveliness`, no key) answers within 5 s: the turn runs.
 2. It doesn't, and `systemctl is-active ra-gateway.service` (no sudo) says `active` or `activating`: one stderr
-   line, `waiting for the model gateway to start`, then the probe again every 2 s (`LOCAL_GATEWAY_POLL_SECONDS`).
-   It stops when the probe answers (the turn runs), when 120 s have passed (`LOCAL_GATEWAY_START_SECONDS`), or
-   when the unit is no longer active or activating.
+   line, `waiting for the model gateway to start`, then the probe again about every 2 s
+   (`LOCAL_GATEWAY_POLL_MS`), each time only after the unit still reads `active` or `activating`. It stops when
+   the probe answers (the turn runs), when the unit is no longer active or activating, or at the ceiling: 120 s
+   (`LOCAL_GATEWAY_START_SECONDS`) counted from the first probe. No sleep or probe runs past the ceiling (a
+   probe's timeout is cut to the time left), and an answer that comes after it doesn't count.
 3. Otherwise the turn falls back as before, with `the model gateway isn't answering`. After a wait the reason
    adds `(waited <N> s for it to start)`.
 
