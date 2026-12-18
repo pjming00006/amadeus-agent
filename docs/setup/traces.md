@@ -31,18 +31,18 @@ jq -s -c 'map(select(.kind == "shell")) | group_by(.meta.program) | map({program
   | sort_by(-.max_ms)' "/srv/agent/traces/tools/$today.jsonl"
 ```
 
-### Metrics with DuckDB + dbt
+### Metrics with DuckDB
 
-Every deploy installs DuckDB and dbt-duckdb for the agent user (pinned, ~190 MB) and the dbt project in
-`host/analytics/` turns the files into tables in `/srv/agent/traces/warehouse/warehouse.duckdb`:
+Every deploy installs DuckDB for the agent user (pinned, ~80 MB), and the SQL models in
+`host/analytics/` turn the files into tables in `/srv/agent/traces/warehouse/warehouse.duckdb`:
 `staging.stg_turns`, `staging.stg_actions`, `staging.stg_tool_calls` and `staging.stg_model_calls` retain
 the event grain. The marts below answer questions by run, job and stage.
-[Analytics architecture](../architecture/tracing.md#analytics-duckdb--dbt)
+[Analytics architecture](../architecture/tracing.md#analytics-duckdb)
 
 ```bash
-agentctl traces report             # dbt build, then last 7 days as short **label:** value lines
+agentctl traces report             # build, then last 7 days as short **label:** value lines
 agentctl traces report --days 30   # any window; --no-build reuses the last build, --json the raw numbers
-agentctl traces build              # just dbt build (models + tests); prints dbt's summary
+agentctl traces build              # just the build (models + checks); prints a line per model and failing check
 agentctl traces status             # venv installed? warehouse size
 # read-only SQL on the warehouse (or straight on the files with read_json)
 agentctl traces sql "select metric_date, cost_usd, turns, latency_p95_ms, tool_failure_rate

@@ -27,7 +27,7 @@ support.stub_boto3()
 from chat import task_execution
 from chat import turn_core as bridge
 from gateway import model_gateway
-from test_trace_analytics import HAVE_DBT, query, run_cli
+from test_trace_analytics import HAVE_DUCKDB, query, run_cli
 from tracing import tracing
 
 
@@ -500,7 +500,7 @@ class TaskAttemptTest(unittest.TestCase):
                              (events[-1]["trace_id"], task["id"], "ok", True))
 
 
-@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed")
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed")
 class AttemptAnalyticsTest(unittest.TestCase):
     def test_join_keeps_attempt_grain_and_ignores_trace_only_model_calls(self):
         trace_id = "t_0123456789abcdef"

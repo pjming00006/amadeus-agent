@@ -1,12 +1,13 @@
-"""Offline tests for trace analytics (host/analytics dbt project, lib/tracing/trace_analytics.py).
+"""Offline tests for trace analytics (host/analytics SQL models and checks, lib/tracing/trace_analytics.py).
 
 Always run: the report text (bold label -> value lines, no tables), the pinned + hash-locked
-requirements, an idempotent install, dbt's environment, the agentctl wiring and where the profile sets
-the spill directory.
-With the analytics venv installed (the host after a deploy, or RA_ANALYTICS_VENV): dbt build on a
-small fixture dataset, the fct/mart numbers, a missing tools/ (and actions/) dir, no traces at all,
-CI results with real-sized test lists in the default memory, and a new connection after a spill.
-CI has no dbt, so those skip there.
+requirements, an idempotent install, the build's environment, the agentctl wiring and which models a
+selected build runs.
+With the analytics venv installed (the host after a deploy, or RA_ANALYTICS_VENV): the build on
+small fixture datasets, every table against the golden rows (tests/fixtures/trace_analytics), the
+fct/mart numbers, the checks, a missing tools/ (and actions/) dir, no traces at all, CI results with
+real-sized test lists in the default memory, and a model after a spill.
+CI has no venv, so those skip there.
 """
 
 import contextlib
@@ -16,6 +17,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -28,7 +30,7 @@ from tracing import tracing
 
 AGENTCTL = ROOT / "host/bin/agentctl"
 SCRIPT = ROOT / "host/lib/tracing/trace_analytics.py"
-HAVE_DBT = ta.installed()
+HAVE_DUCKDB = ta.installed()
 TODAY = "2026-11-21"
 
 
@@ -92,7 +94,7 @@ class InstallTest(unittest.TestCase):
         reqs = (ROOT / "host/analytics/requirements.txt").read_text()
         pins = re.findall(r"^([a-z0-9][a-z0-9._-]*)==(\S+) \\$", reqs, re.M)
         names = {n for n, _ in pins}
-        self.assertTrue({"dbt-duckdb", "dbt-core", "duckdb"} <= names, names)
+        self.assertEqual(names, {"duckdb"})
         blocks = re.split(r"^(?=[a-z0-9])", reqs, flags=re.M)[1:]
         self.assertEqual(len(blocks), len(pins), "every requirement is a pinned ==")
         for block in blocks:
@@ -108,9 +110,8 @@ class InstallTest(unittest.TestCase):
             def fake_run(argv, check):
                 if argv[1:3] == ["-m", "venv"]:
                     (venv / "bin").mkdir(parents=True)
-                    (venv / "bin/dbt").write_text("")
                     (venv / "bin/python").symlink_to(py)
-                    (venv / f"lib/python{ver}/site-packages").mkdir(parents=True)
+                    (venv / f"lib/python{ver}/site-packages/duckdb").mkdir(parents=True)
                 return subprocess.CompletedProcess(argv, 0)
 
             run = mock.Mock(side_effect=fake_run)
@@ -141,15 +142,28 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse(ta.install(venv, python="python3", run=failing))
             self.assertFalse(venv.exists(), "a failed build leaves no half venv")
 
-    def test_dbt_env_keeps_output_out_of_the_project(self):
-        env = ta.dbt_env({"HOME": "/h", "AWS_SECRET_ACCESS_KEY": "x"})
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
-        self.assertEqual(env["DBT_SEND_ANONYMOUS_USAGE_STATS"], "false")
-        self.assertEqual(env["DBT_VERSION_CHECK"], "false")
-        self.assertEqual(env["RA_DUCKDB_MEMORY"], "256MB")
-        for key in ("DBT_TARGET_PATH", "DBT_LOG_PATH", "RA_WAREHOUSE"):
-            self.assertTrue(env[key].startswith(str(ta.warehouse_dir())), key)
-            self.assertFalse(env[key].startswith(str(ta.PROJECT)), key)
+    def test_build_env_is_small_and_fixed(self):
+        with mock.patch.dict(os.environ, {"RA_TRACES": "/data/traces"}):
+            env = ta.build_env({"HOME": "/h", "AWS_SECRET_ACCESS_KEY": "x", "PYTHONPATH": "/x"})
+        self.assertEqual(env, {"HOME": "/h", "PATH": "/usr/local/bin:/usr/bin:/bin", "RA_TRACES": "/data/traces",
+                               "RA_DUCKDB_MEMORY": "256MB"})
+        self.assertEqual(ta.build_env({"RA_DUCKDB_MEMORY": "1GB"})["RA_DUCKDB_MEMORY"], "1GB")
+
+    def test_an_old_venv_without_duckdb_is_rebuilt(self):
+        """A venv from the old requirements (or one missing duckdb) isn't current, so install replaces it."""
+        with tempfile.TemporaryDirectory() as d:
+            venv = pathlib.Path(d) / "venv"
+            py = pathlib.Path(d) / "python3.12"
+            py.write_text("")
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin/python").symlink_to(py)
+            (venv / "lib/python3.12/site-packages/old_package").mkdir(parents=True)
+            (venv / ta.STAMP).write_text("0" * 64 + " python3.12\n")
+            self.assertFalse(ta.installed(venv))
+            (venv / ta.STAMP).write_text(ta.stamp_text(venv) + "\n")
+            self.assertFalse(ta.installed(venv), "no duckdb package: not installed")
+            (venv / "lib/python3.12/site-packages/duckdb").mkdir()
+            self.assertTrue(ta.installed(venv))
 
     def test_agentctl_wiring(self):
         text = AGENTCTL.read_text()
@@ -160,7 +174,7 @@ class InstallTest(unittest.TestCase):
         self.assertIn('lib/tracing/trace_analytics.py', re.search(r"^cmd_traces\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1))
 
 
-# ---- the dbt models on a fixture dataset -----------------------------------------------------------
+# ---- the models on a fixture dataset ---------------------------------------------------------------
 
 def turn(ts, tid, entry, provider, outcome="ok", cost=None, wall=None, usage=None, fallback=False, **kw):
     e = {"v": 1, "ts": ts, "trace_id": tid, "type": "turn", "entry": entry, "role": None, "round": None,
@@ -298,8 +312,8 @@ def query(base, sql):
     return json.loads(p.stdout)
 
 
-@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
-class DbtModelsTest(unittest.TestCase):
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
+class ModelsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -393,8 +407,8 @@ class DbtModelsTest(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0, "the sql command is read-only")
 
 
-@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
-class DbtMissingDirsTest(unittest.TestCase):
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
+class MissingDirsTest(unittest.TestCase):
     def test_configured_zone_decides_metric_date(self):
         with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base}), \
                 mock.patch.object(ta.owner_tz, "installed", return_value="Asia/Tokyo"):
@@ -514,7 +528,7 @@ def model_call(ts, tid, inp=None, out=None, latency=None, outcome="ok", **kw):
                 latency_ms=latency, **kw)
 
 
-@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
 class TurnStartContextTest(unittest.TestCase):
     def test_first_call_usage_and_coverage(self):
         chat, other_chat, zero_cache, missing, tied, shared, keyed, evaluation, unmatched, overlap, untimed, delayed = [
@@ -682,7 +696,7 @@ WORKLOAD_FIXTURE = {
 }
 
 
-@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
 class WorkloadQueriesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -835,15 +849,18 @@ if __name__ == "__main__":
     unittest.main()
 
 
-MACROS = ROOT / "host/analytics/macros/action_families.sql"
+STG_ACTIONS = ROOT / "host/analytics/models/02_stg_actions.sql"
 # The root tools' families: they reach the warehouse only from the root-owned actions/.
 ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github",
                  "browser", "laptop_browser", "gpu", "gateway", "power", "routes", "idle"}
 
 
-def macro_list(name):
-    body = re.search(r"macro " + name + r"\(\) %\}\s*\{\{ return\(\[([^\]]*)\]\) \}\}", MACROS.read_text()).group(1)
-    return set(re.findall(r"'([a-z_]+)'", body))
+def family_list(name):
+    """The quoted names in stg_actions' `in (...)` list marked with the comment `-- <name>`."""
+    text = STG_ACTIONS.read_text()
+    m = re.search(r"in \(\s*--\s*" + name + r"\n([^)]*)\)", text) or re.search(
+        r"in \(([^)]*)\)\s*--\s*" + name + r"\n", text)
+    return set(re.findall(r"'([a-z_]+)'", m.group(1)))
 
 
 class ActionFamiliesTest(unittest.TestCase):
@@ -862,29 +879,32 @@ class ActionFamiliesTest(unittest.TestCase):
         return found
 
     def test_every_agent_family_is_allowed_and_no_root_family_is(self):
-        allowed, written = macro_list("agent_action_families"), self.written_families()
+        allowed, written = family_list("agent action families"), self.written_families()
         self.assertTrue({"tg", "tasks", "bridge", "chat", "decision", "pr_sync", "git"} <= set(written), written)
         self.assertEqual(set(written) - allowed, set(), "an agent action family stg_actions would drop")
         self.assertEqual(allowed - set(written), set(), "an allowed family nothing writes")
         self.assertEqual(allowed & ROOT_FAMILIES, set())
-        self.assertLessEqual(macro_list("agent_request_families"), allowed)
+        self.assertLessEqual(family_list("agent request families"), allowed)
 
     def test_the_families_are_documented(self):
         doc = (ROOT / "docs/architecture/tracing.md").read_text()
-        for fam in sorted(macro_list("agent_action_families") | ROOT_FAMILIES):
+        for fam in sorted(family_list("agent action families") | ROOT_FAMILIES):
             self.assertIn(f"`{fam}.", doc, fam)
 
 
 class GatewayProvidersTest(unittest.TestCase):
-    """macros/gateway_providers.sql names every provider that runs on the model gateway (USES_MODEL_GATEWAY=1):
-    their usage comes from the gateway's model_call events (fct_usage)."""
+    """Every `provider in (...)` list in the models names exactly the providers that run on the model gateway
+    (USES_MODEL_GATEWAY=1): their usage comes from the gateway's model_call events (fct_usage)."""
 
-    def test_macro_matches_the_providers(self):
-        text = (ROOT / "host/analytics/macros/gateway_providers.sql").read_text()
-        listed = set(re.findall(r"'([a-z0-9_-]+)'", text.split("{% macro", 1)[1]))
+    def test_every_list_matches_the_providers(self):
         declared = {p.parent.name for p in (ROOT / "host/providers").glob("*/provider.sh")
                     if re.search(r"^USES_MODEL_GATEWAY=1$", p.read_text(), re.M)}
-        self.assertEqual(listed, declared)
+        lists = [(f.name, set(re.findall(r"'([a-z0-9_-]+)'", body)))
+                 for f in sorted((ROOT / "host/analytics/models").glob("*.sql"))
+                 for body in re.findall(r"\bprovider (?:not )?in \(([^)]*)\)", ta.strip_comments(f.read_text()))]
+        self.assertGreaterEqual(len(lists), 10)
+        for name, listed in lists:
+            self.assertEqual(listed, declared, name)
 
 
 class CiWeekTraceTest(unittest.TestCase):
@@ -893,7 +913,7 @@ class CiWeekTraceTest(unittest.TestCase):
         args = ["ci-week", "2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z"]
         with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"RA_TRACES": base,
                                             "RA_TRACE_ID": trace_id}), mock.patch.object(ta, "need_duckdb"), \
-                mock.patch.object(ta, "build", side_effect=[(True, 0, ""), (False, 0, "dbt error"), (True, 0, "")]), \
+                mock.patch.object(ta, "build", side_effect=[(True, 0, ""), (False, 0, "build error"), (True, 0, "")]), \
                 mock.patch.object(ta, "ci_week_metrics", side_effect=[{}, OSError("query details")]), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual([ta.main(args) for _ in range(3)], [0, 1, 1])
@@ -904,7 +924,7 @@ class CiWeekTraceTest(unittest.TestCase):
                           ("ci.week", trace_id, "error", "query_failed")])
 
 
-@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
 class CiModelsTest(unittest.TestCase):
     def test_reruns_duplicates_windows_and_weekly_rankings(self):
         from test_ci_results import CASE, FIXTURE_ERROR, summary
@@ -1003,49 +1023,215 @@ class CiModelsTest(unittest.TestCase):
                              [{"kept": 0}])
 
 
-PROFILES = ROOT / "host/analytics/profiles.yml"
-
-# What dbt-duckdb (1.11) does with the profile: config_options when it opens the database, every `settings`
-# entry as a SET on each new connection (environments initialize_cursor). Here after a query that spilled.
-SPILL_THEN_NEW_CONNECTION = r"""
-import duckdb, os, re, sys, yaml
-profiles, db = sys.argv[1], sys.argv[2]
-out = yaml.safe_load(open(profiles))["remote_agent_traces"]["outputs"]["host"]
-def render(value):
-    value = re.sub(r"\{\{ env_var\('RA_WAREHOUSE'[^}]*\}\}", db, str(value))
-    return re.sub(r"\{\{ env_var\('RA_DUCKDB_MEMORY'[^}]*\}\}", "256MB", value)
-con = duckdb.connect(db, config={k: render(v) for k, v in (out.get("config_options") or {}).items()})
-def connection():
-    cur = con.cursor()
-    for key, value in out["settings"].items():
-        cur.execute(f"SET {key} = '{render(value)}'")
-    return cur
-cur = connection()
-cur.execute("SET memory_limit = '32MB'")
-cur.execute("create table t as select i, md5(i::varchar) as s from range(2000000) r(i) order by s")
+# In the build child's place: connect_build, a query that spills, then the next model on the same database.
+SPILL_THEN_NEXT_MODEL = r"""
+import runpy, sys
+ta = runpy.run_path(sys.argv[1])
+con = ta["connect_build"]()
 temp = con.execute("select current_setting('temp_directory')").fetchone()[0]
-print("spilled" if os.path.isdir(temp) else "no spill", temp)
-connection().execute("select count(*) from t").fetchone()
-print("next connection ok")
+print("temp", temp)
+con.execute("SET memory_limit = '32MB'")
+con.execute("create table t as select i, md5(i::varchar) as s from range(2000000) r(i) order by s")
+con.execute("create or replace table u as select count(*) from t").fetchall()
+print("next model ok")
 """
 
 
-class ProfileTest(unittest.TestCase):
-    def test_temp_directory_is_set_once_per_database(self):
-        import yaml
-        out = yaml.safe_load(PROFILES.read_text())["remote_agent_traces"]["outputs"]["host"]
-        # dbt-duckdb re-SETs `settings` on every connection, and DuckDB refuses to switch temp_directory
-        # after a spill, so every model after the first spill failed.
-        self.assertNotIn("temp_directory", out["settings"])
-        self.assertTrue(out["config_options"]["temp_directory"].endswith(".duckdb') }}.tmp"))
-        self.assertEqual(out["settings"]["memory_limit"], "{{ env_var('RA_DUCKDB_MEMORY', '256MB') }}")
+class SelectTest(unittest.TestCase):
+    def test_models_run_in_file_order(self):
+        names = list(ta.model_files())
+        self.assertEqual(names[:4], ["stg_turns", "stg_actions", "stg_tool_calls", "stg_model_calls"])
+        self.assertEqual(len(names), 17)
+        self.assertEqual(ta.selected_models(ta.model_files()), names)
+        for name, path in ta.model_files().items():
+            with self.subTest(name=name):
+                sql = ta.strip_comments(path.read_text())
+                (table,) = re.findall(r"create or replace table (\S+) as", sql)
+                self.assertIn(table, (f"staging.{name}", f"marts.{name}"))
+                for dep in set(ta.TABLE_REF.findall(sql)) - {name}:
+                    self.assertLess(names.index(dep), names.index(name), f"{name} reads {dep} before it is built")
 
-    @unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
-    def test_a_spill_does_not_break_the_next_connection(self):
+    def test_a_selected_model_builds_with_what_it_reads(self):
+        self.assertEqual(ta.selected_models(ta.model_files(), "mart_ci_tests"),
+                         ["mart_ci_runs", "fct_ci_tests", "mart_ci_tests"])
+        self.assertEqual(ta.selected_models(ta.model_files(), "stg_turns"), ["stg_turns"])
+
+    def test_every_check_belongs_to_a_model(self):
+        names = {p.name for p in ta.MODELS.glob("*.sql")}
+        checks = sorted(p.name for p in ta.CHECKS.glob("*.sql"))
+        self.assertEqual(len(checks), 11)
+        for name in checks:
+            self.assertIn(name, names)
+
+
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
+class ConnectionTest(unittest.TestCase):
+    def test_temp_directory_is_set_once_and_a_spill_does_not_break_the_next_model(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p = subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", SPILL_THEN_NEW_CONNECTION,
-                                str(PROFILES), str(pathlib.Path(tmp) / "warehouse.duckdb")],
-                               capture_output=True, text=True, timeout=300)
+            pathlib.Path(tmp, "warehouse").mkdir()  # build() makes it
+            p = subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", SPILL_THEN_NEXT_MODEL, str(SCRIPT)],
+                               env=dict(os.environ, RA_TRACES=tmp), capture_output=True, text=True, timeout=300)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
-        self.assertIn("spilled", p.stdout)
-        self.assertIn("next connection ok", p.stdout)
+        self.assertIn(f"temp {tmp}/warehouse/warehouse.duckdb.tmp", p.stdout)
+        self.assertIn("next model ok", p.stdout)
+
+
+# Runs run_build in the venv's python with CHECKS pointing at a test directory.
+BUILD_WITH_CHECKS = r"""
+import pathlib, runpy, sys
+ta = runpy.run_path(sys.argv[1])
+ta["run_build"].__globals__["CHECKS"] = pathlib.Path(sys.argv[2])
+sys.exit(ta["run_build"]("UTC", sys.argv[3] or None))
+"""
+
+
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
+class ChecksTest(unittest.TestCase):
+    def build(self, checks, select="stg_turns", models=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp, "checks")
+            d.mkdir()
+            pathlib.Path(tmp, "warehouse").mkdir()  # build() makes it
+            for name, sql in checks.items():
+                (d / name).write_text(sql)
+            return subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", BUILD_WITH_CHECKS, str(SCRIPT),
+                                   str(d), select], env=dict(os.environ, RA_TRACES=tmp), capture_output=True,
+                                  text=True, timeout=300)
+
+    def test_a_failing_error_check_fails_the_build_and_a_warn_check_only_warns(self):
+        warn = "select 'w' as check_name, 'warn' as severity, 2 as failures union all select 'ok', 'error', 0"
+        p = self.build({"01_stg_turns.sql": warn})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("WARN w: 2 failing", p.stdout)
+        self.assertIn("Done. PASS=1 WARN=1 ERROR=0 TOTAL=2", p.stdout)
+        p = self.build({"01_stg_turns.sql": warn + " union all select 'e', 'error', 1"})
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("FAIL e: 1 failing", p.stdout)
+        self.assertIn("Done. PASS=1 WARN=1 ERROR=1 TOTAL=3", p.stdout)
+
+    def test_the_real_checks_pass_on_an_empty_warehouse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "warehouse").mkdir()  # build() makes it
+            p = subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", BUILD_WITH_CHECKS, str(SCRIPT),
+                                str(ta.CHECKS), ""], env=dict(os.environ, RA_TRACES=tmp), capture_output=True,
+                               text=True, timeout=300)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Done. PASS=51 WARN=0 ERROR=0 TOTAL=51", p.stdout)
+
+
+GOLDEN = ROOT / "tests/fixtures/trace_analytics"
+# Every staging and mart table of a built warehouse, normalized for JSON: UTC times, rows sorted.
+DUMP = r"""
+import datetime, decimal, json, sys, duckdb
+con = duckdb.connect(sys.argv[1], read_only=True)
+con.execute("set TimeZone = 'UTC'")
+def norm(v):
+    if isinstance(v, datetime.datetime):
+        return v.astimezone(datetime.timezone.utc).isoformat() if v.tzinfo else v.isoformat()
+    if isinstance(v, (datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, datetime.timedelta):
+        return v.total_seconds()
+    if isinstance(v, decimal.Decimal):
+        return float(v)
+    if isinstance(v, dict):
+        return {str(k): norm(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [norm(x) for x in v]
+    return v
+tables = {}
+for schema, name in con.execute(
+        "select table_schema, table_name from information_schema.tables where table_schema in ('staging', 'marts') "
+        "order by 1, 2").fetchall():
+    cols = con.execute("select column_name, data_type from information_schema.columns where table_schema = ? and "
+                       "table_name = ? order by ordinal_position", [schema, name]).fetchall()
+    rows = [norm(list(r)) for r in con.execute(f"select * from {schema}.{name}").fetchall()]
+    rows.sort(key=lambda r: json.dumps(r, sort_keys=True, default=str))
+    tables[f"{schema}.{name}"] = {"columns": [list(c) for c in cols], "rows": rows}
+print(json.dumps(tables, default=str))
+"""
+
+
+def close(a, b):
+    """Equal, with floats compared to 1e-9 (relative): sums can add up in another order."""
+    if isinstance(a, float) or isinstance(b, float):
+        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and \
+            abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(close(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(close(a[k], b[k]) for k in a)
+    return a == b
+
+
+def build_lines(tail):
+    """{check name: (status, failures)} from the build output: only failing checks are printed."""
+    return {m[1]: ("warn" if m[0] == "WARN" else "fail", int(m[2]))
+            for m in re.findall(r"^(WARN|FAIL) (\S+(?: \S+)*?): (\d+) failing$", tail, re.M)}
+
+
+@unittest.skipUnless(HAVE_DUCKDB, "trace analytics venv not installed (agentctl traces install)")
+class GoldenTest(unittest.TestCase):
+    """Each dataset's tables and checks equal the rows captured from the earlier build of these tables
+    (tests/fixtures/trace_analytics/README.md). RA_UPDATE_GOLDEN=1 rewrites them from this build."""
+
+    def build(self, name, expected):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp, "traces")
+            shutil.copytree(GOLDEN / name, base)
+            with mock.patch.dict(os.environ, {"RA_TRACES": str(base)}), \
+                    mock.patch.object(ta.owner_tz, "installed", return_value=expected["owner_timezone"]):
+                ok, warnings, tail = ta.build()
+            self.assertTrue(ok, tail)
+            p = subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", DUMP, str(base / "warehouse/warehouse.duckdb")],
+                               capture_output=True, text=True, check=True)
+        return warnings, tail, json.loads(p.stdout)
+
+    def test_every_table_matches_the_captured_rows(self):
+        for path in sorted(GOLDEN.glob("*.expected.json")):
+            name = path.name.removesuffix(".expected.json")
+            with self.subTest(dataset=name):
+                expected = json.loads(path.read_text())
+                warnings, tail, tables = self.build(name, expected)
+                failing = build_lines(tail)
+                self.assertIn(f"PASS={len(expected['checks']) - warnings} WARN={warnings} ERROR=0 "
+                              f"TOTAL={len(expected['checks'])}", tail)
+                if os.environ.get("RA_UPDATE_GOLDEN"):
+                    expected.update(warnings=warnings, tables=tables, checks={
+                        c: {"status": failing.get(c, ("pass", 0))[0], "failures": failing.get(c, ("pass", 0))[1]}
+                        for c in expected["checks"]})
+                    write_golden(path, expected)
+                    continue
+                self.assertEqual(warnings, expected["warnings"])
+                self.assertEqual(failing, {c: (v["status"], v["failures"]) for c, v in expected["checks"].items()
+                                           if v["status"] != "pass"})
+                self.assertEqual(sorted(tables), sorted(expected["tables"]))
+                for table, want in expected["tables"].items():
+                    got = tables[table]
+                    self.assertEqual(got["columns"], want["columns"], table)
+                    self.assertEqual(len(got["rows"]), len(want["rows"]), table)
+                    for i, (g, w) in enumerate(zip(got["rows"], want["rows"])):
+                        self.assertTrue(close(g, w), f"{table} row {i}:\n got {g}\nwant {w}")
+
+
+def write_golden(path, data):
+    """One row per line, so a model change shows as a readable diff."""
+    out = ["{", f' "owner_timezone": {json.dumps(data["owner_timezone"])},', f' "warnings": {data["warnings"]},',
+           ' "checks": {']
+    items = list(data["checks"].items())
+    out += [f'  {json.dumps(k)}: {json.dumps(v)}' + ("," if i < len(items) - 1 else "") for i, (k, v) in enumerate(items)]
+    out += [" },", ' "tables": {']
+    tables = list(data["tables"].items())
+    for i, (name, table) in enumerate(tables):
+        out.append(f'  {json.dumps(name)}: {{')
+        out.append(f'   "columns": {json.dumps(table["columns"])},')
+        rows = table["rows"]
+        if rows:
+            out.append('   "rows": [')
+            out += ['    ' + json.dumps(r) + ("," if j < len(rows) - 1 else "") for j, r in enumerate(rows)]
+            out.append('   ]')
+        else:
+            out.append('   "rows": []')
+        out.append('  }' + ("," if i < len(tables) - 1 else ""))
+    out += [" }", "}"]
+    path.write_text("\n".join(out) + "\n")

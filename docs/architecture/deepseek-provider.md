@@ -131,7 +131,7 @@ lines other code greps for (`ACCOUNT_DIR=.codex-deepseek`, `USES_MODEL_GATEWAY=1
 `provider_chat()`) are in its own `provider.sh`. It has no `PROMPT_PROFILE` line, so it gets the full profile.
 
 **Tracing.** Turn events say `provider: deepseek`, tool events too, and the gateway's `model_call` events carry
-the alias. The analytics count it as a gateway provider (`host/analytics/macros/gateway_providers.sql`).
+the alias. The analytics count it as a gateway provider (the `provider in ('local', 'deepseek')` lists in `host/analytics/models/`).
 
 **Fallback.** See [routing](routing.md) for chat fallback after a verified refusal.
 

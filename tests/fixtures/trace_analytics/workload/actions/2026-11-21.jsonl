@@ -1,0 +1,6 @@
+{"v": 1, "ts": "2026-11-21T09:20:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-browser", "action": "browser.full_browser", "outcome": "ok", "reason": null, "meta": {}}
+{"v": 1, "ts": "2026-11-21T09:20:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-laptop_browser", "action": "laptop_browser.call", "outcome": "ok", "reason": null, "meta": {}}
+{"v": 1, "ts": "2026-11-21T09:20:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-gpu", "action": "gpu.stop", "outcome": "noop", "reason": null, "meta": {}}
+{"v": 1, "ts": "2026-11-21T09:20:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-gateway", "action": "gateway.secret", "outcome": "ok", "reason": null, "meta": {}}
+{"v": 1, "ts": "2026-11-21T09:20:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-mail", "action": "mail.card_resume", "outcome": "failed", "reason": null, "meta": {}}
+{"v": 1, "ts": "2026-11-21T09:20:00.000-08:00", "trace_id": null, "type": "action", "writer": "root", "tool": "ra-turn", "action": "turn.verify_job", "outcome": "ok", "reason": null, "meta": {}}

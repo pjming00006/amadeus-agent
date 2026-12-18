@@ -1,0 +1,275 @@
+{
+ "owner_timezone": "America/Los_Angeles",
+ "warnings": 0,
+ "checks": {
+  "dim_execution_configs.execution_config_id.not_null": {"status": "pass", "failures": 0},
+  "dim_execution_configs.execution_config_id.unique": {"status": "pass", "failures": 0},
+  "fct_execution_attempts.attempt_id.not_null": {"status": "pass", "failures": 0},
+  "fct_execution_attempts.attempt_id.unique": {"status": "pass", "failures": 0},
+  "fct_traces.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "fct_traces.outcome.not_null": {"status": "pass", "failures": 0},
+  "fct_traces.trace_date.not_null": {"status": "pass", "failures": 0},
+  "fct_traces.trace_id.not_null": {"status": "pass", "failures": 0},
+  "fct_traces.trace_id.unique": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.cost_usd.not_null": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.metric_date.not_null": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.metric_date.unique": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.turns.not_null": {"status": "pass", "failures": 0},
+  "mart_memory_files.file.not_null": {"status": "pass", "failures": 0},
+  "mart_memory_files.file.unique": {"status": "pass", "failures": 0},
+  "mart_memory_files.reads.not_null": {"status": "pass", "failures": 0},
+  "mart_recall_daily.metric_date.not_null": {"status": "pass", "failures": 0},
+  "mart_recall_daily.metric_date.unique": {"status": "pass", "failures": 0},
+  "mart_recall_daily.searches.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.cache_read_measured_turns.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.measured_turns.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.provider.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.row(turn_date, entry, role, provider, model).unique": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.source.accepted_values": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.source.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.turn_date.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.turns.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.action.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.action_family.accepted_values": {"status": "pass", "failures": 0},
+  "stg_actions.counts_as_request.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_actions.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.writer.accepted_values": {"status": "pass", "failures": 0},
+  "stg_model_calls.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_model_calls.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_model_calls.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_tool_calls.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_tool_calls.kind.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.memory_op.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_tool_calls.reason.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.tool_name.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.cost_kind.accepted_values": {"status": "pass", "failures": 0},
+  "stg_turns.entry.accepted_values": {"status": "pass", "failures": 0},
+  "stg_turns.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_turns.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.provider.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.role.accepted_values": {"status": "pass", "failures": 0}
+ },
+ "tables": {
+  "marts.dim_execution_configs": {
+   "columns": [["execution_config_id", "VARCHAR"], ["destination_id", "VARCHAR"], ["provider", "VARCHAR"], ["account", "VARCHAR"], ["model_alias", "VARCHAR"], ["effective", "JSON"]],
+   "rows": []
+  },
+  "marts.fct_ci_tests": {
+   "columns": [["run_key", "VARCHAR"], ["repo", "VARCHAR"], ["source", "VARCHAR"], ["completed_at", "TIMESTAMP WITH TIME ZONE"], ["test_id", "VARCHAR"], ["duration_s", "DOUBLE"], ["failed", "BOOLEAN"], ["errored", "BOOLEAN"], ["flaky", "BOOLEAN"]],
+   "rows": []
+  },
+  "marts.fct_execution_attempts": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["task_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["execution_config_id", "VARCHAR"], ["destination_id", "VARCHAR"], ["provider", "VARCHAR"], ["account", "VARCHAR"], ["model_alias", "VARCHAR"], ["is_fallback", "BOOLEAN"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["wall_ms", "BIGINT"], ["duration_ms", "BIGINT"], ["cost_usd", "DOUBLE"], ["reported_input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["model_calls", "BIGINT"], ["model_latency_ms", "HUGEINT"], ["tool_calls", "BIGINT"], ["requested", "JSON"], ["effective", "JSON"], ["sources", "JSON"], ["settings_reasons", "JSON"]],
+   "rows": [
+    ["t_0000000000000007", "t_0000000000000010", null, "2026-11-21T17:20:00+00:00", null, null, "local", "main", null, false, "ok", null, null, null, null, null, null, null, null, 0, null, null, null, null],
+    ["t_0000000000000007", "t_0000000000000011", null, "2026-11-21T17:21:00+00:00", null, null, "local", "main", null, false, "ok", null, null, null, null, null, null, null, null, 0, null, null, null, null],
+    ["t_0000000000000009", "t_0000000000000012", null, "2026-11-21T17:20:00+00:00", null, null, "local", "main", null, false, "ok", null, null, null, null, null, null, null, null, 0, null, null, null, null]
+   ]
+  },
+  "marts.fct_trace_stages": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["stage", "VARCHAR"], ["name", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["session_id", "VARCHAR"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["duration_ms", "BIGINT"]],
+   "rows": [
+    ["t_0000000000000001", null, "2026-11-21T17:01:00+00:00", "model", "chat", "vllm", "local-test", null, "refused", null, null],
+    ["t_0000000000000001", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 60000],
+    ["t_0000000000000001", null, "2026-11-21T17:05:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 1],
+    ["t_0000000000000001", null, "2026-11-21T17:20:00+00:00", "turn", "telegram", "codex", null, "s-t_0000000000000001", "ok", null, null],
+    ["t_0000000000000001", null, "2026-11-21T17:20:00+00:00", "turn", "telegram", "deepseek", "local-test", "s-t_0000000000000001", "ok", null, null],
+    ["t_0000000000000002", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 60000],
+    ["t_0000000000000002", null, "2026-11-21T17:04:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 240000],
+    ["t_0000000000000002", null, "2026-11-21T17:20:00+00:00", "turn", "telegram", "deepseek", "local-test", "s-t_0000000000000002", "ok", null, null],
+    ["t_0000000000000003", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000003", null, "2026-11-21T17:20:00+00:00", "turn", "telegram", "deepseek", "local-test", "s-t_0000000000000003", "ok", null, null],
+    ["t_0000000000000004", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "error", null, 60000],
+    ["t_0000000000000004", null, "2026-11-21T17:03:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 60000],
+    ["t_0000000000000004", null, "2026-11-21T17:20:00+00:00", "turn", "telegram", "deepseek", "local-test", "s-t_0000000000000004", "ok", null, null],
+    ["t_0000000000000005", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 60000],
+    ["t_0000000000000005", null, "2026-11-21T17:03:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 120000],
+    ["t_0000000000000005", null, "2026-11-21T17:20:00+00:00", "turn", "telegram", "deepseek", "local-test", "s-t_0000000000000005", "ok", null, null],
+    ["t_0000000000000006", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000006", null, "2026-11-21T17:10:00+00:00", "provider", "dev", "local", null, "s-t_0000000000000006", "ok", null, 600000],
+    ["t_0000000000000006", null, "2026-11-21T17:10:00+00:00", "turn", "dev", "local", null, "s-t_0000000000000006", "ok", null, 600000],
+    ["t_0000000000000006", null, "2026-11-21T17:14:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000006", null, "2026-11-21T17:21:00+00:00", "provider", "review", "local", null, "s-t_0000000000000006", "ok", null, 600000],
+    ["t_0000000000000006", null, "2026-11-21T17:21:00+00:00", "turn", "review", "local", null, "s-t_0000000000000006", "ok", null, 600000],
+    ["t_0000000000000007", "t_0000000000000010", "2026-11-20T18:59:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000007", "t_0000000000000010", "2026-11-21T17:20:00+00:00", "turn", "dev", "local", null, "s-t_0000000000000007", "ok", null, null],
+    ["t_0000000000000007", "t_0000000000000011", "2026-11-21T17:03:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000007", "t_0000000000000011", "2026-11-21T17:21:00+00:00", "turn", "review", "local", null, "s-t_0000000000000007", "ok", null, null],
+    ["t_0000000000000007", null, "2026-11-21T17:01:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000008", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000008", null, "2026-11-21T17:20:00+00:00", "turn", "eval", "local", null, "s-t_0000000000000008", "ok", null, null],
+    ["t_0000000000000009", "t_0000000000000011", "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_0000000000000009", "t_0000000000000012", "2026-11-21T17:20:00+00:00", "turn", "scheduled", "local", null, "s-t_0000000000000009", "ok", null, null],
+    ["t_000000000000000a", null, "2026-11-21T17:20:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_000000000000000a", null, "2026-11-21T17:20:00+00:00", "provider", "dev", "local", null, "s-t_000000000000000a", "ok", null, 300000],
+    ["t_000000000000000a", null, "2026-11-21T17:20:00+00:00", "turn", "dev", "local", null, "s-t_000000000000000a", "ok", null, 300000],
+    ["t_000000000000000a", null, "2026-11-21T17:21:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_000000000000000a", null, "2026-11-21T17:22:00+00:00", "provider", "review", "local", null, "s-t_000000000000000a", "ok", null, 180000],
+    ["t_000000000000000a", null, "2026-11-21T17:22:00+00:00", "turn", "review", "local", null, "s-t_000000000000000a", "ok", null, 180000],
+    ["t_000000000000000b", null, "2026-11-21T17:02:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 60000],
+    ["t_000000000000000b", null, "2026-11-21T17:03:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_000000000000000b", null, "2026-11-21T17:20:00+00:00", "turn", "mail", "local", null, "s-t_000000000000000b", "ok", null, null],
+    ["t_000000000000000c", null, "2026-11-21T17:10:00+00:00", "provider", "dev", "local", "legacy-shared", "s-t_000000000000000c", "ok", null, 600000],
+    ["t_000000000000000c", null, "2026-11-21T17:10:00+00:00", "turn", "dev", "local", "legacy-shared", "s-t_000000000000000c", "ok", null, 600000],
+    ["t_000000000000000c", null, "2026-11-21T17:14:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, 60000],
+    ["t_000000000000000c", null, "2026-11-21T17:16:00+00:00", "model", "chat", "vllm", "local-test", null, "ok", null, null],
+    ["t_000000000000000c", null, "2026-11-21T17:21:00+00:00", "provider", "review", "local", "legacy-shared", "s-t_000000000000000c", "ok", null, 600000],
+    ["t_000000000000000c", null, "2026-11-21T17:21:00+00:00", "turn", "review", "local", "legacy-shared", "s-t_000000000000000c", "ok", null, 600000]
+   ]
+  },
+  "marts.fct_traces": {
+   "columns": [["trace_id", "VARCHAR"], ["trace_date", "DATE"], ["first_event_at", "TIMESTAMP WITH TIME ZONE"], ["last_event_at", "TIMESTAMP WITH TIME ZONE"], ["entry", "VARCHAR"], ["workload", "VARCHAR"], ["provider", "VARCHAR"], ["starting_provider", "VARCHAR"], ["starting_model", "VARCHAR"], ["providers", "VARCHAR"], ["models", "VARCHAR"], ["account", "VARCHAR"], ["task_id", "VARCHAR"], ["job_id", "VARCHAR"], ["job_status", "VARCHAR"], ["turn_count", "BIGINT"], ["total_cost_usd", "DOUBLE"], ["turns_without_cost", "BIGINT"], ["usage_sources", "VARCHAR"], ["processed_input_tokens", "HUGEINT"], ["input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["cache_read_tokens", "HUGEINT"], ["cache_creation_tokens", "HUGEINT"], ["usage_records_expected", "HUGEINT"], ["input_records_measured", "BIGINT"], ["output_records_measured", "BIGINT"], ["cache_read_records_measured", "BIGINT"], ["cache_write_records_measured", "BIGINT"], ["local_turns", "HUGEINT"], ["missing_gateway_trace", "BOOLEAN"], ["input_covered", "BOOLEAN"], ["output_covered", "BOOLEAN"], ["gateway_aliases", "VARCHAR"], ["gateway_backends", "VARCHAR"], ["model_calls", "BIGINT"], ["model_refusals", "HUGEINT"], ["model_errors", "HUGEINT"], ["timed_model_calls", "BIGINT"], ["model_duration_ms", "HUGEINT"], ["gateway_cost_usd", "DOUBLE"], ["priced_model_calls", "BIGINT"], ["timed_turns", "BIGINT"], ["duration_ms", "HUGEINT"], ["provider_duration_ms", "HUGEINT"], ["bridge_queue_ms", "HUGEINT"], ["slot_wait_ms", "HUGEINT"], ["job_queue_ms", "BIGINT"], ["job_execution_ms", "BIGINT"], ["tool_calls", "BIGINT"], ["tool_errors", "BIGINT"], ["tool_denied", "BIGINT"], ["timed_tool_calls", "BIGINT"], ["tool_duration_ms", "HUGEINT"], ["action_count", "BIGINT"], ["action_counts", "MAP(VARCHAR, UBIGINT)"], ["actions_refused", "BIGINT"], ["actions_failed", "BIGINT"], ["emails_sent", "BIGINT"], ["emails_pending_approval", "BIGINT"], ["mail_actions", "BIGINT"], ["drive_actions", "BIGINT"], ["files_sent", "BIGINT"], ["outcome", "VARCHAR"], ["run_completed", "BOOLEAN"], ["error_turns", "BIGINT"], ["hit_usage_limit", "BOOLEAN"], ["used_fallback", "BOOLEAN"], ["fallback_kind", "VARCHAR"]],
+   "rows": [
+    ["t_0000000000000001", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "telegram", "telegram", "deepseek", "deepseek", "local-test", "codex,deepseek", "local-test", "main", null, null, null, 2, null, 2, "codex_cli_unknown,gateway", 900, null, null, null, null, 3, 2, 0, 0, 0, 1, false, false, false, "local-test", "vllm", 3, 1, 0, 2, 60001, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, true, "automatic"],
+    ["t_0000000000000002", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "telegram", "telegram", "deepseek", "deepseek", "local-test", "deepseek", "local-test", "main", null, null, null, 1, null, 1, "gateway", 1000, null, null, null, null, 2, 2, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 2, 0, 0, 2, 300000, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_0000000000000003", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "telegram", "telegram", "deepseek", "deepseek", "local-test", "deepseek", "local-test", "main", null, null, null, 1, null, 1, "gateway", 300, null, null, null, null, 1, 1, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 1, 0, 0, 0, null, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_0000000000000004", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "telegram", "telegram", "deepseek", "deepseek", "local-test", "deepseek", "local-test", "main", null, null, null, 1, null, 1, "gateway", 600, null, null, null, null, 2, 2, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 2, 0, 1, 2, 120000, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_0000000000000005", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "telegram", "telegram", "deepseek", "deepseek", "local-test", "deepseek", "local-test", "main", null, null, null, 1, null, 1, "gateway", 1000, null, null, null, null, 2, 2, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 2, 0, 0, 2, 180000, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_0000000000000006", "2026-11-21", "2026-11-21T17:10:00+00:00", "2026-11-21T17:21:00+00:00", "dev_job", "dev_job", "local", "local", null, "local", null, "main", null, null, null, 2, null, 2, "gateway", 1000, null, null, null, null, 2, 2, 0, 0, 0, 2, false, true, false, "local-test", "vllm", 2, 0, 0, 0, null, null, 0, 2, 1200000, 1200000, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", null, 0, false, false, null],
+    ["t_0000000000000007", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:21:00+00:00", "dev_job", "dev_job", "local", "local", null, "local", null, "main", null, null, null, 2, null, 2, "gateway", 2199, null, null, null, null, 3, 3, 0, 0, 0, 2, false, true, false, "local-test", "vllm", 3, 0, 0, 0, null, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", null, 0, false, false, null],
+    ["t_0000000000000008", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "eval", "other", "local", "local", null, "local", null, "main", null, null, null, 1, null, 1, "gateway", 900, null, null, null, null, 1, 1, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 1, 0, 0, 0, null, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_0000000000000009", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "scheduled", "scheduled", "local", "local", null, "local", null, "main", null, null, null, 1, null, 1, "gateway", 900, null, null, null, null, 1, 1, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 1, 0, 0, 0, null, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_000000000000000a", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:22:00+00:00", "dev_job", "dev_job", "local", "local", null, "local", null, "main", null, null, null, 2, null, 2, "gateway", 1700, null, null, null, null, 2, 2, 0, 0, 0, 2, false, true, false, "local-test", "vllm", 2, 0, 0, 0, null, null, 0, 2, 480000, 480000, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", null, 0, false, false, null],
+    ["t_000000000000000b", "2026-11-21", "2026-11-21T17:20:00+00:00", "2026-11-21T17:20:00+00:00", "mail", "other", "local", "local", null, "local", null, "main", null, null, null, 1, null, 1, "gateway", 1700, null, null, null, null, 2, 2, 0, 0, 0, 1, false, true, false, "local-test", "vllm", 2, 0, 0, 1, 60000, null, 0, 0, null, null, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", true, 0, false, false, null],
+    ["t_000000000000000c", "2026-11-21", "2026-11-21T17:10:00+00:00", "2026-11-21T17:21:00+00:00", "dev_job", "dev_job", "local", "local", "legacy-shared", "local", "legacy-shared", "main", null, null, null, 2, null, 2, "gateway", 1600, null, null, null, null, 2, 2, 0, 0, 0, 2, false, true, false, "local-test", "vllm", 2, 0, 0, 1, 60000, null, 0, 2, 1200000, 1200000, null, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, 0, 0, "ok", null, 0, false, false, null]
+   ]
+  },
+  "marts.fct_usage": {
+   "columns": [["trace_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["job_id", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["usage_source", "VARCHAR"], ["usage_expected", "BOOLEAN"], ["processed_input_tokens", "BIGINT"], ["uncached_input_tokens", "BIGINT"], ["output_tokens", "BIGINT"], ["cache_read_tokens", "BIGINT"], ["cache_creation_tokens", "BIGINT"]],
+   "rows": [
+    ["t_0000000000000001", "2026-11-21T17:01:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", false, null, null, null, null, null],
+    ["t_0000000000000001", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 800, null, null, null, null],
+    ["t_0000000000000001", "2026-11-21T17:05:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 100, null, null, null, null],
+    ["t_0000000000000001", "2026-11-21T17:20:00+00:00", "2026-11-21", null, null, "codex", null, "codex_cli_unknown", true, null, null, null, null, null],
+    ["t_0000000000000002", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 800, null, null, null, null],
+    ["t_0000000000000002", "2026-11-21T17:04:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 200, null, null, null, null],
+    ["t_0000000000000003", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 300, null, null, null, null],
+    ["t_0000000000000004", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 0, null, null, null, null],
+    ["t_0000000000000004", "2026-11-21T17:03:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 600, null, null, null, null],
+    ["t_0000000000000005", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 100, null, null, null, null],
+    ["t_0000000000000005", "2026-11-21T17:03:00+00:00", "2026-11-21", null, null, "deepseek", "local-test", "gateway", true, 900, null, null, null, null],
+    ["t_0000000000000006", "2026-11-21T17:02:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 400, null, null, null, null],
+    ["t_0000000000000006", "2026-11-21T17:14:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 600, null, null, null, null],
+    ["t_0000000000000007", "2026-11-20T18:59:00+00:00", "2026-11-20", null, "unattributed_gateway", "local", "local-test", "gateway", true, 500, null, null, null, null],
+    ["t_0000000000000007", "2026-11-21T17:01:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 999, null, null, null, null],
+    ["t_0000000000000007", "2026-11-21T17:03:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 700, null, null, null, null],
+    ["t_0000000000000008", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "local", "local-test", "gateway", true, 900, null, null, null, null],
+    ["t_0000000000000009", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "local", "local-test", "gateway", true, 900, null, null, null, null],
+    ["t_000000000000000a", "2026-11-21T17:20:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 800, null, null, null, null],
+    ["t_000000000000000a", "2026-11-21T17:21:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 900, null, null, null, null],
+    ["t_000000000000000b", "2026-11-21T17:02:00+00:00", "2026-11-21", null, null, "local", "local-test", "gateway", true, 900, null, null, null, null],
+    ["t_000000000000000b", "2026-11-21T17:03:00+00:00", "2026-11-21", null, null, "local", "local-test", "gateway", true, 800, null, null, null, null],
+    ["t_000000000000000c", "2026-11-21T17:14:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 900, null, null, null, null],
+    ["t_000000000000000c", "2026-11-21T17:16:00+00:00", "2026-11-21", null, "unattributed_gateway", "local", "local-test", "gateway", true, 700, null, null, null, null],
+    [null, "2026-11-21T17:20:00+00:00", "2026-11-21", null, null, "claude", "claude-test", "claude_cli", true, 1000, 1000, 5, 0, 0]
+   ]
+  },
+  "marts.mart_ci_runs": {
+   "columns": [["trace_id", "VARCHAR"], ["recorded_at", "TIMESTAMP WITH TIME ZONE"], ["completed_at", "TIMESTAMP WITH TIME ZONE"], ["source", "VARCHAR"], ["repo", "VARCHAR"], ["pr", "BIGINT"], ["pr_numbers", "BIGINT[]"], ["head_sha", "VARCHAR"], ["base_sha", "VARCHAR"], ["branch", "VARCHAR"], ["dev_job", "BOOLEAN"], ["dev_job_id", "VARCHAR"], ["workflow", "VARCHAR"], ["job", "VARCHAR"], ["trigger_event", "VARCHAR"], ["run_id", "BIGINT"], ["attempt", "INTEGER"], ["job_id", "BIGINT"], ["job_status", "VARCHAR"], ["pr_status", "VARCHAR"], ["conclusion", "VARCHAR"], ["workflow_conclusion", "VARCHAR"], ["failed_step", "VARCHAR"], ["duration_ms", "BIGINT"], ["job_duration_ms", "BIGINT"], ["failed_step_duration_ms", "BIGINT"], ["summary_status", "VARCHAR"], ["ran", "INTEGER"], ["passed", "INTEGER"], ["failed_count", "INTEGER"], ["errors_count", "INTEGER"], ["skipped", "INTEGER"], ["test_duration_s", "DOUBLE"], ["slowest", "JSON"], ["run_key", "VARCHAR"], ["rerun_key", "VARCHAR"], ["rerun_order", "BIGINT"], ["failed", "BOOLEAN"], ["flaky", "BOOLEAN"]],
+   "rows": []
+  },
+  "marts.mart_ci_tests": {
+   "columns": [["repo", "VARCHAR"], ["source", "VARCHAR"], ["test_id", "VARCHAR"], ["days", "INTEGER"], ["observations", "BIGINT"], ["failures", "HUGEINT"], ["flaky_count", "HUGEINT"], ["timed_runs", "BIGINT"], ["p50_s", "DOUBLE"], ["max_s", "DOUBLE"]],
+   "rows": []
+  },
+  "marts.mart_daily_agent_metrics": {
+   "columns": [["metric_date", "DATE"], ["traces", "BIGINT"], ["telegram_traces", "BIGINT"], ["scheduled_traces", "BIGINT"], ["dev_job_traces", "BIGINT"], ["turns", "BIGINT"], ["telegram_turns", "BIGINT"], ["scheduled_turns", "BIGINT"], ["dev_job_turns", "BIGINT"], ["cost_usd", "DOUBLE"], ["turns_without_cost", "BIGINT"], ["processed_input_tokens", "HUGEINT"], ["input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["cache_read_tokens", "HUGEINT"], ["cache_creation_tokens", "HUGEINT"], ["usage_records_expected", "HUGEINT"], ["input_records_measured", "BIGINT"], ["output_records_measured", "BIGINT"], ["cache_read_records_measured", "BIGINT"], ["cache_write_records_measured", "BIGINT"], ["latency_p50_ms", "DOUBLE"], ["latency_p95_ms", "DOUBLE"], ["telegram_latency_p50_ms", "DOUBLE"], ["telegram_latency_p95_ms", "DOUBLE"], ["ok_turns", "BIGINT"], ["error_turns", "BIGINT"], ["limited_turns", "BIGINT"], ["aborted_turns", "BIGINT"], ["fallback_turns", "BIGINT"], ["error_rate", "DOUBLE"], ["usage_limit_rate", "DOUBLE"], ["fallback_rate", "DOUBLE"], ["tool_calls", "BIGINT"], ["tool_errors", "BIGINT"], ["tool_denied", "BIGINT"], ["tool_unfinished", "BIGINT"], ["tool_failure_rate", "DOUBLE"], ["actions", "BIGINT"], ["action_counts", "MAP(VARCHAR, UBIGINT)"], ["actions_refused", "BIGINT"], ["actions_failed", "BIGINT"], ["emails_sent", "BIGINT"], ["emails_sent_direct", "BIGINT"], ["emails_needing_approval", "BIGINT"], ["email_approval_share", "DOUBLE"], ["files_sent", "BIGINT"]],
+   "rows": [
+    ["2026-11-20", 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 500, null, null, null, null, 1, 1, 0, 0, 0, null, null, null, null, 0, 0, 0, 0, 0, null, null, null, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, null, 0],
+    ["2026-11-21", 12, 5, 1, 4, 18, 6, 2, 8, 0.0, 18, 14299, 1000, 5, 0, 0, 23, 22, 1, 1, 1, 600000.0, 600000.0, null, null, 18, 0, 0, 0, 1, 0.0, 0.0, 0.05555555555555555, 0, 0, 0, 0, null, 0, {}, 0, 0, 0, 0, 0, null, 0]
+   ]
+  },
+  "marts.mart_dev_job_usage": {
+   "columns": [["job_id", "VARCHAR"], ["phase", "VARCHAR"], ["first_trace_date", "DATE"], ["turns", "HUGEINT"], ["local_turns", "HUGEINT"], ["ok_turns", "HUGEINT"], ["timed_turns", "HUGEINT"], ["turn_wall_ms", "HUGEINT"], ["usage_records_expected", "HUGEINT"], ["input_records_measured", "HUGEINT"], ["output_records_measured", "HUGEINT"], ["cache_read_records_measured", "HUGEINT"], ["cache_write_records_measured", "HUGEINT"], ["gateway_calls", "HUGEINT"], ["processed_input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["cache_read_tokens", "HUGEINT"], ["cache_creation_tokens", "HUGEINT"]],
+   "rows": []
+  },
+  "marts.mart_memory_files": {
+   "columns": [["file", "VARCHAR"], ["reads", "HUGEINT"], ["writes", "HUGEINT"], ["sessions", "BIGINT"], ["first_date", "DATE"], ["last_date", "DATE"]],
+   "rows": []
+  },
+  "marts.mart_recall_daily": {
+   "columns": [["metric_date", "DATE"], ["searches", "HUGEINT"], ["days", "HUGEINT"], ["shows", "HUGEINT"], ["zero_hit_searches", "HUGEINT"], ["hits_d0_7", "HUGEINT"], ["hits_d8_30", "HUGEINT"], ["hits_d31_60", "HUGEINT"], ["hits_d61_90", "HUGEINT"], ["max_oldest_hit_days", "BIGINT"], ["result_chars", "HUGEINT"], ["failed", "HUGEINT"]],
+   "rows": []
+  },
+  "marts.mart_turn_start_context": {
+   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
+   "rows": [
+    ["2026-11-21", "dev_job", "dev", "local", "legacy-shared", 1, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "dev_job", "dev", "local", "local-test", 2, 2, 450.0, 490.0, 0, null, "gateway"],
+    ["2026-11-21", "dev_job", "dev", "local", null, 1, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "dev_job", "review", "local", "legacy-shared", 1, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "dev_job", "review", "local", "local-test", 2, 2, 650.0, 690.0, 0, null, "gateway"],
+    ["2026-11-21", "dev_job", "review", "local", null, 1, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "mail", null, "local", null, 1, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "scheduled", null, "claude", "claude-test", 1, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "scheduled", null, "local", null, 1, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "telegram", null, "codex", null, 1, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "telegram", null, "deepseek", "local-test", 5, 3, 200.0, 280.0, 2, 0.125, "gateway_partial"]
+   ]
+  },
+  "staging.stg_actions": {
+   "columns": [["trace_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["schema_version", "INTEGER"], ["writer", "VARCHAR"], ["tool", "VARCHAR"], ["action", "VARCHAR"], ["action_family", "VARCHAR"], ["is_scheduled_refusal", "BOOLEAN"], ["counts_as_request", "BOOLEAN"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["via", "VARCHAR"], ["recipients", "INTEGER"], ["external_recipients", "INTEGER"], ["meta", "JSON"]],
+   "rows": []
+  },
+  "staging.stg_model_calls": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["started_at", "TIMESTAMP WITH TIME ZONE"], ["schema_version", "INTEGER"], ["alias", "VARCHAR"], ["backend", "VARCHAR"], ["call_type", "VARCHAR"], ["stream", "BOOLEAN"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["status", "INTEGER"], ["input_tokens", "BIGINT"], ["output_tokens", "BIGINT"], ["cache_read_tokens", "BIGINT"], ["latency_ms", "BIGINT"], ["ttft_ms", "BIGINT"], ["cost_usd", "DOUBLE"]],
+   "rows": [
+    ["t_0000000000000001", null, "2026-11-21T17:01:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "refused", null, null, null, null, null, null, null, null],
+    ["t_0000000000000001", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 800, null, 800, 60000, null, null],
+    ["t_0000000000000001", null, "2026-11-21T17:05:00+00:00", "2026-11-21", "2026-11-21T17:00:00+00:00", 1, "local-test", "vllm", "chat", null, "ok", null, null, 100, null, 50, 1, null, null],
+    ["t_0000000000000002", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 800, null, null, 60000, null, null],
+    ["t_0000000000000002", null, "2026-11-21T17:04:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 200, null, null, 240000, null, null],
+    ["t_0000000000000003", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 300, null, 0, null, null, null],
+    ["t_0000000000000004", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "error", null, null, 0, null, null, 60000, null, null],
+    ["t_0000000000000004", null, "2026-11-21T17:03:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 600, null, null, 60000, null, null],
+    ["t_0000000000000005", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 100, null, null, 60000, null, null],
+    ["t_0000000000000005", null, "2026-11-21T17:03:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 900, null, null, 120000, null, null],
+    ["t_0000000000000006", null, "2026-11-21T17:02:00+00:00", "2026-11-21", "2026-11-21T17:01:00+00:00", 1, "local-test", "vllm", "chat", null, "ok", null, null, 400, null, null, null, null, null],
+    ["t_0000000000000006", null, "2026-11-21T17:14:00+00:00", "2026-11-21", "2026-11-21T17:13:00+00:00", 1, "local-test", "vllm", "chat", null, "ok", null, null, 600, null, null, null, null, null],
+    ["t_0000000000000007", "t_0000000000000010", "2026-11-20T18:59:00+00:00", "2026-11-20", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 500, null, null, null, null, null],
+    ["t_0000000000000007", "t_0000000000000011", "2026-11-21T17:03:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 700, null, null, null, null, null],
+    ["t_0000000000000007", null, "2026-11-21T17:01:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 999, null, null, null, null, null],
+    ["t_0000000000000008", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 900, null, null, null, null, null],
+    ["t_0000000000000009", "t_0000000000000011", "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 900, null, null, null, null, null],
+    ["t_000000000000000a", null, "2026-11-21T17:20:00+00:00", "2026-11-21", "2026-11-21T17:19:00+00:00", 1, "local-test", "vllm", "chat", null, "ok", null, null, 800, null, null, null, null, null],
+    ["t_000000000000000a", null, "2026-11-21T17:21:00+00:00", "2026-11-21", "2026-11-21T17:20:00+00:00", 1, "local-test", "vllm", "chat", null, "ok", null, null, 900, null, null, null, null, null],
+    ["t_000000000000000b", null, "2026-11-21T17:02:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 900, null, null, 60000, null, null],
+    ["t_000000000000000b", null, "2026-11-21T17:03:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 800, null, null, null, null, null],
+    ["t_000000000000000c", null, "2026-11-21T17:14:00+00:00", "2026-11-21", null, 1, "local-test", "vllm", "chat", null, "ok", null, null, 900, null, null, 60000, null, null],
+    ["t_000000000000000c", null, "2026-11-21T17:16:00+00:00", "2026-11-21", "2026-11-21T17:15:00+00:00", 1, "local-test", "vllm", "chat", null, "ok", null, null, 700, null, null, null, null, null]
+   ]
+  },
+  "staging.stg_tool_calls": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["schema_version", "INTEGER"], ["provider", "VARCHAR"], ["session_id", "VARCHAR"], ["tool_use_id", "VARCHAR"], ["tool_name", "VARCHAR"], ["kind", "VARCHAR"], ["duration_ms", "BIGINT"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["input_chars", "BIGINT"], ["response_chars", "BIGINT"], ["program", "VARCHAR"], ["mcp_server", "VARCHAR"], ["memory_files", "VARCHAR[]"], ["memory_op", "VARCHAR"]],
+   "rows": []
+  },
+  "staging.stg_turns": {
+   "columns": [["trace_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["schema_version", "INTEGER"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["round", "INTEGER"], ["task_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["execution_config_id", "VARCHAR"], ["destination_id", "VARCHAR"], ["execution", "JSON"], ["job_id", "VARCHAR"], ["provider", "VARCHAR"], ["account", "VARCHAR"], ["model", "VARCHAR"], ["session_id", "VARCHAR"], ["resumed", "BOOLEAN"], ["duration_ms", "BIGINT"], ["wall_ms", "BIGINT"], ["num_turns", "INTEGER"], ["cost_usd", "DOUBLE"], ["cost_kind", "VARCHAR"], ["cost_status", "VARCHAR"], ["reported_input_tokens", "BIGINT"], ["input_tokens", "BIGINT"], ["output_tokens", "BIGINT"], ["cache_read_tokens", "BIGINT"], ["cache_creation_tokens", "BIGINT"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["is_fallback", "BOOLEAN"], ["message_chars", "BIGINT"], ["attachments", "INTEGER"], ["queue_ms", "BIGINT"], ["slot_wait_ms", "BIGINT"], ["concurrency", "INTEGER"]],
+   "rows": [
+    ["t_0000000000000001", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "telegram", null, null, null, null, null, null, null, null, "codex", "main", null, "s-t_0000000000000001", null, null, null, 1, null, null, null, 1000, 1000, 5, 0, 0, "ok", null, true, 10, 0, null, null, null],
+    ["t_0000000000000001", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "telegram", null, null, null, null, null, null, null, null, "deepseek", "main", "local-test", "s-t_0000000000000001", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000002", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "telegram", null, null, null, null, null, null, null, null, "deepseek", "main", "local-test", "s-t_0000000000000002", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000003", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "telegram", null, null, null, null, null, null, null, null, "deepseek", "main", "local-test", "s-t_0000000000000003", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000004", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "telegram", null, null, null, null, null, null, null, null, "deepseek", "main", "local-test", "s-t_0000000000000004", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000005", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "telegram", null, null, null, null, null, null, null, null, "deepseek", "main", "local-test", "s-t_0000000000000005", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000006", "2026-11-21T17:10:00+00:00", "2026-11-21", 1, "dev_job", "dev", null, null, null, null, null, null, null, "local", "main", null, "s-t_0000000000000006", null, 600000, 600000, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000006", "2026-11-21T17:21:00+00:00", "2026-11-21", 1, "dev_job", "review", null, null, null, null, null, null, null, "local", "main", null, "s-t_0000000000000006", null, 600000, 600000, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000007", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "dev_job", "dev", null, null, "t_0000000000000010", null, null, null, null, "local", "main", null, "s-t_0000000000000007", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000007", "2026-11-21T17:21:00+00:00", "2026-11-21", 1, "dev_job", "review", null, null, "t_0000000000000011", null, null, null, null, "local", "main", null, "s-t_0000000000000007", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000008", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "eval", null, null, null, null, null, null, null, null, "local", "main", null, "s-t_0000000000000008", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_0000000000000009", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "scheduled", null, null, null, "t_0000000000000012", null, null, null, null, "local", "main", null, "s-t_0000000000000009", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_000000000000000a", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "dev_job", "dev", null, null, null, null, null, null, null, "local", "main", null, "s-t_000000000000000a", null, 300000, 300000, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_000000000000000a", "2026-11-21T17:22:00+00:00", "2026-11-21", 1, "dev_job", "review", null, null, null, null, null, null, null, "local", "main", null, "s-t_000000000000000a", null, 180000, 180000, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_000000000000000b", "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "mail", null, null, null, null, null, null, null, null, "local", "main", null, "s-t_000000000000000b", null, null, null, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_000000000000000c", "2026-11-21T17:10:00+00:00", "2026-11-21", 1, "dev_job", "dev", null, null, null, null, null, null, null, "local", "main", "legacy-shared", "s-t_000000000000000c", null, 600000, 600000, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    ["t_000000000000000c", "2026-11-21T17:21:00+00:00", "2026-11-21", 1, "dev_job", "review", null, null, null, null, null, null, null, "local", "main", "legacy-shared", "s-t_000000000000000c", null, 600000, 600000, 1, null, null, null, null, null, null, null, null, "ok", null, false, 10, 0, null, null, null],
+    [null, "2026-11-21T17:20:00+00:00", "2026-11-21", 1, "scheduled", null, null, null, null, null, null, null, null, "claude", "main", "claude-test", "s-x", null, null, null, 1, null, null, null, 1000, 1000, 5, 0, 0, "ok", null, false, 10, 0, null, null, null]
+   ]
+  }
+ }
+}

@@ -66,8 +66,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/mcp_host/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
   lib/mcp_host/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
   lib/mcp_host/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
-  lib/tracing/trace_analytics.py  `agentctl traces build|report|sql`: DuckDB + dbt over the trace files
-  analytics/            dbt project: stg_* → fct_traces → mart_daily_agent_metrics (pinned requirements.txt)
+  lib/tracing/trace_analytics.py  `agentctl traces build|report|sql`: DuckDB SQL over the trace files
+  analytics/            SQL models (stg_* → fct_traces → mart_daily_agent_metrics) and checks (pinned requirements.txt)
   mcp/                  MCP registry: servers/<name>/ (server.json + lock), runtimes.json (Node, bridge pins)
   skills/<name>/        agent skills (SKILL.md + scripts/), copied into every agent's skills dir (lib/skills.py)
   providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage, mcp.py for MCP
