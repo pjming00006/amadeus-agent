@@ -196,6 +196,14 @@ class TelegramBlockTest(unittest.TestCase):
             self.assertTrue(answer.process_truncated)
             self.assertEqual(calls[0]["text"], tf.process_block(newest, True).html + "\n\nDone")
 
+    def test_cut_before_the_last_character_of_a_bare_url_leaves_no_fragment(self):
+        newest = " " + "新" * (chat_reply.PROCESS_CAP - 2)
+        for ending in ("_", "~", r"\_"):
+            process = turn_channel.Process((f"before https://example.org/a{ending}{newest}",), "joined")
+            calls, answer = self.send("Done", process)
+            self.assertTrue(answer.process_truncated)
+            self.assertEqual(calls[0]["text"], tf.process_block(newest, True).html + "\n\nDone")
+
     def test_earlier_messages_fit_after_html_escaping_and_keep_the_newest(self):
         process = turn_channel.Process(("&" * 1450 + " [Latest](https://example.org)",), "joined")
         calls, answer = self.send("Done", process)

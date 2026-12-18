@@ -24,12 +24,15 @@ PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 BACKSLASH = re.compile(f"\\\\([{MD_SPECIAL}])")  # md_escape()'s escapes
 PUNCT_ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + "])")
 # Recognize whole links on the source line, before escaping or measuring prefixes.
-# Allow angle brackets, spaces in paths, escaped delimiters and one pair of nested parentheses.
-LINK = (r"\[(?P<label>(?:\\.|[^\\\[\]\n]|\[(?:\\.|[^\\\[\]\n])*\])+)\]"
-        r"\((?P<target><[^<>\n]+>|(?:\\.|[^\\()\n]|\((?:\\.|[^\\()\n])*\))+)\)")
-# End before code, another link, CJK/fullwidth punctuation or trailing *_~ (so **https://…** is still bold).
+# Prefer a final Markdown title over treating its separating space as part of an unquoted path.
+_TITLE = r"""(?:"(?:\\.|[^\\"\n])*"|'(?:\\.|[^\\'\n])*'|\((?:\\.|[^\\()\n])*\))"""
+LINK = (r"(?P<image>!)?\[(?P<label>(?:\\.|[^\\\[\]\n]|\[(?:\\.|[^\\\[\]\n])*\])*)\]"
+        r"\((?P<target>[ \t]*<(?:\\.|[^\\<>\n])+>|(?:\\.|[^\\()\n]|\((?:\\.|[^\\()\n])*\))+?)"
+        rf"(?:(?<![ \t])[ \t]+{_TITLE}[ \t]*)?\)")
+# Protect the full URL for splitting, including escapes and possible closing emphasis markers.
 _NOT_URL = "\\s<>\"`\\[\\x00\u3000-\u303f\uff00-\uffef"
-URL = re.compile(f"(?:https?|mailto|tg):[^{_NOT_URL}]*[^{_NOT_URL}*_~]")
+URL = re.compile(rf"(?i:https?|mailto|tg):(?:{PUNCT_ESCAPE.pattern}|[^{_NOT_URL}\\])+")
+URL_CLOSER = re.compile(r"(?<!\\)(?:\*\*?|__?|~~)\Z")
 # As before, a matched code span takes precedence over an escape on its opening backtick.
 INLINE = re.compile(r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)|"
                     rf"(?!\\`.+`){PUNCT_ESCAPE.pattern}|{LINK}|(?P<url>{URL.pattern})")
@@ -125,18 +128,23 @@ def link_target(target):
     return None
 
 
+def link_label(match, url):
+    label = inline(match["label"], plain=True)  # Telegram won't take nested tags in an anchor.
+    if label.strip():
+        return label
+    return url or ("Local image" if match["image"] else "Local file")
+
+
 def fallback(text):
     """Keep source Markdown, including code examples, but never retry a local link destination."""
     def replace(m):
         if m["url"]:
             return PUNCT_ESCAPE.sub(r"\1", m["url"])
-        if m["target"]:
-            url = link_target(m["target"])
-            if url == "":
-                return inline(m["label"], plain=True)
-            if url:
-                label = inline(m["label"], plain=True) if PUNCT_ESCAPE.search(m["label"]) else m["label"]
-                return f"[{label}]({url})"
+        if m["target"] and (url := link_target(m["target"])) is not None:
+            if not url or not m["label"].strip():
+                return link_label(m, url)
+            label = link_label(m, url) if PUNCT_ESCAPE.search(m["label"]) else m["label"]
+            return f"[{label}]({url})"
         return m[0]
 
     return INLINE.sub(replace, text)
@@ -147,19 +155,24 @@ def inline(text, plain=False):
     stash = []
 
     def protect(m):
+        suffix = ""
         if m["code"]:
             body = m["code"].strip() or m["code"]
             out = body if plain else f"<code>{esc(body)}</code>"
         elif m["target"] and (url := link_target(m["target"])) is not None:
-            label = inline(m["label"], plain=True)  # no nested tags in the anchor
+            label = link_label(m, url)
             out = label if plain else esc(label)
             if url and not plain:
                 out = f'<a href="{html.escape(url, quote=True)}">{out}</a>'
         else:
-            body = PUNCT_ESCAPE.sub(r"\1", m[0])
+            body = m[0]
+            if m["url"] and (closer := URL_CLOSER.search(body)):
+                # Expose only a possible closer to EMPHASIS. Without an opener it stays literal.
+                body, suffix = body[:closer.start()], closer[0]
+            body = PUNCT_ESCAPE.sub(r"\1", body)
             out = body if plain else esc(body)
         stash.append(out)
-        return f"\x00{len(stash) - 1}\x00"
+        return f"\x00{len(stash) - 1}\x00" + suffix
 
     text = INLINE.sub(protect, text.replace("\x00", ""))
     if not plain:
