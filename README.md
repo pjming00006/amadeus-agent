@@ -82,7 +82,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
     - [Bookkeeping example](docs/setup/ra-app.md#bookkeeping-example)
   - [Activity log](docs/setup/activity-log.md#activity-log)
   - [Reading traces](docs/setup/traces.md#reading-traces)
-    - [Metrics with DuckDB + dbt](docs/setup/traces.md#metrics-with-duckdb--dbt)
+    - [Metrics with DuckDB](docs/setup/traces.md#metrics-with-duckdb)
   - [Security notes](docs/setup/security.md#security-notes)
 
 Quick start: the two sections below, then [Day to day](docs/setup/day-to-day.md#day-to-day).

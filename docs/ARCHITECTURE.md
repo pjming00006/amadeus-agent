@@ -31,7 +31,7 @@ unrelated changes don't edit the same file.
   - [Repo trust tiers](architecture/trust-tiers.md#repo-trust-tiers)
   - [Third-party repos (ra-sandbox)](architecture/trust-tiers.md#third-party-repos-ra-sandbox)
   - [Tracing](architecture/tracing.md#tracing)
-    - [Analytics (DuckDB + dbt)](architecture/tracing.md#analytics-duckdb--dbt)
+    - [Analytics (DuckDB)](architecture/tracing.md#analytics-duckdb)
   - [GPU model box (on-demand, off by default)](architecture/gpu-model.md#gpu-model-box-on-demand-off-by-default)
     - [GPU model server (on-demand, self-hosted LLM)](architecture/gpu-model-server.md#gpu-model-server-on-demand-self-hosted-llm)
   - [Model gateway (LiteLLM on the host)](architecture/model-gateway.md#model-gateway-litellm-on-the-host)

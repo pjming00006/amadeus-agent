@@ -59,7 +59,7 @@ with its offset, to the millisecond. All of them are on the persistent EBS volum
 | `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github, ra-turn, ra-homeline, ra-gpu (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/models/` | root:ra-gateway 2775, files 0664 | the model gateway (LiteLLM hooks, its egress proxy) | `model_call` events, one per request (refusals too), and egress refusals; metadata only ([model-gateway.md](model-gateway.md#logging-tracing)) |
-| `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
+| `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
 (`tracing.py prune`, all four directories), and start markers in `tools/.pending/` older than a day. Before
@@ -372,10 +372,12 @@ decision and use, and laptop open, read
 and close only with the corresponding owner switch and authorization. Compare the browser actions in
 `/srv/agent/traces/actions/` with the originating turns, request IDs and laptop session ID.
 
-#### Analytics (DuckDB + dbt)
+#### Analytics (DuckDB)
 
 A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
-(as the agent user, `host/lib/tracing/trace_analytics.py`) runs the dbt project in `host/analytics/`.
+(as the agent user, `host/lib/tracing/trace_analytics.py`) runs the SQL in `host/analytics/`: each
+`models/NN_<name>.sql` in file name order (one `create or replace table` each), then its
+`checks/NN_<name>.sql`, in one child process on the venv's python.
 
 ```mermaid
 flowchart LR
@@ -403,24 +405,25 @@ flowchart LR
 ```
 
 - **Staging** (`staging.*`): `read_json(…, union_by_name = true)` with an explicit column list per directory
-  (`macros/read_traces.sql`), so a key no event has yet is NULL and a new one is ignored; malformed lines
-  are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
-  `event_date` is the date from `ts` in the configured `owner_timezone` dbt variable. `stg_turns`
+  (written out in each staging model), so a key no event has yet is NULL and a new one is ignored; malformed
+  lines are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
+  `event_date` is the date from `ts` in the configured owner time zone (the `owner_timezone` variable the
+  build sets). `stg_turns`
   keeps the reported input
   alongside the CLI's input after removing known cache reads. `stg_model_calls` keeps one row per
   gateway call from `models/`, including refusals and calls whose trace ID is missing or unmatched.
   Gateway egress actions remain in the raw files. `stg_actions` is `actions/` plus the
   agent's action events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
-  contributes only actions whose family is on an explicit list of agent families (`agent_action_families()`
-  in `macros/action_families.sql`), which includes `group_card`. A test checks the list against the code's
-  `write_action` calls. Root action counts come only from the root-owned `actions/` directory.
+  contributes only actions whose family is on an explicit list of agent families (the list marked
+  `agent action families` in `models/02_stg_actions.sql`), which includes `group_card`. A test checks the
+  list against the code's `write_action` calls. Root action counts come only from the root-owned `actions/` directory.
   `counts_as_request` is true for root actions, the agent's own side effects (`tg`, `tasks`) and
   terminal job timing events and `bridge.scheduled` refusals. Staging drops rows without a parsable `ts`
   or their key fields (provider/outcome, action/outcome). `stg_actions.meta` is NULL when the JSON is over
   64 KiB (a `ci.run` with its test lists, ~0.5 MB): any JSON function on such a column parses a whole
   2048-row vector of those documents at once.
 - **CI marts** (`mart_ci_runs`, `fct_ci_tests`, `mart_ci_tests`): read `ci.run` straight from `turns/`
-  with its meta typed in the JSON reader (`macros/ci_runs.sql`), which parses a bounded buffer at a time.
+  with its meta typed in the JSON reader, which parses a bounded buffer at a time.
   `mart_ci_runs` keeps one row per run without the per-test lists. `fct_ci_tests` unnests those lists from
   the files, one row per run and case. See the [CI results guide](../setup/ci-results.md#query-results).
 - **`marts.fct_traces`** has one row per trace ID with a turn, a tool call or a `counts_as_request` action.
@@ -445,34 +448,38 @@ flowchart LR
   of emails needing approval (drafts proposed for a tap / those + direct sends; an approved draft's own
   `email.send` isn't counted twice). Rates are NULL on a day with nothing to divide by; the report re-divides
   the sums for its window and takes percentiles from the underlying turns and runs.
-- **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and each daily mart's `metric_date`, not_null on
-  the keys and outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report
-  shows "Data checks: N warnings"): a newer event schema must not stop the marts from building.
+- **Checks** (`checks/NN_<name>.sql`, run after their model; one row per check with its failure count):
+  not_null/unique on `fct_traces.trace_id` and each daily mart's `metric_date`, not_null on the keys and
+  outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report shows
+  "Data checks: N warnings"): a newer event schema must not stop the marts from building. Any other failing
+  check, or a model that fails, fails the build.
 - **Install**: `agentctl install` (every deploy) runs `trace_analytics.py install` as the agent: a venv at
   `~/.local/share/remote-agent/analytics/venv` built with `pip --require-hashes --no-deps --only-binary=:all:`
-  from `host/analytics/requirements.txt` (dbt-duckdb 1.11.1, dbt-core 1.11.17, duckdb 2.0.1; dbt-core 1.12
-  needs a parser wheel with no linux arm64 build). The file's sha256 is stamped in the venv, so it is only
-  rebuilt when the lock changes (~20 s) or when `venv/bin/python` now runs another Python minor version
+  from `host/analytics/requirements.txt` (duckdb 2.0.1, nothing else). The file's sha256 is stamped in the venv,
+  so it is only rebuilt when the lock changes (~20 s) or when `venv/bin/python` now runs another Python minor version
   than it was built for (the venv is on the data volume, the system python on the rebuilt root volume; the
   stamp records both); a failure is a warning, never a failed deploy. Re-lock with
   `.venv/bin/pip-compile --generate-hashes --strip-extras --no-header --allow-unsafe --output-file
   host/analytics/requirements.txt host/analytics/requirements.in`.
-- **Small box**: one dbt thread, DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
-  `warehouse.duckdb.tmp`, `nice 10`; no extension downloads (json/icu/parquet are built in), no dbt
-  telemetry or version check. The spill directory is a `config_options` entry, set once when the database
-  opens. dbt-duckdb re-runs every `settings` entry on each new connection, and DuckDB refuses to change
-  `temp_directory` once a query has spilled, so every later model failed.
-- **Measured** (2026-12-12, all 58 nodes): 15 days of real traces (36 MB of JSONL, 37 `ci.run`): ~8-9 s,
-  ~250 MB peak RSS for dbt and DuckDB together. With 20 times as many `ci.run` events (740, about 80 days at
+- **Small box**: DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
+  `warehouse.duckdb.tmp`, `nice 10`; no extension downloads (json/icu/parquet are built in). The build opens
+  one connection and sets the spill directory when the database opens: DuckDB refuses to change
+  `temp_directory` once a query has spilled.
+- **Measured** (2026-12-12, every model and check): 15 days of real traces (36 MB of JSONL, 37 `ci.run`): ~8-9 s,
+  ~250 MB peak RSS. With 20 times as many `ci.run` events (740, about 80 days at
   the current rate): ~23 s, ~530 MB peak RSS. Most of that comes from `fct_ci_tests` (1.26M rows), which
   spills to disk.
-- **Disk**: the venv ~190 MB in the agent's home; `/srv/agent/traces/warehouse/` (agent 0755, made by
-  `agentctl install`, not pruned) holds `warehouse.duckdb` (a few MB for 90 days), dbt's `target/` (~2 MB)
-  and `logs/` (capped at 1 MB per file). The dbt project in `/opt/remote-agent/analytics` is never written to.
+- **Disk**: the venv ~80 MB in the agent's home; `/srv/agent/traces/warehouse/` (agent 0755, made by
+  `agentctl install`, not pruned) holds `warehouse.duckdb` (a few MB for 90 days). The SQL in
+  `/opt/remote-agent/analytics` is never written to.
 - **Concurrency**: builds take an exclusive `flock` on `warehouse/.lock`, `report`/`sql` a shared one; `sql`
   opens the database read-only.
-- **Sandboxes**: everything `agentctl traces` writes is under `warehouse/` (lock, database, spill, dbt
-  target/logs; nothing in `$HOME`). Codex's workspace-write sandbox gets it with `--add-dir`
+- **History**: until 2026-12-18 a dbt-duckdb project (dbt-core 1.11) built these tables; 1.11's support ended
+  then and 1.12 needs a parser published only as source, which the hash-locked install can't take, so the models
+  became plain SQL with the same tables and columns. The "Measured" timings are from that build, and
+  `tests/fixtures/trace_analytics` holds rows captured from it (on main at 33b1bdd) that the new build must match.
+- **Sandboxes**: everything `agentctl traces` writes is under `warehouse/` (lock, database, spill; nothing
+  in `$HOME`). Codex's workspace-write sandbox gets it with `--add-dir`
   (`lib/common.sh warehouse_dir`), so a Codex chat or scheduled task can run the report.
 
 Nothing is scheduled by default; README, "Reading traces", shows how to have a weekly report sent.

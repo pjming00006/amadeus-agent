@@ -1,0 +1,187 @@
+{
+ "owner_timezone": "America/Los_Angeles",
+ "warnings": 1,
+ "checks": {
+  "dim_execution_configs.execution_config_id.not_null": {"status": "pass", "failures": 0},
+  "dim_execution_configs.execution_config_id.unique": {"status": "pass", "failures": 0},
+  "fct_execution_attempts.attempt_id.not_null": {"status": "pass", "failures": 0},
+  "fct_execution_attempts.attempt_id.unique": {"status": "pass", "failures": 0},
+  "fct_traces.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "fct_traces.outcome.not_null": {"status": "pass", "failures": 0},
+  "fct_traces.trace_date.not_null": {"status": "pass", "failures": 0},
+  "fct_traces.trace_id.not_null": {"status": "pass", "failures": 0},
+  "fct_traces.trace_id.unique": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.cost_usd.not_null": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.metric_date.not_null": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.metric_date.unique": {"status": "pass", "failures": 0},
+  "mart_daily_agent_metrics.turns.not_null": {"status": "pass", "failures": 0},
+  "mart_memory_files.file.not_null": {"status": "pass", "failures": 0},
+  "mart_memory_files.file.unique": {"status": "pass", "failures": 0},
+  "mart_memory_files.reads.not_null": {"status": "pass", "failures": 0},
+  "mart_recall_daily.metric_date.not_null": {"status": "pass", "failures": 0},
+  "mart_recall_daily.metric_date.unique": {"status": "pass", "failures": 0},
+  "mart_recall_daily.searches.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.cache_read_measured_turns.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.measured_turns.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.provider.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.row(turn_date, entry, role, provider, model).unique": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.source.accepted_values": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.source.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.turn_date.not_null": {"status": "pass", "failures": 0},
+  "mart_turn_start_context.turns.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.action.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.action_family.accepted_values": {"status": "warn", "failures": 1},
+  "stg_actions.counts_as_request.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_actions.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_actions.writer.accepted_values": {"status": "pass", "failures": 0},
+  "stg_model_calls.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_model_calls.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_model_calls.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_tool_calls.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_tool_calls.kind.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.memory_op.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_tool_calls.reason.accepted_values": {"status": "pass", "failures": 0},
+  "stg_tool_calls.tool_name.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.cost_kind.accepted_values": {"status": "pass", "failures": 0},
+  "stg_turns.entry.accepted_values": {"status": "pass", "failures": 0},
+  "stg_turns.event_date.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.outcome.accepted_values": {"status": "pass", "failures": 0},
+  "stg_turns.outcome.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.provider.not_null": {"status": "pass", "failures": 0},
+  "stg_turns.role.accepted_values": {"status": "pass", "failures": 0}
+ },
+ "tables": {
+  "marts.dim_execution_configs": {
+   "columns": [["execution_config_id", "VARCHAR"], ["destination_id", "VARCHAR"], ["provider", "VARCHAR"], ["account", "VARCHAR"], ["model_alias", "VARCHAR"], ["effective", "JSON"]],
+   "rows": []
+  },
+  "marts.fct_ci_tests": {
+   "columns": [["run_key", "VARCHAR"], ["repo", "VARCHAR"], ["source", "VARCHAR"], ["completed_at", "TIMESTAMP WITH TIME ZONE"], ["test_id", "VARCHAR"], ["duration_s", "DOUBLE"], ["failed", "BOOLEAN"], ["errored", "BOOLEAN"], ["flaky", "BOOLEAN"]],
+   "rows": [
+    ["github/owner/repo/50/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.setUpClass", null, false, true, null],
+    ["github/owner/repo/50/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_both", 3.0, true, false, true],
+    ["github/owner/repo/50/2", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_both", 3.0, false, false, false],
+    ["github/owner/repo/51/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_both", 3.0, true, false, false],
+    ["github/owner/repo/52/1", "owner/repo", "github", "2026-10-01T12:00:00+00:00", "test_m.T.test_both", 3.0, true, false, false],
+    ["github/owner/repo/53/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_both", 3.0, true, false, false],
+    ["github/owner/repo/60/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_skip", 5.0, true, false, false],
+    ["github/owner/repo/60/2", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_skip", 5.0, false, false, false],
+    ["github/owner/repo/61/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_expected", 5.0, true, false, false],
+    ["github/owner/repo/61/2", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_expected", 5.0, false, false, false],
+    ["github/owner/repo/62/1", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_legacy", 5.0, true, false, null],
+    ["github/owner/repo/62/2", "owner/repo", "github", "2099-01-02T12:00:00+00:00", "test_m.T.test_legacy", 5.0, false, false, false],
+    ["host/owner/repo/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/t_0000000000000005", "owner/repo", "host", "2099-01-02T12:00:00+00:00", "test_m.T.test_both", 3.0, true, false, false],
+    ["host/owner/repo/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cccccccccccccccccccccccccccccccccccccccc/t_0000000000000006", "owner/repo", "host", "2099-01-02T12:00:01+00:00", "test_m.T.test_both", 3.0, false, false, false]
+   ]
+  },
+  "marts.fct_execution_attempts": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["task_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["execution_config_id", "VARCHAR"], ["destination_id", "VARCHAR"], ["provider", "VARCHAR"], ["account", "VARCHAR"], ["model_alias", "VARCHAR"], ["is_fallback", "BOOLEAN"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["wall_ms", "BIGINT"], ["duration_ms", "BIGINT"], ["cost_usd", "DOUBLE"], ["reported_input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["model_calls", "BIGINT"], ["model_latency_ms", "HUGEINT"], ["tool_calls", "BIGINT"], ["requested", "JSON"], ["effective", "JSON"], ["sources", "JSON"], ["settings_reasons", "JSON"]],
+   "rows": []
+  },
+  "marts.fct_trace_stages": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["stage", "VARCHAR"], ["name", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["session_id", "VARCHAR"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["duration_ms", "BIGINT"]],
+   "rows": []
+  },
+  "marts.fct_traces": {
+   "columns": [["trace_id", "VARCHAR"], ["trace_date", "DATE"], ["first_event_at", "TIMESTAMP WITH TIME ZONE"], ["last_event_at", "TIMESTAMP WITH TIME ZONE"], ["entry", "VARCHAR"], ["workload", "VARCHAR"], ["provider", "VARCHAR"], ["starting_provider", "VARCHAR"], ["starting_model", "VARCHAR"], ["providers", "VARCHAR"], ["models", "VARCHAR"], ["account", "VARCHAR"], ["task_id", "VARCHAR"], ["job_id", "VARCHAR"], ["job_status", "VARCHAR"], ["turn_count", "BIGINT"], ["total_cost_usd", "DOUBLE"], ["turns_without_cost", "BIGINT"], ["usage_sources", "VARCHAR"], ["processed_input_tokens", "HUGEINT"], ["input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["cache_read_tokens", "HUGEINT"], ["cache_creation_tokens", "HUGEINT"], ["usage_records_expected", "HUGEINT"], ["input_records_measured", "BIGINT"], ["output_records_measured", "BIGINT"], ["cache_read_records_measured", "BIGINT"], ["cache_write_records_measured", "BIGINT"], ["local_turns", "HUGEINT"], ["missing_gateway_trace", "BOOLEAN"], ["input_covered", "BOOLEAN"], ["output_covered", "BOOLEAN"], ["gateway_aliases", "VARCHAR"], ["gateway_backends", "VARCHAR"], ["model_calls", "BIGINT"], ["model_refusals", "HUGEINT"], ["model_errors", "HUGEINT"], ["timed_model_calls", "BIGINT"], ["model_duration_ms", "HUGEINT"], ["gateway_cost_usd", "DOUBLE"], ["priced_model_calls", "BIGINT"], ["timed_turns", "BIGINT"], ["duration_ms", "HUGEINT"], ["provider_duration_ms", "HUGEINT"], ["bridge_queue_ms", "HUGEINT"], ["slot_wait_ms", "HUGEINT"], ["job_queue_ms", "BIGINT"], ["job_execution_ms", "BIGINT"], ["tool_calls", "BIGINT"], ["tool_errors", "BIGINT"], ["tool_denied", "BIGINT"], ["timed_tool_calls", "BIGINT"], ["tool_duration_ms", "HUGEINT"], ["action_count", "BIGINT"], ["action_counts", "MAP(VARCHAR, UBIGINT)"], ["actions_refused", "BIGINT"], ["actions_failed", "BIGINT"], ["emails_sent", "BIGINT"], ["emails_pending_approval", "BIGINT"], ["mail_actions", "BIGINT"], ["drive_actions", "BIGINT"], ["files_sent", "BIGINT"], ["outcome", "VARCHAR"], ["run_completed", "BOOLEAN"], ["error_turns", "BIGINT"], ["hit_usage_limit", "BOOLEAN"], ["used_fallback", "BOOLEAN"], ["fallback_kind", "VARCHAR"]],
+   "rows": []
+  },
+  "marts.fct_usage": {
+   "columns": [["trace_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["job_id", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["usage_source", "VARCHAR"], ["usage_expected", "BOOLEAN"], ["processed_input_tokens", "BIGINT"], ["uncached_input_tokens", "BIGINT"], ["output_tokens", "BIGINT"], ["cache_read_tokens", "BIGINT"], ["cache_creation_tokens", "BIGINT"]],
+   "rows": []
+  },
+  "marts.mart_ci_runs": {
+   "columns": [["trace_id", "VARCHAR"], ["recorded_at", "TIMESTAMP WITH TIME ZONE"], ["completed_at", "TIMESTAMP WITH TIME ZONE"], ["source", "VARCHAR"], ["repo", "VARCHAR"], ["pr", "BIGINT"], ["pr_numbers", "BIGINT[]"], ["head_sha", "VARCHAR"], ["base_sha", "VARCHAR"], ["branch", "VARCHAR"], ["dev_job", "BOOLEAN"], ["dev_job_id", "VARCHAR"], ["workflow", "VARCHAR"], ["job", "VARCHAR"], ["trigger_event", "VARCHAR"], ["run_id", "BIGINT"], ["attempt", "INTEGER"], ["job_id", "BIGINT"], ["job_status", "VARCHAR"], ["pr_status", "VARCHAR"], ["conclusion", "VARCHAR"], ["workflow_conclusion", "VARCHAR"], ["failed_step", "VARCHAR"], ["duration_ms", "BIGINT"], ["job_duration_ms", "BIGINT"], ["failed_step_duration_ms", "BIGINT"], ["summary_status", "VARCHAR"], ["ran", "INTEGER"], ["passed", "INTEGER"], ["failed_count", "INTEGER"], ["errors_count", "INTEGER"], ["skipped", "INTEGER"], ["test_duration_s", "DOUBLE"], ["slowest", "JSON"], ["run_key", "VARCHAR"], ["rerun_key", "VARCHAR"], ["rerun_order", "BIGINT"], ["failed", "BOOLEAN"], ["flaky", "BOOLEAN"]],
+   "rows": [
+    ["t_0000000000000001", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 50, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 1, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "github/owner/repo/50/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/50", 1, true, true],
+    ["t_0000000000000003", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 50, 2, null, null, null, "success", null, null, null, null, null, "ok", 1, 1, 0, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "github/owner/repo/50/2", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/50", 2, false, false],
+    ["t_0000000000000004", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 51, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "github/owner/repo/51/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/51", 1, true, false],
+    ["t_0000000000000005", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "host", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", null, null, null, "validate", "validate", null, null, null, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "host/owner/repo/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/t_0000000000000005", "host/owner/repo/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 4071038400000, true, false],
+    ["t_0000000000000006", "2099-01-02T12:00:01+00:00", "2099-01-02T12:00:01+00:00", "host", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccccccccccccccccccccccc", null, null, null, "validate", "validate", null, null, null, null, null, null, "success", null, null, null, null, null, "ok", 1, 1, 0, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "host/owner/repo/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cccccccccccccccccccccccccccccccccccccccc/t_0000000000000006", "host/owner/repo/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cccccccccccccccccccccccccccccccccccccccc", 4071038401000, false, false],
+    ["t_0000000000000007", "2026-10-01T12:00:00+00:00", "2026-10-01T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 52, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "github/owner/repo/52/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/52", 1, true, false],
+    ["t_0000000000000008", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 53, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_both\",\"s\":3.0}]", "github/owner/repo/53/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/53", 1, true, false],
+    ["t_0000000000000009", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 60, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_skip\",\"s\":5.0}]", "github/owner/repo/60/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/60", 1, true, true],
+    ["t_000000000000000a", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 60, 2, null, null, null, "success", null, null, null, null, null, "ok", 1, 0, 0, 0, 1, 3.25, "[{\"id\":\"test_m.T.test_skip\",\"s\":5.0}]", "github/owner/repo/60/2", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/60", 2, false, false],
+    ["t_000000000000000b", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 61, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_expected\",\"s\":5.0}]", "github/owner/repo/61/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/61", 1, true, true],
+    ["t_000000000000000c", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 61, 2, null, null, null, "success", null, null, null, null, null, "ok", 1, 0, 0, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_expected\",\"s\":5.0}]", "github/owner/repo/61/2", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/61", 2, false, false],
+    ["t_000000000000000d", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 62, 1, null, null, null, "failure", null, null, null, null, null, "ok", 1, 0, 1, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_legacy\",\"s\":5.0}]", "github/owner/repo/62/1", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/62", 1, true, true],
+    ["t_000000000000000e", "2099-01-02T12:00:00+00:00", "2099-01-02T12:00:00+00:00", "github", "owner/repo", 12, [12], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, null, null, null, "validate", "validate", null, 62, 2, null, null, null, "success", null, null, null, null, null, "ok", 1, 1, 0, 0, 0, 3.25, "[{\"id\":\"test_m.T.test_legacy\",\"s\":5.0}]", "github/owner/repo/62/2", "github/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/62", 2, false, false]
+   ]
+  },
+  "marts.mart_ci_tests": {
+   "columns": [["repo", "VARCHAR"], ["source", "VARCHAR"], ["test_id", "VARCHAR"], ["days", "INTEGER"], ["observations", "BIGINT"], ["failures", "HUGEINT"], ["flaky_count", "HUGEINT"], ["timed_runs", "BIGINT"], ["p50_s", "DOUBLE"], ["max_s", "DOUBLE"]],
+   "rows": [
+    ["owner/repo", "github", "test_m.T.setUpClass", 30, 1, 1, null, 0, null, null],
+    ["owner/repo", "github", "test_m.T.setUpClass", 7, 1, 1, null, 0, null, null],
+    ["owner/repo", "github", "test_m.T.test_both", 30, 4, 3, 1, 4, 3.0, 3.0],
+    ["owner/repo", "github", "test_m.T.test_both", 7, 4, 3, 1, 4, 3.0, 3.0],
+    ["owner/repo", "github", "test_m.T.test_expected", 30, 2, 1, 0, 2, 5.0, 5.0],
+    ["owner/repo", "github", "test_m.T.test_expected", 7, 2, 1, 0, 2, 5.0, 5.0],
+    ["owner/repo", "github", "test_m.T.test_legacy", 30, 2, 1, 0, 2, 5.0, 5.0],
+    ["owner/repo", "github", "test_m.T.test_legacy", 7, 2, 1, 0, 2, 5.0, 5.0],
+    ["owner/repo", "github", "test_m.T.test_skip", 30, 2, 1, 0, 2, 5.0, 5.0],
+    ["owner/repo", "github", "test_m.T.test_skip", 7, 2, 1, 0, 2, 5.0, 5.0],
+    ["owner/repo", "host", "test_m.T.test_both", 30, 2, 1, 0, 2, 3.0, 3.0],
+    ["owner/repo", "host", "test_m.T.test_both", 7, 2, 1, 0, 2, 3.0, 3.0]
+   ]
+  },
+  "marts.mart_daily_agent_metrics": {
+   "columns": [["metric_date", "DATE"], ["traces", "BIGINT"], ["telegram_traces", "BIGINT"], ["scheduled_traces", "BIGINT"], ["dev_job_traces", "BIGINT"], ["turns", "BIGINT"], ["telegram_turns", "BIGINT"], ["scheduled_turns", "BIGINT"], ["dev_job_turns", "BIGINT"], ["cost_usd", "DOUBLE"], ["turns_without_cost", "BIGINT"], ["processed_input_tokens", "HUGEINT"], ["input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["cache_read_tokens", "HUGEINT"], ["cache_creation_tokens", "HUGEINT"], ["usage_records_expected", "HUGEINT"], ["input_records_measured", "BIGINT"], ["output_records_measured", "BIGINT"], ["cache_read_records_measured", "BIGINT"], ["cache_write_records_measured", "BIGINT"], ["latency_p50_ms", "DOUBLE"], ["latency_p95_ms", "DOUBLE"], ["telegram_latency_p50_ms", "DOUBLE"], ["telegram_latency_p95_ms", "DOUBLE"], ["ok_turns", "BIGINT"], ["error_turns", "BIGINT"], ["limited_turns", "BIGINT"], ["aborted_turns", "BIGINT"], ["fallback_turns", "BIGINT"], ["error_rate", "DOUBLE"], ["usage_limit_rate", "DOUBLE"], ["fallback_rate", "DOUBLE"], ["tool_calls", "BIGINT"], ["tool_errors", "BIGINT"], ["tool_denied", "BIGINT"], ["tool_unfinished", "BIGINT"], ["tool_failure_rate", "DOUBLE"], ["actions", "BIGINT"], ["action_counts", "MAP(VARCHAR, UBIGINT)"], ["actions_refused", "BIGINT"], ["actions_failed", "BIGINT"], ["emails_sent", "BIGINT"], ["emails_sent_direct", "BIGINT"], ["emails_needing_approval", "BIGINT"], ["email_approval_share", "DOUBLE"], ["files_sent", "BIGINT"]],
+   "rows": [
+    ["2026-10-01", 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, null, null, null, null, null, 0, 0, 0, 0, 0, null, null, null, null, 0, 0, 0, 0, 0, null, null, null, 0, 0, 0, 0, null, 1, {"ci.run": 1}, 0, 0, 0, 0, 0, null, 0],
+    ["2099-01-02", 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, null, null, null, null, null, 0, 0, 0, 0, 0, null, null, null, null, 0, 0, 0, 0, 0, null, null, null, 0, 0, 0, 0, null, 13, {"ci.run": 13}, 0, 0, 0, 0, 0, null, 0]
+   ]
+  },
+  "marts.mart_dev_job_usage": {
+   "columns": [["job_id", "VARCHAR"], ["phase", "VARCHAR"], ["first_trace_date", "DATE"], ["turns", "HUGEINT"], ["local_turns", "HUGEINT"], ["ok_turns", "HUGEINT"], ["timed_turns", "HUGEINT"], ["turn_wall_ms", "HUGEINT"], ["usage_records_expected", "HUGEINT"], ["input_records_measured", "HUGEINT"], ["output_records_measured", "HUGEINT"], ["cache_read_records_measured", "HUGEINT"], ["cache_write_records_measured", "HUGEINT"], ["gateway_calls", "HUGEINT"], ["processed_input_tokens", "HUGEINT"], ["output_tokens", "HUGEINT"], ["cache_read_tokens", "HUGEINT"], ["cache_creation_tokens", "HUGEINT"]],
+   "rows": []
+  },
+  "marts.mart_memory_files": {
+   "columns": [["file", "VARCHAR"], ["reads", "HUGEINT"], ["writes", "HUGEINT"], ["sessions", "BIGINT"], ["first_date", "DATE"], ["last_date", "DATE"]],
+   "rows": []
+  },
+  "marts.mart_recall_daily": {
+   "columns": [["metric_date", "DATE"], ["searches", "HUGEINT"], ["days", "HUGEINT"], ["shows", "HUGEINT"], ["zero_hit_searches", "HUGEINT"], ["hits_d0_7", "HUGEINT"], ["hits_d8_30", "HUGEINT"], ["hits_d31_60", "HUGEINT"], ["hits_d61_90", "HUGEINT"], ["max_oldest_hit_days", "BIGINT"], ["result_chars", "HUGEINT"], ["failed", "HUGEINT"]],
+   "rows": []
+  },
+  "marts.mart_turn_start_context": {
+   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
+   "rows": []
+  },
+  "staging.stg_actions": {
+   "columns": [["trace_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["schema_version", "INTEGER"], ["writer", "VARCHAR"], ["tool", "VARCHAR"], ["action", "VARCHAR"], ["action_family", "VARCHAR"], ["is_scheduled_refusal", "BOOLEAN"], ["counts_as_request", "BOOLEAN"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["via", "VARCHAR"], ["recipients", "INTEGER"], ["external_recipients", "INTEGER"], ["meta", "JSON"]],
+   "rows": [
+    ["t_0000000000000001", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":50,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_both\"],\"errors\":[\"test_m.T.setUpClass\"],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":1,\"errors_count\":1,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_0000000000000002", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":50,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"summary_missing\",\"tests\":null,\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_0000000000000003", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":50,\"attempt\":2,\"conclusion\":\"success\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":1,\"skipped\":0,\"failed\":[],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":0,\"errors_count\":0,\"passed_tests\":[\"test_m.T.test_both\"]},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_0000000000000004", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":51,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_both\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_0000000000000005", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"host\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":null,\"attempt\":null,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_both\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null}}"],
+    ["t_0000000000000006", "2099-01-02T12:00:01+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"host\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":null,\"attempt\":null,\"conclusion\":\"success\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":1,\"skipped\":0,\"failed\":[],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":0,\"errors_count\":0,\"passed_tests\":null}}"],
+    ["t_0000000000000007", "2026-10-01T12:00:00+00:00", "2026-10-01", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":52,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_both\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2026-10-01T12:00:00Z\"}"],
+    ["t_0000000000000008", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":53,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_both\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_both\",\"s\":3.0}],\"durations\":{\"test_m.T.test_both\":3.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_0000000000000009", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":60,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_skip\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_skip\",\"s\":5.0}],\"durations\":{\"test_m.T.test_skip\":5.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_000000000000000a", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":60,\"attempt\":2,\"conclusion\":\"success\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":1,\"failed\":[],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_skip\",\"s\":5.0}],\"durations\":{\"test_m.T.test_skip\":5.0},\"failed_count\":0,\"errors_count\":0,\"passed_tests\":[]},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_000000000000000b", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":61,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_expected\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_expected\",\"s\":5.0}],\"durations\":{\"test_m.T.test_expected\":5.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_000000000000000c", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":61,\"attempt\":2,\"conclusion\":\"success\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_expected\",\"s\":5.0}],\"durations\":{\"test_m.T.test_expected\":5.0},\"failed_count\":0,\"errors_count\":0,\"passed_tests\":[]},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_000000000000000d", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":62,\"attempt\":1,\"conclusion\":\"failure\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":0,\"skipped\":0,\"failed\":[\"test_m.T.test_legacy\"],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_legacy\",\"s\":5.0}],\"durations\":{\"test_m.T.test_legacy\":5.0},\"failed_count\":1,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"],
+    ["t_000000000000000e", "2099-01-02T12:00:00+00:00", "2099-01-02", 1, "agent", null, "ci.run", "ci", false, false, "ok", null, null, null, null, "{\"source\":\"github\",\"repo\":\"owner/repo\",\"pr\":12,\"pr_numbers\":[12],\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":null,\"workflow\":\"validate\",\"job\":\"validate\",\"run_id\":62,\"attempt\":2,\"conclusion\":\"success\",\"summary_status\":\"ok\",\"tests\":{\"ran\":1,\"passed\":1,\"skipped\":0,\"failed\":[],\"errors\":[],\"duration_s\":3.25,\"slowest\":[{\"id\":\"test_m.T.test_legacy\",\"s\":5.0}],\"durations\":{\"test_m.T.test_legacy\":5.0},\"failed_count\":0,\"errors_count\":0,\"passed_tests\":null},\"completed_at\":\"2099-01-02T12:00:00Z\"}"]
+   ]
+  },
+  "staging.stg_model_calls": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["started_at", "TIMESTAMP WITH TIME ZONE"], ["schema_version", "INTEGER"], ["alias", "VARCHAR"], ["backend", "VARCHAR"], ["call_type", "VARCHAR"], ["stream", "BOOLEAN"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["status", "INTEGER"], ["input_tokens", "BIGINT"], ["output_tokens", "BIGINT"], ["cache_read_tokens", "BIGINT"], ["latency_ms", "BIGINT"], ["ttft_ms", "BIGINT"], ["cost_usd", "DOUBLE"]],
+   "rows": []
+  },
+  "staging.stg_tool_calls": {
+   "columns": [["trace_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["schema_version", "INTEGER"], ["provider", "VARCHAR"], ["session_id", "VARCHAR"], ["tool_use_id", "VARCHAR"], ["tool_name", "VARCHAR"], ["kind", "VARCHAR"], ["duration_ms", "BIGINT"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["input_chars", "BIGINT"], ["response_chars", "BIGINT"], ["program", "VARCHAR"], ["mcp_server", "VARCHAR"], ["memory_files", "VARCHAR[]"], ["memory_op", "VARCHAR"]],
+   "rows": []
+  },
+  "staging.stg_turns": {
+   "columns": [["trace_id", "VARCHAR"], ["event_at", "TIMESTAMP WITH TIME ZONE"], ["event_date", "DATE"], ["schema_version", "INTEGER"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["round", "INTEGER"], ["task_id", "VARCHAR"], ["attempt_id", "VARCHAR"], ["execution_config_id", "VARCHAR"], ["destination_id", "VARCHAR"], ["execution", "JSON"], ["job_id", "VARCHAR"], ["provider", "VARCHAR"], ["account", "VARCHAR"], ["model", "VARCHAR"], ["session_id", "VARCHAR"], ["resumed", "BOOLEAN"], ["duration_ms", "BIGINT"], ["wall_ms", "BIGINT"], ["num_turns", "INTEGER"], ["cost_usd", "DOUBLE"], ["cost_kind", "VARCHAR"], ["cost_status", "VARCHAR"], ["reported_input_tokens", "BIGINT"], ["input_tokens", "BIGINT"], ["output_tokens", "BIGINT"], ["cache_read_tokens", "BIGINT"], ["cache_creation_tokens", "BIGINT"], ["outcome", "VARCHAR"], ["reason", "VARCHAR"], ["is_fallback", "BOOLEAN"], ["message_chars", "BIGINT"], ["attachments", "INTEGER"], ["queue_ms", "BIGINT"], ["slot_wait_ms", "BIGINT"], ["concurrency", "INTEGER"]],
+   "rows": []
+  }
+ }
+}

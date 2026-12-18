@@ -45,7 +45,7 @@ turns_dir() {
   printf '%s' "${RA_TRACES:-/srv/agent/traces}/turns"
 }
 
-# The trace warehouse (lib/tracing/trace_analytics.py: warehouse.duckdb, dbt target/ and logs/, .lock).
+# The trace warehouse (lib/tracing/trace_analytics.py: warehouse.duckdb, its .tmp spill dir, .lock).
 # Sandboxed CLIs need it writable for `agentctl traces build|report|sql`.
 warehouse_dir() {
   printf '%s' "${RA_TRACES:-/srv/agent/traces}/warehouse"

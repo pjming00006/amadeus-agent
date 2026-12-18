@@ -119,7 +119,7 @@ is a follow-up; a duplicate email is a blocker.
 
 Every turn, tool call, approval and refusal is traced (metadata only, never message text) and written to an
 activity log the agent can query ("did my tap go through?", "was it sent?"). The traces load into
-DuckDB + dbt for metrics. A nightly review checks that new features actually emit traces.
+DuckDB for metrics. A nightly review checks that new features actually emit traces.
 
 ### 5. Provider- and platform-neutral, down to a self-hosted model
 
@@ -157,7 +157,8 @@ and they're a big part of why it feels good to use:
 - **One schema, one writer.** The activity log has one event schema and one helper per writer. The Lambda
   keeps a byte-identical copy of the schema, and a test fails if the two drift apart. It works like a data
   contract between two systems.
-- **A real modelling layer.** Raw JSONL traces go through dbt on DuckDB. The `report` summary (last 7 days
+- **A real modelling layer.** Raw JSONL traces go through layered SQL models (staging, facts, marts) on DuckDB,
+  with data checks after every build. The `report` summary (last 7 days
   by default) shows token use and latency by workload. I can query the same models to see where a dev
   job spent its time.
 - **Privacy by design.** Traces store metadata only (names, counts, durations, fixed reason codes), never
