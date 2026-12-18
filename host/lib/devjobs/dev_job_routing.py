@@ -1,12 +1,15 @@
 """Profile selection and sandbox resolution for dev job turns."""
 
 import accounts
+import execution_settings
 import host_config
 import job_routes
+import model_capabilities
 import named_profiles
 import route_dispatch
 import usage_limits
 from devjobs.dev_job_cards import job_account
+from tracing import tracing
 from ra_common import Failed, agent_profiles, destinations
 from ra_common.signed import JOB_ROUTE_FIELDS
 
@@ -37,7 +40,7 @@ class RouteSteps:
     def init_route(self, job, root):
         self.dev_rules = None
         self.agent, self.account = job.get("agent"), job_account(job)
-        self.model = self.review_model = None
+        self.model = self.review_model = self.effort = None
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
         self.route_pending = bool(self.route_id)
@@ -49,6 +52,24 @@ class RouteSteps:
             return self.first_turn(text, workdir, rules, readonly)
         sandbox = self.turn_sandbox(readonly)
         return self.attempt(session, text, workdir, rules, readonly, sandbox)
+
+    def turn_execution(self, readonly):
+        """Resolve only the chosen profile's effort for this turn's actual model."""
+        if not self.effort:
+            return None
+        cfg = host_config.load()
+        model = self.model
+        if self.agent in agent_profiles.NATIVE_MODEL_AGENTS:
+            model = model_capabilities.adapter(self.agent).job_model(
+                host_config.settings(cfg), model, self.review_model if readonly else None, accounts.read_only(readonly))
+        target = model_capabilities.Destination(self.route_id, self.agent, self.profile_account, model)
+        report = model_capabilities.describe(target, cfg)
+        control = execution_settings.effort_control(report, self.effort)
+        resolved = execution_settings.resolve({"reasoning_effort": self.effort}, {},
+                                              execution_settings.Policy(None, effort_control=control))
+        config = execution_settings.snapshot(target.id, target.provider, target.account, report.observed_model_alias,
+                                             resolved.effective)
+        return execution_settings.attempt_metadata(resolved, config, tracing.new_trace_id())
 
     def turn_sandbox(self, readonly, destination=None):
         if accounts.read_only(readonly) or not self.route_id or self.agent not in agent_profiles.CODEX_AGENTS:
@@ -81,8 +102,9 @@ class RouteSteps:
         self.ordered_start = True
         try:
             try:
-                candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, fresh=False)
-            except job_routes.RouteError as e:
+                profiles = named_profiles.load()
+                candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, profiles=profiles, fresh=False)
+            except (Failed, job_routes.RouteError) as e:
                 job_routes.record(None, "refused", "rules_unreadable", trace_id, "dev_job", kind="dev",
                                   candidate=self.route_id, mode=mode, **meta)
                 self.fail(str(e))
@@ -96,6 +118,9 @@ class RouteSteps:
                 self.agent, self.account, self.route_id = sel.agent, sel.account, sel.candidate.id
                 self.model = sel.settings.effective_alias
                 self.review_model = sel.destination.review_model
+                self.profile_account = sel.destination.account
+                options = named_profiles.launch_args(profiles, sel.destination)
+                self.effort = options.get("execution_defaults", {}).get("reasoning_effort")
                 self.update(run_profile_id=sel.candidate.id)
                 self.note(f"Starting on {sel.label()}.")
                 try:

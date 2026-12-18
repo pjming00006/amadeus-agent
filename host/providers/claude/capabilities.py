@@ -18,6 +18,13 @@ def autocompact_percent(compact_at, window):
 
 
 class Claude:
+    def job_model(self, settings, model, review_model, readonly):
+        """Mirror provider_chat model selection for the capability check."""
+        if not readonly:
+            return model
+        default = settings.get("review_model") or "claude-opus-5-5"
+        return review_model or (None if default == "default" else default)
+
     def describe(self, destination, cfg):
         return (
             Reading("unknown", MODELS),

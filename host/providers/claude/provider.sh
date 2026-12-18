@@ -280,11 +280,9 @@ provider_chat() {
     local files; files=$(files_dir)
     [ -d "$files" ] && args+=(--add-dir "$files")
   fi
-  if [ "${RA_READONLY:-}" != 1 ]; then
-    case "${RA_REASONING_EFFORT:-}" in
-      low|medium|high|xhigh|max) args+=(--effort "$RA_REASONING_EFFORT") ;;
-    esac
-  fi
+  case "${RA_REASONING_EFFORT:-}" in
+    low|medium|high|xhigh|max) args+=(--effort "$RA_REASONING_EFFORT") ;;
+  esac
   unset RA_REASONING_EFFORT
   local deny=()
   mapfile -t deny < <(claude_guard_rules)

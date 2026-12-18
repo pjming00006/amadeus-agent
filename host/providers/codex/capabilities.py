@@ -17,6 +17,11 @@ class Codex:
     # Reportable native overrides, from the Codex model guide and this bundle's trace fixtures.
     reportable_aliases = REPORTABLE_ALIASES
 
+    def job_model(self, settings, model, review_model, readonly):
+        """Mirror provider_chat model selection for the capability check."""
+        model = model or settings.get("codex_model") or None
+        return (review_model or settings.get("codex_review_model") or model) if readonly else model
+
     def describe(self, destination, cfg):
         return (
             Reading("unknown", CONFIG),
