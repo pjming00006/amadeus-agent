@@ -107,7 +107,8 @@ server's `tools/list` on 127.0.0.1, tokens estimated from characters. Measured 2
 3. For a self-hosted alias (the client file's `self_hosted` list, from the gateway's `BACKENDS`), and only if
    `/usr/local/bin/ra-gpu` exists: `sudo -n ra-gpu start --wait`, at most `local_wake_timeout_minutes`. Skipped
    when the bridge already did it (`RA_GPU_READY=1`, below). Without the tool it just tries the gateway.
-4. The gateway's liveness probe (`/health/liveliness`, no key) answers within 5 s.
+4. The gateway's liveness probe (`/health/liveliness`, no key) answers within 5 s. While the gateway is still
+   starting, the turn waits for it, up to 120 s ([model-gateway.md](model-gateway.md#readiness) "Readiness").
 5. `gateway_config.py` keeps one marked table in the account's `config.toml`, where it already is (other lines,
    e.g. the MCP tables, are left alone; a same-named table that isn't ours is never overwritten). Ours is the
    marked table or, if an MCP sync lost the marker, the table named "remote-agent model gateway"; a second copy
@@ -160,7 +161,8 @@ bridge's wake adds its `bridge.gpu_wake` action with the result).
 `provider_chat` adds `"unavailable": "<plain reason>"` (with `"error"`) to its JSON line when the turn didn't reach
 the model:
 
-- the gateway is off, isn't answering, or has no such alias; the alias isn't set up;
+- the gateway is off, isn't answering (after the wait for one that is still starting), or has no such alias;
+  the alias isn't set up;
 - the GPU box didn't become healthy, or didn't start in time (the bridge's wake reports this the same way);
 - during the turn: a 5xx from the gateway (its 503 for an alias that isn't ready, a backend failure), no
   connection, a cut stream;
