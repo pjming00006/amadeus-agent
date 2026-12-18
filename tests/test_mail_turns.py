@@ -158,7 +158,9 @@ class BridgeTest(Base):
     def work_once(self):
         """What Bridge.work does for one item."""
         item, turn = self.bridge.next_message()
-        mail_turns.taken(item)
+        # Use tick's clock so mark_done doesn't age out previews between test ticks.
+        with mock.patch.object(mail_turns, "time", time=lambda: NOW):
+            mail_turns.taken(item)
         tb.handle(notice_sender(self.tg), self.bridge.allowed, self.bridge.state, item["body"], turn)
         with self.bridge.cond:
             body = item["body"]
