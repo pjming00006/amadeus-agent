@@ -7,9 +7,11 @@ from task_preferences import EFFORTS
 LEVEL = "|".join(EFFORTS)
 # Keep the original task slice, including internal whitespace and punctuation.
 ONCE = re.compile(
-    rf"(?:\u8fd9\u6b21\u7528\s*({LEVEL})\s*\u601d\u8003|(?:(?:this time|for this turn),? use ({LEVEL})(?: reasoning(?: effort)?)?"
-    rf"|use ({LEVEL})(?: reasoning(?: effort)?)? (?:this time|for this turn)))"
-    r"(?:[ \t]*[,\uff0c:\uff1a\u3002.]\s*|\s*\n\s*|\s*$)", re.IGNORECASE)
+    rf"(?:\u8fd9\u6b21\u7528\s*({LEVEL})\s*\u601d\u8003"
+    # A bare level after "this time use" could start a filename or a list.
+    rf"|(?:this time|for this turn),? use ({LEVEL}) reasoning(?: effort)?"
+    rf"|use ({LEVEL})(?: reasoning(?: effort)?)? (?:this time|for this turn))"
+    r"(?:[ \t]*(?:[,\uff0c:\uff1a\u3002]|\.(?=\s|$))\s*|\s*\n\s*|\s*$)", re.IGNORECASE)
 SET = re.compile(rf"(?:\u63a5\u4e0b\u6765\u90fd\u7528\s*({LEVEL})(?:\s*\u601d\u8003)?|use ({LEVEL})(?: reasoning(?: effort)?)? "
                  rf"(?:from now on|for this conversation)|from now on,? use ({LEVEL})(?: reasoning(?: effort)?)?)[.\u3002]?", re.IGNORECASE)
 RESET = re.compile(r"(?:\u6062\u590d\u9ed8\u8ba4\u63a8\u7406\u5f3a\u5ea6|reset reasoning(?: effort)?(?: to default)?)[.\u3002]?", re.IGNORECASE)

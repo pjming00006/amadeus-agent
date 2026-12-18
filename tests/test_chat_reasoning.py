@@ -54,9 +54,21 @@ class ReasoningTest(BridgeBase):
         self.assertEqual(self.state["1"]["history"], history)
         self.receive("second")
         task = "帮我分析  private task\n  -- details"
+        self.events.clear()
         did = self.receive("这次用 ultra 思考，" + task)
         self.assertTrue(self.prompt.endswith(task), self.prompt)
         self.assertNotIn("这次用", self.prompt)
+        self.assertEqual(did["activity"][0]["action"], "reasoning")
+        trace_id = did["activity"][0]["details"]["trace_id"]
+        self.assertTrue(trace_id)
+        action, = [e for e in self.events if e.get("action") == "bridge.reasoning"]
+        turn, = [e for e in self.events if e["type"] == "turn"]
+        self.assertEqual(action["trace_id"], trace_id)
+        self.assertEqual(turn["trace_id"], trace_id)
+        self.assertEqual(turn["provider"], "codex")
+        self.assertEqual(turn["execution"]["requested"]["reasoning_effort"], "ultra")
+        self.assertEqual(turn["execution"]["effective"]["launch_reasoning_effort"], "ultra")
+        self.assertNotIn("private task", json.dumps([did["activity"], self.events]))
         self.receive("/reasoning")
         self.assertIn("Last CLI setting: ultra", self.tg.texts()[-1])
         self.assertIn("Next CLI setting: high", self.tg.texts()[-1])
@@ -71,11 +83,24 @@ class ReasoningTest(BridgeBase):
                                         for i, effort in enumerate(["low", "high", "ultra", "high",
                                                                     "medium", "high", "low"])])
         self.assertEqual(self.state["1"]["profile_id"], self.profile.id)
-        self.assertEqual(did["activity"][0]["action"], "reasoning")
-        trace_id = did["activity"][0]["details"]["trace_id"]
-        self.assertTrue(any(e.get("action") == "bridge.reasoning" and e["trace_id"] == trace_id
-                            for e in self.events))
-        self.assertNotIn("private task", json.dumps([did["activity"], self.events]))
+
+    def test_english_control_boundaries(self):
+        self.receive("/reasoning set medium")
+        for text in ("This time use high.csv instead of low.csv", "For this turn use high, medium and low labels",
+                     "This time use high. It is the column name.", "Use high this time.csv as the input",
+                     "This time use high reasoning.txt for the summary"):
+            with self.subTest(text=text):
+                before = len(self.launches)
+                self.receive(text)
+                self.assertEqual(len(self.launches), before + 1)
+                self.assertEqual(self.launches[-1][2], "medium")
+                self.assertTrue(self.prompt.endswith(text), self.prompt)
+        self.receive("Use ultra this time, compare these plans")
+        self.assertEqual(self.launches[-1][2], "ultra")
+        self.assertTrue(self.prompt.endswith("compare these plans"))
+        self.receive("This time use high reasoning. Read high.csv")
+        self.assertEqual(self.launches[-1][2], "high")
+        self.assertTrue(self.prompt.endswith("Read high.csv"))
 
     def test_isolation(self):
         self.receive("Use high reasoning from now on")
