@@ -285,12 +285,24 @@ class GatewayChatHarness(unittest.TestCase):
         self.events(EVENTS_OK)
         self.client({"local-qwen": None, "luna": None})
 
-    def liveness_server(self):
-        """A stand-in for LiteLLM's /health/liveliness on a free loopback port."""
+    def liveness_server(self, answer_after=0, stall=0):
+        """A stand-in for LiteLLM's /health/liveliness on a free loopback port. It answers 503 until ANSWER_AFTER
+        seconds after its first probe (None: never), then 200; from the second probe on it waits STALL seconds
+        before answering. self.probe_hits: the time of each probe."""
+        hits = self.probe_hits = []
+
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(200 if self.path == "/health/liveliness" else 404)
-                self.end_headers()
+                hits.append(time.monotonic())
+                if stall and len(hits) > 1:
+                    time.sleep(stall)
+                ready = answer_after is not None and time.monotonic() - hits[0] >= answer_after
+                try:
+                    self.send_response(200 if ready and self.path == "/health/liveliness" else 503 if
+                                       self.path == "/health/liveliness" else 404)
+                    self.end_headers()
+                except OSError:
+                    pass  # the probe gave up first
 
             def log_message(self, *a):
                 pass
@@ -554,7 +566,7 @@ class LocalChatTest(GatewayChatHarness):
 
 
 WAITING = "waiting for the model gateway to start"
-FAST_WAIT = "LOCAL_GATEWAY_POLL_SECONDS=0.1"
+FAST_WAIT = "LOCAL_GATEWAY_POLL_MS=100"
 
 
 class GatewayStartWaitCases:
@@ -562,75 +574,85 @@ class GatewayStartWaitCases:
     ra-gateway.service is active or activating polls until the gateway answers or the ceiling passes (patched
     small here). Mixed into a GatewayChatHarness (tests/test_deepseek_provider.py runs them for deepseek)."""
 
-    def probe_server(self, answer_after=None):
-        """A /health/liveliness that answers 503 until ANSWER_AFTER seconds after its first probe (None: never),
-        then 200; the client file points at it. Returns the list of probe times."""
-        hits = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                hits.append(time.monotonic())
-                ready = answer_after is not None and hits[-1] - hits[0] >= answer_after
-                self.send_response(200 if ready and self.path == "/health/liveliness" else 503)
-                self.end_headers()
-
-            def log_message(self, *a):
-                pass
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
+    def probe_server(self, answer_after=None, stall=0):
+        """GatewayChatHarness.liveness_server with these settings; the client file points at it. Its probe times."""
         client = json.loads((self.tmp / "client.json").read_text())
-        client["base_url"] = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        client["base_url"] = self.liveness_server(answer_after=answer_after, stall=stall)
         (self.tmp / "client.json").write_text(json.dumps(client))
-        return hits
+        return self.probe_hits
 
     def systemctl_calls(self):
         f = self.tmp / "systemctl"
         return f.read_text().splitlines() if f.exists() else []
 
+    def timed_chat(self, ceiling, states="activating"):
+        """provider_chat with a CEILING-second ceiling and a 100 ms poll; (its JSON line, seconds it took)."""
+        start = time.monotonic()
+        out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS={ceiling}; {FAST_WAIT}", FAKE_GATEWAY_STATES=states)
+        return out, time.monotonic() - start
+
+    def baseline(self):
+        """Seconds a provider_chat takes that falls back at once (unit down): the cost without any wait."""
+        self.probe_server(answer_after=None)
+        _, took = self.timed_chat(30, states="inactive")
+        self.setUp()
+        return took
+
     def test_waits_for_a_starting_gateway_then_runs_the_turn(self):
         for state in ("activating", "active"):
             self.setUp()
             hits = self.probe_server(answer_after=0.5)
-            out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=30; {FAST_WAIT}", FAKE_GATEWAY_STATES=state)
+            out, _ = self.timed_chat(30, states=state)
             self.assertEqual((out["text"], out["error"]), ("hi from qwen", None), state)
             self.assertNotIn("unavailable", out)
             self.assertGreater(len(hits), 2, "polled until it answered")
+            gaps = [b - a for a, b in zip(hits, hits[1:])]
+            self.assertTrue(all(g >= 0.09 for g in gaps), gaps)  # one probe per poll interval, not back to back
             self.assertEqual(self.stderr.count(WAITING), 1, self.stderr)
             self.assertIn("is-active ra-gateway.service", self.systemctl_calls())
             self.assertTrue((self.tmp / "args").exists(), "codex ran")
 
     def test_gives_up_after_the_ceiling(self):
         hits = self.probe_server(answer_after=None)
-        start = time.monotonic()
-        out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=1; {FAST_WAIT}", FAKE_GATEWAY_STATES="activating")
-        self.assertLess(time.monotonic() - start, 15)
-        self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited [1-3] s for it to start\)$")
+        out, _ = self.timed_chat(1)
+        self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited 1 s for it to start\)$")
         self.assertEqual(out["error"], f"{self.agent()} isn't available: {out['unavailable']}")
         self.assertGreater(len(hits), 2, "polled until the ceiling")
+        self.assertLessEqual(hits[-1] - hits[0], 1.0, "no probe after the ceiling")
         self.assertEqual(self.stderr.count(WAITING), 1, self.stderr)
         self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+
+    def test_a_stalled_probe_ends_at_the_ceiling(self):
+        """The first probe gets a quick 503; later ones stall 3 s and then get 200. The stall is cut at the 1 s
+        ceiling (not at the probe's own 5 s), and the 200 that comes after the ceiling doesn't count."""
+        base = self.baseline()
+        self.probe_server(answer_after=0.2, stall=3)
+        out, took = self.timed_chat(1)
+        self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited 1 s for it to start\)$")
+        self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+        self.assertLess(took, base + 1.0 + 0.7, f"took {took:.2f} s, {base:.2f} s without a wait")
 
     def test_no_wait_when_the_unit_is_down(self):
         for state in ("inactive", "failed", "unknown"):
             self.setUp()
             hits = self.probe_server(answer_after=None)
-            out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=30; {FAST_WAIT}", FAKE_GATEWAY_STATES=state)
+            out, _ = self.timed_chat(30, states=state)
             self.assertEqual(out["unavailable"], "the model gateway isn't answering", state)  # as before
             self.assertEqual(len(hits), 1, "one probe, no wait")
             self.assertNotIn(WAITING, self.stderr)
             self.assertFalse((self.tmp / "args").exists(), "codex never ran")
 
-    def test_stops_waiting_when_the_unit_fails(self):
-        hits = self.probe_server(answer_after=None)
-        start = time.monotonic()
-        out = self.chat(prelude=f"LOCAL_GATEWAY_START_SECONDS=60; {FAST_WAIT}",
-                        FAKE_GATEWAY_STATES="activating activating failed")
-        self.assertLess(time.monotonic() - start, 15, "didn't wait for the ceiling")
-        self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited \d+ s for it to start\)$")
-        self.assertEqual(len(hits), 3, "the first probe and one per poll while the unit was starting")
-        self.assertEqual(len(self.systemctl_calls()), 3)
+    def test_no_probe_after_the_unit_goes_down(self):
+        """The unit is checked again after each sleep, before the next probe: once it leaves active/activating
+        nothing more is sent."""
+        for states, probes in (("activating failed", 1), ("activating activating inactive", 2)):
+            self.setUp()
+            hits = self.probe_server(answer_after=None)
+            out, took = self.timed_chat(60, states=states)
+            self.assertLess(took, 15, "didn't wait for the ceiling")
+            self.assertRegex(out["unavailable"], r"^the model gateway isn't answering \(waited \d+ s for it to start\)$")
+            self.assertEqual(len(hits), probes, states)
+            self.assertEqual(len(self.systemctl_calls()), len(states.split()), states)
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -642,7 +664,7 @@ class LocalGatewayStartWaitTest(GatewayStartWaitCases, GatewayChatHarness):
         text = (LOCAL / "provider.sh").read_text()
         self.assertIn(f"\nLOCAL_GATEWAY_UNIT={model_gateway.UNIT}\n", text)
         self.assertIn("\nLOCAL_GATEWAY_START_SECONDS=120\n", text)
-        self.assertIn("\nLOCAL_GATEWAY_POLL_SECONDS=2\n", text)
+        self.assertIn("\nLOCAL_GATEWAY_POLL_MS=2000\n", text)
 
 
 class ReplyParsingTest(unittest.TestCase):
