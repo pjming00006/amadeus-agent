@@ -79,6 +79,39 @@ class ProviderChatTurnTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, traces, True)
         return {"RA_ORDERED_ROUTE": "1", "RA_UNATTENDED_ROUTE": "", "RA_REPLY_TEXTS": "1", "RA_TRACES": traces}
 
+    def test_utf8_across_jq_raw_input_boundaries(self):
+        def claude(text):
+            return ({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}},
+                    {"type": "result", "result": text, "is_error": False})
+
+        def codex(text):
+            return ({"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                    {"type": "turn.completed"})
+
+        env = self.env()
+        for provider, command, events in (("claude", "claude_chat_json", claude),
+                                          ("codex", "codex_parse '' 0 ''", codex)):
+            # Each copy starts at a different byte in its event. Split characters in both Claude copies.
+            starts = [line.index("@") for line in jsonl(*events("@")).splitlines() if "@" in line]
+            for prefix in ("abc", "東京 café 🌍"):
+                for char, before in (("界", 2), ("界", 1), ("🚀", 3), ("🚀", 2), ("🚀", 1)):
+                    with self.subTest(provider=provider, prefix=prefix, char=char, before=before):
+                        text = ""
+                        for boundary in (4095, 8190):
+                            for start in sorted(starts, reverse=True):
+                                padding = boundary - before - start - len(text.encode())
+                                repeats, extra = divmod(padding, len(prefix.encode()))
+                                text += prefix * repeats + "x" * extra + char
+                        stream = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events(text))
+                        out = provider_call(provider, command, stream, env)
+                        self.assertEqual(out["text"], text)
+                        self.assertEqual(out["texts"], [text])
+                        _, reply, limit = chat_reply.parse_reply(provider, 0, json.dumps(out), "")
+                        self.assertIsNone(limit)
+                        self.assertEqual(str(reply), text)
+                        self.assertEqual(reply.process, ())
+                        self.assertNotIn("final_repaired", reply.stats)
+
     def test_claude(self):
         stream = jsonl(
             {"type": "system", "subtype": "init", "session_id": "s1"},

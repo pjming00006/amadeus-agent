@@ -77,6 +77,24 @@ def claude_assistant(text, error=None, **extra):
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class EventReaderTest(unittest.TestCase):
+    def test_reader_failure_after_a_rejection_blocks_replay(self):
+        # Exit 1 can normally carry safe_retry. Simulate the reader failing after writing a valid prefix.
+        fail_reader = 'python3() { command python3 "$@"; [[ "$2" != -c ]]; }; '
+        failure = {"type": "turn.failed", "error": {"message": "Quota exceeded. Check your plan and billing details."}}
+        for provider, command, event in (("claude", "claude_chat_json", CLAUDE_LIMIT),
+                                         ("codex", "codex_parse '' 1 ''", failure)):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
+                env = ROUTE_ENV | {"RA_TRACES": tmp}
+                stream = jsonl(event)
+                self.assertEqual(provider_call(provider, command, stream, env)["safe_retry"], "quota")
+                parsed = provider_call(provider, fail_reader + command, stream, env, expected_rc=1)
+                self.assertNotIn("safe_retry", parsed)
+                parsed = provider_call(provider, r"{ cat; printf '\xff'; } | " + command, stream, env)
+                self.assertNotIn("safe_retry", parsed)
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
 class ClaudeLimitTest(unittest.TestCase):
     def parse(self, out):
         return provider_call("claude", "claude_chat_json", json.dumps(out))
@@ -121,6 +139,8 @@ class ClaudeLimitTest(unittest.TestCase):
         status = (CLAUDE_INIT, CLAUDE_RATE_STATUS)
         for stream, expected in (
             (jsonl(*status, CLAUDE_LIMIT), "quota"),
+            (jsonl(*status) + "\n \t\n" + jsonl(CLAUDE_LIMIT), "quota"),
+            (jsonl(*status, CLAUDE_LIMIT) + '{"type":', None),
             (jsonl(*status, CLAUDE_LIMIT_UNQUALIFIED), "quota"),
             (jsonl(*status, CLAUDE_EXTRA_STATUS, CLAUDE_WORK_LIMIT), "quota"),
             (jsonl(*status, CLAUDE_WORK_LIMIT, CLAUDE_EXTRA_STATUS), "quota"),
@@ -339,6 +359,8 @@ class CodexParserTest(unittest.TestCase):
         generic = {"type": "error", "message": unavailable["error"]["message"]}
         for events, rc, stderr, expected in (
             (jsonl(init, generic, unavailable), 1, "", "capacity"),
+            (jsonl(init) + "\n" + jsonl(unavailable), 1, "", None),
+            (jsonl(init, unavailable) + '{"type":', 1, "", None),
             (jsonl(failure("Selected model is at capacity. Please try a different model.")), 1, "", "capacity"),
             (jsonl(failure(GATEWAY_ADMISSION_REFUSAL + ", url: https://example.invalid/v1/responses")), 1, "", "capacity"),
             (jsonl(failure("exceeded retry limit, last status: 503 Service Unavailable")), 1, "", None),

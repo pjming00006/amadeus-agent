@@ -70,6 +70,24 @@ provider_start_failed() {
   jq -nc --arg why "$1" '{session_id: null, text: "", error: $why, unavailable: $why, safe_retry: "start_failed"}'
 }
 
+# jq 1.7 -R can split a UTF-8 character every 4095 bytes. Quote complete lines for
+# normal jq input, leaving blank lines and JSON validation to each adapter.
+# Both adapters treat "null" as an invalid event after fromjson, blocking replay.
+provider_event_lines() {
+  python3 -I -c 'import json, sys
+for raw in sys.stdin.buffer:
+    try:
+        line = raw.removesuffix(b"\n").decode("utf-8")
+    except UnicodeDecodeError:
+        line = "null"
+    print(json.dumps(line))' || {
+    # Even a reader failure after a terminal rejection must block replay.
+    local rc=$?
+    printf '\n"null"\n'
+    return "$rc"
+  }
+}
+
 # Names of the stubs in RA_CLI_GUARD, one per line (nothing without it).
 cli_guard_names() {
   [ -n "${RA_CLI_GUARD:-}" ] && [ -d "$RA_CLI_GUARD" ] || return 0

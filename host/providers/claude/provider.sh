@@ -388,7 +388,7 @@ claude_chat_json() {
     if [ "$#" = 0 ]; then set -- cat; fi
     # Keep the pipeline exit status, including when only the CLI was killed.
     parsed=$(set -o pipefail
-      "$@" | claude_parse -R
+      "$@" | provider_event_lines | claude_parse
     ) || status=$?
     python3 -I "$helper" "$status" <<< "$parsed"
     return "$status"
@@ -398,7 +398,7 @@ claude_chat_json() {
 }
 
 claude_parse() {
-  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" "$@" "$CLAUDE_MAIN_MODELS_JQ"'
+  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" "$CLAUDE_MAIN_MODELS_JQ"'
     # Match known quota wording for classification.
     def quota_label:
       if type == "string" then
