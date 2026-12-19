@@ -39,6 +39,9 @@ Rules:
   separable features as distinct jobs, linked with `--after` at queue time to set their order.
   Each job delivers a complete, usable feature regardless of line count. State non-goals and which
   rare cases may be left as follow-ups.
+- If the repo has `docs/PRINCIPLES.md`, read it before writing the brief and shape the design the
+  brief asks for to fit it. Raise a trade-off between a principle and the request with the owner
+  before queuing.
 - After queuing, tell the owner in one line; don't wait for the job.
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.
