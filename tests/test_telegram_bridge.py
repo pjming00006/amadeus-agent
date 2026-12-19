@@ -800,7 +800,7 @@ class SchedulerTest(unittest.TestCase):
 
 
 def drain_events():
-    """bridge.drain action events written so far (RA_TRACES: support's temporary dir), oldest first."""
+    """This test's bridge.drain action events, oldest first."""
     out = []
     for f in sorted(pathlib.Path(os.environ["RA_TRACES"], "turns").glob("*.jsonl")):
         out += [e for e in map(json.loads, f.read_text().splitlines()) if e.get("action") == "bridge.drain"]
@@ -814,6 +814,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.enterContext(patch.object(tb.job_routes, "problem", return_value=None))
         self.addCleanup(self.tmp.cleanup)
+        self.enterContext(patch.dict(os.environ, RA_TRACES=self.tmp.name))
         patches = {"STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json", "chat_agents": lambda: ["fake"],
                    "default_agent": lambda: "fake", "run_agent": self.fake_agent}
         for k, v in patches.items():
@@ -825,7 +826,14 @@ class ConcurrencyTest(unittest.TestCase):
         self.sqs, self.tg = FakeSQS(), FakeTelegram()
         self.bridge = chat_bridge.Bridge(notice_sender(self.tg), self.sqs, "q", {USER}, {})
         self.bridge.start()
-        self.addCleanup(self.release.set)
+        self.addCleanup(self.finish_turns)
+
+    def finish_turns(self):
+        # An interrupted task keeps running after drain returns. Finish it before restoring
+        # the shared mocks and removing this test's state and traces.
+        self.release.set()
+        with self.bridge.cond:
+            self.assertTrue(self.bridge.cond.wait_for(lambda: not self.bridge.running, timeout=10))
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
                    task_kind=None, **route):
@@ -935,7 +943,8 @@ class ConcurrencyTest(unittest.TestCase):
         start = time.monotonic()
         self.assertEqual(self.bridge.drain(5), 0)
         self.assertLess(time.monotonic() - start, 1)
-        self.assertEqual((drain_events()[-1]["reason"], drain_events()[-1]["meta"]["running"]), (None, 0))
+        event, = drain_events()
+        self.assertEqual((event["reason"], event["meta"]["running"]), (None, 0))
 
 
 if __name__ == "__main__":
