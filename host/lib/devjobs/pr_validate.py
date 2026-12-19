@@ -59,7 +59,8 @@ from chat import chat_delivery, owner_notice
 from devjobs import ci_results
 import host_config  # same directory
 from tracing import tracing
-from chat.notice_format import notice
+from chat.notice_format import Detailed, notice
+from ra_common.text import one_line
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-validate.json"
 LOGS = pathlib.Path.home() / ".local/state/remote-agent/pr-validate"
@@ -403,7 +404,7 @@ def save_log(repo, number, snap, p, result, out):
 
 # --- Telegram ------------------------------------------------------------------------------------------------
 
-def line(snap, p, results, running):
+def line(snap, p, results, running, details):
     n, base = p["number"], f"{snap['base']} {snap['base_sha'][:7]}"
     if p["kind"] == "conflicts":
         return f"#{n} ⚠️ conflicts (see Sync card)"
@@ -424,14 +425,19 @@ def line(snap, p, results, running):
         return f"#{n} ⏳ queued"
     if r["result"] == "passed":
         return f"#{n} ✅ validate passed on {base}"
-    return f"#{n} ❌ failed: {r.get('summary') or r['result']}"
+    if r["result"] == "timeout":
+        return f"#{n} ❌ timed out. Don't merge." + (f" {r['summary']}" if r.get("summary") else "")
+    if r.get("summary") and r["summary"] != "make validate failed":
+        details.append(f"#{n} failed: {one_line(r['summary'])}")
+    return f"#{n} ❌ validate failed. Don't merge."
 
 
 def status_text(snap, results, running):
     prs = sorted(snap["prs"], key=lambda p: p["number"])
-    body = "\n".join(line(snap, p, results, running) for p in prs) or "No open agent PRs."
-    return notice("🛠 Pre-merge checks", ("Repo", snap["repo"]),
-                  ("Base", f"{snap['base']} {snap['base_sha'][:7]}")) + "\n\n" + body
+    details = []
+    body = "\n".join(line(snap, p, results, running, details) for p in prs) or "No open agent PRs."
+    head = notice("🛠 Pre-merge checks", ("Repo", snap["repo"]), ("Base", f"{snap['base']} {snap['base_sha'][:7]}"))
+    return Detailed.build(head + "\n\n" + body, "\n".join(details))
 
 
 def chat_of(where):
@@ -491,8 +497,10 @@ def show(notices, where, snap, state, running, trace_id, owner=None):
 def notify_failed(notices, where, snap, p, summary, trace_id, owner=None):
     """One normal (notifying) message for a PR whose check just started failing. where: chat_of()."""
     text = notice(f"❌ PR #{p['number']} fails validate", ("Repo", snap["repo"]),
-                  ("Base", f"{snap['base']} {snap['base_sha'][:7]}"), ("Failed", summary),
+                  ("Base", f"{snap['base']} {snap['base_sha'][:7]}"),
                   f"{snap['base']} + this PR doesn't pass. Don't merge it as is.")
+    if summary and summary != "make validate failed":
+        text = Detailed.build(text, f"Failed: {one_line(summary)}")
     ids = send(notices, where, text, owner, trace_id=trace_id).ids
     tracing.write_action("pr_validate", "pr_validate.notify", "error" if ids == [] else "ok",
                          "refused" if ids == [] else None, trace_id, repo=snap["repo"], pr=p["number"])

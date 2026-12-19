@@ -625,7 +625,7 @@ class ApprovalTest(RequestBase):
         rid, rh, text = self.propose("add", "--title", "X", "--start", D)
         code, result, _ = self.approve(self.token(rid, rh, text, action="discard"))
         self.assertEqual(code, 0)
-        self.assertEqual(result["text"], f"🗑 Calendar change discarded\nRequest: {rid}\nEvent: X")
+        self.assertEqual(result["text"], f"🗑 Calendar change discarded\nEvent: X\n── Details ──\nRequest: {rid}")
         self.assertEqual(self.cal.writes(), [])
 
     def test_limits_and_expiry(self):

@@ -123,7 +123,10 @@ class TelegramNotices:
             destination = configured_private(self._config)
         chat = _chat(destination)
         errors, parts = [], []
-        if buttons and isinstance(buttons[0], CommandButton):
+        first = buttons[0] if buttons else None
+        if isinstance(first, list):
+            first = first[0] if first else None
+        if isinstance(first, CommandButton) or (first and first[1].startswith(("joblease:", "chat:sync:"))):
             options["buttons"] = rendered(buttons)
             # Keep the title and buttons on the same message, with space for the tap result.
             card_limit = TEXT_LIMIT - 350

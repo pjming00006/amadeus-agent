@@ -2134,12 +2134,42 @@ def render_update(meta):
     return approval.Detailed.build("\n".join(lines), "\n".join(detail))
 
 
+def switch_flags(output):
+    """Only the pinned client's two exact, unambiguous status rows may enter the summary."""
+    flags = []
+    for label in ("Owner enabled", "Chat available"):
+        rows = [line for line in output.splitlines() if line.startswith(label)]
+        if len(rows) != 1 or rows[0] not in (f"{label} = yes", f"{label} = no"):
+            return []
+        flags.append(rows[0])
+    return flags
+
+
+def switch_result(verb, rc, text):
+    flags = switch_flags(text)
+    receipts = [line for line in text.splitlines() if line.startswith("Verified action")]
+    expected = "Owner enabled = yes" if verb == "enable" else "Owner enabled = no"
+    if (rc or receipts != [f"Verified action = {verb}"] or not flags or flags[0] != expected
+            or (verb == "pause" and flags[1] != "Chat available = no")):
+        return ["⚠️ Change unverified. Check status before retrying.", *(["Client report (unverified):", *flags] if flags else [])]
+    lines = ["Client receipt:", *receipts, *flags]
+    if verb == "enable" and flags[1] == "Chat available = no":
+        lines.append("⚠️ The switch is on, but chat is unavailable.")
+    return lines
+
+
 def render_verb(meta):
     """The exact run, warnings and selected observations stay above the redacted excerpt."""
     lines = [f"🧾 {meta['app']}: approve {meta['verb']}?"]
     if "control" in meta:
         lines += [f"Worker: {meta['control']['worker']}", f"Repo: {meta['control']['repo']}"]
-    if meta.get("effect"):
+    if "control" in meta and meta["verb"] in ("pause", "enable"):
+        if meta["verb"] == "pause":
+            lines += ["Block new chat turns.", "⚠️ Calls already admitted can finish and incur charges."]
+        else:
+            lines += ["Allow new chat turns when inference is available.", "⚠️ New turns can incur charges."]
+        lines.append("Control requests can incur Worker and Durable Object charges.")
+    elif meta.get("effect"):
         lines.append(f"Action: {meta['effect']}")
     if meta.get("network_refused"):
         lines.append(f"⚠️ Dry run blocked {meta['network_refused']} network request(s). Check the output.")
@@ -2159,6 +2189,8 @@ def render_verb(meta):
     else:
         if meta["highlights"]:
             lines += ["Dry run (app output, unverified):", *meta["highlights"]]
+        elif "control" in meta:
+            lines.append("⚠️ Current switch and availability unknown. Check status before approving.")
         detail += ["Dry run, last lines (secrets redacted):", meta["tail"] or "(no output)"]
     lines += [f"Expires: {local(meta['expires'], meta['tz'], short=True)}",
               "Nothing is applied until you tap Approve."]
@@ -2508,7 +2540,8 @@ def cmd_approve_verb(m, verb, args):
         check_settings_preview(text, extra)
     else:
         display = clean(display, 300)
-    highlights = dry_run_highlights(v["summary"], text)
+    highlights = (switch_flags(text) if "control" in m and verb in ("pause", "enable")
+                  else dry_run_highlights(v["summary"], text))
     trace(highlights=len(highlights))
     meta = {"type": "verb", "app": m["app"], "verb": verb, **used, "options": extra, "code": code,
             "display": display, "effect": clean(v.get("description"), 200), "highlights": highlights,
@@ -2607,7 +2640,11 @@ def apply_verb(meta):
     tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
     head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
     if "control" in meta:
-        if settings and rc:
+        if verb in ("pause", "enable"):
+            lines = switch_result(verb, rc, text)
+            icon = "⚠️" if lines[0].startswith("⚠️") or lines[-1].startswith("⚠️") else "✅"
+            head = "\n".join([f"{icon} {app} {verb} (request {meta['id']})", *lines])
+        elif settings and rc:
             head = f"⚠️ Settings change unverified (request {meta['id']}). Read settings before a new preview."
         head += f"\nWorker: {meta['control']['worker']}"
     if used.get("network_refused"):
@@ -2615,9 +2652,8 @@ def apply_verb(meta):
     if settings and not rc:
         # verified_settings already checked these rows against the approved diff.
         return head + "\n" + tail, rc
-    if rc and not settings:
-        head += ("\nChange unverified. Check status before retrying." if "control" in meta else
-                 "\nCheck the result before retrying.")
+    if rc and "control" not in meta:
+        head += "\nCheck the result before retrying."
     if len(text.strip()) > NOTICE_OUTPUT:
         tail = "… Earlier output omitted.\n" + tail
     return approval.Detailed.build(head, "App output (unverified):\n" + tail) if tail else head, rc

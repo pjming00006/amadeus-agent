@@ -12,6 +12,7 @@
 """
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -609,6 +610,61 @@ class PRGateTest(JobsDirTest):
         self.assertEqual(send.call_args.kwargs["buttons"], [("Release", f"joblease:lease:{jid}")])
         return dev_jobs.load_job(jid)
 
+    def test_long_conflict_card_keeps_release_with_target_and_rejects_rewritten_lease(self):
+        from chat import telegram_api, telegram_format
+        from devjobs.dev_job_sync import NeedsAttention
+        from ra_common.text import Detailed
+
+        support.add_wake_bot_src()
+        with mock.patch.dict(os.environ, {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets"}):
+            import bridge_taps
+            import handler
+            import telegram_bot
+            import telegram_cards
+
+        holder = job("hold01", status="running", pr_number=193, branch="agent/change", scope=["src/**"])
+        client = telegram_api.Telegram("test")
+        client.call = mock.Mock(return_value={"ok": True, "result": {"message_id": 17}})
+        runner = dev_jobs.Runner(holder, notice_sender(client), 42, 42)
+        self.addCleanup(runner.logf.close)
+        paths = ["src/😀<&>\n" + "nested/" * 300 + str(i) for i in range(6)]
+        with mock.patch.object(runner, "publish_followups", return_value=[]):
+            runner.finish_needs_attention(NeedsAttention("Check failed", paths, "Failed check\n" + "😀" * 3200))
+        client.call.assert_called_once()
+        params = client.call.call_args.kwargs
+        text = params["text"]
+        self.assertLessEqual(telegram_format.size(text), telegram_api.TG_LIMIT - 350)
+        self.assertTrue(text.endswith("…"))
+        self.assertIn("Failed check", text)
+        self.assertIn("src/😀<&>�nested", text)
+        visible = text.partition(Detailed.marker)[0]
+        for line in ("⚠️ Job hold01 needs attention", "Conflicts: 6", "Not ready to merge", "Lease: held by PR #193"):
+            self.assertIn(line, visible)
+        self.assertNotIn("nested", visible)
+        button = params["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["text"], "Release")
+
+        def tap(shown):
+            entities = telegram_format.notice_entities(shown, getattr(Detailed.restore(shown), "detail", ""))
+            if shown == text:
+                self.assertEqual(entities, params["entities"])
+            msg = {"chat": {"id": 42, "type": "private"}, "message_id": 17, "text": shown,
+                   "entities": entities, "reply_markup": params["reply_markup"]}
+            cq = {"id": "tap", "data": button["callback_data"], "from": {"id": 42}, "message": msg}
+            with (mock.patch.object(handler, "ALLOWED_USER_IDS", {"42"}), mock.patch.object(handler, "CHAT_QUEUE_URL", "q"),
+                  mock.patch.object(telegram_bot, "answer_callback"), mock.patch.object(handler, "queue_for_bridge",
+                                                                                      return_value="") as queue):
+                bridge_taps.handle_job_release_callback(telegram_cards.parse(cq))
+            body = queue.call_args.args[0]
+            return dev_job_gates.request_release(body)
+
+        short_card, _ = dev_job_gates.release_card("hold01")
+        for changed in (text.replace("#193", "#194"), text.replace("Not ready to merge", "Ready to merge"), short_card):
+            self.assertIn("Card changed", tap(changed))
+            self.assertFalse(dev_job_gates.load().get("released_leases"))
+        self.assertIn("Lease released", tap(text))
+        self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "owner"})
+
     def test_findings_hold_until_github_merge_or_close(self):
         for index, (merged, reason) in enumerate(((True, "merged"), (False, "closed")), 1):
             with self.subTest(reason=reason):
@@ -700,11 +756,11 @@ class PRGateTest(JobsDirTest):
         holder = self.findings_left()
         dev_jobs.save_job(job("next01", scope=["src/x.py"]))
         dev_jobs.save_job(job("dep001", scope=["docs/**"], after=[holder["id"]]))
-        response = dev_job_gates.request_release(holder["id"], "lease", "t_12345678")
+        response = support.release_job(holder["id"], "lease", "t_12345678")
         self.assertIn("Lease released", response)
         self.assertEqual(ids(self.startable()[0]), ["next01"])
         self.assertEqual(self.startable()[1]["dep001"], "after hold01 (#193 not merged)")
-        self.assertIn("Nothing to release", dev_job_gates.request_release(holder["id"], "lease", "t_12345678"))
+        self.assertIn("Nothing to release", support.release_job(holder["id"], "lease", "t_12345678"))
         events = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
         self.assertEqual(events[-1]["meta"]["trigger"], "owner")
 
@@ -754,7 +810,7 @@ class PRGateTest(JobsDirTest):
         self.assertEqual(self.startable()[0], [])
         dev_jobs.save_job(job("first2", "cancelled", repo="other"))
         self.assertIn("Blocked: first2 cancelled", dev_jobs.describe(dep))
-        self.assertIn("Dependencies released", dev_job_gates.request_release("second", "after", "t_12345678"))
+        self.assertIn("Dependencies released", support.release_job("second", "after", "t_12345678"))
         self.assertEqual(ids(self.startable()[0]), ["second"])
         self.assertEqual(dev_jobs.load_job("second"), dep)
 
@@ -778,7 +834,7 @@ class PRGateTest(JobsDirTest):
         start, waits = self.startable()
         self.assertEqual(start, [])
         self.assertEqual(waits, {jid: "Blocked: first1 (#193 closed without merging)" for jid in ("second", "later1")})
-        dev_job_gates.request_release("second", "after", "t_12345678")
+        support.release_job("second", "after", "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["second"])
 
 
@@ -828,7 +884,7 @@ class DependencyPollTest(JobsDirTest):
         dev_jobs.save_job(job("ended1", "done", after=["first1"]))
         for i, after in enumerate((["first1"], ["first3"], ["first4"], ["first5"], ["first6"], ["absent"])):
             dev_jobs.queue_job(job(f"wait0{i}", after=after))
-        dev_job_gates.request_release("wait00", "after", "t_12345678")
+        support.release_job("wait00", "after", "t_12345678")
         dev_job_gates.record_pr_states("ra", {5: "merged", 6: "closed"}, 1, "t_12345678")
         self.tick(60)
         dev_jobs.save_job(dict(dev_jobs.load_job("wait02"), after=["first1"]))  # changed after signing
@@ -841,12 +897,12 @@ class DependencyPollTest(JobsDirTest):
     def test_close_stays_blocked_and_release_stops_reads(self):
         dev_jobs.save_job(job("first1", "done", pr_number=10, verdict="changes"))
         dev_jobs.queue_job(job("wait01", after=["first1"]))
-        dev_job_gates.request_release("first1", "lease", "t_12345678")
+        support.release_job("first1", "lease", "t_12345678")
         self.request.return_value = {"state": "closed", "merged": False}
         self.tick(30)
         self.assertIn("closed without merging", dev_jobs.startable(dev_jobs.list_jobs())[1]["wait01"])
         self.tick(60)
-        dev_job_gates.request_release("wait01", "after", "t_12345678")
+        support.release_job("wait01", "after", "t_12345678")
         self.tick(90)
         self.assertEqual(ids(dev_jobs.startable(dev_jobs.list_jobs())[0]), ["wait01"])
         self.assertEqual(self.request.call_count, 1)
@@ -890,7 +946,7 @@ class DependencyPollTest(JobsDirTest):
         self.poll.tick(dev_jobs.list_jobs())
         try:
             self.assertTrue(entered.wait(2))
-            dev_job_gates.request_release("wait01", "after", "t_12345678")
+            support.release_job("wait01", "after", "t_12345678")
         finally:
             finish.set()
             self.poll.thread.join(2)
@@ -1121,7 +1177,7 @@ class AutoReleaseTest(JobsDirTest):
         # The owner's Release tap within the window: no auto-release or notice afterwards.
         dev_job_gates._path().unlink()
         dev_jobs.job_path("cont01").unlink()
-        dev_job_gates.request_release("hold01", "lease", "t_12345678")
+        support.release_job("hold01", "lease", "t_12345678")
         self.assertEqual(self.release(now=self.now + 86400), [])
         self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "owner"})
         self.assertEqual([e["meta"].get("actor") for e in self.release_events() if e["trace_id"] == "t_12345678"],

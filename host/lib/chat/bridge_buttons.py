@@ -121,11 +121,10 @@ ACTIONS = {
     "retry_job": Action(retry_job, via="answer", name="retry", thread=True),
     "decide_job": Action(lambda b, t: (job_failures.tap_decision, b.notices, t.body), name="decide", thread=True,
                          owner_only=True, delete=AFTER),
-    "release_job": Action(lambda b, t: (dev_job_gates.request_release, t.token, t.body.get("release_kind"),
-                                        t.trace_id), via="answer", name="release"),
-    "sync_pr": Action(lambda b, t: (pr_sync.tap, t.token, t.body["chat_id"]), via="answer", name="sync", thread=True),
-    # The Lambda already said "Ignored": no reply.
-    "sync_ignore": Action(lambda b, t: (pr_sync.ignore, t.token, b.notices, getattr(b, "owner", None)), via=None,
+    "release_job": Action(lambda b, t: (dev_job_gates.request_release, t.body), via="answer", name="release"),
+    "sync_pr": Action(lambda b, t: (pr_sync.tap, t.body), via="answer", name="sync", thread=True),
+    # The wake bot already acknowledged the request on the card.
+    "sync_ignore": Action(lambda b, t: (pr_sync.ignore, t.body, b.notices, getattr(b, "owner", None)), via=None,
                           thread=True),
     "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
 }

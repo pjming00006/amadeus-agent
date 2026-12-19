@@ -70,6 +70,27 @@ class OwnerNoticeTest(unittest.TestCase):
         self.assertIn("\n\n✅ Done", edited["text"])
         self.assertLessEqual(telegram_format.size(edited["text"]), telegram_notices.TEXT_LIMIT)
 
+    def test_result_and_stale_edits_retry_only_definite_entity_refusals(self):
+        card = Detailed.build("⚠️ Job abc123 needs attention", "Paths: 😀 <&>")
+        ref = self.channel.message_ref(owner_notice.Private(42), 7)
+        for edit in (lambda: self.channel.edit_notice(ref, card.with_footer("🗑 Out of date")),
+                     lambda: self.channel.finish_card(ref, card, "✅ Done",
+                                                      presentation=telegram_format.notice_entities(card, card.detail))):
+            self.client.call.reset_mock()
+            self.client.call.side_effect = [{"ok": False, "error_code": 400, "description": "can't parse entities"},
+                                            {"ok": True}]
+            self.assertTrue(edit())
+            first, retry = self.client.call.call_args_list
+            self.assertEqual(first.args, ("editMessageText",))
+            self.assertEqual(first.kwargs.pop("entities")[-1]["type"], "expandable_blockquote")
+            self.assertEqual(first, retry)
+            self.assertEqual(retry.kwargs["reply_markup"], {"inline_keyboard": []})
+            for error in (None, {"ok": False, "error_code": 400, "description": "message not found"}):
+                self.client.call.reset_mock()
+                self.client.call.side_effect = [error]
+                self.assertFalse(edit())
+                self.client.call.assert_called_once()
+
     def test_command_card_keeps_buttons_and_title_together_and_removes_buttons_on_edit(self):
         title = "🛠 Job abc123 needs a decision"
         text = f"**{title}**\n\n" + "< & " * 1250

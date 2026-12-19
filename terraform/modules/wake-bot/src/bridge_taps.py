@@ -115,6 +115,12 @@ def job_summary(tap):
     return visible
 
 
+def job_body(tap, **fields):
+    """The host compares the entire validated presentation with the delivered card before acting."""
+    return cards.bridge_body(tap, card_text=tap.text, card_label=tap.labels[0],
+                             card_folded=tap.markup == cards.FORMATTED, card_presentation=tap.formatting, **fields)
+
+
 def chat_button_ok(tap, verb, arg):
     """The tapped chat: button is one the bridge made: its label says what it does (the bridge's BUTTON
     names) and it sits under that card (its first line; a job's Retry under that job's failure message;
@@ -341,18 +347,18 @@ def handle_sync_callback(tap):
         activity.record("job", "ignore", "discarded", m[3], h.who(user_id), "PR conflicts card")
         if h.CHAT_QUEUE_URL:
             try:  # the host shows the next conflicting PR; it doesn't need to wake for that
-                h.send_to_bridge(cards.bridge_body(tap, command="sync_ignore", token=m[3]))
+                h.send_to_bridge(job_body(tap, command="sync_ignore", token=m[3]))
             except Exception as e:  # noqa: BLE001 (the next scan sends the same card again; nothing else lost)
                 print(f"sync ignore {m[3]}: not queued: {e!r}")
-        cards.toast(tap, "Ignored")
-        return cards.append_result(tap, "🗑 Ignored. No sync job queued.")
+        cards.toast(tap, "Ignore requested")
+        return cards.append_result(tap, "🗑 Ignore requested. No sync job queued.")
     card, which = m[1], m[2]
     subject, details = f"sync #{which}", {"card": card, "pr": which}
     if not h.CHAT_QUEUE_URL:
         activity.record("job", "sync", "failed", card, h.who(user_id), subject, dict(details, reason="chat not set up"))
         return cards.append_result(tap, "⚠️ Telegram chat isn't set up")
     try:
-        note = h.queue_for_bridge(cards.bridge_body(tap, command="sync_pr", token=f"{card}:{which}"))
+        note = h.queue_for_bridge(job_body(tap, command="sync_pr", token=f"{card}:{which}"))
     except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: the buttons stay, so the owner can tap again)
         print(f"sync callback {tap.data}: not queued: {e!r}")
         activity.record("job", "sync", "failed", card, h.who(user_id), subject,
@@ -389,8 +395,8 @@ def handle_job_release_callback(tap):
         activity.record("job", action, "failed", jid, actor, subject, dict(details, reason="not_setup"))
         return cards.ack(tap, "Telegram chat isn't set up.")
     try:
-        note = h.queue_for_bridge(cards.bridge_body(tap, command="release_job", token=jid, release_kind=kind,
-                                                    trace_id=trace_id))
+        note = h.queue_for_bridge(job_body(tap, command="release_job", token=jid, release_kind=kind,
+                                           trace_id=trace_id))
     except Exception:  # noqa: BLE001
         activity.record("job", action, "failed", jid, actor, subject, dict(details, reason="dispatch_failed"))
         return cards.ack(tap, "❌ Release request failed. Try again.")
@@ -418,19 +424,17 @@ def handle_job_decision_callback(tap):
     if not owner or not label or not tap.place or not tap.message:
         record("refused", "not_allowed")
         return cards.ack(tap, "Not allowed.")
-    text = tap.text or ""
     first = job_summary(tap).split("\n", 1)[0].strip("*")
     title = f"🛠 Job {jid} needs a decision"
     labels = tap.labels
-    if (first != title and not first.startswith(title + " · ")) or not labels or any(
-            button not in (label, f"⭐ {label}") for button in labels):
+    if (first != title and not first.startswith(title + " · ")) or not labels or not tap.label_is(labels[0]) or (
+            labels[0] not in (label, f"⭐ {label}")):
         record("refused", "wrong_card")
         return cards.ack(tap, NOT_OWN_CARD)
     if not h.CHAT_QUEUE_URL:
         record("failed", "not_setup")
         return cards.ack(tap, "Telegram chat isn't set up.")
-    body = cards.bridge_body(tap, command="decide_job", token=f"{jid}:{choice}", card_text=text,
-                             card_presentation=tap.formatting, trace_id=trace_id)
+    body = job_body(tap, command="decide_job", token=f"{jid}:{choice}", trace_id=trace_id)
     try:
         h.send_to_bridge(body)
     except Exception:  # noqa: BLE001 (keep the buttons so the owner can retry)

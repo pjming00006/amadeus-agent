@@ -17,6 +17,7 @@ fake GitHub and Telegram.
   without waking it, Sync All is refused, each recorded through activity.record
 """
 
+import contextlib
 import inspect
 import io
 import json
@@ -140,10 +141,18 @@ class GitCase(unittest.TestCase):
     def edits(self):
         return getattr(self.tg, "edits", [])
 
+    def presentation(self, token):
+        card = next((s for s in self.tg.sent if s["buttons"] and token.split(":")[0] in s["buttons"][0][0][1]), None)
+        sync = ":" in token
+        return {"token": token, "chat_id": 1, "message_id": card["ids"][0] if card else None,
+                "command": "sync_pr" if sync else "sync_ignore",
+                "card_label": card["buttons"][0][0 if sync else 1][0] if card else "",
+                "card_text": card["text"] if card else None}
+
     def tap(self, token):
         with mock.patch.object(pr_sync.accounts, "require_logged_in", lambda agent, account: None), \
                 mock.patch.object(pr_sync.host_config, "default_agent", lambda: "claude"):
-            return pr_sync.tap(token, 1)
+            return pr_sync.tap(self.presentation(token))
 
     def queued(self):
         return [j for j in dev_jobs.list_jobs() if j["status"] == "queued"]
@@ -400,11 +409,11 @@ class ProgressionTest(GitCase):
         with mock.patch.object(dev_jobs, "github_repo", lambda d: "owner/repo"), \
                 mock.patch.object(dev_jobs, "GitHubAuth", lambda repo, note: auth), \
                 mock.patch.object(dev_jobs, "GitHub", lambda a, repo: self.gh):
-            self.assertEqual(pr_sync.ignore(card, notice_sender(self.tg), 1), "r")
+            self.assertEqual(pr_sync.ignore(self.presentation(card), notice_sender(self.tg), 1), "r")
             self.assertTrue(pr_sync.wait_for_rescans())
         self.assertEqual(self.cards()[-1].split("\n")[2], "#78 · A change")  # the rescan sent #78's card
         self.assertEqual(self.edits(), [])  # the ignored card isn't touched (the Lambda marked it)
-        self.assertIsNone(pr_sync.ignore(card, notice_sender(self.tg), 1))  # a second Ignore changes nothing
+        self.assertIsNone(pr_sync.ignore(self.presentation(card), notice_sender(self.tg), 1))  # a second Ignore changes nothing
         self.assertTrue(self.tap(f"{card}:76").startswith("⚠️ Card out of date"))
         self.merge_branch("agent/b-bbbbbb", 77)
         self.assertEqual(self.scan(), 76)  # a new main commit: #76 is the oldest again
@@ -480,7 +489,7 @@ class TapTest(GitCase):
         def refuse(agent, account):
             raise ValueError(f"{agent} ({account}) isn't logged in")
         with mock.patch.object(pr_sync.accounts, "require_logged_in", refuse):
-            out = pr_sync.tap(f"{card}:76", 1)
+            out = pr_sync.tap(self.presentation(f"{card}:76"))
         self.assertIn("#76 · not queued: codex (alt) isn't logged in", out)
         self.assertTrue(out.startswith("⚠️ Nothing queued"))
         self.assertEqual(self.scan(), 76)  # a fresh card to tap once the login is back
@@ -643,7 +652,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_sync_tap_reaches_the_bridge_and_runs_on_a_thread(self):
         """The bug this fixes: sync_pr wasn't among the bridge's button commands, so the tap was dropped."""
-        with mock.patch.object(pr_sync, "tap", lambda token, chat: f"🛠 Sync job queued\n{token} {chat}"):
+        with mock.patch.object(pr_sync, "tap", lambda body: f"🛠 Sync job queued\n{body['token']} {body['chat_id']}"):
             self.dispatch({"command": "sync_pr", "chat_id": 42, "user_id": "42", "token": "abcd1234:76"})
             self.wait(lambda: self.tg.sent)
         self.assertEqual(self.tg.sent[0]["text"], "🛠 Sync job queued\nabcd1234:76 42")
@@ -654,7 +663,8 @@ class BridgeTest(unittest.TestCase):
         with mock.patch.object(pr_sync, "ignore", lambda *a: calls.append(a)):
             self.dispatch({"command": "sync_ignore", "chat_id": 42, "user_id": "42", "token": "abcd1234"})
             self.wait(lambda: calls)
-        self.assertEqual(calls, [("abcd1234", self.bridge.notices, 42)])
+        self.assertEqual(calls[0][0]["token"], "abcd1234")
+        self.assertEqual(calls[0][1:], (self.bridge.notices, 42))
         self.assertEqual(self.tg.sent, [])
 
     def test_only_allowlisted_users(self):
@@ -728,6 +738,43 @@ class LambdaTapTest(unittest.TestCase):
                                          "message": msg})
         return json.loads(r["body"]) if r["body"].startswith("{") else r["body"]
 
+    def test_folded_taps_bind_the_stored_target_warning_and_message(self):
+        from chat import telegram_format
+        from ra_common.text import Detailed
+        card = {"repo": "o/r", "chat_id": "1", "message_id": "7", "text": self.TEXT,
+                "status": "open", "prs": [{"number": 76, "branch": "agent/abc"}], "base_sha": "f" * 40}
+        state = {"cards": {"abcd1234": card}, "repos": {"o/r": {"live": "abcd1234"}}}
+        with (mock.patch.object(pr_sync, "locked_state", lambda: contextlib.nullcontext(state)),
+              mock.patch.object(pr_sync, "stale_reason", return_value=None),
+              mock.patch.object(pr_sync, "set_status") as mark, mock.patch.object(pr_sync, "busy_prs", return_value={}),
+              mock.patch.object(pr_sync, "queue_sync", return_value={"id": "abc123"}) as sync):
+            for shown in (self.TEXT.replace("o/r", "o/other"), self.TEXT.replace("#76 ·", "#78 ·"),
+                          self.TEXT.replace("not run (conflicts)", "passed"), self.TEXT):
+                entities = telegram_format.notice_entities(shown, Detailed.restore(shown).detail)
+                self.assertEqual(entities[-1]["type"], "expandable_blockquote")
+                for button in self.keyboard[0]:
+                    msg = {"message_id": 7, "chat": {"id": 1}, "text": shown, "entities": entities,
+                           "reply_markup": {"inline_keyboard": self.keyboard}}
+                    self.queued.clear()
+                    self.chat_tap({"id": "cb", "data": button["callback_data"], "from": {"id": 42}, "message": msg})
+                    if not self.queued:
+                        self.assertIn("#78 ·", shown)
+                        self.assertEqual(button["text"], "Sync #76")
+                        continue
+                    body, = self.queued
+                    action = pr_sync.tap if body["command"] == "sync_pr" else pr_sync.ignore
+                    action(dict(body, message_id=8))
+                    action(dict(body, chat_id=2))
+                    mark.assert_not_called()
+                    action(body)
+                    if shown == self.TEXT:
+                        mark.assert_called_once()
+                        mark.reset_mock()
+                    else:
+                        mark.assert_not_called()
+                        sync.assert_not_called()
+            sync.assert_called_once()
+
     def test_sync_queues_wakes_and_removes_the_buttons(self):
         edit = self.tap("chat:sync:abcd1234:76")
         self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("sync_pr", "abcd1234:76")])
@@ -744,7 +791,7 @@ class LambdaTapTest(unittest.TestCase):
         edit = self.tap("chat:syncignore:abcd1234")
         self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("sync_ignore", "abcd1234")])
         self.assertEqual(self.started, [])
-        self.assertIn("🗑 Ignored. No sync job queued.", edit["text"])
+        self.assertIn("🗑 Ignore requested. No sync job queued.", edit["text"])
         self.assertNotIn("reply_markup", edit)
         self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "owner", "PR conflicts card")])
 

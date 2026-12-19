@@ -1057,7 +1057,7 @@ def apply_approval(token, now=None, cfg=None):
           request_id=rid)
     if token["a"] == "discard":
         log_event("discarded", request=rid, hash=h, by_telegram=token["u"])
-        return f"🗑 Calendar change discarded\nRequest: {rid}\nEvent: {title}"
+        return approval.Detailed.build(f"🗑 Calendar change discarded\nEvent: {title}", f"Request: {rid}")
     log_event("approved", request=rid, hash=h, by_telegram=token["u"], action=action, calendar=meta["calendar"],
               event_id=(meta.get("event") or {}).get("id"))
     cal = Calendar(load_config() if cfg is None else cfg)
@@ -1091,8 +1091,7 @@ def apply_approval(token, now=None, cfg=None):
         lines.append(f"When: {when_of(meta['body'], tz)}")
     if out.get("htmlLink"):
         lines.append(f"Link: {clean(out['htmlLink'], 500)}")
-    lines.append(f"Request: {rid}")
-    return "\n".join(lines)
+    return approval.Detailed.build("\n".join(lines), f"Request: {rid}")
 
 
 def cmd_approval(stdin):

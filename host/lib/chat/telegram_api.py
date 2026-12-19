@@ -8,6 +8,7 @@ import urllib.request
 
 from chat import telegram_format
 from host_config import log  # noqa: F401  (same directory)
+from ra_common.text import clip_units
 from ra_common.user_settings import CHAT_MESSAGE
 
 TG_LIMIT = CHAT_MESSAGE  # Telegram caps messages at 4096 characters
@@ -84,6 +85,15 @@ class Telegram:
             log(f"telegram {method} failed: {e}")
             return None
 
+    def _with_entities(self, method, **params):
+        """Only a definite rejection of optional formatting warrants a plain retry."""
+        answer = self.call(method, **params)
+        if (params.get("entities") and answer and not answer.get("ok") and answer.get("error_code") == 400
+                and "entit" in str(answer.get("description")).lower()):
+            del params["entities"]
+            return self.call(method, **params)
+        return answer
+
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
              errors=None, sent=None, lead=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
@@ -127,10 +137,7 @@ class Telegram:
         def call(params, **extra):
             if silent:
                 params["disable_notification"] = True
-            answer = self.call("sendMessage", **params, **extra)
-            if (detail and extra.get("entities") and answer and not answer.get("ok")
-                    and answer.get("error_code") == 400 and "entit" in answer.get("description", "").lower()):
-                answer = self.call("sendMessage", **params)  # definite refusal, same visible text and buttons
+            answer = self._with_entities("sendMessage", **params, **extra)
             mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
             if mid:
                 ids.append(mid)
@@ -184,15 +191,13 @@ class Telegram:
     def edit(self, chat_id, message_id, text):
         """Replace a system message's text (first line bold, as send() makes it) and remove its buttons
         (lib/devjobs/pr_sync.py marks an out-of-date card). -> True when Telegram took it."""
-        shown = text
-        if telegram_format.size(text) > TG_LIMIT:
-            shown = text.encode("utf-16-le")[:2 * (TG_LIMIT - 1)].decode("utf-16-le", "ignore") + "…"
+        shown = clip_units(text, TG_LIMIT)
         params = {"chat_id": chat_id, "message_id": message_id, "text": shown,
                   "disable_web_page_preview": True, "reply_markup": {"inline_keyboard": []}}
         bold = telegram_format.notice_entities(shown, getattr(text, "detail", ""))
         if bold:
             params["entities"] = bold
-        answer = self.call("editMessageText", **params)
+        answer = self._with_entities("editMessageText", **params)
         return bool(answer and answer.get("ok"))
 
     def edit_text(self, chat_id, message_id, text, html=False, buttons=None, *, entities=None):
@@ -204,7 +209,7 @@ class Telegram:
             params["reply_markup"] = {"inline_keyboard": []}
         if entities:
             params["entities"] = entities
-        answer = self.call("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
+        answer = self._with_entities("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
         return bool(answer and answer.get("ok"))
 
     def edit_buttons(self, chat_id, message_id, buttons=None):

@@ -611,6 +611,17 @@ def write_provider(ra_root, name, body=""):
     return path
 
 
+def release_job(job_id, kind, trace_id):
+    """Tap the current /job release card."""
+    from devjobs import dev_job_gates
+    client = FakeTelegram(ids=True)
+    dev_job_gates.send_release_card(notice_sender(client), 42, job_id)
+    card = client.sent[0] if client.sent else {}
+    return dev_job_gates.request_release({"token": job_id, "release_kind": kind, "trace_id": trace_id,
+                                          "chat_id": 42, "message_id": card.get("ids", [None])[0],
+                                          "card_text": card.get("text"), "card_label": "Release"})
+
+
 def notice_sender(client):
     from chat.telegram_notices import TelegramNotices
 

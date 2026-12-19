@@ -1237,6 +1237,26 @@ class LambdaTest(unittest.TestCase):
 
 
 class BridgeTest(unittest.TestCase):
+    def test_status_keeps_usage_and_waiting_visible_and_folds_only_endpoints(self):
+        tg = support.FakeTelegram()
+        out = ("Switch: on\nSet up: yes (Mac 192.0.2.1:9000)\nMac proxy: offline\n"
+               "Laptop browser: reachable (Mac 192.0.2.1:9001)\nToday: 2 of 3 automatic opens\nWaiting approvals: 1")
+        result = types.SimpleNamespace(returncode=0, stdout=out.encode(), stderr=b"")
+        email_relay.run_homeline_status(notice_sender(tg), {"chat_id": 7}, mock.Mock(return_value=result))
+        card = tg.sent[-1]["text"]
+        visible = card.removesuffix(card.detail)
+        for text in ("Switch: on", "Mac proxy: offline", "Laptop browser: reachable", "Today: 2", "Waiting approvals: 1"):
+            self.assertIn(text, visible)
+        self.assertNotIn("192.0.2.1", visible)
+        self.assertIn("192.0.2.1:9001", card.detail)
+        result.returncode, result.stderr = 1, ("x" * 400 + "tail <&>").encode()
+        for status in (email_relay.run_sendas_status, email_relay.run_homeline_status):
+            status(notice_sender(tg), {"chat_id": 7}, mock.Mock(return_value=result))
+            card = tg.sent[-1]["text"]
+            self.assertIn("… ", card.detail)
+            self.assertIn("tail <&>", card.detail)
+            self.assertNotIn("tail", card.removesuffix(card.detail))
+
     def test_relays_to_ra_homeline(self):
         calls, sent = [], []
         tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append(text))

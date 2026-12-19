@@ -651,6 +651,16 @@ class DecisionTurnTest(BridgeBase):
         self.assertEqual((first["chat_id"], first["ids"], card["chat_id"]), (self.ORIGIN_CHAT, [], self.DEV_CHAT))
         self.assertIn("No recommendation: agent unavailable", card["text"])
         self.assertEqual([label for label, _ in card["buttons"]], ["Continue", "Accept", "Stop"])
+        body = {"token": f"{JOB}:continue", "trace_id": "t_1234567812345678", "chat_id": card["chat_id"],
+                "message_id": card["ids"][0], "card_text": card["text"], "card_label": "Continue"}
+        self.assertIn("Sent here", card["text"])
+        with mock.patch.object(dev_job_decision, "submit", return_value=("ok", None, None)) as submit:
+            for altered in (dict(body, chat_id=self.ORIGIN_CHAT), dict(body, card_label="⭐ Continue"),
+                            dict(body, card_text=first["text"])):
+                self.assertEqual(job_failures.tap_decision(self.bridge.notices, altered), ("refused", "wrong_card"))
+            submit.assert_not_called()
+            self.assertEqual(job_failures.tap_decision(self.bridge.notices, body), ("ok", None))
+            submit.assert_called_once()
 
     def test_failed_job_still_uses_dev_chat(self):
         self.failed(**self.set_up_dev_chat())
@@ -747,7 +757,8 @@ class DecisionTurnTest(BridgeBase):
             import telegram_bot
 
         job = self.decision_job(kind="final", pr_number=7, github_repo="o/r", review_commit=CHECKED_HEAD,
-                                decision_findings=[{"file": "host/x.py", "line": 9, "issue": "loop ends early"}],
+                                decision_findings=[{"file": "host/x.py", "line": 9, "issue": "loop ends early",
+                                                    "severity": "blocker"}],
                                 trace_id="t_0123456789abcdef")
         self.assertIsNone(dev_job_decision.attest(job))
         self.replies = [("card", "Open findings remain.\nDECISION: more1", "ok")]
@@ -791,6 +802,17 @@ class DecisionTurnTest(BridgeBase):
             hidden = "── Details ──" + forged.partition("── Details ──")[2]
             self.assertIsNone(tap("moved", dict(cq, message=dict(cq["message"], text=forged,
                                                                   entities=telegram_format.notice_entities(forged, hidden)))))
+            from ra_common.text import Detailed
+            original = card["text"]
+            for changed in (original.replace("Open findings: 1", "Open findings: 0"),
+                            original.replace("⚠️ Blockers: 1\n", ""),
+                            original.replace("⚠️ Blockers: 1\n", "") + "\n⚠️ Blockers: 1",
+                            original.replace("/pull/7", "/pull/8")):
+                self.assertNotEqual(changed, original)
+                valid = telegram_format.notice_entities(changed, Detailed.restore(changed).detail)
+                self.assertTrue(tap("altered", dict(cq, message=dict(cq["message"], text=changed, entities=valid))))
+                self.assertFalse(dev_job_decision.decision_path(JOB).exists())
+                self.assertEqual(support.agent_actions("bridge.decide_job")[-1]["outcome"], "refused")
             for cached in ({}, {"prs": {job["repo"]: {"7": "open"}}}):
                 with (
                     mock.patch.object(dev_job_gates, "load", return_value=cached),
@@ -802,7 +824,7 @@ class DecisionTurnTest(BridgeBase):
                 self.assertFalse(dev_job_decision.decision_path(JOB).exists())
                 self.assertEqual(len(dev_jobs.list_jobs()), 1)
             with mock.patch.object(FakeGitHub, "get_pr", side_effect=OSError):
-                self.assertTrue(tap("unverified"))
+                self.assertTrue(tap("unverified", dict(cq, message=dict(cq["message"], entities=[]))))
             self.assertIn("GitHub couldn't confirm the PR is open", self.tg.sent[-1]["text"])
             self.assertFalse(dev_job_decision.decision_path(JOB).exists())
             self.assertEqual(len(self.tg.text_edits), 2, "keep the buttons after a temporary lookup failure")

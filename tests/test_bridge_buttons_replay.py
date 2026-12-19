@@ -161,16 +161,16 @@ def recording(bridge):
         bridge.note("job_failures.tap_decision", notices, body)
         return "ok", None
 
-    def request_release(token, kind, trace_id):
-        bridge.note("dev_job_gates.request_release", token, kind, trace_id)
+    def request_release(body):
+        bridge.note("dev_job_gates.request_release", body)
         return "released"
 
-    def sync_tap(token, chat_id):
-        bridge.note("pr_sync.tap", token, chat_id)
+    def sync_tap(body):
+        bridge.note("pr_sync.tap", body)
         return "synced"
 
-    def sync_ignore(token, notices, owner):
-        bridge.note("pr_sync.ignore", token, notices, owner)
+    def sync_ignore(body, notices, owner):
+        bridge.note("pr_sync.ignore", body, notices, owner)
 
     def write_action(*args, **kwargs):
         bridge.note("trace", args, kwargs)
@@ -199,7 +199,7 @@ def cases():
             body["token"] = token
         if command == "release_job":
             body["release_kind"] = "lease"
-        if command == "decide_job":
+        if command in ("decide_job", "sync_pr", "sync_ignore", "release_job"):
             body["card_text"] = "card"
         name = f"{command}/{who}/{'trace' if trace else 'no-trace'}/{token or 'no-token'}"
         yield name, body

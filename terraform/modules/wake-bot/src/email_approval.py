@@ -87,7 +87,7 @@ import unicodedata
 
 import activity
 import cards
-from ra_common.text import Detailed
+from ra_common.text import Detailed, clip_units
 import chats
 import handler as h
 import owner_decision
@@ -246,8 +246,7 @@ def handle_notice(req, kind="email"):
         return {"ok": False, "error": "bad notice"}
     line = delivery_note(("approval", kind), reason) if reason else None
     room = TG_MAX - (1 + utf16_len(line) if line else 0)
-    if utf16_len(text) > room:
-        text = text.encode("utf-16-le")[:2 * (room - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
+    text = clip_units(text, room)
     detail = cards.detail_section(text) if req.get("detailed") is True else ""
     if line:
         text = with_note(text, line)

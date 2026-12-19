@@ -288,10 +288,7 @@ class Controls:
         self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
         parts = text.split()
         if self.tb.command_name(text) == "job" and len(parts) > 1:
-            card = dev_job_gates.release_card(parts[1])
-            if card:
-                message, buttons = card
-                self.notices.send_text(owner_notice.Origin(chat_id), message, buttons=buttons, silent=True)
+            dev_job_gates.send_release_card(self.notices, chat_id, parts[1])
 
     def cmd_stopjob(self, chat_id, text):
         outcome = ("error", "missing_outcome")

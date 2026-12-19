@@ -1463,6 +1463,13 @@ sudo ra-app siteControl archive <<< "$1"
         self.assertIn("missing secret(s) REPORT_TOKEN", self.main(self.app, "report")[2])
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_missing_or_contradictory_switch_receipt_is_unverified(self):
+        flags = "Owner enabled = yes\nChat available = no"
+        for text in (flags, "Verified action = pause\n" + flags,
+                     "Verified action = enable\n" + flags + "\nChat available = yes"):
+            self.assertIn("Change unverified", ra.switch_result("enable", 0, text)[0])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_signed_transitions_readback_and_trace(self):
         self.ready()
         self.upload("REPORT_TOKEN", self.report_token)
@@ -1485,9 +1492,16 @@ sudo ra-app siteControl archive <<< "$1"
                 self.assertIn("NOT applied yet", out.getvalue())
                 self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, verb, "--dry-run"])
                 prop = self.proposals()[-1]
-                self.assertIn("Worker: " + self.host, prop["text"])
-                self.assertIn("Repo: " + self.repo, prop["text"])
-                self.assertIn(self.sha[:12], prop["text"])
+                visible, raw = prop["text"].split(ra.approval.Detailed.marker)
+                self.assertIn("Worker: " + self.host, visible)
+                self.assertIn("Repo: " + self.repo, visible)
+                self.assertIn("Block new chat turns" if verb == "pause" else "Allow new chat turns", visible)
+                self.assertIn("incur charges", visible)
+                self.assertIn("Owner enabled = " + ("yes" if verb == "pause" else "no"), visible)
+                self.assertIn("Chat available = no", visible)
+                self.assertIn("unverified", visible)
+                self.assertIn("Approval code", raw)
+                self.assertIn(self.sha[:12], visible)
                 self.assertIn("[redacted]", prop["text"])
                 count = len(self.runs)
                 self.assertEqual(self.approve(self.token(prop, text="changed"))[0], 3)
@@ -1495,7 +1509,13 @@ sudo ra-app siteControl archive <<< "$1"
                 token = self.token(prop)
                 with mock.patch.object(ra.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(token).encode()))):
                     self.assertEqual(ra.main(["--approval"]), 0)
-                self.assertIn("Verified action = " + verb, out.getvalue())
+                result = json.loads(out.getvalue().splitlines()[-1])["text"]
+                summary, detail = result.split(ra.approval.Detailed.marker)
+                for row in ("Verified action = " + verb, "Owner enabled = " + enabled, "Chat available = no"):
+                    self.assertIn(row, summary)
+                    self.assertIn(row, detail)
+                if verb == "enable":
+                    self.assertIn("chat is unavailable", summary)
                 self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, verb, "--apply", "--confirm",
                                                          "e2f0bb24c24a85a548fa836b"])
                 self.assertEqual(self.approve(token)[0], 3)
@@ -1625,7 +1645,10 @@ sudo ra-app siteControl archive <<< "$1"
                 rc, result, _ = self.approve(self.token(prop))
                 self.assertEqual(rc, 1)
                 self.assertFalse(result["ok"])
-                self.assertIn(failure, result["text"])
+                visible, raw = result["text"].split(ra.approval.Detailed.marker)
+                self.assertIn("Change unverified", visible)
+                self.assertIn("Worker: " + self.host, visible)
+                self.assertIn(failure, raw)
                 self.assertIn(("app", "approve", "failed", prop["id"]), [c.args[:4] for c in record.call_args_list])
                 self.assertEqual(self.approve(self.token(prop))[0], 3)
                 run.assert_called_once()

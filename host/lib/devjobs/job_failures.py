@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 import accounts  # same directory
 import job_routes
 from chat import chat_selection
-from devjobs import dev_job_cards, dev_job_decision
+from devjobs import dev_job_cards, dev_job_decision, dev_job_gates
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
@@ -473,18 +473,22 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
             return notices.send_dev(backup, text, owner, run.what, note, trace_id=trace["trace_id"], **options)
 
         delivery["alternate"] = alternate
+    buttons = decision_buttons(job, recommendation)
     if reply:
         reply = reply[:CARD_REPLY_CHARS].rstrip() + ("…" if len(reply) > CARD_REPLY_CHARS else "")
         agent = selected.agent
         card = decision_card(job, label, reply, recommendation, chat_selection.name(selected.candidate.id))
-        sent = chat_delivery.send(notices, chat, card, owner, run.what,
-                                  buttons=decision_buttons(job, recommendation), **delivery)
+    else:
+        card = decision_card(job, label)
+    sent = chat_delivery.send(notices, chat, card, owner, run.what, buttons=buttons, **delivery)
+    dev_job_gates.remember_card(job["id"], "decision", sent,
+                                dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),
+                                {button.token: button.label for button in buttons}, card)
+    if reply:
         conv_id = unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
                                       profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
     else:
-        sent = chat_delivery.send(notices, chat, decision_card(job, label), owner, run.what,
-                                  buttons=decision_buttons(job), **delivery)
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, outcome=outcome,
                                       agent=selected.agent if selected else None,
                                       profile_id=selected.candidate.id if selected and selected.candidate else None)
@@ -499,6 +503,12 @@ def tap_decision(notices, body):
     job_id, _, choice = str(body.get("token") or "").partition(":")
     if choice not in DECISION_BUTTONS or not body.get("message_id") or not body.get("card_text"):
         return "refused", "invalid_card"
+    job = load(job_id)
+    if not job or not job.get("decision") or not dev_job_gates.matches_card(
+            job_id, "decision", body, dev_job_decision.attestation(dev_job_decision.review_snapshot(job))):
+        notices.send_text(Origin(body["chat_id"]), notice("⚠️ Decision not recorded", ("Job", job_id),
+                                                         "The card doesn't match. Check /job before deciding."))
+        return "refused", "wrong_card"
     outcome, reason, message = dev_job_decision.submit(job_id, choice, trace_id=trace_id, verify_pr=True)
     if outcome == "ok":
         time_label = datetime.now(host_config.zone(host_config.owner_tz_name())).strftime("%H:%M")

@@ -12,6 +12,7 @@ import email_approval as approval
 import handler as h
 import owner_decision
 from ra_common import user_settings
+from ra_common.text import Detailed
 import settings_runtime
 from tgfmt import BUTTON, notice
 
@@ -60,10 +61,12 @@ def command(text, chat, user, date, update_id, headers):
         try:
             store = settings_runtime.store()
             if show_limits:
-                reply = notice("⚙️ Operational limits", "Editable quotas",
-                               "\n\n".join(user_settings.limit_lines(store.snapshot())) + "\n",
-                               "System ceilings (read-only)", "\n".join(user_settings.SYSTEM_CEILINGS),
-                               "Edit a quota with /settings set SETTING VALUE.")
+                quotas = user_settings.limit_lines(store.snapshot())
+                summary = notice("⚙️ Operational limits", ("Editable quotas", len(quotas)),
+                                 "Edit a quota with /settings set SETTING VALUE.",
+                                 "See details for current values, setting names and read-only ceilings.")
+                reply = Detailed.build(summary, "\n\n".join(quotas) + "\n\nSystem ceilings (read-only)\n"
+                                       + "\n".join(user_settings.SYSTEM_CEILINGS))
             elif not args:
                 value, source = store.effective("timezone")
                 reply = notice("⚙️ User settings", ("Time zone", f"{value} ({source})"),

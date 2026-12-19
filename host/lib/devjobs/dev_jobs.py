@@ -64,7 +64,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/
 import accounts  # same directory
 import cli_guard
 import execution_settings
-from chat import dev_chat, owner_notice
+from chat import dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
@@ -370,16 +370,14 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def tell(self, title, *lines, emoji="🛠", head=None, terminal=False, detail=None):
         """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (notice_format)."""
-        buttons = {}
-        if terminal and self.job in dev_job_gates.held_leases(list_jobs(), dev_job_gates.load()):
-            lines += (dev_job_gates.hold_notice(self.job),)
-            buttons["buttons"] = dev_job_gates.release_buttons(self.job, "lease")
+        held = terminal and self.job in dev_job_gates.held_leases(list_jobs(), dev_job_gates.load())
+        if held:
+            lines = (dev_job_gates.hold_notice(self.job), "Release lets overlapping jobs start.", *lines)
         msg, detail = dev_job_cards.job_update(self.job, title, lines, head, detail)
         self.note(Detailed.build(msg, detail))
         if self.tg:
             card = Detailed.build(f"{emoji} {msg}", clip_units(detail, 2500) if detail else "")
-            dev_chat.send(self.tg, self.chat_id, card, self.owner, self.job["id"],
-                          trace_id=self.job.get("trace_id"), **buttons)
+            dev_job_gates.send_update(self.job, self.tg, self.chat_id, self.owner, card, held)
 
     def update(self, **kw):
         self.job.update(kw)
