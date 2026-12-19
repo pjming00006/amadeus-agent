@@ -235,6 +235,8 @@ B64 = re.compile(r"[A-Za-z0-9+/=]{1,%d}" % MAX_CHUNK)
 ACTIONS = ("approve", "discard")
 SIGNING_DOMAIN = "ra-app-approval/v1"  # ra-drive's shares: "ra-drive-share/v1", ra-email's: "ra-email-approval/v1"
 BUILTIN_VERBS = frozenset({"status", "update", "put-file", "help"})
+SITE_TOKENS = {"check": "CONTROL_TOKEN", "pause": "CONTROL_TOKEN", "enable": "CONTROL_TOKEN",
+               "report": "REPORT_TOKEN"}
 RESERVED_ENV = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "IFS", "ENV", "BASH_ENV",
                           "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"})
 PROXY_ENV = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")  # -> the run's proxy (manifest "egress")
@@ -683,6 +685,13 @@ def validate_manifest(m, name):
             raise ManifestError(f"verb {vname}: dry_run, code and summary are only for approve verbs")
         out["verbs"][vname] = verb
     if app == "siteControl":
+        tokens = set(SITE_TOKENS.values())
+        if (out["verbs"].keys() != SITE_TOKENS.keys() or out["secrets"].keys() != tokens or out["files"]
+                or out["env"].keys() != tokens | {"CHAT_WORKER_HOST"}
+                or any(out["env"][t] != {"secret": t} or not out["secrets"][t]["redact"] for t in tokens)):
+            raise ManifestError("siteControl requires separate control and report tokens with output redaction.")
+        for verb, token in SITE_TOKENS.items():
+            out["verbs"][verb]["token"] = token
         # Bind the resolved manifest (including the fixed commands) to both kinds of signed approval.
         digest = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
         out["control"] = {"repo": repo, "worker": out["egress"][0], "manifest": digest}
@@ -727,7 +736,7 @@ def parse_options(m, verb, args):
     """The caller's arguments for a verb -> the option argv (manifest order). Only declared options, each
     at most once, each value matching its regex; nothing positional."""
     if "control" in m and (verb not in m["verbs"] or args):
-        raise Refused("Use check, pause or enable without arguments.")
+        raise Refused("Use check, report, pause or enable without arguments.")
     if verb not in m["verbs"]:
         raise Refused(f"{m['app']} has no verb {verb!r} (verbs: {', '.join(m['verbs'])}; built-ins: "
                       "status, update, put-file)")
@@ -1182,8 +1191,8 @@ def check_secret_value(m, name, data):
     spec = m["secrets"][name]
     if len(data) > spec["max_bytes"]:
         raise Refused(f"secret {name} is larger than {spec['max_bytes']} bytes")
-    if "control" in m and name == "CONTROL_TOKEN" and not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", data):
-        raise Refused("CONTROL_TOKEN must contain 64 lowercase hex characters.")
+    if "control" in m and not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", data):
+        raise Refused(f"{name} must contain 64 lowercase hex characters.")
     if spec["json"]:
         try:
             json.loads(data.decode("utf-8"))
@@ -1708,6 +1717,11 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
                               "request")
         if not os.path.exists(st["python"]):
             raise Failed(f"{app}'s venv is missing ({st.get('venv')}); run `sudo ra-app {app} update` to rebuild it")
+        if "control" in m:
+            # Scope the run before even checking for missing files. The pin still covers the full manifest.
+            token = v["token"]
+            m = dict(m, secrets={token: m["secrets"][token]},
+                     env={key: m["env"][key] for key in ("CHAT_WORKER_HOST", token)})
         secret_bytes = load_secrets(m, ident)
         if "control" in m and phase != "read":
             # Keep the token digest in the private request only. Rotation also invalidates a preview.
@@ -1733,6 +1747,8 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             if m["egress"] is not None:
                 egress = Egress(m, ident)
                 env.update(proxy_env())
+                if "control" in m and verb == "report":
+                    spec["env"] = {key: env[key] for key in ("CHAT_WORKER_HOST", "HTTPS_PROXY", "REPORT_TOKEN")}
                 spec["proxy_socket"] = egress.socket
             try:
                 if egress is not None:
@@ -2600,8 +2616,10 @@ def cmd_status(m):
                                    f"missing (owner: make app-add APP={app})"))
     lines.append("Secrets (names only):")
     for name, size in secret_status(m).items():
-        lines.append(f"  {name}: " + ("set" if size is not None else
-                                      f"MISSING (owner: make app-secret APP={app} NAME={name} FILE=...)"))
+        status = "set" if size is not None else f"MISSING (owner: make app-secret APP={app} NAME={name} FILE=...)"
+        if "control" in m and name == "REPORT_TOKEN" and size is None:
+            status = "optional (report unavailable)"
+        lines.append(f"  {name}: {status}")
     if m["inputs"]:
         lines.append("Inputs (put-file): " + ", ".join(m["inputs"]))
     lines.append("Network: " + ("any public host (no \"egress\" list)" if m["egress"] is None else
@@ -2847,7 +2865,7 @@ def run(argv, stdin=None):
     safe_args = [a for a in masked if not B64.fullmatch(a) or len(a) < 40][:12]
     if argv[:1] == ["siteControl"]:
         # Never log a rejected URL, credential or command supplied in place of a fixed verb.
-        known = BUILTIN_VERBS | {"check", "pause", "enable"}
+        known = BUILTIN_VERBS | SITE_TOKENS.keys()
         safe_args = argv[:2] if len(argv) > 1 and argv[1] in known else argv[:1]
     try:
         log_event("request", args=safe_args)
