@@ -263,10 +263,16 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_ga
             e[k] = v
     switches = host_config.instance_policy()
     e["RA_SHARED_MEMORY_ENABLED"] = "1" if switches.memory(switches.load())["enabled"] else "0"
-    p = subprocess.Popen(["bash", "-c", provider_script(provider, 'provider_chat "$1"', root, strict=True),
+    from tracing import turn_record  # lazily (it imports ra_common from host/rootlib)
+    call = 'provider_chat "$1"'
+    if e.get("RA_TASK_KIND") in turn_record.SUB_KINDS:
+        # A missing adapter function must never fall back to ordinary chat permissions.
+        e["RA_READONLY"] = "1"
+        e.pop("RA_TASK_ID", None)  # Only the bridge's separate review request gets the grant.
+        call = 'declare -F provider_chat_no_tools >/dev/null && provider_chat_no_tools "$1"'
+    p = subprocess.Popen(["bash", "-c", provider_script(provider, call, root, strict=True),
                           "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=with_launch_settings(e), start_new_session=True, **popen_kw)
-    from tracing import turn_record  # lazily (it imports ra_common from host/rootlib)
     problem = turn_record.started(p, e.get("RA_TASK_KIND"), env=e)
     if problem:
         raise OSError(problem)

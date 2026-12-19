@@ -204,18 +204,26 @@ provider_last_activity() {
 
 CODEX_MODEL_REFUSAL="model_not_found|^The .+ model is not supported when using Codex|^The model .+ (does not exist|is not supported|is not available)|^Your (account|organization) does not have access to (the )?model"
 
+# Keep CODEX_HOME for OAuth and session resume. Ignore all user rules and MCP config.
+# CODEX_EXEC_SERVER_URL=none also disables execution for tools the catalog may still advertise.
+CODEX_NO_TOOL_ARGS=(--ignore-user-config --ignore-rules --sandbox read-only
+  -c 'approval_policy="never"' -c 'web_search="disabled"' -c project_doc_max_bytes=0
+  -c tools.experimental_request_user_input.enabled=false -c tools.update_plan.enabled=false
+  -c features.shell_tool=false -c features.view_image=false -c features.image_generation=false
+  -c features.code_mode=false -c features.code_mode_only=false -c features.apps=false -c features.plugins=false
+  -c features.multi_agent=false -c features.multi_agent_v2=false -c features.memories=false
+  -c features.sleep_tool=false -c features.standalone_web_search=false)
+
+provider_chat_no_tools() {
+  local -x CODEX_EXEC_SERVER_URL=none
+  local CODEX_NO_TOOLS=1
+  provider_chat "$@"
+}
+
 provider_probe_model() {
   local model=$1 out err rc=0
   err=$(mktemp .model-probe.XXXXXX) || return 1
-  # Keep CODEX_HOME for OAuth. Disable the execution environment before inference, including for
-  # tools that the model catalog can still advertise (e.g. apply_patch).
-  out=$(CODEX_EXEC_SERVER_URL=none codex exec --json --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules \
-    --sandbox read-only -c 'approval_policy="never"' -c 'web_search="disabled"' -c project_doc_max_bytes=0 \
-    -c tools.experimental_request_user_input.enabled=false -c tools.update_plan.enabled=false \
-    -c features.shell_tool=false -c features.view_image=false -c features.image_generation=false \
-    -c features.code_mode=false -c features.code_mode_only=false -c features.apps=false -c features.plugins=false \
-    -c features.multi_agent=false -c features.multi_agent_v2=false -c features.memories=false \
-    -c features.sleep_tool=false -c features.standalone_web_search=false \
+  out=$(CODEX_EXEC_SERVER_URL=none codex exec --json --ephemeral --skip-git-repo-check "${CODEX_NO_TOOL_ARGS[@]}" \
     -m "$model" "Reply with OK." 2>"$err") || rc=$?
   local reply
   reply=$(RA_MODEL="$model" codex_parse "" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out")
@@ -237,7 +245,7 @@ provider_probe_model() {
 provider_chat() {
   local effort=() model
   model=${RA_MODEL:-$(setting codex_model "")}
-  if [ "${RA_READONLY:-}" = 1 ]; then
+  if [ "${RA_READONLY:-}" = 1 ] && [ "${CODEX_NO_TOOLS:-}" != 1 ]; then
     model=${RA_REVIEW_MODEL:-$(setting codex_review_model "$model")}
   fi
   case "${RA_REASONING_EFFORT:-}" in
@@ -307,13 +315,17 @@ codex_chat() {
   local model=$1 session=$2 sandbox
   shift 2
   CODEX_RC=0
-  codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
+  if [ "${CODEX_NO_TOOLS:-}" != 1 ]; then
+    codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
+  fi
   local dir="${RA_WORKDIR:-$(workdir)}"
   cd "$dir" || { provider_start_failed "the working directory couldn't be opened"; return; }
   local msg; msg=$(cat)
   # Exec options go before `resume` (resume itself accepts only a few of them).
   local args=(exec --json --skip-git-repo-check -C "$dir" "$@")
-  if [ "${RA_READONLY:-}" = 1 ]; then
+  if [ "${CODEX_NO_TOOLS:-}" = 1 ]; then
+    args+=("${CODEX_NO_TOOL_ARGS[@]}")
+  elif [ "${RA_READONLY:-}" = 1 ]; then
     # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
     # (like the Claude reviewer, whose tool allowlist has no sudo).
     args+=(--sandbox read-only --ignore-rules)

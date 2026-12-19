@@ -428,7 +428,15 @@ provider_chat() {
     local_unavailable "$session" "$why"
     return 0
   fi
-  if ! local_write_config >&2; then
+  local provider_args=() inline
+  if [ "${CODEX_NO_TOOLS:-}" = 1 ]; then
+    # --ignore-user-config excludes config.toml, including the gateway. Pass just our validated table.
+    if ! inline=$(python3 -I "$LOCAL_DIR/gateway_config.py" --inline "$(local_client base_url)"); then
+      local_unavailable "$session" "the gateway settings couldn't be read"
+      return 0
+    fi
+    provider_args=(-c "$inline")
+  elif ! local_write_config >&2; then
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
   fi
@@ -450,7 +458,7 @@ provider_chat() {
   RA_GATEWAY_API_KEY=$(local_client api_key)
   export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=$LOCAL_AGENT
   codex_chat "$alias" "$session" \
-    -c "model_provider=\"$LOCAL_PROVIDER_ID\"" \
+    -c "model_provider=\"$LOCAL_PROVIDER_ID\"" "${provider_args[@]}" \
     -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' "${window_args[@]}" "${trace_args[@]}" <<<"$msg" >"$tmp"
   local out state
   out=$(local_finish "$CODEX_RC" "$minutes" <"$tmp")

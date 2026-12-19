@@ -69,10 +69,10 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_PLATFORM       the chat platform of RA_CHAT_ID ("telegram"; unset with no chat): agent-tasks sends it with
                       the chat id, tg-send picks its notice adapter by it (docs/architecture/chat-channels.md)
     RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail", "prsub";
-                      root records all but "decision": lib/tracing/turn_record.py
+                      root records the kind before the prompt goes out (lib/tracing/turn_record.py)
+    RA_READONLY       1 for PR subscriptions, including decisions. These require provider_chat_no_tools.
     RA_TASK_ID        a scheduled run's task id (task, followup, checkin): root records it with the turn, and signs
-                      it with agent-tasks requests (the wake bot checks that task's grants; never this variable);
-                      a prsub turn's "SUB/PR" (lib/devjobs/pr_sub_turns.py: root reads its pr.review grant)
+                      it with agent-tasks requests (the wake bot checks that task's grants, never this variable)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_GPU_READY      1 when the bridge saw the GPU box healthy, or woke it (lib/chat/gpu_wake.py): don't wake it again
     RA_TRACE_ID       the request's trace id (lib/tracing/tracing.py): inherited by the agent's commands, kept by
@@ -236,7 +236,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
-    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None))
+    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None),
+                                     readonly=task_kind in turn_record.SUB_KINDS)
     trace["sandbox"] = sandbox
     started = time.monotonic()
     trace.pop("execution", None)
@@ -260,8 +261,6 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
             turn = current_turn()
     if task_kind in turn_record.TASK_KINDS and trace.get("task_id"):
         launch["task_id"] = trace["task_id"]  # root records the firing task with the turn (its grants: wake-bot)
-    elif task_kind in turn_record.SUB_KINDS and trace.get("sub_turn"):
-        launch["task_id"] = trace.pop("sub_turn")  # "SUB/PR": the PR subscription's pr.review grant (ra-turn)
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
@@ -293,6 +292,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_REPLY_TEXTS="1" if reply_texts else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
+    if task_kind in turn_record.SUB_KINDS:
+        extra["RA_READONLY"] = "1"
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     down = gpu_wake.before_turn(RA_ROOT, agent, turn_channel(), chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if check_abort and turn.aborted:
