@@ -134,10 +134,10 @@ def deadline(job):
 
 
 def newer_continuation(job, jobs):
-    """An explicit child or another continuation of this PR queued after this job."""
+    """A later continuation that replaces this decision. A subscription review only reports findings."""
     created = job.get("created", "")
     for other in reversed(jobs):
-        if other["id"] in (job["id"], job.get("continuation_of")):
+        if other.get("expected_head") or other["id"] in (job["id"], job.get("continuation_of")):
             continue
         if not other.get("continues") or other.get("sync") or not leases.same_pr(job, other):
             continue
