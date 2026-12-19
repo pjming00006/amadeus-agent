@@ -171,6 +171,16 @@ class ProxyTest(unittest.TestCase):
         self.assertIn(b"ok", data)
         self.assertEqual(self.proxy.allowed, 2)
 
+    def test_https_only_still_relays_connect_on_443(self):
+        self.proxy.https_only = True
+        for target in ("CONNECT public.test:80", "GET http://public.test:443/"):
+            data, _ = self.ask(f"{target} HTTP/1.1\r\n\r\n".encode())
+            self.assertIn(b"403 Forbidden", data)
+        data, got = self.ask(b"CONNECT public.test:443 HTTP/1.1\r\n\r\nhello", b"world")
+        self.assertIn(b"200 Connection established", data)
+        self.assertIn(b"world", data)
+        self.assertEqual(got["req"], b"hello")
+
     def test_malformed(self):
         data, _ = self.ask(b"HELLO\r\n\r\n")
         self.assertTrue(data.startswith(b"HTTP/1.1 400"))

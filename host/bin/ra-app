@@ -485,21 +485,45 @@ def int_in(v, lo, hi, what):
     return v
 
 
-def site_stats_repo():
-    """Only the deployed settings can select the reporter's source. Never consult the caller's environment."""
+def site_settings():
+    """Only the deployed settings can select site code and destinations. Ignore the caller's environment."""
     try:
         config = files.read_private(HOST_CONFIG, parent=os.path.dirname(HOST_CONFIG), limit=65536)
-        repo = json.loads(config).get("settings", {}).get("site_stats_repo", "")
+        settings = json.loads(config).get("settings", {})
     except FileNotFoundError:
-        repo = ""
+        return {}
     except (OSError, ValueError, AttributeError):
-        raise ManifestError("Cannot read site_stats_repo from the host configuration.") from None
+        raise ManifestError("Cannot read site settings from the host configuration.") from None
+    if not isinstance(settings, dict):
+        raise ManifestError("Expected an object for the host settings.")
+    return settings
+
+
+def site_manifest(m, repo_key):
+    app = m["app"]
+    if m["repo"] != "{" + repo_key + "}":
+        raise ManifestError(f"{app} requires the {{{repo_key}}} placeholder.")
+    settings = site_settings()
+    repo = settings.get(repo_key, "")
+    if app == "siteControl" and (repo == "" or settings.get("site_control_host", "") == ""):
+        raise AppDisabled("To enable siteControl, set site_control_repo and site_control_host in agent_settings and deploy.")
     if repo == "":
-        raise AppDisabled("To enable siteStats, set agent_settings.site_stats_repo and deploy.")
+        raise AppDisabled(f"To enable {app}, set agent_settings.{repo_key} and deploy.")
     if (not isinstance(repo, str) or not re.match(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/", repo)
             or repo.lower().endswith(("/.", ".git"))):
-        raise ManifestError("Set site_stats_repo to a GitHub owner/name.")
-    return repo
+        raise ManifestError(f"Set {repo_key} to a GitHub owner/name.")
+    if app == "siteStats":
+        return dict(m, repo=repo)
+
+    host = settings["site_control_host"]
+    if (not isinstance(host, str) or len(host) > 253 or "*" in host or not sandbox_net.ALLOW_PATTERN.fullmatch(host)
+            or not host.rpartition(".")[2].isalpha()):
+        raise ManifestError("Set site_control_host to one lowercase Worker hostname without a scheme, port or path.")
+    env = m.get("env")
+    if (m.get("egress") != ["{site_control_host}"] or not isinstance(env, dict)
+            or env.get("CHAT_WORKER_HOST") != {"value": "{site_control_host}"}):
+        raise ManifestError("siteControl requires {site_control_host} for both CHAT_WORKER_HOST and egress.")
+    return dict(m, repo=repo, egress=[host], env=dict(env, CHAT_WORKER_HOST={"value": host}))
 
 
 def validate_manifest(m, name):
@@ -513,11 +537,11 @@ def validate_manifest(m, name):
     out = {"app": app, "description": str(m.get("description") or ""), "user": USER_PREFIX + app.lower()}
     if len(out["user"]) > 32:
         raise ManifestError("app name too long for its system user (ra-app-<name>, 32 characters at most)")
-    repo = m["repo"]
     if app == "siteStats":
-        if repo != "{site_stats_repo}":
-            raise ManifestError("siteStats requires the {site_stats_repo} placeholder.")
-        repo = site_stats_repo()
+        m = site_manifest(m, "site_stats_repo")
+    elif app == "siteControl":
+        m = site_manifest(m, "site_control_repo")
+    repo = m["repo"]
     if not isinstance(repo, str) or not REPO.fullmatch(repo) or ".." in repo:
         raise ManifestError("\"repo\" must be owner/name")
     out["repo"] = repo
@@ -658,6 +682,10 @@ def validate_manifest(m, name):
         elif "dry_run" in v or "code" in v or "summary" in v:
             raise ManifestError(f"verb {vname}: dry_run, code and summary are only for approve verbs")
         out["verbs"][vname] = verb
+    if app == "siteControl":
+        # Bind the resolved manifest (including the fixed commands) to both kinds of signed approval.
+        digest = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+        out["control"] = {"repo": repo, "worker": out["egress"][0], "manifest": digest}
     return out
 
 
@@ -698,6 +726,8 @@ def load_manifest(app):
 def parse_options(m, verb, args):
     """The caller's arguments for a verb -> the option argv (manifest order). Only declared options, each
     at most once, each value matching its regex; nothing positional."""
+    if "control" in m and (verb not in m["verbs"] or args):
+        raise Refused("Use check, pause or enable without arguments.")
     if verb not in m["verbs"]:
         raise Refused(f"{m['app']} has no verb {verb!r} (verbs: {', '.join(m['verbs'])}; built-ins: "
                       "status, update, put-file)")
@@ -1100,8 +1130,10 @@ def load_state(app):
 
 
 def pinned_state(m):
-    """Changing the configured site repo requires a fresh approval, even for the same SHA."""
+    """Changing the site repo or control configuration needs approval even for the same SHA."""
     st = load_state(m["app"])
+    if st.get("control") != m.get("control"):
+        return {}
     if m["app"] == "siteStats" and st.get("repo") != m["repo"]:
         return {}
     return st
@@ -1112,11 +1144,19 @@ def save_state(app, st):
     write_private(os.path.join(state_dir(app), "state.json"), json.dumps(st, indent=1))
 
 
+def secret_path(m, name):
+    # A newly configured Worker or repo must never inherit the previous destination's bearer.
+    if "control" in m:
+        target = f"{m['repo']} {m['control']['worker']}"
+        name += "." + hashlib.sha256(target.encode()).hexdigest()
+    return os.path.join(secret_dir(m["app"]), name)
+
+
 def secret_status(m):
     """{name: size or None} (names and sizes only, never contents)."""
     out = {}
     for name in m["secrets"]:
-        p = os.path.join(secret_dir(m["app"]), name)
+        p = secret_path(m, name)
         try:
             st = os.lstat(p)
             out[name] = st.st_size if stat.S_ISREG(st.st_mode) else None
@@ -1133,7 +1173,7 @@ def load_secrets(m, ident):
                       f"`make app-secret APP={m['app']} NAME=<name> FILE=<path>` on the laptop")
     check_private(path("apps"), "dir")
     check_private(secret_dir(m["app"]), "dir", [ident[0]])
-    return {n: read_private(os.path.join(secret_dir(m["app"]), n), [ident[0]], m["secrets"][n]["max_bytes"])
+    return {n: read_private(secret_path(m, n), [ident[0]], m["secrets"][n]["max_bytes"])
             for n in m["secrets"]}
 
 
@@ -1142,6 +1182,8 @@ def check_secret_value(m, name, data):
     spec = m["secrets"][name]
     if len(data) > spec["max_bytes"]:
         raise Refused(f"secret {name} is larger than {spec['max_bytes']} bytes")
+    if "control" in m and name == "CONTROL_TOKEN" and not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", data):
+        raise Refused("CONTROL_TOKEN must contain 64 lowercase hex characters.")
     if spec["json"]:
         try:
             json.loads(data.decode("utf-8"))
@@ -1471,6 +1513,7 @@ def proxy_env():
 
 
 REFUSAL_WHY = {"not_listed": "not on the app's egress list", "not_public": "not a public address or port 80/443",
+               "https_only": "only HTTPS tunnels on port 443 are allowed",
                "unreachable": "on the list, but it couldn't be reached", "malformed": "not a proxy request",
                "busy": "too many connections at once", "auth": "refused"}
 
@@ -1507,7 +1550,7 @@ class Egress:
                 try:
                     os.close(ev_r)
                     os.close(ctl_w)
-                    proxy_child(listener, self.m["egress"], (uid, gid), ev_w, ctl_r)
+                    proxy_child(listener, self.m["egress"], (uid, gid), ev_w, ctl_r, https_only="control" in self.m)
                 except BaseException:  # noqa: BLE001
                     code = 1
                 os._exit(code)
@@ -1580,7 +1623,7 @@ class Egress:
                 "egress_refused_reasons": sorted({r for _, r in self.refused})}
 
 
-def proxy_child(listener, allow, ident, ev_w, ctl_r):
+def proxy_child(listener, allow, ident, ev_w, ctl_r, *, https_only):
     """The egress proxy (forked child of ra-app): drop to PROXY_USER, serve until the control pipe closes."""
     for sig in STOP_SIGNALS:  # ra-app's handler raises Stopped; here the parent decides when to stop
         signal.signal(sig, signal.SIG_DFL)
@@ -1595,7 +1638,7 @@ def proxy_child(listener, allow, ident, ev_w, ctl_r):
         with lock:  # one short line (< PIPE_BUF): written whole
             os.write(ev_w, line)
 
-    sandbox_net.Proxy(listener=listener, allow_hosts=allow, on_decision=emit).start()
+    sandbox_net.Proxy(listener=listener, allow_hosts=allow, on_decision=emit, https_only=https_only).start()
     while os.read(ctl_r, 1):
         pass
 
@@ -1643,9 +1686,9 @@ def record_run(app, **entry):
 def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
     """One run of a verb's argv (phase "read" / "apply") or dry run ("dry-run") from the pinned commit, as the
     app user, with its secrets. The pinned commit and the verb's input files are read under the app's run lock
-    (put-file and pinning wait for it), so what is checked is what runs. `expect` ({"sha", "inputs"}, an
-    approved request's): refused unless both are still exactly that.
-    -> (exit code, output with secret values redacted, {"sha", "inputs"} this run used)."""
+    (put-file and pinning wait for it), so what is checked is what runs. For an apply, compare the approved
+    request (expect) with the actual pin, inputs and control configuration.
+    -> (exit code, output with secret values redacted, identity this run used)."""
     app = m["app"]
     v = m["verbs"][verb]
     ident = app_ident(m)
@@ -1666,6 +1709,12 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
         if not os.path.exists(st["python"]):
             raise Failed(f"{app}'s venv is missing ({st.get('venv')}); run `sudo ra-app {app} update` to rebuild it")
         secret_bytes = load_secrets(m, ident)
+        if "control" in m and phase != "read":
+            # Keep the token digest in the private request only. Rotation also invalidates a preview.
+            used["control"] = dict(st["control"], pin=st["request"],
+                                   token_sha256=hashlib.sha256(secret_bytes["CONTROL_TOKEN"]).hexdigest())
+            if expect is not None and used["control"] != expect.get("control"):
+                raise Refused("The site control settings or pin changed. Request a new preview.")
         argv = build_argv(v["dry_run"] if phase == "dry-run" else v["argv"], st["python"], extra, code)
         archive = git_archive(app, st["sha"])
         clear_leftovers(m, "run")
@@ -1746,7 +1795,7 @@ def writeback(m, ident, run, secret_bytes):
         except Refused as e:
             print(f"ra-app: warning: not keeping the app's new {f['secret']} ({e})", file=sys.stderr)
             continue
-        write_private(os.path.join(secret_dir(m["app"]), f["secret"]), data, owner=ident)
+        write_private(secret_path(m, f["secret"]), data, owner=ident)
         written[f["secret"]] = data
         outcome("writeback", app=m["app"], secret=f["secret"], size=len(data))
     return written, changed
@@ -1931,6 +1980,8 @@ def render_update(meta):
         lines += ["", "What changed (written by the agent, NOT checked by the system):"]
         lines += [f"• {b}" for b in meta["summary"]]
     lines += ["", "Facts the system checked:"] + [f"⚠️ {w}" for w in meta["warnings"]]
+    if "control" in meta:
+        lines.append(f"Worker: {meta['control']['worker']}")
     if not meta["old"]:
         lines.append("First version: nothing is pinned yet")
     n = meta["files"]
@@ -1945,6 +1996,8 @@ def render_update(meta):
 def render_verb(meta):
     """🧾 card: the dry-run lines the manifest's "summary" regex picked, the dry run's last lines, then the run."""
     lines = [f"🧾 {meta['app']}: approve {meta['verb']}? (request {meta['id']})"]
+    if "control" in meta:
+        lines += [f"Worker: {meta['control']['worker']}", f"Repo: {meta['control']['repo']}"]
     if meta["highlights"]:
         lines += ["Summary:"] + meta["highlights"] + [""]
     lines += ["Dry run, last lines (secrets redacted):", meta["tail"] or "(no output)", "",
@@ -2179,7 +2232,8 @@ def cmd_update(m, summary=()):
             return 0, f"{app} is already pinned at {sha[:12]} (origin/{m['branch']}); nothing to approve.{note}"
         for r in pending_requests():
             if (r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old
-                    and r.get("repo") == m["repo"] and r.get("branch") == m["branch"]):
+                    and r.get("repo") == m["repo"] and r.get("branch") == m["branch"]
+                    and r.get("control") == m.get("control")):
                 return 0, (f"request {r['id']} for {sha[:12]} is already waiting for the owner in Telegram "
                            f"(expires {local(r['expires'], r.get('tz'))}). To change its summary, --discard it "
                            "and run update again.")
@@ -2213,6 +2267,8 @@ def cmd_update(m, summary=()):
         meta = {"type": "update", "app": app, "repo": m["repo"], "branch": m["branch"], "sha": sha, "old": old,
                 "warnings": warnings, "changes_kind": kind, "changes": changes, "changes_total": total,
                 "others": others, "count": count, "files": files_n, "added": added, "removed": removed, "url": url}
+        if "control" in m:
+            meta["control"] = m["control"]
         if summary:
             meta["summary"] = summary
         trace(prs=total if kind == "pr" else 0, commits=count, watched=len(watched), warnings=len(warnings))
@@ -2249,6 +2305,8 @@ def cmd_approve_verb(m, verb, args):
         return rc, cut_output(text) + f"\n[ra-app: the dry run exited {rc}; nothing proposed]"
     codes = [mt.group(1) for mt in re.finditer(v["code"], text)]
     codes = [c for c in codes if CODE.fullmatch(c or "")]
+    if "control" in m and len(codes) > 1:
+        raise Refused("The preview returned multiple approval codes. Nothing proposed.")
     if not codes:
         return 3, cut_output(text) + (f"\n[ra-app: no approval code in the dry run's output (looked for "
                                       f"{v['code']}); nothing proposed]")
@@ -2256,8 +2314,8 @@ def cmd_approve_verb(m, verb, args):
     argv = build_argv(v["argv"], "python", extra, code)
     highlights = dry_run_highlights(v["summary"], text)
     trace(highlights=len(highlights))
-    meta = {"type": "verb", "app": m["app"], "verb": verb, "sha": used["sha"], "options": extra, "code": code,
-            "inputs": used["inputs"], "display": clean(display_argv(argv), 300), "highlights": highlights,
+    meta = {"type": "verb", "app": m["app"], "verb": verb, **used, "options": extra, "code": code,
+            "display": clean(display_argv(argv), 300), "highlights": highlights,
             "output": text}
     meta, h = propose(meta, m["approval_ttl"])
     return 0, cut_output(text) + (
@@ -2301,6 +2359,8 @@ def pin(meta, by):
     app = m["app"]
     if m["repo"] != meta["repo"] or m["branch"] != meta["branch"]:
         raise Refused(f"{app}'s manifest now names another repo or branch; run update again")
+    if m.get("control") != meta.get("control"):
+        raise Refused("The site control settings changed. Run update again.")
     with Lock(f"repo-{app}"):
         st = pinned_state(m)
         if st.get("sha") != meta["old"]:
@@ -2313,6 +2373,8 @@ def pin(meta, by):
                "request": meta["id"], "previous": st.get("sha")}
         if app == "siteStats":
             new["repo"] = m["repo"]
+        if "control" in m:
+            new["control"] = m["control"]
         with Lock(f"run-{app}"):  # not while a run is between reading the pin and starting
             save_state(app, new)
             prune_venvs(app, {key})
@@ -2333,9 +2395,12 @@ def apply_verb(meta):
         raise Refused(f"{verb}'s input files changed in the manifest; run `{verb}` again for a new request")
     trace(app=app, verb=verb, kind="apply")
     # run_app checks the pinned commit and the inputs' hashes under the run lock, right before the run
-    rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"],
-                          expect={"sha": meta["sha"], "inputs": meta["inputs"]})
-    outcome("applied", request=meta["id"], app=app, verb=verb, exit=rc)
+    rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"], expect=meta)
+    if "control" in m and rc:
+        outcome("approval-failed", request=meta["id"], app=app, verb=verb, exit=rc,
+                reason="Change unverified. Check status before retrying.")
+    else:
+        outcome("applied", request=meta["id"], app=app, verb=verb, exit=rc)
     tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
     head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
     return head + ("\n" + tail if tail else ""), rc
@@ -2695,7 +2760,7 @@ def cmd_secret_commit(app, name, tid, count, peer):
     ident = app_ident(m)
     ensure_dir(path("apps"))
     ensure_dir(secret_dir(app), owner=ident)
-    write_private(os.path.join(secret_dir(app), name), data, owner=ident)
+    write_private(secret_path(m, name), data, owner=ident)
     outcome("secret-stored", app=app, secret=name, size=len(data))
     trace(app=app, size=len(data))
     return 0, f"stored {app} secret {name} ({len(data)} bytes, 0600, owner {m['user']})"
@@ -2736,6 +2801,8 @@ def dispatch(argv, stdin):
     if verb == "update":
         return cmd_update(m, check_summary(args))
     if verb == "put-file":
+        if "control" in m:
+            raise Refused("siteControl takes no input files.")
         return cmd_put_file(m, args, stdin)
     if verb in m["verbs"] and m["verbs"][verb]["kind"] == "approve":
         return cmd_approve_verb(m, verb, args)
@@ -2778,6 +2845,10 @@ def run(argv, stdin=None):
     # never upload pieces, nor an update's --summary text (it's in the request; logs keep metadata)
     masked = ["[summary]" if i and argv[i - 1] == "--summary" else a for i, a in enumerate(argv)]
     safe_args = [a for a in masked if not B64.fullmatch(a) or len(a) < 40][:12]
+    if argv[:1] == ["siteControl"]:
+        # Never log a rejected URL, credential or command supplied in place of a fixed verb.
+        known = BUILTIN_VERBS | {"check", "pause", "enable"}
+        safe_args = argv[:2] if len(argv) > 1 and argv[1] in known else argv[:1]
     try:
         log_event("request", args=safe_args)
     except OSError as e:

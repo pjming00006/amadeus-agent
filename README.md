@@ -120,6 +120,7 @@ AWS SSM Session Manager, with no SSH keys.
     - [Repo trust tiers](docs/setup/ra-app.md#repo-trust-tiers)
     - [Add a new app](docs/setup/ra-app.md#add-a-new-app)
     - [Read site traffic reports with siteStats](docs/setup/site-stats.md)
+    - [Check, pause or enable website chat with siteControl](docs/setup/site-control.md)
     - [Bookkeeping example](docs/setup/ra-app.md#bookkeeping-example)
   - [Activity log](docs/setup/activity-log.md#activity-log)
   - [Reading traces](docs/setup/traces.md#reading-traces)

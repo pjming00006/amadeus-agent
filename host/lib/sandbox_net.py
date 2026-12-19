@@ -67,7 +67,7 @@ METHOD_RE = re.compile(r"[A-Z]{1,16}")
 ALLOW_PATTERN = re.compile(r"(\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 # on_decision's reason codes: allowed; not_listed (allow_hosts); not_public (address or port check);
 # unreachable (DNS or connect failed); malformed (bad request); auth (proxy credentials); busy (connection limit)
-DECISION_REASONS = ("allowed", "not_listed", "not_public", "unreachable", "malformed", "auth", "busy")
+DECISION_REASONS = ("allowed", "not_listed", "not_public", "unreachable", "malformed", "auth", "busy", "https_only")
 
 
 def printable(text, limit=300):
@@ -238,11 +238,12 @@ class Proxy:
     once the resolver allowed the target (None: direct, ra-sandbox's default).
     auth: (username, password) every request must send as Proxy-Authorization: Basic (None: no check).
     allow_hosts: the only host names a request may name (host_allowed; None: any public host, ra-sandbox's default).
+    https_only: require CONNECT on port 443. The client verifies TLS inside the tunnel.
     on_decision: called as on_decision(ok, host, reason) for each decision (see the module docstring)."""
 
     def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS,
                  idle_timeout=None, log_each_busy=False, upstream=None, auth=None, allow_hosts=None,
-                 on_decision=None):
+                 on_decision=None, https_only=False):
         self.path = str(path) if path is not None else None
         self.log = log or (lambda line: None)
         self.resolver = resolver
@@ -256,6 +257,7 @@ class Proxy:
         self.upstream = upstream
         self.auth = None if auth is None else base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
         self.allow_hosts = None if allow_hosts is None else tuple(allow_hosts)
+        self.https_only = https_only
         self.on_decision = on_decision
         self._busy_logged = False  # with log_each_busy: logged since the last freed slot
         self._lock = threading.Lock()
@@ -387,6 +389,10 @@ class Proxy:
                 conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
                 return
             target = f"{host}:{port}"
+            if self.https_only and (request is not None or port != 443):
+                self._record(False, f"{method} {target}: requires CONNECT on port 443", host, "https_only")
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
             if self.allow_hosts is not None and not host_allowed(host, self.allow_hosts):
                 self._record(False, f"{method} {target}: not on the allowlist", host, "not_listed")
                 conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"

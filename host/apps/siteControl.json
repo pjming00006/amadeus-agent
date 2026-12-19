@@ -1,0 +1,36 @@
+{
+  "app": "siteControl",
+  "description": "Check, pause or enable website chat",
+  "repo": "{site_control_repo}",
+  "branch": "main",
+  "python": "3.12",
+  "requirements": null,
+  "timeout": 45,
+  "watch": ["tools/chat_control/"],
+  "egress": ["{site_control_host}"],
+  "secrets": {
+    "CONTROL_TOKEN": {"max_bytes": 66}
+  },
+  "env": {
+    "CHAT_WORKER_HOST": {"value": "{site_control_host}"},
+    "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"}
+  },
+  "verbs": {
+    "check": {
+      "kind": "read",
+      "argv": ["{python}", "-I", "tools/chat_control/control.py", "status"]
+    },
+    "pause": {
+      "kind": "approve",
+      "dry_run": ["{python}", "-I", "tools/chat_control/control.py", "pause", "--dry-run"],
+      "argv": ["{python}", "-I", "tools/chat_control/control.py", "pause", "--apply", "--confirm", "{code}"],
+      "code": "(?m)^Approval code ([0-9a-f]{24})$"
+    },
+    "enable": {
+      "kind": "approve",
+      "dry_run": ["{python}", "-I", "tools/chat_control/control.py", "enable", "--dry-run"],
+      "argv": ["{python}", "-I", "tools/chat_control/control.py", "enable", "--apply", "--confirm", "{code}"],
+      "code": "(?m)^Approval code ([0-9a-f]{24})$"
+    }
+  }
+}
