@@ -303,7 +303,9 @@ def _card_path(job_id, kind, chat, message):
 
 
 def remember_card(job_id, kind, sent, target, labels, card):
-    """Bind a job action to what was delivered, including routing notes and any marked omission."""
+    """Bind a job action to what was delivered, including routing notes and any marked omission.
+    Known limitation (owner decision 2026-12-19, followup): this receipt is agent-writable, so a compromised
+    agent could change the compared presentation; the acted-on target stays bound by the root attestation."""
     if len(sent.parts) != 1:
         return
     part = sent.parts[0]

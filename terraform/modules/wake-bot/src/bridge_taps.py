@@ -344,12 +344,19 @@ def handle_sync_callback(tap):
                         "not the PR conflicts card")
         return cards.ack(tap, NOT_OWN_CARD)
     if m[3]:
+        # pr_sync doesn't resend an unchanged open card: keep the buttons until the bridge has the request.
+        if not h.CHAT_QUEUE_URL:
+            activity.record("job", "ignore", "failed", m[3], h.who(user_id), "PR conflicts card",
+                            {"reason": "chat not set up"})
+            return cards.ack(tap, "⚠️ Telegram chat isn't set up")
+        try:  # the host shows the next conflicting PR; it doesn't need to wake for that
+            h.send_to_bridge(job_body(tap, command="sync_ignore", token=m[3]))
+        except Exception as e:  # noqa: BLE001
+            print(f"sync ignore {m[3]}: not queued: {e!r}")
+            activity.record("job", "ignore", "failed", m[3], h.who(user_id), "PR conflicts card",
+                            {"reason": e.__class__.__name__})
+            return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
         activity.record("job", "ignore", "discarded", m[3], h.who(user_id), "PR conflicts card")
-        if h.CHAT_QUEUE_URL:
-            try:  # the host shows the next conflicting PR; it doesn't need to wake for that
-                h.send_to_bridge(job_body(tap, command="sync_ignore", token=m[3]))
-            except Exception as e:  # noqa: BLE001 (the next scan sends the same card again; nothing else lost)
-                print(f"sync ignore {m[3]}: not queued: {e!r}")
         cards.toast(tap, "Ignore requested")
         return cards.append_result(tap, "🗑 Ignore requested. No sync job queued.")
     card, which = m[1], m[2]
@@ -383,10 +390,13 @@ def handle_job_release_callback(tap):
         return cards.ack(tap, "Not allowed.")
     labels = tap.labels
     first = job_summary(tap).split("\n", 1)[0]
+    # Every terminal title the host's send_update (dev_job_gates) delivers with Release, plus /job's lease card.
     titles = ({f"🛠 Job {jid} dependencies"} if kind == "after" else
-              {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention")}
+              {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention",
+                                                         "waiting for decision", "review has findings")}
               | {f"❌ Job {jid} failed", f"🛠 Job {jid} lease"})
-    if first not in titles or not labels or any(label != BUTTON["release"] for label in labels):
+    waiting = kind == "lease" and re.fullmatch(rf"⏳ Job {jid} waiting for #[1-9][0-9]*", first)
+    if (first not in titles and not waiting) or not labels or any(label != BUTTON["release"] for label in labels):
         activity.record("job", action, "refused", jid, actor, subject, {"reason": "wrong_card"})
         return cards.ack(tap, NOT_OWN_CARD)
     trace_id = activity.new_trace_id()

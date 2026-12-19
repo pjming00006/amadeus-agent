@@ -665,6 +665,72 @@ class PRGateTest(JobsDirTest):
         self.assertIn("Lease released", tap(text))
         self.assertEqual(dev_job_gates.load()["released_leases"], {"hold01": "owner"})
 
+    def test_release_on_every_delivered_terminal_card_reaches_the_host(self):
+        from chat import telegram_api, telegram_format
+        from ra_common.text import Detailed
+
+        support.add_wake_bot_src()
+        with mock.patch.dict(os.environ, {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets"}):
+            import bridge_taps
+            import handler
+            import telegram_bot
+            import telegram_cards
+
+        # Each card as its call site sends it, after finish_job saved the terminal record.
+        cases = (("att001", "needs attention", "⚠️", ("Reason", "Check failed"), {"verdict": "needs attention"}),
+                 ("dec001", "waiting for decision", "⚠️", ("Findings", 2),
+                  {"verdict": dev_job_gates.NEEDS_DECISION}),
+                 ("rvw001", "review has findings", "⚠️", ("Review", "1 round, review only"),
+                  {"verdict": "changes", "review_only": True}),
+                 ("wai001", "waiting for #200", "⏳", ("Continuation", "cont01"),
+                  {"verdict": "waiting for #200", "continuation_id": "cont01"}))
+        for index, (jid, title, emoji, line, record) in enumerate(cases):
+            with self.subTest(title=title):
+                dev_jobs.save_job(job(jid, status="done", pr_number=193 + index, branch=f"agent/c{index}",
+                                      scope=[f"src{index}/**"], **record))
+                client = telegram_api.Telegram("test")
+                client.call = mock.Mock(return_value={"ok": True, "result": {"message_id": 17 + index}})
+                runner = dev_jobs.Runner(dev_jobs.load_job(jid), notice_sender(client), 42, 42)
+                self.addCleanup(runner.logf.close)
+                runner.tell(title, line, emoji=emoji, terminal=True)
+                params = client.call.call_args.kwargs
+                self.assertTrue(params["text"].startswith(f"{emoji} Job {jid} {title}"))
+                button = params["reply_markup"]["inline_keyboard"][0][0]
+                self.assertEqual((button["text"], button["callback_data"]), ("Release", f"joblease:lease:{jid}"))
+                shown = params["text"]
+                entities = telegram_format.notice_entities(shown, getattr(Detailed.restore(shown), "detail", ""))
+                msg = {"chat": {"id": 42, "type": "private"}, "message_id": 17 + index, "text": shown,
+                       "entities": entities, "reply_markup": params["reply_markup"]}
+                cq = {"id": "tap", "data": button["callback_data"], "from": {"id": 42}, "message": msg}
+                with (mock.patch.object(handler, "ALLOWED_USER_IDS", {"42"}),
+                      mock.patch.object(handler, "CHAT_QUEUE_URL", "q"),
+                      mock.patch.object(telegram_bot, "answer_callback"),
+                      mock.patch.object(handler, "queue_for_bridge", return_value="") as queue):
+                    bridge_taps.handle_job_release_callback(telegram_cards.parse(cq))
+                queue.assert_called_once()
+                self.assertIn("Lease released", dev_job_gates.request_release(queue.call_args.args[0]))
+                self.assertEqual(dev_job_gates.load()["released_leases"][jid], "owner")
+
+    def test_job_log_from_a_detailed_update_keeps_the_job_card_sections(self):
+        from ra_common.text import Detailed
+
+        dev_jobs.save_job(job("log001", status="running", pr_number=193, branch="agent/change", scope=["src/**"]))
+        runner = dev_jobs.Runner(dev_jobs.load_job("log001"), None, None, 42)
+        runner.tell("needs attention", ("Reason", "Check failed\nline two"), detail="full output", emoji="⚠️")
+        runner.logf.close()
+        path = dev_jobs.JOBS_DIR / "log001.log"
+        self.assertIn("full output", path.read_text())
+        self.assertNotIn(Detailed.marker.strip(), path.read_text())
+        card = dev_jobs.telegram_command("/job log001")
+        self.assertIsInstance(card, Detailed)
+        self.assertIn("full output", card.detail)
+        self.assertEqual(card.count(Detailed.marker.strip()), 1)
+        with path.open("a") as f:  # a log written before delimiters were kept out
+            f.write(f"[t] old{Detailed.marker}old detail\n")
+        card = dev_jobs.telegram_command("/job log001")
+        self.assertIsInstance(card, Detailed)
+        self.assertIn("-- Details --", card.detail)
+
     def test_findings_hold_until_github_merge_or_close(self):
         for index, (merged, reason) in enumerate(((True, "merged"), (False, "closed")), 1):
             with self.subTest(reason=reason):

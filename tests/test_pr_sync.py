@@ -795,6 +795,40 @@ class LambdaTapTest(unittest.TestCase):
         self.assertNotIn("reply_markup", edit)
         self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "owner", "PR conflicts card")])
 
+    def test_ignore_keeps_the_card_until_the_host_has_it(self):
+        h = self.h
+
+        def refuse(QueueUrl, MessageBody):
+            raise OSError("queue down")
+
+        for case in ("missing queue", "rejected send"):
+            with self.subTest(case=case):
+                self.records.clear()
+                self.api.clear()
+                if case == "missing queue":
+                    h.CHAT_QUEUE_URL = ""
+                else:
+                    h.CHAT_QUEUE_URL, h.sqs = "https://sqs/q", types.SimpleNamespace(send_message=refuse)
+                answer = self.tap("chat:syncignore:abcd1234")
+                self.assertEqual(answer, "ok")  # no edit: the text and buttons stay for another tap
+                self.assertEqual(self.queued, [])
+                (method, params), = self.api
+                self.assertEqual(method, "answerCallbackQuery")
+                self.assertIn("⚠️ Telegram chat isn't set up" if case == "missing queue" else "❌ Not sent to the host",
+                              params["text"])
+                (event,) = self.records
+                self.assertEqual(event[:4], ("job", "ignore", "failed", "abcd1234"))
+                self.assertEqual(event[6]["reason"], "chat not set up" if case == "missing queue" else "OSError")
+        h.CHAT_QUEUE_URL = "https://sqs/q"
+        h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
+            json.loads(MessageBody)))
+        self.records.clear()
+        edit = self.tap("chat:syncignore:abcd1234")  # the same card's retry
+        self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("sync_ignore", "abcd1234")])
+        self.assertIn("🗑 Ignore requested. No sync job queued.", edit["text"])
+        self.assertNotIn("reply_markup", edit)
+        self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "owner", "PR conflicts card")])
+
     def test_sync_all_on_an_old_card_is_refused(self):
         edit = self.tap("chat:sync:abcd1234:all", text="⚠️ PRs conflict with main\n\n#76 · A\n\n#77 · B")
         self.assertEqual(self.queued, [])

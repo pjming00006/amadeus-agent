@@ -374,7 +374,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         if held:
             lines = (dev_job_gates.hold_notice(self.job), "Release lets overlapping jobs start.", *lines)
         msg, detail = dev_job_cards.job_update(self.job, title, lines, head, detail)
-        self.note(Detailed.build(msg, detail))
+        self.note(f"{msg}\n{detail.rstrip()}" if detail and detail.strip() else msg)  # no card delimiters in the log
         if self.tg:
             card = Detailed.build(f"{emoji} {msg}", clip_units(detail, 2500) if detail else "")
             dev_job_gates.send_update(self.job, self.tg, self.chat_id, self.owner, card, held)

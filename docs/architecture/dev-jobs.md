@@ -410,8 +410,8 @@ flowchart LR
   lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` (waking the host) and Ignore
   `{"command": "sync_ignore"}` (not waking it) for the bridge, which checks the user again, and the buttons go.
   `chat:sync:<card>:all` (Sync All on old cards) is refused as out of date. All are recorded in the
-  [activity log](activity-log.md#activity-log) (`activity.record` with `who()`; a Sync only once the queue has it, `failed` if
-  it refused, and the buttons then stay). For both buttons the host matches the text, chat, message ID and
+  [activity log](activity-log.md#activity-log) (`activity.record` with `who()`; a Sync or Ignore only once the queue has it, `failed` if
+  it refused or chat isn't set up, and the buttons then stay for a retry). For both buttons the host matches the text, chat, message ID and
   label to the delivered card. The wake bot accepts only the exact detail range or a fully visible card.
   On the host, `pr_sync.tap` queues only from the repo's live, open card
   (else `⚠️ Card out of date` with the reason, nothing queued). A sync job (`job["sync"]`) continues the PR with

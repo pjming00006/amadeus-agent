@@ -225,5 +225,8 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     if log_path and log_path.exists():
         log = log_path.read_text(errors="replace").strip().splitlines()
         if log:
-            details += ["Log:" if len(log) <= 15 else "Log (last 15 lines):", *log[-15:]]
+            # Older logs hold card delimiters; show them as data so the outer section stays unambiguous.
+            boundary = Detailed.marker.strip()
+            details += ["Log:" if len(log) <= 15 else "Log (last 15 lines):",
+                        *(line.replace(boundary, "-- Details --") for line in log[-15:])]
     return Detailed.build(text, "\n".join(details))
