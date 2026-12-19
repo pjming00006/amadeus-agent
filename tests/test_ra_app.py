@@ -138,7 +138,8 @@ class ManifestTest(unittest.TestCase):
         with mock.patch.object(ra.owner_tz, "name", return_value="Asia/Tokyo"):
             self.assertEqual(ra.app_env(manifest, "/run/example", {}, "/usr/bin/python3")["TZ"], "Asia/Tokyo")
 
-    def test_shipped_manifests_validate(self):
+    @mock.patch.object(ra, "site_stats_repo", return_value="example-owner/example-site")
+    def test_shipped_manifests_validate(self, _repo):
         """Every manifest that ships in host/apps/ (there may be none) and every test manifest validates."""
         fixtures = sorted(EXAMPLE_APPS.glob("*.json"))
         self.assertTrue(fixtures)
@@ -650,6 +651,160 @@ class Base(unittest.TestCase):
         code, res, err = self.approve(self.token(self.proposals()[-1]))
         self.assertEqual(code, 0, res)
         return res
+
+
+class SiteStatsTest(Base):
+    names = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_DATABASE_ID")
+
+    def setUp(self):
+        super().setUp()
+        manifest = pathlib.Path(ra.MANIFEST_DIR, "siteStats.json")
+        shutil.copyfile(ROOT / "host/apps/siteStats.json", manifest)
+        manifest.chmod(0o644)
+        self.config = self.tmp / "config.json"
+        patch = mock.patch.object(ra, "HOST_CONFIG", str(self.config))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def configure(self, repo="example-owner/example-site"):
+        self.config.write_text(json.dumps({"settings": {"site_stats_repo": repo}}))
+        self.config.chmod(0o644)
+
+    def install(self):
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}), mock.patch.object(ra, "ensure_user", return_value=False):
+            return self.ok("--install")
+
+    def test_opt_in_only_from_trusted_config(self):
+        other = self.tmp / "other.json"
+        other.write_text(json.dumps({"settings": {"site_stats_repo": "other/site"}}))
+        with mock.patch.dict(os.environ, {"RA_CONFIG": str(other), "SITE_STATS_REPO": "other/site"}):
+            for config in (None, {}, {"settings": {"site_stats_repo": ""}}):
+                if config is not None:
+                    self.config.write_text(json.dumps(config))
+                    self.config.chmod(0o644)
+                self.assertNotIn("siteStats", self.install())
+                self.assertNotIn("siteStats", self.ok("--list"))
+                self.assertFalse(os.path.exists(ra.app_dir("siteStats")))
+                self.assertEqual(self.main("siteStats", "report")[0], 3)
+            self.configure()
+            self.assertIn("siteStats  example-owner/example-site", self.ok("--list"))
+        for repo in ("../site", "owner/.", "owner/site.git", "owner/site/extra", "https://example.org/site",
+                     "owner/site\n", "owner/site --flag", None, {"repo": "owner/site"}):
+            with self.subTest(repo=repo):
+                self.configure(repo)
+                with self.assertRaises(ra.ManifestError):
+                    ra.load_manifest("siteStats")
+        self.configure()
+        self.config.chmod(0o666)
+        self.assertEqual(self.main("siteStats", "status")[0], 1)
+        self.config.unlink()
+        self.config.symlink_to(other)
+        self.assertEqual(self.main("siteStats", "status")[0], 1)
+        self.assertIn("owner/demo", self.ok("demo", "status"))
+
+    def test_only_report_and_bounded_days(self):
+        self.configure()
+        m = ra.load_manifest("siteStats")
+        self.assertEqual((m["branch"], m["python"], m["requirements"]), ("main", "3", None))
+        self.assertEqual(m["watch"], ["tools/site_stats/"])
+        self.assertEqual(m["egress"], ["api.cloudflare.com"])
+        self.assertEqual(set(m["secrets"]), set(self.names))
+        self.assertEqual(m["env"], {**{n: {"secret": n} for n in self.names}, "TZ": {"owner_timezone": True}})
+        self.assertFalse(m["inputs"] or m["files"] or m["touch"] or m["data_dirs"])
+        self.assertEqual(list(m["verbs"]), ["report"])
+        self.assertEqual(m["verbs"]["report"]["kind"], "read")
+        self.assertEqual(m["verbs"]["report"]["argv"], ["{python}", "-I", "tools/site_stats/report.py"])
+        self.assertEqual(list(m["verbs"]["report"]["options"]), ["--days"])
+        self.assertEqual(ra.parse_options(m, "report", []), [])
+        for days in range(1, 91):
+            args = ["--days", str(days)]
+            self.assertEqual(ra.parse_options(m, "report", args), args)
+        for args in (["--days"], ["--days", "0"], ["--days=91"], ["--days", "-1"], ["--days", "01"],
+                     ["--days", "1.5"], ["--days=1", "--days=2"], ["1"], ["--sql", "query"],
+                     ["--repo", "other/site"], ["--database", "other"], ["--write"]):
+            with self.subTest(args=args), self.assertRaises(ra.Refused):
+                ra.parse_options(m, "report", args)
+        self.assertIn("no verb", self.main("siteStats", "write")[2])
+        self.assertEqual(self.main("siteStats", "update", "--repo", "other/site")[0], 3)
+        self.assertFalse(self.runs)
+
+    def upload(self, name, value):
+        # Run the Mac helper from a checkout, then replay its sealed commands on the test host.
+        scripts = self.tmp / "scripts"
+        scripts.mkdir(exist_ok=True)
+        shutil.copy(ROOT / "scripts/app-secret.sh", scripts)
+        if not (self.tmp / "host").exists():
+            (self.tmp / "host").symlink_to(ROOT / "host")
+        ssm = scripts / "ssm-exec.sh"
+        ssm.write_text('#!/bin/sh\ncase "$4" in *--transfer-key) echo "$PUBLIC" ;; *) echo "$4" >>commands ;; esac\n')
+        ssm.chmod(0o700)
+        (self.tmp / "value").write_text(value + "\n")
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
+            env = dict(os.environ, PUBLIC=self.ok("--transfer-key").strip())
+            commands = self.tmp / "commands"
+            commands.write_text("")
+            subprocess.run([scripts / "app-secret.sh", "fake", "region", "instance", "siteStats", name, "value"],
+                           cwd=self.tmp, env=env, check=True, stdout=subprocess.PIPE)
+            self.assertNotIn(value, commands.read_text())
+            for cmd in commands.read_text().splitlines():
+                self.ok(*cmd.split()[1:])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_install_approve_and_run_report(self):
+        self.configure()
+        self.assertIn("siteStats: user ra-app-sitestats", self.install())
+        key = ra.deploy_key("siteStats")
+        ra.write_private(key, "fake key")
+        ra.write_private(key + ".pub", "ssh-ed25519 example")
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
+            self.assertEqual(self.ok("--key", "siteStats"), "repo: example-owner/example-site\nssh-ed25519 example\n")
+        script = self.remote / "tools/site_stats/report.py"
+        script.parent.mkdir(parents=True)
+        script.write_text('import os, sys\nprint("report", sys.flags.isolated, *sys.argv[1:])\n'
+                          'print(os.environ["CLOUDFLARE_API_TOKEN"])\n')
+        sha = self.commit("v2", "Add reporter")
+        self.ok("siteStats", "update")
+        prop, = self.proposals()
+        self.assertIn("tools/site_stats/", prop["text"])
+        self.assertIn(f"example-owner/example-site/tree/{sha}", prop["text"])
+        self.assertEqual(self.main("siteStats", "report")[0], 3)
+        self.assertEqual(self.approve(self.token(prop))[0], 0)
+        self.assertIn("missing secret", self.main("siteStats", "report")[2])
+        values = {n: f"sample-value-{i}" for i, n in enumerate(self.names)}
+        for name, value in values.items():
+            self.upload(name, value)
+        script.write_text('raise SystemExit("unapproved")')
+        self.commit("v3", "Change reporter")
+        self.ok("siteStats", "update")
+        traces = self.tmp / "actions"
+        out = io.StringIO()
+        with (mock.patch.object(ra, "proxy_ident", return_value=self.ident),
+              mock.patch("ra_common.trace.TRACE_DIR", str(traces)), mock.patch.object(ra.signal, "signal"),
+              mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef"}),
+              redirect_stdout(out), redirect_stderr(io.StringIO())):
+            self.assertIn("report 1\n[redacted]", self.ok("siteStats", "report"))
+            self.assertEqual(ra.main(["siteStats", "report", "--days", "90"]), 0)
+            self.assertEqual(ra.main(["siteStats", "report", "--sql", "private-query"]), 3)
+        self.assertIn("report 1 --days 90\n[redacted]", out.getvalue())
+        spec = self.runs[-1]
+        self.assertEqual(spec["argv"], [sys.executable, "-I", "tools/site_stats/report.py", "--days", "90"])
+        self.assertEqual(spec["user"], "ra-app-sitestats")
+        self.assertEqual(spec["env"]["TZ"], ra.owner_tz.name())
+        self.assertEqual({n: spec["env"][n] for n in self.names}, values)
+        self.assertNotIn("DEMO_TOKEN", spec["env"])
+        self.assertIn("--property=PrivateNetwork=yes", ra.sandbox_argv(spec, "/run/test.env"))
+        events = [json.loads(line) for p in sorted(traces.glob("*.jsonl")) for line in p.read_text().splitlines()]
+        self.assertEqual([e["outcome"] for e in events], ["ok", "refused"])
+        for e in events:
+            self.assertEqual((e["action"], e["trace_id"]), ("app.run", "t_0123456789abcdef"))
+        self.assertEqual(events[0]["meta"]["verb"], "report")
+        self.assertNotIn("private-query", json.dumps(events))
+        self.assertNotIn("sample-value", out.getvalue() + json.dumps(events))
+        self.configure("other/site")
+        self.assertIn("Pinned: nothing yet", self.ok("siteStats", "status"))
+        self.assertEqual(self.main("siteStats", "report")[0], 3)
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 3)
+        self.assertIn("NOT pinned yet", self.ok("siteStats", "update"))
 
 
 @unittest.skipUnless(HAVE_GIT, "needs git")
