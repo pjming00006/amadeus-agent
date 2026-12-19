@@ -125,6 +125,7 @@ host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in p
                             both load only the core: each tool's rules are prompts/host-tools/<name>.md, read on demand
 host/lib/prompts/host-tools/checkins.md guidance for setting a one-time question about the owner's plan
 host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall` (vs `activity`)
+host/lib/prompts/host-tools/loops.md when to add, update and close open-loops board items with `loops`
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -197,6 +198,13 @@ host/lib/chat/todos.py           the owner's fired to-dos (agent-tasks create --
                             todos.json until cleared, card text, Clear button; written only by group_cards' worker
 host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
                             turn, first line of a chat turn (digest fed by chat_decisions' reads + job records; ids only)
+host/lib/board/__init__.py  the open-loops board (docs/architecture/open-loops.md): one global list of what is in
+                            progress, waiting, not to be touched or unfinished, shared by every owner conversation
+host/lib/board/store.py     its items (id, text <= 200, author, space label, created/updated), expiry from the last
+                            update (board_owner_ttl_days / board_agent_ttl_days), order and cap, which turn kinds may write
+host/lib/board/context.py   its one turn-context provider: the "[Open loops …]" block in front of an owner turn
+host/lib/chat/board_share.py     does this conversation share the board? asks the platform's adapter (none: no)
+host/lib/chat/telegram_board.py  Telegram's answer: every owner chat (private or group) shares it
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat/gpu_wake.py        before a turn of an agent whose provider_features says "local-model": `sudo ra-gpu
                             status`, one warming-up notice, `sudo ra-gpu start --wait` (then RA_GPU_READY=1), or
@@ -322,6 +330,8 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             Telegram command, deploy results): this host's root-written half + the Lambda's
                             S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log",
                             "Writers": the one helper per writer, all through activity_event.make)
+host/bin/loops              on the host, no sudo: list / add / update / close open-loops board items (JSON); who may
+                            write from root's turn record; metadata-only loops.* actions
 host/bin/recall             on the host, no sudo: search / day / show the protected transcripts (what was said in earlier
                             turns), read-only, output as untrusted data, metadata-only recall.* actions
                             (docs/architecture/chat-channels.md "Searching transcripts")

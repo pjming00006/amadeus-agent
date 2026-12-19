@@ -17,6 +17,7 @@ ADMISSION_DOMAIN = "ra-settings-admission/v1"
 HOST_PENDING = ("email", "drive", "calendar", "app", "routing", "home_line")
 REQUEST_TTL = 300
 CARD_TTL = 86400
+NEVER = "never"  # the value of a setting with a `never` text that means "no limit" (e.g. never expire)
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Setting:
     default: object = None
     scope: str = ""
     commitment: str = ""
+    never: str = ""  # set: the setting also takes NEVER, shown as "never (<this text>)"
 
 
 REGISTRY = {
@@ -43,6 +45,12 @@ def quota(label, default, minimum, maximum, scope, *, source=None, commitment=""
     return Setting(label, value_type, lambda n: minimum <= n <= maximum, source, "owner_approval",
                    f"Use {'a whole number' if value_type is int else 'a number'} from {minimum} to {maximum}.",
                    default, scope, commitment)
+
+
+def days_or_never(label, default, minimum, maximum, scope, never):
+    """A whole number of days, or NEVER (stored as the string). default: an int or NEVER."""
+    return Setting(label, int, lambda n: minimum <= n <= maximum, None, "owner_approval",
+                   f"Use a whole number from {minimum} to {maximum}, or {NEVER}.", default, scope, never=never)
 
 
 for tool, label, pending, daily in (
@@ -88,6 +96,14 @@ REGISTRY.update({
     # lib/raw_log_retention.py (nightly timer); the transcript store keeps its own 90 days.
     "raw_log_retention_days": quota("Raw CLI logs", 30, 7, 365,
                                     "days each agent CLI's session logs are kept after their last change"),
+    # The open-loops board (host/lib/board/, docs/architecture/open-loops.md).
+    "board_items_per_turn": quota("Open-loops board", 8, 0, 50, "items shown in each owner turn (0 turns it off)"),
+    "board_owner_ttl_days": days_or_never("Open loops from the owner", NEVER, 1, 365,
+                                          "days an owner item is kept after its last update",
+                                          "kept until closed"),
+    "board_agent_ttl_days": days_or_never("Open loops from the agent", 3, 1, 365,
+                                          "days an agent or system item is kept after its last update",
+                                          "kept until closed"),
 })
 
 # Protocol and tool ceilings are shared with enforcement. They have no write keys.
@@ -129,12 +145,20 @@ def display_value(value):
     return str(value).removesuffix(".0") if type(value) is float else str(value)
 
 
+def limit_text(key, value):
+    """A quota's value with its scope ("3 days ..."); a NEVER value as "never (<its text>)"."""
+    spec = REGISTRY[key]
+    if spec.never and value == NEVER:
+        return f"{NEVER} ({spec.never})"
+    return f"{display_value(value)} {spec.scope}"
+
+
 def limit_lines(snapshot):
     lines = []
     for key, (value, source) in snapshot.items():
         spec = REGISTRY[key]
         if spec.scope:
-            lines.append(f"{spec.label} · {display_value(value)} {spec.scope} ({source})\n{key}")
+            lines.append(f"{spec.label} · {limit_text(key, value)} ({source})\n{key}")
     return lines
 
 
@@ -142,6 +166,8 @@ def parse(key, raw):
     spec = REGISTRY.get(key)
     if spec is None:
         raise ValueError("Unknown setting.")
+    if spec.never and isinstance(raw, str) and raw.strip().lower() == NEVER:
+        return NEVER
     try:
         value = spec.value_type(raw)
     except (ValueError, TypeError):
@@ -185,6 +211,8 @@ def validate(key, value):
     spec = REGISTRY.get(key) if isinstance(key, str) else None
     if not spec:
         raise ValueError("Unknown setting.")
+    if spec.never and value == NEVER:
+        return value
     if (type(value) is not spec.value_type and not (spec.value_type is float and type(value) is int)
             or not spec.validator(value)):
         raise ValueError(spec.invalid_message)
@@ -272,6 +300,8 @@ class Store:
             if installed is not None:
                 return installed
         value = self.defaults.get(spec.default_source, spec.default)
+        if spec.never and value == NEVER:
+            return value
         # Existing install overrides predate the bounds on owner edits.
         if type(value) is spec.value_type or (spec.value_type is float and type(value) is int):
             if spec.value_type is str:

@@ -148,7 +148,7 @@ def run(argv):
     request["sig"] = signed.mac(secret, user_settings.PROPOSAL_DOMAIN, signed.canonical(request))
     approval.invoke_bot({"settings_proposal": request}, ENV_FILE)
     spec = user_settings.REGISTRY[key]
-    shown = f"{user_settings.display_value(value)} {spec.scope}" if spec.scope else value
+    shown = user_settings.limit_text(key, value) if spec.scope else value
     print(f"⏳ Waiting for your approval to set {key} to {shown}.")
 
 

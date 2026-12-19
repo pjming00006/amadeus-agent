@@ -7,8 +7,8 @@
 -- Agent action families (the part of `action` before the first dot): each is written by the agent user
 -- (lib/tracing/tracing.py write_action, or `tracing.py action` from shell): tg-send, agent-tasks, the chat bridge,
 -- the dev-job runner, PR sync and validate, the pre-push guard, site-ladder, ra-sandbox, memory backup, capability
--- reads, job routing (route.*), keep-awake holds (awake.*), host notices (owner_notice.*) and transcript searches
--- (recall.*). Families not on the list are dropped from turns/, including the root tools' own (email, mail, drive,
+-- reads, job routing (route.*), keep-awake holds (awake.*), host notices (owner_notice.*), transcript searches
+-- (recall.*) and the open-loops board (loops.* from the `loops` command, board.context from the bridge). Families not on the list are dropped from turns/, including the root tools' own (email, mail, drive,
 -- calendar, app, repo, turn, homeline, github, routes, idle): those count only from the root-owned actions/.
 -- tests/test_trace_analytics.py checks the list against the code's write_action calls.
 --
@@ -38,7 +38,7 @@ with raw_all as (
   where split_part(action, '.', 1) in (  -- agent action families
     'tg', 'tasks', 'chats', 'devchat', 'mailchat', 'peer', 'overview', 'group_card', 'chat', 'bridge', 'elsewhere',
     'decision', 'dev_job', 'pr_validate', 'pr_sync', 'ci', 'git', 'site_ladder', 'sandbox', 'memory_backup', 'route',
-    'capabilities', 'mcp', 'vault', 'awake', 'owner_notice', 'recall'
+    'capabilities', 'mcp', 'vault', 'awake', 'owner_notice', 'recall', 'loops', 'board'
   )
 ), raw as (
   select * replace (case when strlen(meta::varchar) <= 65536 then meta end as meta) from raw_all

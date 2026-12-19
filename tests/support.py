@@ -426,8 +426,9 @@ atexit.register(shutil.rmtree, CHAT_FILES, True)
 
 
 def _isolate_chat_files():
-    """lib/chat/dev_chat.py's setting and lib/chat/chat_titles.py's cache: never the host's (a dev chat the owner set
-    would send test jobs' messages elsewhere)."""
+    """lib/chat/dev_chat.py's setting, lib/chat/chat_titles.py's cache and the open-loops board (lib/board/store.py):
+    never the host's (a dev chat the owner set would send test jobs' messages elsewhere; the owner's board would
+    put a block in front of every test turn's prompt)."""
     from chat import chat_titles  # host/lib
     from chat import chat_delivery  # host/lib
     from chat import dev_chat  # host/lib
@@ -438,6 +439,9 @@ def _isolate_chat_files():
     chat_titles.STATE = CHAT_FILES / "chat-titles.json"
     chat_delivery.REPORT_STATE = CHAT_FILES / "chat-fallback-reports.json"
     chat_titles.set_client(None)
+    from board import store as board_store  # host/lib: every chat turn reads the open-loops board
+
+    board_store.STORE = CHAT_FILES / "open-loops.json"
 
 
 _isolate_chat_files()

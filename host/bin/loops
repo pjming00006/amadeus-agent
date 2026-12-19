@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""loops: the open-loops board, one short list shared by every owner conversation (no sudo, JSON out).
+
+  loops list
+      The open items, owner items first, then most recently updated: {"ok", "items": [{"id", "text", "author",
+      "space", "created", "updated", "expires"}], "total"} (times UTC; expires null: kept until closed).
+  loops add TEXT [--by owner|agent] [--space KEY]
+      A new item (at most 200 characters, one line). --by owner only when TEXT records the owner's own words
+      (default agent). --space: a neutral label of where it belongs (a chat key, a project), shown only.
+  loops update ID [--text TEXT [--by owner|agent]] [--space KEY | --no-space]
+      Change an item; with nothing else it only restarts its expiry. New text is the agent's (--by owner for the
+      owner's own words).
+  loops close ID
+      Remove a finished item.
+
+Each item expires after its last update: board_owner_ttl_days (owner items, default never) and
+board_agent_ttl_days (the rest, default 3), from the owner's settings (lib/board/store.py).
+
+Who may write comes from root's record of this turn (lib/tracing/turn_record.py), never from the environment: a
+scheduled run may only close; a check-in, a failed-job investigation or a turn started by someone else's email may
+not write; owner chats and the owner's own email may do everything. A refusal changes nothing and says why.
+
+Each run writes one action event (loops.list / loops.add / loops.update / loops.close, as the agent) with the
+author, outcome, reason and counts only, never the text, id or space (docs/architecture/tracing.md).
+Exit 0 done, 1 failed (board unreadable or unwritable), 2 bad arguments, 3 refused (nothing changed).
+"""
+
+import argparse
+import json
+import pathlib
+import sys
+
+# host/lib (this file is linked into /usr/local/bin, so resolve the link first).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import host_config  # noqa: E402
+from board import store  # noqa: E402
+from tracing import tracing, turn_record  # noqa: E402
+
+SANDBOXED = ("`loops` ran inside the agent sandbox, where this turn's kind can't be checked. Rerun it as one plain "
+             "command (no pipes, `&&`/`;` or `$(...)`).")
+
+
+class BadArgs(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise BadArgs(message)
+
+
+def parser():
+    p = Parser(prog="loops", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="verb", required=True, metavar="list|add|update|close")
+    sub.add_parser("list", help="the open items")
+    a = sub.add_parser("add", help="a new item")
+    a.add_argument("text", metavar="TEXT")
+    a.add_argument("--by", choices=("owner", "agent"), default="agent", help="whose words TEXT is (default agent)")
+    a.add_argument("--space", metavar="KEY", help="a neutral label of where it belongs (shown only)")
+    u = sub.add_parser("update", help="change an item, or restart its expiry")
+    u.add_argument("id", metavar="ID")
+    u.add_argument("--text", metavar="TEXT")
+    u.add_argument("--by", choices=("owner", "agent"), help="whose words the new text is (default agent)")
+    space = u.add_mutually_exclusive_group()
+    space.add_argument("--space", metavar="KEY")
+    space.add_argument("--no-space", action="store_true")
+    c = sub.add_parser("close", help="remove a finished item")
+    c.add_argument("id", metavar="ID")
+    for sp in (a, u, c):
+        sp.allow_abbrev = False
+    return p
+
+
+def out(obj):
+    print(json.dumps(obj, indent=1, ensure_ascii=False))
+
+
+def main(argv=None, board=None, cfg=None, kind=None, now=None):
+    argv = sys.argv[1:] if argv is None else argv
+    verb = argv[0] if argv and argv[0] in ("list", *store.WRITES) else "command"
+    meta = {}
+
+    def done(outcome, reason=None, code=0, **body):
+        tracing.write_action("loops", f"loops.{verb}", outcome, reason, **meta)
+        out(body)
+        return code
+
+    try:
+        args = parser().parse_args(argv)
+    except BadArgs as e:
+        return done("refused", "bad_args", 2, ok=False, error=f"loops: {e}")
+    host_config.env_file_defaults()  # sessions outside the bridge don't inherit RA_NAME/AWS_REGION
+    board = board or store.Board()
+    try:
+        if verb == "list":
+            cfg = cfg or store.settings()
+            items = board.items(cfg, now)
+            meta.update(total=len(items), owner=sum(i["author"] == "owner" for i in items))
+            return done("ok", ok=True, items=[store.public(i, cfg) for i in items], total=len(items))
+        if verb == "update" and args.by and args.text is None:
+            raise BadArgs("--by goes with --text")
+        kind = turn_record.current() if kind is None else kind
+        meta["turn_kind"] = kind or "owner"  # a fixed code: owner, a recorded kind or unknown
+        if kind == "unknown" and turn_record.sandboxed():
+            raise store.Refused("sandboxed", SANDBOXED)
+        refusal = store.policy(verb, kind)
+        if refusal:
+            raise refusal
+        cfg = cfg or store.settings()
+        if verb == "add":
+            item = board.add(args.text, args.by, cfg, space=args.space, now=now)
+        elif verb == "update":
+            item = board.update(args.id, cfg, text=args.text, author=args.by, space=args.space,
+                                clear_space=args.no_space, now=now)
+        else:
+            item = board.close(args.id, cfg, now=now)
+        meta.update(author=item["author"], chars=len(item["text"]))
+        return done("ok", ok=True, item=store.public(item, cfg))
+    except BadArgs as e:
+        return done("refused", "bad_args", 2, ok=False, error=f"loops: {e}")
+    except store.Refused as e:
+        return done("refused", e.reason, 3, ok=False, error=str(e))
+    except (store.Unreadable, OSError) as e:
+        return done("error", "unreadable" if isinstance(e, store.Unreadable) else e.__class__.__name__, 1,
+                    ok=False, error=f"loops: can't use the board ({e.__class__.__name__})")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

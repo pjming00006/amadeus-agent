@@ -33,7 +33,7 @@ def record(action, outcome, actor, *, setting=None, request_id=None, trace_id=No
 def changed(key, value):
     spec = REGISTRY[key]
     if spec.scope:
-        return notice("✅ Quota changed", ("Setting", key), ("Limit", f"{user_settings.display_value(value)} {spec.scope}"))
+        return notice("✅ Quota changed", ("Setting", key), ("Limit", user_settings.limit_text(key, value)))
     return f"✅ {spec.label} set to {value}"
 
 
