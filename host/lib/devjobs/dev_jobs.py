@@ -63,7 +63,6 @@ from datetime import datetime, timezone
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import cli_guard
-import execution_settings
 from chat import dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
@@ -447,6 +446,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent
+        launch = self.turn_launch_env(state)
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
         # A dev turn can write the shared index. Keep its contents out of the reviewer's instructions.
         instructions = rules if readonly else self.with_dev_memory(rules)
@@ -454,7 +454,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                      RA_READONLY="1" if accounts.read_only(readonly) else "", RA_REPLY_TEXTS="1" if readonly else "",
                      RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
                      TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
-        extra.update(execution_settings.launch_env(state["execution"]),
+        extra.update(launch,
                      RA_ORDERED_ROUTE="1" if self.ordered_start else None,
                      RA_UNATTENDED_ROUTE="1" if self.ordered_start else None,
                      RA_CODEX_SANDBOX=state["sandbox"],
@@ -713,7 +713,7 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
             salvaged = None
         reason = e.reason if isinstance(e, JobError) and e.reason in (
             "timeout", "limited", "pr_lookup", "pr_creation", "review_publication", "pr_closed",
-            "pr_head_changed", "pr_base_mismatch",
+            "pr_head_changed", "pr_base_mismatch", "unsupported_effort",
         ) else "job_failed"
         followups = runner.publish_followups()
         finish_job(job, "failed", "error", reason, error=str(e)[:2000], followups=followups)

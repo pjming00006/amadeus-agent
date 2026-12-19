@@ -197,12 +197,12 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertEqual(self.ra_turn(inspect, job, jobs)[0], 3)
 
     def test_worker_continuation_requires_checked_job_and_preserves_authorization(self):
-        parent = dj.new_job("remote-agent", "Fix it", "", "claude", "main", scope=["docs/**"])
+        parent = dj.new_job("remote-agent", "Fix it", "", "claude", "main", scope=["docs/**"], reasoning_effort="high")
         _, stamp, _ = self.ra_turn(["sign", "job"], parent)
         parent["signed"] = json.loads(stamp)
         child = dj.new_job("remote-agent", parent["task"], "", "claude", "main", scope=parent["scope"],
                            continues={"branch": signed.job_branch(parent)}, after=["hold01"],
-                           continuation_of=parent["id"])
+                           continuation_of=parent["id"], **dj.route_fields(parent))
         with mock.patch.object(turn, "unit_main_pid", return_value=4321), \
                 mock.patch.object(turn, "sudo_caller", return_value=999) as caller:
             self.assertEqual(self.ra_turn(["continue", "job"], child)[0], 3)
@@ -211,7 +211,7 @@ class RaTurnSignTest(unittest.TestCase):
             self.assertEqual(self.ra_turn(["check", "job"], parent, cgroup=self.rt.JOBS_CGROUP)[0], 0)
             for field, value in (("task", "Other"), ("repo", "other"), ("scope", ["**"]), ("agent", "codex"),
                                  ("account", "alt"), ("continues", {"branch": "agent/other"}),
-                                 ("after", []), ("sync", True)):
+                                 ("after", []), ("sync", True), ("reasoning_effort", "low"), ("reasoning_effort", None)):
                 with self.subTest(field=field):
                     self.assertEqual(self.ra_turn(["continue", "job"], dict(child, **{field: value}))[0], 3)
             code, stamp, _ = self.ra_turn(["continue", "job"], child)

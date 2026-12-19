@@ -57,7 +57,7 @@ TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_i
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
 # What a Retry takes over from the failed job (lib/devjobs/job_failures.py retry()): these must still be what root
 # signed, and the new job is built from root's copy of them.
-JOB_ROUTE_FIELDS = ("profile_id", "route_id", "route_mode", "route_remaining")
+JOB_ROUTE_FIELDS = ("profile_id", "route_id", "route_mode", "route_remaining", "reasoning_effort")
 RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues", "after",
                 "keep_hold", "review_only", "max_rounds", *JOB_ROUTE_FIELDS)
 NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "

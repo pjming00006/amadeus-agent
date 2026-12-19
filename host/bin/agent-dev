@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """agent-dev: hand a code change to a background dev job (lib/devjobs/dev_jobs.py).
 
-  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID]
-  agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only] [--task TEXT] [--title TEXT] [...]
+  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
+  agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
@@ -45,6 +45,8 @@ Files are released after 4 h and the choice stays open. Run decide only when the
 
 --profile pins a profile. Otherwise the dev default or global chain picks the start.
 The job records its route before queuing and checks readiness at launch.
+--effort requests a native reasoning level for this job only. Omit it to use the
+selected profile's default, including on --continue.
 
 A job queued in a Telegram chat turn records that conversation (RA_CONV_ID, RA_AGENT, RA_ACCOUNT:
 job["origin"]); if the job fails, the bridge resumes it for one read-only investigation turn
@@ -63,6 +65,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import dev_job_decision as decisions  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
+from devjobs import dev_job_routing  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
@@ -102,6 +105,8 @@ def cmd_start(a):
         job_routes.record(None, "error", "rules_unreadable", tool="agent-dev")
         refuse_start("rules_unreadable", f"the routing rules can't be read ({e}); nothing queued")
     sel, *remaining = candidates
+    if why := dev_job_routing.effort_problem(sel, a.effort, a.review_only):
+        refuse_start("unsupported_effort", why)
     task, title, cont, keep_hold = (a.task or "").strip(), (a.title or "").strip(), None, a.keep_hold
     if a.continue_ref:
         try:
@@ -128,7 +133,7 @@ def cmd_start(a):
         scope = [leases.WHOLE_REPO]
     job = dj.new_job(a.repo, task, title, sel.agent, sel.account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont, scope=scope, after=after, keep_hold=bool(keep_hold),  # signed with the rest
-                     review_only=a.review_only,  # never inherited from the earlier job
+                     review_only=a.review_only, reasoning_effort=a.effort,  # never inherited from the earlier job
                      profile_id=pin, route_id=sel.candidate.id, route_mode=sel.mode,
                      route_remaining=[candidate.candidate.id for candidate in remaining])
     job_id = job["id"]
@@ -149,7 +154,8 @@ def cmd_start(a):
             where += f" · {wait}" if wait.startswith("Blocked: ") else f"; waits: {wait}"
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
     what += " (review only)" if a.review_only else ""
-    print(f"Queued job {job_id}{what} ({where}). First profile: {sel.label()}. Progress comes on Telegram. "
+    effort = f" Requested effort: {a.effort}." if a.effort else ""
+    print(f"Queued job {job_id}{what} ({where}). First profile: {sel.label()}.{effort} Progress comes on Telegram. "
           f"/jobs lists jobs, /stopjob {job_id} cancels.")
 
 def cmd_decide(a):
@@ -178,6 +184,7 @@ def main():
                    help="never auto-release this PR's held lease (default: off; a continuation inherits it)")
     s.add_argument("--title", help="short PR title")
     s.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
+    s.add_argument("--effort", metavar="LEVEL", help="request this reasoning effort for this job's dev and review turns")
     s.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):

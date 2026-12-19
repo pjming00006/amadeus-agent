@@ -297,6 +297,53 @@ class FirstRouteTest(JobHarness):
             self.assertEqual(attempt["reasons"], {"reasoning_effort": "control_unverified"})
             self.assertIsNone(attempt["effective"]["launch_reasoning_effort"])
 
+    def test_explicit_effort_skips_incompatible_route_and_survives_review_resume(self):
+        profile = agent_profiles.Profile("p-" + "1" * 24, "second", "codex", "alt", "dev-pin",
+                                         {"reasoning_effort": "medium"}, review_model="review-pin")
+        job = {"id": "abcdef", "route_id": "claude-main", "route_remaining": [profile.id],
+               "trace_id": "t_0123456789abcdef", "reasoning_effort": "ultra", "review_only": True}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
+        with mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
+                mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)), \
+                mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
+                mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
+            for session in (None, "s"):
+                runner.agent_turn(session, "private review", self.tmp, "rules", readonly=True)
+                self.assertEqual(start.call_args.args[:3], ("codex", "alt", session))
+                self.assertEqual(start.call_args.args[3]["RA_REASONING_EFFORT"], "ultra")
+                execution = trace.call_args.kwargs["execution"]
+                self.assertEqual(execution["model_alias"], "review-pin")
+                self.assertEqual(execution["sources"], {"reasoning_effort": "job"})
+                self.assertEqual(execution["requested"], {"reasoning_effort": "ultra"})
+                self.assertIsNone(execution["effective"]["reasoning_effort"])
+        self.assertEqual(start.call_count, 2)
+        skipped = support.agent_actions("route.resolve")[-3]
+        self.assertEqual((skipped["trace_id"], skipped["outcome"], skipped["reason"], skipped["meta"]["candidate"]),
+                         (job["trace_id"], "skipped", "unsupported_effort", "claude-main"))
+        self.assertNotIn("private review", json.dumps(skipped))
+
+    def test_explicit_effort_stops_when_review_loses_support_after_work(self):
+        job = {"id": "abcdef", "route_id": "codex-main", "route_remaining": ["codex-alt"],
+               "trace_id": "t_0123456789abcdef", "reasoning_effort": "high"}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = '{"session_id":"s","text":"done"}', ""
+        with mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)), \
+                mock.patch.object(dev_jobs.accounts, "start_chat", return_value=proc) as start, \
+                mock.patch.object(dev_jobs.tracing, "write_turn") as trace:
+            runner.agent_turn(None, "Change", self.tmp, "rules")
+            with mock.patch.object(dev_job_routing.execution_settings, "effort_control", return_value=False), \
+                    self.assertRaisesRegex(dev_jobs.JobError, "cannot request high"):
+                runner.agent_turn(None, "Review", self.tmp, "rules", readonly=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[3]["RA_REASONING_EFFORT"], "high")
+        self.assertEqual(trace.call_args.args[3], "refused")
+        self.assertEqual(trace.call_args.kwargs["reason"], "unsupported_effort")
+
     def test_only_a_verified_first_turn_refusal_advances(self):
         for safe in (True, False):
             with self.subTest(safe=safe):
@@ -564,13 +611,18 @@ class ProviderGuardTest(unittest.TestCase):
     def test_job_effort_reaches_native_cli_and_clears_inherited_values(self):
         env = {"HOME": str(self.tmp), "RA_CONFIG": str(self.tmp / "config.json"), "RA_REASONING_EFFORT": "low",
                "RA_TRACES": str(self.tmp / "traces"), "RA_MEMORY_DIR": str(self.tmp)}
-        for agent, effort in (("codex", "ultra"), ("claude", "high"), ("claude", "ultra"), ("codex", None)):
-            defaults = {"reasoning_effort": effort} if effort else {}
+        for agent, default, override in (("codex", "ultra", None), ("claude", "high", None),
+                                         ("claude", "ultra", None), ("codex", None, None),
+                                         ("codex", "medium", "ultra"), ("claude", "max", "high")):
+            effort = override or default
+            defaults = {"reasoning_effort": default} if default else {}
             profile = agent_profiles.Profile("p-" + "1" * 24, "example", agent, "main", "dev-pin", defaults,
                                              review_model="review-pin")
             job = {"id": "abcdef", "agent": agent, "account": "main", "route_id": profile.id,
                    "trace_id": "t_0123456789abcdef", "task": "Change"}
-            with self.subTest(agent=agent, effort=effort), mock.patch.dict(os.environ, env), \
+            if override:
+                job["reasoning_effort"] = override
+            with self.subTest(agent=agent, default=default, override=override), mock.patch.dict(os.environ, env), \
                     mock.patch.object(dev_jobs, "JOBS_DIR", self.tmp), \
                     mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.guard), \
                     mock.patch.object(dev_job_routing.named_profiles, "load", return_value={profile.id: profile}), \
