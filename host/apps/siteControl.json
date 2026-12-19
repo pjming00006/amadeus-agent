@@ -1,6 +1,6 @@
 {
   "app": "siteControl",
-  "description": "Read website chat usage and settings, change limits, pause or enable chat",
+  "description": "Read website conversations, usage and settings, change limits, pause or enable chat",
   "repo": "{site_control_repo}",
   "branch": "main",
   "python": "3.12",
@@ -11,15 +11,25 @@
   "secrets": {
     "CONTROL_TOKEN": {"max_bytes": 66},
     "REPORT_TOKEN": {"max_bytes": 66},
-    "SETTINGS_TOKEN": {"max_bytes": 66}
+    "SETTINGS_TOKEN": {"max_bytes": 66},
+    "ARCHIVE_TOKEN": {"max_bytes": 66}
   },
   "env": {
     "CHAT_WORKER_HOST": {"value": "{site_control_host}"},
     "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"},
     "REPORT_TOKEN": {"secret": "REPORT_TOKEN"},
-    "SETTINGS_TOKEN": {"secret": "SETTINGS_TOKEN"}
+    "SETTINGS_TOKEN": {"secret": "SETTINGS_TOKEN"},
+    "ARCHIVE_TOKEN": {"secret": "ARCHIVE_TOKEN"}
   },
   "verbs": {
+    "archive": {
+      "kind": "read",
+      "argv": ["{python}", "-I", "tools/chat_control/archive.py"],
+      "options": {
+        "--conversation": "[a-f0-9]{32}",
+        "--cursor": "[ct][a-f0-9]{32}"
+      }
+    },
     "report": {
       "kind": "read",
       "argv": ["{python}", "-I", "tools/chat_control/report.py"]
