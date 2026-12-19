@@ -70,7 +70,7 @@ def _tick(bridge, now):
         core.prune(st, now)
         subs = json.loads(json.dumps(st["subs"]))
     for sub in subs.values():
-        if sub.get("status") == "ended" and (sub.get("card") or {}).get("open"):
+        if sub.get("status") == "ended" and (sub.get("card") or {}).get("open") and not sub["card"].get("close_failed"):
             close_card(bridge.notices, sub)
         elif pending := core.pending_end(sub["id"]):
             if pending[0] != "revoked":  # Revoke stays on the queue until confirmed
@@ -115,17 +115,26 @@ def send_card(bridge, sub):
             return core.end(sid, "unverified", trace_id)
         if "job" in kept["bind"] and not core.job_failures().load(kept["bind"]["job"]):
             return  # start --subscribe signs before queueing
-        if (kept.get("initial") or ra_signed.bound_pr(kept)) and not kept.get("observed"):
+        waiting = core.waiting_branch(kept)
+        if (waiting or kept.get("initial") or ra_signed.bound_pr(kept)) and not kept.get("observed"):
             try:
                 kept, facts, ended = core.resolve(sub, kept["repo"], core.github(kept["repo"]), trace_id)
-            except Exception:  # noqa: BLE001  (no trusted baseline yet, try the next tick)
+            except Exception as e:  # noqa: BLE001
                 core.trace("card", "error", "github_error", trace_id, sub=sid)
-                return
+                if not (waiting and sub.get("pr")) or (isinstance(e, core.Refused) and e.reason != "not_setup"):
+                    return  # no trusted baseline yet, try the next tick
+                # The signed branch card can go out without a PR. Delivery will verify the worker
+                # job separately so its failure or decision needn't wait for GitHub to recover.
+                facts = ended = None
             if ended:
                 core.trace("card", "refused", ended, trace_id, sub=sid)
                 return core.end(sid, ended, trace_id)
-            if not kept or not facts:
+            if not kept or (not facts and not waiting):
                 return  # never activate an unverified match
+            if waiting and facts and not sub.get("pr"):
+                # A branch can gain its first match between the CLI lookup and this card.
+                for record, ev, step, reason in core.changed(kept, facts, None, "activation", trace_id):
+                    core.note(record, ev, step, reason)
     chat = chat_of(bridge, kept) if kept else None
     sent = None
     if kept and chat:
@@ -147,17 +156,31 @@ def send_card(bridge, sub):
 
 
 def close_card(notices, sub):
-    """An ended subscription's card: its reason appended, the Revoke button gone (best effort, once)."""
-    card, reason = sub.get("card") or {}, (sub.get("ended") or {}).get("reason") or "ended"
-    try:
-        ref = notices.message_ref(Origin(card["chat_id"]), card["message_id"])
-        notices.edit_notice(ref, f"{card['text']}\n\n🗑 Ended: {reason.replace('_', ' ')}.")
-    except Exception as e:  # noqa: BLE001
-        log(f"PR subscription {sub['id']}: card not updated: {e!r}")
+    """Local state can request an edit, but only root can confirm the subscription ended and why."""
+    sid, card = sub["id"], sub["card"]
+    trace_id = card.get("close_trace") or sub.get("trace_id")
+    kept, problem, _ = turn_record.verify_sub(sid, trace_id=trace_id, ended=True)
+    ended = (kept or {}).get("ended") or {}
+    confirmed = (not problem and kept and kept.get("id") == sid and ended.get("reason")
+                 and kept.get("chat_id") == str(card.get("chat_id")))
+    edited = False
+    if confirmed:
+        try:
+            ref = notices.message_ref(Origin(card["chat_id"]), card["message_id"])
+            edited = notices.edit_notice(ref, f"{card['text']}\n\n🗑 Ended: {ended['reason'].replace('_', ' ')}.")
+        except Exception as e:  # noqa: BLE001
+            log(f"PR subscription {sid}: card not updated: {e!r}")
     with core.locked() as st:
-        record = st["subs"].get(sub["id"])
-        if record:
-            record.setdefault("card", {})["open"] = False
+        record = st["subs"].get(sid)
+        if record and record.get("card") == card:
+            if confirmed:
+                record["ended"] = ended
+            if edited:
+                record["card"]["open"] = False
+            else:
+                record["card"]["close_failed"] = True  # wait for the next tap, not every poll
+    core.trace("card", "ok" if edited else "error", "closed" if edited else "edit_failed" if confirmed else "unverified",
+               trace_id, sub=sid)
 
 
 def mid_of(sid, ev):
@@ -392,18 +415,20 @@ def current_pr(sub, kept, ev, job=None):
         ev["last"] = True
     elif ev["kind"] not in core.REVIEW_EVENTS:
         return invalid
-    if number and core.bound_pr(sub) != number:
+    try:
+        number, _ = core.binding(sub, kept, ev["trace_id"], job)
+    except core.Refused:
+        return invalid
+    if not number or core.bound_pr(sub) != number:
+        return invalid
+    worker_match = core.waiting_branch(kept)
+    if worker_match and not job:
         return invalid
     try:
         gh = core.github(kept["repo"])
         if gh.repo.lower() != kept["full_name"].lower():
             return invalid
-        if not number:
-            match, _ = core.bind(kept, gh)
-            number = match and match["number"]
-        if not number or core.bound_pr(sub) != number:
-            return invalid
-        pr = gh.get_pr(number)
+        pr = core.lookup(kept, gh, number)
     except core.Refused as e:
         if e.reason != "not_setup":
             return invalid
@@ -412,7 +437,11 @@ def current_pr(sub, kept, ev, job=None):
         log(f"PR subscription {sub['id']}: GitHub lookup failed ({type(e).__name__})")
         pr = None
     if pr is None:
-        # Only a prior bridge pin or the signed job itself can support a notice without a live PR.
+        if worker_match:
+            # The signed job and branch support a job notice, never a claim about the unverified PR.
+            sub["pr"] = None
+            ev["omit_pr_link"] = True
+            return kept, None, True
         if pin or (job and kept["bind"].get("job") == job["id"] and core.job_pr(job) == core.bound_pr(sub)):
             return kept, None, True
         return invalid
@@ -692,6 +721,7 @@ def revoke(body, notices):
     if not sub or not card.get("message_id") or str(card.get("message_id")) != str(body.get("message_id")) \
             or str(card.get("chat_id")) != str(body.get("chat_id")):
         return "refused", "unknown"
-    if not core.end(sid, "revoked", body.get("trace_id")):
+    reply = core.end(sid, "revoked", body.get("trace_id"))
+    if not reply:
         return "error", "end_unconfirmed"
-    return "ok", "already_ended" if sub.get("status") == "ended" else None
+    return "ok", "already_ended" if reply.get("already") else None

@@ -198,10 +198,10 @@ def sign(what, obj, run=None, trace_id=None):
     return _json_answer(*_root(["sign", what], obj, run, trace_id))
 
 
-def verify_sub(sub_id, run=None, trace_id=None):
-    """Root's copy of PR subscription `sub_id` (the chat bridge only) while valid and not ended.
-    -> (dict, problem, refused)."""
-    return _json_answer(*_root(["verify", "sub"], {"id": sub_id}, run, trace_id))
+def verify_sub(sub_id, run=None, trace_id=None, *, ended=False):
+    """Bridge only. Return the live subscription or, with ended=True, only a confirmed ending and its chat."""
+    req = {"id": sub_id, "ended": True} if ended else {"id": sub_id}
+    return _json_answer(*_root(["verify", "sub"], req, run, trace_id))
 
 
 def end_sub(sub_id, reason, run=None, trace_id=None):

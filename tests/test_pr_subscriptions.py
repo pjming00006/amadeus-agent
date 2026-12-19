@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from itertools import product
 from unittest import mock
 
 import support
@@ -118,6 +119,20 @@ class Base(BridgeBase):
         self.replies = [(session, reply, "ok")]
         return self.work_once()
 
+    def adopt_worker_match(self, job, *, before_card=False):
+        """The worker finds the PR before any bridge observation of that PR."""
+        self.gh = FakeGitHub()
+        binding = {"branch": job["branch"]}
+        if before_card:
+            sid = self.subscribe(binding, grant=["pr.review"])["id"]
+        else:
+            sid = self.active(bind=binding, grant=["pr.review"])
+        self.gh.prs[7] = dict(pr(branch=job["branch"], head=HEAD_B), title="Unverified PR title")
+        subs.job_ended(job)
+        self.assertEqual(subs.bound_pr(self.record(sid)), 7)
+        self.assertNotIn("pin", support.SIGNED_SUBS[sid])
+        return sid
+
     def finish_during_scan(self, job, **updates):
         """Run the real rescan immediately after terminal status becomes visible, before the finish hook."""
         save = dev_jobs.save_job
@@ -152,6 +167,30 @@ class Base(BridgeBase):
             return json.loads(out.getvalue()), None, False
 
         self.enterContext(mock.patch.object(turn_record, "note_sub", send))
+        return rt
+
+    def root_end(self, sid):
+        """Exercise the real root record, its read-only confirmation and the unsubscribe activity."""
+        rt = support.isolated_sub_root(self, self.tmp)
+        rt.write_sub(support.SIGNED_SUBS[sid])
+
+        def call(command, req, trace_id):
+            request = io.BytesIO(json.dumps(req).encode())
+            with mock.patch.dict(os.environ, RA_TRACE_ID=trace_id), redirect_stdout(io.StringIO()) as out:
+                try:
+                    self.assertEqual(command(request), 0)
+                except Refused as e:
+                    return None, str(e), True
+            return json.loads(out.getvalue()), None, False
+
+        def end(sub_id, reason, *, trace_id):
+            return call(lambda req: rt.cmd_end_sub(req, self.now), {"id": sub_id, "reason": reason}, trace_id)
+
+        def verify(sub_id, *, trace_id, ended=False):
+            return call(rt.cmd_verify_sub, {"id": sub_id, "ended": ended}, trace_id)
+
+        self.enterContext(mock.patch.object(turn_record, "end_sub", end))
+        self.enterContext(mock.patch.object(turn_record, "verify_sub", verify))
         return rt
 
     def assert_activity(self, trace_id, steps):
@@ -438,6 +477,38 @@ class AgentDevSubscribeTest(Base):
 # --- 3. binding ----------------------------------------------------------------------------------------------------
 
 class BindingTest(Base):
+    def test_waiting_branch_is_checked_again_at_activation(self):
+        branch = "agent/x"
+        for ambiguous, unique in product((False, True), repeat=2):
+            with self.subTest(ambiguous=ambiguous, unique=unique):
+                self.gh = FakeGitHub(pr(7, branch=branch), pr(8, branch=branch)) if ambiguous else FakeGitHub()
+                sid = self.subscribe({"branch": branch}, grant=["pr.review"])["id"]
+                self.assertNotIn("initial", support.SIGNED_SUBS[sid])
+                if unique:
+                    self.gh = FakeGitHub(pr(7, branch=branch, head=HEAD_B, draft=True))
+                self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
+                turns.tick(self.bridge, self.now)
+                record, kept = self.record(sid), support.SIGNED_SUBS[sid]
+                self.assertEqual((record["status"], record["events"]), ("active", []))
+                if not unique:
+                    self.assertIsNone(record["pr"])
+                    self.assertNotIn("pin", kept)
+                    subs.cancel(sid)
+                    continue
+                self.assertEqual(kept.get("pin"), {"pr": 7, "branch": branch})
+                self.assertEqual((kept["observed"]["head"], kept["observed"]["draft"]), (HEAD_B, True))
+                self.assertEqual(record["seen"], {"head": HEAD_B, "draft": True, "state": "open"})
+                self.assertNotIn("eligible", kept)
+                self.gh.prs[7].update(state="closed", merged=ambiguous)
+                if ambiguous:
+                    self.gh.prs[9] = pr(9, branch=branch, head=HEAD_C)
+                self.rescan()
+                reason = "merged" if ambiguous else "closed"
+                self.assertEqual([e["kind"] for e in self.record(sid)["events"]], [reason])
+                self.deliver()
+                self.assertIn("PR: #7", self.calls[-1]["text"])
+                self.assertEqual(self.record(sid)["ended"]["reason"], reason)
+
     def test_scan_at_terminal_save_attributes_job_push_before_and_after_pin(self):
         for pinned, jid in ((False, "abc123"), (True, "def456")):
             job = failed_job(jid, status="running", base_sha=HEAD_A, pr_number=7 if pinned else None)
@@ -604,6 +675,106 @@ class BindingTest(Base):
         self.push(HEAD_C)
         self.assertEqual(support.SIGNED_SUBS[sid]["eligible"]["head"], HEAD_C)
 
+    def worker_match(self, jid, *, branch_only=False, before_card=False):
+        branch = f"agent/existing-{jid}"
+        target = {"branch": branch, "continues": {"branch": branch}} if branch_only else {"pr_number": 7}
+        job = failed_job(jid, status="done", verdict="approve", finished_head=HEAD_B, **target)
+        return self.adopt_worker_match(job, before_card=before_card), job
+
+    def test_worker_match_survives_immediate_close_or_merge_before_first_rescan_or_delivery(self):
+        for i, (scan_first, reuse, merged, before_card) in enumerate(product((False, True), repeat=4)):
+            with self.subTest(scan_first=scan_first, reuse=reuse, merged=merged, before_card=before_card):
+                sid, job = self.worker_match(f"abc1{i:02d}", branch_only=merged, before_card=before_card)
+                self.gh.prs[7].update(state="closed", merged=merged)
+                if reuse:
+                    self.gh.prs[8] = pr(8, branch=job["branch"], head=HEAD_C, body="Replacement PR")
+                if before_card:
+                    self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
+                    turns.tick(self.bridge, self.now)
+                    self.assertEqual(self.record(sid)["status"], "active")
+                    self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+                if scan_first:
+                    self.rescan()
+                self.assertEqual(self.record(sid)["events"][0]["kind"], "job")
+                start = len(self.calls)
+                self.deliver()
+                self.assertEqual(len(self.calls), start + 1)
+                self.assertIn(f"Job: {job['id']} (approved)", self.calls[-1]["text"])
+                self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+                self.rescan()
+                reason = "merged" if merged else "closed"
+                self.assertEqual([e["kind"] for e in self.record(sid)["events"]], [reason])
+                self.deliver()
+                self.assertIn(f"Event: {reason}", self.calls[-1]["text"])
+                for call in self.calls[start:]:
+                    self.assertIn("PR: #7", call["text"])
+                    self.assertNotIn("Replacement PR", call["text"])
+                    self.assertNotIn("REQUEST_PR_REVIEW", call["text"])
+                self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+                self.assertEqual(support.SIGNED_SUBS[sid]["ended"]["reason"], reason)
+                self.assertEqual(self.record(sid)["events"], [])
+
+    def test_worker_match_needs_a_matching_job_and_the_exact_same_repo_pr(self):
+        mismatches = ("missing", "unsigned", "continuation", "job_pr", "job_branch", "job_repo", "local_pr",
+                      "fork", "ref", "number", "ambiguous")
+        for i, mismatch in enumerate(mismatches):
+            with self.subTest(mismatch=mismatch):
+                sid, job = self.worker_match(f"def4{i:02d}")
+                candidate = self.gh.prs[7]
+                if mismatch == "missing":
+                    dev_jobs.job_path(job["id"]).unlink()
+                elif mismatch == "unsigned":
+                    support.SIGNED_COPIES.pop(job["id"])
+                elif mismatch == "continuation":
+                    # The writable PR number contradicts the original target, even though Retry still verifies.
+                    job["continues"] = {"pr": 8}
+                    dev_jobs.save_job(job)
+                    support.keep_signed({k: job[k] for k in signed.RETRY_FIELDS if k in job})
+                elif mismatch == "job_pr":
+                    dev_jobs.save_job(dict(job, pr_number=8))
+                elif mismatch == "job_branch":
+                    dev_jobs.save_job(dict(job, branch="agent/other"))
+                elif mismatch == "job_repo":
+                    dev_jobs.save_job(dict(job, expected_repo="other/r"))
+                elif mismatch == "local_pr":
+                    self.tamper(sid, pr=dict(self.record(sid)["pr"], number=8))
+                    self.gh.prs[7].update(state="closed")
+                    self.gh.prs[8] = pr(8, branch=job["branch"])
+                elif mismatch == "fork":
+                    candidate["head"]["repo"]["full_name"] = "fork/r"
+                elif mismatch == "ref":
+                    candidate["head"]["ref"] = "agent/other"
+                elif mismatch == "ambiguous":
+                    self.gh.prs[8] = pr(8, branch=job["branch"])
+                else:
+                    candidate["number"] = 8
+                self.rescan()
+                self.assertNotIn("pin", support.SIGNED_SUBS[sid])
+                self.deliver()
+                self.assertNotIn("pin", support.SIGNED_SUBS[sid])
+                self.assertFalse(self.calls)
+                subs.cancel(sid)
+
+    def test_worker_match_during_branch_lookup_beats_a_replacement(self):
+        job = failed_job(pr_number=7)
+        self.gh = FakeGitHub()
+        sid = self.active(bind={"branch": job["branch"]}, grant=["pr.review"])
+        search = self.gh.open_prs_with_head
+
+        def finish_while_searching(branch):
+            self.gh.prs[7] = pr(branch=branch)
+            with mock.patch.object(self.gh, "open_prs_with_head", search):
+                subs.job_ended(job)
+            self.gh.prs[7].update(state="closed")
+            self.gh.prs[8] = pr(8, branch=branch, head=HEAD_C)
+            return search(branch)
+
+        with mock.patch.object(self.gh, "open_prs_with_head", finish_while_searching):
+            self.rescan()
+        self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+        self.assertEqual([e["kind"] for e in self.record(sid)["events"]], ["job", "closed"])
+        self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+
     def test_job_binds_to_the_pr_its_job_opens(self):
         failed_job("abc123", status="running")
         sid = self.subscribe({"job": "abc123"})["id"]
@@ -733,6 +904,86 @@ class BindingTest(Base):
 # --- 4. the FYI card and Revoke ------------------------------------------------------------------------------------
 
 class CardTest(Base):
+    def test_local_revocation_neither_closes_a_live_grant_nor_blocks_owner_cancel(self):
+        sid = self.active(grant=["pr.review"])
+        rt = self.root_end(sid)
+        self.tamper(sid, status="ended", ended={"at": self.now, "reason": "revoked"})
+        with mock.patch.object(self.bridge.notices, "edit_notice", return_value=True) as edit:
+            turns.tick(self.bridge, self.now)
+            edit.assert_not_called()
+            self.assertTrue(self.record(sid)["card"]["open"])
+            self.assertNotIn("ended", rt.read_sub(sid))
+            self.assertEqual(signed.check_sub(support.SIGN_KEY, rt.read_sub(sid))["grants"], ["pr.review"])
+            subs.cancel(sid)
+            self.assertEqual(rt.read_sub(sid)["ended"]["reason"], "cancelled")
+            self.assertEqual(self.record(sid)["ended"], rt.read_sub(sid)["ended"])
+            self.tamper(sid, ended={"at": self.now, "reason": "revoked"})
+            turns.tick(self.bridge, self.now)
+            edit.assert_called_once()
+            self.assertTrue(edit.call_args.args[1].endswith("🗑 Ended: cancelled."))
+            self.assertEqual(self.record(sid)["ended"], rt.read_sub(sid)["ended"])
+            self.assertFalse(self.record(sid)["card"]["open"])
+
+    def test_revoke_confirms_an_earlier_ending_instead_of_replacing_its_reason(self):
+        sid = self.active()
+        rt = self.root_end(sid)
+        subs.cancel(sid)
+        self.tamper(sid, status="active", ended=None)
+        body = {"token": sid, "chat_id": OWNER, "message_id": self.record(sid)["card"]["message_id"],
+                "trace_id": tracing.new_trace_id()}
+        self.assertEqual(turns.revoke(body, self.bridge.notices), ("ok", "already_ended"))
+        self.assertEqual(self.record(sid)["ended"], rt.read_sub(sid)["ended"])
+        turns.tick(self.bridge, self.now)
+        self.assertTrue(self.tg.edits[-1][2].endswith("🗑 Ended: cancelled."))
+        self.assertEqual([e["details"]["reason"] for e in self.activities()], ["cancelled"])
+
+    def test_card_closure_requires_the_bridge_and_the_recorded_chat(self):
+        sid = self.active()
+        rt = self.root_end(sid)
+        subs.cancel(sid)
+        with mock.patch.object(rt.turn, "sudo_caller", return_value=102):
+            kept, _, refused = turn_record.verify_sub(sid, trace_id=tracing.new_trace_id(), ended=True)
+            self.assertTrue(refused)
+            self.assertIsNone(kept)
+        self.tamper(sid, card=dict(self.record(sid)["card"], chat_id="-1001234"))
+        with mock.patch.object(self.bridge.notices, "edit_notice") as edit:
+            turns.tick(self.bridge, self.now)
+            edit.assert_not_called()
+        self.assertTrue(self.record(sid)["card"]["open"])
+
+    def check_revoke_edit_retry(self, failure):
+        sid = self.active(grant=["pr.review"])
+        rt = self.root_end(sid)
+        body = {"command": subs.REVOKE, "token": sid, "chat_id": OWNER, "user_id": OWNER,
+                "message_id": self.record(sid)["card"]["message_id"], "trace_id": tracing.new_trace_id()}
+        with mock.patch.object(self.bridge.notices, "edit_notice", side_effect=[failure, True]) as edit:
+            bridge_buttons.tap(self.bridge, body, "m1", None, 0)
+            turns.tick(self.bridge, self.now)
+            self.assertTrue(self.record(sid)["card"]["open"])
+            self.assertEqual(rt.read_sub(sid)["ended"]["reason"], "revoked")
+            turns.tick(self.bridge, self.now + 10)
+            self.assertEqual(edit.call_count, 1)
+            second = dict(body, trace_id=tracing.new_trace_id())
+            bridge_buttons.tap(self.bridge, dict(second, message_id=-1), "wrong", None, 0)
+            turns.tick(self.bridge, self.now + 20)
+            self.assertEqual(edit.call_count, 1)
+            bridge_buttons.tap(self.bridge, second, "m2", None, 0)
+            turns.tick(self.bridge, self.now + 30)
+            self.assertFalse(self.record(sid)["card"]["open"])
+            self.assertEqual(edit.call_count, 2)
+            self.assertEqual(edit.call_args_list[0], edit.call_args_list[1])
+            self.assertTrue(edit.call_args.args[1].endswith("🗑 Ended: revoked."))
+            self.assertEqual([(e["action"], e["details"]["trace_id"]) for e in self.activities()],
+                             [("unsubscribe", body["trace_id"])])
+            self.assertEqual([(e["outcome"], e["trace_id"]) for e in support.agent_actions("pr_sub.card")[-2:]],
+                             [("error", body["trace_id"]), ("ok", second["trace_id"])])
+
+    def test_second_revoke_confirms_after_a_false_edit(self):
+        self.check_revoke_edit_retry(False)
+
+    def test_second_revoke_confirms_after_an_edit_exception(self):
+        self.check_revoke_edit_retry(RuntimeError("offline"))
+
     def test_temporary_pin_failure_holds_the_spool_but_a_refused_initial_pin_releases_it(self):
         job = failed_job(status="running", pr_number=7)
         sid = self.subscribe({"job": JOB})["id"]
@@ -940,6 +1191,101 @@ class PrEventTest(Base):
 # --- 6. dev job ends -------------------------------------------------------------------------------------------------
 
 class JobEventTest(Base):
+    def queue_branch_result(self, job):
+        sid = self.adopt_worker_match(job)
+        report = job_failures.report if job["status"] == "failed" else job_failures.report_decision
+        spool = report(job, now=self.now)
+        turns.tick(self.bridge, self.now)
+        job_failures.tick(self.bridge, self.now)
+        self.assertTrue(spool.exists())
+        self.assertEqual(len(self.bridge.pending), 1)
+        return sid
+
+    def branch_outage_card(self, sid):
+        with mock.patch.object(self.gh, "get_pr", side_effect=OSError("offline")), \
+                mock.patch.object(turns, "request_review") as review:
+            self.work_once()
+        review.assert_not_called()
+        self.assertFalse(self.calls)
+        self.assertNotIn("pin", support.SIGNED_SUBS[sid])
+        self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+        self.assertEqual(self.record(sid)["status"], "active")
+        self.assertEqual(self.record(sid)["events"], [])
+        self.rescan()  # GitHub recovers. Pin the candidate without repeating the result.
+        self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+        self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+        turns.tick(self.bridge, self.now + 1)
+        job_failures.tick(self.bridge, self.now + 1)
+        self.assertFalse(self.bridge.pending)
+        (card,) = self.tg.sent
+        self.assertEqual(str(card["chat_id"]), OWNER)
+        self.assertIn("GitHub unavailable", card["text"])
+        for detail in ("#7", "/pull/7", "Unverified PR title", "someone", "PR body text"):
+            self.assertNotIn(detail, card["text"])
+        return card
+
+    def test_worker_first_branch_outage_keeps_one_failure_with_verified_retry(self):
+        from test_chat_buttons import button_ok, msg
+
+        sid = self.queue_branch_result(failed_job())  # the worker matched by branch alone
+        failure = self.branch_outage_card(sid)
+        self.assertFalse(job_failures.load_done()[JOB]["ran"])
+        self.assertEqual(failure["buttons"], [("Retry", f"chat:retry:{JOB}")])
+        self.assertTrue(button_ok(msg(failure["text"], [failure["buttons"]]), f"chat:retry:{JOB}", "retry", JOB))
+        with mock.patch.object(job_failures.accounts, "require_logged_in"):
+            job_failures.retry(JOB, branch_on_origin=lambda *_: True)
+        retry = dev_jobs.load_job(dev_jobs.load_job(JOB)["retried_as"])
+        self.assertEqual((retry["retry_of"], retry["status"]), (JOB, "queued"))
+
+    def test_worker_failure_before_card_survives_outage_at_activation(self):
+        job = failed_job(pr_number=7)
+        sid = self.adopt_worker_match(job, before_card=True)
+        self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
+        job_failures.report(job, now=self.now)
+        with mock.patch.object(self.gh, "get_pr", side_effect=OSError("offline")):
+            turns.tick(self.bridge, self.now)
+            self.assertEqual(self.record(sid)["status"], "active")
+            self.assertNotIn("#7", self.tg.sent.pop()["text"])
+            turns.tick(self.bridge, self.now)
+            job_failures.tick(self.bridge, self.now)
+        failure = self.branch_outage_card(sid)
+        self.assertEqual(failure["buttons"], [("Retry", f"chat:retry:{JOB}")])
+
+    def test_worker_first_branch_outage_keeps_decision_in_subscribing_chat(self):
+        job = self.decision_job(chat_id="-1001234")
+        with mock.patch.object(job_failures.dev_chat, "owner_in", return_value=True):
+            sid = self.queue_branch_result(job)
+            (queued,) = self.bridge.pending.values()
+            self.assertEqual(str(queued["body"]["chat_id"]), job["chat_id"])
+            card = self.branch_outage_card(sid)
+        self.assertIn(job["decision"]["findings"][0], card["text"])
+        self.assertEqual(card["buttons"], [(label, f"jobdecision:{JOB}:{label.lower()}")
+                                           for label in ("Continue", "Accept", "Stop")])
+
+    def test_branch_outage_cannot_forward_an_unrelated_job_to_the_subscriber(self):
+        job = self.decision_job(chat_id="-1001234")
+        with mock.patch.object(job_failures.dev_chat, "owner_in", return_value=True):
+            sid = self.queue_branch_result(job)
+            dev_jobs.save_job(dict(job, pr_number=8))
+            with mock.patch.object(self.gh, "get_pr", side_effect=OSError("offline")):
+                self.work_once()
+        (card,) = self.tg.sent
+        self.assertEqual(str(card["chat_id"]), job["chat_id"])
+        self.assertFalse(self.calls)
+        self.assertNotIn("pin", support.SIGNED_SUBS[sid])
+
+    def test_verified_worker_first_branch_failure_still_resumes_once(self):
+        sid = self.queue_branch_result(failed_job(pr_number=7))
+        self.work_once()
+        job_failures.tick(self.bridge, self.now + 1)
+        self.assertFalse(self.bridge.pending)
+        (call,) = self.calls
+        self.assertEqual((call["session"], call["conv_id"], call["task_kind"]), ("s-sub", CONV, "prsub"))
+        self.assertIn("PR body text", call["text"])
+        self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+        (card,) = self.tg.sent
+        self.assertEqual(card["buttons"], [("Retry", f"chat:retry:{JOB}")])
+
     def test_missing_native_session_ends_after_one_decision_digest(self):
         sid = self.active()
         job = self.decision_job()

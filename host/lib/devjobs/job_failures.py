@@ -491,7 +491,9 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock,
         agent = selected.agent
         card = decision_card(job, label, reply, recommendation, chat_selection.name(selected.candidate.id))
     else:
-        card = decision_card(job, label, fallback_note=subscribed[4].get("notice") if subscribed else None)
+        event = subscribed[4] if subscribed else {}
+        digest = dict(job, pr_url=None, compare_url=None) if event.get("omit_pr_link") else job
+        card = decision_card(digest, label, fallback_note=event.get("notice"))
     sent = chat_delivery.send(notices, chat, card, owner, run.what, buttons=buttons, **delivery)
     dev_job_gates.remember_card(job["id"], "decision", sent,
                                 dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),

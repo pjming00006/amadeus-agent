@@ -277,12 +277,16 @@ def _verify_job(job, run=None, trace_id=None):
 turn_record.sign, turn_record.check_job, turn_record.verify_job = _sign, _check_job, _verify_job
 
 
-def _verify_sub(sub_id, run=None, trace_id=None):
+def _verify_sub(sub_id, run=None, trace_id=None, *, ended=False):
     ROOT_CALLS.append(("verify_sub", trace_id))
     try:
         kept = SIGNED_SUBS.get(sub_id)
         if not kept:
             raise ra_common.Refused("root has no copy of this subscription")
+        if ended:
+            if not kept.get("ended"):
+                raise ra_common.Refused("the subscription has no confirmed ending")
+            return {"id": sub_id, "chat_id": kept["origin"]["chat_id"], "ended": kept["ended"]}, None, False
         return dict(ra_common.signed.check_sub(SIGN_KEY, kept)), None, False
     except ra_common.Refused as e:
         return None, str(e), True
@@ -293,8 +297,9 @@ def _end_sub(sub_id, reason, run=None, trace_id=None):
     ROOT_CALLS.append(("end_sub", trace_id))
     if sub_id not in SIGNED_SUBS:
         return None, "root has no copy of this subscription", True
-    SIGNED_SUBS[sub_id].setdefault("ended", {"at": int(time.time()), "reason": reason})
-    return {"ok": True}, None, False
+    already = "ended" in SIGNED_SUBS[sub_id]
+    ended = SIGNED_SUBS[sub_id].setdefault("ended", {"at": int(time.time()), "reason": reason})
+    return {"ok": True, "already": already, "ended": ended}, None, False
 
 
 def _pin_sub(sub_id, pr, branch, run=None, trace_id=None, observation=None):

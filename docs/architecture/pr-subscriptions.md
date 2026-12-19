@@ -20,7 +20,8 @@ back to the owner's original conversation. See [adding a repo](../setup/pr-subsc
 - The wake bot verifies the owner and the Revoke button and queues the tap without waking the host. The bridge
   checks the card's chat and message and processes the tap before scheduling turns. A failed cancellation keeps
   the button and pauses delivery. A queued tap expires after 24 hours. Only a closed card confirms cancellation.
-  If it stays open after 24 hours, tap **Revoke** again.
+  The bridge checks the recorded reason and chat with root before editing the card. If it stays open
+  after 24 hours, tap **Revoke** again. This retries a failed edit without cancelling twice.
 
 ## Binding
 
@@ -33,12 +34,13 @@ The bridge rechecks the clone, signed repository, GitHub client and both sides o
   a PR cannot be subscribed to. If a followed job ends without a PR,
   the subscription ends after any final result, including a failure before the worker starts.
 - `--branch agent/...` follows the unique open same-repo PR with that exact head ref. Zero or multiple matches
-  leave it waiting. The bridge uses GitHub's head filter.
+  leave it waiting. The bridge checks again when it sends the FYI card, using GitHub's head filter.
 
 The signed initial match contains only the PR number and branch. This includes jobs continuing an existing
 branch. Before activation the bridge checks that PR on GitHub and pins it with root. The bridge establishes
-the head and draft flag independently. For a later match the bridge pins the number and branch before
-delivery. The pin survives closure and branch reuse. Known PR numbers win
+the head and draft flag independently. If the worker finds a match first, the bridge checks the saved job
+against root's copy and looks up that exact PR on GitHub, even after a close or merge. The bridge pins
+the number and branch before an event turn. The pin survives closure and branch reuse. Known PR numbers win
 over matching branches when deciding which jobs are covered (`dev_job_leases.same_pr`).
 
 ## Events
@@ -79,7 +81,9 @@ the owner gets one notice and the subscription ends. A usage limit or
 provider error skips this event with one notice. A nonterminal subscription stays active. There is no
 provider fallback for these turns because the owner subscribed from a specific session.
 If GitHub is unavailable after matching, the bridge sends a notice or decision digest to the verified
-destination without offering a review. A binding mismatch or a refused pin still blocks the event turn.
+destination without offering a review. Before the first pin, the signed branch and verified job suffice for
+a failure notice with **Retry** or a decision digest with buttons. Both omit unverified PR details.
+A binding mismatch or a refused pin still blocks the event turn.
 
 ## Read-only and the pr.review grant
 

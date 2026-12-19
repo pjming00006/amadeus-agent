@@ -4,12 +4,10 @@ handle_reply_callback for the pair on every agent answer): the cards the host re
 their real button labels; the same data under another label or message doesn't (an agent's look-alike).
 """
 
-import io
 import json
 import os
 import re
 import unittest
-from contextlib import redirect_stdout
 from unittest import mock
 
 from support import notice_sender
@@ -297,25 +295,16 @@ class SubscriptionButtonsTest(SubscriptionBase):
             self.assertFalse(self.bridge.pending)
             self.assertTrue(self.record(sid)["card"]["open"])
             self.assertTrue(self.record(sid)["events"])
-        rt = support.isolated_sub_root(self, self.tmp)
-        rt.write_sub(support.SIGNED_SUBS[sid])
-
-        def end(sub_id, reason, *, trace_id):
-            request = io.BytesIO(json.dumps({"id": sub_id, "reason": reason}).encode())
-            with mock.patch.dict(os.environ, RA_TRACE_ID=trace_id), redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(rt.cmd_end_sub(request, self.now), 0)
-            return json.loads(out.getvalue()), None, False
-
-        with mock.patch.object(turn_record, "end_sub", end):
-            self.bridge.poll(0)
-            self.assertEqual(rt.read_sub(sid)["ended"]["reason"], "revoked")
-            queue.delete_message.assert_called_once_with(QueueUrl="q", ReceiptHandle="r1")
-            self.assertEqual(self.record(sid)["status"], "ended")
-            self.assertFalse(self.record(sid)["events"])
-            pr_sub_turns.tick(self.bridge, self.now)
-            self.assertFalse(self.record(sid)["card"]["open"])
-            self.assertFalse(self.bridge.pending)
-            self.bridge.poll(0)  # duplicate delivery gets root's already-ended reply
+        rt = self.root_end(sid)
+        self.bridge.poll(0)
+        self.assertEqual(rt.read_sub(sid)["ended"]["reason"], "revoked")
+        queue.delete_message.assert_called_once_with(QueueUrl="q", ReceiptHandle="r1")
+        self.assertEqual(self.record(sid)["status"], "ended")
+        self.assertFalse(self.record(sid)["events"])
+        pr_sub_turns.tick(self.bridge, self.now)
+        self.assertFalse(self.record(sid)["card"]["open"])
+        self.assertFalse(self.bridge.pending)
+        self.bridge.poll(0)  # duplicate delivery gets root's already-ended reply
         (record,) = rt.activity.read_local(rt.activity.parse_since("1d"))
         self.assertEqual((record["action"], record["request_id"], record["details"]),
                          ("unsubscribe", sid, {"reason": "revoked", "trace_id": trace}))
@@ -325,11 +314,12 @@ class SubscriptionButtonsTest(SubscriptionBase):
 
     def test_cancel_and_discard_require_an_explicit_confirmation(self):
         sid = self.subscribe()["id"]
-        with mock.patch.object(turn_record, "end_sub", return_value=({}, None, False)):
-            with self.assertRaises(subs.Refused):
-                subs.cancel(sid)
-            with self.assertRaisesRegex(ValueError, f"pr-sub cancel {sid}"):
-                subs.discard(sid)
+        for reply in ({"ended": {"reason": "cancelled", "at": self.now}}, {"ok": True, "already": True}):
+            with mock.patch.object(turn_record, "end_sub", return_value=(reply, None, False)):
+                with self.assertRaises(subs.Refused):
+                    subs.cancel(sid)
+                with self.assertRaisesRegex(ValueError, f"pr-sub cancel {sid}"):
+                    subs.discard(sid)
         pr_sub_turns.tick(self.bridge, self.now)
         self.assertFalse(self.tg.sent)
         self.assertNotIn("ended", support.SIGNED_SUBS[sid])

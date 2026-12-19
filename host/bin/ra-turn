@@ -26,7 +26,8 @@ only what that turn may ask for (ra_common/signed.py).
                                  counts). Only from the owner's own chat turn (no recorded kind, a quiet one
                                  included, under a chat bridge turn)
   sudo ra-turn verify sub        the chat bridge, before a subscription's FYI card or event turn ({"id"} on stdin):
-                                 root's copy while it is valid and not ended, else refused (3)
+                                 root's copy while it is valid and not ended, else refused (3).
+                                 With "ended": true, return only the closure and its chat for the card edit.
   sudo ra-turn end sub           end a subscription ({"id", "reason"} on stdin): the chat bridge (Revoke tap, a
                                  merged or closed PR, a session gone) or the owner's own chat turn (pr-sub cancel)
   sudo ra-turn pin sub           the chat bridge: pin the exact PR (id, pr, branch) after checking the signed binding
@@ -304,6 +305,11 @@ def cmd_verify_sub(stdin):
     kept = read_sub(sid)
     if not kept:
         raise Refused("root has no copy of this subscription")
+    if req.get("ended") is True:
+        if (kept.get("ended") or {}).get("reason") not in END_REASONS:
+            raise Refused("the subscription has no confirmed ending")
+        print(json.dumps({"id": sid, "ended": kept["ended"], "chat_id": kept["origin"]["chat_id"]}))
+        return 0
     print(json.dumps(signed.check_sub(load_key(), kept), ensure_ascii=False))
     return 0
 
@@ -326,14 +332,14 @@ def cmd_end_sub(stdin, now):
         if not kept:
             raise Refused("root has no copy of this subscription")
         if kept.get("ended"):
-            print(json.dumps({"ok": True, "already": True}))
+            print(json.dumps({"ok": True, "already": True, "ended": kept["ended"]}))
             return 0
         kept["ended"] = {"at": int(now), "reason": reason}
         write_sub(kept)
     activity.record("github", "unsubscribe", "cancelled" if reason in ("revoked", "cancelled") else "done", sid,
                     "owner" if reason in ("revoked", "cancelled") else "system", sub_subject(kept),
                     {"reason": reason, "trace_id": trace.current_trace_id()}, tool="ra-turn")
-    print(json.dumps({"ok": True}))
+    print(json.dumps({"ok": True, "ended": kept["ended"]}))
     return 0
 
 
