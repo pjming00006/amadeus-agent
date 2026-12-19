@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -826,6 +827,8 @@ class SiteControlTest(SiteAppTest):
     app = "siteControl"
     bearer = "ab01" * 16
     report_token = "ef45" * 16
+    settings_token = "bc12" * 16
+    settings_argv = ("-I", "tools/chat_control/settings.py")
     host = "switch.example.test"
     repo = "example-owner/example-site"
     argv = ("-I", "tools/chat_control/control.py")
@@ -867,17 +870,20 @@ class SiteControlTest(SiteAppTest):
         self.assertEqual(m["egress"], [self.host])
         self.assertEqual(m["env"], {"CHAT_WORKER_HOST": {"value": self.host},
                                     "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"},
-                                    "REPORT_TOKEN": {"secret": "REPORT_TOKEN"}})
-        self.assertEqual(set(m["secrets"]), {"CONTROL_TOKEN", "REPORT_TOKEN"})
+                                    "REPORT_TOKEN": {"secret": "REPORT_TOKEN"},
+                                    "SETTINGS_TOKEN": {"secret": "SETTINGS_TOKEN"}})
+        self.assertEqual(set(m["secrets"]), {"CONTROL_TOKEN", "REPORT_TOKEN", "SETTINGS_TOKEN"})
         for name, secret in m["secrets"].items():
             self.assertTrue(secret["redact"])
             for bad in (b"", b"0" * 63, b"1" * 65, b"A" * 64, b"z" * 64, b"ab\ncd", b" " + b"0" * 64):
                 with self.assertRaises(ra.Refused):
                     ra.check_secret_value(m, name, bad)
         self.assertEqual({v: d["kind"] for v, d in m["verbs"].items()},
-                         {"check": "read", "report": "read", "pause": "approve", "enable": "approve"})
+                         {"check": "read", "report": "read", "pause": "approve", "enable": "approve",
+                          "settings": "read", "configure": "approve"})
         for verb, spec in m["verbs"].items():
-            self.assertFalse(spec["options"] or spec["inputs"])
+            self.assertFalse(spec["inputs"])
+            self.assertEqual(bool(spec["options"]), verb == "configure")
             for arg in ("--apply", "--confirm", "--host=other.test", "--url", "--token=" + self.bearer,
                         "--enabled=true", "https://other.test/", self.bearer):
                 self.assertEqual(self.main(self.app, verb, arg)[0], 3)
@@ -889,7 +895,9 @@ class SiteControlTest(SiteAppTest):
                          {"env": {"CHAT_WORKER_HOST": {"value": self.host}}},
                          {"env": dict(raw["env"], EXTRA={"secret": "CONTROL_TOKEN"})},
                          {"files": [{"path": "token", "secret": "CONTROL_TOKEN"}]},
-                         {"secrets": dict(raw["secrets"], REPORT_TOKEN={"redact": False})}):
+                         {"secrets": dict(raw["secrets"], REPORT_TOKEN={"redact": False})},
+                         {"secrets": dict(raw["secrets"], SETTINGS_TOKEN={"redact": False})},
+                         {"verbs": dict(raw["verbs"], configure=raw["verbs"]["settings"])}):
             with self.assertRaises(ra.ManifestError):
                 ra.validate_manifest(dict(raw, **override), self.app)
         self.assertFalse(self.runs or self.proposals())
@@ -926,7 +934,48 @@ assert sys.flags.isolated and len(sys.argv) == 1
 print(os.environ["REPORT_TOKEN"], file=sys.stderr)
 print("Daily usage = 7 turns")
 """)
-        self.sha = self.commit("v2", "Add control and report clients")
+        script.with_name("settings.py").write_text("""import hashlib, json, os, sys
+from pathlib import Path
+assert sys.flags.isolated
+path = Path("../../data/settings")
+defaults = {"--daily-usd": "$1.000000000", "--per-minute": "2", "--per-day": "10",
+            "--max-output-tokens": "100", "--dispatches-15m": "4", "--budget-percent": "50"}
+labels = ["Daily budget (USD, UTC)", "Attempts per UTC minute", "Attempts per UTC day",
+          "Output tokens per call", "Dispatch warning per 15 min UTC", "Budget warning (%)"]
+rev, current = json.loads(path.read_text()) if path.exists() else (1, defaults)
+action, *args = sys.argv[1:]
+preview = False
+if action == "show":
+    assert not args
+    print(os.environ["REPORT_TOKEN"])
+else:
+    assert action == "configure"
+    print(os.environ["SETTINGS_TOKEN"])
+    preview = args[0] == "--dry-run"
+    edits = args[1:] if preview else args[3:]
+    code = hashlib.sha256(str([rev, edits]).encode()).hexdigest()[:24]
+    reset = edits == ["--reset"]
+    proposed = defaults if reset else {**current, **dict(zip(edits[::2], edits[1::2]))}
+    if "--daily-usd" in edits:
+        proposed["--daily-usd"] = "$" + proposed["--daily-usd"]
+    if preview:
+        print("Preview only. Restore deployment defaults." if reset else "Preview only. No change made.")
+    elif args[:3] != ["--apply", "--confirm", code]:
+        sys.exit("Preview mismatch. Request a new preview.")
+    else:
+        path.write_text(json.dumps([rev + 1, proposed]))
+        rev, current = json.loads(path.read_text())
+        assert current == proposed
+        print("Verified settings change.")
+print("Settings revision", rev)
+for key, label in zip(defaults, labels):
+    value = current[key] + (" → " + proposed[key] if preview else "")
+    print(f"{label} = {value} (default {defaults[key]}, limit from Worker)")
+print("Minimum daily budget for one reservation = $0.100000000" + (" → $0.100000000" if preview else ""))
+if preview:
+    print("Approval code", code)
+""")
+        self.sha = self.commit("v2", "Add the website chat clients")
         self.ok(self.app, "update")
         prop, = self.proposals()
         self.assertIn("tools/chat_control/", prop["text"])
@@ -941,6 +990,171 @@ print("Daily usage = 7 turns")
         self.assertEqual(self.approve(self.token(prop))[0], 0)
         self.assertIn("missing secret", self.main(self.app, "check")[2])
         self.upload("CONTROL_TOKEN", self.bearer)
+
+    def test_configure_accepts_only_typed_edits_or_reset(self):
+        self.configure()
+        m = ra.load_manifest(self.app)
+        bad = [[], ["--reset", "--reset"], ["--reset=true"], ["--reset", "--per-day", "2"],
+               ["--per-day", "1", "--per-day=2"], ["--daily-usd"], ["--per-day", "1", "2"],
+               ["--per-day", "1.5"], ["--daily-usd", "0.000000000"], ["--daily-usd", "1.0000000000"],
+               ["--budget-percent", "1e2"], ["--max-output-tokens", "0"], ["--dispatches-15m", "+1"],
+               ["--per-minute", "1_0"], ["--per-day", self.settings_token], ["--file", "/tmp/input"],
+               ["--per-day", "https://other.test"], ["--json", "{}"], ["--dry-run"], ["--apply", "--reset"]]
+        for value in ("0", "00", "01", "1.", ".1", " 1", "1\n", "-1", "+1", "1e2", "１", "1,000", "1" * 33):
+            bad.extend([flag, value] for flag in ("--daily-usd", "--per-minute"))
+        for args in bad:
+            with self.subTest(args=args):
+                rc, _, err = self.main(self.app, "configure", *args)
+                self.assertEqual(rc, 3)
+                self.assertNotIn("approved commit", err)
+        audit = pathlib.Path(ra.state_root(), "ra-app.log").read_text()
+        for value in (self.settings_token, "other.test", "--per-day", "/tmp/input"):
+            self.assertNotIn(value, audit)
+        self.assertFalse(self.runs or self.proposals())
+        for value in ("0.000000001", "1", "1.20", "123456789.123456789"):
+            self.assertEqual(ra.parse_options(m, "configure", ["--per-day=99999", "--daily-usd", value]),
+                             ["--daily-usd", value, "--per-day", "99999"])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_settings_and_signed_edits_use_independent_tokens_and_full_card(self):
+        self.assertEqual(self.approve(self.token(self.prepare()))[0], 0)
+        self.upload("REPORT_TOKEN", self.report_token)
+        self.assertIn("SETTINGS_TOKEN: optional", self.ok(self.app, "status"))
+        self.assertIn("missing secret(s) SETTINGS_TOKEN", self.main(self.app, "configure", "--reset")[2])
+        self.upload("SETTINGS_TOKEN", self.settings_token)
+        (self.remote / self.settings_argv[1]).write_text('raise SystemExit("unapproved")')
+        self.commit("v3", "Change settings client")
+        args = ["--daily-usd", "0.123456789", "--per-minute", "3", "--per-day", "18",
+                "--max-output-tokens", "123", "--dispatches-15m", "7", "--budget-percent", "60"]
+        traces = self.tmp / "actions"
+        with (mock.patch("ra_common.trace.TRACE_DIR", str(traces)), mock.patch.object(ra.signal, "signal"),
+              mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef", "SETTINGS_TOKEN": "caller",
+                                           "CONTROL_TOKEN": "caller", "REPORT_TOKEN": "caller"}),
+              mock.patch.object(ra.activity, "record") as record, redirect_stdout(io.StringIO()) as out,
+              redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(ra.main([self.app, "settings"]), 0)
+            self.assertEqual(len(self.proposals()), 1)
+            self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.settings_argv, "show"])
+            self.assertIn("Settings revision 1", out.getvalue())
+            self.assertEqual(ra.main(["--notify-agent", self.app, "configure", "--budget-percent=60", *args[:-2]]), 0)
+            self.assertIn("NOT applied yet", out.getvalue())
+            prefix = [sys.executable, *self.settings_argv, "configure"]
+            self.assertEqual(self.runs[-1]["argv"], [*prefix, "--dry-run", *args])
+            prop = self.proposals()[-1]
+            for part in (self.host, self.repo, self.sha[:12], "Settings revision 1", "[redacted]",
+                         "Daily budget (USD, UTC) = $1.000000000 → $0.123456789", "Attempts per UTC minute = 2 → 3",
+                         "Attempts per UTC day = 10 → 18", "Output tokens per call = 100 → 123",
+                         "Dispatch warning per 15 min UTC = 4 → 7", "Budget warning (%) = 50 → 60"):
+                self.assertIn(part, prop["text"])
+            self.assertNotIn("not shown", prop["text"])
+            self.assertEqual(self.approve(self.token(prop, text="changed"))[0], 3)
+            self.assertEqual(len(self.runs), 2)
+            token = self.token(prop)
+            with mock.patch.object(ra.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(token).encode()))):
+                self.assertEqual(ra.main(["--approval"]), 0)
+            code = re.search(r"Approval code ([0-9a-f]{24})", prop["text"])[1]
+            self.assertEqual(self.runs[-1]["argv"], [*prefix, "--apply", "--confirm", code, *args])
+            self.assertIn("Verified settings change.", out.getvalue())
+            self.assertIn(("app", "apply", "done", prop["id"]), [c.args[:4] for c in record.call_args_list])
+        self.assertEqual(self.approve(token)[0], 3)
+        self.assertIn("applied, exit 0", self.ok("--status", prop["id"]))
+        self.assertIn("Daily budget (USD, UTC) = $0.123456789", self.ok(self.app, "settings"))
+        self.ok(self.app, "configure", "--reset")
+        reset = self.proposals()[-1]
+        for part in ("Restore deployment defaults", "clears all overrides", "$0.123456789 → $1.000000000",
+                     "Budget warning (%) = 60 → 50"):
+            self.assertIn(part, reset["text"])
+        self.assertEqual(self.approve(self.token(reset))[0], 0)
+        self.assertIn("Daily budget (USD, UTC) = $1.000000000", self.ok(self.app, "settings"))
+        for spec in self.runs:
+            secret = {"REPORT_TOKEN": self.report_token} if "show" in spec["argv"] else {"SETTINGS_TOKEN": self.settings_token}
+            self.assertEqual(spec["env"], {"CHAT_WORKER_HOST": self.host, "HTTPS_PROXY": "http://127.0.0.1:3128", **secret})
+            self.assertIn("--property=PrivateNetwork=yes", ra.sandbox_argv(spec, "/run/test.env"))
+        events = [json.loads(line) for p in traces.glob("*.jsonl") for line in p.read_text().splitlines()]
+        self.assertEqual([e["meta"]["kind"] for e in events], ["read", "approve", "apply"])
+        self.assertEqual([e["outcome"] for e in events], ["ok", "pending_approval", "ok"])
+        self.assertTrue(all(e["trace_id"] == "t_0123456789abcdef" for e in events))
+        logs = (json.dumps(events) + pathlib.Path(ra.state_root(), "ra-app.log").read_text()
+                + pathlib.Path(ra.state_dir(self.app), "runs.jsonl").read_text())
+        for value in (code, "--daily-usd", "0.123456789", "Settings revision"):
+            self.assertNotIn(value, logs)
+        for value in (self.settings_token, self.report_token):
+            self.assertNotIn(value, logs + out.getvalue() + err.getvalue() + str(self.bot.calls))
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_settings_discard_expiry_rotation_and_stale_revision(self):
+        self.ready()
+        m = ra.load_manifest(self.app)
+        ra.write_private(ra.secret_path(m, "SETTINGS_TOKEN"), "invalid", owner=self.ident)
+        self.assertIn("SETTINGS_TOKEN must contain", self.main(self.app, "configure", "--reset")[2])
+        self.assertIn("missing secret(s) REPORT_TOKEN", self.main(self.app, "settings")[2])
+        self.assertFalse(self.runs)
+        self.ok(self.app, "check")
+        self.upload("REPORT_TOKEN", self.report_token)
+        self.ok(self.app, "report")
+        self.ok(self.app, "settings")
+        self.upload("SETTINGS_TOKEN", self.settings_token)
+
+        def propose(value):
+            self.ok(self.app, "configure", "--per-day", value)
+            return self.proposals()[-1]
+
+        discarded = propose("11")
+        self.assertEqual(self.approve(self.token(discarded, action="discard"))[0], 0)
+        self.assertEqual(self.approve(self.token(discarded))[0], 3)
+        self.assertIn("discarded", self.ok("--status", discarded["id"]))
+        expired = propose("12")
+        with mock.patch.object(ra.time, "time", return_value=time.time() + m["approval_ttl"] + 1):
+            self.assertEqual(self.approve(self.token(expired))[0], 3)
+            self.assertIn("expired", self.ok("--status", expired["id"]))
+        rotated = propose("13")
+        self.upload("SETTINGS_TOKEN", "de34" * 16)
+        self.assertEqual(self.approve(self.token(rotated))[0], 3)
+        self.assertFalse(any("--apply" in s["argv"] for s in self.runs))
+        older, newer = propose("14"), propose("15")
+        self.upload("CONTROL_TOKEN", "df45" * 16)
+        self.assertEqual(self.approve(self.token(newer))[0], 0)
+        rc, result, _ = self.approve(self.token(older))
+        self.assertEqual(rc, 1)
+        self.assertIn("Preview mismatch", result["text"])
+        self.assertIn("unverified", result["text"])
+        self.assertIn("Attempts per UTC day = 15", self.ok(self.app, "settings"))
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_settings_refuses_incomplete_previews_and_unverified_results(self):
+        self.assertEqual(self.approve(self.token(self.prepare()))[0], 0)
+        self.upload("SETTINGS_TOKEN", self.settings_token)
+        m = ra.load_manifest(self.app)
+        _, text, _ = ra.run_app(m, "configure", ["--per-day", "2"], "dry-run")
+        preview = text.encode()
+        code = preview.splitlines(keepends=True)[-1]
+        partial = b"".join(line for line in preview.splitlines(keepends=True) if not line.startswith(b"Attempts per UTC day"))
+        for rc, output in ((1, preview), (0, code), (0, preview + code), (0, preview + b"Approval code invalid\n"),
+                           (0, partial), (0, preview.upper()), (0, preview + b"x" * ra.PREVIEW_LIMIT)):
+            with mock.patch.object(ra, "execute", return_value=(rc, output)):
+                self.assertNotEqual(self.main(self.app, "configure", "--per-day", "2")[0], 0)
+        self.assertEqual(len(self.proposals()), 1)
+        off = "\n".join(line for line in text.splitlines() if "warning" not in line) + "\nAlerts off in deployment."
+        ra.check_settings_preview(off, ["--per-day", "2"])
+        with self.assertRaises(ra.Refused):
+            ra.check_settings_preview(off, ["--budget-percent", "2"])
+        stale = "Verified settings change.\nSettings revision 1\n" + "\n".join(
+            re.sub(r" = \S+ → ", " = ", line) for line in text.splitlines() if " = " in line)
+        for rc, output in ((124, self.settings_token.encode()), (0, b""), (0, b"Verified settings change.\n"),
+                           (0, stale.encode()), (0, b"Verified settings change.\nSettings revision 2\nAttempts = 9\n")):
+            self.ok(self.app, "configure", "--per-day", "2")
+            prop = self.proposals()[-1]
+            with (mock.patch.object(ra, "execute", return_value=(rc, output)) as run,
+                  mock.patch.object(ra.activity, "record") as record):
+                status, result, _ = self.approve(self.token(prop))
+                self.assertNotEqual(status, 0)
+                self.assertFalse(result["ok"])
+                self.assertIn("unverified", result["text"])
+                self.assertNotIn(self.settings_token, str(result))
+                self.assertIn(("app", "approve", "failed", prop["id"]), [c.args[:4] for c in record.call_args_list])
+                self.assertEqual(self.approve(self.token(prop))[0], 3)
+                run.assert_called_once()
+            self.assertIn("failed", self.ok("--status", prop["id"]))
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_report_is_a_pinned_read_with_only_its_own_token(self):

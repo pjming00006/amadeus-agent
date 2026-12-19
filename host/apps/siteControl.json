@@ -1,6 +1,6 @@
 {
   "app": "siteControl",
-  "description": "Check, pause or enable website chat and read daily usage",
+  "description": "Read website chat usage and settings, change limits, pause or enable chat",
   "repo": "{site_control_repo}",
   "branch": "main",
   "python": "3.12",
@@ -10,17 +10,38 @@
   "egress": ["{site_control_host}"],
   "secrets": {
     "CONTROL_TOKEN": {"max_bytes": 66},
-    "REPORT_TOKEN": {"max_bytes": 66}
+    "REPORT_TOKEN": {"max_bytes": 66},
+    "SETTINGS_TOKEN": {"max_bytes": 66}
   },
   "env": {
     "CHAT_WORKER_HOST": {"value": "{site_control_host}"},
     "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"},
-    "REPORT_TOKEN": {"secret": "REPORT_TOKEN"}
+    "REPORT_TOKEN": {"secret": "REPORT_TOKEN"},
+    "SETTINGS_TOKEN": {"secret": "SETTINGS_TOKEN"}
   },
   "verbs": {
     "report": {
       "kind": "read",
       "argv": ["{python}", "-I", "tools/chat_control/report.py"]
+    },
+    "settings": {
+      "kind": "read",
+      "argv": ["{python}", "-I", "tools/chat_control/settings.py", "show"]
+    },
+    "configure": {
+      "kind": "approve",
+      "dry_run": ["{python}", "-I", "tools/chat_control/settings.py", "configure", "--dry-run"],
+      "argv": ["{python}", "-I", "tools/chat_control/settings.py", "configure", "--apply", "--confirm", "{code}"],
+      "code": "(?m)^Approval code ([0-9a-f]{24})$",
+      "options": {
+        "--daily-usd": "(?!0(?:\\.0+)?$)(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,9})?",
+        "--per-minute": "[1-9][0-9]*",
+        "--per-day": "[1-9][0-9]*",
+        "--max-output-tokens": "[1-9][0-9]*",
+        "--dispatches-15m": "[1-9][0-9]*",
+        "--budget-percent": "[1-9][0-9]*",
+        "--reset": true
+      }
     },
     "check": {
       "kind": "read",

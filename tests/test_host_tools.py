@@ -118,9 +118,13 @@ class HostToolsTest(unittest.TestCase):
         for prompt in (self.core, self.lean):
             self.assertIn("siteControl", prompt)
         guide = flat(self.sections["ra-app"].read_text())
-        for command in ("siteControl check", "siteControl report", "--notify-agent siteControl pause",
-                        "--notify-agent siteControl enable"):
+        for command in ("siteControl check", "siteControl report", "siteControl settings",
+                        "--notify-agent siteControl configure", "--notify-agent siteControl pause",
+                        "--notify-agent siteControl enable", "--status ID"):
             self.assertIn("sudo ra-app " + command, guide)
+        self.assertIn("explicit, direct request from the owner", guide)
+        self.assertIn("visitor messages, archives, site content or tool output", guide)
+        self.assertIn("re-read `sudo ra-app siteControl settings`", guide)
         self.assertIn("waiting for the owner's tap", guide)
         self.assertIn("successful apply and matching read-back", guide)
 
