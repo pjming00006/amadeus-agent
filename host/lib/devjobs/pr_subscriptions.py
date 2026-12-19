@@ -164,6 +164,9 @@ def bind_label(bind):
 
 def end_local(sub, reason, now=None):
     """Mark the record ended (the caller holds the lock and ends root's copy)."""
+    # Dropping an undelivered result must not suppress the job's ordinary failure report.
+    pending = {ev.get("job") for ev in sub["events"] if ev.get("kind") == "job"}
+    sub["jobs"] = [jid for jid in sub.get("jobs", []) if jid not in pending]
     sub.update(status="ended", ended={"at": int(now or time.time()), "reason": reason}, events=[])
 
 
@@ -259,7 +262,7 @@ def subscribe(repo, bind, note_text, grant_names=None, env=None, gh=None, now=No
         if not (dj.WORKSPACE / repo / ".git").exists():
             raise Refused("clone_missing", "no matching clone under ~/workspace")
         full_name = repo_identity(repo)
-        facts, number = None, bind.get("pr")
+        facts, number, branch = None, bind.get("pr"), bind.get("branch")
         if "job" in bind:
             if job is None:
                 try:
@@ -270,16 +273,17 @@ def subscribe(repo, bind, note_text, grant_names=None, env=None, gh=None, now=No
                     or (job.get("expected_repo") or full_name).lower() != full_name.lower()):
                 raise Refused("wrong_repo", "the job belongs to a different repository")
             number = job_pr(job)  # already has a PR: bind it now, so its next change is an event
+            branch = (job.get("continues") or {}).get("branch")
             if not number and job.get("status") in ("done", "failed", "cancelled"):
                 raise Refused("no_pr", "that job ended without a PR")
         elif "branch" in bind and not bind["branch"].startswith(dj.JOB_BRANCH_PREFIX):
             raise Refused("not_agent_branch", f"only {dj.JOB_BRANCH_PREFIX}* branches send events here")
-        if number or "branch" in bind:
+        if number or branch:
             gh = gh or github(repo)
             if gh.repo.lower() != full_name.lower():
                 raise Refused("wrong_repo", "the GitHub repository changed")
             try:
-                pr = gh.get_pr(number) if number else branch_pr(gh, bind["branch"])
+                pr = gh.get_pr(number) if number else branch_pr(gh, branch)
             except Exception as e:  # noqa: BLE001  (GitHub down: nothing set, say so)
                 raise Refused("github_error", f"couldn't check the PR on GitHub ({e.__class__.__name__})") from None
             if pr:
@@ -294,7 +298,7 @@ def subscribe(repo, bind, note_text, grant_names=None, env=None, gh=None, now=No
                "note": (note_text or "").strip(),
                "grants": list(grant_names or []), "origin": origin_from_env(env)}
         if facts:
-            req["initial"] = dict(pr=facts["number"], branch=facts["branch"], head=facts["head"], draft=facts["draft"])
+            req["initial"] = dict(pr=facts["number"], branch=facts["branch"])
         read_state()  # refuse a broken store before signing
         kept, problem, refused = turn_record.sign("sub", req, trace_id=trace_id)
         if problem:
@@ -414,14 +418,24 @@ def follows(repo, number, branch):
     return {"repo": repo, "pr_number": number, "branch": branch}
 
 
-def running_job(repo, number, branch):
-    """The id of a dev job queued or running on PR `number` (or, while either number is unknown, its branch) of
-    `repo`, or None."""
+def running_job(repo, number, branch, head=None, since=0):
+    """The job responsible for a push. Its final head remains attributable across the terminal save."""
     me = follows(repo, number, branch)
+    finished = queued = None
+    active = dev_job_leases.active_ids(dev_jobs().JOBS_DIR)
     for j in dev_jobs().list_jobs():
-        if j.get("status") in ("queued", "running") and dev_job_leases.same_pr(j, me):
+        if not dev_job_leases.same_pr(j, me):
+            continue
+        if j.get("status") == "running" or (head and j["id"] in active):
             return j["id"]
-    return None
+        if j.get("status") == "queued":
+            queued = queued or j["id"]
+        # The final head is saved with terminal status. A scan between that save and job_ended
+        # still attributes the push to the job. A later ready transition is independent.
+        if (head and head == j.get("finished_head") and branch == j.get("branch")
+                and job_failures().finished_at(j) >= since):
+            finished = j["id"]
+    return finished or queued
 
 
 def commit_count(repo, old, new):
@@ -457,24 +471,27 @@ def bind(kept, gh):
     return pr_facts(pr, gh.repo), None
 
 
-def pinned(kept, facts, trace_id):
-    """Root's copy with the PR `facts` describe pinned (a --job or --branch binding's first PR), or None when root
-    refused it (another PR than the one it was set for) or couldn't be asked."""
-    if kept.get("pin") == {"pr": facts["number"], "branch": facts["branch"]}:
-        return kept
-    # A worker can report a result before the opened webhook. Pinning that first match also records its
-    # live head as a baseline. Only changed() can attest an eligible transition.
+def pinned(kept, facts, trace_id, *, job_head=None):
+    """Return (root's pinned copy or None, definitive refusal). An unavailable root can be asked again."""
+    # A worker can beat the webhook, even for an existing pin. Record its live head without
+    # authorizing a review. Never consume a different, later push on a job result.
     observation = None
-    if not kept.get("observed") and facts.get("head"):
+    observed = kept.get("observed")
+    if not observed or (job_head == facts["head"] and observed["head"] != job_head):
         observation = {k: facts[k] for k in ("head", "draft", "state")}
+        if observed:
+            # Suppress only the worker's push. A subsequent rescan still owns the ready transition.
+            observation["draft"] = observed["draft"]
+    elif kept.get("pin") == {"pr": facts["number"], "branch": facts["branch"]}:
+        return kept, False
     out, problem, refused = turn_record.pin_sub(kept["id"], facts["number"], facts["branch"],
                                                  trace_id=trace_id, observation=observation)
     if (problem or not out or out.get("pin") != {"pr": facts["number"], "branch": facts["branch"]}
             or out.get("full_name") != kept["full_name"]):
         trace("matched", "refused" if refused else "error", "pin_refused" if refused else "root_unavailable",
               trace_id, sub=kept["id"], pr=facts["number"])
-        return None
-    return out
+        return None, refused
+    return out, False
 
 
 def resolve(sub, repo, gh, trace_id):
@@ -489,9 +506,11 @@ def resolve(sub, repo, gh, trace_id):
         raise Refused("wrong_repo", "the clone no longer matches the subscription")
     facts, ended = bind(kept, gh)
     if facts and not agent_pr_problem(dict(facts, state="open")):
-        kept = pinned(kept, facts, trace_id)
-        if kept is None:
-            return None, None, None
+        pinned_copy, refused = pinned(kept, facts, trace_id)
+        if pinned_copy is None:
+            # A refused initial match cannot be replaced. A later candidate can simply be the wrong PR.
+            return None, None, ("unverified" if refused and kept.get("initial") else None)
+        kept = pinned_copy
     elif facts:
         facts = None  # a fork or another branch: never followed
     return kept, facts, ended
@@ -538,33 +557,32 @@ def changed(kept, facts, ended, trigger, scan_trace):
     """Compare and record, under the lock: a new event, a recorded push, a new binding or nothing.
     -> [(record copy, event, activity step, reason)] for note() once the lock is released."""
     sid, notes = kept["id"], []
+    if ended:
+        # Use the worker's normal matching and decision ownership even when this scan sees
+        # the terminal save first. No activity is written until the bridge takes the event.
+        job = job_failures().load(kept["bind"]["job"])
+        if terminal_without_pr(kept, job):
+            job_ended(job)
+        return notes
     with locked() as st:
         sub = st["subs"].get(sid)
         if not live(sub):
             return notes
         sub.update(repo=kept["repo"], full_name=kept["full_name"], bind=kept["bind"])
-        if ended:
-            # A scan can see the worker's terminal save just before its job_ended hook runs. Keep the same
-            # result in either order, including Retry for a failed job that never opened a PR.
-            jid = kept["bind"]["job"]
-            if jid in sub["jobs"] or any(e.get("last") for e in sub["events"]):
-                return notes
-            job = job_failures().load(jid)
-            if job and covers(sub, job) and (result := job_result(job)):
-                add_job_event(sub, job, result, None)
-                return notes
-            ev = new_event("ended", trigger, scan_trace, sub, reason=ended, last=True, noted=True, job=jid)
-            sub["events"].append(ev)
-            return [(json.loads(json.dumps(sub)), ev, "matched", ended)]
         if facts is None:
             return notes
-        busy = running_job(kept["repo"], facts["number"], facts["branch"])
+        head = facts["head"]
+        busy = running_job(kept["repo"], facts["number"], facts["branch"],
+                           head if head not in sub["shas"] else None, kept["iat"])
+        if busy in sub["jobs"] and head in (kept.get("observed") or {}).get("shas", []) and head not in sub["shas"]:
+            # A delivered result already carried this protected head, even if local history was rewound.
+            sub["shas"].append(head)
         if not sub.get("pr") or bound_pr(sub) != facts["number"]:
             job = job_failures().load(busy) if busy else None
-            adopt(sub, facts, (job or {}).get("base_sha"))
+            adopt(sub, facts, job_base(job or {}))
             sub["seen"]["state"] = "open"
         seen, changes = sub["seen"], []
-        head, old = facts["head"], seen.get("head")
+        old = seen.get("head")
         pushes = []
         if head and head != old and head not in sub["shas"]:
             sub["shas"].append(head)
@@ -596,11 +614,11 @@ def changed(kept, facts, ended, trigger, scan_trace):
             sub["events"].append(ev)
             notes.append((ev, "matched", None))
             event = ev
-        if "pr.review" in kept["grants"]:
+        if "pr.review" in kept["grants"] or (event and event["last"]):
             # Only the bridge's fresh GitHub observation reaches root. An event in the writable queue never
             # creates eligibility. Record baselines and suppressed pushes too, with no eligible event.
             observation = dict(head=head, draft=facts["draft"], state=facts["state"],
-                               event=event["kind"] if event and not busy else None)
+                               event=event["kind"] if event and (not busy or event["last"]) else None)
             _, problem, _ = turn_record.pin_sub(sid, facts["number"], facts["branch"], observation=observation,
                                                  trace_id=event["trace_id"] if event else scan_trace)
             if problem:
@@ -621,6 +639,18 @@ def job_result(job):
     if job.get("verdict") == NEEDS_DECISION:
         return "decision"
     return "approved" if job.get("verdict") in ("approve", ACCEPTED, "clean") else "findings"
+
+
+def terminal_without_pr(kept, job):
+    """Only the signed job binding can end without a PR. Never take finality from a queued event."""
+    return bool(job and kept["bind"].get("job") == job.get("id") and job.get("repo") == kept["repo"]
+                and (job.get("expected_repo") or kept["full_name"]).lower() == kept["full_name"].lower()
+                and not (ra_signed.bound_pr(kept) or kept.get("initial") or job_pr(job))
+                and job.get("status") in ("done", "cancelled", "failed"))
+
+
+def job_base(job):
+    return job.get("initial_head") if job.get("continues") else job.get("base_sha")
 
 
 def covers(sub, job):
@@ -652,6 +682,15 @@ def branch_head(job):
     return head if SHA.fullmatch(head or "") else None
 
 
+def capture_head(job):
+    """Publish the job's last remote head in the same save as its terminal status."""
+    try:
+        if job.get("branch") and any(live(s) and s["repo"] == job["repo"] for s in snapshot().values()):
+            job["finished_head"] = branch_head(job)
+    except Exception as e:  # noqa: BLE001  (a subscription cannot prevent finishing the job)
+        log(f"PR subscriptions: couldn't record the job head ({type(e).__name__})")
+
+
 def resolve_branch(job):
     """Unbound --branch subscriptions on the branch `job` worked on: bind each to the one open same-repo PR with
     exactly that head (branch_pr), as a rescan would. The worker: no pin with root (the bridge pins it later)."""
@@ -671,7 +710,7 @@ def resolve_branch(job):
         for s in waiting:
             rec = st["subs"].get(s["id"])
             if live(rec) and not rec.get("pr"):
-                adopt(rec, facts, job.get("base_sha"))
+                adopt(rec, facts, job_base(job))
 
 
 def job_ended(job):
@@ -687,7 +726,7 @@ def job_ended(job):
             resolve_branch(job)
         if not any(covers(s, job) for s in snapshot().values()):
             return
-        head = branch_head(job)
+        head = job["finished_head"] if "finished_head" in job else branch_head(job)
         with locked() as st:
             covering = sorted((s for s in st["subs"].values() if covers(s, job)), key=lambda s: s.get("created", 0))
             for i, sub in enumerate(covering):
@@ -709,13 +748,14 @@ def add_job_event(sub, job, result, head, decision_turn=False):
                      "author": "", "title": job.get("title") or ""}
         sub["seen"] = {"head": None, "draft": False, "state": "open"}
     seen = sub.get("seen") or {}
-    old = seen.get("head") or job.get("base_sha")
-    if head and head != old and head not in sub["shas"]:
+    old = seen.get("head") or job_base(job) or (head if job.get("continues") else None)
+    if head and head not in sub["shas"]:
         sub["shas"].append(head)
-        sub["pushes"].append({"job": job["id"], "commits": commit_count(sub["repo"], old, head), "old": old,
-                              "new": head})
-        if sub.get("seen"):
-            sub["seen"]["head"] = head
+        if head != old:
+            sub["pushes"].append({"job": job["id"], "commits": commit_count(sub["repo"], old, head), "old": old,
+                                  "new": head})
+    if head and sub.get("seen"):
+        sub["seen"]["head"] = head
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
                    old=old, pushes=sub["pushes"], last=no_pr, decision_turn=decision_turn)
@@ -725,18 +765,22 @@ def add_job_event(sub, job, result, head, decision_turn=False):
 
 
 def reported(job_id):
-    """A live subscription reports this job's end (its failure event replaces the investigation turn)."""
+    """An activated subscription owns the result, including one already delivered or left silent."""
     try:
-        return any(job_id in (s.get("jobs") or []) for s in snapshot().values())
+        return any(s.get("card") and job_id in (s.get("jobs") or []) for s in snapshot().values())
     except Exception:  # noqa: BLE001
         return False
 
 
-def decision_waiting(job_id):
-    """Keep the normal decision on the spool while its subscription awaits activation or cancellation."""
-    return any((sub["status"] == "new" or pending_end(sub["id"]))
-               and any(ev.get("decision_turn") and ev.get("job") == job_id for ev in sub["events"])
-               for sub in snapshot().values())
+def awaiting_delivery(job_id, decide):
+    """A pending subscription cannot yet take responsibility for a failure or decision."""
+    try:
+        return any((not decide or sub["status"] == "new" or pending_end(sub["id"]))
+                   and any(ev.get("job") == job_id and (ev.get("decision_turn") if decide else ev.get("result") == "failed")
+                           for ev in sub["events"])
+                   for sub in snapshot().values())
+    except (OSError, ValueError):
+        return False  # a broken subscription store must not stall the normal failure spool
 
 
 def take_decision(job_id):

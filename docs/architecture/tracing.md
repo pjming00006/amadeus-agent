@@ -226,8 +226,9 @@ runner, PR sync/validate, the pre-push guard):
   list `count`, `live`; refused with a fixed reason such as `not_owner_turn`), then one trace id per subscription
   event: `pr_sub.received` (meta `trigger`: `rescan` / `job_end`, `origin_trace_id`), `pr_sub.matched` (`sub`,
   `event`, `pr`; refused `pin_refused` when root won't pin the PR found), `pr_sub.turn` (ok `started` / `delivered`
-  / `no_update`, skipped `job_running` / `not_resumable` / `unverified` / `chat_unavailable` / `chat_mismatch`, or
-  error `usage_limit` / `provider_error` / `delivery_failed`), `pr_sub.action` (from the bridge or its separate `agent-dev` command,
+  / `no_update`, skipped `job_running` / `not_resumable` / `unverified` / `chat_unavailable` / `chat_mismatch`
+  / `github_error`, or error `usage_limit` / `provider_error` / `session_gone` / `delivery_failed`),
+  `pr_sub.action` (from the bridge or its separate `agent-dev` command,
   under the event's trace id: `job_id`, `grant`, `pr`, with refusal codes such as `not_eligible` and `root_refused`); also `pr_sub.card` and
   `pr_sub.end` (`sub` and a fixed reason). A subscribed decision turn runs under the event's trace id, the
   decision's own as its `origin_trace_id`. Never the note, PR text or branch names

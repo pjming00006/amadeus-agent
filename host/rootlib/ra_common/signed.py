@@ -65,7 +65,7 @@ AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9._/-]{1,200}").fullmatch
 NAME_PART = re.compile(r"[a-z][a-z0-9_-]{0,31}").fullmatch
 SUB_NOTE_MAX = 1000
 SUB_CONFIG = "/etc/remote-agent/config.json"
-SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed", "observed", "eligible")
+SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed", "observed", "eligible", "terminal")
 # Fields root sets: whatever the client sent for them is dropped first.
 TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
@@ -316,7 +316,10 @@ def observe_sub(kept, observation, trace_id=None):
     if changed or ready or state != "open" or draft != prev.get("draft"):
         kept.pop("eligible", None)
     event = observation.get("event")
-    if (prev and trace_id and state == "open" and head not in kept.get("reviewed", [])
+    if state in ("merged", "closed") and event == state and trace_id:
+        # Finality must survive an outage between matching and delivery. A queue flag is not proof.
+        kept["terminal"] = {"state": state, "trace_id": trace_id}
+    if (prev and trace_id and state == "open" and not kept.get("terminal") and head not in kept.get("reviewed", [])
             and ((event == "ready" and ready) or (event == "push" and changed and head not in seen))):
         kept["eligible"] = {"head": head, "trace_id": trace_id, "event": event}
 
@@ -328,12 +331,16 @@ def eligible(kept, head, trace_id, event=None):
                 and head not in kept.get("reviewed", []))
 
 
+def check_pr_identity(pr, branch):
+    if not (type(pr) is int and 0 < pr < 10**9 and isinstance(branch, str) and AGENT_BRANCH(branch)):
+        raise Refused("not a PR number and an agent/* branch")
+
+
 def pin_sub(kept, pr, branch, job=None):
     """The PR a --job or --branch subscription follows, as root keeps it ({"pr", "branch"}): the chat bridge found it
     on GitHub; root checks it against what it signed. --branch: that branch; --job: the branch of root's kept copy
     of that job (job, kept_copy()'s "job"), or the PR it continues. Once pinned it doesn't change. Refused otherwise."""
-    if not (type(pr) is int and 0 < pr < 10**9 and isinstance(branch, str) and AGENT_BRANCH(branch)):
-        raise Refused("not a PR number and an agent/* branch")
+    check_pr_identity(pr, branch)
     bind, pin = kept.get("bind") or {}, kept.get("pin")
     if kept.get("initial") and (kept["initial"]["pr"], kept["initial"]["branch"]) != (pr, branch):
         raise Refused("the PR does not match the initial subscription")
@@ -400,15 +407,16 @@ def sign_sub(load_key, req, kind, now, in_turn):
     if initial := req.get("initial"):
         if not isinstance(initial, dict):
             raise Refused("invalid initial PR")
-        out["initial"] = {k: initial.get(k) for k in ("pr", "branch", "head", "draft")}
-        if "job" not in bind:
+        # The client identifies the PR. Only the bridge establishes a baseline from GitHub.
+        out["initial"] = {k: initial.get(k) for k in ("pr", "branch")}
+        if "job" in bind:
+            check_pr_identity(initial.get("pr"), initial.get("branch"))
+        else:
             pin_sub(out, initial.get("pr"), initial.get("branch"))
     trace_id = current_trace_id()
     if trace_id:
         out["trace_id"] = trace_id
     out["sig"] = mac(load_key(), SUB_DOMAIN, canonical(out))
-    if initial:
-        observe_sub(out, dict(out["initial"], state="open"))
     return out
 
 

@@ -105,8 +105,8 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
-wake-bot/src/grants.py          zipped from host/rootlib/ra_common/grants.py: what a task's runs (checkin.create) or a PR
-                                subscription's event turns (pr.review) may do, set only at creation; root reads it too
+host/rootlib/ra_common/grants.py  task grants (checkin.create) and PR subscription grants (pr.review), set at creation.
+                                Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
@@ -276,7 +276,7 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
-                            also a finished job's decision card (report_decision, fresh decision route and choice buttons)
+                            also a finished job's decision card (report_decision, subscribed conversation or fresh decision route)
 host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
                             from the owner's chat turn, binding (--pr/--job/--branch), events from each pr_sync scan
                             and from a job's end (job_queue.finish_job), the PR pinned with root,
@@ -483,7 +483,9 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             signs agent-tasks create/followup/move/edit (the Lambda requires it, origin_kind from root)
                             and new dev jobs only for turns that may ask, never for a process detached from its
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
-                            rebuilds from it); `attest decision` binds a finished job's review point before
+                            rebuilds from it). For PR subscriptions, sign/verify/pin/note/end sub keep the binding,
+                            observed heads, review eligibility and final PR event with root.
+                            `attest decision` binds a finished job's review point before
                             `sign decision` / `check decision` take the owner's choice; the bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start

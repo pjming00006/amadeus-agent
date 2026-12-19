@@ -253,8 +253,10 @@ class ContinueSteps:
         except ValueError as e:
             self.fail(str(e))
         remote = f"refs/remotes/origin/{branch}"
-        if not self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False):
+        remote_head = self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False)
+        if not remote_head:
             self.fail(f"branch {branch} isn't on origin")
+        self.job["initial_head"] = remote_head  # the default branch tip isn't a continuation's starting point
         local = f"refs/heads/{branch}"
         if self._git(repo_dir, "rev-parse", "--verify", "--quiet", local, check=False):
             # A local branch left by an earlier job (e.g. a failed push): keep its extra commits, never drop them.

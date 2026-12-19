@@ -228,6 +228,8 @@ def waiting(now=None):
         job = load(job_id) if ok else None
         if decide and job and entry.get("kind") != (job.get("decision") or {}).get("kind"):
             ok = False
+        if ok and job and pr_subscriptions.awaiting_delivery(job_id, decide):
+            continue  # leave the spool intact until activation, delivery or cancellation
         why = why_not(job, now, decide) if ok else "not a valid spool entry"
         if why:
             log(f"job {'decision' if decide else 'failure'} {name}: {why}; not run")
@@ -275,8 +277,6 @@ def _tick(bridge, now):
     limit = None
     for key, job, decide in waiting(now):
         job_id = job["id"]
-        if decide and pr_subscriptions.decision_waiting(job_id):
-            continue
         mid = f"{KIND}:{key}"
         with bridge.cond:
             if mid in bridge.pending or mid in bridge.done:
@@ -454,32 +454,45 @@ def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state
     if not taken:
         return None
     kept, sub, ev = taken
+    ev["last"] = False  # only current_pr can establish a terminal no-PR decision
     trace.update(origin_trace_id=trace["trace_id"], trace_id=ev["trace_id"])
     if not kept:
         return None, (None, sub, "", msg["chat_id"], ev)
     chat = str(kept["origin"]["chat_id"])
     available = can_use_origin(notices, chat, msg.get("user_id"), allowed, cached=False)
-    kept, pr = pr_sub_turns.current_pr(sub, kept, ev, job)
+    kept, pr, unavailable = pr_sub_turns.current_pr(sub, kept, ev, job)
     if not kept:
         pr_subscriptions.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
         pr_subscriptions.note(sub, ev, "skipped", "unverified")
         return None, (None, sub, "", msg["chat_id"], ev)
     origin = available and pr_sub_turns.resumable(state, lock, chat, kept, agents)
-    if not origin:
-        pr_subscriptions.trace("turn", "skipped", "not_resumable", ev["trace_id"], sub=sub["id"])
+
+    def session_gone():
         ended = pr_subscriptions.end(sub["id"], "session_gone", ev["trace_id"])
         ev["notice"] = "Session gone. Subscription ended." if ended else "Session gone. Cancellation pending."
+        ev["last"] = False  # already ending, including when root has to be asked again
         pr_subscriptions.note(sub, ev, "notice", "session_gone")
         return None, (None, sub, "", chat if available else msg["user_id"], ev)
+
+    if not origin:
+        pr_subscriptions.trace("turn", "skipped", "not_resumable", ev["trace_id"], sub=sub["id"])
+        return session_gone()
     cid, dest, session, options, _ = origin
+    if unavailable:
+        pr_subscriptions.trace("turn", "skipped", "github_error", ev["trace_id"], sub=sub["id"])
+        pr_subscriptions.note(sub, ev, "failed", "github_error")
+        ev["notice"] = "Assessment skipped (GitHub unavailable). " + pr_sub_turns.delivery_status(kept, ev)
+        return None, (cid, sub, "", chat, ev)
     pr_subscriptions.trace("turn", "ok", "started", ev["trace_id"], sub=sub["id"], event="job", grant=False)
     text = pr_sub_turns.decision_context(kept, sub, ev, pr) + prompt_text
     reply = tb.run_agent(dest.agent, session, text, chat, msg.get("user_id"), account=dest.account,
                          trace=trace, task_kind=pr_subscriptions.KIND, conv_id=cid, model=dest.alias, **options)
     if reason := pr_sub_turns.failure_reason(reply[0], reply[2], trace):
         pr_subscriptions.trace("turn", "error", reason, ev["trace_id"], sub=sub["id"])
+        if reason == "session_gone":
+            return session_gone()
         pr_subscriptions.note(sub, ev, "failed", reason)
-        ev["notice"] = f"Assessment skipped ({reason.replace('_', ' ')}). The subscription stays on."
+        ev["notice"] = f"Assessment skipped ({reason.replace('_', ' ')}). " + pr_sub_turns.delivery_status(kept, ev)
         return None, (cid, sub, text, chat, ev)
     selected = types.SimpleNamespace(agent=dest.agent, candidate=types.SimpleNamespace(id=dest.ref.id),
                                      destination=types.SimpleNamespace(account=dest.account))
@@ -544,6 +557,8 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock,
                                trace["trace_id"], sub=subscribed[1]["id"])
         pr_subscriptions.note(subscribed[1], subscribed[4], "delivered" if sent.ids else "failed",
                               None if sent.ids else "delivery_failed")
+        if subscribed[4]["last"]:
+            pr_subscriptions.end(subscribed[1]["id"], "no_pr", trace["trace_id"])
     if reply and subscribed:
         cid, sub, text, sub_chat, _ = subscribed
         conv_id = unattended_turn.park_resumed(tb, state, lock, sub_chat, cid, sent, task, agent,

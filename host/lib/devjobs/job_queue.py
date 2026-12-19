@@ -57,9 +57,11 @@ def ensure_job_trace(job):
 
 def finish_job(job, status, outcome, reason=None, **updates):
     from devjobs import dev_job_gates as gates
+    from devjobs import pr_subscriptions
     ensure_job_trace(job)
     dj = _dj()
     job.update(status=status, finished=dj.now_iso(), **updates)
+    pr_subscriptions.capture_head(job)
     key = gates.pr_key(job)
     changes_lease = key and (gates.unresolved(job) or gates.full_approval(job))
     with job_claim_lock() if changes_lease else nullcontext():
@@ -76,7 +78,6 @@ def finish_job(job, status, outcome, reason=None, **updates):
         elif previous and gates.full_approval(job):
             job_action(previous, "lease", "ok", "release", pr=key[1], trigger="approved",
                        origin_trace_id=job["trace_id"])
-    from devjobs import pr_subscriptions  # lazily: it imports dev_jobs
     pr_subscriptions.job_ended(job)  # a subscribed PR's event (never raises)
 
 

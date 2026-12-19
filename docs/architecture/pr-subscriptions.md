@@ -19,7 +19,8 @@ back to the owner's original conversation. See [adding a repo](../setup/pr-subsc
   once the card is out. There is no confirmation step.
 - The wake bot verifies the owner and the Revoke button and queues the tap without waking the host. The bridge
   checks the card's chat and message and processes the tap before scheduling turns. A failed cancellation keeps
-  the button and queued request and pauses delivery. The bridge closes the card only after root confirms the end.
+  the button and pauses delivery. A queued tap expires after 24 hours. Only a closed card confirms cancellation.
+  If it stays open after 24 hours, tap **Revoke** again.
 
 ## Binding
 
@@ -28,13 +29,16 @@ The bridge rechecks the clone, signed repository, GitHub client and both sides o
 
 - `--pr N` follows an open same-repo PR with an `agent/*` head.
 - `--job ID` follows the PR the job opens or continues. Root checks the repository and PR or branch against
-  its kept job. A terminal job without a PR cannot be subscribed to. If a followed job ends without a PR,
+  its kept job. For older jobs whose signed copy has expired, use `--pr N` directly. A terminal job without
+  a PR cannot be subscribed to. If a followed job ends without a PR,
   the subscription ends after any final result, including a failure before the worker starts.
 - `--branch agent/...` follows the unique open same-repo PR with that exact head ref. Zero or multiple matches
   leave it waiting. The bridge uses GitHub's head filter.
 
-An existing match is signed at creation and pinned with root before activation. For a later match the bridge
-pins the number and branch before delivery. The pin survives closure and branch reuse. Known PR numbers win
+The signed initial match contains only the PR number and branch. This includes jobs continuing an existing
+branch. Before activation the bridge checks that PR on GitHub and pins it with root. The bridge establishes
+the head and draft flag independently. For a later match the bridge pins the number and branch before
+delivery. The pin survives closure and branch reuse. Known PR numbers win
 over matching branches when deciding which jobs are covered (`dev_job_leases.same_pr`).
 
 ## Events
@@ -43,16 +47,20 @@ over matching branches when deciding which jobs are covered (`dev_job_leases.sam
 includes repos followed by live subscriptions. No periodic polling fallback is installed.
 
 - A new SHA, becoming ready for review, merging or closing produces one event. Changes found together share
-  one event. Each head counts once. A merge or close is final.
+  one event. Each head counts once. A merge or close is final. Root retains the state and event trace ID
+  so delivery can finish during a GitHub outage. A queued event alone cannot end a subscription.
 - Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
   commit count when available, and old and new heads. A newly opened PR uses the job base when known,
-  whether the opened scan or job completion arrives first. Beyond twenty pushes the prompt shows the
-  first and last ten and totals for the rest.
+  whether the opened scan or job completion arrives first. A continuation uses the branch's initial remote
+  head. The worker saves the final remote head with terminal status so a concurrent scan can attribute it.
+  Beyond twenty pushes the prompt shows the first and last ten and totals for the rest.
 - `job_queue` calls `pr_subscriptions.job_ended` for job results. Approval, findings or failure produces
   one event. A failed job's event replaces the investigation. Its reply or fallback notice carries **Retry**.
+  The investigation waits on the spool during activation. If the FYI card fails, normal failure handling resumes.
 - When a job needs a decision the oldest subscription resumes its conversation for the assessment. The owner
   gets the usual card and choices in that chat. Other subscriptions report where the decision is pending.
   A skipped assessment leaves one card with the findings, reason and buttons. Only the owner chooses.
+  For a job with a compare link and no PR, the decision card is the subscription's last event.
 
 The [trace](tracing.md) runs from `pr_sub.received` and `pr_sub.matched` through the turn and any review
 request. Root writes [activity](activity-log.md) for events and granted reviews with the same trace ID.
@@ -65,10 +73,13 @@ the original conversation. The prompt includes the owner's note, repo, PR, event
 and retained pushes. PR text and job errors are untrusted data inside a block with a fresh tag. Subscribed
 decisions read that context before the decision request.
 
-An exact `NO_UPDATE` reply, ignoring surrounding whitespace, sends no event message. If the session is gone
-or the profile no longer matches, the owner gets one notice and the subscription ends. A usage limit or
+An exact `NO_UPDATE` reply, ignoring surrounding whitespace, sends no event message. The GPU readiness check
+runs without a warming notice. If the provider reports a missing session or the profile no longer matches,
+the owner gets one notice and the subscription ends. A usage limit or
 provider error skips this event with one notice. A nonterminal subscription stays active. There is no
 provider fallback for these turns because the owner subscribed from a specific session.
+If GitHub is unavailable after matching, the bridge sends a notice or decision digest to the verified
+destination without offering a review. A binding mismatch or a refused pin still blocks the event turn.
 
 ## Read-only and the pr.review grant
 
@@ -88,7 +99,8 @@ risk decisions, dependencies or lease options. Finishing an event clears unused 
 
 The signed job and deferred continuations carry the expected GitHub repository and SHA. The worker checks
 the PR and checkout before commenting, reviewing and publishing. Stale work fails without claiming approval
-or publishing a review of another head.
+or publishing a review of another head. A granted review leaves pending decisions, signed choices and
+the PR's file lease and release timer intact.
 
 ## Who reads and writes what
 

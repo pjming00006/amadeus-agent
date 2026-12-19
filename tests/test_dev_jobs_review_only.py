@@ -161,6 +161,7 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         FakeGitHub.by_head = {}
         self.steps = []
         job = self.run_job(continues={"branch": BRANCH}, review_only=True)
+        self.assertEqual(job["initial_head"], self.tip)
         self.assertEqual(job["status"], "failed")
         self.assertIn(f"{BRANCH} has no open PR", job["error"])
         self.assert_review_only(job, turns=0)

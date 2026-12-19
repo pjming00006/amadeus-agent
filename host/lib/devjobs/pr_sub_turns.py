@@ -95,7 +95,8 @@ def card_text(sub, kept):
                   ("PR", f"#{ra_signed.bound_pr(kept)}" if ra_signed.bound_pr(kept) and "pr" not in kept["bind"] else None),
                   ("Grant", grants.describe(kept.get("grants") or [])), ("Note", kept["note"]),
                   "New commits, ready for review, merged or closed, and dev job results come back into this "
-                  "conversation.", "Revoke waits for the host to run.")
+                  "conversation.", "Revoke waits up to 24 hours without waking the host.",
+                  "Only a closed card confirms cancellation. If it stays open, tap Revoke again.")
 
 
 def send_card(bridge, sub):
@@ -113,9 +114,16 @@ def send_card(bridge, sub):
             return core.end(sid, "unverified", trace_id)
         if "job" in kept["bind"] and not core.job_failures().load(kept["bind"]["job"]):
             return  # start --subscribe signs before queueing
-        if initial := kept.get("initial"):
-            kept = core.pinned(kept, {"number": initial["pr"], "branch": initial["branch"]}, trace_id)
-            if not kept:
+        if (kept.get("initial") or ra_signed.bound_pr(kept)) and not kept.get("observed"):
+            try:
+                kept, facts, ended = core.resolve(sub, kept["repo"], core.github(kept["repo"]), trace_id)
+            except Exception:  # noqa: BLE001  (no trusted baseline yet, try the next tick)
+                core.trace("card", "error", "github_error", trace_id, sub=sid)
+                return
+            if ended:
+                core.trace("card", "refused", ended, trace_id, sub=sid)
+                return core.end(sid, ended, trace_id)
+            if not kept or not facts:
                 return  # never activate an unverified match
     chat = chat_of(bridge, kept) if kept else None
     sent = None
@@ -178,6 +186,13 @@ def queue_event(bridge, sub, now):
             core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
             core.end(sub["id"], "unverified", ev["trace_id"])
         return  # else root couldn't be asked: the next tick tries again
+    if ev["kind"] == "ended":
+        job = core.job_failures().load(kept["bind"].get("job")) if "job" in kept["bind"] else None
+        if (not core.terminal_without_pr(kept, job) or ev.get("job") != job["id"]
+                or core.job_result(job) or ev.get("reason") != "no_pr"):
+            drop_event(sub["id"], ev["id"])
+            core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
+            return
     if not ev.get("noted"):  # a job's event: the worker can't have root note it
         core.note(sub, ev, "matched")
         with core.locked() as st:
@@ -187,9 +202,9 @@ def queue_event(bridge, sub, now):
                     e["noted"] = True
     if ev["kind"] == "ended":  # a --job binding whose job ended without a PR
         drop_event(sub["id"], ev["id"])
-        core.trace("turn", "skipped", ev.get("reason") or "ended", ev["trace_id"], sub=sub["id"])
-        core.note(sub, ev, "skipped", ev.get("reason") or "no_pr")
-        return core.end(sub["id"], ev.get("reason") or "no_pr", ev["trace_id"])
+        core.trace("turn", "skipped", "no_pr", ev["trace_id"], sub=sub["id"])
+        core.note(sub, ev, "skipped", "no_pr")
+        return core.end(sub["id"], "no_pr", ev["trace_id"])
     chat = chat_of(bridge, kept)
     if not chat:
         drop_event(sub["id"], ev["id"])
@@ -325,39 +340,68 @@ def take_event(sid, evid):
 
 
 def current_pr(sub, kept, ev, job=None):
-    """Use only the signed clone and binding. A worker's first match still needs a bridge pin."""
+    """Return (verified subscription, live PR, lookup unavailable). Derive finality here, never from the queue."""
+    invalid = None, None, False
+    ev["last"] = ev["pr_closed"] = False
     try:
         if sub["repo"] != kept["repo"] or core.repo_identity(kept["repo"]).lower() != kept["full_name"].lower():
-            return None, None
-        if ev["kind"] == "job":
-            if (not job or job.get("repo") != kept["repo"] or job.get("id") != ev.get("job")
-                    or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()):
-                return None, None
-            if ev.get("last") and kept["bind"].get("job") == job["id"] and not core.job_pr(job) and not sub.get("pr"):
-                return kept, None
+            return invalid
+    except core.Refused:
+        return invalid
+    pin = kept.get("pin") or {}
+    number = ra_signed.bound_pr(kept)
+    if ev["kind"] == "job":
+        if (not job or job.get("id") != ev.get("job") or job.get("repo") != kept["repo"]
+                or ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job)
+                or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()):
+            return invalid
+        if core.terminal_without_pr(kept, job):
+            if sub.get("pr"):
+                return invalid
+            ev["last"] = True
+            return kept, None, False
+        if pin and not core.covers(dict(sub, bind=kept["bind"], full_name=kept["full_name"],
+                                        pr={"number": number, "branch": pin["branch"]}), job):
+            return invalid
+    elif ev["kind"] in ("merged", "closed"):
+        if kept.get("terminal") != {"state": ev["kind"], "trace_id": ev["trace_id"]}:
+            return invalid
+        ev["last"] = True
+    elif ev["kind"] not in core.REVIEW_EVENTS:
+        return invalid
+    if number and core.bound_pr(sub) != number:
+        return invalid
+    try:
         gh = core.github(kept["repo"])
         if gh.repo.lower() != kept["full_name"].lower():
-            return None, None
-        number = ra_signed.bound_pr(kept)
+            return invalid
         if not number:
             match, _ = core.bind(kept, gh)
             number = match and match["number"]
         if not number or core.bound_pr(sub) != number:
-            return None, None
+            return invalid
         pr = gh.get_pr(number)
-        facts = core.pr_facts(pr, gh.repo)
-        if facts["number"] != number or core.agent_pr_problem(dict(facts, state="open")):
-            return None, None
-        if job and not core.covers(dict(sub, bind=kept["bind"], full_name=kept["full_name"], pr=facts), job):
-            return None, None
-        kept = core.pinned(kept, facts, ev["trace_id"])
-        if not kept:
-            return None, None
-        pr = dict(pr, html_url=facts["url"])
-        return kept, pr
-    except Exception as e:  # noqa: BLE001
-        log(f"PR subscription {sub['id']}: could not verify PR ({type(e).__name__})")
-        return None, None
+    except core.Refused as e:
+        if e.reason != "not_setup":
+            return invalid
+        pr = None
+    except Exception as e:  # noqa: BLE001  (transport, HTTP or token failure)
+        log(f"PR subscription {sub['id']}: GitHub lookup failed ({type(e).__name__})")
+        pr = None
+    if pr is None:
+        # Only a prior bridge pin or the signed job itself can support a notice without a live PR.
+        if pin or (job and kept["bind"].get("job") == job["id"] and core.job_pr(job) == core.bound_pr(sub)):
+            return kept, None, True
+        return invalid
+    facts = core.pr_facts(pr, gh.repo)
+    if facts["number"] != number or core.agent_pr_problem(dict(facts, state="open")):
+        return invalid
+    if job and not core.covers(dict(sub, bind=kept["bind"], full_name=kept["full_name"], pr=facts), job):
+        return invalid
+    ev["pr_closed"] = facts["state"] in ("merged", "closed")
+    job_head = (job.get("finished_head") or ev.get("head")) if job else None
+    kept, _ = core.pinned(kept, facts, ev["trace_id"], job_head=job_head)
+    return (kept, dict(pr, html_url=facts["url"]), False) if kept else invalid
 
 
 def may_use_review(kept, ev, pr):
@@ -404,6 +448,8 @@ def request_review(kept, ev):
 
 def failure_reason(session, limit, trace_turn):
     """chat_reply uses a limit object for both quota and structured provider outages."""
+    if trace_turn.get("reason") == "session_gone":
+        return "session_gone"
     if limit is not None:
         return "provider_error" if isinstance(limit, dict) and limit.get("unavailable") else "usage_limit"
     if not session or trace_turn.get("outcome") in ("error", "aborted", "refused"):
@@ -442,9 +488,15 @@ def gone(notices, chat, sub, ev):
 
 
 def failed(notices, kept, sub, ev, reason):
-    why = "usage limit" if reason == "usage_limit" else "provider error"
-    extra = "This was the last event." if ev.get("last") else "The subscription stays on."
+    why = {"usage_limit": "usage limit", "github_error": "GitHub unavailable"}.get(reason, "provider error")
+    extra = delivery_status(kept, ev)
     fallback_notice(notices, kept["origin"]["chat_id"], sub, ev, reason, f"not handled ({why})", extra)
+
+
+def delivery_status(kept, ev):
+    if ev.get("last"):
+        return "This was the last event."
+    return "The PR has closed." if kept.get("terminal") or ev.get("pr_closed") else "The subscription stays on."
 
 
 def resumable(state, lock, chat_id, kept, agents):
@@ -493,7 +545,7 @@ def run(tb, notices, agents, msg, state, lock):
         core.trace("turn", "skipped", "chat_mismatch", trace_id, sub=sub["id"])
         return core.note(sub, ev, "skipped", "chat_mismatch")
     job = core.job_failures().load(ev["job"]) if ev["kind"] == "job" else None
-    kept, pr = current_pr(sub, kept, ev, job)
+    kept, pr, unavailable = current_pr(sub, kept, ev, job)
     if not kept:
         core.trace("turn", "skipped", "unverified", trace_id, sub=sub["id"])
         return core.note(sub, ev, "skipped", "unverified")
@@ -501,6 +553,12 @@ def run(tb, notices, agents, msg, state, lock):
     if not origin:
         core.trace("turn", "skipped", "not_resumable", trace_id, sub=sub["id"])
         return gone(notices, chat_id, sub, ev)
+    if unavailable:
+        core.trace("turn", "skipped", "github_error", trace_id, sub=sub["id"])
+        failed(notices, kept, sub, ev, "github_error")
+        if ev["last"]:
+            core.end(sub["id"], ev["kind"], trace_id)
+        return
     cid, dest, session, options, profile_id = origin
     may_review = may_use_review(kept, ev, pr)
     number = (pr or {}).get("number") or core.bound_pr(sub)
@@ -518,6 +576,8 @@ def run(tb, notices, agents, msg, state, lock):
     if reason := failure_reason(new_session, limit, trace_turn):
         record(trace_turn.get("outcome") if trace_turn.get("outcome") in ("aborted", "refused") else "error")
         core.trace("turn", "error", reason, trace_id, sub=sub["id"])
+        if reason == "session_gone":
+            return gone(notices, chat_id, sub, ev)
         failed(notices, kept, sub, ev, reason)
     elif (reply or "").strip() == core.NO_UPDATE:
         record("no_update")
