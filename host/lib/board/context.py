@@ -1,7 +1,7 @@
 """The open-loops board's turn-context provider: the short block an owner turn gets in front of its message.
 
     [Open loops, shared by the owner's chats (owner items first, 3 of 11; `loops list` for all):
-    - a1b2c3 · owner · 12/18 22:10 · wait until the Duet work is done before deploying
+    - a1b2c3 · owner · 12/18 22:10 · wait until the migration is done before deploying
     - d4e5f6 · agent · 12/19 08:02 · [ops] PR #331 waits for review round 2
     - …]
 

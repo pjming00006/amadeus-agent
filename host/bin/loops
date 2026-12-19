@@ -36,10 +36,6 @@ import host_config  # noqa: E402
 from board import store  # noqa: E402
 from tracing import tracing, turn_record  # noqa: E402
 
-SANDBOXED = ("`loops` ran inside the agent sandbox, where this turn's kind can't be checked. Rerun it as one plain "
-             "command (no pipes, `&&`/`;` or `$(...)`).")
-
-
 class BadArgs(Exception):
     pass
 
@@ -102,7 +98,7 @@ def main(argv=None, board=None, cfg=None, kind=None, now=None):
         kind = turn_record.current() if kind is None else kind
         meta["turn_kind"] = kind or "owner"  # a fixed code: owner, a recorded kind or unknown
         if kind == "unknown" and turn_record.sandboxed():
-            raise store.Refused("sandboxed", SANDBOXED)
+            raise store.Refused("sandboxed", turn_record.SANDBOXED.format(cmd="loops"))
         refusal = store.policy(verb, kind)
         if refusal:
             raise refusal

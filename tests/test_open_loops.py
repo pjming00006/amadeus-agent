@@ -38,7 +38,7 @@ class StoreTest(unittest.TestCase):
         self.board = store.Board(self.dir / "state/open-loops.json")
 
     def test_add_update_close_one_global_list(self):
-        a = self.board.add("wait until the Duet work is done before deploying", "owner", KNOWN, space="chat-1", now=T0)
+        a = self.board.add("wait until the migration is done before deploying", "owner", KNOWN, space="chat-1", now=T0)
         b = self.board.add("  PR #331\n waits for\treview  ", "agent", KNOWN, now=T0 + 60)
         self.assertEqual(b["text"], "PR #331 waits for review")
         self.assertEqual([i["id"] for i in self.board.items(KNOWN, T0 + 120)], [a["id"], b["id"]])
@@ -210,14 +210,14 @@ class ToolTest(unittest.TestCase):
         return code, json.loads(buf.getvalue())
 
     def test_list_add_update_close(self):
-        code, out = self.run_tool("add", "wait until the Duet work is done", "--by", "owner", "--space", "c1")
+        code, out = self.run_tool("add", "wait until the migration is done", "--by", "owner", "--space", "c1")
         self.assertEqual((code, out["ok"], out["item"]["author"], out["item"]["space"]), (0, True, "owner", "c1"))
         item_id = out["item"]["id"]
         self.assertEqual(self.run_tool("add", "check CI")[1]["item"]["author"], "agent")
         code, out = self.run_tool("list")
         self.assertEqual((code, out["total"], [i["author"] for i in out["items"]]), (0, 2, ["owner", "agent"]))
         self.assertEqual(set(out["items"][0]), {"id", "text", "author", "space", "created", "updated", "expires"})
-        code, out = self.run_tool("update", item_id, "--text", "Duet done, deploy is next")
+        code, out = self.run_tool("update", item_id, "--text", "migration done, deploy is next")
         self.assertEqual((code, out["item"]["author"]), (0, "agent"))
         self.assertEqual(self.run_tool("update", item_id, "--by", "owner")[0], 2, "--by needs --text")
         self.assertEqual(self.run_tool("close", item_id)[0], 0)
@@ -323,18 +323,18 @@ class ContextTest(unittest.TestCase):
     def test_block_order_and_cap(self):
         for n in range(10):
             self.board.add(f"agent {n}", "agent", KNOWN, now=T0 + n)
-        self.board.add("wait for Duet", "owner", KNOWN, space="c1", now=T0 - DAY)
+        self.board.add("wait for the migration", "owner", KNOWN, space="c1", now=T0 - DAY)
         text = self.turn()
         lines = text.splitlines()
         self.assertEqual(lines[0], "[Open loops, shared by the owner's chats (owner items first, 8 of 11; `loops list` "
                                    "for all):")
-        self.assertRegex(lines[1], r"^- [0-9a-f]{6} · owner · 12/17 23:20 · \[c1\] wait for Duet$")
+        self.assertRegex(lines[1], r"^- [0-9a-f]{6} · owner · 12/17 23:20 · \[c1\] wait for the migration$")
         self.assertRegex(lines[2], r"^- [0-9a-f]{6} · agent · 23:20 · agent 9$")
         self.assertTrue(lines[8].endswith("agent 3]"))
         self.assertEqual(lines[9], "hello")
         self.assertEqual([(e["action"], e["outcome"], e["meta"]) for e in self.events()],
                          [("board.context", "ok", {"shown": 8, "total": 11, "chars": len(text) - len("\nhello")})])
-        self.assertNotIn("wait for Duet", json.dumps(self.events()))
+        self.assertNotIn("wait for the migration", json.dumps(self.events()))
 
     def test_block_size_is_bounded(self):
         for n in range(store.MAX_LIVE):

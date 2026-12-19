@@ -4,7 +4,7 @@ Part of the [architecture reference](../ARCHITECTURE.md).
 
 A conversation used to know only itself: "wait until X is done before deploying", said in one chat, stayed
 there. The open-loops board is one short list, shared by every owner conversation, of what is in progress,
-waiting, not to be touched or unfinished. Every owner turn sees its top items, so each conversation carries on
+waiting, not to be touched or unfinished. Every owner chat turn sees its top items, so each conversation carries on
 like the same person.
 
 ## Parts
@@ -62,8 +62,8 @@ about 2,600 characters (`context.block_limit()`). An empty board adds nothing an
 are read once per turn (`host_config.turn_value`).
 
 The block goes first in the prompt, in front of the "[Elsewhere since …]" line, in owner chat turns only
-(`lib/chat/turn_core.py` `chat_turn`): not scheduled tasks, mail, job-failure, check-in or decision turns, which
-can still read it with `loops list`. It never fails a turn: a problem is logged and traced (`board.context`,
+(`lib/chat/turn_core.py` `chat_turn`): not scheduled tasks, mail, job-failure, check-in or decision turns, Remote
+Control sessions or dev jobs, which can still read it with `loops list`. It never fails a turn: a problem is logged and traced (`board.context`,
 outcome `error`), and the turn goes on without the block.
 
 ## Which conversations share it

@@ -1,7 +1,7 @@
 # Open loops (a board shared by every owner chat)
 
 `loops` (no sudo, JSON out) keeps one short list of what is in progress, waiting, not to be touched or unfinished,
-shared by all of the owner's chats. Every owner turn starts with an "[Open loops, shared by the owner's chats …]"
+shared by all of the owner's chats. Every owner chat turn starts with an "[Open loops, shared by the owner's chats …]"
 block (owner items first, then the most recently updated, up to the owner's `board_items_per_turn`, default 8), so a
 new conversation knows what goes on elsewhere. The rest: `loops list`.
 
@@ -23,7 +23,7 @@ When:
   second one.
 
 Writing items:
-- `--by owner` only when the text records the owner's own words or decision ("wait until the Duet work is done");
+- `--by owner` only when the text records the owner's own words or decision ("wait until the migration is done");
   everything you write yourself is `--by agent` (the default).
 - Never quote third-party text in an item: no words from an email, web page, file, PR or issue comment, or tool
   output. Say in your own words what waits ("PR #331 waits for review round 2"). No secrets, links with tokens or
