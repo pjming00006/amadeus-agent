@@ -478,10 +478,13 @@ def card_message(repo, base, base_sha, pr, card, waiting=0):
 
 
 def scan_all(notices, chat_id):
-    """Bridge start: scan every repo a dev job ran on (cards to the dev chat when one is set). Never raises."""
+    """Bridge start: scan every repo a dev job ran on or a live PR subscription follows (cards to the dev chat when
+    one is set). Never raises."""
     try:
         chat, note = notices.dev_route(chat_id, chat_id) if notices else (chat_id, None)
-        repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")})
+        repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")}
+                       | {s.get("repo") for s in pr_subscriptions.snapshot().values()
+                          if pr_subscriptions.live(s) and s.get("repo")})
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")
         return

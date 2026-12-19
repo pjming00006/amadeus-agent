@@ -190,7 +190,7 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(store.policy(verb, "outside").reason, "not_owner_turn", verb)
         for kind in (*turn.KINDS, None, "unknown", "outside"):
             self.assertIsNone(store.policy("list", kind))
-        self.assertEqual(set(turn.KINDS) - {"mail"}, set(store.CLOSE_ONLY) | (set(store.NO_WRITE) - {"unknown", "outside"}),
+        self.assertEqual(set(turn.KINDS) - {"mail", *turn.QUIET_KINDS}, set(store.CLOSE_ONLY) | (set(store.NO_WRITE) - {"unknown", "outside"}),
                          "every recorded kind has a rule")
 
 

@@ -222,13 +222,16 @@ runner, PR sync/validate, the pre-push guard):
   oldest record, `skipped`); refused `bad_args`, error `store_missing` / `store_unreadable` (`recall.command`
   when no subcommand was given). Never the terms, conversation ids or any text
   ([chat-channels](chat-channels.md#searching-transcripts-recall)).
-  `pr_sub.subscribe`, `pr_sub.cancel` (tool `pr-sub` / `agent-dev`: meta `sub`, `bound`, `grant`; refused with a
-  fixed reason such as `not_owner_turn`), then one trace id per subscription event: `pr_sub.received` (meta
-  `trigger`: `rescan` / `job_end`, `origin_trace_id`), `pr_sub.matched` (`sub`, `event`, `pr`), `pr_sub.turn` (ok
-  `started` / `delivered` / `no_update`, or skipped `job_running` / `not_resumable` / `resume_failed` /
-  `unverified` / `chat_unavailable`), `pr_sub.action` (from `agent-dev` in the event turn: `job_id`, `grant`,
-  `pr`; refused `root_refused`); also `pr_sub.card` and `pr_sub.end` (`sub` and a fixed reason). Never the note,
-  PR text or branch names ([pr-subscriptions](pr-subscriptions.md)).
+  `pr_sub.subscribe`, `pr_sub.list`, `pr_sub.cancel` (tool `pr-sub` / `agent-dev`: meta `sub`, `bound`, `grant`;
+  list `count`, `live`; refused with a fixed reason such as `not_owner_turn`), then one trace id per subscription
+  event: `pr_sub.received` (meta `trigger`: `rescan` / `job_end`, `origin_trace_id`), `pr_sub.matched` (`sub`,
+  `event`, `pr`; refused `pin_refused` when root won't pin the PR found), `pr_sub.turn` (ok `started` / `delivered`
+  / `no_update`, skipped `job_running` / `not_resumable` / `unverified` / `chat_unavailable` / `chat_mismatch`, or
+  error `usage_limit` / `provider_error` / `delivery_failed`), `pr_sub.action` (from `agent-dev` in the event turn,
+  under the event's trace id: `job_id`, `grant`, `pr`; refused `root_refused`); also `pr_sub.card` and
+  `pr_sub.end` (`sub` and a fixed reason). A subscribed decision turn runs under the event's trace id, the
+  decision's own as its `origin_trace_id`. Never the note, PR text or branch names
+  ([pr-subscriptions](pr-subscriptions.md)).
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).

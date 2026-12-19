@@ -23,7 +23,8 @@ can't read either), each in its own signing domain:
         signed only for the owner's own chat turn (no recorded kind, and the caller runs under a chat bridge turn:
         not a dev or review job, a Remote Control session or any recorded turn). Root keeps its own copy, the one
         that counts: the bridge reads it back (`ra-turn verify sub`) before each event turn, and sign_job reads it
-        for the pr.review grant (ra_common/grants.py) of the subscription's event turns ("prsub").
+        for the pr.review grant (ra_common/grants.py) of the subscription's event turns ("prsub"): one review-only
+        job on the PR root knows (--pr, or the one the bridge pinned and root checked: pin_sub()), once per head.
   gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
         a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
         signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
@@ -63,7 +64,7 @@ REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}").fullmatch  # a clone
 AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9._/-]{1,200}").fullmatch
 NAME_PART = re.compile(r"[a-z][a-z0-9_-]{0,31}").fullmatch
 SUB_NOTE_MAX = 1000
-SUB_REVIEWS_KEPT = 50
+SUB_ROOT_FIELDS = ("sig", "ended", "pin", "reviewed")  # what root adds to its copy after signing
 # Fields root sets: whatever the client sent for them is dropped first.
 TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
@@ -209,7 +210,7 @@ def job_text(job, iat):
 def sign_job(key, job, kind, now, sub=None):
     """The stamp for a new job record ({"v", "iat", "sig"}, stored as job["signed"]). Refused in a read-only turn,
     for a job that isn't a new queued one, or one without a proper id. In a PR subscription's event turn (kind
-    "prsub"; sub: {"kept": root's copy of the subscription, "pr", "turn"} from turn.sub_of()), only what
+    "prsub"; sub: {"kept": root's copy of the subscription, "pr", "head", "turn"} from turn.sub_of()), only what
     review_grant() allows."""
     if kind == grants.SUB_KIND:
         review_grant(sub, job)
@@ -241,23 +242,61 @@ def check_job(key, job, now, checked):
     return jid
 
 
+def bound_pr(kept):
+    """The PR a subscription follows as root knows it: --pr's number, else the one the bridge pinned (pin_sub()), or
+    None."""
+    if not isinstance(kept, dict):
+        return None
+    bind, pin = kept.get("bind") or {}, kept.get("pin") or {}
+    return bind.get("pr") if type(bind.get("pr")) is int else pin.get("pr") if type(pin.get("pr")) is int else None
+
+
 def review_grant(sub, job):
     """The pr.review grant, the one place it is checked: a PR subscription's event turn may queue only
-    `agent-dev start --continue <its PR> --review-only` in the subscription's repo, once per event turn, and only
-    when root's copy of the subscription (not ended) holds pr.review. Refused otherwise."""
+    `agent-dev start --continue <its PR> --review-only` in the subscription's repo, once per head SHA, and only
+    when root's copy of the subscription (not ended) holds pr.review. sub: {"kept": root's copy, "pr", "head",
+    "turn"} (turn.sub_of(): what the bridge recorded for this turn); "pr" must be the PR root knows (bound_pr()).
+    The caller holds the subscription lock and records the head after signing. Refused otherwise."""
     kept = sub.get("kept") if isinstance(sub, dict) else None
     no = f"{turn.WHY[grants.SUB_KIND]}: queuing a dev job is not allowed here. Suggest it to the owner instead"
     if not isinstance(kept, dict) or kept.get("ended") or type(sub.get("pr")) is not int:
         raise Refused(no)
     if not grants.may(grants.Run(grants.SUB_KIND, subscription=kept), "pr.review"):
         raise Refused(f"{no} (the subscription doesn't hold pr.review)")
+    pr = bound_pr(kept)
+    if pr is None or sub["pr"] != pr:
+        raise Refused(f"{no} (this turn isn't about the PR the subscription follows)")
     cont = job.get("continues")
-    if (job.get("review_only") is not True or not isinstance(cont, dict) or cont.get("pr") != sub["pr"]
+    if (job.get("review_only") is not True or not isinstance(cont, dict) or cont.get("pr") != pr
             or job.get("repo") != kept.get("repo")):
         raise Refused(f"the pr.review grant allows only `agent-dev start --repo {kept.get('repo')} --continue "
-                      f"{sub['pr']} --review-only` here")
-    if sub.get("turn") in (kept.get("reviews") or ()):
-        raise Refused("this event turn already queued its review (one per event)")
+                      f"{pr} --review-only` here")
+    if sub.get("head") in (kept.get("reviewed") or ()):
+        raise Refused("this head was already reviewed under the pr.review grant (one review per head)")
+
+
+def pin_sub(kept, pr, branch, job=None):
+    """The PR a --job or --branch subscription follows, as root keeps it ({"pr", "branch"}): the chat bridge found it
+    on GitHub; root checks it against what it signed. --branch: that branch; --job: the branch of root's kept copy
+    of that job (job, kept_copy()'s "job"), or the PR it continues. Once pinned it doesn't change. Refused otherwise."""
+    if not (type(pr) is int and 0 < pr < 10**9 and isinstance(branch, str) and AGENT_BRANCH(branch)):
+        raise Refused("not a PR number and an agent/* branch")
+    bind, pin = kept.get("bind") or {}, kept.get("pin")
+    if isinstance(pin, dict):
+        if pin.get("pr") != pr:
+            raise Refused(f"this subscription already follows #{pin.get('pr')}")
+        return pin
+    if "pr" in bind:
+        ok = bind["pr"] == pr
+    elif "branch" in bind:
+        ok = bind["branch"] == branch
+    else:
+        cont = (job or {}).get("continues") if isinstance((job or {}).get("continues"), dict) else {}
+        ok = isinstance(job, dict) and job.get("id") == bind.get("job") and (
+            cont.get("pr") == pr if cont.get("pr") else branch == (cont.get("branch") or job_branch(job)))
+    if not ok:
+        raise Refused("that PR isn't the one this subscription was set for")
+    return {"pr": pr, "branch": branch}
 
 
 def sign_sub(key, req, kind, now, in_turn):
@@ -305,7 +344,7 @@ def sign_sub(key, req, kind, now, in_turn):
 
 def check_sub(key, kept):
     """Root's kept copy of a subscription, when its signature is root's and it hasn't ended. Refused otherwise."""
-    body = {k: v for k, v in kept.items() if k not in ("sig", "ended", "reviews")} if isinstance(kept, dict) else None
+    body = {k: v for k, v in kept.items() if k not in SUB_ROOT_FIELDS} if isinstance(kept, dict) else None
     sig = kept.get("sig") if isinstance(kept, dict) else None
     if not (body and isinstance(sig, str) and HEX64(sig) and verify(key, _message(SUB_DOMAIN, canonical(body)), sig)):
         raise Refused("root has no valid copy of this subscription")

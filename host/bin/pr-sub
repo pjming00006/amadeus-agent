@@ -12,13 +12,15 @@
   pr-sub cancel ID
       End one.
 
-subscribe and cancel work only in the owner's own chat turn: root signs the subscription (`sudo ra-turn sign
-sub`) and refuses any other turn kind (a scheduled run, a check-in, an event or investigation turn, a dev or review
-job, a Remote Control session). Each run writes one action event (pr_sub.subscribe / pr_sub.cancel; list writes
-none), metadata only. Exit 0 done, 1 failed, 2 bad arguments, 3 refused (nothing changed).
+Every verb works only in the owner's own chat turn: root signs the subscription (`sudo ra-turn sign sub`) and
+refuses any other turn kind (a scheduled run, a check-in, a deploy decision, an event or investigation turn, a dev or
+review job, a Remote Control session); list and cancel check the same here. Each run writes one action event
+(pr_sub.subscribe / pr_sub.list / pr_sub.cancel), metadata only. Only the JSON answer goes to stdout (diagnostics,
+GitHub's included, go to stderr). Exit 0 done, 1 failed, 2 bad arguments, 3 refused (nothing changed).
 """
 
 import argparse
+import contextlib
 import json
 import pathlib
 import sys
@@ -65,37 +67,39 @@ def binding(args):
     return {"job": args.job} if args.job else {"branch": args.branch}
 
 
-def out(obj):
-    print(json.dumps(obj, indent=1, ensure_ascii=False))
+def out(obj, stdout):
+    print(json.dumps(obj, indent=1, ensure_ascii=False), file=stdout, flush=True)
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
+def run(argv):
+    """-> (exit code, answer). Anything else printed goes to stderr (main)."""
     try:
         args = parser().parse_args(argv)
         host_config.env_file_defaults()  # sessions outside the bridge don't inherit RA_NAME/AWS_REGION
         if args.verb == "list":
-            out({"ok": True, "subscriptions": subs.listing()})
-            return 0
+            return 0, {"ok": True, "subscriptions": subs.listing()}
         if args.verb == "cancel":
             sub = subs.cancel(args.id)
-            out({"ok": True, "id": sub["id"], "status": "ended"})
-            return 0
+            return 0, {"ok": True, "id": sub["id"], "status": "ended"}
         sub = subs.subscribe(args.repo, binding(args), args.note, args.grant)
     except BadArgs as e:
-        out({"ok": False, "error": f"pr-sub: {e}"})
-        return 2
+        return 2, {"ok": False, "error": f"pr-sub: {e}"}
     except subs.Refused as e:
-        out({"ok": False, "error": f"pr-sub: refused: {e}"})
-        return 3
+        return 3, {"ok": False, "error": f"pr-sub: refused: {e}"}
     except (OSError, ValueError) as e:
-        out({"ok": False, "error": f"pr-sub: failed ({e.__class__.__name__}: {e})"})
-        return 1
-    pr = subs.bound_pr(sub)
-    out({"ok": True, "id": sub["id"], "repo": sub["repo"], "follows": subs.bind_label(sub["bind"]),
-         "pr": pr, "grants": sub["grants"],
-         "state": "waiting for its card: the owner gets a card with Revoke in this chat, then events come back here"})
-    return 0
+        return 1, {"ok": False, "error": f"pr-sub: failed ({e.__class__.__name__}: {e})"}
+    return 0, {"ok": True, "id": sub["id"], "repo": sub["repo"], "follows": subs.bind_label(sub["bind"]),
+               "pr": subs.bound_pr(sub), "grants": sub["grants"],
+               "state": "waiting for its card: the owner gets a card with Revoke in this chat, then events come back here"}
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    stdout = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):  # host_config.log and GitHubAuth print; stdout is the JSON only
+        code, answer = run(argv)
+    out(answer, stdout)
+    return code
 
 
 if __name__ == "__main__":

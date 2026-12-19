@@ -581,7 +581,9 @@ record:
   `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail`, `followup` and `peer_mail` turns,
   and for `mail` (the owner's own, forwarded or Bcc'd email) and `task` (scheduled) turns, which root records only so
   `ra-routes` can refuse routing proposals from them ([routing](routing.md); `kind_of()` never lets them outrank
-  the other kinds). `ra-turn` (root)
+  the other kinds). A deploy decision turn (`decision`, `lib/chat/chat_decisions.py`) is recorded as a quiet kind:
+  only `kind_of(quiet=True)` sees it, so it can't set or end a
+  [PR subscription](pr-subscriptions.md#setting-one-up) and nothing else changes for it. `ra-turn` (root)
   checks that the process that ran sudo is the chat bridge (`remote-agent-chat.service`'s `MainPID`, from
   `systemctl show`) and the pid its direct child, and writes `/run/remote-agent/turns/<pid>-<start>.json`
   (root:root 0644 in a root 0755 dir on tmpfs): kind, pid, start time, its parent (the bridge) and the cgroup. Only then does

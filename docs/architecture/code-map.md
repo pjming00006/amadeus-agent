@@ -129,7 +129,8 @@ host/lib/prompts/host-tools/checkins.md guidance for setting a one-time question
 host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall` (vs `activity`)
 host/lib/prompts/host-tools/loops.md when to add, update and close open-loops board items with `loops`
 host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conversation with `pr-sub`
-host/lib/prompts/pr-subscription.md  a PR subscription's read-only event turn (PR text in an untrusted block)
+host/lib/prompts/pr-subscription.md  a PR subscription's read-only event turn: -facts.md (note, PR, event, compare
+                            range), -data.md (PR text in an untrusted block), -decision.md (before a subscribed decision)
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -277,9 +278,11 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             also a finished job's decision card (report_decision, fresh decision route and choice buttons)
 host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
                             from the owner's chat turn, binding (--pr/--job/--branch), events from each pr_sync scan
-                            and from a job's end (job_queue.finish_job), session-gone notice, decision-turn resume
+                            and from a job's end (job_queue.finish_job), the PR pinned with root, session-gone and
+                            failure notices, decision-turn resume, activity lines through root (ra-turn note sub)
 host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
-                            the subscribing conversation (pr.review: one review-only job), NO_UPDATE, Revoke
+                            the subscribing conversation (pr.review: one review-only job per head), its prompt and
+                            the PR context a subscribed decision turn reads, NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND);
@@ -344,8 +347,8 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             "Writers": the one helper per writer, all through activity_event.make)
 host/bin/loops              on the host, no sudo: list / add / update / close open-loops board items (JSON); who may
                             write from root's turn record; metadata-only loops.* actions
-host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a PR subscription (JSON); subscribe and
-                            cancel only in the owner's chat turn (root signs); metadata-only pr_sub.* actions
+host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a PR subscription (JSON on stdout only);
+                            only in the owner's chat turn (root signs); metadata-only pr_sub.* actions
 host/bin/recall             on the host, no sudo: search / day / show the protected transcripts (what was said in earlier
                             turns), read-only, output as untrusted data, metadata-only recall.* actions
                             (docs/architecture/chat-channels.md "Searching transcripts")

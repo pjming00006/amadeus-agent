@@ -61,10 +61,14 @@ PROC = "/proc"
 BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
-KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin", "prsub")
+KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin", "prsub", "decision")
 # Recorded only so root can tell them apart (ra-routes: no routing proposals from email or scheduled turns); they
 # restrict nothing else, so a match on one of the original kinds always wins over them (kind_of()).
 PLAIN_KINDS = ("mail", "task")
+# Recorded only so root can tell an unattended turn from the owner's own chat turn (kind_of(quiet=True): a PR
+# subscription is set or ended only from the owner's turn, ra_common/signed.py sign_sub). kind_of() leaves them out,
+# so they restrict nothing else: a deploy decision turn (host lib/chat/chat_decisions.py) keeps what it may do.
+QUIET_KINDS = ("decision",)
 ORIGIN_KINDS = ("peer_mail",)  # kinds whose record may carry the turn's conversation (begin's origin)
 ORIGIN = re.compile(r"(-?[0-9]{1,20})/([0-9a-f]{8})/([a-z][a-z0-9_-]{0,31})/([a-z][a-z0-9_-]{0,31})")
 READ_ONLY = ("jobfail", "checkin", "prsub")
@@ -72,10 +76,11 @@ READ_ONLY = ("jobfail", "checkin", "prsub")
 # (signed.py signs it as origin_task, so the wake-bot Lambda checks that task's grants, never the environment).
 TASK_KINDS = ("task", "followup", "checkin")
 TASK_ID = re.compile(r"[tfc][0-9a-f]{4}")
-# A PR subscription's event turn: begin's extra argument is "SUB/PR" (the subscription's id and its bound PR) when the
-# event may use the subscription's pr.review grant (sub_of(); ra_common/signed.py sign_job), else none.
+# A PR subscription's event turn: begin's extra argument is "SUB/PR/HEAD" (the subscription's id, its bound PR and the
+# head SHA the bridge just read from GitHub) when the event may use the subscription's pr.review grant (sub_of();
+# ra_common/signed.py sign_job: one review per head), else none.
 SUB_KINDS = ("prsub",)
-SUB = re.compile(r"([0-9a-f]{8})/([1-9][0-9]{0,8})")
+SUB = re.compile(r"([0-9a-f]{8})/([1-9][0-9]{0,8})/([0-9a-f]{40}|[0-9a-f]{64})")
 NAME = re.compile(r"([0-9]{1,10})-([0-9]{1,20})\.json")
 MAX_FILE = 4096
 MAX_DEPTH = 64
@@ -270,11 +275,12 @@ def _matching(pid, turns_dir, proc):
              and (r.get("parent"), r.get("parent_start")) not in chain])
 
 
-def kind_of(pid=None, turns_dir=None, proc=None):
+def kind_of(pid=None, turns_dir=None, proc=None, quiet=False):
     """The recorded kind of the turn process `pid` (default: this one) belongs to, or None. A read-only kind
-    wins when two match. Failed when the records can't be trusted."""
+    wins when two match. QUIET_KINDS only with quiet=True (is this the owner's own chat turn?). Failed when the
+    records can't be trusted."""
     under, detached_ = _matching(pid, turns_dir, proc)
-    found = [r["kind"] for r in under + detached_]
+    found = [r["kind"] for r in under + detached_ if quiet or r["kind"] not in QUIET_KINDS]
     found = [k for k in found if k not in PLAIN_KINDS] or found
     for k in READ_ONLY:
         if k in found:
@@ -300,16 +306,16 @@ def task_of(pid=None, turns_dir=None, proc=None):
 
 
 def sub_of(pid=None, turns_dir=None, proc=None):
-    """{"id", "pr", "turn"} of the PR subscription event turn process `pid` runs under (SUB_KINDS, recorded with
-    "SUB/PR"), only by ancestry and only when exactly one record matches; else None. "turn": that record's
-    "<pid>-<start>", so root can tell one event turn from the next."""
+    """{"id", "pr", "head", "turn"} of the PR subscription event turn process `pid` runs under (SUB_KINDS, recorded
+    with "SUB/PR/HEAD"), only by ancestry and only when exactly one record matches; else None. "turn": that
+    record's "<pid>-<start>"."""
     under, _ = _matching(pid, turns_dir, proc)
     r = under[0] if len(under) == 1 and under[0].get("kind") in SUB_KINDS else None
     sub = r.get("sub") if r else None
     if not (isinstance(sub, dict) and isinstance(sub.get("id"), str) and type(sub.get("pr")) is int
-            and SUB.fullmatch(f"{sub['id']}/{sub['pr']}")):
+            and isinstance(sub.get("head"), str) and SUB.fullmatch(f"{sub['id']}/{sub['pr']}/{sub['head']}")):
         return None
-    return {"id": sub["id"], "pr": sub["pr"], "turn": f"{r['pid']}-{r['start']}"}
+    return {"id": sub["id"], "pr": sub["pr"], "head": sub["head"], "turn": f"{r['pid']}-{r['start']}"}
 
 
 def detached(pid=None, bridge_pid=None, proc=None):
@@ -353,7 +359,7 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
     Only for the chat bridge: the caller (sudo_caller(), or `caller`) must be bridge_pid (bridge_main_pid())
     and pid its direct child. origin: "CHAT/CONV/ACCOUNT/AGENT" of the conversation the turn runs in (only for
     ORIGIN_KINDS; origin_of() reads it back). task: the firing task's id (only for TASK_KINDS; task_of()).
-    sub: "SUB/PR" of a PR subscription's event (only for SUB_KINDS; sub_of()).
+    sub: "SUB/PR/HEAD" of a PR subscription's event (only for SUB_KINDS; sub_of()).
     -> the record. Prunes records of turns that are over."""
     if kind not in KINDS:
         raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
@@ -363,7 +369,7 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
         raise Refused(f"a {kind} turn has no task" if kind not in TASK_KINDS else "not a task id")
     m = SUB.fullmatch(str(sub)) if sub is not None else None
     if sub is not None and (kind not in SUB_KINDS or not m):
-        raise Refused(f"a {kind} turn has no subscription" if kind not in SUB_KINDS else "not SUB/PR")
+        raise Refused(f"a {kind} turn has no subscription" if kind not in SUB_KINDS else "not SUB/PR/HEAD")
     origin = parse_origin(origin) if origin is not None else None
     try:
         pid = int(pid)
@@ -400,7 +406,7 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
     if task:
         r["task"] = task
     if m:
-        r["sub"] = {"id": m.group(1), "pr": int(m.group(2))}
+        r["sub"] = {"id": m.group(1), "pr": int(m.group(2)), "head": m.group(3)}
     p = os.path.join(d, f"{pid}-{st[1]}.json")
     tmp = f"{p}.tmp{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)

@@ -188,6 +188,7 @@ SIGN_KEY = bytes(range(32))
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
 SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
+ROOT_NOTES = []  # the activity lines root writes for PR subscriptions (ra-turn note sub, sign_review)
 ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under test asked root for
 _real_sign, _real_check_job, _real_verify_job = turn_record.sign, turn_record.check_job, turn_record.verify_job
 
@@ -203,7 +204,7 @@ def _sign(what, obj, run=None, trace_id=None):
     import time
     ROOT_CALLS.append((f"sign_{what}", trace_id))
     try:
-        kind = ra_common.turn.kind_of()
+        kind = ra_common.turn.kind_of(quiet=what == "sub")  # as ra-turn cmd_sign
         if what == "task":
             return (ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time(), task=ra_common.turn.task_of()),
                     None, False)
@@ -214,12 +215,14 @@ def _sign(what, obj, run=None, trace_id=None):
             SIGNED_SUBS[out["id"]] = dict(out)
             return out, None, False
         sub = None
-        if kind == "prsub" and (rec := ra_common.turn.sub_of()):
-            kept = SIGNED_SUBS.get(rec["id"])
+        if kind == "prsub":  # ra-turn sign_review: the grant checked and the head recorded under one lock
+            rec = ra_common.turn.sub_of() or {}
+            kept = SIGNED_SUBS.get(rec.get("id"))
             sub = dict(rec, kept=kept if kept and not kept.get("ended") else None)
         stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time(), sub)
-        if sub and sub["kept"]:
-            SIGNED_SUBS[rec["id"]]["reviews"] = SIGNED_SUBS[rec["id"]].get("reviews", []) + [rec["turn"]]
+        if sub:
+            SIGNED_SUBS[rec["id"]]["reviewed"] = SIGNED_SUBS[rec["id"]].get("reviewed", []) + [rec["head"]]
+            ROOT_NOTES.append({"action": "pr_review", "job": obj["id"], "sub": rec["id"], "pr": rec["pr"]})
         keep_signed(obj, stamp["iat"])
         return stamp, None, False
     except ra_common.Refused as e:
@@ -275,7 +278,31 @@ def _end_sub(sub_id, reason, run=None, trace_id=None):
     return {"ok": True}, None, False
 
 
+def _pin_sub(sub_id, pr, branch, run=None, trace_id=None):
+    ROOT_CALLS.append(("pin_sub", trace_id))
+    try:
+        kept = SIGNED_SUBS.get(sub_id)
+        if not kept:
+            raise ra_common.Refused("root has no copy of this subscription")
+        ra_common.signed.check_sub(SIGN_KEY, kept)
+        job = (SIGNED_COPIES.get((kept.get("bind") or {}).get("job")) or {}).get("job")
+        kept["pin"] = ra_common.signed.pin_sub(kept, pr, branch, job)
+        return dict(kept), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+
+
+def _note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
+    ROOT_CALLS.append(("note_sub", trace_id))
+    if sub_id not in SIGNED_SUBS:
+        return None, "root has no copy of this subscription", True
+    ROOT_NOTES.append({"action": "pr_event", "sub": sub_id, "event": event, "step": step, "trace_id": trace_id,
+                       **{k: v for k, v in meta.items() if v is not None}})
+    return {"ok": True}, None, False
+
+
 turn_record.verify_sub, turn_record.end_sub = _verify_sub, _end_sub
+turn_record.pin_sub, turn_record.note_sub = _pin_sub, _note_sub
 
 
 def _migrate_job(checkpoint, trace_id=None):

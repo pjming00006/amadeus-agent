@@ -444,45 +444,52 @@ def decision_card(job, label, reply="", recommendation=None, profile=None):
 
 def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state, lock):
     """A subscribed PR's decision turn in the subscribing conversation (pr_subscriptions.take_decision): ->
-    (result like unattended_turn.dispatch's, (conv id, subscription record)), or None (no subscription waits for
-    this decision). The conversation can't be resumed: the subscription ends with its notice, and None too (the card
-    still comes from a fresh conversation)."""
+    (result like unattended_turn.dispatch's, (conv id, subscription record, prompt, its chat)), or None (no
+    subscription holds this decision turn, or it couldn't run there: the card comes from a fresh conversation, as
+    without a subscription). The turn runs under the event's trace id (the decision's own is its parent). A
+    conversation that can't be resumed (or was switched to another agent or account): one notice in root's chat,
+    the subscription ends. A usage limit or a provider error: one notice, the subscription stays."""
+    from devjobs import pr_sub_turns
     taken = pr_subscriptions.take_decision(job["id"])
     if not taken:
         return None
     kept, sub, ev = taken
-    chat = str(kept["origin"]["chat_id"])  # the card still goes where decision cards go (msg["chat_id"])
+    trace.update(origin_trace_id=trace["trace_id"], trace_id=ev["trace_id"])
+    chat = str(kept["origin"]["chat_id"])
     origin = pr_subscriptions.resumable(state, lock, chat, kept, agents)
     if not origin:
         pr_subscriptions.trace("turn", "skipped", "not_resumable", ev["trace_id"], sub=sub["id"])
-        pr_subscriptions.gone(notices, msg["chat_id"], sub, ev, msg.get("user_id"))
+        pr_subscriptions.gone(notices, chat, sub, ev)
         return None
     cid, dest, session, options, _ = origin
-    trace.update(origin_trace_id=ev["trace_id"])
+    kept, pr = pr_sub_turns.current_pr(sub, kept, ev["trace_id"])
     pr_subscriptions.trace("turn", "ok", "started", ev["trace_id"], sub=sub["id"], event="job", grant=False)
-    text = pr_subscriptions.decision_context(kept, sub, ev) + prompt_text
+    text = pr_sub_turns.decision_context(kept, sub, ev, pr) + prompt_text
     reply = tb.run_agent(dest.agent, session, text, chat, msg.get("user_id"), account=dest.account,
                          trace=trace, task_kind=KIND, conv_id=cid, model=dest.alias, **options)
     if reply[2] is not None or trace.get("outcome") == "error" or not reply[0]:
-        pr_subscriptions.trace("turn", "skipped", "resume_failed", ev["trace_id"], sub=sub["id"])
-        pr_subscriptions.gone(notices, msg["chat_id"], sub, ev, msg.get("user_id"))
+        reason = "usage_limit" if reply[2] is not None else "provider_error"
+        pr_subscriptions.trace("turn", "error", reason, ev["trace_id"], sub=sub["id"])
+        pr_subscriptions.failed(notices, kept, sub, ev, reason)
         return None
     selected = types.SimpleNamespace(agent=dest.agent, candidate=types.SimpleNamespace(id=dest.ref.id),
                                      destination=types.SimpleNamespace(account=dest.account))
-    return (selected, reply, trace), (cid, sub, text, chat)
+    return (selected, reply, trace), (cid, sub, text, chat, ev)
 
 
 def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock):
     """Deliver and index the decision reply, or deliver the digest when no profile can answer."""
     chat, owner = msg["chat_id"], msg.get("user_id")
-    run = Run(job, owner, msg.get("delivery_fallback"), chat, decide=True)
     prompt_text = decision_prompt(job)
     transcript_prompt = f"{label}\n\n{job.get('task') or ''}"
     outcome = "refused"
     subscribed = subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state, lock)
     if subscribed:
         result, subscribed = subscribed
-    else:
+        chat = subscribed[3]  # the card and its assessment go to the subscribing conversation's chat
+        msg = dict(msg, chat_id=chat, decision_backup=None, delivery_fallback=None)
+    run = Run(job, owner, msg.get("delivery_fallback"), chat, decide=True)
+    if not subscribed:
         try:
             candidates = route_dispatch.plan("decision", tb.default_agent())
             result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
@@ -523,8 +530,11 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
     dev_job_gates.remember_card(job["id"], "decision", sent,
                                 dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),
                                 {button.token: button.label for button in buttons}, card)
+    if subscribed:
+        pr_subscriptions.note(subscribed[1], subscribed[4], "delivered" if sent.ids else "failed",
+                              None if sent.ids else "delivery_failed")
     if reply and subscribed:
-        cid, sub, text, sub_chat = subscribed
+        cid, sub, text, sub_chat, _ = subscribed
         conv_id = unattended_turn.park_resumed(tb, state, lock, sub_chat, cid, sent, task, agent,
                                                selected.destination.account, session, text, reply) or cid
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
@@ -609,10 +619,20 @@ def resumable(state, lock, chat_id, job, agents):
         conv = conversations.get(state.get(str(chat_id)) or {}, cid)
     if not conv or not conv.get("session") or conv.get("gateway_work"):
         return None
-    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.default()
-    if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.default()):
+    identity = origin_identity(conv, o, agents)
+    if not identity:
         return None
-    return cid, agent, account, conv["session"], chat_selection.chat_model(conv), conv.get("profile_id")
+    return cid, *identity, conv["session"], chat_selection.chat_model(conv), conv.get("profile_id")
+
+
+def origin_identity(conv, origin, agents):
+    """(agent, account) conversation `conv` resumes under, when they are what `origin` recorded (a job's origin, a
+    PR subscription's: lib/devjobs/pr_subscriptions.py resumable) and the agent is available; else None (switched
+    to another agent or account since: start fresh, or for a subscription, its session is gone)."""
+    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.default()
+    if agent not in agents or agent != origin.get("agent") or account != (origin.get("account") or accounts.default()):
+        return None
+    return agent, account
 
 
 def resume(tb, notices, msg, job, origin, label, trace, state, lock, run):

@@ -4,8 +4,9 @@ root sign what a turn asks for (ra_common/signed.py).
 started(p, kind): accounts.start_chat calls it right after provider_chat started (RA_TASK_KIND), before the
 bridge writes the prompt to its stdin; for the kinds in RECORDED it runs `sudo -n /usr/local/bin/ra-turn begin KIND PID`
 (+ CHAT/CONV/ACCOUNT/AGENT for a peer_mail turn that resumes a conversation: ra-email's peer delegations; + the
-firing task's id, RA_TASK_ID, for a task, followup or checkin run; + "SUB/PR", RA_TASK_ID too, for a PR subscription
-event that may use its pr.review grant).
+firing task's id, RA_TASK_ID, for a task, followup or checkin run; + "SUB/PR/HEAD", RA_TASK_ID too, for a PR
+subscription event that may use its pr.review grant). A deploy decision turn is recorded too (turn.QUIET_KINDS: it
+restricts nothing, it only tells root the turn isn't the owner's).
 A failure stops the turn before it saw anything (fail closed): a jobfail turn must be read-only, and a follow-up's
 run must not be able to set more follow-ups.
 
@@ -70,7 +71,7 @@ def task_arg(env):
 
 
 def sub_arg(env):
-    """A PR subscription event turn's "SUB/PR" for `ra-turn begin` (the bridge set RA_TASK_ID), or None."""
+    """A PR subscription event turn's "SUB/PR/HEAD" for `ra-turn begin` (the bridge set RA_TASK_ID), or None."""
     sub = str((env or {}).get("RA_TASK_ID") or "")
     return sub if turn.SUB.fullmatch(sub) else None
 
@@ -106,10 +107,11 @@ def started(p, kind, kill_wait=10, run=None, env=None):
     return f"couldn't record this {what} ({problem}), so it didn't run"
 
 
-def current(pid=None):
-    """This process's recorded turn kind, None, or "unknown" (records unreadable)."""
+def current(pid=None, quiet=False):
+    """This process's recorded turn kind, None, or "unknown" (records unreadable). quiet: count turn.QUIET_KINDS
+    too (a deploy decision turn: is this the owner's own chat turn?)."""
     try:
-        return turn.kind_of(pid)
+        return turn.kind_of(pid, quiet=quiet)
     except Failed:
         return "unknown"
 
@@ -204,6 +206,20 @@ def end_sub(sub_id, reason, run=None, trace_id=None):
     """Root ends PR subscription `sub_id` (the chat bridge, or the owner's chat turn with reason "cancelled").
     -> (dict, problem, refused)."""
     return _json_answer(*_root(["end", "sub"], {"id": sub_id, "reason": reason}, run, trace_id))
+
+
+def pin_sub(sub_id, pr, branch, run=None, trace_id=None):
+    """The chat bridge pins the PR a --job or --branch subscription follows (root checks it against what it signed).
+    -> (root's copy, problem, refused)."""
+    return _json_answer(*_root(["pin", "sub"], {"id": sub_id, "pr": pr, "branch": branch}, run, trace_id))
+
+
+def note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
+    """The chat bridge has root write one activity line for a subscription's event (fixed codes and ids only:
+    reason, job, pr). -> (dict, problem, refused)."""
+    req = {"id": sub_id, "event": event, "step": step, "trace_id": trace_id,
+           **{k: meta.get(k) for k in ("reason", "job", "pr")}}
+    return _json_answer(*_root(["note", "sub"], req, run, trace_id))
 
 
 def check_job(job, run=None, trace_id=None, *, inspect_only=False):

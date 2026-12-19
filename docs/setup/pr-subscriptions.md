@@ -3,15 +3,25 @@
 A conversation can follow a PR of any repo cloned in `~/workspace` whose GitHub webhook reaches this host
 ([how it works](../architecture/pr-subscriptions.md)). For a repo other than this one:
 
-1. Clone it on the host (`agentctl clone`, see [repos](repos.md)), so `~/workspace/<name>` exists.
-2. Add it to the webhook allowlist: `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars`
-   (`owner/name`, comma-separated with the others), then `make apply` from the laptop.
-3. Create its webhook: `make github-webhook REPO=owner/name` prints the payload URL, content type and secret to enter
-   in GitHub (repo Settings → Webhooks → Add webhook), with the events **Pushes** and **Pull requests** (and
-   **Workflow runs** for [CI results](ci-results.md)). One webhook secret serves every repo.
+1. Give the agent the repo the way any repo is added ([repos](repos.md#giving-the-agent-repos)): clone it on the
+   host so `~/workspace/<name>` exists, and give the host's GitHub identity access to it (the GitHub App installed
+   on it, or the PR token covering it: [dev jobs](dev-jobs.md)). The bridge reads the PR with that identity.
+2. Add it to the webhook allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars`. It's a list of
+   `owner/name` strings, so keep the repos already on it (by default only `github_repo` is):
 
-Without a webhook, subscribed PRs are checked only when the chat bridge starts. Only same-repo `agent/*` PRs send
-events.
+   ```hcl
+   github_webhook_repos = ["owner/remote-agent", "owner/web-app"]
+   ```
 
-In chat, ask for it in your own words, for example "follow PR 12 in web-app and tell me when CI fails". The agent
-runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. `pr-sub list` shows them all.
+   Then `make apply` from the laptop.
+3. Create its webhook: `make github-webhook REPO=owner/web-app` prints the payload URL, content type and secret to
+   enter in GitHub (repo Settings → Webhooks → Add webhook), with the events **Pushes** and **Pull requests**. One
+   webhook secret serves every repo.
+
+Without a webhook, subscribed PRs are checked only when the chat bridge starts (it scans every repo a dev job ran on
+or a live subscription follows). Only same-repo `agent/*` PRs send events: new commits, ready for review, merged or
+closed, and the results of dev jobs on them. CI results, PR comments and reviews are not events.
+
+In chat, ask for it in your own words, for example "follow PR 12 in web-app and tell me when it's ready for review".
+The agent runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. Ask "what PRs am I following?"
+for `pr-sub list`.

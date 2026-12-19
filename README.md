@@ -78,6 +78,7 @@ AWS SSM Session Manager, with no SSH keys.
     - [Scheduled tasks](docs/setup/scheduled-tasks.md#scheduled-tasks)
     - [Check-ins](docs/setup/check-ins.md)
     - [Dev jobs (background dev ⇄ review loop)](docs/setup/dev-jobs.md#dev-jobs-background-dev--review-loop)
+    - [PR subscriptions: adding a repo](docs/setup/pr-subscriptions.md#pr-subscriptions-adding-a-repo)
     - [Dependabot (dependency updates)](docs/setup/dependabot.md#dependabot-dependency-updates)
     - [iOS Shortcut / Siri (optional)](docs/setup/ios-shortcut.md#ios-shortcut--siri-optional)
   - [User settings](docs/setup/user-settings.md)
