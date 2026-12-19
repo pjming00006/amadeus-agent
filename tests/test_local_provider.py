@@ -729,7 +729,7 @@ class BridgeUnavailableTest(unittest.TestCase):
         line, answer = self.tg.texts()[-2:]
         self.assertIn("Profile: claude-main", line)
         self.assertIn("/new local switches back.", line)
-        self.assertTrue(answer.startswith("[claude-main] claude says: "), answer)  # the default agent: no label
+        self.assertTrue(answer.startswith("[claude-main] claude says: "), answer)  # the fallback names its profile
         self.assertEqual(self.tg.last()[1], [("New Conversation", "chat:new"), ("Switch model ▸", "chat:model")],
                          "no fallback offer: only the reply buttons every answer has")
         chat = self.state["1"]

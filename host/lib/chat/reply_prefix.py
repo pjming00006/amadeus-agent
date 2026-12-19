@@ -28,9 +28,9 @@ class Prefix:
         return self.label() + gap + text
 
 
-def for_attempt(profile: str, trace: dict, *, is_default=False) -> Prefix | None:
-    """Use only the answering attempt. Fallback always identifies the profile it switched to."""
-    if trace.get("outcome") == "error" or (is_default and not trace.get("effort_source")):
+def for_attempt(profile: str, trace: dict) -> Prefix | None:
+    """Use only the answering attempt, so a fallback shows the profile it switched to."""
+    if trace.get("outcome") == "error":
         return None
     execution = trace.get("execution") or {}
     # Legacy sessions can launch without execution settings. Without a launch record keep just the profile.

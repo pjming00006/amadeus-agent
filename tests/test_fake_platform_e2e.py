@@ -482,7 +482,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual((env["RA_PLATFORM"], env["RA_CHAT_ID"], env["RA_USER_ID"]), ("fakechat", dm, OWNER))
         answers = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
         task_id = self.agent.tool_out[0]["id"]
-        self.assertEqual([m.text for m in answers], [f"I set it up ({task_id}): tap Confirm."])
+        self.assertEqual([m.text for m in answers], [f"[claude-main · default] I set it up ({task_id}): tap Confirm."])
 
         # c) the agent-tasks request names the platform, and root's signature covers it
         self.assertEqual((req["action"], req["platform"], req["chat_id"]), ("create", "fakechat", dm))
@@ -544,7 +544,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.say("hi")
         self.run_bridge("the chat turn")
         [answer] = [m for m in self.world.in_chat(dm, "host") if m.kind == "answer"]
-        self.assertEqual(answer.text, "Hello from the agent.")
+        self.assertEqual(answer.text, "[claude-main · default] Hello from the agent.")
         self.assertEqual([[(b.command, b.label) for b in row] for row in answer.actions], [REPLY_ROW])
         old_conv = self.bridge.state[dm]["conv_id"]
         route_env = {k: v for k, v in os.environ.items() if not k.startswith("RA_")}
@@ -645,7 +645,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertEqual(self.agent.turns, 2)
         prompt = self.agent.prompts[-1]
         self.assertIn("[Record of this conversation before the switch from claude-main:", prompt)
-        self.assertIn("> --- Owner:\n> hi\n> --- Reply (claude-main):\n> Hello from the agent.\n\n", prompt)
+        self.assertIn("> --- Owner:\n> hi\n> --- Reply (claude-main):\n> [claude-main · default] Hello from the agent.\n\n", prompt)
         self.assertTrue(prompt.endswith("what did we say?"), prompt)
         self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
         self.assertNotIn("pending", self.bridge.state[dm]["handoff"])
@@ -691,7 +691,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.assertNotIn("Earlier context stays", notice.text)
         self.assertEqual(notice.actions, (), "no Continue or Wait buttons")
         prompt = self.agent.prompts[-1]
-        self.assertIn(f"> --- Owner:\n> hi\n> --- Reply ({old_profile}):\n> Hello from the agent.\n", prompt)
+        self.assertIn(f"> --- Owner:\n> hi\n> --- Reply ({old_profile}):\n> [{old_profile} · default] Hello from the agent.\n", prompt)
         self.assertEqual(prompt.count("> hi\n"), 1)
         self.assertTrue(prompt.endswith("what did we say?"), prompt)
         self.assertIn("You said hi; I said hello.", reply.text)
@@ -820,7 +820,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         events = self.refusals(lambda: self.say("/where"), "the dropped command")
         self.assertEqual(events, [("refused", "main_channel_only", {"platform": "fakechat", "task": False})])
         self.assertEqual(self.refusals(lambda: self.say("hi"), "the chat turn"), [])
-        self.assertEqual([m.text for m in self.world.in_chat(self.world.dm(), "host")], ["Hello from the agent."])
+        self.assertEqual([m.text for m in self.world.in_chat(self.world.dm(), "host")], ["[claude-main · default] Hello from the agent."])
         self.assertEqual(self.agent.envs[-1]["RA_PLATFORM"], "fakechat")
         # Its chat's state names the platform, so the main channel's idle notices leave it alone.
         self.assertEqual(self.bridge.state[self.world.dm()]["platform"], "fakechat")

@@ -86,10 +86,15 @@ class ReasoningTest(BridgeBase):
                          [f"[Research · {effort}] Reply" for _, _, effort, _ in self.launches])
         self.assertEqual(self.state["1"]["profile_id"], self.profile.id)
 
-    def test_default_profile_shows_only_overrides(self):
+    def test_default_profile_always_shows_its_label(self):
         self.dispatch("/new claude-main")
         self.receive("first")
-        self.assertEqual(self.tg.texts()[-1], "Reply")
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · default] Reply")
+        self.receive("why?", reply_to_message={"from": {"id": 99, "is_bot": True},
+                                               "message_id": self.tg.sent[-1]["ids"][-1],
+                                               "text": self.tg.texts()[-1]})
+        self.assertIn("> Reply", self.prompt)
+        self.assertNotIn("[claude-main · default]", self.prompt)
         self.receive("/reasoning set high")
         self.receive("next")
         self.assertEqual(self.tg.texts()[-1], "[claude-main · high] Reply")
@@ -100,7 +105,7 @@ class ReasoningTest(BridgeBase):
         self.assertEqual(self.tg.texts()[-1], "[claude-main · high] Reply")
         self.receive("/reasoning reset")
         self.receive("last")
-        self.assertEqual(self.tg.texts()[-1], "Reply")
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · default] Reply")
 
     def test_provider_default_and_quote_after_resume(self):
         self.dispatch("/new codex-main")
@@ -188,7 +193,7 @@ class ReasoningTest(BridgeBase):
         self.assertIn("Last CLI setting: Provider default", self.tg.texts()[-1])
         self.receive("more")
         self.assertIsNone(self.launches[-1][2])
-        self.assertEqual(self.tg.texts()[-1], "Reply")
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · default] Reply")
 
     def test_barrier_and_next_substantive_turn(self):
         change = self.bridge.settings_barrier.submit("1", 1, {}, "new", lambda _: None, skip=lambda: None)

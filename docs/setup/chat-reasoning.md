@@ -3,8 +3,7 @@
 Send `/reasoning` to see available levels, the next setting and the last request sent to the provider adapter.
 A reply marked `[main · high]` came from profile `main` with `high` passed to the CLI.
 `[main · default]` means the provider chose the setting, including when the bridge skipped a request.
-The model’s actual effort is unknown. The default profile normally omits the label.
-It shows the label for an override or when it answers on fallback.
+The model’s actual effort is unknown. Every interactive reply shows the label, including replies from the default profile.
 
 - `/reasoning once ultra Compare these two plans` applies to that task.
 - `/reasoning once high` waits for the next chat turn. Checking status or running a scheduled task leaves it pending.
