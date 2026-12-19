@@ -23,6 +23,7 @@ import time
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from unittest import mock
 
 from support import notice_sender
@@ -138,8 +139,10 @@ class ManifestTest(unittest.TestCase):
         with mock.patch.object(ra.owner_tz, "name", return_value="Asia/Tokyo"):
             self.assertEqual(ra.app_env(manifest, "/run/example", {}, "/usr/bin/python3")["TZ"], "Asia/Tokyo")
 
-    @mock.patch.object(ra, "site_stats_repo", return_value="example-owner/example-site")
-    def test_shipped_manifests_validate(self, _repo):
+    @mock.patch.object(ra, "site_settings", return_value={"site_stats_repo": "example-owner/example-site",
+                                                        "site_control_repo": "example-owner/example-site",
+                                                        "site_control_host": "switch.example.test"})
+    def test_shipped_manifests_validate(self, _settings):
         """Every manifest that ships in host/apps/ (there may be none) and every test manifest validates."""
         fixtures = sorted(EXAMPLE_APPS.glob("*.json"))
         self.assertTrue(fixtures)
@@ -645,6 +648,15 @@ class Base(unittest.TestCase):
             code, out, err = self.main("--approval", stdin=json.dumps(token).encode())
         return code, json.loads(out.strip().splitlines()[-1]), err
 
+    def ask_proxy(self, sock, request):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(sock)
+        s.sendall(request)
+        data = s.recv(65536)
+        s.close()
+        return data
+
     def pin_latest(self):
         out = self.ok("demo", "update")
         self.assertIn("NOT pinned yet", out)
@@ -653,26 +665,50 @@ class Base(unittest.TestCase):
         return res
 
 
-class SiteStatsTest(Base):
-    names = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_DATABASE_ID")
-
+class SiteAppTest(Base):
     def setUp(self):
         super().setUp()
-        manifest = pathlib.Path(ra.MANIFEST_DIR, "siteStats.json")
-        shutil.copyfile(ROOT / "host/apps/siteStats.json", manifest)
+        manifest = pathlib.Path(ra.MANIFEST_DIR, f"{self.app}.json")
+        shutil.copyfile(ROOT / "host/apps" / manifest.name, manifest)
         manifest.chmod(0o644)
         self.config = self.tmp / "config.json"
         patch = mock.patch.object(ra, "HOST_CONFIG", str(self.config))
         patch.start()
         self.addCleanup(patch.stop)
 
-    def configure(self, repo="example-owner/example-site"):
-        self.config.write_text(json.dumps({"settings": {"site_stats_repo": repo}}))
-        self.config.chmod(0o644)
-
     def install(self):
         with mock.patch.dict(os.environ, {"SUDO_USER": ""}), mock.patch.object(ra, "ensure_user", return_value=False):
             return self.ok("--install")
+
+    def upload(self, name, value):
+        # Run the Mac helper from a checkout, then replay its sealed commands on the test host.
+        scripts = self.tmp / "scripts"
+        scripts.mkdir(exist_ok=True)
+        shutil.copy(ROOT / "scripts/app-secret.sh", scripts)
+        if not (self.tmp / "host").exists():
+            (self.tmp / "host").symlink_to(ROOT / "host")
+        ssm = scripts / "ssm-exec.sh"
+        ssm.write_text('#!/bin/sh\ncase "$4" in *--transfer-key) echo "$PUBLIC" ;; *) echo "$4" >>commands ;; esac\n')
+        ssm.chmod(0o700)
+        (self.tmp / "value").write_text(value + "\n")
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
+            env = dict(os.environ, PUBLIC=self.ok("--transfer-key").strip())
+            commands = self.tmp / "commands"
+            commands.write_text("")
+            subprocess.run([scripts / "app-secret.sh", "fake", "region", "instance", self.app, name, "value"],
+                           cwd=self.tmp, env=env, check=True, stdout=subprocess.PIPE)
+            self.assertNotIn(value, commands.read_text())
+            for cmd in commands.read_text().splitlines():
+                self.ok(*cmd.split()[1:])
+
+
+class SiteStatsTest(SiteAppTest):
+    app = "siteStats"
+    names = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_DATABASE_ID")
+
+    def configure(self, repo="example-owner/example-site"):
+        self.config.write_text(json.dumps({"settings": {"site_stats_repo": repo}}))
+        self.config.chmod(0o644)
 
     def test_opt_in_only_from_trusted_config(self):
         other = self.tmp / "other.json"
@@ -727,27 +763,6 @@ class SiteStatsTest(Base):
         self.assertIn("no verb", self.main("siteStats", "write")[2])
         self.assertEqual(self.main("siteStats", "update", "--repo", "other/site")[0], 3)
         self.assertFalse(self.runs)
-
-    def upload(self, name, value):
-        # Run the Mac helper from a checkout, then replay its sealed commands on the test host.
-        scripts = self.tmp / "scripts"
-        scripts.mkdir(exist_ok=True)
-        shutil.copy(ROOT / "scripts/app-secret.sh", scripts)
-        if not (self.tmp / "host").exists():
-            (self.tmp / "host").symlink_to(ROOT / "host")
-        ssm = scripts / "ssm-exec.sh"
-        ssm.write_text('#!/bin/sh\ncase "$4" in *--transfer-key) echo "$PUBLIC" ;; *) echo "$4" >>commands ;; esac\n')
-        ssm.chmod(0o700)
-        (self.tmp / "value").write_text(value + "\n")
-        with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
-            env = dict(os.environ, PUBLIC=self.ok("--transfer-key").strip())
-            commands = self.tmp / "commands"
-            commands.write_text("")
-            subprocess.run([scripts / "app-secret.sh", "fake", "region", "instance", "siteStats", name, "value"],
-                           cwd=self.tmp, env=env, check=True, stdout=subprocess.PIPE)
-            self.assertNotIn(value, commands.read_text())
-            for cmd in commands.read_text().splitlines():
-                self.ok(*cmd.split()[1:])
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_install_approve_and_run_report(self):
@@ -805,6 +820,273 @@ class SiteStatsTest(Base):
         self.assertEqual(self.main("siteStats", "report")[0], 3)
         self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 3)
         self.assertIn("NOT pinned yet", self.ok("siteStats", "update"))
+
+
+class SiteControlTest(SiteAppTest):
+    app = "siteControl"
+    bearer = "ab01" * 16
+    host = "switch.example.test"
+    repo = "example-owner/example-site"
+    argv = ("-I", "tools/chat_control/control.py")
+
+    def configure(self, repo=repo, host=host):
+        settings = {"site_control_repo": repo, "site_control_host": host, "site_stats_repo": "other/stats"}
+        self.config.write_text(json.dumps({"settings": settings}))
+        self.config.chmod(0o644)
+
+    def test_disabled_and_bad_settings(self):
+        with mock.patch.dict(os.environ, {"SITE_CONTROL_REPO": self.repo, "CHAT_WORKER_HOST": self.host}):
+            for pair in (None, ("", ""), ("", self.host), (self.repo, "")):
+                if pair:
+                    self.configure(*pair)
+                self.assertNotIn(self.app, self.install())
+                self.assertNotIn(self.app, self.ok("--list"))
+                self.assertFalse(os.path.exists(ra.app_dir(self.app)))
+                self.assertEqual(self.main(self.app, "check")[0], 3)
+        for host in (None, [], "localhost", "127.0.0.1", "::1", "*.example.test", "https://switch.example.test",
+                     "worker.test:443", "worker.test/path", "a@worker.test", "a.test,b.test", "worker.Test",
+                     "a.test.", "a.test\n", "a.t1", "-a.test", "a" * 64 + ".test", "a." * 126 + "test"):
+            with self.subTest(host=host), self.assertRaises(ra.ManifestError):
+                self.configure(host=host)
+                ra.load_manifest(self.app)
+        for repo in ("owner/..", "owner/site.git", "owner/name/extra", "https://example.test/site", None):
+            with self.subTest(repo=repo), self.assertRaises(ra.ManifestError):
+                self.configure(repo=repo)
+                ra.load_manifest(self.app)
+        self.configure()
+        self.config.chmod(0o666)
+        self.assertEqual(self.main(self.app, "check")[0], 1)
+
+    def test_fixed_contract(self):
+        self.configure()
+        m = ra.load_manifest(self.app)
+        self.assertEqual((m["repo"], m["branch"], m["python"], m["timeout"]), (self.repo, "main", "3.12", 45))
+        self.assertEqual(m["watch"], ["tools/chat_control/"])
+        self.assertFalse(m["requirements"] or m["inputs"] or m["files"] or m["data_dirs"] or m["touch"])
+        self.assertEqual(m["egress"], [self.host])
+        self.assertEqual(m["env"], {"CHAT_WORKER_HOST": {"value": self.host}, "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"}})
+        self.assertEqual(list(m["secrets"]), ["CONTROL_TOKEN"])
+        self.assertTrue(m["secrets"]["CONTROL_TOKEN"]["redact"])
+        for bad in (b"", b"0" * 63, b"1" * 65, b"A" * 64, b"z" * 64, b"ab\ncd", b" " + b"0" * 64):
+            with self.assertRaises(ra.Refused):
+                ra.check_secret_value(m, "CONTROL_TOKEN", bad)
+        self.assertEqual({v: d["kind"] for v, d in m["verbs"].items()},
+                         {"check": "read", "pause": "approve", "enable": "approve"})
+        for verb, spec in m["verbs"].items():
+            self.assertFalse(spec["options"] or spec["inputs"])
+            for arg in ("--apply", "--confirm", "--host=other.test", "--url", "--token=" + self.bearer,
+                        "--enabled=true", "https://other.test/", self.bearer):
+                self.assertEqual(self.main(self.app, verb, arg)[0], 3)
+        for verb in ("write", "set", "apply", "put-file"):
+            self.assertEqual(self.main(self.app, verb, self.bearer)[0], 3)
+        self.assertNotIn(self.bearer, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
+        raw = json.loads((ROOT / "host/apps/siteControl.json").read_text())
+        for override in ({"repo": self.repo}, {"egress": None}, {"egress": ["{site_control_host}", "other.test"]},
+                         {"env": {"CHAT_WORKER_HOST": {"value": self.host}}}):
+            with self.assertRaises(ra.ManifestError):
+                ra.validate_manifest(dict(raw, **override), self.app)
+        self.assertFalse(self.runs or self.proposals())
+
+    def prepare(self):
+        self.configure()
+        self.assertIn("siteControl: user ra-app-sitecontrol", self.install())
+        ra.write_private(ra.deploy_key(self.app), "fake key")
+        for patch in (mock.patch.object(ra, "python_binary", return_value=sys.executable),
+                      mock.patch.object(ra, "proxy_ident", return_value=self.ident)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        # A local stand-in for the pinned client. No external checkout, sockets or live credentials.
+        script = self.remote / self.argv[1]
+        script.parent.mkdir(parents=True)
+        script.write_text("""import os, sys
+from pathlib import Path
+state = Path("../../data/enabled").resolve()
+action, *args = sys.argv[1:]
+print(os.environ["CONTROL_TOKEN"])
+if args == ["--dry-run"]:
+    print("Preview only. Requested action =", action)
+    print("Approval code e2f0bb24c24a85a548fa836b")
+elif args == ["--apply", "--confirm", "e2f0bb24c24a85a548fa836b"]:
+    state.write_text("yes" if action == "enable" else "no")
+    print("Verified action =", action)
+elif action != "status" or args:
+    sys.exit(2)
+print("Owner enabled =", state.read_text() if state.exists() else "no")
+print("Chat available = no")
+""")
+        self.sha = self.commit("v2", "Add control client")
+        self.ok(self.app, "update")
+        prop, = self.proposals()
+        self.assertIn("tools/chat_control/", prop["text"])
+        self.assertIn("Worker: " + self.host, prop["text"])
+        self.assertIn(self.repo + "/tree/" + self.sha, prop["text"])
+        return prop
+
+    def ready(self):
+        prop = self.prepare()
+        self.assertEqual(self.main(self.app, "check")[0], 3)
+        self.assertEqual(self.approve(self.token(prop))[0], 0)
+        self.assertIn("missing secret", self.main(self.app, "check")[2])
+        self.upload("CONTROL_TOKEN", self.bearer)
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_signed_transitions_readback_and_trace(self):
+        self.ready()
+        (self.remote / self.argv[1]).write_text('raise SystemExit("unapproved")')
+        self.commit("v3", "Change client")
+        self.ok(self.app, "update")
+        self.assertIn("CONTROL_TOKEN: set", self.ok(self.app, "status"))
+        self.assertFalse(self.runs)
+        with mock.patch.dict(os.environ, {"CHAT_WORKER_HOST": "other.test", "CONTROL_TOKEN": "caller",
+                                          "CLOUDFLARE_API_TOKEN": "reporting"}):
+            self.assertIn("Owner enabled = no", self.ok(self.app, "check"))
+        self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, "status"])
+        traces = self.tmp / "actions"
+        with (mock.patch("ra_common.trace.TRACE_DIR", str(traces)), mock.patch.object(ra.signal, "signal"),
+              mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef"}),
+              mock.patch.object(ra.activity, "record") as record, redirect_stdout(io.StringIO()) as out,
+              redirect_stderr(io.StringIO())):
+            for verb, enabled in (("enable", "yes"), ("pause", "no")):
+                self.assertEqual(ra.main(["--notify-agent", self.app, verb]), 0)
+                self.assertIn("NOT applied yet", out.getvalue())
+                self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, verb, "--dry-run"])
+                prop = self.proposals()[-1]
+                self.assertIn("Worker: " + self.host, prop["text"])
+                self.assertIn("Repo: " + self.repo, prop["text"])
+                self.assertIn(self.sha[:12], prop["text"])
+                self.assertIn("[redacted]", prop["text"])
+                count = len(self.runs)
+                self.assertEqual(self.approve(self.token(prop, text="changed"))[0], 3)
+                self.assertEqual(len(self.runs), count)
+                token = self.token(prop)
+                with mock.patch.object(ra.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(token).encode()))):
+                    self.assertEqual(ra.main(["--approval"]), 0)
+                self.assertIn("Verified action = " + verb, out.getvalue())
+                self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, verb, "--apply", "--confirm",
+                                                         "e2f0bb24c24a85a548fa836b"])
+                self.assertEqual(self.approve(token)[0], 3)
+                self.assertEqual(len(self.runs), count + 1)
+                self.assertIn("Owner enabled = " + enabled + "\nChat available = no", self.ok(self.app, "check"))
+                self.assertIn(("app", "apply", "done", prop["id"]), [c.args[:4] for c in record.call_args_list])
+            self.assertEqual(ra.main([self.app, "pause", "--apply"]), 3)
+            self.assertEqual(ra.main([self.app, "check"]), 0)
+        for spec in self.runs:
+            self.assertEqual((spec["user"], spec["timeout"]), ("ra-app-sitecontrol", 45))
+            self.assertEqual(spec["env"]["CHAT_WORKER_HOST"], self.host)
+            self.assertEqual(spec["env"]["CONTROL_TOKEN"], self.bearer)
+            self.assertEqual(spec["env"]["HTTPS_PROXY"], "http://127.0.0.1:3128")
+            self.assertNotIn("CLOUDFLARE_API_TOKEN", spec["env"])
+            self.assertIn("--property=PrivateNetwork=yes", ra.sandbox_argv(spec, "/run/test.env"))
+        events = [json.loads(line) for p in traces.glob("*.jsonl") for line in p.read_text().splitlines()]
+        self.assertEqual([e["outcome"] for e in events], ["pending_approval", "ok"] * 2 + ["refused", "ok"])
+        self.assertEqual([e["meta"].get("kind") for e in events], ["approve", "apply"] * 2 + [None, "read"])
+        self.assertTrue(all(e["trace_id"] == "t_0123456789abcdef" for e in events))
+        self.assertNotIn("e2f0bb24", json.dumps(events))
+        self.assertNotIn(self.bearer, json.dumps(events) + out.getvalue() + str(self.bot.calls) +
+                         pathlib.Path(ra.state_root(), "ra-app.log").read_text())
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_egress_only_connect_to_worker_on_443(self):
+        self.ready()
+
+        def resolve(host, port):
+            if (host, port) != (self.host, 443):
+                raise OSError("offline")
+            return [(socket.AF_INET, upstream.getsockname())]
+
+        def during(spec):
+            request = f"CONNECT {self.host}:443 HTTP/1.1\r\n\r\nx".encode()
+            self.assertIn(b"200 Connection established", self.ask_proxy(spec["proxy_socket"], request))
+            with upstream.accept()[0] as conn:
+                conn.settimeout(10)
+                self.assertEqual(conn.recv(1), b"x")
+            for target in ("CONNECT other.test:443", "CONNECT sub.switch.example.test:443",
+                           "CONNECT switch.example.test:80", "GET http://switch.example.test:443/"):
+                reply = self.ask_proxy(spec["proxy_socket"], f"{target} HTTP/1.1\r\n\r\n".encode())
+                self.assertIn(b"403 Forbidden", reply)
+
+        self.during_run = during
+        # Substitute only DNS so the forked proxy still enforces the runner's actual allowlist.
+        proxy = partial(ra.sandbox_net.Proxy, resolver=resolve)
+        with socket.create_server(("127.0.0.1", 0)) as upstream, mock.patch.object(ra.sandbox_net, "Proxy", proxy):
+            upstream.settimeout(10)
+            self.ok(self.app, "check")
+        meta = ra.TRACE["meta"]
+        self.assertEqual((meta["egress_allowed"], meta["egress_hosts"]), (1, [self.host]))
+        self.assertEqual(meta["egress_refused"], 4)
+        self.assertEqual(meta["egress_refused_reasons"], ["https_only", "not_listed"])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_update_and_apply_bind_target_even_when_commit_is_identical(self):
+        first = self.prepare()
+        self.configure(host="other.test")
+        self.assertIn("NOT pinned yet", self.ok(self.app, "update"))
+        second = self.proposals()[-1]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(self.approve(self.token(first))[0], 3)
+        self.assertEqual(self.approve(self.token(second))[0], 0)
+        self.upload("CONTROL_TOKEN", self.bearer)
+        for repo, host in ((self.repo, self.host), ("other/site", self.host)):
+            self.ok(self.app, "enable")
+            old = self.token(self.proposals()[-1])
+            self.configure(repo, host)
+            self.assertIn("Pinned: nothing yet", self.ok(self.app, "status"))
+            self.assertEqual(self.main(self.app, "check")[0], 3)
+            self.ok(self.app, "update")
+            self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 0)
+            self.assertIn("missing secret", self.main(self.app, "check")[2])
+            self.upload("CONTROL_TOKEN", self.bearer)
+            self.assertEqual(self.approve(old)[0], 3)
+        self.assertFalse(any("--apply" in s["argv"] for s in self.runs))
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_rotation_manifest_and_commit_invalidate_preview(self):
+        self.ready()
+        self.ok(self.app, "pause")
+        self.upload("CONTROL_TOKEN", "cd23" * 16)
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 3)
+        self.ok(self.app, "pause")
+        manifest = pathlib.Path(ra.MANIFEST_DIR, self.app + ".json")
+        raw = manifest.read_text()
+        manifest.write_text(raw.replace('"timeout": 45', '"timeout": 60'))
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 3)
+        manifest.write_text(raw)
+        self.ok(self.app, "pause")
+        preview = self.proposals()[-1]
+        self.commit("v3", "New revision")
+        self.ok(self.app, "update")
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 0)
+        self.assertEqual(self.approve(self.token(preview))[0], 3)
+        self.assertFalse(any("--apply" in s["argv"] for s in self.runs))
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_failed_previews_and_unverified_writes(self):
+        self.ready()
+        code = b"Approval code e2f0bb24c24a85a548fa836b\n"
+        for rc, output in ((1, code), (0, code * 2), (0, code.upper()), (0, code.rstrip() + b"0\n"),
+                           (0, b"Approval code deadbeef\n"), (0, b"Unknown status\n")):
+            with mock.patch.object(ra, "execute", return_value=(rc, output)):
+                self.assertNotEqual(self.main(self.app, "enable")[0], 0)
+        self.assertEqual(len(self.proposals()), 1)
+        self.ok(self.app, "enable")
+        prop = self.proposals()[-1]
+        self.assertEqual(self.approve(self.token(prop, signing_kind="email"))[0], 3)
+        self.assertEqual(self.approve(self.token(prop, action="discard"))[0], 0)
+        self.assertEqual(self.approve(self.token(prop))[0], 3)
+        self.assertFalse(any("--apply" in s["argv"] for s in self.runs))
+        for failure in ("Preview mismatch. No change requested.", "Change unverified. Check status before retrying."):
+            self.ok(self.app, "pause")
+            prop = self.proposals()[-1]
+            with (mock.patch.object(ra, "execute", return_value=(1, failure.encode())) as run,
+                  mock.patch.object(ra.activity, "record") as record):
+                rc, result, _ = self.approve(self.token(prop))
+                self.assertEqual(rc, 1)
+                self.assertFalse(result["ok"])
+                self.assertIn(failure, result["text"])
+                self.assertIn(("app", "approve", "failed", prop["id"]), [c.args[:4] for c in record.call_args_list])
+                self.assertEqual(self.approve(self.token(prop))[0], 3)
+                run.assert_called_once()
+            self.assertIn("failed", self.ok("--status", prop["id"]))
 
 
 @unittest.skipUnless(HAVE_GIT, "needs git")
@@ -1312,15 +1594,6 @@ class RunTest(Base):
         p = mock.patch.object(ra, "proxy_ident", lambda: ident)  # not root here: the proxy child stays this user
         p.start()
         self.addCleanup(p.stop)
-
-    def ask_proxy(self, sock, request):
-        s = socket.socket(socket.AF_UNIX)
-        s.settimeout(10)
-        s.connect(sock)
-        s.sendall(request)
-        data = s.recv(65536)
-        s.close()
-        return data
 
     def test_egress_run_goes_through_the_proxy(self):
         """The run gets the proxy env and socket; a host not on the list is refused (403), and the refusal is in

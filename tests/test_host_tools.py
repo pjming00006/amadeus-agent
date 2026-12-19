@@ -114,6 +114,15 @@ class HostToolsTest(unittest.TestCase):
         self.assertIn("sudo ra-routes profiles references PROFILE_ID", skill)
         self.assertIn("sudo ra-routes profiles propose retire PROFILE", skill)
 
+    def test_website_chat_controls(self):
+        for prompt in (self.core, self.lean):
+            self.assertIn("siteControl", prompt)
+        guide = flat(self.sections["ra-app"].read_text())
+        for command in ("siteControl check", "--notify-agent siteControl pause", "--notify-agent siteControl enable"):
+            self.assertIn("sudo ra-app " + command, guide)
+        self.assertIn("waiting for the owner's tap", guide)
+        self.assertIn("successful apply and matching read-back", guide)
+
     def test_lean_requires_both_files_before_creating_a_todo(self):
         self.assertIn("Before `agent-tasks create --todo`, read tasks.md and then todos.md.", flat(self.lean))
 
