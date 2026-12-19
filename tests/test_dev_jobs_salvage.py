@@ -698,18 +698,25 @@ class ContinueCliTest(unittest.TestCase):
     def test_effort_is_signed_and_confirmed_only_when_requested(self):
         earlier = dev_jobs.load_job("old123")
         dev_jobs.save_job(dict(earlier, reasoning_effort="max"))
-        with mock.patch.dict(os.environ, {"RA_REASONING_EFFORT": "low", "RA_CONV_ID": "orig0001"}):
+        chat = {"RA_CHAT_ID": "42", "RA_CONV_ID": "a1b2c3d4", "RA_AGENT": "claude", "RA_ACCOUNT": "main",
+                "RA_REASONING_EFFORT": "low"}
+        with mock.patch.dict(os.environ, chat):
             for args in (("--task", "Fix the export."), ("--continue", "49"), ("--continue", "49", "--review-only")):
                 with self.subTest(args=args):
                     default, out = self.start(*args)
                     self.assertNotIn("reasoning_effort", default)
+                    self.assertNotIn("reasoning_effort", support.SIGNED_COPIES[default["id"]]["job"])
                     self.assertNotIn("Requested effort", out)
                     job, out = self.start(*args, "--effort", "high")
                     self.assertIn(f"Queued job {job['id']}", out)
                     self.assertIn("First profile: claude-main. Requested effort: high.", out)
                     self.assertEqual(job["reasoning_effort"], "high")
                     self.assertEqual(support.SIGNED_COPIES[job["id"]]["job"]["reasoning_effort"], "high")
-                    self.assertTrue(dev_jobs.root_checked(job, None, "42"))
+                    for queued in (default, job):
+                        signed = support.SIGNED_COPIES[queued["id"]]["job"]
+                        self.assertEqual(signed["chat_id"], "42")
+                        self.assertEqual(signed["origin"], {"conv_id": "a1b2c3d4", "agent": "claude", "account": "main"})
+                        self.assertTrue(dev_jobs.root_checked(queued, None, "42"))
 
     def test_invalid_and_unsupported_effort_refused_before_signing(self):
         with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_adc0000000000007"}):
