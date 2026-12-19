@@ -439,7 +439,7 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             ARCHITECTURE "Root tools' shared code"
 host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app)
 host/apps/siteStats.json    optional read-only reporter from agent_settings.site_stats_repo (docs/setup/site-stats.md)
-host/apps/siteControl.json  optional website chat controls with signed writes to one Worker (docs/setup/site-control.md)
+host/apps/siteControl.json  private website conversations, usage and signed chat controls on one Worker (docs/setup/site-control.md)
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
