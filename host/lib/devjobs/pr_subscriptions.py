@@ -1,45 +1,14 @@
 """PR subscriptions: the owner tells a chat conversation to follow a PR; PR events and dev job results come back into
 that conversation, which decides whether to act.
 
-Set, only from the owner's own chat turn: `pr-sub subscribe` or `agent-dev start --subscribe` -> subscribe(). Root
-signs it and keeps its own copy, the one that counts for the binding, the note, the grant and where events go
-(`sudo ra-turn sign sub`, ra_common/signed.py sign_sub: refused in any recorded turn kind, a deploy decision turn
-included, a dev or review job, a Remote Control session or anything outside a chat bridge turn). STATE gets the
-record with status "new"; the bridge (pr_sub_turns.tick) reads root's copy back and sends the FYI card ("📡 PR
-subscription <id>", a Revoke button) to the chat root recorded. Only once the card is out is it "active"; a card that
-can't go out ends it (like a follow-up whose FYI failed). `pr-sub cancel ID` or a tap on Revoke ends it.
+subscribe() records the binding, note, grant and origin from the owner's chat turn. Root keeps the signed
+copy. The bridge pins a job or branch to one same-repo PR with root before delivery. Only the pinned PR
+counts afterwards, even if another PR uses the branch.
 
-Binding (bind(), deterministic, from root's copy): --pr N as given; --job ID the PR that job opens or continues (its
-record's PR, once it has one; a job that ends without one ends the subscription); --branch agent/... the one open
-same-repo PR whose head ref is exactly that branch (GitHub's head filter). The chat bridge pins what it found for a
---job or --branch binding with root (`ra-turn pin sub`): root checks it against the branch it signed for that job or
-binding and keeps it; afterwards only that PR counts. Any repo cloned in ~/workspace whose GitHub webhook reaches the
-host and is on its allowlist (docs/setup/pr-subscriptions.md). Same-repo agent/* PRs only.
-
-Events, one trace id each: pr_sub.received, pr_sub.matched, pr_sub.turn (started, or skipped with a reason code),
-pr_sub.action (the review job a pr.review turn queued, from agent-dev). Metadata only; silent events too. Root writes
-the activity lines (`ra-turn note sub`, from the bridge: matched, a push recorded while a job runs, delivered,
-NO_UPDATE, failed, a notice; `ra-turn sign job`: a review the grant started).
-  - PR changes (observe(), after every pr_sync scan in the bridge: the webhook's pr_rescan and the bridge start):
-    GitHub's PR (head SHA, draft, state) against what the subscription last saw. A new head SHA, ready for review,
-    merged or closed is one event (what one rescan finds together is one event). Each SHA counts once for the
-    subscription's life. A push while a dev job for that PR is queued or running starts no turn: it is recorded
-    (job id, commit count, old -> new head) and listed in the next event's prompt. Merged or closed is the last
-    event; the subscription ends after it.
-  - A dev job for a subscribed PR ends (job_ended(), from job_queue.finish_job in the worker): approved, findings
-    left or failed is one event, with the job's own pushes. A failed job's event takes the place of its
-    investigation turn (job_failures.why_not: reported()) and carries the Retry button. A job that needs the
-    owner's decision: the oldest subscription following the PR gets its decision turn, which resumes that
-    conversation instead of a fresh one (job_failures.run_decision -> take_decision()), with the same card, buttons
-    and choices; any other subscription gets an ordinary event saying the card is elsewhere.
-Delivery (lib/devjobs/pr_sub_turns.py): the FYI card, then one "prsub" turn per waiting event in the subscribing
-conversation (lib/prompts/pr-subscription.md: the stored note, repo, PR, event, head SHA, author, compare link; the
-PR's title and description from GitHub in an untrusted-data block), read-only except for the pr.review grant on a
-new-head or ready event whose head GitHub still shows (`agent-dev start --continue <that PR> --review-only`, once
-per head; ra_common/signed.py review_grant). A reply of exactly NO_UPDATE sends nothing. A conversation that can't
-be resumed (gone, no session, switched to another agent or account, its profile unavailable): gone(), one notice
-("#N changed, session gone, subscription ended"), then it ends (end(): root's copy first). A usage limit or a
-provider error: failed(), one short notice; the subscription stays for the next event.
+observe() checks for PR changes on each pr_sync scan. Pushes during a job wait for the next event.
+job_ended() records the result and assigns any decision to the oldest subscription following the PR.
+pr_sub_turns handles activation, delivery and decision turns in the subscribing conversation. See
+docs/architecture/pr-subscriptions.md for the lifecycle, tracing and activity records.
 
 Accepted risks (owner decisions 2026-12-19): events lost or repeated on a restart, crash or webhook loss; nothing
 beyond the notice for a session that can't be resumed; one event left unhandled when the provider fails or reaches a
@@ -781,28 +750,6 @@ def awaiting_delivery(job_id, decide):
                    for sub in snapshot().values())
     except (OSError, ValueError):
         return False  # a broken subscription store must not stall the normal failure spool
-
-
-def take_decision(job_id):
-    """For job_failures.run_decision: (root's copy of the subscription, the record, its decision event) when a live
-    subscription waits to hold this job's decision turn, the event taken; else None."""
-    with locked() as st:
-        for sub in st["subs"].values():
-            ev = next((e for e in sub.get("events") or [] if e.get("kind") == "job" and e.get("decision_turn")
-                       and e.get("job") == job_id), None)
-            if live(sub) and ev:
-                sub["events"].remove(ev)
-                record = json.loads(json.dumps(sub))
-                break
-        else:
-            return None
-    kept, problem, _ = turn_record.verify_sub(record["id"], trace_id=ev["trace_id"])
-    if problem:
-        trace("turn", "skipped", "unverified", ev["trace_id"], sub=record["id"])
-        end(record["id"], "unverified", ev["trace_id"])
-        return None, record, ev  # keep the decision card, with no provider call
-    note(record, ev, "matched")
-    return kept, record, ev
 
 
 # --- Ending a subscription (the bridge) -------------------------------------------------------------------

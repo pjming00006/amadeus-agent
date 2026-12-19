@@ -26,6 +26,7 @@ import secrets
 import subprocess
 import sys
 import time
+import types
 
 import host_config  # same directory
 import idle_stop
@@ -316,7 +317,7 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
 
 
 def decision_context(kept, sub, ev, pr=None):
-    """What a subscribed job's decision turn reads before the decision prompt (job_failures.subscribed_decision)."""
+    """What a subscribed job's decision turn reads before the decision prompt (subscribed_decision)."""
     facts, data = context(kept, sub, ev, pr)
     return fill(DECISION, {"FACTS": facts, "DATA": data}) + "\n"
 
@@ -337,6 +338,28 @@ def take_event(sid, evid):
             return None
         sub["events"].remove(ev)
         return json.loads(json.dumps(sub)), ev
+
+
+def take_decision(job_id):
+    """For job_failures.run_decision: (root's copy of the subscription, the record, its decision event) when a live
+    subscription waits to hold this job's decision turn, the event taken; else None."""
+    with core.locked() as st:
+        for sub in st["subs"].values():
+            ev = next((e for e in sub.get("events") or [] if e.get("kind") == "job" and e.get("decision_turn")
+                       and e.get("job") == job_id), None)
+            if core.live(sub) and ev:
+                sub["events"].remove(ev)
+                record = json.loads(json.dumps(sub))
+                break
+        else:
+            return None
+    kept, problem, _ = turn_record.verify_sub(record["id"], trace_id=ev["trace_id"])
+    if problem:
+        core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=record["id"])
+        core.end(record["id"], "unverified", ev["trace_id"])
+        return None, record, ev  # keep the decision card, with no provider call
+    core.note(record, ev, "matched")
+    return kept, record, ev
 
 
 def current_pr(sub, kept, ev, job=None):
@@ -524,6 +547,59 @@ def event_words(ev):
     if ev["kind"] == "ended":
         return "its job ended without a PR"
     return ", ".join(EVENT_WORDS[c] for c in ev.get("changes") or [ev["kind"]])
+
+
+def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state, lock, allowed):
+    """Resume a subscribed decision once, without profile fallback. Return None if no subscription takes it.
+    Otherwise return the dispatch result (None for a digest) and the conversation, subscription, prompt,
+    chat and event that job_failures.run_decision uses for the card and transcript."""
+    taken = take_decision(job["id"])
+    if not taken:
+        return None
+    kept, sub, ev = taken
+    ev["last"] = False  # only current_pr can establish a terminal no-PR decision
+    trace.update(origin_trace_id=trace["trace_id"], trace_id=ev["trace_id"])
+    if not kept:
+        return None, (None, sub, "", msg["chat_id"], ev)
+    chat = str(kept["origin"]["chat_id"])
+    available = core.job_failures().can_use_origin(notices, chat, msg.get("user_id"), allowed, cached=False)
+    kept, pr, unavailable = current_pr(sub, kept, ev, job)
+    if not kept:
+        core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
+        core.note(sub, ev, "skipped", "unverified")
+        return None, (None, sub, "", msg["chat_id"], ev)
+    origin = available and resumable(state, lock, chat, kept, agents)
+
+    def session_gone():
+        ended = core.end(sub["id"], "session_gone", ev["trace_id"])
+        ev["notice"] = "Session gone. Subscription ended." if ended else "Session gone. Cancellation pending."
+        ev["last"] = False  # already ending, including when root has to be asked again
+        core.note(sub, ev, "notice", "session_gone")
+        return None, (None, sub, "", chat if available else msg["user_id"], ev)
+
+    if not origin:
+        core.trace("turn", "skipped", "not_resumable", ev["trace_id"], sub=sub["id"])
+        return session_gone()
+    cid, dest, session, options, _ = origin
+    if unavailable:
+        core.trace("turn", "skipped", "github_error", ev["trace_id"], sub=sub["id"])
+        core.note(sub, ev, "failed", "github_error")
+        ev["notice"] = "Assessment skipped (GitHub unavailable). " + delivery_status(kept, ev)
+        return None, (cid, sub, "", chat, ev)
+    core.trace("turn", "ok", "started", ev["trace_id"], sub=sub["id"], event="job", grant=False)
+    text = decision_context(kept, sub, ev, pr) + prompt_text
+    reply = tb.run_agent(dest.agent, session, text, chat, msg.get("user_id"), account=dest.account,
+                         trace=trace, task_kind=core.KIND, conv_id=cid, model=dest.alias, **options)
+    if reason := failure_reason(reply[0], reply[2], trace):
+        core.trace("turn", "error", reason, ev["trace_id"], sub=sub["id"])
+        if reason == "session_gone":
+            return session_gone()
+        core.note(sub, ev, "failed", reason)
+        ev["notice"] = f"Assessment skipped ({reason.replace('_', ' ')}). " + delivery_status(kept, ev)
+        return None, (cid, sub, text, chat, ev)
+    selected = types.SimpleNamespace(agent=dest.agent, candidate=types.SimpleNamespace(id=dest.ref.id),
+                                     destination=types.SimpleNamespace(account=dest.account))
+    return (selected, reply, trace), (cid, sub, text, chat, ev)
 
 
 def run(tb, notices, agents, msg, state, lock):

@@ -136,19 +136,22 @@ def _str(v, limit=200):
     return v[:limit] if isinstance(v, str) and v else None
 
 
-def metrics_from_reply(stdout):
-    """provider_chat's "metrics" object from its JSON line (the last line starting with "{"), or {}.
-    The provider.sh maps its CLI's own result onto these keys (providers/claude claude_chat_json,
-    providers/codex codex_parse)."""
+def _provider_reply(stdout):
+    """Read provider_chat's last line starting with "{". A missing or malformed reply is distinct from {}."""
     for line in reversed((stdout or "").strip().splitlines()):
         if line.startswith("{"):
             try:
                 out = json.loads(line)
             except ValueError:
-                return {}
-            m = out.get("metrics") if isinstance(out, dict) else None
-            return m if isinstance(m, dict) else {}
-    return {}
+                return None
+            return out if isinstance(out, dict) else None
+    return None
+
+
+def metrics_from_reply(stdout):
+    """The metrics object that provider.sh maps from its CLI's result, or {}."""
+    metrics = (_provider_reply(stdout) or {}).get("metrics")
+    return metrics if isinstance(metrics, dict) else {}
 
 
 def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None, session_id=None, account=None, fallback=False,
@@ -186,40 +189,19 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None
     return event
 
 
-def reply_failed(stdout):
-    """True unless provider_chat's JSON line reports success (no line, bad JSON or "error" set)."""
-    lines = [ln for ln in (stdout or "").strip().splitlines() if ln.startswith("{")]
-    try:
-        out = json.loads(lines[-1]) if lines else None
-    except ValueError:
-        return True
-    return not isinstance(out, dict) or bool(out.get("error"))
-
-
-def reply_failure_reason(stdout):
-    """An explicit launch failure reason from provider_chat's JSON line."""
-    lines = [ln for ln in (stdout or "").strip().splitlines() if ln.startswith("{")]
-    try:
-        out = json.loads(lines[-1]) if lines else None
-    except ValueError:
-        return None
-    if isinstance(out, dict):
-        if out.get("session_gone") is True and out.get("error"):
-            return "session_gone"
-        if out.get("model_refused"):
-            return "model_refused"
-        if out.get("unavailable"):
-            return "unavailable"
-
-
 def reply_outcome(stdout, limited):
-    """(outcome, reason) of a provider_chat call that ran to the end. Its model unreachable ("unavailable",
-    lib/chat/chat_reply.py): error, reason unavailable (the fallback's turn is the next event)."""
-    if reason := reply_failure_reason(stdout):
-        return "error", reason
+    """(outcome, reason) for provider_chat. Explicit launch failures take precedence over a usage limit."""
+    out = _provider_reply(stdout)
+    if out is not None:
+        if out.get("session_gone") is True and out.get("error"):
+            return "error", "session_gone"
+        if out.get("model_refused"):
+            return "error", "model_refused"
+        if out.get("unavailable"):
+            return "error", "unavailable"
     if limited:
         return "limited", None
-    return ("error", "provider_error") if reply_failed(stdout) else ("ok", None)
+    return ("error", "provider_error") if out is None or out.get("error") else ("ok", None)
 
 
 def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
