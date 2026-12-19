@@ -46,7 +46,7 @@ Only in the owner's own chat turn; root signs the subscription before the job is
 --note: the owner's words for the event turns (default: the job's title). --grant pr.review: an event turn on new
 commits or ready for review may queue one review-only job on that PR per new head. In such a turn (root records it
 as "prsub") `agent-dev start --repo NAME --continue <that PR> --review-only` is the only job root signs, and only
-with that grant; with no earlier job on that PR here, it takes a fixed review brief.
+with that grant. It always takes a fixed brief. The worker uses the default dev route at launch.
 
 decide answers a finished job that needs an owner's decision. Early choices are continue, accept or stop.
 Final choices are more3, more1 or release. The worker checks the root-signed choice before acting.
@@ -81,10 +81,9 @@ import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
 import route_dispatch  # noqa: E402
 from tracing import tracing, turn_record  # noqa: E402
+from ra_common import signed  # noqa: E402
 
 
-REVIEW_BRIEF = ("Review PR #{pr} as it stands now. A PR subscription's event turn asked for this one review under the "
-                "owner's pr.review grant; no earlier job on this host had a task for it.")
 NO_JOBFAIL = ("error: this turn investigates a failed job, explains a decision or reports a PR subscription event: "
               "it can't start, cancel or decide jobs. Suggest it to the owner instead.")
 
@@ -94,7 +93,38 @@ def refuse_start(reason, message):
     sys.exit(f"error: {message}")
 
 
+def granted_review(a):
+    """Only the bridge's fixed request. Root checks every work field against the event it recorded."""
+    trace_id = tracing.current_trace_id()
+
+    def action(outcome, reason=None, **meta):
+        tracing.write_action("pr_sub", "pr_sub.action", outcome, reason, trace_id, grant="pr.review", **meta)
+
+    if (not a.continue_ref.isascii() or not a.continue_ref.isdecimal() or len(a.continue_ref) > 9
+            or any(value is not None for value in (a.task, a.title, a.scope, a.after, a.keep_hold, a.profile,
+                                                   a.effort, a.note, a.grant))):
+        action("refused", "review_options")
+        refuse_start("review_options", "a subscription can only request a review by PR number with no other options")
+    pr = int(a.continue_ref)
+    request = signed.review_request(pr, os.environ.get("RA_PR_HEAD"), os.environ.get("RA_PR_REPO"))
+    job = dj.new_job(a.repo, **request, agent=os.environ.get("RA_AGENT") or None, account=os.environ.get("RA_ACCOUNT") or None,
+                     chat_id=os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env())
+    try:
+        dj.queue_job(job)
+    except ValueError:
+        action("refused", "root_refused")
+        raise
+    except OSError:
+        action("error", "queue_write_failed")
+        raise ValueError("couldn't save the review job") from None
+    dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
+    action("ok", job_id=job["id"], pr=pr)
+    print(f"Queued job {job['id']} to review PR #{pr}.")
+
+
 def cmd_start(a, review_grant=False):
+    if review_grant:
+        return granted_review(a)
     if (a.note or a.grant) and not a.subscribe:
         refuse_start("subscribe_options", "--note and --grant go with --subscribe")
     if a.subscribe:
@@ -140,9 +170,6 @@ def cmd_start(a, review_grant=False):
             task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
             if keep_hold is None:
                 keep_hold = earlier.get("keep_hold")
-        if not task and review_grant and cont.get("pr"):  # a subscription event's review of a PR no job here ran on
-            task = REVIEW_BRIEF.format(pr=cont["pr"])
-            title = title or f"Review PR #{cont['pr']}"
         if not task:
             refuse_start("missing_task", f"no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
     elif not task:
@@ -164,20 +191,18 @@ def cmd_start(a, review_grant=False):
         try:
             sub = subs.subscribe(a.repo, {"job": job_id}, a.note or title or task.splitlines()[0][:200], a.grant,
                                  job=job)
+            job["expected_repo"] = sub["full_name"]
         except subs.Refused as e:
             refuse_start(e.reason, f"nothing queued: {e}")
     try:
         dj.queue_job(job)  # root signs it before it is saved
-    except ValueError:
-        if review_grant:
-            tracing.write_action("pr_sub", "pr_sub.action", "refused", "root_refused", tracing.current_trace_id())
+    except (ValueError, OSError) as e:
         if sub:
             subs.discard(sub["id"], tracing.current_trace_id())
+        if isinstance(e, OSError):
+            raise ValueError("couldn't save the job") from None
         raise
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
-    if review_grant:  # a PR subscription's event turn used its pr.review grant (root checked it)
-        tracing.write_action("pr_sub", "pr_sub.action", "ok", None, tracing.current_trace_id(), job_id=job_id,
-                             grant="pr.review", pr=cont.get("pr") if cont else None)
     if after:
         from devjobs import pr_sync
         pr_sync.refresh_dependencies(after, job["trace_id"])
@@ -245,7 +270,7 @@ def main():
     review_grant = (a.cmd == "start" and a.review_only and bool(a.continue_ref) and not a.subscribe
                     and turn_record.current() == subs.KIND)
     if a.cmd in ("start", "cancel", "decide") and not review_grant and (
-            turn_record.read_only() or os.environ.get("RA_TASK_KIND") == "jobfail"):
+            turn_record.read_only() or os.environ.get("RA_TASK_KIND") in ("jobfail", subs.KIND)):
         if a.cmd == "cancel":
             dj.trace_cancel_refusal(a.id)
         elif a.cmd == "decide":

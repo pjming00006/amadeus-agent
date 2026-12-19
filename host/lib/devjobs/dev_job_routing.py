@@ -77,7 +77,7 @@ class RouteSteps:
         self.model = self.review_model = self.selection = self.profile_effort = None
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
-        self.route_pending = bool(self.route_id)
+        self.route_pending = bool(self.route_id or job.get("expected_head"))
 
     @host_config.turn_settings()
     def agent_turn(self, session, text, workdir, rules, readonly=False):
@@ -148,7 +148,14 @@ class RouteSteps:
         try:
             try:
                 profiles = named_profiles.load()
-                candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, profiles=profiles, fresh=False)
+                if self.job.get("expected_head"):
+                    # The subscription grant never accepts routing options from the caller.
+                    candidates = route_dispatch.plan("dev", host_config.default_agent(), root=self.route_root,
+                                                     profiles=profiles)
+                    mode = candidates[0].mode
+                else:
+                    candidates = route_dispatch.saved(self.job, "dev", root=self.route_root, profiles=profiles,
+                                                      fresh=False)
             except (Failed, job_routes.RouteError) as e:
                 job_routes.record(None, "refused", "rules_unreadable", trace_id, "dev_job", kind="dev",
                                   candidate=self.route_id, mode=mode, **meta)

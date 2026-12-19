@@ -69,7 +69,7 @@ from chat.chat_reply import parse_reply
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
 import host_config  # same directory
 from tracing import tracing
-from devjobs import dev_job_cards, dev_job_gates
+from devjobs import dev_job_cards, dev_job_gates, dev_job_git
 from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
@@ -499,7 +499,12 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         repo_dir = WORKSPACE / job["repo"]
         if not (repo_dir / ".git").exists():
             raise JobError(f"no git repo at {repo_dir}")
-        gh_repo = github_repo(repo_dir)
+        if job.get("expected_repo"):
+            gh_repo = dev_job_git.subscription_repo(repo_dir)
+            if gh_repo.lower() != job["expected_repo"].lower():
+                self.fail("The clone no longer matches the subscribed repository.", reason="pr_head_changed")
+        else:
+            gh_repo = github_repo(repo_dir)
         if expected_repo is not None and gh_repo != expected_repo:
             self.fail("The repository changed since the review.")
         if not self.persist:
@@ -566,12 +571,16 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
 
     def pr_comment(self, number, body, *, stage):
-        """A continue, salvage or sync note. Never fails the job."""
+        """A continue, salvage or sync note. A stale subscription review stops before commenting."""
         if not (self.gh and number):
             job_action(self.job, "comment", "refused", "no_pr" if not number else "no_github_identity", stage=stage)
             return False
+        options = {}
+        if head := self.job.get("expected_head"):
+            self.verify_pr(stage)
+            options["commit_id"] = head
         try:
-            self.gh.comment(number, body)
+            self.gh.comment(number, body, **options)
         except Exception as e:  # noqa: BLE001
             job_action(self.job, "comment", "error", "github_error", stage=stage, pr=number)
             self.note(f"couldn't comment on the PR: {str(e)[:300]}")
@@ -639,12 +648,13 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         target = {"branch": branch}
         if job.get("pr_number"):
             target["pr"] = job["pr_number"]
-        child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
+        child = new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), job.get("account"),
                         job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
                         max_rounds=job.get("max_rounds"),
                         selection=job.get("selection"), **route_fields(job), after=[holder["id"]], continuation_of=jid,
                         sync=job.get("sync"), merge_review=sync, keep_hold=job.get("keep_hold"),
-                        review_only=job.get("review_only"))
+                        review_only=job.get("review_only"), expected_repo=job.get("expected_repo"),
+                        expected_head=job.get("expected_head"))
 
         def publish():  # review only never pushes: begin_review_only refused a branch ahead of origin
             if not job.get("review_only"):

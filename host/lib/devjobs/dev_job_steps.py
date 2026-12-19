@@ -122,7 +122,7 @@ class JobSteps:
                                  f"Review (on the PR): {review}. The PR's author merges {self.base} into the "
                                  "branch" + ("" if verdict == "approve" else " and fixes the findings")
                                  + ", pushes, then the review runs again.")
-        if verdict == "approve":
+        if verdict == "approve" and not job.get("expected_head"):  # grant jobs announce only after final verification
             self.tell("review 1 approved", emoji="✅")
         return verdict, result
 
