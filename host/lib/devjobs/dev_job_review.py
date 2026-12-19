@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 
 import agent_memory
 import host_config
-from devjobs import review_policy
+from devjobs import dev_job_git, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
 from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
@@ -115,6 +115,8 @@ class ReviewSteps:
         return result
 
     def ask_reviewer(self, ask, rules, label):
+        if self.job.get("expected_head"):
+            self.verify_pr("review")
         self.review_session, reply = self.agent_turn(self.review_session, ask, self.review_dir, rules, readonly=True)
         self.update(review_session=self.review_session)
         self.note(f"{label}:\n{reply}")
@@ -163,6 +165,19 @@ class ReviewSteps:
                 self.followup_findings.append(finding)
         return result
 
+    def matches_subscription(self, stage, pr):
+        """Check the signed grant against GitHub and both worktrees, including after the reviewer returns."""
+        job, head = self.job, pr.get("head") or {}
+        repo, sha = job["expected_repo"].lower(), job["expected_head"]
+        if (pr.get("number") != job["continues"]["pr"] or head.get("sha") != sha or head.get("ref") != self.branch
+                or ((head.get("repo") or {}).get("full_name") or "").lower() != repo
+                or (((pr.get("base") or {}).get("repo") or {}).get("full_name") or "").lower() != repo
+                or self.gh.repo.lower() != repo or job.get("review_commit", sha) != sha):
+            return False
+        checkouts = (self.dev_dir,) if stage == "continue" else (self.dev_dir, self.review_dir)
+        return all(dev_job_git.subscription_repo(path).lower() == repo and self._git(path, "rev-parse", "HEAD") == sha
+                   for path in checkouts)
+
     def verify_pr(self, stage, pr=None):
         """Check the PR's target on reuse and before publication, and also its head before the merge prompt."""
         from devjobs import dev_job_gates as gates
@@ -192,6 +207,9 @@ class ReviewSteps:
             elif (pr.get("base") or {}).get("ref") != self.base:
                 reason = "pr_base_mismatch"
                 message = f"PR #{number} must target {self.base}. Check the target branch before retrying."
+            elif self.job.get("expected_head") and not self.matches_subscription(stage, pr):
+                reason = "pr_head_changed"
+                message = f"PR #{number} or its checkout no longer matches the subscribed commit. Review stopped."
             elif stage == "final" and pr.get("head", {}).get("sha") != self.job["review_commit"]:
                 reason = "pr_head_changed"
                 message = f"PR #{number} has a new head. Run a review of the latest commit."
@@ -204,6 +222,8 @@ class ReviewSteps:
     def publish_followups(self, pr=None):
         """Update the final PR description and return the number of follow-ups from this job."""
         findings = self.followup_findings
+        if self.job.get("expected_head"):
+            return len(findings)  # A granted review can post its findings, never edit the PR description.
         sync = self.job.get("sync")
         if self.gh and self.pr_number and (findings or (self.result and self.job.get("continues") and not sync)):
             if pr is None:

@@ -8,7 +8,7 @@ from staging.stg_turns where event_date is null
 union all
 select 'stg_turns.entry.accepted_values', 'warn', count(*) from (
   select distinct entry from staging.stg_turns where entry not in (
-    'telegram', 'scheduled', 'mail', 'peer_mail', 'jobfail', 'decision', 'dev_job', 'eval'
+    'telegram', 'scheduled', 'mail', 'peer_mail', 'jobfail', 'decision', 'prsub', 'dev_job', 'eval'
   )
 )
 union all

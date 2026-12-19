@@ -160,9 +160,9 @@ TURN_RECORDS = []  # (kind, pid) the code under test asked root to record
 _real_record = turn_record.record
 
 
-def _record(kind, pid, run=None, origin=None):
+def _record(kind, pid, run=None, origin=None, trace_id=None):
     if run is not None:
-        return _real_record(kind, pid, run, origin)
+        return _real_record(kind, pid, run, origin, trace_id)
     TURN_RECORDS.append((kind, pid) if origin is None else (kind, pid, origin))
     return None
 
@@ -185,8 +185,29 @@ turn_record.kill_strays = _kill_strays
 import ra_common.signed  # noqa: E402
 
 SIGN_KEY = bytes(range(32))
+ra_common.signed.SUB_CONFIG = os.path.join(AWAKE, "subscription-config.json")
+with open(ra_common.signed.SUB_CONFIG, "w", encoding="utf-8") as _f:
+    json.dump({"github_webhook_repos": ["o/r"]}, _f)
+
+
+def isolated_sub_root(test, path):
+    """Real ra-turn locks, private records and activity writer. Substitute only identity, paths and signing key."""
+    from unittest import mock
+    rt = load_tool("ra-turn")
+    path = pathlib.Path(path)
+    rt.SECRETS_DIR, rt.SUB_DIR, rt.SUB_LOCK = map(str, (path, path / "subs", path / "subs.lock"))
+    rt.KEPT_DIR = str(path / "kept")
+    rt.load_key = lambda: SIGN_KEY
+    test.enterContext(mock.patch.object(rt.activity, "ACTIVITY_DIR", str(path / "activity")))
+    test.enterContext(mock.patch.object(rt.turn, "sudo_caller", return_value=101))
+    test.enterContext(mock.patch.object(rt.turn, "bridge_main_pid", return_value=101))
+    return rt
+
+
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
+SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
+ROOT_NOTES = []  # the activity lines root writes for PR subscriptions (ra-turn note sub, sign_review)
 ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under test asked root for
 _real_sign, _real_check_job, _real_verify_job = turn_record.sign, turn_record.check_job, turn_record.verify_job
 
@@ -202,13 +223,25 @@ def _sign(what, obj, run=None, trace_id=None):
     import time
     ROOT_CALLS.append((f"sign_{what}", trace_id))
     try:
-        kind = ra_common.turn.kind_of()
+        kind = ra_common.turn.kind_of(quiet=what == "sub")  # as ra-turn cmd_sign
         if what == "task":
             return (ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time(), task=ra_common.turn.task_of()),
                     None, False)
         if what == "decision":
             return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
-        stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time())
+        if what == "sub":
+            out = ra_common.signed.sign_sub(lambda: SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn())
+            SIGNED_SUBS[out["id"]] = dict(out)
+            return out, None, False
+        sub = None
+        if kind == "prsub":  # ra-turn sign_review: the grant checked and the head recorded under one lock
+            rec = ra_common.turn.sub_of() or {}
+            kept = SIGNED_SUBS.get(rec.get("id"))
+            sub = dict(rec, kept=kept if kept and not kept.get("ended") else None)
+        stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time(), sub)
+        if sub:
+            SIGNED_SUBS[rec["id"]]["reviewed"] = SIGNED_SUBS[rec["id"]].get("reviewed", []) + [rec["head"]]
+            ROOT_NOTES.append({"action": "pr_review", "job": obj["id"], "sub": rec["id"], "pr": rec["pr"]})
         keep_signed(obj, stamp["iat"])
         return stamp, None, False
     except ra_common.Refused as e:
@@ -242,6 +275,60 @@ def _verify_job(job, run=None, trace_id=None):
 
 
 turn_record.sign, turn_record.check_job, turn_record.verify_job = _sign, _check_job, _verify_job
+
+
+def _verify_sub(sub_id, run=None, trace_id=None, *, ended=False):
+    ROOT_CALLS.append(("verify_sub", trace_id))
+    try:
+        kept = SIGNED_SUBS.get(sub_id)
+        if not kept:
+            raise ra_common.Refused("root has no copy of this subscription")
+        if ended:
+            if not kept.get("ended"):
+                raise ra_common.Refused("the subscription has no confirmed ending")
+            return {"id": sub_id, "chat_id": kept["origin"]["chat_id"], "ended": kept["ended"]}, None, False
+        return dict(ra_common.signed.check_sub(SIGN_KEY, kept)), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+
+
+def _end_sub(sub_id, reason, run=None, trace_id=None):
+    import time
+    ROOT_CALLS.append(("end_sub", trace_id))
+    if sub_id not in SIGNED_SUBS:
+        return None, "root has no copy of this subscription", True
+    already = "ended" in SIGNED_SUBS[sub_id]
+    ended = SIGNED_SUBS[sub_id].setdefault("ended", {"at": int(time.time()), "reason": reason})
+    return {"ok": True, "already": already, "ended": ended}, None, False
+
+
+def _pin_sub(sub_id, pr, branch, run=None, trace_id=None, observation=None):
+    ROOT_CALLS.append(("pin_sub", trace_id))
+    try:
+        kept = SIGNED_SUBS.get(sub_id)
+        if not kept:
+            raise ra_common.Refused("root has no copy of this subscription")
+        ra_common.signed.check_sub(SIGN_KEY, kept)
+        job = (SIGNED_COPIES.get((kept.get("bind") or {}).get("job")) or {}).get("job")
+        kept["pin"] = ra_common.signed.pin_sub(kept, pr, branch, job)
+        if observation:
+            ra_common.signed.observe_sub(kept, observation, trace_id)
+        return dict(kept), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+
+
+def _note_sub(sub_id, event, step, run=None, trace_id=None, **meta):
+    ROOT_CALLS.append(("note_sub", trace_id))
+    if sub_id not in SIGNED_SUBS:
+        return None, "root has no copy of this subscription", True
+    ROOT_NOTES.append({"action": "pr_event", "sub": sub_id, "event": event, "step": step, "trace_id": trace_id,
+                       **{k: v for k, v in meta.items() if v is not None}})
+    return {"ok": True}, None, False
+
+
+turn_record.verify_sub, turn_record.end_sub = _verify_sub, _end_sub
+turn_record.pin_sub, turn_record.note_sub = _pin_sub, _note_sub
 
 
 def _migrate_job(checkpoint, trace_id=None):
@@ -287,11 +374,12 @@ turn_record.attest_decision = _attest_decision
 turn_record.check_decision = _check_decision
 
 
-def agent_actions(action):
+def agent_actions(action=None):
     """The action events named `action` the code under test wrote as the agent (TRACES/turns), oldest first."""
     out = []
     for f in sorted(pathlib.Path(TRACES, "turns").glob("*.jsonl")):
-        out += [ev for ev in map(json.loads, f.read_text().splitlines()) if ev.get("action") == action]
+        out += [ev for ev in map(json.loads, f.read_text().splitlines()) if ev.get("action")
+                and (action is None or ev["action"] == action)]
     return out
 
 
@@ -419,6 +507,8 @@ def _isolate_job_failures():
 
     job_failures.SPOOL = JOB_FAILURES / "spool"
     job_failures.DONE = JOB_FAILURES / "job-failures.json"
+    from devjobs import pr_subscriptions
+    pr_subscriptions.STATE = JOB_FAILURES / "pr-subscriptions.json"
 
 
 _isolate_job_failures()
@@ -579,7 +669,9 @@ LAMBDA_ACTIVITY = []  # events the wake-bot Lambda's activity.record() stored (n
 def add_wake_bot_src():
     """Put the wake-bot Lambda's src/ first on sys.path; its activity log goes to LAMBDA_ACTIVITY."""
     from ra_common import destinations
+    from ra_common import grants
     sys.modules.setdefault("destinations", destinations)  # Terraform includes this source in the zip
+    sys.modules.setdefault("grants", grants)  # likewise (ra_common/grants.py, zipped as grants.py)
     os.environ.setdefault("ACCOUNTS", ",".join(TEST_ACCOUNTS))  # Terraform passes agent_settings.accounts
     if str(WAKE_BOT_SRC) not in sys.path[:1]:
         sys.path.insert(0, str(WAKE_BOT_SRC))

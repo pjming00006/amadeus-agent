@@ -58,7 +58,9 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                                     {"session_id": "...", "text": "...", "error": null|"..."}
                                     plus "limited": true, "resets": "<text>" when the
                                     provider's usage limit is hit, or "unavailable": "<plain reason>"
-                                    when it couldn't reach its model (then the fallback answers)
+                                    when it couldn't reach its model (then the fallback answers).
+                                    A failed subscription resume sets "session_gone": true only
+                                    when the native session is missing.
   Environment it gets:
     RA_INSTRUCTIONS   extra instructions for the agent (lib/prompts/agent-tasks.md, filled in, plus
                       lib/prompts/agent-memory.md unless provider.sh defines provider_native_memory);
@@ -68,10 +70,11 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
     RA_PLATFORM       the chat platform of RA_CHAT_ID ("telegram"; unset with no chat): agent-tasks sends it with
                       the chat id, tg-send picks its notice adapter by it (docs/architecture/chat-channels.md)
-    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail"; root
-                      records all but "decision": lib/tracing/turn_record.py
+    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail", "prsub";
+                      root records the kind before the prompt goes out (lib/tracing/turn_record.py)
+    RA_READONLY       1 for PR subscriptions, including decisions. These require provider_chat_no_tools.
     RA_TASK_ID        a scheduled run's task id (task, followup, checkin): root records it with the turn, and signs
-                      it with agent-tasks requests (the wake bot checks that task's grants; never this variable)
+                      it with agent-tasks requests (the wake bot checks that task's grants, never this variable)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_GPU_READY      1 when the bridge saw the GPU box healthy, or woke it (lib/chat/gpu_wake.py): don't wake it again
     RA_TRACE_ID       the request's trace id (lib/tracing/tracing.py): inherited by the agent's commands, kept by
@@ -106,7 +109,7 @@ from chat import chat_handoff
 from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
 import host_config  # same directory
 import job_routes
-from devjobs import job_failures
+from devjobs import job_failures, pr_sub_turns
 from chat import mail_turns
 from chat import chat_files, chat_quotes, reply_prefix
 from ra_common import Failed, destinations
@@ -235,7 +238,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
-    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None))
+    sandbox = accounts.codex_sandbox(agent, sandbox or (destination.sandbox if destination else None),
+                                     readonly=task_kind in turn_record.SUB_KINDS)
     trace["sandbox"] = sandbox
     started = time.monotonic()
     trace.pop("execution", None)
@@ -290,8 +294,13 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_REPLY_TEXTS="1" if reply_texts else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
+    subscription = task_kind in turn_record.SUB_KINDS
+    if subscription:
+        extra["RA_READONLY"] = "1"
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
-    down = gpu_wake.before_turn(RA_ROOT, agent, turn_channel(), chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    # A subscription may stay silent or deliver one fallback notice. Still check GPU readiness.
+    notices = None if subscription else turn_channel()
+    down = gpu_wake.before_turn(RA_ROOT, agent, notices, chat_id, trace_id, extra)
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
@@ -363,6 +372,8 @@ def handle(channel, allowed, state, msg, turn=None):
         return chat_decisions.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("jobfail"):
         return job_failures.run(sys.modules[__name__], channel, agents, msg, state, turn.lock, allowed=allowed)
+    if msg.get(pr_sub_turns.KIND):
+        return pr_sub_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("mail"):
         return mail_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     inbound = None
@@ -435,8 +446,10 @@ def handle(channel, allowed, state, msg, turn=None):
 
 
 def turn_kind(body):
-    """"task" (never aborted by /new; task idle clock): scheduled, mail, jobfail and decision turns; else "chat"."""
-    return "task" if any(body.get(k) for k in ("task", "mail", "jobfail", chat_decisions.KIND)) else "chat"
+    """"task" (never aborted by /new; task idle clock): scheduled, mail, jobfail, decision and PR subscription
+    turns; else "chat"."""
+    return "task" if any(body.get(k) for k in ("task", "mail", "jobfail", chat_decisions.KIND,
+                                               pr_sub_turns.KIND)) else "chat"
 
 
 def current_selection(state, key, *, preserve_route=False):

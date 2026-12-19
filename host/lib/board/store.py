@@ -55,12 +55,13 @@ PER_TURN, OWNER_TTL, AGENT_TTL = "board_items_per_turn", "board_owner_ttl_days",
 WRITES = ("add", "update", "close")
 ANY_WRITE = (None, "mail")  # turn kinds that may add, update and close (None: an owner chat turn)
 CLOSE_ONLY = ("task", "followup")  # scheduled runs
-NO_WRITE = ("jobfail", "checkin", "peer_mail", "unknown", "outside")
+NO_WRITE = ("jobfail", "checkin", "prsub", "peer_mail", "unknown", "outside")
 WHY = {
     "task": "a scheduled run may only close items",
     "followup": "a scheduled run may only close items",
     "jobfail": "this turn investigates a failed dev job and is read-only",
     "checkin": "this check-in turn is read-only",
+    "prsub": "this turn reports an event on a subscribed PR and is read-only",
     "peer_mail": "a turn started by someone else's email can't change the board",
     "unknown": "this turn's kind couldn't be checked",
     "outside": ("this isn't an owner chat turn (a dev or review job or another session); only owner chat turns, the "

@@ -4,7 +4,9 @@ handle_reply_callback for the pair on every agent answer): the cards the host re
 their real button labels; the same data under another label or message doesn't (an agent's look-alike).
 """
 
+import json
 import os
+import re
 import unittest
 from unittest import mock
 
@@ -16,10 +18,15 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 
-from chat import chat_idle  # noqa: E402
+from chat import chat_idle, chat_reply, turn_core  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 from devjobs import job_failures  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
+from devjobs import pr_sub_turns  # noqa: E402
+from devjobs import pr_subscriptions as subs  # noqa: E402
+from test_pr_subscriptions import Base as SubscriptionBase, HEAD_B  # noqa: E402
+from test_job_failures import failed_job  # noqa: E402
+from tracing import turn_record  # noqa: E402
 
 h = None
 
@@ -156,11 +163,169 @@ class RealCardsTest(unittest.TestCase):
         other = msg(sent["text"].replace("ab12cd", "ffffff"), [sent["buttons"]])
         self.assertFalse(button_ok(other, "chat:retry:ab12cd", "retry", "ab12cd"))
 
+    def test_a_pr_subscriptions_failed_job_reply_keeps_retry(self):
+        """pr_sub_turns' reply to a subscribed PR's failed job: as Telegram shows it (its bold label, plain)."""
+        label = pr_sub_turns.label({"kind": "job", "result": "failed", "job": "ab12cd"}, 7)
+        rows = [rendered(job_failures.retry_buttons("ab12cd"))]
+        self.ok(f"{label}\n\nIt failed in a deploy; Retry should do.", rows)
+        self.assertFalse(button_ok(msg("📡 #7 · dev job ab12cd failed\n\nx", rows), "chat:retry:ab12cd", "retry",
+                                   "ab12cd"))
+
+    def test_pr_subscription_revoke(self):
+        kept = {"id": "0123abcd", "repo": "r", "bind": {"pr": 7}, "note": "Tell me.", "grants": ["pr.review"]}
+        text = pr_sub_turns.card_text({"pr": {"number": 7}}, kept)
+        from chat.owner_notice import CommandButton
+        rows = [rendered([CommandButton("Revoke", "revoke_pr_sub", "0123abcd")])]
+        self.assertEqual(rows, [[("Revoke", "chat:subrevoke:0123abcd")]])
+        self.ok(text, rows)
+        self.assertFalse(button_ok(msg(text.replace("0123abcd", "ffffffff"), rows), "chat:subrevoke:0123abcd",
+                                   "subrevoke", "0123abcd"))
+        self.assertFalse(button_ok(msg(text, [[("Got it", "chat:subrevoke:0123abcd")]]), "chat:subrevoke:0123abcd",
+                                   "subrevoke", "0123abcd"))
+
     def test_pr_conflicts_card(self):
         for pr, waiting in (({"number": 7, "title": "One", "files": ["a"]}, 0),
                             ({"number": 7, "title": "One", "files": ["a"], "cause": "#6 x", "overlaps": [8, 9]}, 2)):
             text, rows = pr_sync.card_message("o/r", "main", "f" * 40, pr, "abcd1234", waiting)
             self.ok(text, rows)
+
+
+class SubscriptionButtonsTest(SubscriptionBase):
+    def test_single_failed_job_fallback_keeps_retry_through_callback_dispatch(self):
+        import handler
+        import telegram_bot
+
+        sid = self.active()
+        for jid, reply, reason in (("abc123", {"limited": True}, "usage limit"),
+                                   ("abc124", {"unavailable": "offline"}, "provider error"),
+                                   ("abc125", None, "session gone")):
+            job = failed_job(jid, pr_number=7)
+            subs.job_ended(job)
+            if not reply:
+                self.chat_with()
+            result = chat_reply.parse_reply("claude", 1, json.dumps(dict(reply or {}, error="failed")), "")
+            with mock.patch.object(turn_core, "run_agent", return_value=result):
+                self.deliver()
+            (sent,) = self.tg.sent
+            self.tg.sent.clear()
+            self.assertTrue(sent["text"].startswith(f"🛠 Job {jid} failed · 📡 #7"))
+            self.assertIn(reason, sent["text"])
+            self.assertEqual(sent["buttons"], [("Retry", f"chat:retry:{jid}")])
+            self.assertEqual(self.record(sid)["status"], "active" if reply else "ended")
+            tap = {"message": msg(sent["text"], [sent["buttons"]]), "id": "tap",
+                   "data": sent["buttons"][0][1], "from": {"id": 42}}
+            with (mock.patch.object(handler, "CHAT_QUEUE_URL", "q"),
+                  mock.patch.object(handler, "ALLOWED_USER_IDS", {"42"}),
+                  mock.patch.object(handler, "queue_for_bridge", return_value=None) as queue,
+                  mock.patch.object(telegram_bot, "telegram_api")):
+                telegram_bot.handle_callback_query(tap, {})
+            queue.assert_called_once()
+            body = queue.call_args.args[0]
+            self.assertEqual((body["command"], body["token"]), ("retry_job", jid))
+
+    def test_failed_job_no_update_keeps_silent(self):
+        self.active()
+        subs.job_ended(failed_job(pr_number=7))
+        self.deliver()
+        self.assertEqual(self.tg.sent, [])
+
+    def queue_revoke(self, sid):
+        import handler
+        import telegram_bot
+
+        (sent,) = self.tg.sent
+        card = self.record(sid)["card"]
+        message = dict(msg(sent["text"], [sent["buttons"]]), message_id=card["message_id"])
+        tap = {"message": message, "id": "tap", "data": sent["buttons"][0][1], "from": {"id": 42}}
+        support.LAMBDA_ACTIVITY.clear()
+        self.bridge.sqs = queue = mock.Mock()
+        with (mock.patch.object(handler, "sqs", queue), mock.patch.object(handler, "CHAT_QUEUE_URL", "q"),
+              mock.patch.object(handler, "ALLOWED_USER_IDS", {"42"}), mock.patch.dict(os.environ, ALLOWED_USER_IDS="42"),
+              mock.patch.object(handler, "ec2") as ec2, mock.patch.object(telegram_bot, "telegram_api") as api):
+            ec2.describe_instances.return_value = {"Reservations": [{"Instances": [{"State": {"Name": "stopped"}}]}]}
+            result = telegram_bot.handle_callback_query(tap, {})
+            self.assertEqual(result["body"], "ok", "toast only, no edit to strip the button")
+            toast = api.call_args.kwargs["text"]
+            self.assertFalse(ec2.mock_calls)
+        queue.send_message.assert_called_once()
+        raw = queue.send_message.call_args.kwargs["MessageBody"]
+        body = json.loads(raw)
+        (event,) = support.LAMBDA_ACTIVITY
+        trace = body["trace_id"]
+        self.assertEqual((body["chat_id"], body["message_id"], body["token"]), (42, card["message_id"], sid))
+        self.assertEqual((event["action"], event["outcome"], event["request_id"], event["details"]["trace_id"]),
+                         ("revoke_pr_sub", "started", sid, trace))
+        return toast, raw, event
+
+    def test_expired_revoke_leaves_card_and_grant_active_for_another_tap(self):
+        sid = self.subscribe(grant=["pr.review"])["id"]
+        pr_sub_turns.tick(self.bridge, self.now)
+        toast, _, _ = self.queue_revoke(sid)
+        chat = (support.WAKE_BOT_SRC.parent / "chat.tf").read_text()
+        retention = int(re.search(r"message_retention_seconds\s*=\s*(\d+)", chat)[1])
+        for text in (toast, self.record(sid)["card"]["text"]):
+            self.assertIn(f"up to {retention / 3600:g} hours without waking the host", text)
+            self.assertIn("Only a closed card confirms cancellation", text)
+            self.assertIn("tap Revoke again", text)
+        # SQS dropped the request before the host started. No tap reached the bridge.
+        self.bridge.sqs.receive_message.return_value = {}
+        self.bridge.poll(0)
+        pr_sub_turns.tick(self.bridge, self.now + retention + 1)
+        self.assertTrue(self.record(sid)["card"]["open"])
+        self.assertEqual(self.record(sid)["status"], "active")
+        self.assertNotIn("ended", support.SIGNED_SUBS[sid])
+        self.assertEqual(support.SIGNED_SUBS[sid]["grants"], ["pr.review"])
+        self.assertEqual(self.queue_revoke(sid)[0], toast)
+
+    def test_revoke_stays_queued_and_pauses_delivery_until_root_confirms(self):
+        sid = self.subscribe(note="Private owner text", grant=["pr.review"])["id"]
+        pr_sub_turns.tick(self.bridge, self.now)
+        self.push(HEAD_B)
+        self.assertTrue(self.record(sid)["events"])
+        _, raw, event = self.queue_revoke(sid)
+        queue = self.bridge.sqs
+        body = json.loads(raw)
+        trace = body["trace_id"]
+        delivery = {"MessageId": "m1", "ReceiptHandle": "r1", "Body": raw}
+        queue.receive_message.return_value = {"Messages": [delivery]}
+        with mock.patch.object(turn_record, "end_sub", return_value=(None, "unavailable", False)):
+            self.bridge.poll(0)
+            pr_sub_turns.tick(self.bridge, self.now)
+            queue.delete_message.assert_not_called()
+            self.assertFalse(self.bridge.pending)
+            self.assertTrue(self.record(sid)["card"]["open"])
+            self.assertTrue(self.record(sid)["events"])
+        rt = self.root_end(sid)
+        self.bridge.poll(0)
+        self.assertEqual(rt.read_sub(sid)["ended"]["reason"], "revoked")
+        queue.delete_message.assert_called_once_with(QueueUrl="q", ReceiptHandle="r1")
+        self.assertEqual(self.record(sid)["status"], "ended")
+        self.assertFalse(self.record(sid)["events"])
+        pr_sub_turns.tick(self.bridge, self.now)
+        self.assertFalse(self.record(sid)["card"]["open"])
+        self.assertFalse(self.bridge.pending)
+        self.bridge.poll(0)  # duplicate delivery gets root's already-ended reply
+        (record,) = rt.activity.read_local(rt.activity.parse_since("1d"))
+        self.assertEqual((record["action"], record["request_id"], record["details"]),
+                         ("unsubscribe", sid, {"reason": "revoked", "trace_id": trace}))
+        actions = [a for a in support.agent_actions("bridge.revoke_pr_sub") if a["trace_id"] == trace]
+        self.assertEqual([a["outcome"] for a in actions], ["error", "ok", "ok"])
+        self.assertNotIn("Private owner text", json.dumps([body, event, record, actions]))
+
+    def test_cancel_and_discard_require_an_explicit_confirmation(self):
+        sid = self.subscribe()["id"]
+        for reply in ({"ended": {"reason": "cancelled", "at": self.now}}, {"ok": True, "already": True}):
+            with mock.patch.object(turn_record, "end_sub", return_value=(reply, None, False)):
+                with self.assertRaises(subs.Refused):
+                    subs.cancel(sid)
+                with self.assertRaisesRegex(ValueError, f"pr-sub cancel {sid}"):
+                    subs.discard(sid)
+        pr_sub_turns.tick(self.bridge, self.now)
+        self.assertFalse(self.tg.sent)
+        self.assertNotIn("ended", support.SIGNED_SUBS[sid])
+        subs.cancel(sid)
+        self.assertEqual(self.record(sid)["status"], "ended")
+        self.assertIn("ended", support.SIGNED_SUBS[sid])
 
 
 if __name__ == "__main__":

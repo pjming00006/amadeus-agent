@@ -24,6 +24,7 @@ DESTINATIONS = {
     "job": ("dev", "Run /devchat here in {group}."),
     "jobfail": ("job {id}", "Run /devchat here in {group} for future job messages."),
     "decision": ("conversation {id}", "Continue in {group} and make the next request there."),
+    "prsub": ("PR subscription {id}", "Ask for the subscription again in {group}."),
     "task": ("task {id}", "Ask the agent to move the task to {group}."),
     "followup": ("follow-up {id}", "Ask the agent to move the follow-up to {group}."),
     "checkin": ("check-in {id}", "Continue this check-in here."),

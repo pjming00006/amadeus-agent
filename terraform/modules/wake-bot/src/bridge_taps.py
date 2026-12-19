@@ -4,8 +4,8 @@ Five button prefixes, each taken as a neutral cards.Tap (telegram_cards.parse ma
 routes it here):
   chat:...         handle_chat_callback: New Conversation / Switch model ▸ (and its profile menu) on
                    every agent answer, reply-switch Stay in Previous, a /chats number,
-                   a failed dev job's Retry; chat:capabilities (handle_capabilities_callback) and the PR conflicts
-                   card's Sync #N / Ignore (handle_sync_callback)
+                   a failed dev job's Retry, a PR subscription's Revoke, chat:capabilities
+                   (handle_capabilities_callback) and the PR conflicts card's Sync #N / Ignore (handle_sync_callback)
   joblease:...     handle_job_release_callback: Release on a job's lease or dependencies card
   jobdecision:...  handle_job_decision_callback: Continue / Accept / Stop / +N Rounds / Release on a finished job
   gcard:...        handle_group_card_callback: a tap on the group's pinned card or its menus
@@ -78,6 +78,7 @@ CHAT_CARD_TITLES = {
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
 CHAT_DATA = re.compile(r"chat:(?:(stay|go):([0-9a-f]{1,16})|(retry):([a-z0-9]{6}))")
+REVOKE_DATA = re.compile(r"chat:subrevoke:([0-9a-f]{8})")
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
 JOB_RELEASE_DATA = re.compile(r"joblease:(lease|after):([a-z0-9]{6})")
 JOB_DECISION_DATA = re.compile(r"jobdecision:([a-z0-9]{6}):([a-z0-9]+)")
@@ -134,6 +135,8 @@ def chat_button_ok(tap, verb, arg):
     first = text.split("\n", 1)[0]
     if verb == "retry":
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
+    elif verb == "subrevoke":
+        title_ok = first == f"📡 PR subscription {arg}"  # host pr_sub_turns.card_text: the FYI card
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
     if verb == "sync":
@@ -141,7 +144,7 @@ def chat_button_ok(tap, verb, arg):
     elif verb == "go":
         want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
     else:
-        want = {"stay": BUTTON["stay"],
+        want = {"stay": BUTTON["stay"], "subrevoke": BUTTON["revoke"],
                 "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
@@ -242,6 +245,7 @@ def handle_chat_callback(tap):
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
+    chat:subrevoke:<id>    (a PR subscription's FYI card) queue {"command": "revoke_pr_sub"}: the bridge ends it
     chat:capabilities      handle_capabilities_callback
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
     The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
@@ -260,6 +264,8 @@ def handle_chat_callback(tap):
         return handle_capabilities_callback(tap)
     if data.startswith(("chat:sync:", "chat:syncignore:")):
         return handle_sync_callback(tap)
+    if revoke := REVOKE_DATA.fullmatch(data):
+        return handle_revoke_callback(tap, revoke[1])
     user_id = tap.actor
     m = CHAT_DATA.fullmatch(data)
     if user_id not in h.ALLOWED_USER_IDS or not m or not tap.place:
@@ -295,6 +301,34 @@ def handle_chat_callback(tap):
                   "retry": "🛠 Retrying the job…"}[verb]
     cards.toast(tap, result)
     return cards.append_result(tap, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
+
+
+def handle_revoke_callback(tap, sid):
+    """Queue the owner's Revoke without waking the host. The bridge closes the card once root confirms."""
+    trace_id = activity.new_trace_id()
+    owner = tap.actor in h.ALLOWED_USER_IDS and email_approval.is_owner(tap.actor)
+
+    def record(outcome, reason=None):
+        activity.record("chat", "revoke_pr_sub", outcome, sid, h.who(tap.actor) if owner else "system",
+                        details={"trace_id": trace_id, "reason": reason})
+
+    if not owner or not tap.place or not tap.message:
+        record("refused", "not_allowed")
+        return cards.ack(tap, "Not allowed.")
+    if not chat_button_ok(tap, "subrevoke", sid):
+        record("refused", "wrong_card")
+        return cards.ack(tap, NOT_OWN_CARD)
+    if not h.CHAT_QUEUE_URL:
+        record("failed", "not_setup")
+        return cards.ack(tap, "Telegram chat isn't set up.")
+    try:
+        h.send_to_bridge(cards.bridge_body(tap, command="revoke_pr_sub", token=sid, trace_id=trace_id))
+    except Exception as e:  # noqa: BLE001
+        record("failed", type(e).__name__)
+        return cards.ack(tap, "❌ Revoke not queued. Try again in a minute.")
+    record("started")
+    return cards.ack(tap, "⏳ Revoke queued for up to 24 hours without waking the host. "
+                     "Only a closed card confirms cancellation. If it stays open, tap Revoke again.")
 
 
 def handle_capabilities_callback(tap):

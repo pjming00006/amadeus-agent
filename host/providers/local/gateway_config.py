@@ -13,6 +13,7 @@
     stream_max_retries = 1                         #   retrying for minutes
 
   python3 -I gateway_config.py CONFIG_TOML BASE_URL
+  python3 -I gateway_config.py --inline BASE_URL  (one -c value for runs that ignore config.toml)
 
 provider_chat picks it per run (-c model_provider="ra-gateway", -m <alias>), so the alias can change between
 turns without touching the file. Only our table is rewritten; every other line stays,
@@ -53,11 +54,13 @@ def provider(base_url):
             "request_max_retries": 1, "stream_max_retries": 1}
 
 
+def val(v):
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{json.dumps(k)} = {val(x)}" for k, x in v.items()) + " }"
+    return str(v) if isinstance(v, int) else json.dumps(v)  # a JSON string is a valid TOML string
+
+
 def table(base_url):
-    def val(v):
-        if isinstance(v, dict):
-            return "{ " + ", ".join(f"{json.dumps(k)} = {val(x)}" for k, x in v.items()) + " }"
-        return str(v) if isinstance(v, int) else json.dumps(v)  # a JSON string is a valid TOML string
     return "\n".join([MARK, f"[model_providers.{PROVIDER_ID}]"]
                      + [f"{k} = {val(v)}" for k, v in provider(base_url).items()])
 
@@ -176,7 +179,10 @@ def main(argv):
         print("usage: gateway_config.py CONFIG_TOML BASE_URL", file=sys.stderr)
         return 2
     try:
-        write(argv[0], argv[1])
+        if argv[0] == "--inline":
+            print(f"model_providers.{PROVIDER_ID}={val(provider(argv[1]))}")
+        else:
+            write(argv[0], argv[1])
     except (ConfigError, OSError) as e:
         print(f"local: {e}", file=sys.stderr)
         return 1

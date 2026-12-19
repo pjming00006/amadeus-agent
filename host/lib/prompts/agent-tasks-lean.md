@@ -40,8 +40,8 @@ one of these, read its file first:
 - `tg-send FILE` sends a file to the owner's chat. Read files.md
 - `ra-sandbox`: third-party code: sandbox.md; `activity`: what the owner approved or tapped: activity.md;
   `recall`: what was said in earlier turns: recall.md; `deploy-logs`: a failed deploy: deploy-logs.md;
-  `loops`: the "[Open loops …]" board of what waits across chats: loops.md
-Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity`, `recall` and `loops` as one plain command (no
+  `loops`: the "[Open loops …]" board of what waits across chats: loops.md; `pr-sub`: follow a PR here: pr-subscriptions.md
+Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity`, `recall`, `loops` and `pr-sub` as one plain command (no
 pipes, `&&` or `$(...)`); `sudo` allows nothing else.
 Always, even without reading the full rules:
 - Third-party code: fetch, build or run GitHub repos only through

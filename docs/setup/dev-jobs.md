@@ -178,9 +178,10 @@ webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` f
 enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`<wake URL>/github`), content type
 `application/json`, the secret, and the events (**Pushes**, **Pull requests**, and **Workflow runs** for
 [CI results](ci-results.md)). The repo must be on the
-allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default: `github_repo` only; then
-`make apply`). Without a webhook, the bridge still scans for conflicts and requests pre-merge checks
-at startup. The worker checks individual PRs for `--after` waits separately.
+allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default `github_repo` only).
+Run `make deploy` from the laptop to update the webhook and the host allowlist for
+[PR subscriptions](pr-subscriptions.md). Without a webhook, the bridge still scans for conflicts and requests
+pre-merge checks at startup. The worker checks individual PRs for `--after` waits separately.
 
 | Command | Does |
 |---|---|

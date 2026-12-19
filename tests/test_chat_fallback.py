@@ -410,7 +410,7 @@ SANDBOX_RULE = 'prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 # that codex's user + PID namespaces hide, and the first two run `sudo ra-turn sign`: outside the sandbox too, as
 # one plain command.
 HOST_RULES = [f'prefix_rule(pattern=["{name}"], decision="allow")'
-              for name in ("agent-tasks", "agent-dev", "activity", "recall", "loops")]
+              for name in ("agent-tasks", "agent-dev", "activity", "recall", "loops", "pr-sub")]
 EVAL_TRIGGER = ["/usr/bin/python3", "-I", "/opt/remote-agent/llm-eval/run.py", "start-detached"]
 EVAL_RULE = f'prefix_rule(pattern={json.dumps(EVAL_TRIGGER)}, decision="allow")'
 

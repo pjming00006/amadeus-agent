@@ -161,6 +161,7 @@ Features:
 - 📨 mail routing, correspondent cards and mail-started turns (`📨 Email from you` for the owner's own
   email, `📨 Correspondent email` for one processed by the owner)
 - 📥 a message archived by the mail timer
+- 📡 PR subscriptions (the FYI card with Revoke, an event turn's reply: `📡 #7 · new commits`)
 - 🔔 a turn started by the owner's decision on a request the agent asked to hear about (`--notify-agent`)
 - 📁 Google Drive share request
 - 📅 Google Calendar change request (`ra-calendar`: add, move or delete an event)

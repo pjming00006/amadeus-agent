@@ -59,6 +59,7 @@ State: STATE under a file lock: "repos": {repo: {"live": card id, "done": {PR: b
 Pre-merge checks: after each scan its snapshot (SHAs, which PRs are clean, drafts, busy) goes to
 lib/devjobs/pr_validate.py, which runs `make validate` on main + each clean PR on its own thread and keeps one
 status message per repo in the same chat.
+PR subscriptions: after each scan, pr_subscriptions.observe() compares the subscribed PRs with what they last saw.
 Tracing: every scan writes one action event (pr_sync.scan: trigger, counts, what happened to the card, "delivered":
 moved | fallback when it didn't land in the asked chat) under the
 webhook's trace id (or a new one); taps and ignores write theirs (pr_sync.sync, pr_sync.ignore). Metadata only.
@@ -75,7 +76,7 @@ import time
 import accounts  # same directory
 import named_profiles
 from chat import chat_delivery, dev_chat, owner_notice
-from devjobs import dev_job_gates, pr_validate
+from devjobs import dev_job_gates, pr_subscriptions, pr_validate
 from devjobs.dev_job_git import vault_git_disabled
 from devjobs.github_auth import GitHubRateLimited
 import host_config  # same directory
@@ -361,6 +362,7 @@ def scan(repo, notices, chat_id, gh=None, trigger="start", trace_id=None, owner=
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
             raise
     tracing.write_action("pr_sync", "pr_sync.scan", "ok", None, trace_id, trigger=trigger, **meta)
+    pr_subscriptions.observe(repo, gh, trace_id, trigger)  # subscribed PRs' events (never raises)
     if was_dev:  # the card's send may have followed a migrated dev chat
         chat_id = dev_chat.get() or chat_id
     try:  # pre-merge checks of the clean PRs (own thread; lib/devjobs/pr_validate.py)
@@ -476,10 +478,16 @@ def card_message(repo, base, base_sha, pr, card, waiting=0):
 
 
 def scan_all(notices, chat_id):
-    """Bridge start: scan every repo a dev job ran on (cards to the dev chat when one is set). Never raises."""
+    """Bridge start: scan every repo a dev job ran on or a live PR subscription follows (cards to the dev chat when
+    one is set). Never raises."""
     try:
         chat, note = notices.dev_route(chat_id, chat_id) if notices else (chat_id, None)
-        repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")})
+        repos = {j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")}
+        try:
+            repos.update(pr_subscriptions.startup_repos())
+        except (OSError, ValueError):
+            log("PR subscriptions could not be read for the startup scan")
+        repos = sorted(repos)
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")
         return

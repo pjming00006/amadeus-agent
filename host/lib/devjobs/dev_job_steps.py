@@ -38,6 +38,28 @@ class JobSteps:
                   ("Link", job.get("pr_url") or job.get("compare_url")), followups_line(job), next_step,
                   detail=detail, emoji="⚠️", terminal=True)
 
+    def record_pr(self, pr):
+        self.pr_number = pr["number"]
+        self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
+
+    def pr_comment(self, number, body, *, stage):
+        """A continue, salvage or sync note. A stale subscription review stops before commenting."""
+        if not (self.gh and number):
+            job_action(self.job, "comment", "refused", "no_pr" if not number else "no_github_identity", stage=stage)
+            return False
+        options = {}
+        if head := self.job.get("expected_head"):
+            self.verify_pr(stage)
+            options["commit_id"] = head
+        try:
+            self.gh.comment(number, body, **options)
+        except Exception as e:  # noqa: BLE001
+            job_action(self.job, "comment", "error", "github_error", stage=stage, pr=number)
+            self.note(f"couldn't comment on the PR: {str(e)[:300]}")
+            return False
+        job_action(self.job, "comment", "ok", stage=stage, pr=number)
+        return True
+
     def begin_continuation(self, pr):
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
         if job.get("initial_findings") and self._git(dev_dir, "rev-parse", "HEAD") != job["decision_commit"]:
@@ -122,7 +144,7 @@ class JobSteps:
                                  f"Review (on the PR): {review}. The PR's author merges {self.base} into the "
                                  "branch" + ("" if verdict == "approve" else " and fixes the findings")
                                  + ", pushes, then the review runs again.")
-        if verdict == "approve":
+        if verdict == "approve" and not job.get("expected_head"):  # grant jobs announce only after final verification
             self.tell("review 1 approved", emoji="✅")
         return verdict, result
 

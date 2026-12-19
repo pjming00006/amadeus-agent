@@ -53,6 +53,7 @@ resource "aws_ssm_parameter" "config" {
     provider               = var.agent_provider
     settings               = var.agent_settings
     github_owner           = var.github_owner
+    github_webhook_repos   = var.github_webhook_repos
     host_telegram_access   = var.host_telegram_access
     idle_stop_minutes      = var.idle_stop_minutes
     task_idle_stop_minutes = var.task_idle_stop_minutes

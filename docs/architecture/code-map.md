@@ -105,7 +105,8 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
-wake-bot/src/grants.py          Task grants: what a task's own runs may do (checkin.create), set only at creation
+host/rootlib/ra_common/grants.py  task grants (checkin.create) and PR subscription grants (pr.review), set at creation.
+                                Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
@@ -127,6 +128,10 @@ host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in p
 host/lib/prompts/host-tools/checkins.md guidance for setting a one-time question about the owner's plan
 host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall` (vs `activity`)
 host/lib/prompts/host-tools/loops.md when to add, update and close open-loops board items with `loops`
+host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conversation with `pr-sub`
+host/lib/prompts/pr-subscription.md  a PR subscription's read-only event turn: -facts.md (note, PR, event, compare
+                            range), -data.md (PR text in an untrusted block), -decision.md (before a subscribed decision)
+host/lib/prompts/pr-subscription-review.md  the exact reply offered only for an eligible pr.review event
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -271,7 +276,16 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
-                            also a finished job's decision card (report_decision, fresh decision route and choice buttons)
+                            also a finished job's decision card (report_decision, subscribed conversation or fresh decision route)
+host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
+                            from the owner's chat turn, events from each pr_sync scan
+                            and from a job's end (job_queue.finish_job), the PR pinned with root,
+                            activity lines through root (ra-turn note sub)
+host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
+                            during rescans and delivery
+host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
+                            the subscribing conversation, a separate command for a granted review of the pinned head,
+                            session resume and failure notices, PR context for a decision turn, NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND);
@@ -336,6 +350,8 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             "Writers": the one helper per writer, all through activity_event.make)
 host/bin/loops              on the host, no sudo: list / add / update / close open-loops board items (JSON); who may
                             write from root's turn record; metadata-only loops.* actions
+host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a PR subscription (JSON on stdout only);
+                            only in the owner's chat turn (root signs); metadata-only pr_sub.* actions
 host/bin/recall             on the host, no sudo: search / day / show the protected transcripts (what was said in earlier
                             turns), read-only, output as untrusted data, metadata-only recall.* actions
                             (docs/architecture/chat-channels.md "Searching transcripts")
@@ -469,7 +485,9 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             signs agent-tasks create/followup/move/edit (the Lambda requires it, origin_kind from root)
                             and new dev jobs only for turns that may ask, never for a process detached from its
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
-                            rebuilds from it); `attest decision` binds a finished job's review point before
+                            rebuilds from it). For PR subscriptions, sign/verify/pin/note/end sub keep the binding,
+                            observed heads, review eligibility and final PR event with root.
+                            `attest decision` binds a finished job's review point before
                             `sign decision` / `check decision` take the owner's choice; the bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start

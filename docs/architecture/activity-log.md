@@ -33,6 +33,12 @@ flowchart LR
   - `ra-gpu` (root): `ra_common.activity.record("gpu", start | stop, started | done | refused, ...)`: a start
     that changed something, a refused start, a stop asked (`started`), the stop it later observed (`done`,
     actor `system`, once per run) and the stop asked at the host's power-off;
+  - `ra-turn` (root) for [PR subscriptions](pr-subscriptions.md): `github subscribe` (started) and `unsubscribe`
+    (cancelled or done, with the reason), `github pr_review` (started, request id the review job's id) when it signs
+    a review under the `pr.review` grant, and `github pr_event` lines the chat bridge asks for (`sudo ra-turn note
+    sub`, the bridge's main process only): `started` when an event matches, `noop` for a push kept while a job runs,
+    a silent `NO_UPDATE` or a skipped turn, `sent`, `failed`, `done` for a notice; request id the subscription's id,
+    details fixed codes and ids only (`event`, `step`, `reason`, `job`, `pr`, `trace_id`);
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
   - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other

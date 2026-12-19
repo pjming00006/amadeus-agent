@@ -31,9 +31,10 @@ in is skipped with a "↪️ Sent here" line under the label.
 
 Decision turns (lib/devjobs/dev_job_decision.py): report_decision spools a job that needs an early or final
 choice. The bridge starts a fresh, read-only conversation on the decision route, in the origin chat when
-available. Its reply carries the owner's choice buttons. If no profile answers, the bridge sends the findings
-and buttons itself. These turns use task id "jobdecide-<id>" and done key "<id>.decide" and don't count
-toward the investigation limit.
+available. For a subscribed PR, pr_sub_turns.subscribed_decision resumes the subscribing conversation.
+The owner gets the same card and choices even when no profile answers. A failed job's subscription event
+replaces the investigation (why_not). Decision turns use task id "jobdecide-<id>" and done key "<id>.decide"
+and don't count toward the investigation limit.
 
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
 the job again, once, as a new job with the same task, title, repo, agent, account, chat and origin:
@@ -56,7 +57,7 @@ from datetime import datetime, timezone
 import accounts  # same directory
 import job_routes
 from chat import chat_selection
-from devjobs import dev_job_cards, dev_job_decision, dev_job_gates
+from devjobs import dev_job_cards, dev_job_decision, dev_job_gates, pr_subscriptions
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
@@ -192,6 +193,8 @@ def why_not(job, now, decide=False):
         return "it failed too long ago"
     if (job.get("origin") or {}).get("kind") == KIND:
         return "an investigation turn queued it"
+    if not decide and pr_subscriptions.reported(job["id"]):
+        return "a PR subscription reports it in its conversation"
     return None
 
 
@@ -223,6 +226,8 @@ def waiting(now=None):
         job = load(job_id) if ok else None
         if decide and job and entry.get("kind") != (job.get("decision") or {}).get("kind"):
             ok = False
+        if ok and job and pr_subscriptions.awaiting_delivery(job_id, decide):
+            continue  # leave the spool intact until activation, delivery or cancellation
         why = why_not(job, now, decide) if ok else "not a valid spool entry"
         if why:
             log(f"job {'decision' if decide else 'failure'} {name}: {why}; not run")
@@ -417,7 +422,7 @@ def decision_buttons(job, recommendation=None):
     return buttons
 
 
-def decision_card(job, label, reply="", recommendation=None, profile=None):
+def decision_card(job, label, reply="", recommendation=None, profile=None, fallback_note=None):
     decision = job["decision"]
     findings = decision.get("findings") or []
     choices = ("Continue runs one more round. Accept records PR follow-ups. Stop releases the files."
@@ -431,26 +436,33 @@ def decision_card(job, label, reply="", recommendation=None, profile=None):
                      ("Open findings", len(current if current is not None else findings)),
                      ("⚠️ Blockers", blockers) if blockers else None,
                      ("Link", job.get("pr_url") or job.get("compare_url")), choices, status,
-                     ("Profile", profile), ("Agent recommendation", DECISION_BUTTONS.get(recommendation)) if reply
+                     fallback_note, ("Profile", profile), ("Agent recommendation", DECISION_BUTTONS.get(recommendation)) if reply
                      else "No recommendation: agent unavailable")
     detail = "Agent assessment (unverified):\n" + reply if reply else "\n".join(f"· {line}" for line in findings)
     return Detailed.build(summary, detail)
 
 
-def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock):
+def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock, allowed):
     """Deliver and index the decision reply, or deliver the digest when no profile can answer."""
+    from devjobs import pr_sub_turns
     chat, owner = msg["chat_id"], msg.get("user_id")
-    run = Run(job, owner, msg.get("delivery_fallback"), chat, decide=True)
     prompt_text = decision_prompt(job)
     transcript_prompt = f"{label}\n\n{job.get('task') or ''}"
     outcome = "refused"
-    try:
-        candidates = route_dispatch.plan("decision", tb.default_agent())
-        result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
-    except job_routes.RouteError:
-        job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=task["id"])
-        result = None
-        outcome = "error"
+    subscribed = pr_sub_turns.subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state, lock, allowed)
+    if subscribed:
+        result, subscribed = subscribed
+        chat = subscribed[3]  # the card and its assessment go to the subscribing conversation's chat
+        msg = dict(msg, chat_id=chat, decision_backup=None, delivery_fallback=None)
+    run = Run(job, owner, msg.get("delivery_fallback"), chat, decide=True)
+    if not subscribed:
+        try:
+            candidates = route_dispatch.plan("decision", tb.default_agent())
+            result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
+        except job_routes.RouteError:
+            job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=task["id"])
+            result = None
+            outcome = "error"
     selected, session, reply, recommendation = None, None, "", None
     if result:
         selected, (session, raw_reply, limit), trace = result
@@ -479,12 +491,27 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
         agent = selected.agent
         card = decision_card(job, label, reply, recommendation, chat_selection.name(selected.candidate.id))
     else:
-        card = decision_card(job, label)
+        event = subscribed[4] if subscribed else {}
+        digest = dict(job, pr_url=None, compare_url=None) if event.get("omit_pr_link") else job
+        card = decision_card(digest, label, fallback_note=event.get("notice"))
     sent = chat_delivery.send(notices, chat, card, owner, run.what, buttons=buttons, **delivery)
     dev_job_gates.remember_card(job["id"], "decision", sent,
                                 dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),
                                 {button.token: button.label for button in buttons}, card)
-    if reply:
+    if subscribed:
+        pr_subscriptions.trace("turn", "ok" if sent.ids else "error", "delivered" if sent.ids else "delivery_failed",
+                               trace["trace_id"], sub=subscribed[1]["id"])
+        pr_subscriptions.note(subscribed[1], subscribed[4], "delivered" if sent.ids else "failed",
+                              None if sent.ids else "delivery_failed")
+        if subscribed[4]["last"]:
+            pr_subscriptions.end(subscribed[1]["id"], "no_pr", trace["trace_id"])
+    if reply and subscribed:
+        cid, sub, text, sub_chat, _ = subscribed
+        conv_id = unattended_turn.park_resumed(tb, state, lock, sub_chat, cid, sent, task, agent,
+                                               selected.destination.account, session, text, reply) or cid
+        unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
+                                      profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
+    elif reply:
         conv_id = unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
                                       profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
@@ -564,10 +591,20 @@ def resumable(state, lock, chat_id, job, agents):
         conv = conversations.get(state.get(str(chat_id)) or {}, cid)
     if not conv or not conv.get("session") or conv.get("gateway_work"):
         return None
-    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.default()
-    if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.default()):
+    identity = origin_identity(conv, o, agents)
+    if not identity:
         return None
-    return cid, agent, account, conv["session"], chat_selection.chat_model(conv), conv.get("profile_id")
+    return cid, *identity, conv["session"], chat_selection.chat_model(conv), conv.get("profile_id")
+
+
+def origin_identity(conv, origin, agents):
+    """(agent, account) conversation `conv` resumes under, when they are what `origin` recorded (a job's origin, a
+    PR subscription's: lib/devjobs/pr_sub_turns.py resumable) and the agent is available; else None (switched
+    to another agent or account since: start fresh, or for a subscription, its session is gone)."""
+    agent, account = chat_selection.chat_agent(conv), chat_selection.resume_account(conv) or accounts.default()
+    if agent not in agents or agent != origin.get("agent") or account != (origin.get("account") or accounts.default()):
+        return None
+    return agent, account
 
 
 def resume(tb, notices, msg, job, origin, label, trace, state, lock, run):
@@ -628,7 +665,7 @@ def run(tb, notices, agents, msg, state=None, lock=None, *, allowed=()):
                                           or not can_use_origin(notices, str(chat_id), owner, allowed, cached=False)):
             chat_id, chat_note = backup
             msg = dict(msg, chat_id=chat_id, delivery_fallback=chat_note, decision_backup=None)
-        return run_decision(tb, notices, agents, msg, job, label, trace, t, state, lock)
+        return run_decision(tb, notices, agents, msg, job, label, trace, t, state, lock, allowed)
     r = Run(job, owner, msg.get("delivery_fallback"), chat_id)
     origin = resumable(state, lock, chat_id, job, agents)
     if origin and resume(tb, notices, msg, job, origin, label, trace, state, lock, r):
@@ -675,7 +712,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
             log(f"job {job_id} not retried: {problem}")
             return refused("unverified" if root_said_no else "root_unavailable", problem, job_id=job_id)
         account = dj.job_account(kept)
-        if not kept.get("route_id"):
+        if not kept.get("route_id") and not kept.get("expected_head"):
             try:
                 accounts.require_logged_in(kept.get("agent") or "", account)
             except ValueError as e:
@@ -686,7 +723,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
             branch = None  # not this job's own branch: the record may have been changed
         try:
             dj.check_job_branch(branch or "", job.get("base"))
-            if on_origin(dj.WORKSPACE / kept["repo"], branch):
+            if not kept.get("expected_head") and on_origin(dj.WORKSPACE / kept["repo"], branch):
                 cont = {"branch": branch}
         except ValueError:
             pass
@@ -697,6 +734,7 @@ def retry(job_id, branch_on_origin=None, *, trace_id=None):
         new = dj.new_job(kept["repo"], kept["task"], kept.get("title"), kept.get("agent"), account,
                          kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id,
                          after=kept.get("after"), keep_hold=kept.get("keep_hold"), review_only=kept.get("review_only"),
+                         expected_head=kept.get("expected_head"), expected_repo=kept.get("expected_repo"),
                          max_rounds=kept.get("max_rounds"),
                          **dj.route_fields(kept))
         try:

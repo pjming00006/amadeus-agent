@@ -191,6 +191,13 @@ class GitHub:
         prs = self.call("GET", f"/pulls?{query}") or []
         return prs[0] if prs else None
 
+    def open_prs_with_head(self, branch):
+        """Every open PR whose head is `branch` of a repo owned by this repo's owner (GitHub's exact head filter,
+        not the newest 100 open PRs): lib/devjobs/pr_subscriptions.py keeps the one from this repo, if only one."""
+        owner = self.repo.split("/", 1)[0]
+        query = urllib.parse.urlencode({"head": f"{owner}:{branch}", "state": "open", "per_page": 100})
+        return self.call("GET", f"/pulls?{query}") or []
+
     def open_prs(self):
         """This repo's open PRs (the newest 100; lib/devjobs/pr_sync.py checks them for conflicts)."""
         return self.call("GET", "/pulls?state=open&per_page=100") or []

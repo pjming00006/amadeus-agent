@@ -44,6 +44,8 @@ def github_status(pr):
 
 
 def unresolved(job):
+    if job.get("expected_head"):  # A granted review has no say over the PR's lease.
+        return False
     return (job.get("status") == "failed" or
             (job.get("status") == "done" and
              (bool(job.get("continuation_id")) or job.get("verdict") in ("changes", "needs attention", NEEDS_DECISION))))
@@ -52,7 +54,8 @@ def unresolved(job):
 def full_approval(job):
     """An approved job, or one the owner accepted with follow-ups (lib/devjobs/dev_job_decision.py): its PR's
     lease is released like an approval's."""
-    return not job.get("sync") and job.get("status") == "done" and job.get("verdict") in ("approve", "accepted")
+    return (not job.get("sync") and not job.get("expected_head") and job.get("status") == "done"
+            and job.get("verdict") in ("approve", "accepted"))
 
 
 def held_leases(jobs, state):
@@ -204,6 +207,8 @@ def auto_release_due(jobs, state, minutes):
     no continuation or Sync of that PR queued or running (the owner acted). minutes <= 0: none."""
     if minutes <= 0:
         return []
+    # Only owner work can pause or restart the release timer.
+    jobs = [job for job in jobs if not job.get("expected_head")]
     out = []
     for holder in held_leases(jobs, state):
         if pending(holder) or holder.get("keep_hold") or any(j.get("status") in ("queued", "running") and leases.same_pr(j, holder)

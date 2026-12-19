@@ -34,7 +34,7 @@ BRANCH = "agent/outside-work-xyz123"
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
-class ReviewOnlyJobTest(MainMoves, GitJobTest):
+class ReviewOnlyRepo(MainMoves, GitJobTest):
     """An outside author's PR #49 on BRANCH, which changes f.txt."""
 
     def setUp(self):
@@ -67,6 +67,8 @@ class ReviewOnlyJobTest(MainMoves, GitJobTest):
         self.assertFalse(self.gh.created_prs)
         self.assertFalse([c for c in self.gh.calls if c[0] == "open_pr"])
 
+
+class ReviewOnlyJobTest(ReviewOnlyRepo):
     def test_approval_posts_one_review_and_keeps_todays_final_message(self):
         self.steps = [REVIEW_APPROVE]
         job = self.review_only()
@@ -159,6 +161,7 @@ class ReviewOnlyJobTest(MainMoves, GitJobTest):
         FakeGitHub.by_head = {}
         self.steps = []
         job = self.run_job(continues={"branch": BRANCH}, review_only=True)
+        self.assertEqual(job["initial_head"], self.tip)
         self.assertEqual(job["status"], "failed")
         self.assertIn(f"{BRANCH} has no open PR", job["error"])
         self.assert_review_only(job, turns=0)
@@ -224,6 +227,13 @@ class ReviewOnlyJobTest(MainMoves, GitJobTest):
 
 
 class ReviewOnlyRetryTest(RetryTest):
+    def test_grant_retry_keeps_repo_pr_and_head_even_when_the_branch_exists(self):
+        failed_job(**signed.review_request(49, "a" * 40, "owner/repo"), branch=f"agent/fix-{JOB}")
+        job_failures.retry(JOB, branch_on_origin=lambda *a: True)
+        (new,) = self.new_jobs()
+        self.assertEqual((new["continues"], new["expected_repo"], new["expected_head"]),
+                         ({"pr": 49}, "owner/repo", "a" * 40))
+
     def test_retry_keeps_the_flag(self):
         failed_job(continues={"pr": 49}, review_only=True, branch="agent/outside-work-xyz123")
         text = job_failures.retry(JOB, branch_on_origin=lambda repo_dir, branch: False)

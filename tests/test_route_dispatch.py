@@ -21,6 +21,7 @@ import job_routes  # noqa: E402
 import route_dispatch  # noqa: E402
 from chat import mail_turns, turn_core as tb  # noqa: E402
 from devjobs import dev_job_routing, dev_jobs, job_failures  # noqa: E402
+from ra_common import signed  # noqa: E402
 
 OWNER = "42"
 AGENTS = ["claude", "codex"]
@@ -91,12 +92,16 @@ def jobfail_entry(tg, *, decide=False):
                      {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"], "decide": decide}})
 
 
-def dev_entry(test):
-    """The first turn of a dev job, on its signed chain. Its reply is the dev round's result."""
+def dev_entry(test, *, subscription=False):
+    """A dev job uses its signed chain. A subscription review gets a fresh dev route."""
     tmp = pathlib.Path(tempfile.mkdtemp())
     test.addCleanup(shutil.rmtree, tmp, True)
-    job = {"id": "abcdef", "agent": "claude", "account": "main", "route_id": CHAIN[0], "route_mode": "down",
-           "route_remaining": CHAIN[1:], "trace_id": TRACE, "task": "Change", "repo": "r"}
+    job = {"id": "abcdef", "trace_id": TRACE, "repo": "r"}
+    if subscription:
+        job.update(signed.review_request(7, "a" * 40, "owner/repo"))
+    else:
+        job.update(agent="claude", account="main", route_id=CHAIN[0], route_mode="down",
+                   route_remaining=CHAIN[1:], task="Change")
     for name in ("JOBS_DIR", "CLI_GUARD_DIR"):
         patch = mock.patch.object(dev_jobs, name, tmp / name.lower())
         patch.start()
@@ -117,7 +122,7 @@ def dev_entry(test):
 
     with mock.patch.object(dev_jobs.accounts, "start_chat", side_effect=provider), \
             mock.patch.object(dev_job_routing, "route_problem", return_value=(None, None)):
-        _, text = runner.agent_turn(None, "Change", tmp, "rules")
+        _, text = runner.agent_turn(None, job["task"], tmp, "rules", readonly=subscription)
     return calls, [text]
 
 
@@ -142,6 +147,7 @@ CALL_SITES = {
     ("lib/chat/mail_turns.py", "run", "route_dispatch.plan"): ("email",),
     ("lib/devjobs/job_failures.py", "run_decision", "route_dispatch.plan"): ("decision",),
     ("lib/devjobs/job_failures.py", "run", "route_dispatch.saved"): ("jobfail",),
+    ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.plan"): ("dev",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.saved"): ("dev",),
     ("lib/devjobs/dev_job_routing.py", "first_turn", "route_dispatch.dispatch"): ("dev",),
     ("bin/agent-dev", "cmd_start", "route_dispatch.plan"): ("dev",),
@@ -185,6 +191,13 @@ class FallbackInvariantTest(unittest.TestCase):
                 calls, delivered = run(self)
                 self.assertEqual(calls, [("claude", "main"), ("codex", "main")])
                 self.assertTrue(any(SECOND in text for text in delivered), delivered)
+
+    def test_subscription_review_falls_back_on_the_configured_dev_chain(self):
+        with mock.patch.object(job_routes, "load", return_value={"chain": CHAIN, "rules": {}}), \
+                mock.patch.object(dev_job_routing.host_config, "default_agent", return_value="claude"):
+            calls, delivered = dev_entry(self, subscription=True)
+        self.assertEqual(calls, [("claude", "main"), ("codex", "main")])
+        self.assertEqual(delivered, [SECOND])
 
     def test_every_routing_kind_is_listed(self):
         self.assertEqual(set(ENTRIES), {*job_routes.KINDS, *job_routes.CHAIN_ONLY})

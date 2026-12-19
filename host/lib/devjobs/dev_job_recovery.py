@@ -110,7 +110,8 @@ def find_earlier_job(jobs, repo, cont):
     """The newest of `jobs` (oldest first, as dev_jobs.list_jobs()) on `repo` that worked on the PR or
     branch in `cont` (for its task and title), or None."""
     def matches(j):
-        if j.get("repo") != repo:
+        # A subscription review's fixed brief must never replace the owner's task or lease settings.
+        if j.get("repo") != repo or j.get("expected_head"):
             return False
         if cont.get("pr"):
             return j.get("pr_number") == cont["pr"] or (j.get("continues") or {}).get("pr") == cont["pr"]
@@ -237,9 +238,12 @@ class ContinueSteps:
                 self.fail(f"can't look up PR #{cont['pr']} without a GitHub identity; "
                           "continue it by branch name instead")
             pr = gh.get_pr(cont["pr"])
+            if self.job.get("expected_head") and (pr.get("number") != cont["pr"]
+                                                  or pr.get("head", {}).get("sha") != self.job["expected_head"]):
+                self.fail(f"PR #{cont['pr']} changed before the review started.", reason="pr_head_changed")
             if pr.get("state") != "open":
                 self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
-            if (pr.get("head", {}).get("repo") or {}).get("full_name") != gh.repo:
+            if ((pr.get("head", {}).get("repo") or {}).get("full_name") or "").lower() != gh.repo.lower():
                 self.fail(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
             if (exact_branch or self.job.get("continuation_of")) and branch != pr["head"]["ref"]:
                 self.fail(f"PR #{cont['pr']} has a different branch.", reason="pr_head_changed")
@@ -249,8 +253,10 @@ class ContinueSteps:
         except ValueError as e:
             self.fail(str(e))
         remote = f"refs/remotes/origin/{branch}"
-        if not self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False):
+        remote_head = self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False)
+        if not remote_head:
             self.fail(f"branch {branch} isn't on origin")
+        self.job["initial_head"] = remote_head  # the default branch tip isn't a continuation's starting point
         local = f"refs/heads/{branch}"
         if self._git(repo_dir, "rev-parse", "--verify", "--quiet", local, check=False):
             # A local branch left by an earlier job (e.g. a failed push): keep its extra commits, never drop them.
