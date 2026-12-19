@@ -14,8 +14,11 @@ from ra_common import user_settings  # noqa: E402
 def main():
     store = host_config.owner_settings_store()
     state, _ = store.read()
-    print(json.dumps({alias: store.effective(f"model_gateway_daily_usd_{alias}", state)[0]
-                      for alias in user_settings.HOSTED_ALIASES}))
+    limits = {alias: store.effective(f"model_gateway_daily_usd_{alias}", state)[0]
+              for alias in user_settings.HOSTED_ALIASES}
+    # One value for every alias, next to the budgets (gateway_hooks.LIMITS_INFLIGHT; older hooks ignore it).
+    limits["max_inflight"] = store.effective("model_gateway_max_inflight", state)[0]
+    print(json.dumps(limits))
 
 
 if __name__ == "__main__":

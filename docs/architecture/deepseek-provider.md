@@ -113,6 +113,9 @@ Parked conversations keep their profile IDs. The bridge passes the profile's mod
 - `deepseek_mcp_servers`: `all` (default), `none`, or names (`providers/deepseek/mcp.py`).
 - `deepseek_prompt_profile`: `full` (default; its window is big) or `lean`.
 - `model_gateway_daily_usd_<alias>`: the gateway's daily budget per alias (default `2`).
+- `model_gateway_max_inflight`: an owner setting (`/settings`), not an `agent_settings` key. How many requests
+  per alias the gateway runs at once (default `4`, 1 to 16); more wait up to 120 s for a slot
+  ([model gateway](model-gateway.md#hosted-model-budgets)).
 
 #### How the two providers share code
 

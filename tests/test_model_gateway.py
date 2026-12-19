@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 import support  # noqa: F401  (host/lib on sys.path, RA_TRACES and the activity dir in temp dirs)
 from chat import gateway_budget_notice
 from gateway import egress, gateway_budget, gateway_hooks, model_gateway as mg
-from ra_common import Refused, activity, sealed
+from ra_common import Refused, activity, sealed, user_settings
 from ra_common.approval import Lock
 from tracing import tracing
 
@@ -634,6 +634,8 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         self.clock.return_value = datetime.datetime(2026, 12, 5, 23, 55, tzinfo=datetime.timezone.utc)
         self.write = self.enterContext(mock.patch.object(gateway_hooks, "write"))
         self.error = self.enterContext(mock.patch.object(gateway_hooks, "_http_error", side_effect=RuntimeError))
+        self.enterContext(mock.patch.object(gateway_budget, "QUEUE_SECONDS", 0.3))
+        self.enterContext(mock.patch.object(gateway_budget, "POLL_SECONDS", 0.01))
         self.logger = self.new_logger()
 
     @staticmethod
@@ -733,27 +735,293 @@ class Budget(unittest.IsolatedAsyncioTestCase):
 
     async def test_runtime_budget_changes_apply_to_new_calls_without_revoking_a_reservation(self):
         self.logger.aliases["luna"]["runtime_limits"] = True
-        with mock.patch.object(gateway_hooks, "runtime_limit", return_value=1.0) as read:
+        with mock.patch.object(gateway_hooks, "runtime_limits", return_value=(1.0, None)) as read:
             admitted = await self.call()
-            read.return_value = 0.0
+            read.return_value = (0.0, None)
             await self.finish(admitted)
             with self.assertRaises(RuntimeError):
                 await self.call()
             self.error.assert_called_with(429, "Model budget reached. Limit is $0 per day in the installed time zone.")
             self.assertEqual(gateway_budget.read(gateway_budget.STATE_DIR / "luna.json")["spent"], 0.0001)
-            read.return_value = 2.0
+            read.return_value = (2.0, None)
             await self.call()
             self.assertEqual(read.call_count, 3)
 
-    async def test_pending_call_serializes_admission_and_missing_usage_closes_the_day(self):
-        data = await self.call(call_type="acompletion", stream=True)
+    def ledger(self, alias="deepseek-flash"):
+        return gateway_budget.read(gateway_budget.STATE_DIR / f"{alias}.json")
+
+    async def test_n_calls_in_flight_and_the_next_one_times_out_busy(self):
+        calls = [await self.call("deepseek-flash") for _ in range(gateway_budget.DEFAULT_MAX_INFLIGHT)]
+        self.assertEqual(len(self.ledger()["inflight"]), 4)
+        self.assertEqual(self.write.call_count, 0)  # no refusal so far, and none of them waited
+        self.assertTrue(all("ra_queue_ms" not in c["litellm_metadata"] for c in calls))
+        with self.assertRaises(RuntimeError):
+            await self.call("deepseek-flash")
+        event = self.write.call_args.args[0]
+        self.assertEqual((event["reason"], event["status"], event["outcome"]), ("budget_busy", 429, "refused"))
+        self.assertGreaterEqual(event["queue_ms"], 300)
+        self.error.assert_called_with(429, gateway_hooks.BUDGET_MESSAGES["budget_busy"])
+        self.assertNotIn("queue", self.ledger())  # the timed-out request gave its place up
+        await self.finish(calls[0], input_tokens=10)
+        await self.call("deepseek-flash")  # a slot is free again
+
+    async def test_a_queued_call_is_admitted_when_one_settles_and_records_its_wait(self):
+        calls = [await self.call("deepseek-flash") for _ in range(4)]
+        self.enterContext(mock.patch.object(gateway_budget, "QUEUE_SECONDS", 5))
+        waiting = asyncio.create_task(self.call("deepseek-flash"))
+        await asyncio.sleep(0.1)
+        self.assertFalse(waiting.done())  # the event loop kept running while it waited
+        self.assertEqual(len(self.ledger()["queue"]), 1)
+        await self.finish(calls[2], input_tokens=10)
+        data = await asyncio.wait_for(waiting, 2)
+        queue_ms = data["litellm_metadata"]["ra_queue_ms"]
+        self.assertGreaterEqual(queue_ms, 100)
+        self.assertNotIn("queue", self.ledger())
+        self.assertEqual(len(self.ledger()["inflight"]), 4)
+        await self.finish(data, input_tokens=10)
+        event = self.write.call_args.args[0]
+        self.assertEqual((event["outcome"], event["queue_ms"]), ("ok", queue_ms))
+        await self.finish(calls[0], input_tokens=10)
+        self.assertNotIn("queue_ms", self.write.call_args.args[0])  # it never waited
+
+    async def test_client_metadata_cannot_set_the_queue_wait(self):
+        data = await self.call("deepseek-flash", litellm_metadata={"ra_queue_ms": 99})
+        self.assertNotIn("ra_queue_ms", data["litellm_metadata"])
+
+    def test_waiters_are_served_oldest_first(self):
+        now = self.clock.return_value
+        first, = [gateway_budget.admit("deepseek-flash", 2.0, now, 1)[0]]
+        self.assertEqual(gateway_budget.admit("deepseek-flash", 2.0, now, 1, "older"), (None, "budget_busy"))
+        later = now + datetime.timedelta(seconds=1)
+        self.assertEqual(gateway_budget.admit("deepseek-flash", 2.0, later, 1, "newer"), (None, "budget_busy"))
+        gateway_budget.settle("deepseek-flash", first, 0.001)
+        self.assertEqual(gateway_budget.admit("deepseek-flash", 2.0, later, 1, "newer"), (None, "budget_busy"))
+        self.assertEqual(gateway_budget.admit("deepseek-flash", 2.0, later, 1)[1], "budget_busy")  # no ticket
+        admitted, reason = gateway_budget.admit("deepseek-flash", 2.0, later, 1, "older")
+        self.assertIsNone(reason)
+        gateway_budget.settle("deepseek-flash", admitted, 0.001)
+        self.assertIsNone(gateway_budget.admit("deepseek-flash", 2.0, later, 1, "newer")[1])
+        self.assertNotIn("queue", self.ledger())
+        # A waiter that stops checking (a restarted gateway) loses its place; one that keeps checking doesn't.
+        gateway_budget.admit("deepseek-flash", 2.0, later, 1, "dead")
+        gateway_budget.admit("deepseek-flash", 2.0, later, 1, "live")
+        for seconds in (6, 12, 18):
+            gateway_budget.admit("deepseek-flash", 2.0, later + datetime.timedelta(seconds=seconds), 1, "live")
+        self.assertEqual(list(self.ledger()["queue"]), ["live"])
+        self.assertEqual(self.ledger()["queue"]["live"][0], later.timestamp())  # it kept its place
+
+    async def test_a_cancelled_wait_gives_its_place_up(self):
+        calls = [await self.call("deepseek-flash") for _ in range(4)]
+        self.enterContext(mock.patch.object(gateway_budget, "QUEUE_SECONDS", 5))
+        waiting = asyncio.create_task(self.call("deepseek-flash"))
+        await asyncio.sleep(0.1)
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        await asyncio.sleep(0.05)  # a check still running in its thread is undone when it ends
+        self.assertNotIn("queue", self.ledger())
+        self.assertEqual(sorted(self.ledger()["inflight"]), sorted(c["litellm_metadata"]["ra_budget_id"] for c in calls))
+
+    async def test_cancel_during_a_check_frees_the_slot_it_took(self):
+        started, release = threading.Event(), threading.Event()
+        admit = gateway_budget.admit
+
+        def slow_admit(*args):
+            started.set()
+            release.wait(5)
+            return admit(*args)
+
+        with mock.patch.object(gateway_budget, "admit", side_effect=slow_admit):
+            pending = asyncio.create_task(self.call("deepseek-flash"))
+            await asyncio.to_thread(started.wait, 5)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            release.set()
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if self.ledger() and "inflight" not in self.ledger():
+                    break
+        self.assertEqual(self.ledger(), {"day": "2026-12-05", "spent": 0})
+
+    async def test_runtime_in_flight_setting_applies_per_alias(self):
+        self.logger.aliases["deepseek-flash"]["runtime_limits"] = True
+        self.logger.aliases["deepseek-pro"]["runtime_limits"] = True
+        with mock.patch.object(gateway_hooks, "runtime_limits", return_value=(2.0, 1)):
+            await self.call("deepseek-flash")
+            await self.call("deepseek-pro")  # another alias has its own slots
+            with self.assertRaises(RuntimeError):
+                await self.call("deepseek-flash")
+            self.assertEqual(self.write.call_args.args[0]["reason"], "budget_busy")
+        with mock.patch.object(gateway_hooks, "runtime_limits", return_value=(2.0, None)):
+            await self.call("deepseek-flash")  # an older limits service: the installed value (4)
+        with mock.patch.object(gateway_hooks, "runtime_limits", side_effect=ValueError("Invalid in-flight limit.")):
+            with self.assertRaises(RuntimeError):
+                await self.call("deepseek-flash")
+        self.assertEqual(self.write.call_args.args[0]["reason"], "budget_unavailable")
+        self.logger.aliases["deepseek-flash"].update(runtime_limits=False, max_inflight=0)
+        with self.assertRaises(RuntimeError):
+            await self.call("deepseek-flash")
+        self.assertEqual(self.write.call_args.args[0]["reason"], "budget_unavailable")
+
+    async def test_cap_reached_with_calls_in_flight(self):
+        first, second = await self.call(), await self.call()
+        await self.finish(first)  # $0.0001: the cap
         with self.assertRaises(RuntimeError):
             await self.call()
-        self.assertEqual(self.write.call_args.args[0]["reason"], "budget_busy")
+        self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")
+        await self.finish(second)  # still charged: the accepted overshoot of calls already in flight
+        self.assertEqual(self.ledger("luna"), {"day": "2026-12-05", "spent": 0.0002})
+
+    async def test_cap_reached_while_waiting_refuses_the_waiter(self):
+        calls = [await self.call() for _ in range(4)]
+        self.enterContext(mock.patch.object(gateway_budget, "QUEUE_SECONDS", 5))
+        waiting = asyncio.create_task(self.call())
+        await asyncio.sleep(0.05)
+        await self.finish(calls[0])
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(waiting, 2)
+        event = self.write.call_args.args[0]
+        self.assertEqual(event["reason"], "daily_budget")
+        self.assertIn("queue_ms", event)
+        self.assertNotIn("queue", self.ledger("luna"))
+
+    async def test_missing_usage_closes_the_day_with_calls_in_flight(self):
+        data = await self.call(call_type="acompletion", stream=True)
+        other = await self.call()
         await self.finish(data, input_tokens=0)
         with self.assertRaises(RuntimeError):
             await self.call()
         self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")
+        await self.finish(other)
+        self.assertTrue(self.ledger("luna")["unmetered"])
+        self.assertNotIn("inflight", self.ledger("luna"))
+
+    async def test_stale_reservation_from_today_closes_the_alias(self):
+        self.clock.return_value = datetime.datetime(2026, 12, 5, 10, 0, tzinfo=datetime.timezone.utc)
+        await self.call("deepseek-flash")
+        await self.call("deepseek-flash")
+        self.clock.return_value += datetime.timedelta(seconds=gateway_budget.PENDING_SECONDS - 1)
+        await self.call("deepseek-flash")  # not stale yet
+        self.clock.return_value += datetime.timedelta(seconds=1)
+        with self.assertRaises(RuntimeError):
+            await self.call("deepseek-flash")
+        self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")  # their spend is unknown
+        self.assertTrue(self.ledger()["unmetered"])
+        self.assertEqual(len(self.ledger()["inflight"]), 1)  # the newer call keeps its reservation
+
+    async def test_calls_from_an_earlier_day_hold_a_slot_but_charge_their_own_day(self):
+        old = await self.call("deepseek-flash")  # Sat Dec 5 23:55
+        self.clock.return_value += datetime.timedelta(minutes=10)
+        today = await self.call("deepseek-flash")
+        state = self.ledger()
+        self.assertEqual((state["day"], state["spent"], len(state["earlier"]), len(state["inflight"])),
+                         ("2026-12-06", 0, 1, 1))
+        await self.fail(old, 429, total_tokens=10, response_cost=0, cost_finalized=False)  # unknown cost
+        await self.finish(today, input_tokens=1_000_000)
+        state = self.ledger()
+        self.assertNotIn("unmetered", state)  # the unknown cost belonged to Dec 5
+        self.assertNotIn("earlier", state)
+        self.assertGreater(state["spent"], 0)
+        # A call from an earlier day that never settles is dropped once stale; it doesn't close the alias.
+        await self.call("deepseek-flash")
+        self.clock.return_value += datetime.timedelta(days=1)
+        for _ in range(4):
+            await self.call("deepseek-flash")
+        self.assertEqual(len(self.ledger()["inflight"]), 4)
+        self.assertNotIn("earlier", self.ledger())
+
+    async def test_ledger_from_before_several_calls_per_alias_is_honoured(self):
+        path = gateway_budget.STATE_DIR / "deepseek-flash.json"
+        now = self.clock.return_value.timestamp()
+        self.logger.aliases["deepseek-flash"]["max_inflight"] = 1
+        path.write_text(json.dumps({"day": "2026-12-05", "spent": 0.5, "pending": "old", "started": now - 60}))
+        with self.assertRaises(RuntimeError):
+            await self.call("deepseek-flash")
+        self.assertEqual(self.write.call_args.args[0]["reason"], "budget_busy")  # the old call holds the slot
+        gateway_budget.settle("deepseek-flash", "old", 0.25)
+        self.assertEqual(self.ledger(), {"day": "2026-12-05", "spent": 0.75})
+        await self.call("deepseek-flash")
+        # Stale from today: closes the day. Stale from an earlier day: dropped.
+        for day, started, reason in (("2026-12-05", now - gateway_budget.PENDING_SECONDS, "daily_budget"),
+                                     ("2026-12-04", now - gateway_budget.PENDING_SECONDS, None)):
+            with self.subTest(day=day):
+                path.write_text(json.dumps({"day": day, "spent": 0.5, "pending": "old", "started": started}))
+                if reason:
+                    with self.assertRaises(RuntimeError):
+                        await self.call("deepseek-flash")
+                    self.assertEqual(self.write.call_args.args[0]["reason"], reason)
+                else:
+                    await self.call("deepseek-flash")
+                    self.assertEqual(self.ledger()["spent"], 0)
+                    self.assertNotIn("old", json.dumps(self.ledger()))
+
+    def test_unchanged_checks_do_not_rewrite_the_ledger(self):
+        now = self.clock.return_value
+        gateway_budget.admit("deepseek-flash", 2.0, now, 1)
+        gateway_budget.admit("deepseek-flash", 2.0, now, 1, "waiter")
+        with mock.patch.object(gateway_budget.host_config, "write_json") as write:
+            self.assertEqual(gateway_budget.admit("deepseek-flash", 2.0, now, 1, "waiter"), (None, "budget_busy"))
+            gateway_budget.settle("deepseek-flash", "unknown", 1.0)
+        write.assert_not_called()
+
+    def test_runtime_limits_reads_both_values_from_the_settings_socket(self):
+        class Socket:
+            def __init__(self, line):
+                self.line = line
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, _):
+                pass
+
+            def connect(self, _):
+                pass
+
+            def makefile(self, _):
+                return io.BytesIO(self.line)
+
+        cases = (({"luna": 2.0, "max_inflight": 6}, (2.0, 6)), ({"luna": 0}, (0, None)),
+                 ({"luna": 2.0, "max_inflight": 17}, ValueError), ({"luna": 2.0, "max_inflight": 2.5}, ValueError),
+                 ({"luna": 2.0, "max_inflight": True}, ValueError), ({"luna": -1}, ValueError))
+        for values, expected in cases:
+            with self.subTest(values=values), mock.patch.object(
+                    gateway_hooks.socket, "socket", return_value=Socket(json.dumps(values).encode() + b"\n")):
+                if expected is ValueError:
+                    with self.assertRaises(ValueError):
+                        gateway_hooks.runtime_limits("luna")
+                else:
+                    self.assertEqual(gateway_hooks.runtime_limits("luna"), expected)
+
+    def test_limits_service_sends_the_in_flight_setting(self):
+        from gateway import gateway_limits
+        store = mock.Mock()
+        store.read.return_value = ({"values": {"model_gateway_max_inflight": 7}}, "etag")
+        store.effective.side_effect = lambda key, state: (state["values"].get(key, 2.0), "stored")
+        out = io.StringIO()
+        with mock.patch.object(gateway_limits.host_config, "owner_settings_store", return_value=store), \
+                mock.patch("sys.stdout", out):
+            gateway_limits.main()
+        sent = json.loads(out.getvalue())
+        self.assertEqual(sent[gateway_hooks.LIMITS_INFLIGHT], 7)
+        self.assertEqual({k: v for k, v in sent.items() if k != gateway_hooks.LIMITS_INFLIGHT},
+                         {alias: 2.0 for alias in user_settings.HOSTED_ALIASES})
+        self.assertNotIn(gateway_hooks.LIMITS_INFLIGHT, user_settings.HOSTED_ALIASES)
+
+    def test_in_flight_setting_matches_the_gateway(self):
+        spec = user_settings.REGISTRY["model_gateway_max_inflight"]
+        self.assertEqual(spec.default, gateway_budget.DEFAULT_MAX_INFLIGHT)
+        low, high = gateway_budget.MAX_INFLIGHT_RANGE
+        self.assertEqual(user_settings.parse("model_gateway_max_inflight", str(low)), low)
+        self.assertEqual(user_settings.parse("model_gateway_max_inflight", str(high)), high)
+        for bad in (low - 1, high + 1):
+            with self.assertRaises(ValueError):
+                user_settings.validate("model_gateway_max_inflight", bad)
+            self.assertFalse(gateway_budget.valid_inflight(bad))
 
     async def test_unbilled_upstream_errors_keep_the_alias_available(self):
         for status, usage in ((402, {}), (500, {"prompt_tokens": 0, "completion_tokens": 0, "response_cost": 0})):
@@ -780,7 +1048,8 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             await self.call()
         self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")
 
-    async def test_old_pending_call_blocks_across_midnight_until_settled(self):
+    async def test_full_slots_block_across_midnight_until_settled(self):
+        self.logger.aliases["luna"]["max_inflight"] = 1
         data = await self.call()
         self.clock.return_value += datetime.timedelta(minutes=6)
         with self.assertRaises(RuntimeError):

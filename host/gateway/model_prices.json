@@ -42,6 +42,12 @@
       "cost_per_mtok_cache_hit": 0.10,
       "source": "https://developers.openai.com/api/docs/pricing",
       "read": "2026-12-17"
+    },
+    "gpt-6.3-astra": {
+      "cost_per_mtok": [8.00, 40.00],
+      "cost_per_mtok_cache_hit": 0.40,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "read": "2026-12-19"
     }
   }
 }
