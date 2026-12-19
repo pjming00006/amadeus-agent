@@ -86,6 +86,8 @@ Open the [code map](docs/architecture/code-map.md) to locate a specific file or 
 - **Dependency updates:** Dependabot PRs (`.github/dependabot.yml`) are merged by the owner on GitHub like any other
   PR; Telegram `/deploy` only deploys GitHub-merged commits. A new lock file (pip-compile pair, `requirements*.txt`,
   `.terraform.lock.hcl`) gets a line there (tests/test_dependabot.py checks). Actions stay pinned by commit SHA.
+- **Design principles:** read [docs/PRINCIPLES.md](docs/PRINCIPLES.md) before designing a change. It guides
+  design only; reviewers grade findings by the review policy, not by the principles.
 - **User-visible text:** read `docs/STYLE.md` before writing or changing anything the owner sees (Telegram
   messages and buttons, agent instructions about replies, email, CLI output, commit messages, PR bodies, docs).
   It is the one source for those rules; a style change edits only that file.
