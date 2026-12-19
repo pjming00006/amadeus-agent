@@ -38,6 +38,12 @@ variable "agent_settings" {
   default     = {}
 }
 
+variable "github_webhook_repos" {
+  description = "GitHub owner/name pairs allowed for PR subscriptions, shared with the wake bot."
+  type        = list(string)
+  default     = []
+}
+
 variable "github_owner" {
   description = "GitHub account used for host repository allowlist checks."
   type        = string

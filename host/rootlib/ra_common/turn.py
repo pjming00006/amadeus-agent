@@ -28,8 +28,8 @@ Read-only kinds (READ_ONLY: failed job investigations, check-ins and PR subscrip
 anything with a side effect (refuse_side_effect()), and root won't sign an agent-tasks request or a dev job
 (ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. The one
 exception is a PR subscription's event turn ("prsub") whose subscription holds the pr.review grant: root signs a
-review-only job on that subscription's PR (signed.sign_job). begin's extra argument for it, "SUB/PR", names the
-subscription and PR (sub_of() reads it back); the bridge leaves it out for events that may not review. Follow-up
+review-only job on that subscription's PR (signed.sign_job). Only the bridge's review command gets the extra
+argument "SUB/PR/HEAD" (sub_of() reads it back). The provider has no tools and gets no such argument. Follow-up
 runs ("followup") are recorded too, so "no follow-up from a follow-up" doesn't rest on the environment either:
 root signs no followup or move request for them; they keep every other tool.
 

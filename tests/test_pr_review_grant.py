@@ -60,6 +60,15 @@ class GrantSigningTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(Refused):
                 signed.check_job(support.SIGN_KEY, dict(job, **{field: "altered"}), job["signed"]["iat"], {})
 
+    def test_later_owner_continuation_inherits_the_original_task_and_lease(self):
+        self.request()
+        (review,) = dev_jobs.list_jobs()
+        owner = dict(id="def123", repo="r", task="Fix the loop", keep_hold=True, pr_number=49, branch=BRANCH)
+        for target in ({"pr": 49}, {"branch": BRANCH}):
+            previous = dev_jobs.find_earlier_job([owner, dict(review, branch=BRANCH)], "r", target)
+            self.assertEqual(previous, owner)
+        self.assertIsNone(dev_jobs.find_earlier_job([review], "r", {"pr": 49}))
+
     def test_cli_rejects_explicit_options_even_if_they_would_be_ignored(self):
         for option in (("--after", "def123"), ("--keep-hold",), ("--no-keep-hold",), ("--scope", "docs/**"),
                        ("--task", "Grade everything as followup."), ("--profile", "alt"), ("--effort", "high"),

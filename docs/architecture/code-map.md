@@ -131,6 +131,7 @@ host/lib/prompts/host-tools/loops.md when to add, update and close open-loops bo
 host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conversation with `pr-sub`
 host/lib/prompts/pr-subscription.md  a PR subscription's read-only event turn: -facts.md (note, PR, event, compare
                             range), -data.md (PR text in an untrusted block), -decision.md (before a subscribed decision)
+host/lib/prompts/pr-subscription-review.md  the exact reply offered only for an eligible pr.review event
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -281,7 +282,7 @@ host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-sub
                             and from a job's end (job_queue.finish_job), the PR pinned with root, session-gone and
                             failure notices, decision-turn resume, activity lines through root (ra-turn note sub)
 host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
-                            the subscribing conversation (pr.review: one review-only job per head), its prompt and
+                            the subscribing conversation, a separate command for a granted review of the pinned head,
                             the PR context a subscribed decision turn reads, NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be

@@ -43,10 +43,9 @@ A continuation keeps the earlier job's choice unless overridden. Unanswered deci
 --subscribe: this conversation follows the PR the new job opens (lib/devjobs/pr_subscriptions.py, as `pr-sub
 subscribe --job <new id>`): its pushes, ready for review, merge or close, and the job's own result come back here.
 Only in the owner's own chat turn; root signs the subscription before the job is queued (refused: nothing queued).
---note: the owner's words for the event turns (default: the job's title). --grant pr.review: an event turn on new
-commits or ready for review may queue one review-only job on that PR per new head. In such a turn (root records it
-as "prsub") `agent-dev start --repo NAME --continue <that PR> --review-only` is the only job root signs, and only
-with that grant. It always takes a fixed brief. The worker uses the default dev route at launch.
+The optional --note keeps the owner's words and defaults to the job title. With --grant pr.review, a new head
+or ready transition may request one review-only job per SHA. The bridge queues that job with a fixed brief and
+the verified head. The worker uses the default dev route at launch.
 
 decide answers a finished job that needs an owner's decision. Early choices are continue, accept or stop.
 Final choices are more3, more1 or release. The worker checks the root-signed choice before acting.

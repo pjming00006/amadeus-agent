@@ -19,13 +19,14 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 
-from chat import chat_idle  # noqa: E402
+from chat import chat_idle, chat_reply, turn_core  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 from devjobs import job_failures  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
 from devjobs import pr_sub_turns  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
 from test_pr_subscriptions import Base as SubscriptionBase, HEAD_B  # noqa: E402
+from test_job_failures import failed_job  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
 h = None
@@ -165,7 +166,7 @@ class RealCardsTest(unittest.TestCase):
 
     def test_a_pr_subscriptions_failed_job_reply_keeps_retry(self):
         """pr_sub_turns' reply to a subscribed PR's failed job: as Telegram shows it (its bold label, plain)."""
-        label = pr_sub_turns.label({"kind": "job", "result": "failed", "job": "ab12cd"}, 7)
+        label = subs.label({"kind": "job", "result": "failed", "job": "ab12cd"}, 7)
         rows = [rendered(job_failures.retry_buttons("ab12cd"))]
         self.ok(f"{label}\n\nIt failed in a deploy; Retry should do.", rows)
         self.assertFalse(button_ok(msg("📡 #7 · dev job ab12cd failed\n\nx", rows), "chat:retry:ab12cd", "retry",
@@ -190,7 +191,45 @@ class RealCardsTest(unittest.TestCase):
             self.ok(text, rows)
 
 
-class RevokeTest(SubscriptionBase):
+class SubscriptionButtonsTest(SubscriptionBase):
+    def test_single_failed_job_fallback_keeps_retry_through_callback_dispatch(self):
+        import handler
+        import telegram_bot
+
+        sid = self.active()
+        for jid, reply, reason in (("abc123", {"limited": True}, "usage limit"),
+                                   ("abc124", {"unavailable": "offline"}, "provider error"),
+                                   ("abc125", None, "session gone")):
+            job = failed_job(jid, pr_number=7)
+            subs.job_ended(job)
+            if not reply:
+                self.chat_with()
+            result = chat_reply.parse_reply("claude", 1, json.dumps(dict(reply or {}, error="failed")), "")
+            with mock.patch.object(turn_core, "run_agent", return_value=result):
+                self.deliver()
+            (sent,) = self.tg.sent
+            self.tg.sent.clear()
+            self.assertTrue(sent["text"].startswith(f"🛠 Job {jid} failed · 📡 #7"))
+            self.assertIn(reason, sent["text"])
+            self.assertEqual(sent["buttons"], [("Retry", f"chat:retry:{jid}")])
+            self.assertEqual(self.record(sid)["status"], "active" if reply else "ended")
+            tap = {"message": msg(sent["text"], [sent["buttons"]]), "id": "tap",
+                   "data": sent["buttons"][0][1], "from": {"id": 42}}
+            with (mock.patch.object(handler, "CHAT_QUEUE_URL", "q"),
+                  mock.patch.object(handler, "ALLOWED_USER_IDS", {"42"}),
+                  mock.patch.object(handler, "queue_for_bridge", return_value=None) as queue,
+                  mock.patch.object(telegram_bot, "telegram_api")):
+                telegram_bot.handle_callback_query(tap, {})
+            queue.assert_called_once()
+            body = queue.call_args.args[0]
+            self.assertEqual((body["command"], body["token"]), ("retry_job", jid))
+
+    def test_failed_job_no_update_keeps_silent(self):
+        self.active()
+        subs.job_ended(failed_job(pr_number=7))
+        self.deliver()
+        self.assertEqual(self.tg.sent, [])
+
     def test_revoke_stays_queued_and_pauses_delivery_until_root_confirms(self):
         import handler
         import telegram_bot

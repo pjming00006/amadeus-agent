@@ -9,7 +9,7 @@ only what that turn may ask for (ra_common/signed.py).
                                  correspondent's email); ORIGIN (peer_mail only): CHAT/CONV/ACCOUNT/AGENT of the
                                  conversation it runs in, what ra-email records for a peer draft proposed there;
                                  TASK (task, followup, checkin): the firing task's id, signed as origin_task;
-                                 SUB/PR/HEAD (prsub, a PR subscription's read-only event turn): the subscription,
+                                 SUB/PR/HEAD (prsub, the bridge's separate review command): the subscription,
                                  PR and head SHA whose pr.review grant the turn may use (sign job: once per head).
                                  decision (a deploy decision turn) is recorded only so a PR subscription can't be
                                  set from it; it restricts nothing else (turn.QUIET_KINDS)
@@ -29,9 +29,9 @@ only what that turn may ask for (ra_common/signed.py).
                                  root's copy while it is valid and not ended, else refused (3)
   sudo ra-turn end sub           end a subscription ({"id", "reason"} on stdin): the chat bridge (Revoke tap, a
                                  merged or closed PR, a session gone) or the owner's own chat turn (pr-sub cancel)
-  sudo ra-turn pin sub           the chat bridge: the PR a --job or --branch subscription follows ({"id", "pr",
-                                 "branch"}, what it found on GitHub), checked against what root signed (the
-                                 branch, or root's copy of that job) and kept; it never changes afterwards
+  sudo ra-turn pin sub           the chat bridge: pin the exact PR (id, pr, branch) after checking the signed binding
+                                 and any kept job. An optional observation records the live head, draft and state
+                                 and any eligible transition under the event trace ID.
   sudo ra-turn note sub          the chat bridge: one activity line for a subscription's event ({"id", "event",
                                  "step", "reason", "job", "pr", "trace_id"}: fixed codes and ids only)
   sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
@@ -190,6 +190,8 @@ def keep_job(job, iat):
 
 
 def sub_path(sid):
+    if not isinstance(sid, str) or not signed.SUB_ID(sid):
+        raise Refused("not a subscription id")
     return os.path.join(SUB_DIR, f"{sid}.json")
 
 
@@ -223,14 +225,14 @@ def sub_subject(kept):
 
 
 def cmd_sign_sub(req, kind, now):
+    out = signed.sign_sub(load_key, req, kind, now, in_bridge_turn())  # kind: kind_of(quiet=True)
     with approval.Lock(SUB_LOCK):
-        if read_sub(req.get("id")) or (isinstance(req.get("id"), str) and os.path.lexists(sub_path(req["id"]))):
+        if os.path.lexists(sub_path(out["id"])):
             raise Refused("this subscription id is taken; run the command again")
-        out = signed.sign_sub(load_key(), req, kind, now, in_bridge_turn())  # kind: kind_of(quiet=True)
         write_sub(out)
     trace.trace(sub=out["id"], grant=",".join(out["grants"]) or None)
     activity.record("github", "subscribe", "started", out["id"], "agent", sub_subject(out),
-                    {"repo": out["repo"], "grants": out["grants"]}, tool="ra-turn")
+                    {"repo": out["repo"], "grants": out["grants"], "trace_id": trace.current_trace_id()}, tool="ra-turn")
     return out
 
 
@@ -246,10 +248,12 @@ def sign_review(req, kind, now):
             kept = None
         out = signed.sign_job(load_key(), req, kind, now, dict(sub, kept=kept))
         kept["reviewed"] = [*(kept.get("reviewed") or []), sub["head"]]
+        kept.pop("eligible", None)
         write_sub(kept)
     trace.trace(sub=sub["id"], grant="pr.review")
     activity.record("github", "pr_review", "started", req["id"], "agent", f"Review of #{sub['pr']} in {kept['repo']}",
-                    {"sub": sub["id"], "pr": sub["pr"], "grant": "pr.review"}, tool="ra-turn")
+                    {"sub": sub["id"], "pr": sub["pr"], "grant": "pr.review", "trace_id": trace.current_trace_id()},
+                    tool="ra-turn")
     return out
 
 
@@ -328,7 +332,7 @@ def cmd_end_sub(stdin, now):
         write_sub(kept)
     activity.record("github", "unsubscribe", "cancelled" if reason in ("revoked", "cancelled") else "done", sid,
                     "owner" if reason in ("revoked", "cancelled") else "system", sub_subject(kept),
-                    {"reason": reason}, tool="ra-turn")
+                    {"reason": reason, "trace_id": trace.current_trace_id()}, tool="ra-turn")
     print(json.dumps({"ok": True}))
     return 0
 
@@ -358,8 +362,10 @@ def cmd_pin_sub(stdin):
         kept = signed.check_sub(load_key(), kept)
         job = read_kept_job((kept.get("bind") or {}).get("job"))
         pin = signed.pin_sub(kept, req.get("pr"), req.get("branch"), job)
-        if kept.get("pin") != pin:
+        if kept.get("pin") != pin or req.get("observation"):
             kept["pin"] = pin
+            if req.get("observation"):
+                signed.observe_sub(kept, req["observation"], trace.current_trace_id())
             write_sub(kept)
     trace.trace(pr=pin["pr"])
     print(json.dumps(kept, ensure_ascii=False))
@@ -378,9 +384,14 @@ def cmd_note_sub(stdin):
             and (job is None or signed.JOB_ID(str(job))) and (pr is None or (type(pr) is int and 0 < pr < 10**9))
             and (trace_id is None or (isinstance(trace_id, str) and re.fullmatch(r"t_[0-9a-f]{8,32}", trace_id)))):
         raise Refused("not a subscription event note")
-    kept = read_sub(sid)
-    if not kept:
-        raise Refused("root has no copy of this subscription")
+    with approval.Lock(SUB_LOCK):
+        kept = read_sub(sid)
+        if not kept:
+            raise Refused("root has no copy of this subscription")
+        if step != "matched" and trace_id and (kept.get("eligible") or {}).get("trace_id") == trace_id:
+            # A silent, skipped or failed event doesn't leave a reusable review request behind.
+            kept.pop("eligible")
+            write_sub(kept)
     trace.trace(sub=sid, event=event, step=step)
     details = {k: v for k, v in {"sub": sid, "event": event, "step": step, "reason": reason, "job": job, "pr": pr,
                                  "trace_id": trace_id}.items() if v is not None}
@@ -624,7 +635,7 @@ def run(argv, stdin=None, now=None):
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
-    extra = args[2] if len(args) == 3 else None  # a task kind's firing task id, a prsub's SUB/PR, else the origin
+    extra = args[2] if len(args) == 3 else None  # a task kind's firing task id, a prsub's SUB/PR/HEAD, else the origin
     task_kind, sub_kind = args[0] in turn.TASK_KINDS, args[0] in turn.SUB_KINDS
     r = turn.begin(args[0], args[1], caller, turn.bridge_main_pid(),
                    origin=None if task_kind or sub_kind else extra, task=extra if task_kind else None,
@@ -652,7 +663,8 @@ def record_refusal(error):
     meta = trace.TRACE.get("meta") or {}
     rid = meta.get("job") if signed.JOB_ID(str(meta.get("job") or "")) else None
     activity.record(event[0], event[1], "refused", rid, REFUSAL_ACTORS.get(event[1], "agent"), "",
-                    {"reason": trace.trace_reason(error), "kind": meta.get("kind"), "request": meta.get("request")},
+                    {"reason": trace.trace_reason(error), "kind": meta.get("kind"), "request": meta.get("request"),
+                     "trace_id": trace.current_trace_id()},
                     tool="ra-turn")
 
 

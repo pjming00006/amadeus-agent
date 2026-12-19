@@ -110,7 +110,8 @@ def find_earlier_job(jobs, repo, cont):
     """The newest of `jobs` (oldest first, as dev_jobs.list_jobs()) on `repo` that worked on the PR or
     branch in `cont` (for its task and title), or None."""
     def matches(j):
-        if j.get("repo") != repo:
+        # A subscription review's fixed brief must never replace the owner's task or lease settings.
+        if j.get("repo") != repo or j.get("expected_head"):
             return False
         if cont.get("pr"):
             return j.get("pr_number") == cont["pr"] or (j.get("continues") or {}).get("pr") == cont["pr"]

@@ -41,6 +41,19 @@ def github_repo_from_url(url):
     return m.group(1)
 
 
+def subscription_repo(repo_dir):
+    """The allowed GitHub owner/name for this clone. Never include the remote URL in an error."""
+    from ra_common import instance_switches, signed
+    try:
+        url = git(repo_dir, "remote", "get-url", "origin")
+        name = github_repo_from_url(url)
+        if instance_switches.matches_github_repo(url, name) and signed.allowed_repo(name):
+            return name
+    except (OSError, JobError, subprocess.TimeoutExpired, ValueError):
+        pass
+    raise JobError("The clone needs a GitHub origin on the webhook allowlist.")
+
+
 def vault_git_disabled(repo_dir, *, push=False):
     switches = host_config.instance_policy()
     config = switches.disconnected_vault()

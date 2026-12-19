@@ -13,15 +13,16 @@ A conversation can follow a PR of any repo cloned in `~/workspace` whose GitHub 
    github_webhook_repos = ["owner/remote-agent", "owner/web-app"]
    ```
 
-   Then `make apply` from the laptop.
+   From the repo root on the laptop, run `make deploy` to update the webhook and the host's copy of the
+   allowlist.
 3. Create its webhook: `make github-webhook REPO=owner/web-app` prints the payload URL, content type and secret to
    enter in GitHub (repo Settings → Webhooks → Add webhook), with the events **Pushes** and **Pull requests**. One
    webhook secret serves every repo.
 
 Without a webhook, subscribed PRs are checked only when the chat bridge starts (it scans every repo a dev job ran on
-or a live subscription follows). Only same-repo `agent/*` PRs send events: new commits, ready for review, merged or
+or a live subscription follows). There is no polling timer. Same-repo `agent/*` PRs report new commits, ready for review, merged or
 closed, and the results of dev jobs on them. CI results, PR comments and reviews are not events.
 
 In chat, ask for it in your own words, for example "follow PR 12 in web-app and tell me when it's ready for review".
 The agent runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. Ask "what PRs am I following?"
-for `pr-sub list`.
+for `pr-sub list`. Revoke waits for the host to run and does not wake it.

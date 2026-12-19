@@ -154,7 +154,7 @@ class Bridge(Controls, Handoff, Workers):
                 self.ci_tick()
                 self.poll(wait)
                 # spooled turns, decisions, pinned cards, GPU idle and gateway budget notices
-                for feature in (mail_turns, job_failures, pr_sub_turns, chat_decisions, overview, group_cards,
+                for feature in (mail_turns, pr_sub_turns, job_failures, chat_decisions, overview, group_cards,
                                 gpu_idle_notice, gateway_budget_notice):
                     feature.tick(self)
                 self.idle_tick()

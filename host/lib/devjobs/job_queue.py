@@ -231,7 +231,11 @@ def root_checked(job, tg, default_chat, locked=False):
             return False  # a cancellation can finish while root is checking the queued snapshot
         saved.update(status="failed", error=f"not run: {problem}", finished=dj.now_iso())
         dj.save_job(saved)
+    from devjobs import pr_subscriptions
+    pr_subscriptions.job_ended(saved)
     host_config.log(f"job {job.get('id')} not run: {problem}")
+    if pr_subscriptions.reported(jid):
+        return False
     msg = "❌ " + notice(f"Job {job.get('id')} not run", ("Reason", problem[:500]),
                          "Only jobs queued with agent-dev (or Retry / Sync) run.")
     tg and dev_chat.send(tg, saved.get("chat_id") or default_chat, msg, default_chat, jid, trace_id=tid)

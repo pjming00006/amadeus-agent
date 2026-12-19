@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """pr-sub: follow a PR from this conversation: its events come back here (lib/devjobs/pr_subscriptions.py). JSON out.
 
-  pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) --note "the owner's words" [--grant pr.review]
-      Follow a PR of NAME (a clone under ~/workspace whose GitHub webhook reaches this host): --pr a PR number,
-      --job the PR that dev job opens, --branch the open PR whose head is exactly that agent/* branch. --note: what
-      the owner said they want to hear about or have done, in their words (the event turns read it). --grant
-      pr.review: an event turn on new commits or ready for review may run `agent-dev start --continue <that PR>
-      --review-only`, once. The owner gets a card with Revoke; it counts once that card is out.
+  pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) [--note TEXT] [--grant pr.review]
+      NAME is a clone under ~/workspace on the GitHub webhook allowlist. Follow a PR by number, the PR a dev
+      job opens or continues, or the unique open PR with the exact agent/* branch. The optional note keeps the
+      owner's words. With pr.review, a new head or ready transition may request one review-only job per SHA.
+      Events start when the owner gets the card with Revoke. Revoke waits for the host to run.
   pr-sub list
       Every subscription: {"ok", "subscriptions": [{"id", "repo", "bind", "pr", "status", "note", "grants", ...}]}.
   pr-sub cancel ID
@@ -49,8 +48,8 @@ def parser():
     which.add_argument("--pr", type=int, metavar="N")
     which.add_argument("--job", metavar="ID")
     which.add_argument("--branch", metavar="agent/...")
-    s.add_argument("--note", required=True, help="the owner's words: what they want to hear about or have done")
-    s.add_argument("--grant", action="append", metavar="NAME", help="pr.review (repeatable)")
+    s.add_argument("--note", help="the owner's words about what they want to hear or have done")
+    s.add_argument("--grant", action="append", choices=["pr.review"], metavar="NAME", help="pr.review (repeatable)")
     sub.add_parser("list", help="every subscription")
     c = sub.add_parser("cancel", help="end one")
     c.add_argument("id", metavar="ID")
@@ -64,7 +63,13 @@ def binding(args):
         if args.pr <= 0:
             raise BadArgs("--pr takes a PR number")
         return {"pr": args.pr}
-    return {"job": args.job} if args.job else {"branch": args.branch}
+    if args.job is not None:
+        if not subs.ra_signed.JOB_ID(args.job):
+            raise BadArgs()
+        return {"job": args.job}
+    if not args.branch or not subs.ra_signed.AGENT_BRANCH(args.branch) or ".." in args.branch:
+        raise BadArgs()
+    return {"branch": args.branch}
 
 
 def out(obj, stdout):
@@ -79,18 +84,27 @@ def run(argv):
         if args.verb == "list":
             return 0, {"ok": True, "subscriptions": subs.listing()}
         if args.verb == "cancel":
+            if not subs.ID.fullmatch(args.id):
+                raise BadArgs()
             sub = subs.cancel(args.id)
             return 0, {"ok": True, "id": sub["id"], "status": "ended"}
         sub = subs.subscribe(args.repo, binding(args), args.note, args.grant)
-    except BadArgs as e:
-        return 2, {"ok": False, "error": f"pr-sub: {e}"}
+    except BadArgs:
+        trace_failure(argv, "refused", "bad_arguments")
+        return 2, {"ok": False, "error": "pr-sub: invalid arguments. See pr-sub --help."}
     except subs.Refused as e:
         return 3, {"ok": False, "error": f"pr-sub: refused: {e}"}
-    except (OSError, ValueError) as e:
-        return 1, {"ok": False, "error": f"pr-sub: failed ({e.__class__.__name__}: {e})"}
+    except (OSError, ValueError):
+        trace_failure(argv, "error", "state_error")
+        return 1, {"ok": False, "error": "pr-sub: couldn't read or save subscriptions."}
     return 0, {"ok": True, "id": sub["id"], "repo": sub["repo"], "follows": subs.bind_label(sub["bind"]),
                "pr": subs.bound_pr(sub), "grants": sub["grants"],
                "state": "waiting for its card: the owner gets a card with Revoke in this chat, then events come back here"}
+
+
+def trace_failure(argv, outcome, reason):
+    verb = argv[0] if argv and argv[0] in ("subscribe", "list", "cancel") else "command"
+    subs.trace(verb, outcome, reason, subs.tracing.current_trace_id() or subs.tracing.new_trace_id())
 
 
 def main(argv=None):

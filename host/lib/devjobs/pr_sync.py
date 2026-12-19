@@ -482,9 +482,12 @@ def scan_all(notices, chat_id):
     one is set). Never raises."""
     try:
         chat, note = notices.dev_route(chat_id, chat_id) if notices else (chat_id, None)
-        repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")}
-                       | {s.get("repo") for s in pr_subscriptions.snapshot().values()
-                          if pr_subscriptions.live(s) and s.get("repo")})
+        repos = {j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")}
+        try:
+            repos.update(pr_subscriptions.startup_repos())
+        except (OSError, ValueError):
+            log("PR subscriptions could not be read for the startup scan")
+        repos = sorted(repos)
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")
         return

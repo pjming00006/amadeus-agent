@@ -160,9 +160,9 @@ TURN_RECORDS = []  # (kind, pid) the code under test asked root to record
 _real_record = turn_record.record
 
 
-def _record(kind, pid, run=None, origin=None):
+def _record(kind, pid, run=None, origin=None, trace_id=None):
     if run is not None:
-        return _real_record(kind, pid, run, origin)
+        return _real_record(kind, pid, run, origin, trace_id)
     TURN_RECORDS.append((kind, pid) if origin is None else (kind, pid, origin))
     return None
 
@@ -185,6 +185,25 @@ turn_record.kill_strays = _kill_strays
 import ra_common.signed  # noqa: E402
 
 SIGN_KEY = bytes(range(32))
+ra_common.signed.SUB_CONFIG = os.path.join(AWAKE, "subscription-config.json")
+with open(ra_common.signed.SUB_CONFIG, "w", encoding="utf-8") as _f:
+    json.dump({"github_webhook_repos": ["o/r"]}, _f)
+
+
+def isolated_sub_root(test, path):
+    """Real ra-turn locks, private records and activity writer. Substitute only identity, paths and signing key."""
+    from unittest import mock
+    rt = load_tool("ra-turn")
+    path = pathlib.Path(path)
+    rt.SECRETS_DIR, rt.SUB_DIR, rt.SUB_LOCK = map(str, (path, path / "subs", path / "subs.lock"))
+    rt.KEPT_DIR = str(path / "kept")
+    rt.load_key = lambda: SIGN_KEY
+    test.enterContext(mock.patch.object(rt.activity, "ACTIVITY_DIR", str(path / "activity")))
+    test.enterContext(mock.patch.object(rt.turn, "sudo_caller", return_value=101))
+    test.enterContext(mock.patch.object(rt.turn, "bridge_main_pid", return_value=101))
+    return rt
+
+
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
 SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
@@ -211,7 +230,7 @@ def _sign(what, obj, run=None, trace_id=None):
         if what == "decision":
             return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
         if what == "sub":
-            out = ra_common.signed.sign_sub(SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn())
+            out = ra_common.signed.sign_sub(lambda: SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn())
             SIGNED_SUBS[out["id"]] = dict(out)
             return out, None, False
         sub = None
@@ -278,7 +297,7 @@ def _end_sub(sub_id, reason, run=None, trace_id=None):
     return {"ok": True}, None, False
 
 
-def _pin_sub(sub_id, pr, branch, run=None, trace_id=None):
+def _pin_sub(sub_id, pr, branch, run=None, trace_id=None, observation=None):
     ROOT_CALLS.append(("pin_sub", trace_id))
     try:
         kept = SIGNED_SUBS.get(sub_id)
@@ -287,6 +306,8 @@ def _pin_sub(sub_id, pr, branch, run=None, trace_id=None):
         ra_common.signed.check_sub(SIGN_KEY, kept)
         job = (SIGNED_COPIES.get((kept.get("bind") or {}).get("job")) or {}).get("job")
         kept["pin"] = ra_common.signed.pin_sub(kept, pr, branch, job)
+        if observation:
+            ra_common.signed.observe_sub(kept, observation, trace_id)
         return dict(kept), None, False
     except ra_common.Refused as e:
         return None, str(e), True
@@ -348,11 +369,12 @@ turn_record.attest_decision = _attest_decision
 turn_record.check_decision = _check_decision
 
 
-def agent_actions(action):
+def agent_actions(action=None):
     """The action events named `action` the code under test wrote as the agent (TRACES/turns), oldest first."""
     out = []
     for f in sorted(pathlib.Path(TRACES, "turns").glob("*.jsonl")):
-        out += [ev for ev in map(json.loads, f.read_text().splitlines()) if ev.get("action") == action]
+        out += [ev for ev in map(json.loads, f.read_text().splitlines()) if ev.get("action")
+                and (action is None or ev["action"] == action)]
     return out
 
 

@@ -27,7 +27,7 @@ record or signature, never from the agent's environment.
 Known grants (GRANTS: name -> (holder, what the card says)):
   checkin.create   task: the task's runs may set check-ins (`agent-tasks checkin`), with every check-in limit as usual.
   pr.review        subscription: its event turns may queue `agent-dev start --continue <that PR> --review-only`
-                   (nothing else; one per event turn; root checks it in ra_common/signed.py sign_job).
+                   through the bridge once per eligible head (ra_common/signed.py sign_job).
 """
 
 from dataclasses import dataclass, field
@@ -35,7 +35,7 @@ import re
 
 GRANTS = {
     "checkin.create": ("task", "its runs may set check-ins"),
-    "pr.review": ("subscription", "its event turns may start one review-only job on the PR"),
+    "pr.review": ("subscription", "one review-only job per eligible head on this PR"),
 }
 KNOWN = tuple(n for n, (holder, _) in GRANTS.items() if holder == "task")  # a task's grants (agent-tasks --grant)
 SUBSCRIPTION = tuple(n for n, (holder, _) in GRANTS.items() if holder == "subscription")  # a PR subscription's
