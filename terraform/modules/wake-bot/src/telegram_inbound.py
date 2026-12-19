@@ -9,6 +9,7 @@ outside groups; a migration message without two group ids. Button taps (callback
 """
 
 import inbound
+import tgfmt
 from chats import Destination
 
 PLATFORM = "telegram"
@@ -76,6 +77,18 @@ def file_of(msg):
     return None
 
 
+def leading_block_end(source, text):
+    """Convert the expandable block just below the title from UTF-16 units to a character offset."""
+    if not source.get("entities") or text != source.get("text"):
+        return None
+    start = tgfmt.size(text.partition("\n")[0]) + 1
+    for entity in source["entities"]:
+        if (entity.get("type") == "expandable_blockquote" and entity.get("offset") == start
+                and isinstance(length := entity.get("length"), int) and length > 0):
+            return len(text.encode("utf-16-le")[:2 * (start + length)].decode("utf-16-le", "ignore"))
+    return None
+
+
 def quote_of(msg):
     """The message this one replies to or quotes -> inbound.Quote, or None.
     The text is the quote when Telegram sends one (partial only if the sender picked it: is_manual), else the
@@ -106,8 +119,9 @@ def quote_of(msg):
              next((f"[{k.replace('_', ' ')}]" for k in MEDIA_KINDS if source.get(k)), None))
     if not text and not media:
         return None
+    block_end = leading_block_end(source, text) if author == "bot" and not partial else None
     return inbound.Quote(author, name, text[:REPLY_TEXT_MAX], partial, media,
-                         message_id if isinstance(message_id, int) else None)
+                         message_id if isinstance(message_id, int) else None, block_end)
 
 
 def origin_name(origin):

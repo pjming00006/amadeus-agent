@@ -609,7 +609,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "[codex-main] codex answers: sort the taxes",
+      "text": "[codex-main · default] codex answers: sort the taxes",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 30,
@@ -907,7 +907,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "[codex-main] codex answers: sort the taxes",
+      "text": "[codex-main · default] codex answers: sort the taxes",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 30,
@@ -992,7 +992,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "[codex-main] codex: the roses are fine",
+      "text": "[codex-main · default] codex: the roses are fine",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 40,
@@ -1098,7 +1098,7 @@
       "conv": "$id2",
       "reply": "$time",
       "id": 1006,
-      "text": "[codex-main] codex: the roses are fine",
+      "text": "[codex-main · default] codex: the roses are fine",
       "html": true,
       "buttons": true
      },
@@ -1225,7 +1225,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "[codex-main] codex answers: sort the taxes",
+      "text": "[codex-main · default] codex answers: sort the taxes",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 30,
@@ -1328,7 +1328,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "[codex-main] codex answers: what is this?",
+      "text": "[codex-main · default] codex answers: what is this?",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 40,
@@ -1426,7 +1426,7 @@
       "conv": "$id2",
       "reply": "$time",
       "id": 1007,
-      "text": "[codex-main] codex answers: what is this?",
+      "text": "[codex-main · default] codex answers: what is this?",
       "html": true,
       "buttons": true
      },
@@ -2317,7 +2317,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "[codex-main] codex: done",
+      "text": "[codex-main · default] codex: done",
       "disable_web_page_preview": true,
       "reply_markup": {
        "inline_keyboard": [
@@ -2399,7 +2399,7 @@
       "conv": "$id2",
       "reply": "$time",
       "id": 1003,
-      "text": "[codex-main] codex: done",
+      "text": "[codex-main · default] codex: done",
       "html": true,
       "buttons": true
      },

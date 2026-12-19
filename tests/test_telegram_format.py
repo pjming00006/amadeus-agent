@@ -9,7 +9,7 @@ import re
 import unittest
 
 import support  # noqa: F401  (host/lib on sys.path)
-from chat import telegram_api  # noqa: E402
+from chat import reply_prefix, telegram_api  # noqa: E402
 from chat import telegram_format as tf  # noqa: E402
 
 TAG = re.compile(r"</?(\w+)[^>]*>")
@@ -152,6 +152,32 @@ class CodeAndTableTest(unittest.TestCase):
         self.assertTrue(out.startswith("[codex]\n\n<pre>a │ b"), out)
         self.assertEqual(tf.to_html("[codex · alt] **hi** <3"), "[codex · alt] <b>hi</b> &lt;3")
         self.assertEqual(tf.to_html("⏰ t1 · Daily\n\n[codex] # Done"), "⏰ t1 · Daily\n\n[codex]\n\n<b>Done</b>")
+
+    def test_native_level_and_profile_stay_literal_before_markdown(self):
+        trace = {"execution": {"requested": {"reasoning_effort": "high"},
+                               "effective": {"launch_reasoning_effort": "next_Mode-2", "reasoning_effort": None}}}
+        prefix = reply_prefix.for_attempt("main-_alt_", trace)
+        label = "[main-_alt_ · next_Mode-2]"
+        link = "[details](https://example.org)"
+        self.assertEqual(prefix.apply(link), f"{label} {link}")
+        self.assertEqual(tf.chunks(prefix.apply(link)),
+                         [(f'{label} <a href="https://example.org">details</a>', f"{label} {link}")])
+        code = "```py\nx < 2\n```"
+        self.assertEqual(tf.to_html(prefix.apply(code)),
+                         f'{label}\n\n<pre><code class="language-py">x &lt; 2</code></pre>')
+        for table in ("| a | b |\n|---|---|\n| 1 | 2 |", "a | b\n---|---\n1 | 2"):
+            self.assertEqual(tf.to_html(prefix.apply(table)), label + "\n\n" + tf.to_html(table))
+
+    def test_table_header_brackets_stay_in_the_cell_with_or_without_a_prefix(self):
+        prefix = reply_prefix.Prefix("main", "high")
+        for cell in ("[USD] Amount", "[USD]", "[main · high] Amount"):
+            with self.subTest(cell=cell):
+                table = f"{cell} | Date\n---|---\n10 | Monday"
+                html = tf.to_html(table)
+                self.assertTrue(html.startswith(f"<pre>{cell} │ Date"), html)
+                self.assertEqual(tf.chunks(table), [(html, table)])
+                self.assertEqual(tf.chunks(prefix.apply(table)),
+                                 [(f"[main · high]\n\n{html}", f"[main · high]\n\n{table}")])
 
     def test_label_lookalikes_inside_code_and_mid_paragraph_are_untouched(self):
         md = "```toml\n[server]  # main config\n[web] | started\n```"

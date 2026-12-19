@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path)
-from chat import chat_reply, telegram_api, transcript_record, turn_channel
+from chat import chat_reply, reply_prefix, telegram_api, transcript_record, turn_channel
 from chat import telegram_format as tf
 from chat.telegram_notices import TelegramNotices
 from chat.owner_notice import Origin
@@ -264,16 +264,16 @@ class AnswerTest(unittest.TestCase):
         self.reply = chat_reply.structured("Done.", ["Checking.", "Done.", "Done."])
 
     def test_text_is_the_final_and_joined_the_whole_reply(self):
-        display, process = self.turn_core.answer_of(self.reply, lambda text: f"[codex] {text}")
-        self.assertEqual(display, "[codex] Done.")
-        self.assertEqual(process, turn_channel.Process(("Checking.",), "[codex] Checking.\n\nDone."))
+        display, process = self.turn_core.answer_of(self.reply, reply_prefix.Prefix("main", "high"))
+        self.assertEqual(display, "[main · high] Done.")
+        self.assertEqual(process, turn_channel.Process(("Checking.",), "[main · high] Checking.\n\nDone."))
 
     def test_without_process(self):
-        display, process = self.turn_core.answer_of("Plain reply.", lambda text: text)
+        display, process = self.turn_core.answer_of("Plain reply.")
         self.assertEqual((display, process), ("Plain reply.", None))
 
     def test_transcript_keeps_the_joined_text(self):
-        _, process = self.turn_core.answer_of(self.reply, lambda text: text)
+        _, process = self.turn_core.answer_of(self.reply)
         html_parts = [{"id": 1, "text": "<b>Earlier</b>…", "html": True, "transcript_text": "Done."}]
         self.assertEqual(transcript_record.delivered_text(html_parts, "Done.", process), "Checking.\n\nDone.")
         incomplete = [dict(html_parts[0], transcript_text=None)]

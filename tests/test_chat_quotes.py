@@ -63,6 +63,35 @@ class LambdaReplyTest(unittest.TestCase):
         self.assertEqual(q["reply_to"], {"from": "bot", "name": None, "text": "[codex] It's 42.",
                                          "partial": False, "media": None, "message_id": 4})
 
+    def test_combined_reply_strips_only_the_answer_label(self):
+        heading = "Earlier messages\n"
+        progress = "Checking 🔎.\n\n[main] example"
+        block = {"type": "expandable_blockquote", "offset": len(heading),
+                 "length": len(progress.encode("utf-16-le")) // 2}
+        for label in ("[main] ", "[main · high] ", "[main · default]\n\n", ""):
+            with self.subTest(label=label):
+                body = "[todo] Done.\n\n[main] example"
+                self.send(text="why?", reply_to_message={"message_id": 4, "from": BOT, "entities": [block],
+                                                         "text": f"{heading}{progress}\n\n{label}{body}"})
+                out = tr.with_reply("why?", self.queued[-1]["reply_to"], ["main"])
+                self.assertEqual(out, "[Replying to the bot's message:]\n> Earlier messages\n> Checking 🔎.\n>"
+                                      "\n> [main] example\n>\n> [todo] Done.\n>\n> [main] example\n\nwhy?")
+
+    def test_combined_plain_reply(self):
+        for label in ("[main]", "[main · high]"):
+            self.send(text="why?", reply_to_message={"message_id": 4, "from": BOT,
+                                                     "text": f"Earlier messages\nChecking.\n\n{label} Done."})
+            out = tr.with_reply("why?", self.queued[-1]["reply_to"], ["main"])
+            self.assertEqual(out, "[Replying to the bot's message:]\n> Earlier messages\n> Checking.\n>\n> Done.\n\nwhy?")
+
+    def test_process_sent_separately_keeps_brackets(self):
+        heading, progress = "Earlier messages\n", "Checking.\n\n[main] example"
+        block = {"type": "expandable_blockquote", "offset": len(heading), "length": len(progress)}
+        self.send(text="why?", reply_to_message={"message_id": 4, "from": BOT, "entities": [block],
+                                                 "text": heading + progress})
+        out = tr.with_reply("why?", self.queued[-1]["reply_to"], ["main"])
+        self.assertIn("> [main] example", out)
+
     def test_partial_quote_preferred(self):
         self.send(text="this part", quote={"text": "line two", "position": 9, "is_manual": True},
                   reply_to_message={"message_id": 4, "from": BOT, "text": "line one\nline two"})
@@ -132,6 +161,21 @@ class FormatTest(unittest.TestCase):
     def test_bot_reply_label_stripped(self):
         out = tr.with_reply("why?", {"from": "bot", "text": "[claude (alt)] line 1\nline 2"}, ["claude"])
         self.assertEqual(out, "[Replying to the bot's message:]\n> line 1\n> line 2\n\nwhy?")
+
+    def test_old_and_new_bot_labels_inline_and_above_blocks(self):
+        for label in ("[main]", "[main (alt)]", "[main · default]", "[main · next_mode-2]"):
+            for space in (" ", "\n\n"):
+                with self.subTest(label=label, space=space):
+                    out = tr.with_reply("why?", {"from": "bot", "text": label + space + "[todo] fix"}, ["main"])
+                    self.assertEqual(out, "[Replying to the bot's message:]\n> [todo] fix\n\nwhy?")
+
+    def test_unrelated_brackets_and_owner_prefixes_survive(self):
+        for who, text in (("owner", "[main · high] task"), ("bot", "[todo · high] task"),
+                          ("bot", "[main · high priority] task"), ("bot", "[main · high](url)"),
+                          ("bot", "See [main · high] task")):
+            with self.subTest(who=who, text=text):
+                out = tr.with_reply("ok", {"from": who, "text": text}, ["main"])
+                self.assertIn("> " + text, out)
 
     def test_owner_label_kept(self):
         out = tr.with_reply("ok", {"from": "owner", "text": "[codex] is it?"}, ["codex"])

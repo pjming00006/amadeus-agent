@@ -11,7 +11,7 @@ Summary was removed, its button left each of those rows the same way, and nothin
 automatic usage-limit fallback (lib/chat/chat_turn.py switch_agent) replaced the four Continue / Wait rows ("usage limit
 with a fallback offer", "Continue tap", "Continue tap, and that profile is limited too", "Continue tap on an old
 button") with two rows recorded from the code that made it ("usage limit switches profile by itself", "usage limit,
-and the next profile is limited too"); every other request, run and state is as cefb683 recorded it.
+and the next profile is limited too"); the existing interactive profile labels now also show the launch effort.
 """
 
 import json
@@ -199,7 +199,7 @@ class AnotherChannelTest(unittest.TestCase):
         self.assertEqual((switched["kind"], switched["chat"], switched["buttons"]), ("text", self.ROOM, None))
         self.assertTrue(switched["text"].startswith("🔀 Switched profile\nProfile: codex-main"), switched["text"])
         self.assertEqual((answer["kind"], answer["chat"], answer["text"], answer["reply_to"]),
-                         ("answer", self.ROOM, "[codex-main] **codex** answers", None))
+                         ("answer", self.ROOM, "[codex-main · default] **codex** answers", None))
         self.assertIn(answer["id"], self.state[self.ROOM]["msgs"])
 
 

@@ -18,6 +18,8 @@ import string
 from typing import NamedTuple
 import unicodedata
 
+from chat import reply_prefix
+from chat.markdown_table import split_row, starts_table
 from chat.notice_format import MD_SPECIAL
 
 PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
@@ -59,12 +61,8 @@ QUOTE = re.compile(r"^\s*> ?")
 BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 TASK = re.compile(r"^\[([ xX])\]\s+")
 RULE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
-SEP_CELL = re.compile(r"\s*:?-+:?\s*")
-CELL_SPLIT = re.compile(r"(?<!\\)\|")
-# "[codex] ```..." / "[codex] | a |": labeled() puts the agent label in front of the reply's first
-# line, which would hide a block that starts there. Such a label gets its own line (only at the start
-# of a block outside code, so "[server]  # comment" inside a fence stays as it is).
-LABEL = re.compile(r"^(\[[^\[\]\n]{1,80}\]) +(?=`{3}|~{3}|#{1,6}\s|\||>)")
+# A leading profile prefix would otherwise hide a Markdown block on the same line.
+BLOCK_START = re.compile(r"`{3}|~{3}|#{1,6}\s|\||>")
 
 
 def size(text):
@@ -188,6 +186,9 @@ def inline(text, plain=False):
 
 
 def paragraph_line(line):
+    prefix = reply_prefix.match(line)
+    if prefix:  # The label is literal even when it contains Markdown emphasis markers.
+        return esc(prefix[0]) + inline(line[prefix.end():])
     if RULE.match(line):
         return "──────────"
     m = BULLET.match(line)
@@ -201,19 +202,6 @@ def paragraph_line(line):
 
 
 # --- Tables ---------------------------------------------------------------------
-
-
-def split_row(line):
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|") and not s.endswith("\\|"):
-        s = s[:-1]
-    return [c.strip().replace("\\|", "|") for c in CELL_SPLIT.split(s)]
-
-
-def is_separator(line):
-    return "|" in line and "-" in line and all(SEP_CELL.fullmatch(c) for c in split_row(line))
 
 
 def render_table(header, sep, body):
@@ -286,11 +274,15 @@ def parse(text):
 
     while i < len(lines):
         line = lines[i]
-        label = LABEL.match(line) if i == 0 or not lines[i - 1].strip() else None
+        label = reply_prefix.match(line) if i == 0 or not lines[i - 1].strip() else None
+        table = i + 1 < len(lines) and starts_table(line, lines[i + 1])
         if label:
-            flush()
-            blocks.append(Block("para", [label.group(1)], label.group(1)))
-            line = lines[i] = line[label.end():]
+            body = line[label.end():].lstrip(" ")
+            # Legacy inline labels before a leading pipe add an extra cell. Keep actual header cells intact.
+            if BLOCK_START.match(body) and (not table or len(split_row(line)) > len(split_row(lines[i + 1]))):
+                flush()
+                blocks.append(Block("para", [label[0]], label[0]))
+                line = lines[i] = body
         fence = FENCE.match(line)
         if fence:
             flush()
@@ -306,7 +298,7 @@ def parse(text):
             flush()
             i += 1
             continue
-        if "|" in line and i + 1 < len(lines) and is_separator(lines[i + 1]):
+        if table:
             flush()
             j = i + 2
             while j < len(lines) and lines[j].strip() and "|" in lines[j]:
@@ -503,7 +495,6 @@ def chunks(text, limit=4000):
     return out
 
 
-PROCESS_LABEL = "Earlier messages"
 PROCESS_CUT = "… older part cut"
 
 
@@ -565,8 +556,8 @@ def process_block(body, cut=False):
     if not balanced(inner):
         inner = esc(safe)
     mark = f"<i>{esc(PROCESS_CUT)}</i>\n" if cut else ""
-    rendered = f"<b>{esc(PROCESS_LABEL)}</b>\n<blockquote expandable>{mark}{inner}</blockquote>"
-    plain = f"{PROCESS_LABEL}\n" + (f"{PROCESS_CUT}\n" if cut else "") + safe
+    rendered = f"<b>{esc(reply_prefix.PROCESS_LABEL)}</b>\n<blockquote expandable>{mark}{inner}</blockquote>"
+    plain = f"{reply_prefix.PROCESS_LABEL}\n" + (f"{PROCESS_CUT}\n" if cut else "") + safe
     return MessageChunk(rendered, plain, "", "")
 
 
