@@ -108,7 +108,7 @@ import host_config  # same directory
 import job_routes
 from devjobs import job_failures
 from chat import mail_turns
-from chat import chat_files, chat_quotes
+from chat import chat_files, chat_quotes, reply_prefix
 from ra_common import Failed, destinations
 from tracing import tracing, turn_record
 from chat import chat_reply, owner_notice, reasoning, task_execution, transcript_record, unattended_turn
@@ -316,13 +316,15 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
 
 
 def labeled(profile, reply):
-    return f"[{profile}] {reply}"
+    return reply_prefix.Prefix(profile).apply(reply)
 
 
-def answer_of(reply, decorate):
-    """An owner chat turn's reply as the channel gets it -> (text, process). text: the final answer through
-    decorate (the profile label, notes); process: turn_channel.Process with the earlier messages kept
-    (chat_reply.Reply), whose joined text goes through decorate too, or None when there are none."""
+def answer_of(reply, prefix=None, history_note=None):
+    """Apply the same prefix and history note to the final answer and the joined fallback text.
+    The channel gets the final answer and, when present, the earlier messages as a Process."""
+    def decorate(text):
+        return chat_handoff.with_noted(history_note, prefix.apply(text) if prefix else text)
+
     kept = getattr(reply, "process", ())
     if not kept:
         return decorate(str(reply)), None
@@ -453,7 +455,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     with turn.lock:
         chat = state.get(key) or {}
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
-        profile_id = chat_selection.profile_id(chat, default_agent())
+        default = default_agent()
+        profile_id = chat_selection.profile_id(chat, default)
         context = chat_idle.context_line(chat.get("ctx"))
         handoff = chat_handoff.pending(chat)  # Switch model ▸: the history goes with this message
     user_text = (message if msg.get("command") == "stay" else msg.get("text")) or ""
@@ -476,6 +479,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         unavailable, catalog_failed = "The profile catalog is unreadable.", True
     dest = chat_selection.target(profile_id, registry)
     label = chat_selection.name(profile_id, registry)
+    is_default = profile_id == chat_selection.legacy_id(default)
     model = dest.alias if dest else None
     selected = job_routes.make_selection("chat", dest, "selected", "selected", ordered=True,
                                          ref=destinations.Ref(profile_id))
@@ -612,10 +616,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             if route is None:
                 limit_notice(channel, msg, label, limit, note=fallback_note, last=history_note)
         else:
-            def decorate(text):
-                plain = failed or profile_id == chat_selection.legacy_id(default_agent())
-                return chat_handoff.with_noted(history_note, text if plain else labeled(label, text))
-            display, process = answer_of(reply, decorate)
+            prefix = reply_prefix.for_attempt(label, trace, is_default=is_default)
+            display, process = answer_of(reply, prefix, history_note)
             buttons = answer_buttons(channel, failed)
             answer = send_turn_reply(channel, msg, display, inbound, buttons=buttons, process=process)
             ids, parts = answer.ids, answer.parts

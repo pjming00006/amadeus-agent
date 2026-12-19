@@ -82,7 +82,35 @@ class ReasoningTest(BridgeBase):
         self.assertEqual(self.launches, [("codex", None if not i else "saved", effort, conv)
                                         for i, effort in enumerate(["low", "high", "ultra", "high",
                                                                     "medium", "high", "low"])])
+        self.assertEqual([t for t in self.tg.texts() if t.endswith("Reply")],
+                         [f"[Research · {effort}] Reply" for _, _, effort, _ in self.launches])
         self.assertEqual(self.state["1"]["profile_id"], self.profile.id)
+
+    def test_default_profile_shows_only_overrides(self):
+        self.dispatch("/new claude-main")
+        self.receive("first")
+        self.assertEqual(self.tg.texts()[-1], "Reply")
+        self.receive("/reasoning set high")
+        self.receive("next")
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · high] Reply")
+        self.receive("/reasoning once ultra -- try this")
+        self.assertIn("Reasoning skipped", self.tg.texts()[-2])
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · default] Reply")
+        self.receive("again")
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · high] Reply")
+        self.receive("/reasoning reset")
+        self.receive("last")
+        self.assertEqual(self.tg.texts()[-1], "Reply")
+
+    def test_provider_default_and_quote_after_resume(self):
+        self.dispatch("/new codex-main")
+        self.receive("first")
+        self.assertEqual(self.tg.texts()[-1], "[codex-main · default] Reply")
+        self.receive("why?", reply_to_message={"from": {"id": 99, "is_bot": True},
+                                               "message_id": self.tg.sent[-1]["ids"][-1],
+                                               "text": self.tg.texts()[-1]})
+        self.assertIn("> Reply", self.prompt)
+        self.assertNotIn("[codex-main · default]", self.prompt)
 
     def test_english_control_boundaries(self):
         self.receive("/reasoning set medium")
@@ -130,7 +158,7 @@ class ReasoningTest(BridgeBase):
         self.assertTrue(any(e.get("action") == "bridge.reasoning" and e["outcome"] == "refused"
                             for e in self.events))
 
-    def test_fallback_rechecks_level_and_does_not_leak(self):
+    def retry_once_on(self, agent):
         real = tb.run_agent
 
         def limited(*args, **kwargs):
@@ -140,16 +168,27 @@ class ReasoningTest(BridgeBase):
             return result
 
         with mock.patch.object(tb, "run_agent", side_effect=limited), \
-                mock.patch.object(tb.host_config, "chat_fallback", return_value=["claude"]):
+                mock.patch.object(tb.host_config, "chat_fallback", return_value=[agent]):
             self.receive("/reasoning once ultra -- /new is task text")
+
+    def test_fallback_can_send_the_level_skipped_on_the_first_attempt(self):
+        self.dispatch("/new claude-main")
+        self.retry_once_on("codex")
+        self.assertEqual([(x[0], x[2]) for x in self.launches], [("claude", None), ("codex", "ultra")])
+        self.assertEqual(self.tg.texts()[-1], "[codex-main · ultra] Reply")
+
+    def test_fallback_rechecks_level_and_does_not_leak(self):
+        self.retry_once_on("claude")
         self.assertEqual([(x[0], x[2]) for x in self.launches], [("codex", "ultra"), ("claude", None)])
         self.assertTrue(self.prompt.endswith("/new is task text"))
         self.assertTrue(any("Reasoning skipped" in t for t in self.tg.texts()))
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · default] Reply")
         self.receive("/reasoning")
         self.assertIn("Last request: ultra", self.tg.texts()[-1])
         self.assertIn("Last CLI setting: Provider default", self.tg.texts()[-1])
         self.receive("more")
         self.assertIsNone(self.launches[-1][2])
+        self.assertEqual(self.tg.texts()[-1], "Reply")
 
     def test_barrier_and_next_substantive_turn(self):
         change = self.bridge.settings_barrier.submit("1", 1, {}, "new", lambda _: None, skip=lambda: None)
@@ -166,15 +205,18 @@ class ReasoningTest(BridgeBase):
             change.finish("ok")
         self.run_pending()
         self.assertEqual([x[2] for x in self.launches], ["medium", "high"])
+        self.assertEqual(self.tg.texts()[-2:], ["[Research · medium] Reply", "[Research · high] Reply"])
         self.receive("/reasoning once ultra")
         self.receive("/reasoning reset")
         self.receive("after reset")
         self.assertEqual(self.launches[-1][2], "low")
+        self.assertEqual(self.tg.texts()[-1], "[Research · low] Reply")
 
     def test_scheduled_turn_neither_inherits_nor_consumes(self):
         self.receive("/reasoning set high")
         self.receive("/reasoning once ultra")
         self.dispatch("scheduled", task={"id": "t1234", "agent": self.profile.id, "account_source": "inherited"})
+        self.assertNotIn("· low]", self.tg.texts()[-1])
         self.receive("next")
         self.receive("later")
         self.assertEqual([x[2] for x in self.launches], ["low", "ultra", "high"])
@@ -189,6 +231,7 @@ class ReasoningTest(BridgeBase):
         self.dispatch("", command="stay", token=switch["buttons"][0][1].split(":")[-1])
         self.assertEqual([(x[0], x[2]) for x in self.launches[-2:]], [("codex", "high"), ("claude", "high")])
         self.assertTrue(self.prompt.endswith("compare these"))
+        self.assertEqual(self.tg.texts()[-1], "[claude-main · high] Reply")
 
     def test_failed_start_keeps_previous_launch(self):
         self.receive("first")

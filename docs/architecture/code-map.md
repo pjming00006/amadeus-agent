@@ -148,6 +148,7 @@ host/systemd/remote-agent-slack.service   opt-in always-on Slack service and pri
 host/lib/chat/telegram_bridge.py Telegram chat bridge startup: config checks, the Telegram channel, then the queue loop
 host/lib/chat/chat_bridge.py    platform-neutral queue loop (Bridge): SQS poll, dispatch, delete; ticks the chat features
 host/lib/chat/turn_core.py      platform-neutral turn core: chat state, run_agent, handle, chat_turn, usage-limit notice, tasks
+host/lib/chat/reply_prefix.py   interactive reply labels, launch effort and recognition in quotes
 host/lib/chat/reasoning.py      conversation and one-turn reasoning settings, launch status and notices
 host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter

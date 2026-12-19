@@ -18,6 +18,7 @@ import string
 from typing import NamedTuple
 import unicodedata
 
+from chat import reply_prefix
 from chat.notice_format import MD_SPECIAL
 
 PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
@@ -61,10 +62,8 @@ TASK = re.compile(r"^\[([ xX])\]\s+")
 RULE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 SEP_CELL = re.compile(r"\s*:?-+:?\s*")
 CELL_SPLIT = re.compile(r"(?<!\\)\|")
-# "[codex] ```..." / "[codex] | a |": labeled() puts the agent label in front of the reply's first
-# line, which would hide a block that starts there. Such a label gets its own line (only at the start
-# of a block outside code, so "[server]  # comment" inside a fence stays as it is).
-LABEL = re.compile(r"^(\[[^\[\]\n]{1,80}\]) +(?=`{3}|~{3}|#{1,6}\s|\||>)")
+# A leading profile prefix would otherwise hide a Markdown block on the same line.
+BLOCK_START = re.compile(r"`{3}|~{3}|#{1,6}\s|\||>")
 
 
 def size(text):
@@ -188,6 +187,9 @@ def inline(text, plain=False):
 
 
 def paragraph_line(line):
+    prefix = reply_prefix.match(line)
+    if prefix:  # The label is literal even when it contains Markdown emphasis markers.
+        return esc(prefix[0]) + inline(line[prefix.end():])
     if RULE.match(line):
         return "──────────"
     m = BULLET.match(line)
@@ -286,11 +288,14 @@ def parse(text):
 
     while i < len(lines):
         line = lines[i]
-        label = LABEL.match(line) if i == 0 or not lines[i - 1].strip() else None
+        label = reply_prefix.match(line) if i == 0 or not lines[i - 1].strip() else None
+        table = "|" in line and i + 1 < len(lines) and is_separator(lines[i + 1])
         if label:
-            flush()
-            blocks.append(Block("para", [label.group(1)], label.group(1)))
-            line = lines[i] = line[label.end():]
+            body = line[label.end():].lstrip(" ")
+            if table or BLOCK_START.match(body):
+                flush()
+                blocks.append(Block("para", [label[0]], label[0]))
+                line = lines[i] = body
         fence = FENCE.match(line)
         if fence:
             flush()
@@ -306,7 +311,7 @@ def parse(text):
             flush()
             i += 1
             continue
-        if "|" in line and i + 1 < len(lines) and is_separator(lines[i + 1]):
+        if table:
             flush()
             j = i + 2
             while j < len(lines) and lines[j].strip() and "|" in lines[j]:

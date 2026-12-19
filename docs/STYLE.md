@@ -185,8 +185,9 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
   7 characters (`Deploy abc1234`).
 - **Links:** a bare URL on its own `Link: <url>` line; link previews off. In agent replies a Markdown
   link is fine.
-- **Agent/account labels:** `claude (main)`, `codex (alt)` (`accounts.label()`). A reply from a
-  non-default agent or non-default account starts with `[codex]` or `[claude (alt)]` (`labeled()`).
+- **Agent/account labels:** `claude (main)`, `codex (alt)` (`accounts.label()`). Interactive replies show
+  the answering profile and the setting sent to the CLI, such as `[main · high]` or `[alt · default]`
+  (`reply_prefix.py`). The default profile shows the label only for an override or a fallback.
 - **Quoted titles:** conversation titles in straight double quotes: `Conversation: "Hotel in Kyoto"`.
 
 ## 6. Agent replies (chat and scheduled runs)

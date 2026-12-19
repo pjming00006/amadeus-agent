@@ -14,9 +14,7 @@ It's only context: slash commands are parsed from the owner's own text before th
 Someone else's message (another chat, or a forward) is marked as not the owner's instructions.
 """
 
-import re
-
-from chat import chat_selection, conversations
+from chat import chat_selection, conversations, reply_prefix
 from chat.owner_notice import Origin
 from chat.text_turn import AuthenticatedActor, Destination, InboundText, MessageRef
 from tracing import tracing
@@ -79,17 +77,12 @@ def one_line(value, limit=NAME_MAX):
 
 
 def strip_label(quoted, agents):
-    """Drop the "[codex] " / "[claude (alt)] " prefix labeled() puts on the bridge's replies,
-    only for a known agent so a quoted "[todo] ..." stays."""
     try:
         _, registry = chat_selection.catalog()
     except chat_selection.Failed:
         registry = {}
     labels = {*(agents or ()), *(d.label for d in registry.values()), *(d.ref.id for d in registry.values())}
-    names = "|".join(re.escape(label) for label in sorted(labels))
-    if not names:
-        return quoted
-    return re.sub(rf"\A\[(?:{names})(?: \([a-z0-9_-]{{1,32}}\))?\] ", "", quoted, count=1)
+    return reply_prefix.strip_known(quoted, labels)
 
 
 def quote_line(line):

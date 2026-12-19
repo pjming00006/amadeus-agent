@@ -133,6 +133,21 @@ class FormatTest(unittest.TestCase):
         out = tr.with_reply("why?", {"from": "bot", "text": "[claude (alt)] line 1\nline 2"}, ["claude"])
         self.assertEqual(out, "[Replying to the bot's message:]\n> line 1\n> line 2\n\nwhy?")
 
+    def test_old_and_new_bot_labels_inline_and_above_blocks(self):
+        for label in ("[main]", "[main (alt)]", "[main · default]", "[main · next_mode-2]"):
+            for space in (" ", "\n\n"):
+                with self.subTest(label=label, space=space):
+                    out = tr.with_reply("why?", {"from": "bot", "text": label + space + "[todo] fix"}, ["main"])
+                    self.assertEqual(out, "[Replying to the bot's message:]\n> [todo] fix\n\nwhy?")
+
+    def test_unrelated_brackets_and_owner_prefixes_survive(self):
+        for who, text in (("owner", "[main · high] task"), ("bot", "[todo · high] task"),
+                          ("bot", "[main · high priority] task"), ("bot", "[main · high](url)"),
+                          ("bot", "See [main · high] task")):
+            with self.subTest(who=who, text=text):
+                out = tr.with_reply("ok", {"from": who, "text": text}, ["main"])
+                self.assertIn("> " + text, out)
+
     def test_owner_label_kept(self):
         out = tr.with_reply("ok", {"from": "owner", "text": "[codex] is it?"}, ["codex"])
         self.assertEqual(out, "[Replying to the owner's earlier message:]\n> [codex] is it?\n\nok")

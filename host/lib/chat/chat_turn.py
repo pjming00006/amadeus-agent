@@ -14,7 +14,7 @@ from dataclasses import replace
 import job_routes
 import named_profiles
 import route_dispatch
-from chat import owner_notice, reasoning
+from chat import owner_notice, reasoning, reply_prefix
 from chat import chat_handoff, chat_idle, chat_reply, chat_selection, conversations, transcript_record
 from chat.chat_history import remember
 from chat.chat_reply import limit_note, parse_reply, profile_error
@@ -440,8 +440,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
             outcome = transcript_record.reply_outcome(trace, limited=True)
             return continue_route(tb, channel, state, key, msg, agents, turn, route, label, limit, note, trace_id,
                                   inbound=inbound, last=history_note)
-        display, process = tb.answer_of(reply, lambda text: chat_handoff.with_noted(
-            history_note, text if failed else tb.labeled(label, text)))
+        display, process = tb.answer_of(reply, reply_prefix.for_attempt(label, trace), history_note)
         buttons = tb.answer_buttons(channel, failed)
         answer = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons,
                                     process=process)
