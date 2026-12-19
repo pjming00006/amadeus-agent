@@ -47,11 +47,12 @@ class Run:
     task: dict = field(default_factory=dict)  # that task as stored now ({} when it's gone, off or unreadable)
 
 
-def run_of(req, lookup):
-    """The Run behind a signed request. lookup(task_id) -> the stored task dict of an enabled schedule, or None."""
+def run_of(req, lookup, is_task_id):
+    """The Run behind a signed request. lookup(task_id) -> the stored task dict of an enabled schedule, or None;
+    is_task_id: the task store's own id check (tasks.is_task_id), so the id format lives in one place."""
     kind = req.get("origin_kind")
     task_id = req.get("origin_task") if kind in SCHEDULED else None
-    task_id = task_id if isinstance(task_id, str) and re.fullmatch(r"[tfc][0-9a-f]{4}", task_id) else None
+    task_id = task_id if is_task_id(task_id) else None
     task = (lookup(task_id) or {}) if task_id else {}
     return Run(kind, task_id, task if isinstance(task, dict) and task.get("id") == task_id else {})
 

@@ -1174,6 +1174,8 @@ def card(s, t, now=None):
     if d["timezone"] != tz_name():
         lines.append(f"  Time zone: {d['timezone']}")
     lines.append(f"  Chat: {d['chat']}")
+    if d.get("grants"):
+        lines.append(f"  Grants: {grants.describe(d['grants'])}")
     extra = [d["until"] and f"until {d['until']}"]
     if d.get("preferences"):
         lines.append(f"  Execution settings: {task_preferences.summary(d['preferences'])}")
@@ -1665,7 +1667,7 @@ def origin_run(req):
         except (schedule_store.NotFound, KeyError, TypeError, ValueError):
             return None
         return t if s.enabled and s.id == task_id else None
-    return grants.run_of(req, lookup)
+    return grants.run_of(req, lookup, is_task_id)
 
 
 def request_pin(req):

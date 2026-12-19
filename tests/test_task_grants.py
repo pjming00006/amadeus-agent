@@ -56,14 +56,14 @@ class GrantsModuleTest(unittest.TestCase):
 
     def test_run_of_takes_only_roots_fields(self):
         stored = {"t1111": {"id": "t1111", "grants": ["checkin.create"]}}
-        run = grants.run_of({"origin_kind": "task", "origin_task": "t1111"}, stored.get)
+        run = grants.run_of({"origin_kind": "task", "origin_task": "t1111"}, stored.get, tasks.is_task_id)
         self.assertTrue(grants.may(run, "checkin.create"))
         for req in ({"origin_kind": None, "origin_task": "t1111"},  # a chat turn has no firing task
                     {"origin_kind": "task", "origin_task": "T1111"},
                     {"origin_kind": "task"}):
             with self.subTest(req=req):
-                self.assertEqual(grants.run_of(req, stored.get).task, {})
-        gone = grants.run_of({"origin_kind": "task", "origin_task": "t1111"}, lambda _: None)
+                self.assertEqual(grants.run_of(req, stored.get, tasks.is_task_id).task, {})
+        gone = grants.run_of({"origin_kind": "task", "origin_task": "t1111"}, lambda _: None, tasks.is_task_id)
         self.assertFalse(grants.may(gone, "checkin.create"))
 
 
@@ -127,6 +127,29 @@ class LambdaGrantsTest(unittest.TestCase):
         self.assertNotIn("created_by", listed[out["id"]])
         details = support.LAMBDA_ACTIVITY[0]["details"]
         self.assertEqual((details["grants"], support.LAMBDA_ACTIVITY[0]["action"]), (["checkin.create"], "create"))
+
+    def test_owner_task_cards_show_grants(self):
+        held, bare = self.confirmed(grants=["checkin.create"]), self.confirmed(summary="Plain")
+        cards = {tid: tasks.card(*tasks.get(tid))[0] for tid in (held["id"], bare["id"])}
+        self.assertIn("  Grants: checkin.create (its runs may set check-ins)", cards[held["id"]].splitlines())
+        self.assertNotIn("Grants", cards[bare["id"]])
+
+    def test_edit_and_move_keep_the_grants(self):
+        held = self.confirmed(grants=["checkin.create"])
+        settings = {}
+        with mock.patch.object(tasks.task_settings, "read", lambda s, t: (dict(settings), "e1")), \
+                mock.patch.object(tasks.task_settings, "write", lambda tid, state, etag: settings.update(state) or "e2"), \
+                mock.patch.object(tasks.email_approval, "owner_chat", lambda: "42"):
+            out = tasks.handle_request(self.sign({"action": "edit", "id": held["id"], "chat_id": "7", "user_id": "42",
+                                                  "preferences": {"reasoning_effort": "low"},
+                                                  "grants": ["checkin.create", "made.up"]}))
+            self.assertTrue(out["ok"], out)
+        self.assertEqual(self.stored(held["id"])["grants"], ["checkin.create"])
+        self.assertNotIn("grants", json.dumps(settings))
+        tasks.retarget(held["id"], self.stored(held["id"]), wake.chat("42"))  # a confirmed move or a migrated group
+        self.assertEqual(self.stored(held["id"])["grants"], ["checkin.create"])
+        self.assertEqual(str(self.stored(held["id"])["chat_id"]), "42")
+        self.assertTrue(self.checkin("task", held["id"])["ok"])
 
     def test_no_grant_leaves_the_card_and_task_as_before(self):
         out = self.confirmed()

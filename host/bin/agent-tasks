@@ -251,8 +251,8 @@ def trace(action, out, refused=None, to_chat=None, kind=None):
     if kind == "todo":
         meta["kind"] = kind
     grant = out.get("grant") if isinstance(out, dict) and isinstance(out.get("grant"), dict) else {}
-    if grant.get("outcome") in ("used", "refused") and re.fullmatch(r"[a-z][a-z0-9_.]{0,63}", str(grant.get("name"))):
-        meta.update(grant=grant["name"], grant_outcome=grant["outcome"])
+    if grant.get("outcome") in ("used", "refused") and isinstance(grant.get("name"), str):
+        meta.update(grant=grant["name"][:64], grant_outcome=grant["outcome"])  # the wake bot's fixed grant name
     if isinstance(out, dict) and isinstance(out.get("grants"), list):
         meta["grants"] = len(out["grants"])
     tracing.write_action("agent-tasks", f"tasks.{action}", outcome, refused or (None if ok else "lambda"), **meta)
