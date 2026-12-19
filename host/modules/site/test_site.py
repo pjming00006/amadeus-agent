@@ -15,9 +15,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from unittest import mock
 
-from test_ra_app import Base, HAVE_GIT, ROOT, ra
-from test_host_tools import flat
 import prompt_profile
+from test_host_tools import flat
+from test_ra_app import HAVE_GIT, ROOT, Base, ra
 
 HERE = pathlib.Path(__file__).parent
 SETTINGS = {"site_stats_repo": "example-owner/example-site", "site_control_repo": "example-owner/example-site",
@@ -92,9 +92,11 @@ class SiteAppTest(Base):
 
 
 class AttachmentTest(SiteAppTest):
-    def prompts(self, settings):
-        with mock.patch.object(prompt_profile, "RA_ROOT", self.tmp):
-            return [prompt_profile.instructions(agent, "Asia/Tokyo", "Sat 12:00", "/f", settings)
+    def prompts(self):
+        # Chat and scheduled turns rely on instructions() reading the host configuration.
+        with mock.patch.object(prompt_profile, "RA_ROOT", self.tmp), \
+                mock.patch.object(prompt_profile.host_config, "HOST_CONFIG", self.config):
+            return [prompt_profile.instructions(agent, "Asia/Tokyo", "Sat 12:00", "/f")
                     for agent in ("claude", "local")]
 
     def test_detach_preserves_existing_pins_history_and_secrets(self):
@@ -104,7 +106,7 @@ class AttachmentTest(SiteAppTest):
         clean = self.ok("--list")
         for path in pathlib.Path(ra.MANIFEST_DIR).glob("*.json"):
             self.assertIn(path.stem + "  ", clean)
-        prompts = self.prompts({})
+        prompts = self.prompts()
         for text in [clean, self.install(), self.ok("--help"), *prompts,
                      (prompt_profile.TOOLS_DIR / "ra-app.md").read_text()]:
             self.assertNotRegex(text, r"siteStats|siteControl|website|ra-archive|--conversation")
@@ -114,11 +116,12 @@ class AttachmentTest(SiteAppTest):
             self.assertIn("agent_settings", err)
         self.config.write_text(json.dumps({"settings": SETTINGS}))
         self.install()
-        for prompt in self.prompts(SETTINGS):
+        attached = self.prompts()
+        for prompt in attached:
             self.assertIn("siteStats report", prompt)
             self.assertIn(str(self.module / "apps/siteControl.md"), prompt)
         saved = {}
-        for app in apps:
+        for app, verb in apps.items():
             self.assertIn(app, self.ok("--list"))
             # Outputs of the previous runner with these settings. Neither path nor policy
             # metadata may change the deployed digest or destination-specific filenames.
@@ -132,12 +135,12 @@ class AttachmentTest(SiteAppTest):
             else:
                 state["repo"] = repo
             ra.save_state(app, state)
-            ra.record_run(app, verb=apps[app], phase="read", sha="a" * 12, exit=0, seconds=1)
+            ra.record_run(app, verb=verb, phase="read", sha="a" * 12, exit=0, seconds=1)
             for name in ra.load_manifest(app)["secrets"]:
                 ra.write_private(os.path.join(ra.secret_dir(app), name + suffix), "b" * 64, owner=self.ident)
             saved[app] = self.ok(app, "status")
             self.assertIn("Pinned: " + "a" * 12, saved[app])
-            self.assertIn(apps[app] + " read", saved[app])
+            self.assertIn(verb + " read", saved[app])
             for name in ra.load_manifest(app)["secrets"]:
                 self.assertIn(name + ": set", saved[app])
 
@@ -150,8 +153,9 @@ class AttachmentTest(SiteAppTest):
         for removed in (False, True):
             if removed:
                 self.module.rename(self.tmp / "detached")
+                self.config.write_text(json.dumps({"settings": SETTINGS}))
             self.assertEqual(self.ok("--list"), clean)
-            self.assertEqual(self.prompts(SETTINGS if removed else {}), prompts)
+            self.assertEqual(self.prompts(), prompts)
             self.assertNotIn("siteControl", self.ok("--help"))
             install = self.install()
             for app, verb in apps.items():
@@ -163,8 +167,8 @@ class AttachmentTest(SiteAppTest):
             self.assertEqual(contents(), before)
             self.assertFalse(self.runs or self.proposals())
         (self.tmp / "detached").rename(self.module)
-        self.config.write_text(json.dumps({"settings": SETTINGS}))
         self.install()
+        self.assertEqual(self.prompts(), attached)
         for app in apps:
             self.assertEqual(self.ok(app, "status"), saved[app])
 
@@ -188,7 +192,7 @@ class AttachmentTest(SiteAppTest):
                                            ("site_control_host", "siteStats", "siteControl")):
             settings = dict(SETTINGS, **{omitted: ""})
             self.config.write_text(json.dumps({"settings": settings}))
-            for text in [self.ok("--list"), *self.prompts(settings)]:
+            for text in [self.ok("--list"), *self.prompts()]:
                 self.assertIn(active, text)
                 self.assertNotIn(inactive, text)
 
