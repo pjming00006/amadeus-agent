@@ -155,7 +155,7 @@ def deliver(notices, chat, text, owner, what, note=None, *, trace_id=None, **kw)
 
 def send(notices, default, text, owner, job_id, **kw):
     """Send a job notice to the configured dev destination."""
-    return notices.send_text(owner_notice.Dev(default, owner, job_id), text, **kw).ids or []
+    return notices.send_text(owner_notice.Dev(default, owner, job_id), text, **kw)
 
 
 # --- /devchat (the chat bridge, lib/chat/bridge_controls.py) -----------------------------------------------

@@ -19,6 +19,7 @@ import threading
 import time
 
 import awake_holds
+from chat.notice_format import notice
 from devjobs import dev_job_decision as decisions
 from devjobs.github_auth import GitHubRateLimited
 from devjobs.job_queue import job_claim_lock
@@ -55,10 +56,10 @@ def recover_interrupted(job, tg, default_chat, reason, error):
     dj.job_failures.report(job)
     gates = dj.dev_job_gates
     held = job in gates.held_leases(dj.list_jobs(), gates.load())
-    msg = "❌ " + dj.notice(f"Job {job['id']} failed", ("Reason", error), gates.hold_notice(job) if held else None)
-    buttons = {"buttons": gates.release_buttons(job, "lease")} if held else {}
-    tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"],
-                            trace_id=job.get("trace_id"), **buttons)
+    msg = notice(f"❌ Job {job['id']} failed", ("Reason", error), gates.hold_notice(job) if held else None,
+                 "Release lets overlapping jobs start." if held else None)
+    if tg:
+        gates.send_update(job, tg, job.get("chat_id") or default_chat, default_chat, msg, held)
 
 
 def spawn(job, tg, default_chat):
@@ -187,7 +188,7 @@ def announce(released, tg, default_chat):
 def send_decision(job, tg, default_chat, title, *lines):
     dj = _dj()
     if tg:
-        msg = dj.notice(title, ("Job", job["id"]), *lines)
+        msg = notice(title, ("Job", job["id"]), *lines)
         dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"],
                          trace_id=job.get("trace_id"))
 

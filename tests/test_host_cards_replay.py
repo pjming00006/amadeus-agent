@@ -1,9 +1,9 @@
-"""Host cards and notices reach Telegram exactly as before notice text became platform-neutral.
+"""Replay host cards, including the summary-first PR sync and job decision layouts.
 
 Each case drives the real code (the pinned overview, the per-group conversation card, and notice() cards with
 buttons from pr_sync, job_failures and dev_job_gates) through telegram_notices.TelegramNotices and a Bot API
 client that only records. tests/fixtures/host_cards.json holds what the code at BASELINE asked Telegram to do,
-recorded by this file before notice_format.py existed. To record it again from that code:
+except for the PR sync and job decision cards, refreshed for their new layout. Original recording procedure:
 
     git archive <BASELINE> | tar -x -C "$(mktemp -d)"     (call that directory BASE)
     cp tests/test_host_cards_replay.py BASE/tests/
@@ -238,8 +238,8 @@ def notice_cases():
     cases["pr_sync conflicts card"] = client.take()
 
     job = {"id": "ab12cd", "pr_url": "https://github.com/o/r/pull/76?a=1&b=<2>",
-           "decision": {"kind": "early", "findings": [f"major: {ODD}", "minor: 设置 `x`"]}}
-    notices.send_text(owner_notice.Origin(OWNER), job_failures.plain_decision_card(job, "🛠 Job ab12cd review 1"),
+           "decision": {"kind": "early", "round": 1, "state": "waiting", "findings": [f"major: {ODD}", "minor: 设置 `x`"]}}
+    notices.send_text(owner_notice.Origin(OWNER), job_failures.decision_card(job, "🛠 Job ab12cd needs a decision"),
                       buttons=job_failures.decision_buttons(job, "accept"))
     cases["job_failures decision card"] = client.take()
     notices.send_dev(OWNER, job_failures.notice("🛠 Job ab12cd not investigated", ("Limit", "3 per day"),

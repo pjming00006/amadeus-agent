@@ -149,7 +149,8 @@ class CommitTurnTest(unittest.TestCase):
 class EmailRelayTailTest(unittest.TestCase):
     def test_stderr_tail(self):
         p = types.SimpleNamespace(stderr=b"0123456789boom\n", returncode=3)
-        self.assertEqual(email_relay.stderr_tail(p, 4), "boom")
+        self.assertEqual(email_relay.stderr_tail(p, 4), "… boom")
+        self.assertEqual(email_relay.stderr_tail(p, 14), "0123456789boom")
         self.assertEqual(email_relay.stderr_tail(types.SimpleNamespace(stderr=b" \n", returncode=3), 4), "exit 3")
 
 

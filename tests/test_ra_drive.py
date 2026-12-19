@@ -645,9 +645,9 @@ class ShareBase(Base):
         prop = [c["drive_proposal"] for c in self.bot.calls if "drive_proposal" in c][-1]
         return prop["id"], prop["hash"], prop["text"]
 
-    def tap(self, data, text, user=42, secret="s", markup=None):
+    def tap(self, data, text, user=42, secret="s", markup=None, entities=()):
         cq = {"id": "q1", "from": {"id": user}, "data": data,
-              "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": text, "entities": entities,
                           "reply_markup": support.approval_markup(data) if markup is None else markup}}
         h._secrets["telegram-webhook-secret"] = "s"
         return telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
@@ -865,6 +865,22 @@ class EndToEndTest(ShareBase):
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.drive.permissions), 1)
         self.assertIn("Shared", self.tg[-1][1]["text"])
+
+    def test_folded_share_cannot_hide_or_change_permission(self):
+        self.wire_lambda()
+        rid, rh, text = self.propose("share", "Reports/q3.pdf", "--to", FRIEND, "--role", "writer")
+        data = f"drive:s:{rid}:{rh}"
+        fold, = self.tg[-1][1]["entities"]
+        self.assertEqual(fold["type"], "expandable_blockquote")
+        self.assertIn("can EDIT", text.encode("utf-16-le")[:2 * fold["offset"]].decode("utf-16-le"))
+        self.tap(data, text, entities=[dict(fold, offset=0)])
+        self.assertEqual(self.queued, [])
+        self.tap(data, text.replace("can EDIT", "can READ"), entities=[fold])
+        self.assertEqual(self.approve(self.queued.pop()["drive_approval"])[0], 3)
+        self.assertEqual(self.drive.permissions, [])
+        self.tap(data, text, entities=[fold])
+        self.assertEqual(self.approve(self.queued.pop()["drive_approval"])[0], 0)
+        self.assertEqual(self.drive.permissions[0][1]["role"], "writer")
 
     def test_agent_made_message_cant_approve(self):
         self.wire_lambda()

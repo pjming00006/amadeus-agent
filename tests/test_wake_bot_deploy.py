@@ -2,10 +2,8 @@
 fake SSM, GitHub, CodeBuild and Telegram. No network, no AWS.
 """
 
-import html
 import json
 import os
-import re
 import types
 import unittest
 import urllib.error
@@ -122,12 +120,14 @@ class DeployTest(unittest.TestCase):
 
     def test_overview_shows_head_commits_and_buttons(self):
         r = self.reply()
-        self.assertEqual(r["parse_mode"], "HTML")
+        self.assertNotIn("parse_mode", r)
         text = r["text"]
-        self.assertTrue(text.startswith("🚀 <b>Deploy main</b>\nMain: <b>aaaaaaa</b> Add &lt;deploy&gt; buttons &amp; docs"),
+        self.assertTrue(text.startswith("🚀 Deploy main\nMain: aaaaaaa"),
                         text)
         self.assertIn("Last deploy: bbbbbbb", text)
-        self.assertIn(f"<code>{HEAD}</code>", text)
+        self.assertIn(f"Commit: {HEAD}", text)
+        self.assertIn("Subject (unverified): Add <deploy> buttons & docs", text)
+        self.assertEqual([e["type"] for e in r["entities"]], ["bold", "expandable_blockquote"])
         self.assertLess(text.index("• second"), text.index("• first"))  # newest first
         self.assertIn(f"compare/{LAST}...{HEAD}", text)
         row = r["reply_markup"]["inline_keyboard"][0]
@@ -145,7 +145,7 @@ class DeployTest(unittest.TestCase):
         self.assertIn("\nAdvice: plain Deploy is fine; Now changes nothing here\n", text)
         self.gh.compare["files"] = [{"filename": "host/systemd/remote-agent.service"}]
         text = self.reply()["text"]
-        self.assertIn("Agent: restarts: its unit changed. Plain Deploy waits until it&#x27;s quiet for 10 min", text)
+        self.assertIn("Agent: restarts: its unit changed. Plain Deploy waits until it's quiet for 10 min", text)
         self.assertIn("Advice: plain Deploy is fine unless you need this in the agent right away", text)
 
     def test_overview_nothing_new(self):
@@ -193,7 +193,7 @@ class DeployTest(unittest.TestCase):
             self.assertNotIn("reply_markup", r, status)
             self.assertIn("⚠️ Main was rewritten: it no longer contains the last deploy (bbbbbbb).", r["text"])
             self.assertIn("/deploy will refuse it.", r["text"])
-            self.assertIn("make deploy-mark SHA=&lt;sha&gt;", r["text"])
+            self.assertIn("make deploy-mark SHA=<sha>", r["text"])
             self.assertNotIn("Not merged on GitHub", r["text"])
 
     def test_overview_raises_other_compare_errors_to_the_fallback(self):
@@ -261,7 +261,7 @@ class DeployTest(unittest.TestCase):
             self.gh.head = commit(sha, "older")
         r = self.reply()
         self.gh.head = commit(HEAD, "head")
-        msg = {"message_id": 5, "chat": {"id": 7}, "text": html.unescape(re.sub(r"<[^>]+>", "", r["text"])),
+        msg = {"message_id": 5, "chat": {"id": 7}, "text": r["text"], "entities": r["entities"],
                "reply_markup": r["reply_markup"]}
         return msg, {b["text"]: b["callback_data"] for b in r["reply_markup"]["inline_keyboard"][0]}
 
@@ -288,6 +288,22 @@ class DeployTest(unittest.TestCase):
         self.assertNotIn("older than main", r["text"])
         self.assertEqual(self.tg[0][0], "answerCallbackQuery")
 
+    def test_signed_overview_binds_text_and_exact_detail_range(self):
+        self.route()
+        msg, data = self.overview()
+        title, fold = msg["entities"]
+        button = data["Deploy aaaaaaa"]
+        self.refused(button, dict(msg, text=msg["text"].replace("Restarts:", "Unchanged:")))
+        for entities in ([title, dict(fold, offset=0)], [title, fold, fold],
+                         [title, fold, {"type": "spoiler", "offset": 2, "length": 8}]):
+            self.refused(button, dict(msg, entities=entities))
+        self.assertFalse(CODEBUILD.builds)
+        done = json.loads(self.tap(button, msg=msg)["body"])
+        self.assertEqual(done["entities"], msg["entities"])
+        units = done["text"].encode("utf-16-le")
+        after = units[2 * (fold["offset"] + fold["length"]):].decode("utf-16-le")
+        self.assertTrue(after.startswith("\n\n🚀 Deploying aaaaaaa"))
+
     def test_tap_on_older_message_says_so(self):
         self.route()
         msg, data = self.overview(OLD)
@@ -312,7 +328,8 @@ class DeployTest(unittest.TestCase):
         err = Exception("limit")
         err.response = {"Error": {"Code": "AccountLimitExceededException"}}
         CODEBUILD.error = err
-        r = self.tap(self.overview()[1]["Deploy aaaaaaa"])
+        msg, buttons = self.overview()
+        r = self.tap(buttons["Deploy aaaaaaa"], msg=msg)
         self.assertEqual(r["body"], "ok")  # no edit: buttons stay for a retry
         self.assertIn("already running", self.tg[0][1]["text"])
 

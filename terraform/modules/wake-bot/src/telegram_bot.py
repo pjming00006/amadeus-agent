@@ -25,7 +25,7 @@ import urllib.request
 
 import handler as h
 from telegram_inbound import group_chat
-from tgfmt import kept_bold, title_entities
+from tgfmt import result_edit, title_entities
 
 # The update types Telegram sends to the webhook (scripts/wake-setup.sh registers the same list; a test checks).
 ALLOWED_UPDATES = ["message", "callback_query", "message_reaction", "my_chat_member"]
@@ -100,7 +100,7 @@ def append_result(chat_id, msg, result, **extra):
     """Edit the tapped message to its text plus "\n\n<result>" (its bold title kept); without
     reply_markup in extra that also removes its buttons, so they can't be tapped twice."""
     return webhook_call("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
-                        entities=kept_bold(msg), text=f"{msg.get('text', '')}\n\n{result}", **extra)
+                        **result_edit(msg, result), **extra)
 
 
 def chat_body(chat_id, user_id, msg, text, **extra):

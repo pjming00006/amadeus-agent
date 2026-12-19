@@ -3,8 +3,8 @@ notices to Telegram.
 
 Rendering: a Card's Actions become an inline keyboard; each button's callback data is
 "<kind>:<action>[:<request_id>[:<token>]]" (Telegram allows 64 bytes; the deploy card's is the longest at 62).
-PLAIN cards go without any entities (taps on them accept only Telegram's automatic ones), TITLED cards with a bold
-first line, HTML cards with parse_mode HTML. Every card is sent without link previews.
+PLAIN cards omit title styling, TITLED cards bold the first line. Either can designate one secondary
+section. HTML cards use parse_mode HTML. Every card is sent without link previews.
 
 Answers: a reply is the webhook's response body, so it needs no extra request and no bot token. answer_long() splits
 a text over REPLY_TEXT_MAX UTF-16 units between its blank-line blocks, sends the first parts and returns the last.
@@ -34,11 +34,11 @@ import telegram_bot as tb
 from cards import FORMATTED, GROUP, HTML, OTHER, PLAIN, PRIVATE, TITLED, Sent, Tap
 from chat.telegram_failures import chat_failure_reason
 from telegram_inbound import REPLY_TEXT_MAX, group_chat
-from tgfmt import kept_bold, notice, split_messages, title_entities
+from tgfmt import notice, result_edit, size, split_messages, title_entities
 
 DATA = re.compile(r"([a-z]{1,16}):([A-Za-z0-9_-]{1,40})(?::([A-Za-z0-9_-]{1,64}))?(?::([A-Za-z0-9_-]{1,64}))?")
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
-# expandable blockquote, ...) can hide or disguise text, and the cards never have it.
+# expandable blockquote, ...) can hide or disguise text, so only a producer with a matching range can accept a fold.
 AUTO_ENTITIES = {"url", "email", "phone_number", "mention", "hashtag", "cashtag", "bot_command"}
 TEXT_MAX = 4096
 MEMBER_STATUSES = {"creator", "administrator", "member"}
@@ -50,8 +50,9 @@ MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "t
 
 def telegram_send(chat_id, text, **extra):
     """sendMessage (no link previews, bold title) -> the Bot API's answer. extra: reply_markup, title=False, ..."""
-    return tb.telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
-                           **tb.titled(text, extra))
+    # Read HTTP refusals for optional card entities so send() can retry fully visible text.
+    call = tb.telegram_answer if "entities" in extra else tb.telegram_api
+    return call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **tb.titled(text, extra))
 
 
 def telegram_reply(chat_id, text, **extra):
@@ -70,9 +71,42 @@ def keyboard(card):
                                 for row in card.actions]}
 
 
+def quote(text, detail):
+    if not detail or not text or text.count(detail) != 1:
+        return []
+    before, _, after = text.partition(detail)
+    if not before.endswith("\n") or (after and not after.startswith("\n")):
+        return []
+    return [{"type": "expandable_blockquote", "offset": size(before), "length": size(detail)}]
+
+
+def matches_detail(tap, detail, *, titled=False):
+    expected = quote(tap.text, detail)
+    if not expected or not isinstance(tap.formatting, list):
+        return False
+    if titled:
+        expected = title_entities(tap.text) + expected
+    explicit = [e for e in tap.formatting if not isinstance(e, dict) or e.get("type") not in AUTO_ENTITIES]
+    return explicit == expected and all(type(e[k]) is int for e in explicit for k in ("offset", "length"))
+
+
+def legacy_deploy_markup(tap, sha):
+    """Old HTML overview: only the known title, short head and exact commit could be styled."""
+    allowed = []
+    for kind, label, value in (("bold", "🚀 ", "Deploy main"), ("bold", "\nMain: ", sha[:7]),
+                               ("code", "\nCommit: ", sha)):
+        before, sep, _ = tap.text.partition(label + value)
+        if sep:
+            allowed.append({"type": kind, "offset": size(before + label), "length": size(value)})
+    return all(isinstance(e, dict) and (e in allowed or e.get("type") in AUTO_ENTITIES)
+               for e in tap.formatting or [])
+
+
 def extra(card):
     """sendMessage options for telegram_send / telegram_reply (which add the bold title unless title=False)."""
     out = {"parse_mode": "HTML"} if card.style == HTML else {} if card.style == TITLED else {"title": False}
+    if card.detail and (fold := quote(card.text, card.detail)):
+        out["entities"] = (title_entities(card.text) if card.style == TITLED else []) + fold
     if card.actions:
         out["reply_markup"] = keyboard(card)
     return out
@@ -88,7 +122,13 @@ def sent(answer):
 
 
 def send(card):
-    return sent(telegram_send(card.destination, card.text, **extra(card)))
+    options = extra(card)
+    result = sent(telegram_send(card.destination, card.text, **options))
+    if result.refused and "entities" in options and "entit" in (result.error or "").lower():
+        # Only retry definite formatting refusals. Never duplicate an ambiguous send.
+        options.pop("entities")
+        return sent(telegram_send(card.destination, card.text, **options))
+    return result
 
 
 def try_send(card):
@@ -164,8 +204,8 @@ def markup(text, entities):
         return FORMATTED
     if all(isinstance(e, dict) and e.get("type") in AUTO_ENTITIES for e in entities):
         return PLAIN
-    title = title_entities(text)
-    if all(isinstance(e, dict) and (e in title or e.get("type") in AUTO_ENTITIES) for e in entities):
+    explicit = [e for e in entities if not isinstance(e, dict) or e.get("type") not in AUTO_ENTITIES]
+    if explicit == title_entities(text):
         return TITLED
     return FORMATTED
 
@@ -226,8 +266,8 @@ def ack(tap, text):
 
 def finish(tap, line):
     _, msg, chat = _query(tap)
-    return tb.webhook_call("editMessageText", chat_id=chat, message_id=msg.get("message_id"), entities=kept_bold(msg),
-                           text=f"{msg.get('text') or ''}\n\n{line}"[:TEXT_MAX], disable_web_page_preview=True)
+    return tb.webhook_call("editMessageText", chat_id=chat, message_id=msg.get("message_id"),
+                           **result_edit(msg, line), disable_web_page_preview=True)
 
 
 def clear(tap):

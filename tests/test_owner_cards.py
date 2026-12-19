@@ -2,6 +2,8 @@
 adapter (telegram_cards.py) comes back from a tap on each of its buttons as the same neutral tap."""
 
 import html
+import io
+import urllib.error
 import json
 import os
 import re
@@ -127,6 +129,34 @@ class OwnerCardTest(unittest.TestCase):
         self.assertEqual((cleared["method"], cleared["reply_markup"]), ("editMessageReplyMarkup", {"inline_keyboard": []}))
         cards.toast(tap, "Approved")
         self.assertEqual(self.sent[-1], ("answerCallbackQuery", {"callback_query_id": "q", "text": "Approved"}))
+
+    def test_refused_entity_retries_plain_with_identical_text_and_actions(self):
+        _, base = card_kinds()[0]
+        detail = "── Details ──\nLog: <a> & 😀"
+        text = "🧾 Run?\n" + detail
+        card = cards.Card(42, text, base.actions, detail=detail)
+        refused = {"ok": False, "error_code": 400, "description": "can't parse entities"}
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=[refused, {"ok": True}]) as send:
+            self.assertTrue(cards.send(card).ok)
+            first, retry = [c.kwargs for c in send.call_args_list]
+            self.assertEqual(first.pop("entities")[0]["type"], "expandable_blockquote")
+            self.assertEqual(first, retry)
+        error = urllib.error.HTTPError("test", 400, "Bad request", {}, io.BytesIO(json.dumps(refused).encode()))
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=[error, {"ok": True}]) as send:
+            self.assertTrue(cards.send(card).ok)
+            self.assertNotIn("entities", send.call_args.kwargs)
+        with mock.patch.object(telegram_bot, "telegram_api", return_value=None) as send:
+            self.assertFalse(cards.send(card).ok)
+            self.assertEqual(send.call_count, 1)
+
+    def test_finish_reserves_the_result_even_at_the_utf16_limit(self):
+        _, base = card_kinds()[0]
+        text = "🧾 Run?\n" + "😀" * 2043
+        msg = self.shown(cards.Card(42, text, base.actions))
+        data = msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        done = json.loads(cards.finish(self.tap(msg, data), "✅ Done")["body"])
+        self.assertTrue(done["text"].endswith("…\n\n✅ Done"))
+        self.assertLessEqual(len(done["text"].encode("utf-16-le")), 8192)
 
     def test_try_send_tells_a_refusal_from_no_answer(self):
         card = cards.Card(42, "⏰ Change task settings?")

@@ -48,7 +48,8 @@ def _request(token):
 
 
 def _deploy(token):
-    return token["sha"] + (":now" if token["now"] else "")
+    target = token["sha"] + (":now" if token["now"] else "")
+    return target + ("\n" + token["text"] if token.get("text") else "")
 
 
 KINDS = {

@@ -9,7 +9,8 @@ rows were re-recorded when New + Summary was removed: an old card's tap gets the
 queues nothing, and the chat:new rows' current cards show today's New Conversation / Switch model ▸ pair. The
 usage-limit card's chat:fallback / chat:wait rows ("chat fallback...", "chat wait...") were re-recorded when the chat began to
 switch profile by itself: each old tap is now refused as out of date (the no-message and someone-else rows are as
-main recorded them). "log" lists
+main recorded them). The chat syncignore rows (plain, queue down, chat not set up) were re-recorded when Ignore
+began to send before recording: a failed send now keeps the card and its buttons for a retry. "log" lists
 every Bot API request, chat-queue body (the exact JSON sent), activity event, host start and self-invocation, in
 order; "answer" is the webhook's whole answer. Both must stay equal: a change meant to alter what a tap does edits its case.
 """

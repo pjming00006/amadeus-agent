@@ -60,6 +60,15 @@ Next run: Tue Dec 2 09:00 PST (in 21 h)
 Reason: the hotel should have replied by then
 ```
 
+- **Summary first.** Lead with the feature or status emoji, the proposed action or verified result,
+  its actual target and what to do next. Use structured facts. Keep warnings, costs, permissions,
+  external effects, before and after values and tap outcomes visible. Label unverified claims and
+  treat names, subjects, titles and command output as literal data.
+- **Secondary detail.** Put sanitized diagnostics, technical identifiers, logs and dry-run excerpts
+  under one `── Details ──` heading. Skip it on short cards with nothing to expand. Keep the whole
+  card readable as plain text. Only the Telegram adapter draws that section as an expandable
+  blockquote. Count UTF-16 units for offsets and limits, mark omissions with `…` and leave the text
+  fully visible if the range is ambiguous or the channel refuses the formatting.
 - **Title:** emoji + 1-4 words, sentence case, no final period (`✅ Email sent`, `❌ Not run`,
   `⏳ Usage limit reached`). An object ID may follow the noun (`🛠 Job ab12cd started`).
 - **Labels:** sentence case, then `: `. Reuse existing names: Agent, Account, Task, Job, Conversation,
@@ -90,13 +99,16 @@ Reason: the hotel should have replied by then
   stops it`, `🗑 Cancelled`, `🗑 Discarded. Nothing was created.`
 - Callback data never changes for a restyle (old messages must still work).
 
-### Approval previews (exception)
+### Approval previews
 
-ra-email / ra-drive / ra-calendar / ra-app / ra-repo / ra-homeline approval previews and the `/sendas` menu are sent **without**
-formatting entities: a tap only counts under the exact, byte-compared text. They use a question title with
-the request ID (an email preview puts its `From:` line first, so who sends it is the first thing read),
-`Label: value` lines, `⚠ ` warning lines and a closing line saying nothing happens until
-the tap:
+Show the sender first for mail, then recipients, subject, warnings and the draft itself. Keep all
+material being approved visible. Name the resource, effect, decision and expiry where applicable.
+
+Preserve the exact authorized preview. Plain-only cards such as `/sendas` stay plain. On a root
+approval with detail the only extra formatting allowed is one expandable quote over the exact
+section root produced. Check its range and the digest of the full text including that boundary.
+A fully visible fallback still has to pass the original plain-preview check. Never shorten an
+approval to make it fit by dropping decision content.
 
 ```
 From: 🤖 as the bot (bot@example.com)
@@ -262,10 +274,7 @@ Found while writing this guide. Fix them when the code is touched next, or in a 
 - **Double meanings:** 🚀 for deploys and for `🚀 Starting host` (wake bot); 💤 for host stopping and
   for an idle conversation; 🚫 (jobs) vs 🗑 (tasks, drafts) for "cancelled"; 📧 vs ✉️ for email; 📦 for
   both repo requests and ra-app new-code approvals.
-- **Formatting route:** the `/deploy` menu (`deploy.py`) uses `parse_mode: "HTML"` (`🚀 <b>Deploy
-  main</b>`) instead of a bold title entity.
 - **SHA length:** deploys show 7 characters, ra-app 12.
 - **Time formats differ** between features (`%m/%d %H:%M` in conversations, `%a %b %d %H:%M %Z` in tasks,
   `%Y-%m-%d %H:%M` in ra-mail / ra-sleep `%H:%M %Z`); section 5 lists which to use where.
-- **Sentence-style results** in `ra-repo` / `ra-app` Telegram messages (`📦 owner/repo: cloned into …`,
-  `✅ app now runs <sha> (was …)`) instead of a short title + `Label: value` lines.
+- **Sentence-style results** in `ra-app` messages such as `✅ app now runs <sha> (was …)`.

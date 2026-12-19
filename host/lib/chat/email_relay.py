@@ -31,7 +31,8 @@ import re
 import subprocess
 
 from chat import owner_notice
-from chat.notice_format import notice
+from ra_common.text import clip_units
+from chat.notice_format import Detailed, notice
 from tracing import tracing
 from host_config import log  # noqa: F401  (same directory)
 
@@ -50,7 +51,10 @@ TRACED_APPROVALS = ("email_approval", "drive_approval", "calendar_approval", "ap
 
 def stderr_tail(p, chars):
     """The end of a finished root-run tool's stderr for the owner, else its exit status."""
-    return p.stderr.decode("utf-8", "replace").strip()[-chars:] or f"exit {p.returncode}"
+    stderr = p.stderr.decode("utf-8", "replace").strip()
+    if not stderr:
+        return f"exit {p.returncode}"
+    return ("… " if len(stderr) > chars else "") + stderr[-chars:]
 
 
 def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
@@ -106,14 +110,16 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
             text = notice(structured["title"], *(tuple(line) if isinstance(line, list) else line
                                                  for line in structured["lines"]))
         else:
-            text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
+            text = result.get("text") or Detailed.build(failed, stderr_tail(p, 500))
+            if result.get("detailed") is True:
+                text = Detailed.restore(text)
     except Exception as e:  # noqa: BLE001
         log(f"{key.replace('_', ' ')} error: {e!r}")
         record("bridge.approval_relay", "error",
                "timeout" if isinstance(e, subprocess.TimeoutExpired) else "relay_failed")
         if complete and not complete("error", "relay_failed"):
             return
-        text = f"{failed}\nReason: on the host: {e}"
+        text = Detailed.build(failed, clip_units(f"Host error: {e}", 500))
     if chat_id:
         try:
             origin = owner_notice.Origin(chat_id)
@@ -148,9 +154,9 @@ def run_sendas_status(notices, body, runner=subprocess.run):
         p = runner(["sudo", "-n", RA_EMAIL, "--sendas-status"], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
         text = (f"✉️ Sender setting\n{out}" if p.returncode == 0 and out else
-                f"❌ Couldn't read the sender setting\nReason: {stderr_tail(p, 300)}")
+                Detailed.build("❌ Couldn't read the sender setting", stderr_tail(p, 300)))
     except Exception as e:  # noqa: BLE001
-        text = f"❌ Couldn't read the sender setting\nReason: {e}"
+        text = Detailed.build("❌ Couldn't read the sender setting", clip_units(str(e), 300))
     if chat_id:
         notices.send_text(owner_notice.Origin(chat_id), text)
 
@@ -183,10 +189,18 @@ def run_homeline_status(notices, body, runner=subprocess.run):
     try:
         p = runner(["sudo", "-n", RA_HOMELINE, flag], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
-        text = (f"{title}\n{out}" if p.returncode == 0 and out else
-                f"❌ Couldn't read {name}\nReason: {stderr_tail(p, 300)}")
+        if p.returncode == 0 and out:
+            summary, endpoints = [title], []
+            for line in out.splitlines():
+                state, sep, endpoint = line.partition(" (Mac ")
+                summary.append(state)
+                if sep:
+                    endpoints.append(f"{state.partition(':')[0]}: Mac {endpoint.removesuffix(')')}")
+            text = Detailed.build("\n".join(summary), "\n".join(endpoints))
+        else:
+            text = Detailed.build(f"❌ Couldn't read {name}", stderr_tail(p, 300))
     except Exception as e:  # noqa: BLE001
-        text = f"❌ Couldn't read {name}\nReason: {e}"
+        text = Detailed.build(f"❌ Couldn't read {name}", clip_units(str(e), 300))
     if chat_id:
         notices.send_text(owner_notice.Origin(chat_id), text)
 

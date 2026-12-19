@@ -8,6 +8,7 @@ import urllib.request
 
 from chat import telegram_format
 from host_config import log  # noqa: F401  (same directory)
+from ra_common.text import clip_units
 from ra_common.user_settings import CHAT_MESSAGE
 
 TG_LIMIT = CHAT_MESSAGE  # Telegram caps messages at 4096 characters
@@ -84,6 +85,15 @@ class Telegram:
             log(f"telegram {method} failed: {e}")
             return None
 
+    def _with_entities(self, method, **params):
+        """Only a definite rejection of optional formatting warrants a plain retry."""
+        answer = self.call(method, **params)
+        if (params.get("entities") and answer and not answer.get("ok") and answer.get("error_code") == 400
+                and "entit" in str(answer.get("description")).lower()):
+            del params["entities"]
+            return self.call(method, **params)
+        return answer
+
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
              errors=None, sent=None, lead=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
@@ -104,6 +114,7 @@ class Telegram:
         own parts stay as they are.
         -> the sent parts' message_ids
         (the bridge indexes them, lib/chat/conversations.py); [] when nothing got through."""
+        detail = getattr(text, "detail", "") if not markdown else ""
         text = text.strip() or "(empty reply)"
         title = not markdown if title is None else title
         if markdown:
@@ -126,7 +137,7 @@ class Telegram:
         def call(params, **extra):
             if silent:
                 params["disable_notification"] = True
-            answer = self.call("sendMessage", **params, **extra)
+            answer = self._with_entities("sendMessage", **params, **extra)
             mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
             if mid:
                 ids.append(mid)
@@ -139,7 +150,7 @@ class Telegram:
             return answer
 
         try:
-            expected, spans = self._send_parts(parts, chat_id, reply_to, buttons, title, call)
+            expected, spans = self._send_parts(parts, chat_id, reply_to, buttons, title, call, detail)
             complete = len(ids) == expected
         except Gone as e:
             complete = False
@@ -153,7 +164,7 @@ class Telegram:
                     sent[first_sent]["transcript_text"] = continuous
         return ids
 
-    def _send_parts(self, parts, chat_id, reply_to, buttons, title, call):
+    def _send_parts(self, parts, chat_id, reply_to, buttons, title, call, detail):
         expected, spans = 0, []
         for n, part in enumerate(parts):
             html, plain = part.html, part.plain
@@ -170,21 +181,23 @@ class Telegram:
             expected += len(pieces)
             spans.append(part.transcript_plain)
             for k, piece in enumerate(pieces):
-                bold = title and html is None and first and k == 0 and telegram_format.title_entities(piece)
-                call(self._message(chat_id, piece, reply_to if first and k == 0 else None,
-                                   buttons if last and k == len(pieces) - 1 else None),
-                     **({"entities": bold} if bold else {}))
+                params = self._message(chat_id, piece, reply_to if first and k == 0 else None,
+                                       buttons if last and k == len(pieces) - 1 else None)
+                entities = (telegram_format.notice_entities(piece, detail, title)
+                            if html is None and first and k == 0 else [])
+                call(params, **({"entities": entities} if entities else {}))
         return expected, spans
 
     def edit(self, chat_id, message_id, text):
         """Replace a system message's text (first line bold, as send() makes it) and remove its buttons
         (lib/devjobs/pr_sync.py marks an out-of-date card). -> True when Telegram took it."""
-        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:TG_LIMIT],
+        shown = clip_units(text, TG_LIMIT)
+        params = {"chat_id": chat_id, "message_id": message_id, "text": shown,
                   "disable_web_page_preview": True, "reply_markup": {"inline_keyboard": []}}
-        bold = telegram_format.title_entities(params["text"])
+        bold = telegram_format.notice_entities(shown, getattr(text, "detail", ""))
         if bold:
             params["entities"] = bold
-        answer = self.call("editMessageText", **params)
+        answer = self._with_entities("editMessageText", **params)
         return bool(answer and answer.get("ok"))
 
     def edit_text(self, chat_id, message_id, text, html=False, buttons=None, *, entities=None):
@@ -196,7 +209,7 @@ class Telegram:
             params["reply_markup"] = {"inline_keyboard": []}
         if entities:
             params["entities"] = entities
-        answer = self.call("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
+        answer = self._with_entities("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
         return bool(answer and answer.get("ok"))
 
     def edit_buttons(self, chat_id, message_id, buttons=None):

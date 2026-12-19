@@ -183,7 +183,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
 
     def test_released_pr_lease_blocks_the_automatic_continuation(self):
         child = self.defer_to_holder()
-        dev_job_gates.request_release("hold01", "lease", None)
+        support.release_job("hold01", "lease", None)
         self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs()),
                          ([], {child["id"]: "Blocked: hold01 (#193 lease released)"}))
 
@@ -217,7 +217,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual([job["id"] for job in start], ["fix193"])
         self.assertEqual(waits, {child["id"]: "after hold01 (#193 not merged)", "newjob": "#7 not merged (held lease)"})
         self.assertIsNotNone(dev_job_gates.release_card(ended["id"]))
-        dev_job_gates.request_release(ended["id"], "lease", None)
+        support.release_job(ended["id"], "lease", None)
         self.assertIsNone(dev_job_gates.release_card(ended["id"]))
 
     def legacy_wait(self):

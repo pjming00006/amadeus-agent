@@ -403,13 +403,13 @@ def pending_requests():
 
 def render_preview(meta, h):
     """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
-    return "\n".join([
-        f"🏠 Open this page via the home line? (request {meta['id']})",
+    return approval.Detailed.build("\n".join([
+        "🏠 Open this page via the home line?",
         f"Site: {one_line(meta['host'], 253)}",
         f"URL: {one_line(meta['url'], MAX_URL)}",
         "Why: blocked on this host's AWS address, and the automatic budget is used up.",
-        f"Expires: {moment(meta['expires'])}  ·  hash {h}",
-        "Nothing is opened until you tap Approve; it then works once, within 1 hour."])
+        f"Expires: {moment(meta['expires'])}",
+        "Approve lets the agent open this page once within 1 hour."]), f"Page request {meta['id']}\nHash: {h}")
 
 
 def invoke_bot(payload):
@@ -438,7 +438,7 @@ def propose(url, eid, now, origin_trace_id=None):
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
         outcome("proposed", request=rid, host=meta["host"], expires=meta["expires"])
-        invoke_bot({"homeline_proposal": {"id": rid, "hash": h, "text": preview}})
+        invoke_bot({"homeline_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, None)})
     except (OSError, Failed, Refused) as e:
         with lock():
             if os.path.lexists(request_file(rid)):
@@ -463,7 +463,7 @@ def take_request(token, now):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not approval.matches_preview(render_preview(meta, h), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -486,10 +486,11 @@ def apply_open(token, now):
         log_event("discarded", request=rid, host=meta["host"], by_telegram=token["u"])
         return f"🗑 Home line request discarded\nRequest: {rid}\nSite: {one_line(meta['host'], 253)}"
     log_event("approved", request=rid, host=meta["host"], by_telegram=token["u"])
-    return "\n".join([
-        "✅ Home line approved", f"Request: {rid}", f"URL: {one_line(meta['url'], MAX_URL)}",
+    summary = "\n".join([
+        "✅ Home line approved", f"Site: {one_line(meta['host'], 253)}",
         f"Until: {moment(now + GRANT_TTL)}",
-        "Tell the agent to open it again: it goes through the home line once."])
+        "Tell the agent to open it again. It goes through the home line once."])
+    return approval.Detailed.build(summary, f"URL: {one_line(meta['url'], MAX_URL)}\nRequest: {rid}")
 
 
 # ---- the switch ----------------------------------------------------------------------------------
@@ -604,7 +605,7 @@ def cmd_approval(stdin):
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-    print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+    print(json.dumps(approval.notice_result(text, code, False), ensure_ascii=False))
     return code
 
 

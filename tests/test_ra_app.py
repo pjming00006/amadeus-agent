@@ -1265,6 +1265,10 @@ sudo ra-app siteControl archive <<< "$1"
                          "Dispatch warning per 15 min UTC = 4 → 7", "Budget warning (%) = 50 → 60"):
                 self.assertIn(part, prop["text"])
             self.assertNotIn("not shown", prop["text"])
+            visible, detail = prop["text"].split("── Details ──")
+            self.assertIn("Budget warning (%) = 50 → 60", visible)
+            self.assertIn("Approval code", detail)
+            self.assertIn("Settings revision", detail)
             self.assertEqual(self.approve(self.token(prop, text="changed"))[0], 3)
             self.assertEqual(len(self.runs), 2)
             token = self.token(prop)
@@ -1459,6 +1463,13 @@ sudo ra-app siteControl archive <<< "$1"
         self.assertIn("missing secret(s) REPORT_TOKEN", self.main(self.app, "report")[2])
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_missing_or_contradictory_switch_receipt_is_unverified(self):
+        flags = "Owner enabled = yes\nChat available = no"
+        for text in (flags, "Verified action = pause\n" + flags,
+                     "Verified action = enable\n" + flags + "\nChat available = yes"):
+            self.assertIn("Change unverified", ra.switch_result("enable", 0, text)[0])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_signed_transitions_readback_and_trace(self):
         self.ready()
         self.upload("REPORT_TOKEN", self.report_token)
@@ -1481,9 +1492,16 @@ sudo ra-app siteControl archive <<< "$1"
                 self.assertIn("NOT applied yet", out.getvalue())
                 self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, verb, "--dry-run"])
                 prop = self.proposals()[-1]
-                self.assertIn("Worker: " + self.host, prop["text"])
-                self.assertIn("Repo: " + self.repo, prop["text"])
-                self.assertIn(self.sha[:12], prop["text"])
+                visible, raw = prop["text"].split(ra.approval.Detailed.marker)
+                self.assertIn("Worker: " + self.host, visible)
+                self.assertIn("Repo: " + self.repo, visible)
+                self.assertIn("Block new chat turns" if verb == "pause" else "Allow new chat turns", visible)
+                self.assertIn("incur charges", visible)
+                self.assertIn("Owner enabled = " + ("yes" if verb == "pause" else "no"), visible)
+                self.assertIn("Chat available = no", visible)
+                self.assertIn("unverified", visible)
+                self.assertIn("Approval code", raw)
+                self.assertIn(self.sha[:12], visible)
                 self.assertIn("[redacted]", prop["text"])
                 count = len(self.runs)
                 self.assertEqual(self.approve(self.token(prop, text="changed"))[0], 3)
@@ -1491,7 +1509,13 @@ sudo ra-app siteControl archive <<< "$1"
                 token = self.token(prop)
                 with mock.patch.object(ra.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(token).encode()))):
                     self.assertEqual(ra.main(["--approval"]), 0)
-                self.assertIn("Verified action = " + verb, out.getvalue())
+                result = json.loads(out.getvalue().splitlines()[-1])["text"]
+                summary, detail = result.split(ra.approval.Detailed.marker)
+                for row in ("Verified action = " + verb, "Owner enabled = " + enabled, "Chat available = no"):
+                    self.assertIn(row, summary)
+                    self.assertIn(row, detail)
+                if verb == "enable":
+                    self.assertIn("chat is unavailable", summary)
                 self.assertEqual(self.runs[-1]["argv"], [sys.executable, *self.argv, verb, "--apply", "--confirm",
                                                          "e2f0bb24c24a85a548fa836b"])
                 self.assertEqual(self.approve(token)[0], 3)
@@ -1621,7 +1645,10 @@ sudo ra-app siteControl archive <<< "$1"
                 rc, result, _ = self.approve(self.token(prop))
                 self.assertEqual(rc, 1)
                 self.assertFalse(result["ok"])
-                self.assertIn(failure, result["text"])
+                visible, raw = result["text"].split(ra.approval.Detailed.marker)
+                self.assertIn("Change unverified", visible)
+                self.assertIn("Worker: " + self.host, visible)
+                self.assertIn(failure, raw)
                 self.assertIn(("app", "approve", "failed", prop["id"]), [c.args[:4] for c in record.call_args_list])
                 self.assertEqual(self.approve(self.token(prop))[0], 3)
                 run.assert_called_once()
@@ -1651,7 +1678,10 @@ class PinTest(Base):
         self.assertEqual(len(self.proposals()), 1)
         code, res, _ = self.approve(self.token(prop))
         self.assertEqual(code, 0, res)
-        self.assertIn("now runs", res["text"])
+        visible, detail = res["text"].split("── Details ──")
+        self.assertIn("now runs", visible)
+        self.assertIn("venv", detail)
+        self.assertTrue(self.bot.calls[-1]["app_notice"]["detailed"])
         self.assertIn("now runs", self.bot.calls[-1]["app_notice"]["text"])
         sha = self.git("rev-parse", "HEAD").strip()
         self.assertEqual(ra.load_state("demo")["sha"], sha)
@@ -1691,7 +1721,7 @@ class PinTest(Base):
         prop = self.proposals()[-1]
         text = prop["text"]
         self.assertLessEqual(ra.utf16_len(text), ra.PREVIEW_LIMIT)
-        lines = text.splitlines()
+        lines = text[text.index("Titles (unverified):"):].splitlines()
         self.assertTrue(lines[1].startswith("24 🚀"), "no PRs: the newest commit subjects")
         self.assertTrue(lines[3].startswith("22 🚀"), lines)
         self.assertEqual(lines[4], "… and 23 more commits")
@@ -1709,7 +1739,7 @@ class PinTest(Base):
         out = self.ok("demo", "update", *args)
         text = self.proposals()[-1]["text"]
         self.assertLessEqual(ra.utf16_len(text), ra.PREVIEW_LIMIT)
-        self.assertIn("PR #60 Make the monthly flow handle case 60", text.splitlines()[1])
+        self.assertIn("PR #60 Make the monthly flow handle case 60", text.split("Titles (unverified):\n")[1].splitlines()[0])
         self.assertRegex(text, r"… and \d+ more PRs")
         self.assertNotIn("What changed", text, "the agent's summary goes before any PR line")
         self.assertIn("only 0 of your 3 summary lines fit", out)
@@ -1790,6 +1820,24 @@ class PinTest(Base):
         self.assertTrue(ra.venv_ready("demo", key))
         d = pathlib.Path(ra.app_dir("demo"), "venvs", key)
         self.assertFalse((d / ".ra-complete").exists(), "no marker inside the dir the app user owned")
+
+    def test_pin_build_failure_shows_target_before_sanitized_output(self):
+        self.ok("demo", "update")
+        prop = self.proposals()[-1]
+
+        def failed_build(m, ident, sha):
+            ra.run_venv_steps(m, str(self.tmp), b"", sys.executable, sys.executable)
+
+        with mock.patch.object(ra, "build_venv", failed_build), \
+                mock.patch.object(ra, "execute", return_value=(1, b"x" * 650 + b"<log>")):
+            code, result, _ = self.approve(self.token(prop))
+        self.assertEqual(code, 1)
+        self.assertTrue(result["detailed"])
+        summary, detail = result["text"].split("── Details ──")
+        self.assertIn("building the venv for demo failed (exit 1)", summary)
+        self.assertNotIn("<log>", summary)
+        self.assertIn("…", detail)
+        self.assertIn("<log>", detail)
 
     def test_venv_build_takes_run_lock_and_clears_stale_run_dir(self):
         """pip runs as the app user, whose secret files are in run/ during a run: a build holds the run lock
@@ -1874,21 +1922,25 @@ class CardTest(unittest.TestCase):
                                           "Touches watched paths: plaid_integration/, gsheets/"])
         text = ra.render_preview(meta, "f" * 32)
         self.assertEqual(text, "\n".join([
-            "📦 demo: approve new code? (request aaaaaaaaaaaa)",
-            "PR #7 Remove the legacy flow",
-            "PR #6 Pin dependencies",
-            "",
-            "What changed (written by the agent, NOT checked by the system):",
-            "• Removed the CSV import nobody uses",
-            "• Pinned every dependency",
-            "",
+            "📦 demo: approve new code?",
+            "Pin: cccccccccccc → bbbbbbbbbbbb",
+            "Repo: owner/demo (main)",
+            "Approve pins this exact commit. It then runs with the app's secrets.",
             "Facts the system checked:",
             "⚠️ Dependencies changed (requirements.txt) → approving reinstalls them",
             "⚠️ Touches watched paths: plaid_integration/, gsheets/",
             "22 files · +410 −880",
-            "Expires: Fri 20:23 · View full changes: https://github.com/owner/demo/compare/cccccccccccc...bbbbbbbbbbbb",
-            "Approve pins this exact commit; it then runs with the app's secrets. Nothing changes until you tap "
-            "Approve."]))
+            "2 PRs",
+            "Expires: Fri 20:23 · Nothing changes until you tap Approve.",
+            "── Details ──",
+            "App request aaaaaaaaaaaa",
+            "View full changes: https://github.com/owner/demo/compare/cccccccccccc...bbbbbbbbbbbb",
+            "Titles (unverified):",
+            "PR #7 Remove the legacy flow",
+            "PR #6 Pin dependencies",
+            "What changed (written by the agent, NOT checked by the system):",
+            "• Removed the CSV import nobody uses",
+            "• Pinned every dependency"]))
         self.assertEqual(text, ra.render_preview(json.loads(json.dumps(meta)), "0" * 32),
                          "deterministic: a stored request renders the same, whatever the hash")
         self.assertNotIn("f" * 32, text)
@@ -1971,9 +2023,10 @@ class CardTest(unittest.TestCase):
                 "tz": "America/Los_Angeles", "highlights": ["2026 logs: 75 rows to append", "Approval code: X1"]}
         ra.fit_tail(meta, "\n".join(f"line {i}" for i in range(40)))
         lines = ra.render_preview(meta, "0").splitlines()
-        self.assertEqual(lines[:4], ["🧾 demo: approve apply? (request aaaaaaaaaaaa)", "Summary:",
+        self.assertEqual(lines[:6], ["🧾 demo: approve apply?", "Runs: python run.py --apply --confirm X1",
+                                     "Commit: bbbbbbbbbbbb (pinned)", "Dry run (app output, unverified):",
                                      "2026 logs: 75 rows to append", "Approval code: X1"])
-        self.assertEqual(lines[-2:], ["Expires: Fri 20:23", "Nothing is applied until you tap Approve."])
+        self.assertEqual(lines[6:8], ["Expires: Fri 20:23", "Nothing is applied until you tap Approve."])
         self.assertIn("(25 earlier line(s) not shown; the agent got the full output)", lines)
         self.assertNotIn("line 24", lines)
 
@@ -1990,7 +2043,7 @@ class CardTest(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_GIT, "needs git")
 class UpdateCardTest(Base):
-    def test_prs_lead_the_card(self):
+    def test_prs_in_details(self):
         self.pin_latest()
         self.git("checkout", "-q", "-b", "feature")
         self.commit("v2", "wip inside the branch")
@@ -2001,8 +2054,8 @@ class UpdateCardTest(Base):
         self.commit("v4", "direct push")
         self.ok("demo", "update")
         lines = self.proposals()[-1]["text"].splitlines()
-        self.assertEqual(lines[1:4], ["PR #6 Pin dependencies", "PR #5 Add the review flow",
-                                      "Also 1 commit not from a PR"])
+        self.assertEqual(lines[-2:], ["PR #6 Pin dependencies", "PR #5 Add the review flow"])
+        self.assertIn("Also 1 commit not from a PR", lines[:lines.index("── Details ──")])
         self.assertNotIn("wip inside the branch", self.proposals()[-1]["text"])
         self.assertEqual(ra.TRACE["meta"]["prs"], 2)
 
@@ -2014,7 +2067,7 @@ class UpdateCardTest(Base):
         self.assertIn("NOT pinned yet", out)
         prop = self.proposals()[-1]
         self.assertIn("What changed (written by the agent, NOT checked by the system):\n"
-                      f"• {secret_words}\n• Pinned requests\n", prop["text"])
+                      f"• {secret_words}\n• Pinned requests", prop["text"])
         meta = json.loads(pathlib.Path(ra.request_file(prop["id"])).read_text())
         self.assertEqual(meta["summary"], [secret_words, "Pinned requests"])
         t = ra.TRACE["meta"]
@@ -2302,16 +2355,16 @@ class RunTest(Base):
         ra.fit_tail(meta, "one\ntwo")
         self.assertEqual(meta["tail"], "one\ntwo")
 
-    def test_approve_verb_card_leads_with_the_summary_lines(self):
+    def test_approve_verb_card_shows_unverified_highlights_before_detail(self):
         self.set_manifest(mutate(verbs__apply__summary="^(version|Re-run)"))
         self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
         self.ok("demo", "apply")
         self.assertEqual(ra.TRACE["meta"]["highlights"], 2)
         prop = self.proposals()[-1]
         lines = prop["text"].splitlines()
-        self.assertEqual(lines[1:4], ["Summary:", "version v1", "Re-run with --confirm CODE1234"])
+        self.assertEqual(lines[3:6], ["Dry run (app output, unverified):", "version v1", "Re-run with --confirm CODE1234"])
         self.assertIn("Dry run, last lines (secrets redacted):", lines)
-        self.assertRegex(lines[-2], r"^Expires: (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d:\d\d$")
+        self.assertRegex(lines[6], r"^Expires: (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d:\d\d$")
         self.assertNotIn(prop["hash"], prop["text"])
         self.assertEqual(self.approve(self.token(prop))[0], 0)
 
@@ -2345,7 +2398,7 @@ class RunTest(Base):
         self.assertIn("code CODE1234", out)
         self.assertNotIn(TOKEN, out)
         prop = self.proposals()[-1]
-        self.assertTrue(prop["text"].startswith("🧾 demo: approve apply? (request "), prop["text"])
+        self.assertTrue(prop["text"].startswith("🧾 demo: approve apply?\nRuns: "), prop["text"])
         self.assertNotIn("Summary:", prop["text"], "no summary regex in this manifest")
         self.assertIn("Runs: python app.py --confirm CODE1234", prop["text"])
         self.assertIn("Re-run with --confirm CODE1234", prop["text"])
@@ -2534,6 +2587,33 @@ class LambdaTest(unittest.TestCase):
         data = [b["callback_data"] for row in self.tg[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
         self.assertEqual(sorted(data), [f"app:a:{'a' * 12}:{'b' * 32}", f"app:d:{'a' * 12}:{'b' * 32}"])
         self.assertTrue(h.handler({"app_notice": {"text": "done"}}, None)["ok"])
+
+    def test_pin_preview_binds_the_exact_visible_facts_and_unverified_detail(self):
+        meta = CardTest().update_meta(summary=["Untrusted <a> & 👋"])
+        text = ra.render_preview(meta, "b" * 32)
+        req = ra.approval.with_chat({"id": meta["id"], "hash": "b" * 32, "text": text}, None)
+        self.assertTrue(h.handler({"app_proposal": json.loads(json.dumps(req))}, None)["ok"])
+        shown = self.tg[-1][1]
+        fold, = shown["entities"]
+        summary = text.encode("utf-16-le")[:2 * fold["offset"]].decode("utf-16-le")
+        self.assertIn("⚠️ Dependencies changed", summary)
+        self.assertIn("Pin: cccccccccccc → bbbbbbbbbbbb", summary)
+        self.assertNotIn("Untrusted", summary)
+        data = shown["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        h._secrets["telegram-webhook-secret"] = "s"
+        def tap(entities):
+            msg = dict(shown, message_id=5, chat={"id": 42}, entities=entities)
+            cq = {"id": "q", "from": {"id": 42}, "data": data, "message": msg}
+            telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
+                                         {"x-telegram-bot-api-secret-token": "s"})
+        tap([dict(fold, offset=fold["offset"] - 1, length=fold["length"] + 1)])
+        self.assertEqual(self.queued, [])
+        tap([fold])
+        token = self.queued.pop()["app_approval"]
+        ra.approval.check_token(token, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS)
+        self.assertTrue(ra.approval.matches_preview(text, token["p"]))
+        self.assertFalse(ra.approval.matches_preview(str(text), token["p"]))
+        self.assertFalse(ra.approval.matches_preview(ra.render_preview(dict(meta, warnings=[]), ""), token["p"]))
 
     def test_tap_on_a_relabelled_button_refused(self):
         data = f"app:a:{'a' * 12}:{'b' * 32}"

@@ -928,9 +928,9 @@ class SpoolApprovalTest(RootBase):
         p.write_text(json.dumps(data) if isinstance(data, dict) else data)
         return p
 
-    def tap(self, data, text):
+    def tap(self, data, text, entities=None):
         cq = {"id": "q1", "from": {"id": int(OWNER_TG)}, "data": data,
-              "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": text, "entities": entities,
                           "reply_markup": support.approval_markup(data)}}
         self.h._secrets["telegram-webhook-secret"] = "s"
         return self.tb.handle_telegram({"body": json.dumps({"callback_query": cq})},
@@ -988,16 +988,21 @@ class SpoolApprovalTest(RootBase):
         self.assertEqual(self.main("--spool")[0], 0)
         (prop,) = [c["homeline_proposal"] for c in self.bot.calls if "homeline_proposal" in c]
         method, shown = self.api.calls[-1]
-        self.assertTrue(shown["text"].startswith("🏠 Open this page via the home line? (request 0123456789ab)"))
+        self.assertTrue(shown["text"].startswith("🏠 Open this page via the home line?\nSite:"))
         self.assertIn(f"URL: {self.URL}", shown["text"])
         self.assertNotIn("UTC", shown["text"])
         self.assertEqual([b["text"] for row in shown["reply_markup"]["inline_keyboard"] for b in row],
                          ["Approve", "Discard"])
-        self.tap(f"homeline:a:{prop['id']}:{prop['hash']}", shown["text"])
+        self.tap(f"homeline:a:{prop['id']}:{prop['hash']}", shown["text"], shown["entities"])
         (body,) = self.queued
         code, out, err = self.main("--approval", stdin=json.dumps(body["homeline_approval"]))
         self.assertEqual(code, 0, (out, err))
-        self.assertIn("✅ Home line approved", out)
+        result = json.loads(out)
+        self.assertTrue(result["detailed"])
+        visible, detail = result["text"].split("── Details ──")
+        self.assertIn("✅ Home line approved", visible)
+        self.assertIn("Until:", visible)
+        self.assertIn(self.URL, detail)
         (g,) = json.loads((self.dir / "public/grants.json").read_text())
         self.assertEqual((g["id"], g["url"]), (prop["id"], self.URL))
         code, out, _ = self.main("--approval", stdin=json.dumps(body["homeline_approval"]))
@@ -1232,6 +1237,26 @@ class LambdaTest(unittest.TestCase):
 
 
 class BridgeTest(unittest.TestCase):
+    def test_status_keeps_usage_and_waiting_visible_and_folds_only_endpoints(self):
+        tg = support.FakeTelegram()
+        out = ("Switch: on\nSet up: yes (Mac 192.0.2.1:9000)\nMac proxy: offline\n"
+               "Laptop browser: reachable (Mac 192.0.2.1:9001)\nToday: 2 of 3 automatic opens\nWaiting approvals: 1")
+        result = types.SimpleNamespace(returncode=0, stdout=out.encode(), stderr=b"")
+        email_relay.run_homeline_status(notice_sender(tg), {"chat_id": 7}, mock.Mock(return_value=result))
+        card = tg.sent[-1]["text"]
+        visible = card.removesuffix(card.detail)
+        for text in ("Switch: on", "Mac proxy: offline", "Laptop browser: reachable", "Today: 2", "Waiting approvals: 1"):
+            self.assertIn(text, visible)
+        self.assertNotIn("192.0.2.1", visible)
+        self.assertIn("192.0.2.1:9001", card.detail)
+        result.returncode, result.stderr = 1, ("x" * 400 + "tail <&>").encode()
+        for status in (email_relay.run_sendas_status, email_relay.run_homeline_status):
+            status(notice_sender(tg), {"chat_id": 7}, mock.Mock(return_value=result))
+            card = tg.sent[-1]["text"]
+            self.assertIn("… ", card.detail)
+            self.assertIn("tail <&>", card.detail)
+            self.assertNotIn("tail", card.removesuffix(card.detail))
+
     def test_relays_to_ra_homeline(self):
         calls, sent = [], []
         tg = types.SimpleNamespace(send=lambda chat_id, text, **_options: sent.append(text))

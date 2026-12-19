@@ -1,11 +1,13 @@
 """Persistent PR status and owner releases for the dev-job scheduler, and the auto-release of held leases nobody
 decided on (auto_release_due / auto_release, run by the worker loop; docs/architecture/dev-jobs.md "Hold")."""
 
+import hashlib
 import json
 import re
 import time
 
-from chat.notice_format import BUTTON, notice
+from chat import dev_chat, owner_notice
+from chat.notice_format import BUTTON, Detailed, notice
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_cards import parse_time
 from devjobs.dev_job_decision import NEEDS_DECISION, deadline, pending
@@ -273,7 +275,7 @@ def announce_auto_release(job, minutes, send=None):
 
 
 def hold_notice(job):
-    return f"Lease: held by PR #{job['pr_number']}"
+    return notice(f"Lease: held by PR #{job['pr_number']}", ("Repo", job.get("repo")))
 
 
 def auto_release_line(job, jobs, state, minutes=None):
@@ -294,6 +296,44 @@ def auto_release_line(job, jobs, state, minutes=None):
         f"Auto-release: in {left}m with no decision"
 
 
+def _card_path(job_id, kind, chat, message):
+    # Several /job requests can be live. Keep each delivery separate without storing chat IDs.
+    ref = hashlib.sha256(json.dumps([str(chat), str(message)]).encode()).hexdigest()
+    return _path().parent / f"{job_id}.{kind}.{ref}.card"
+
+
+def remember_card(job_id, kind, sent, target, labels, card):
+    """Bind a job action to what was delivered, including routing notes and any marked omission.
+    Known limitation (owner decision 2026-12-19, followup): this receipt is agent-writable, so a compromised
+    agent could change the compared presentation; the acted-on target stays bound by the root attestation."""
+    if len(sent.parts) != 1:
+        return
+    part = sent.parts[0]
+    receipt = {"digest": hashlib.sha256(part["text"].encode()).hexdigest(), "target": target, "labels": labels,
+               "foldable": isinstance(card, Detailed)}
+    host_config.write_json(_card_path(job_id, kind, sent.chat_id, part["id"]), receipt, unique_temp=True)
+
+
+def matches_card(job_id, kind, body, target):
+    try:
+        path = _card_path(job_id, kind, body.get("chat_id"), body.get("message_id"))
+        receipt = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(receipt, dict) and receipt.get("target") == target
+            and (not body.get("card_folded") or receipt.get("foldable"))
+            and body.get("card_label") and receipt.get("labels", {}).get(body.get("token")) == body["card_label"]
+            and isinstance(body.get("card_text"), str)
+            and receipt.get("digest") == hashlib.sha256(body["card_text"].encode()).hexdigest())
+
+
+def send_update(job, notices, chat, owner, card, held):
+    options = {"buttons": release_buttons(job, "lease")} if held else {}
+    sent = dev_chat.send(notices, chat, card, owner, job["id"], trace_id=job.get("trace_id"), **options)
+    if held:
+        remember_card(job["id"], "lease", sent, list(pr_key(job)), {job["id"]: BUTTON["release"]}, card)
+
+
 def release_buttons(job, kind):
     return [(BUTTON["release"], f"joblease:{kind}:{job['id']}")]
 
@@ -302,10 +342,23 @@ def release_card(job_id):
     """Offer the owner a release from /job, including jobs queued before this feature."""
     from devjobs import dev_jobs
     jobs, state = dev_jobs.list_jobs(), load()
-    by_id = {j["id"]: j for j in jobs}
-    job = by_id.get(job_id)
+    job = next((j for j in jobs if j["id"] == job_id), None)
     if not job:
         return None
+    return current_release_card(job, jobs, state)
+
+
+def send_release_card(notices, chat, job_id):
+    card = release_card(job_id)
+    if card:
+        message, buttons = card
+        sent = notices.send_text(owner_notice.Origin(chat), message, buttons=buttons, silent=True)
+        remember_card(job_id, "report", sent, job_id, {job_id: BUTTON["release"]}, message)
+
+
+def current_release_card(job, jobs, state):
+    job_id = job["id"]
+    by_id = {j["id"]: j for j in jobs}
     if job in held_leases(jobs, state):
         return (notice(f"🛠 Job {job_id} lease", hold_notice(job),
                        "Release lets overlapping jobs start."), release_buttons(job, "lease"))
@@ -315,9 +368,10 @@ def release_card(job_id):
     return None
 
 
-def request_release(job_id, kind, trace_id):
+def request_release(card):
     """Owner tap. A stale tap cannot release a successor's lease or a different kind of wait."""
     from devjobs import dev_jobs
+    job_id, kind, trace_id = str(card.get("token") or ""), card.get("release_kind"), card.get("trace_id")
 
     def result(outcome, reason, title):
         tracing.write_action("dev_job", "dev_job.release", outcome, reason, trace_id,
@@ -340,6 +394,12 @@ def request_release(job_id, kind, trace_id):
                 field, title = "released_dependencies", "✅ Dependencies released"
             else:
                 return result("refused", "nothing_to_release", "ℹ️ Nothing to release")
+            # /job produces a deterministic card. Terminal notices include the original failure or review.
+            current = current_release_card(job, jobs, state)
+            direct = (current and current[1] == release_buttons(job, kind) and card.get("card_text") == current[0]
+                      and matches_card(job_id, "report", card, job_id))
+            if not direct and not (kind == "lease" and matches_card(job_id, kind, card, list(pr_key(job)))):
+                return result("refused", "wrong_card", "❌ Card changed. Request /job again.")
             state.setdefault(field, {})[job_id] = "owner" if kind == "lease" else True
             if kind == "after":
                 state.get("closed_dependencies", {}).pop(job_id, None)

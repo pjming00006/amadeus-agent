@@ -16,6 +16,7 @@ import time
 
 import accounts  # same directory
 import host_config  # same directory
+from chat.notice_format import Detailed
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RESTART_FLAG = pathlib.Path("/run/remote-agent/restart-pending")  # agentctl's deferred restart
@@ -219,6 +220,8 @@ def report(bridge_note=None):
     l1, l5, l15 = os.getloadavg()
     lines.append(f"Load {l1:.2f} {l5:.2f} {l15:.2f} · {os.cpu_count() or '?'} CPUs")
 
+    metrics = lines[1:]
+    lines = lines[:1]
     jobs, _ = jobs_line()
     lines.append(jobs)
     if bridge_note:
@@ -236,7 +239,7 @@ def report(bridge_note=None):
         lines.extend(idle_lines(config()))
     except Exception as e:  # noqa: BLE001
         lines.append(f"Auto-stop: unknown ({type(e).__name__})")
-    return "\n".join(lines)
+    return Detailed.build("\n".join(lines), "\n".join(metrics))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ review, ends the job "needs attention", never "ready to merge".
 """
 
 from chat.notice_format import shorten
+from ra_common.text import one_line
 from devjobs.dev_job_cards import followups_line, review_rounds
 from devjobs.dev_job_decision import NEEDS_DECISION, decision_kind, findings_lines, fix_turn_fields
 from devjobs.dev_job_pr import FOLLOWUPS_SECTION, blocking_findings, extract_pr_body, format_findings, pr_body
@@ -27,14 +28,15 @@ class JobSteps:
         coverage = {"unread_files": error.unread_files} if error.unread_files else {}
         finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(error),
                    conflicts=error.files, followups=followups, **coverage)
-        if error.unread_files:
-            files = ("Unread files", files_line(error.unread_files))
-            next_step = "Run the review again."
-        else:
-            files = ("Conflicts", files_line(error.files) if error.files else None)
-            next_step = "Not ready to merge: the branch must merge cleanly first."
-        self.tell("needs attention", ("Reason", str(error)), files, ("Link", job.get("pr_url") or job.get("compare_url")),
-                  followups_line(job), error.details, next_step, emoji="⚠️", terminal=True)
+        paths = error.unread_files or error.files
+        label = "Unread files" if error.unread_files else "Conflicts"
+        next_step = ("Run the review again." if error.unread_files else
+                     "Not ready to merge: the branch must merge cleanly first.")
+        files = f"{label}: {files_line(one_line(path, 200) for path in paths)}" if paths else ""
+        detail = "\n".join(filter(None, (files, error.details)))
+        self.tell("needs attention", ("Reason", str(error)), (label, len(paths) or None),
+                  ("Link", job.get("pr_url") or job.get("compare_url")), followups_line(job), next_step,
+                  detail=detail, emoji="⚠️", terminal=True)
 
     def begin_continuation(self, pr):
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
@@ -98,7 +100,7 @@ class JobSteps:
         self.tell("review has findings", ("Review", "1 round, review only"),
                   ("Findings", len(blocking_findings(result))), ("Link", target), followups_detail,
                   "The review is on the PR. The PR's author pushes the fixes, then run the review again.",
-                  format_findings(result, blocking_only=True)[:2500], emoji="⚠️", terminal=True)
+                  detail=format_findings(result, blocking_only=True), emoji="⚠️", terminal=True)
 
     def review_only_round(self, summary, last_comment):
         """Exactly one review round, posted on the PR. -> (verdict, review). NeedsAttention when the branch

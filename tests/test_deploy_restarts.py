@@ -157,7 +157,7 @@ def commits(*recs):
 
 def bolds(text, entities):
     units = text.encode("utf-16-le")
-    return [units[e["offset"] * 2:(e["offset"] + e["length"]) * 2].decode("utf-16-le") for e in entities]
+    return [units[e["offset"] * 2:(e["offset"] + e["length"]) * 2].decode("utf-16-le") for e in entities if e["type"] == "bold"]
 
 
 class DoneMessageTest(unittest.TestCase):
@@ -170,16 +170,18 @@ class DoneMessageTest(unittest.TestCase):
                                          ("c" * 40, "Merge pull request #80 from o/agent/y", "")))
         self.assertEqual(text, "\n".join([
             "✅ Deployed 22391cb",
-            "Dev jobs: keep PRs mergeable (#77)",
-            "+2 more:",
-            "• ra-mail: accept quoted header.b (#83)",
-            "• PR #80",
+            "Commits → 3",
             "Restarted → chat bridge, job worker, MCP browser",
             "Agent → kept running, no restart needed",
             "Infra → no changes",
             "Took → 1m40s",
-            f"Log → {LOG}"]))
-        self.assertEqual(bolds(text, ents), ["✅ Deployed 22391cb", "Restarted", "Agent", "Infra", "Took", "Log"])
+            f"Log → {LOG}", "── Details ──", "Titles (unverified):",
+            "Dev jobs: keep PRs mergeable (#77)",
+            "+2 more:",
+            "• ra-mail: accept quoted header.b (#83)",
+            "• PR #80"]))
+        self.assertEqual(ents[-1]["type"], "expandable_blockquote")
+        self.assertEqual(bolds(text, ents), ["✅ Deployed 22391cb", "Commits", "Restarted", "Agent", "Infra", "Took", "Log"])
 
     def test_deferred_restart_says_how_to_force_it(self):
         text, _ = run("done", woke="1", host=SUMMARY.replace("restarted remote-agent-jobs", "later remote-agent-jobs")
@@ -208,6 +210,20 @@ class DoneMessageTest(unittest.TestCase):
 
 
 class FailedMessageTest(unittest.TestCase):
+    def test_long_failure_keeps_state_and_next_step_before_the_log(self):
+        text, ents = run("failed", stage="applying", detail="Apply failed\n" + "<&>😀" * 2000)
+        fold = ents[-1]
+        self.assertEqual(fold["type"], "expandable_blockquote")
+        raw = text.encode("utf-16-le")
+        visible = raw[:fold["offset"] * 2].decode("utf-16-le")
+        self.assertIn("Infra may be partly updated", visible)
+        self.assertIn("Forward this", visible)
+        self.assertNotIn("<&>", visible)
+        self.assertIn("<&>😀", text)
+        self.assertTrue(text.endswith("…"))
+        self.assertEqual(fold["offset"] + fold["length"], len(raw) // 2)
+        self.assertLessEqual(len(raw) // 2, notice.LIMIT)
+
     def test_host_health_check_rolled_back(self):
         host = ("[agentctl] health check failed: remote-agent active, remote-agent-chat failed, remote-agent-jobs "
                 "active\n[agentctl] deploy failed on the host\n[agentctl] rolling back to the previous host bundle\n"

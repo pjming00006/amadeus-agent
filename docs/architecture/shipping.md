@@ -80,9 +80,10 @@ flowchart LR
   host --> tg["result to Telegram,<br/>last-sha to SSM"]
 ```
 
-A Deploy button's action is `deploy:<d|n>:<sha>:<mac>` (d waits for idle, n is now): a 72-bit HMAC of the SHA and mode under the
+A Deploy button's action is `deploy:<d|n>:<sha>:<mac>` (d waits for idle, n is now): a 72-bit HMAC of the SHA, mode and full overview text under the
 webhook secret (Lambda-only), so only the Lambda makes working buttons. A tap also needs the button's exact
-label (`Deploy <short>` / `… Now`) under a `/deploy` overview for that SHA. The agent, with the bot token, can
+label (`Deploy <short>` / `… Now`) and the expected formatting. Older buttons sign only the SHA and mode
+and cannot authorize a folded overview. The agent, with the bot token, can
 relabel buttons or move them under other messages, but can't offer an SHA the Lambda didn't. Buttons from
 before a webhook secret rotation stop working: send `/deploy` again.
 

@@ -467,7 +467,7 @@
     "sendMessage",
     {
      "chat_id": 42,
-     "text": "⚠️ PR conflicts with main\nRepo: o/remote_agent\nBase: main 0123456\n\n#76 · Fix <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) #…\n  Conflicts: 3 files: a_b.py, c*d.md, <e>.txt\n  Validate: not run (conflicts)\n  Likely cause: PR #75 & <x>\n  Overlaps: #74, #73 (same files; likely another sync after this one)\n\n2 more conflicting PRs wait for their turn.\nSync merges main into the branch in a dev job, then reviews the merge.",
+     "text": "⚠️ PR conflicts with main\nRepo: o/remote_agent\n#76 · Fix <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) # 1. - + | > \\ 🙂\n3 conflicting files · Validate: not run (conflicts)\nSync merges main into the branch in a dev job, then reviews the merge.\nIgnore skips this PR at this base commit.\nOverlaps: #74, #73 (same files; likely another sync after this one)\n2 more conflicting PRs wait for their turn.\n── Details ──\nBase: main 0123456\nConflicts: 3 files: a_b.py, c*d.md, <e>.txt\nLikely cause: PR #75 & <x>",
      "disable_web_page_preview": true,
      "reply_markup": {
       "inline_keyboard": [
@@ -488,6 +488,11 @@
        "type": "bold",
        "offset": 0,
        "length": 25
+      },
+      {
+       "type": "expandable_blockquote",
+       "offset": 406,
+       "length": 103
       }
      ]
     }
@@ -498,7 +503,7 @@
     "sendMessage",
     {
      "chat_id": 42,
-     "text": "🛠 Job ab12cd review 1\nLink: https://github.com/o/r/pull/76?a=1&b=<2>\nOpen findings\n· major: <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) # 1. - + | > \\ 🙂\n· minor: 设置 `x`\nNo recommendation: agent unavailable",
+     "text": "🛠 Job ab12cd needs a decision\nReview: 1\nOpen findings: 2\nLink: https://github.com/o/r/pull/76?a=1&b=<2>\nContinue runs one more round. Accept records PR follow-ups. Stop releases the files.\nFiles are released after 4 h. You can still decide later.\nNo recommendation: agent unavailable\n── Details ──\n· major: <Hi> & *bold* _it_ `code` 你好 **x** __y__ ~~z~~ [a](b) # 1. - + | > \\ 🙂\n· minor: 设置 `x`",
      "disable_web_page_preview": true,
      "reply_markup": {
       "inline_keyboard": [
@@ -522,7 +527,12 @@
       {
        "type": "bold",
        "offset": 0,
-       "length": 22
+       "length": 30
+      },
+      {
+       "type": "expandable_blockquote",
+       "offset": 285,
+       "length": 110
       }
      ]
     }

@@ -120,14 +120,24 @@ def proposal_hash(p):
 def render(p):
     """The proposal message. A tap only counts under exactly this text (normalized as for emails)."""
     exp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(p["exp"]))
-    text = ("📦 The agent asks for a NEW GitHub repository\n\n"
-            f"Repository: {p['owner']}/{p['name']}\n"
-            "Visibility: private\n"
-            f"Description: {p['description'] or '(none)'}\n"
-            f"Deploy key (write access for the host): {fingerprint(p['pubkey'])}\n"
-            f"Request: {p['id']}, expires {exp}\n\n"
-            "Create makes this one new private repository and adds that key as a write deploy key on it. "
-            "Nothing else: an existing repository is never touched.")
+    if p.get("v", 1) == 1:
+        text = ("📦 The agent asks for a NEW GitHub repository\n\n"
+                f"Repository: {p['owner']}/{p['name']}\n"
+                "Visibility: private\n"
+                f"Description: {p['description'] or '(none)'}\n"
+                f"Deploy key (write access for the host): {fingerprint(p['pubkey'])}\n"
+                f"Request: {p['id']}, expires {exp}\n\n"
+                "Create makes this one new private repository and adds that key as a write deploy key on it. "
+                "Nothing else: an existing repository is never touched.")
+    else:
+        text = ("📦 Create a private GitHub repo?\n"
+                f"Repository: {p['owner']}/{p['name']}\n"
+                "Visibility: private\n"
+                f"Deploy key (write access for the host): {fingerprint(p['pubkey'])}\n"
+                f"Expires: {exp}\n"
+                "Create adds this key to the new repo. An existing repository is never touched.\n"
+                f"Description: {p['description'] or '(none)'}\n"
+                f"Request: {p['id']}")
     reason = p.get("fallback_reason")
     return with_note(text, delivery_note(("approval", "repo"), reason)) if reason else text
 
@@ -223,7 +233,7 @@ def handle_proposal(req):
                 activity.record("repo", "propose", "refused", None, "agent",
                                 details={"reason": "pending_limit", "origin_trace_id": valid_trace_id(req.get("origin_trace_id"))})
                 return {"ok": False, "error": detail}
-            p = {"v": 1, "id": secrets.token_hex(6), "owner": owner(), "name": name, "description": description,
+            p = {"v": 2, "id": secrets.token_hex(6), "owner": owner(), "name": name, "description": description,
                  "pubkey": pubkey, "exp": int(time.time()) + PROPOSAL_TTL}
             origin_trace_id = valid_trace_id(req.get("origin_trace_id"))
             if origin_trace_id:

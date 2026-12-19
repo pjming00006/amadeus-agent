@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 import accounts  # same directory
 import job_routes
 from chat import chat_selection
-from devjobs import dev_job_cards, dev_job_decision
+from devjobs import dev_job_cards, dev_job_decision, dev_job_gates
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
@@ -70,7 +70,7 @@ from ra_common import user_settings
 import idle_stop  # same directory
 from tracing import tracing, turn_record
 from chat import unattended_turn
-from chat.notice_format import BUTTON, notice, shorten
+from chat.notice_format import BUTTON, Detailed, notice, shorten
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent"
 SPOOL = STATE / "job-failures"
@@ -417,12 +417,24 @@ def decision_buttons(job, recommendation=None):
     return buttons
 
 
-def plain_decision_card(job, label):
-    lines = job["decision"].get("findings") or []
-    limit = min(dev_job_decision.LINE_CHARS, 2550 // max(1, len(lines)))
-    findings = [f"· {shorten(line, limit)}" for line in lines]
-    return notice(label, ("Link", job.get("pr_url") or job.get("compare_url")),
-                  "Open findings", *findings, "No recommendation: agent unavailable")
+def decision_card(job, label, reply="", recommendation=None, profile=None):
+    decision = job["decision"]
+    findings = decision.get("findings") or []
+    choices = ("Continue runs one more round. Accept records PR follow-ups. Stop releases the files."
+               if decision["kind"] == "early" else
+               "Choose up to three more rounds or one more round. Release frees the files and leaves the PR open.")
+    status = ("Files already released." if decision["state"] == "timeout" else
+              "Files are released after 4 h. You can still decide later.")
+    current = job.get("decision_findings")
+    blockers = sum(f.get("severity") == "blocker" for f in current or [])
+    summary = notice(label, ("Repo", job.get("repo")), ("Review", decision["round"]),
+                     ("Open findings", len(current if current is not None else findings)),
+                     ("⚠️ Blockers", blockers) if blockers else None,
+                     ("Link", job.get("pr_url") or job.get("compare_url")), choices, status,
+                     ("Profile", profile), ("Agent recommendation", DECISION_BUTTONS.get(recommendation)) if reply
+                     else "No recommendation: agent unavailable")
+    detail = "Agent assessment (unverified):\n" + reply if reply else "\n".join(f"· {line}" for line in findings)
+    return Detailed.build(summary, detail)
 
 
 def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock):
@@ -461,17 +473,22 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
             return notices.send_dev(backup, text, owner, run.what, note, trace_id=trace["trace_id"], **options)
 
         delivery["alternate"] = alternate
+    buttons = decision_buttons(job, recommendation)
     if reply:
         reply = reply[:CARD_REPLY_CHARS].rstrip() + ("…" if len(reply) > CARD_REPLY_CHARS else "")
-        agent, account = selected.agent, selected.destination.account
-        sent = unattended_turn.send(tb, notices, chat, label, None, agent, reply, account,
-                                    decision_buttons(job, recommendation), owner, run.what, **delivery)
+        agent = selected.agent
+        card = decision_card(job, label, reply, recommendation, chat_selection.name(selected.candidate.id))
+    else:
+        card = decision_card(job, label)
+    sent = chat_delivery.send(notices, chat, card, owner, run.what, buttons=buttons, **delivery)
+    dev_job_gates.remember_card(job["id"], "decision", sent,
+                                dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),
+                                {button.token: button.label for button in buttons}, card)
+    if reply:
         conv_id = unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
                                       profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
     else:
-        sent = chat_delivery.send(notices, chat, plain_decision_card(job, label), owner, run.what,
-                                  buttons=decision_buttons(job), **delivery)
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, outcome=outcome,
                                       agent=selected.agent if selected else None,
                                       profile_id=selected.candidate.id if selected and selected.candidate else None)
@@ -486,6 +503,12 @@ def tap_decision(notices, body):
     job_id, _, choice = str(body.get("token") or "").partition(":")
     if choice not in DECISION_BUTTONS or not body.get("message_id") or not body.get("card_text"):
         return "refused", "invalid_card"
+    job = load(job_id)
+    if not job or not job.get("decision") or not dev_job_gates.matches_card(
+            job_id, "decision", body, dev_job_decision.attestation(dev_job_decision.review_snapshot(job))):
+        notices.send_text(Origin(body["chat_id"]), notice("⚠️ Decision not recorded", ("Job", job_id),
+                                                         "The card doesn't match. Check /job before deciding."))
+        return "refused", "wrong_card"
     outcome, reason, message = dev_job_decision.submit(job_id, choice, trace_id=trace_id, verify_pr=True)
     if outcome == "ok":
         time_label = datetime.now(host_config.zone(host_config.owner_tz_name())).strftime("%H:%M")

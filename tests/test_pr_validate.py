@@ -185,12 +185,16 @@ class FailureTest(ValidateCase):
         self.commit("origin/main", {"x.txt": "x\n"}, "main")  # main alone passes too
         self.scan()
         base = self.main_sha()
-        self.assertIn("#76 ❌ failed: test_m.T.test_both", self.status()["text"])
+        shown, detail = self.status()["text"].split("── Details ──")
+        self.assertIn("#76 ❌ validate failed. Don't merge.", shown)
+        self.assertIn("#76 failed: test_m.T.test_both", detail)
         loud = [s for s in self.tg.sent if s["text"].startswith("❌ PR #76 fails validate")]
         self.assertEqual(len(loud), 1)
         self.assertFalse(loud[0]["silent"])
         self.assertIn(f"Base: main {base[:7]}", loud[0]["text"])
-        self.assertIn("Failed: test_m.T.test_both", loud[0]["text"])
+        card = loud[0]["text"]
+        self.assertIn("Don't merge", card.removesuffix(card.detail))
+        self.assertIn("Failed: test_m.T.test_both", card.detail)
         self.assertEqual(self.runs()[-1]["reason"], "failed")
         ci = events("ci.run")[-1]
         self.assertEqual(ci["trace_id"], self.runs()[-1]["trace_id"])
@@ -232,7 +236,7 @@ class StatesTest(ValidateCase):
         self.assertIn("#77 ✅ validate passed", text)
         self.assertEqual([r["meta"]["pr"] for r in self.runs()], [77])
         card = [s["text"] for s in self.tg.sent if s["text"].startswith("⚠️ PR conflicts")][0]
-        self.assertIn("  Validate: not run (conflicts)", card)
+        self.assertIn("Validate: not run (conflicts)", card)
 
     def test_drafts_and_prs_with_a_dev_job_wait(self):
         self.open_pr(76, "agent/a-aaaaaa", {"a.txt": "a\n"}, draft=True)
@@ -311,8 +315,9 @@ class RenderTest(unittest.TestCase):
                    "4": {"key": pr_validate.cache_key("4" * 40, "b" * 40), "result": "failed", "summary": "t.T.x"},
                    "6": {"key": pr_validate.cache_key("6" * 40, "a" * 40), "result": "passed"}}  # older main
         text = pr_validate.status_text(snap, results, {9: "running"})
-        self.assertEqual(text.split("\n\n")[1].splitlines(), [
-            "#3 ✅ validate passed on main bbbbbbb", "#4 ❌ failed: t.T.x", "#5 ⚠️ conflicts (see Sync card)",
+        self.assertIn("#4 failed: t.T.x", text.detail)
+        self.assertEqual(text.removesuffix(text.detail).split("\n\n")[1].splitlines(), [
+            "#3 ✅ validate passed on main bbbbbbb", "#4 ❌ validate failed. Don't merge.", "#5 ⚠️ conflicts (see Sync card)",
             "#6 ⏳ queued", "#9 ⏳ running"])
         self.assertTrue(pr_validate.status_text(dict(snap, prs=[]), {}, {}).endswith("No open agent PRs."))
 

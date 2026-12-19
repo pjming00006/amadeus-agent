@@ -410,8 +410,10 @@ flowchart LR
   lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` (waking the host) and Ignore
   `{"command": "sync_ignore"}` (not waking it) for the bridge, which checks the user again, and the buttons go.
   `chat:sync:<card>:all` (Sync All on old cards) is refused as out of date. All are recorded in the
-  [activity log](activity-log.md#activity-log) (`activity.record` with `who()`; a Sync only once the queue has it, `failed` if
-  it refused, and the buttons then stay). On the host, `pr_sync.tap` queues only from the repo's live, open card
+  [activity log](activity-log.md#activity-log) (`activity.record` with `who()`; a Sync or Ignore only once the queue has it, `failed` if
+  it refused or chat isn't set up, and the buttons then stay for a retry). For both buttons the host matches the text, chat, message ID and
+  label to the delivered card. The wake bot accepts only the exact detail range or a fully visible card.
+  On the host, `pr_sync.tap` queues only from the repo's live, open card
   (else `⚠️ Card out of date` with the reason, nothing queued). A sync job (`job["sync"]`) continues the PR with
   the earlier job's task and selected profile (or its agent and account for older jobs). It runs the sync
   turn against the default branch as it is then, a
@@ -531,13 +533,19 @@ allowed review end a new job or continuation with a final decision. Sync and rev
   each fix summary, including check fixes after a dev turn, a fix turn or a base merge. The reply becomes a
   card with one button per choice; the agent's recommendation is starred. Replies to the card resume that
   conversation. When no profile answers, or a dispatched turn fails without a replay-safe result, the
-  bridge sends a plain card with the open findings and unmarked buttons instead.
+  bridge sends the open findings with unmarked buttons. The PR, review round, finding and blocker counts,
+  choices and release timing stay visible above the assessment or findings.
 - The card goes to the chat that queued the job when the owner is still in it (checked again, uncached,
   before the turn), else through the dev chat route. When the origin chat refuses the send, the card goes
   to the dev chat only if a fresh `getChatMember` says the owner is in it; otherwise it goes to the
   owner's private chat. Each delivery records `bridge.job_decision_card` (`rerouted` when it moved).
 - The worker's main process attests a digest of the reviewed target, task and findings with
   `ra-turn attest decision` before showing a choice. Root keeps it under the existing secrets directory.
+  For decision and Release buttons the host saves the target, labels and a digest of the delivered
+  text under `jobs/gates/`, keyed by job, card kind and a digest of the chat and message ID.
+  The wake bot checks that any fold covers exactly the single details section. The host checks
+  the saved delivery before acting. Release cards from `/job` also have to match the current
+  lease or dependency wait under the job lock.
   A typed choice (the agent runs `agent-dev decide ID CHOICE`) and a button tap (the wake bot passes
   the owner's tap to the bridge as a `decide_job` command) both go through `dev_job_decision.submit()`,
   which checks the choice, has root sign it and leaves the signed submission in `jobs/<id>.decision`.

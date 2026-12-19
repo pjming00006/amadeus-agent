@@ -80,7 +80,8 @@ from devjobs.dev_job_git import vault_git_disabled
 from devjobs.github_auth import GitHubRateLimited
 import host_config  # same directory
 from tracing import tracing
-from chat.notice_format import BUTTON, notice, sync_button
+from chat.notice_format import BUTTON, Detailed, notice, sync_button
+from ra_common.text import clip_units, one_line
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-sync.json"
 CARD_ID = re.compile(r"[0-9a-f]{8}")
@@ -421,7 +422,9 @@ def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace
             meta["delivered"] = "moved" if sent.moved_to else "fallback"
         message = next(iter(sent.messages), None)
         landed = message.destination.chat_id if message else chat_id
-        if sent.fallback:
+        if len(sent.parts) == 1:
+            text = sent.parts[0]["text"]
+        elif sent.fallback:
             text = chat_delivery.with_note(text, chat_delivery.fallback_note(
                 ("devchat", f"pr{target['number']}"), sent.fallback))
         state["cards"][card] = {"repo": repo, "chat_id": landed, "base": base, "base_sha": base_sha,
@@ -442,7 +445,10 @@ def mark_out_of_date(notices, card, why):
     if card.get("message_id") and card.get("text"):
         try:
             message = notices.message_ref(owner_notice.Origin(card["chat_id"]), card["message_id"])
-            notices.edit_notice(message, f"{card['text']}\n\n🗑 Out of date: {why}.")
+            original = Detailed.restore(card["text"])
+            footer = f"\n🗑 Out of date: {why}."
+            notices.edit_notice(message, original.with_footer(footer) if isinstance(original, Detailed)
+                                else f"{original}\n{footer}")
         except Exception as e:  # noqa: BLE001  (a tap on it is still refused: the card isn't live)
             log(f"PR conflicts card: couldn't mark it out of date: {e!r}")
 
@@ -450,18 +456,21 @@ def mark_out_of_date(notices, card, why):
 def card_message(repo, base, base_sha, pr, card, waiting=0):
     """(text, button rows) of the conflicts card for one PR ({"number", "title", "files", "cause", "overlaps"})."""
     from devjobs.dev_job_sync import files_line
-    lines = [f"#{pr['number']} · {short(pr['title'])}", f"  Conflicts: {files_line(pr['files'])}",
-             "  Validate: not run (conflicts)"]
+    count = len(pr["files"])
+    files = files_line([one_line(path, 256) for path in pr["files"]])
+    detail = [f"Base: {base} {base_sha[:7]}", f"Conflicts: {files}"]
     if pr.get("cause"):
-        lines.append(f"  Likely cause: {pr['cause']}")
+        detail.append(f"Likely cause: {one_line(pr['cause'])}")
+    overlap = None
     if pr.get("overlaps"):
-        lines.append(f"  Overlaps: {', '.join(f'#{n}' for n in pr['overlaps'][:5])} (same files; likely another "
-                     "sync after this one)")
-    tail = ([f"{waiting} more conflicting PRs wait for their turn." if waiting > 1 else
-             "1 more conflicting PR waits for its turn."] if waiting else []) + \
-        [f"Sync merges {base} into the branch in a dev job, then reviews the merge."]
-    text = notice(f"⚠️ PR conflicts with {base}", ("Repo", repo), ("Base", f"{base} {base_sha[:7]}")) + \
-        "\n\n" + "\n".join(lines) + "\n\n" + "\n".join(tail)
+        overlap = f"Overlaps: {', '.join(f'#{n}' for n in pr['overlaps'][:5])} (same files; likely another sync after this one)"
+    wait = (f"{waiting} more conflicting PRs wait for their turn." if waiting > 1 else
+            "1 more conflicting PR waits for its turn." if waiting else None)
+    summary = notice(f"⚠️ PR conflicts with {base}", ("Repo", repo), f"#{pr['number']} · {one_line(pr['title'], 200)}",
+                     f"{count} conflicting file{'s' if count != 1 else ''} · Validate: not run (conflicts)",
+                     f"Sync merges {base} into the branch in a dev job, then reviews the merge.",
+                     "Ignore skips this PR at this base commit.", overlap, wait)
+    text = Detailed.build(summary, clip_units("\n".join(detail), 2400))
     return text, [[(sync_button(pr["number"]), f"chat:sync:{card}:{pr['number']}"),
                    (BUTTON["ignore"], f"chat:syncignore:{card}")]]
 
@@ -576,10 +585,20 @@ def out_of_date(why):
                   "conflicts.")
 
 
-def tap(token, chat_id=None):
-    """The owner tapped Sync #N on card `token` ("<card>:<N>"). -> the notice for the owner."""
+def matches_card(card, body):
+    """The wake bot checks the unique fold and button. Match the delivered text and destination here."""
+    label = BUTTON["ignore"] if body.get("command") == "sync_ignore" else sync_button(card["prs"][0]["number"])
+    return (body.get("card_label") == label and card.get("message_id") and card.get("text")
+            and str(body.get("message_id")) == str(card["message_id"])
+            and str(body.get("chat_id")) == str(card["chat_id"]) and body.get("card_text") == card["text"]
+            and (not body.get("card_folded") or isinstance(Detailed.restore(card["text"]), Detailed)))
+
+
+def tap(body):
+    """The owner tapped Sync #N on a conflicts card. Return the notice for the owner."""
+    token, chat_id = body.get("token"), body.get("chat_id")
     card_id, _, which = str(token or "").partition(":")
-    trace_id = tracing.new_trace_id()
+    trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
     if not CARD_ID.fullmatch(card_id) or not (which == "all" or which.isdigit()):
         tracing.write_action("pr_sync", "pr_sync.sync", "refused", "bad_token", trace_id)
         return notice("❓ Card not found", "Nothing was queued.")
@@ -597,6 +616,9 @@ def tap(token, chat_id=None):
         if str(p["number"]) != which:
             tracing.write_action("pr_sync", "pr_sync.sync", "refused", "not_on_card", trace_id, repo=card["repo"])
             return notice("❓ PR not on this card", ("PR", f"#{which}"), "Nothing was queued.")
+        if not matches_card(card, body):
+            tracing.write_action("pr_sync", "pr_sync.sync", "refused", "wrong_card", trace_id, repo=card["repo"])
+            return out_of_date("The card changed")
         busy = busy_prs(card["repo"])
         if p["number"] in busy or p["branch"] in busy:
             set_status(card_id, "busy")
@@ -627,11 +649,11 @@ def set_status(card_id, status, done=False):
         return card
 
 
-def ignore(token, notices=None, chat_id=None):
+def ignore(body, notices=None, chat_id=None):
     """The owner tapped Ignore on card `token` (the Lambda already marked the message): skip its PR at this main
     commit and rescan, so the next conflicting PR gets its card. -> the repo rescanned, or None."""
-    card_id = str(token or "")
-    trace_id = tracing.new_trace_id()
+    card_id = str(body.get("token") or "")
+    trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
     with _tap_lock:
         with locked_state() as state:
             card = state["cards"].get(card_id) if CARD_ID.fullmatch(card_id) else None
@@ -639,6 +661,9 @@ def ignore(token, notices=None, chat_id=None):
         if not card or why:
             tracing.write_action("pr_sync", "pr_sync.ignore", "refused", "out_of_date" if card else "not_found",
                                  trace_id)
+            return None
+        if not matches_card(card, body):
+            tracing.write_action("pr_sync", "pr_sync.ignore", "refused", "wrong_card", trace_id, repo=card["repo"])
             return None
         set_status(card_id, "ignored", done=True)
     tracing.write_action("pr_sync", "pr_sync.ignore", "ok", None, trace_id, repo=card["repo"])

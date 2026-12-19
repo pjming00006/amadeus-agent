@@ -63,8 +63,9 @@ class FormatTest(unittest.TestCase):
         args = ("⏰ Follow-up set", ("Next run", "Mon"), ("Reason", None), "It will check:")
         self.assertEqual(m.notice(*args), nf.notice(*args))
         self.assertEqual(m.title_entities("📧 Email\nx"), tf.title_entities("📧 Email\nx"))
-        msg = {"entities": [{"type": "bold", "offset": 0, "length": 3}, {"type": "url", "offset": 5, "length": 9}]}
-        self.assertEqual(m.kept_bold(msg), [{"type": "bold", "offset": 0, "length": 3}])
+        msg = {"text": "⏰ A\n https://x", "entities": [{"type": "bold", "offset": 0, "length": 3},
+                                                    {"type": "url", "offset": 5, "length": 9}]}
+        self.assertEqual(m.result_edit(msg, "✅ Done")["entities"], [{"type": "bold", "offset": 0, "length": 3}])
 
 
 def tf_send_recorder():

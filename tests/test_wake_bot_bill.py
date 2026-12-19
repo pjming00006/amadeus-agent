@@ -78,10 +78,10 @@ class BillTest(unittest.TestCase):
         self.assertEqual(ce.forecast_calls[0]["TimePeriod"], {"Start": "2026-11-25", "End": "2026-12-01"})
         lines = text.splitlines()
         self.assertEqual(lines[:2], ["💵 AWS bill: $11.40", "Period: Nov 1–24 (month to date, whole account)"])
-        self.assertEqual(lines[2:7], [
+        self.assertEqual(lines[5:10], [
             "  $6.25  Elastic Compute Cloud - Compute", "  $2.50  EC2 - Other",
             "  $1.75  Virtual Private Cloud", "  $0.40  Simple Storage Service", "  $0.30  Lambda"])
-        self.assertEqual(lines[7], "  $0.20  1 other service")  # $0.00 lines (KMS, Tax) are left out
+        self.assertEqual(lines[10], "  $0.20  1 other service")  # $0.00 lines (KMS, Tax) are left out
         self.assertIn("Forecast (end of November): ≈ $23.90", text)  # 11.40 so far + 12.50 from today
         self.assertIn("lags ~24h", text)
 
@@ -136,6 +136,7 @@ class BillTest(unittest.TestCase):
         body = json.loads(r["body"])
         self.assertEqual(body["chat_id"], 7)
         self.assertIn("whole account", body["text"])
+        self.assertEqual(body["entities"][-1]["type"], "expandable_blockquote")
 
 
 if __name__ == "__main__":

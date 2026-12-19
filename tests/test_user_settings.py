@@ -353,7 +353,16 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("owner's local calendar day", out)
         self.assertIn("per calendar day in the installed time zone, per alias", out)
         self.assertIn("System ceilings (read-only)", out)
-        chat = self.command("/settings limits")
+        result = self.webhook(message={"from": {"id": 42}, "chat": {"id": 42}, "text": "/settings limits", "date": 100})
+        payload = json.loads(result["body"])
+        chat = payload["text"]
+        fold = payload["entities"][-1]
+        self.assertEqual(fold["type"], "expandable_blockquote")
+        visible = chat.encode("utf-16-le")[:2 * fold["offset"]].decode("utf-16-le")
+        self.assertIn("/settings set SETTING VALUE", visible)
+        self.assertNotIn("email_pending", visible)
+        self.assertNotIn("GitHub logs", visible)
+        self.assertIn("email_pending", chat)
         self.assertIn("GitHub logs", chat)
         self.assertIn("per calendar day in the installed time zone, per alias", chat)
         self.assertIn("Unknown setting", self.command("/settings set github_rate 99"))

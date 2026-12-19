@@ -9,7 +9,8 @@ import host_config  # same directory
 from devjobs.dev_job_decision import choice_text, pending
 from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
-from chat.notice_format import compact_duration, shorten
+from chat.notice_format import Detailed, compact_duration, notice, shorten
+from ra_common.text import one_line
 
 MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
 
@@ -140,6 +141,20 @@ def profile_label(job):
     return chat_selection.name(id_)
 
 
+def job_update(job, title, lines, head, detail):
+    """Keep the first line of long reasons in the summary and the full reason in details."""
+    summary = []
+    for line in lines:
+        if isinstance(line, tuple) and line[0] == "Reason" and isinstance(line[1], str):
+            reason = line[1]
+            if len(reason) > 200 or "\n" in reason:
+                line = ("Reason", shorten(reason.splitlines()[0]))
+                detail = "\n".join(filter(None, (reason, detail)))
+        summary.append(line)
+    msg = notice(head or f"Job {job['id']} {title}", shorten(job.get("title")), *summary)
+    return msg, detail
+
+
 def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False, newer=None):
     """One card; waits: why a queued job can't start yet (dev_jobs.startable)."""
     now = now or datetime.now(timezone.utc)
@@ -189,17 +204,29 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     pin = job.get("profile_id")
     route = (("Profile pin", chat_selection.name(pin) if pin else "Default"),
              ("Selected profile", profile_label(job)))
+    details = []
+    unread = job.get("unread_files") or []
+    if unread:
+        text += f"\nUnread files: {len(unread)}"
+        details.append("Unread files: " + ", ".join(one_line(path, 256) for path in unread))
     for label, value in (*route,
                          ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
                          ("Keep hold", "yes (decision holds still expire after 4 h)" if job.get("keep_hold") else None),
                          ("Mode", "review only (one review, no fixes or pushes)" if job.get("review_only") else None),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),
-                         ("Unread files", ", ".join(job.get("unread_files") or [])),
                          ("Error", job.get("error"))):
         if value:
-            text += f"\n{label}: {value}"
+            if label in ("Repo", "Keep hold", "Mode", "Error"):
+                text += f"\n{label}: {value}" if label != "Error" else f"\nError: {shorten(value)}"
+                if label != "Error" or shorten(value) == value:
+                    continue
+            details.append(f"{label}: {value}")
     if log_path and log_path.exists():
-        tail = log_path.read_text(errors="replace").strip().splitlines()[-15:]
-        text += "\n\nLog:\n" + "\n".join(tail)
-    return text
+        log = log_path.read_text(errors="replace").strip().splitlines()
+        if log:
+            # Older logs hold card delimiters; show them as data so the outer section stays unambiguous.
+            boundary = Detailed.marker.strip()
+            details += ["Log:" if len(log) <= 15 else "Log (last 15 lines):",
+                        *(line.replace(boundary, "-- Details --") for line in log[-15:])]
+    return Detailed.build(text, "\n".join(details))

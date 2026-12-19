@@ -11,6 +11,7 @@ from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
 from chat.text_turn import Destination, MessageRef
 from chat.turn_channel import Answer
+from ra_common.text import Detailed, clip_units
 
 
 PLATFORM = "telegram"  # chat.configured_notice_adapter(PLATFORM) is this module
@@ -122,14 +123,18 @@ class TelegramNotices:
             destination = configured_private(self._config)
         chat = _chat(destination)
         errors, parts = [], []
-        if buttons and isinstance(buttons[0], CommandButton):
+        first = buttons[0] if buttons else None
+        if isinstance(first, list):
+            first = first[0] if first else None
+        if isinstance(first, CommandButton) or (first and first[1].startswith(("joblease:", "chat:sync:"))):
             options["buttons"] = rendered(buttons)
             # Keep the title and buttons on the same message, with space for the tap result.
             card_limit = TEXT_LIMIT - 350
             if markdown and len(telegram_format.chunks(text, card_limit)) > 1:
                 options["markdown"] = False
             if telegram_format.size(text) > card_limit:
-                text = text.encode("utf-16-le")[:2 * (card_limit - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
+                clipped = clip_units(text, card_limit)
+                text = Detailed.restore(clipped) if isinstance(text, Detailed) else clipped
         ids = self._client.send(chat, text, errors=errors, sent=parts, **options)
         gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
@@ -183,6 +188,11 @@ class TelegramNotices:
 
     def finish_card(self, message, text, footer, *, presentation=None):
         """Append the outcome and clear buttons, preserving formatting from the tapped message."""
+        footer = clip_units(footer, TEXT_LIMIT - 3)
+        room = TEXT_LIMIT - telegram_format.size(footer) - 2
+        if telegram_format.size(text) > room:
+            text = clip_units(text, room)
+            presentation = None  # offsets no longer describe the displayed card
         return self._client.edit_text(_chat(Origin(message.destination)), int(message.message_id),
                                       f"{text}\n\n{footer}", entities=presentation)
 
