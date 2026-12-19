@@ -1,24 +1,28 @@
-# Read website chat usage and control the switch with siteControl
+# Manage website chat settings, usage and the switch with siteControl
 
 [`siteControl`](../../host/apps/siteControl.json) is an optional [ra-app](ra-app.md) integration.
 The pinned Python 3.12 clients in `tools/chat_control/` use the standard library and one HTTPS relay.
 `control.py` receives only the control token. The optional `report.py` receives only the report token
-and reads `GET /v1/report` on the same Worker. [siteStats](site-stats.md) covers site traffic separately.
+and reads `GET /v1/report` on the same Worker. `settings.py` uses that report token for reads and
+a separate settings token for previews and approved edits. [siteStats](site-stats.md) covers site traffic separately.
 
 ## Upgrade an existing install
 
 **Pause before deploying.** The new manifest invalidates the old pin even at the same site commit.
-All four verbs need a fresh pin, including the emergency switch. This applies even if you skip reporting.
+All verbs need a fresh pin, including the emergency switch. This applies even if you skip settings.
 
 1. Resolve any pending requests, especially an enable. Ask the agent to [pause and verify](#read-and-verify)
    with the current pin. Wait for both flags to read `no` before deploying.
-2. After merge, run `/deploy <merge sha>` in chat. Keep the repository and Worker settings unchanged.
+2. For runtime edits, [prepare the Worker](#optional-runtime-settings) while paused.
+   After the host change merges, run `/deploy <merge sha>` in chat. Keep the repository and Worker host unchanged.
 3. Ask the agent to run `sudo ra-app siteControl update` on the host. Review the Worker, repository
    and clients at the proposed commit on `main` before approving. For reporting, check that the commit
-   includes `tools/chat_control/report.py` and the Worker supports the report endpoint.
+   includes `tools/chat_control/report.py` and the Worker supports the report endpoint. For settings,
+   review `settings.py` and `chat_transport.py` in the same directory.
 4. Ask for `sudo ra-app siteControl check` again. Confirm both flags still read `no`.
    The existing control token still works for the same repository and Worker.
-   [Set up reporting](#optional-daily-report) if wanted. Enable only by a separate approved request.
+   Finish [reporting](#optional-daily-report) and [settings](#optional-runtime-settings) setup as needed.
+   Enable only by a separate approved request.
 
 ## Set up the host
 
@@ -78,6 +82,40 @@ The report gives daily aggregates. Keep conservative spend, budget held for pend
 budget separate. Usage can incur costs even when delivery fails. Report reads can incur Worker and
 Durable Object usage.
 
+## Optional runtime settings
+
+1. **Prepare the Worker once.** While paused, let outstanding calls finish. On your authenticated
+   laptop, follow the site's `docs/chat-settings.md` from the site repository. Deploy the settings
+   release to the existing Worker. Keep its storage, secrets and alert configuration. For writes,
+   choose a daily ceiling that covers the deployment default. Set a unique `SETTINGS_TOKEN` on that
+   Worker through the hidden secret prompt. Use 64 random lowercase hex characters. Never reuse
+   the control or report token. Keep the value out of chat, arguments, logs, Git and Terraform.
+2. **Check reads after the host deploy and pin.** Use the [report token](#optional-daily-report).
+   Ask the agent to run `sudo ra-app siteControl settings` on the host. No tap is needed.
+   Check effective values, defaults, limits and reservation cost. Reads work without a settings token.
+3. **Enable edits if wanted.** On your laptop as your usual user, put the matching settings token in
+   a private file outside either checkout. From this repository's root, use the encrypted upload.
+   Replace the example path. Check for `SETTINGS_TOKEN: set` and remove the temporary file.
+
+   ```sh
+   make app-secret APP=siteControl NAME=SETTINGS_TOKEN FILE=/private/path/settings-token
+   make app-status APP=siteControl
+   ```
+
+4. **Review a change.** Ask for a specific limit or warning threshold. The agent runs
+   `sudo ra-app --notify-agent siteControl configure OPTIONS` on the host. Use any combination once each.
+   `--daily-usd` takes a positive plain USD amount with up to nine fractional digits. Use positive
+   integers for `--per-minute`, `--per-day`, `--max-output-tokens`, `--dispatches-15m` and
+   `--budget-percent`. The Worker checks the proposed combination. Use `--reset` alone to clear all
+   overrides, including saved alert thresholds. This leaves the switch and existing charges unchanged.
+5. **Verify.** Check the Worker, revision, units and each before → after value. Discard an unwanted
+   preview. Only **Approve** authorizes the exact change. The pinned client checks for stale settings,
+   writes once and verifies the receipt against a fresh read. Check `sudo ra-app --status ID` and
+   `sudo ra-app siteControl settings` again. Compare the live settings with the approved values.
+
+Routine edits need no Worker or host deployment. Reads and edits incur Worker and Durable Object
+usage. Raising limits can increase paid usage.
+
 ## Read and verify
 
 Run `make shell` on the Mac. In the host's SSM shell, run these commands from any directory.
@@ -100,16 +138,22 @@ Worker and Durable Object usage. Deploying the host alone sends no requests to t
 
 ## Recover
 
+- **Settings** may have changed after a timeout or failed verification. Check `sudo ra-app --status ID`,
+  read settings and usage again and resolve pending requests. Never retry automatically.
+  Pause if spending is uncertain. For rollback, approve a fresh `configure --reset` and verify defaults
+  **before** removing the ceiling or rolling back Worker code. Follow the site's `docs/chat-settings.md`
+  to revoke the writer. Revocation alone leaves saved overrides in effect. If rolling back the host
+  manifest, re-pin and check the switch again while paused.
 - **Discard** unwanted requests. After a timeout or failed verification, the write may have reached
   the Worker. Check `sudo ra-app --status ID`, resolve pending requests and read the switch again
   before requesting a new preview. A delayed enable could undo a pause. Never assume a failed read means paused.
 - For a bad token, verify the destination and repeat the matching encrypted upload. Rotate a compromised
-  token at the Worker first. Rotating the control token invalidates pending write previews.
+  token at the Worker first. Rotating a token invalidates pending previews that use it.
 - For a new client, run `sudo ra-app siteControl update` on the host and review the new pin.
   A changed manifest or destination needs a fresh pin. For a different repository, remove the old
   deploy key on GitHub first. After changing either setting, deploy and repeat setup from `make app-add`.
   Each repository and Worker pair has its own `CONTROL_TOKEN.<hash>` and optional `REPORT_TOKEN.<hash>`
-  under `/srv/agent/secrets/apps/siteControl/`.
+  and `SETTINGS_TOKEN.<hash>` under `/srv/agent/secrets/apps/siteControl/`.
 - To disable host access, remove both settings and deploy. This leaves the switch, pin and stored
   tokens in place. Pause and verify first if needed. Revoke the deploy key and rotate the Worker tokens
   to retire access permanently.

@@ -236,7 +236,7 @@ ACTIONS = ("approve", "discard")
 SIGNING_DOMAIN = "ra-app-approval/v1"  # ra-drive's shares: "ra-drive-share/v1", ra-email's: "ra-email-approval/v1"
 BUILTIN_VERBS = frozenset({"status", "update", "put-file", "help"})
 SITE_TOKENS = {"check": "CONTROL_TOKEN", "pause": "CONTROL_TOKEN", "enable": "CONTROL_TOKEN",
-               "report": "REPORT_TOKEN"}
+               "report": "REPORT_TOKEN", "settings": "REPORT_TOKEN", "configure": "SETTINGS_TOKEN"}
 RESERVED_ENV = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "IFS", "ENV", "BASH_ENV",
                           "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"})
 PROXY_ENV = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")  # -> the run's proxy (manifest "egress")
@@ -689,9 +689,13 @@ def validate_manifest(m, name):
         if (out["verbs"].keys() != SITE_TOKENS.keys() or out["secrets"].keys() != tokens or out["files"]
                 or out["env"].keys() != tokens | {"CHAT_WORKER_HOST"}
                 or any(out["env"][t] != {"secret": t} or not out["secrets"][t]["redact"] for t in tokens)):
-            raise ManifestError("siteControl requires separate control and report tokens with output redaction.")
+            raise ManifestError("siteControl requires separate control, report and settings tokens with redaction.")
         for verb, token in SITE_TOKENS.items():
-            out["verbs"][verb]["token"] = token
+            spec = out["verbs"][verb]
+            kind = "approve" if verb in ("pause", "enable", "configure") else "read"
+            if spec["kind"] != kind or spec["inputs"] or (verb != "configure" and spec["options"]):
+                raise ManifestError(f"siteControl {verb} requires a fixed {kind} command.")
+            spec["token"] = token
         # Bind the resolved manifest (including the fixed commands) to both kinds of signed approval.
         digest = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
         out["control"] = {"repo": repo, "worker": out["egress"][0], "manifest": digest}
@@ -735,12 +739,28 @@ def load_manifest(app):
 def parse_options(m, verb, args):
     """The caller's arguments for a verb -> the option argv (manifest order). Only declared options, each
     at most once, each value matching its regex; nothing positional."""
-    if "control" in m and (verb not in m["verbs"] or args):
-        raise Refused("Use check, report, pause or enable without arguments.")
+    if "control" in m:
+        if verb != "configure":
+            if verb not in m["verbs"] or args:
+                raise Refused("Use check, report, settings, pause or enable without arguments, or configure with options.")
+            return []
+        if not args or ("--reset" in args and args != ["--reset"]):
+            raise Refused("Specify one or more settings or use --reset alone.")
+        try:
+            extra = allowed_options(m["verbs"][verb]["options"], verb, args)
+        except Refused:
+            # Rejected arguments may contain credentials. Keep them out of errors and the audit log.
+            raise Refused("Invalid settings. Use each option at most once. Only --daily-usd allows fractions.") from None
+        if any(len(value) > 32 for value in extra[1::2]):
+            raise Refused("Settings values must fit the client's 32-character input limit.")
+        return extra
     if verb not in m["verbs"]:
         raise Refused(f"{m['app']} has no verb {verb!r} (verbs: {', '.join(m['verbs'])}; built-ins: "
                       "status, update, put-file)")
-    opts = m["verbs"][verb]["options"]
+    return allowed_options(m["verbs"][verb]["options"], verb, args)
+
+
+def allowed_options(opts, verb, args):
     got = {}
     i = 0
     while i < len(args):
@@ -1725,8 +1745,8 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
         secret_bytes = load_secrets(m, ident)
         if "control" in m and phase != "read":
             # Keep the token digest in the private request only. Rotation also invalidates a preview.
-            used["control"] = dict(st["control"], pin=st["request"],
-                                   token_sha256=hashlib.sha256(secret_bytes["CONTROL_TOKEN"]).hexdigest())
+            used["control"] = dict(st["control"], pin=st["request"], token=token,
+                                   token_sha256=hashlib.sha256(secret_bytes[token]).hexdigest())
             if expect is not None and used["control"] != expect.get("control"):
                 raise Refused("The site control settings or pin changed. Request a new preview.")
         argv = build_argv(v["dry_run"] if phase == "dry-run" else v["argv"], st["python"], extra, code)
@@ -1747,8 +1767,8 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             if m["egress"] is not None:
                 egress = Egress(m, ident)
                 env.update(proxy_env())
-                if "control" in m and verb == "report":
-                    spec["env"] = {key: env[key] for key in ("CHAT_WORKER_HOST", "HTTPS_PROXY", "REPORT_TOKEN")}
+                if "control" in m and token != "CONTROL_TOKEN":
+                    spec["env"] = {key: env[key] for key in ("CHAT_WORKER_HOST", "HTTPS_PROXY", token)}
                 spec["proxy_socket"] = egress.socket
             try:
                 if egress is not None:
@@ -1770,9 +1790,14 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             finally:
                 shutil.rmtree(run, ignore_errors=True)
     if len(out) > MAX_CAPTURE:
+        if "control" in m and verb == "configure":
+            raise Failed("Settings output too large. Check live settings before requesting a new preview.")
         out = out[-MAX_CAPTURE:]
         out = out[out.find(b"\n") + 1:]
     text = redact(out.decode("utf-8", "replace"), redaction_values(m, secret_bytes, changed))
+    if ("control" in m and verb == "configure" and phase == "apply" and not rc
+            and not verified_settings(expect["tail"], text)):
+        rc, text = 1, "The client did not confirm the approved settings."
     record_run(app, verb=verb, phase=phase, sha=used["sha"][:12], exit=rc, seconds=round(time.time() - t0, 1),
                request=request, writeback=sorted(written))
     trace(exit=rc)
@@ -2016,7 +2041,12 @@ def render_verb(meta):
         lines += [f"Worker: {meta['control']['worker']}", f"Repo: {meta['control']['repo']}"]
     if meta["highlights"]:
         lines += ["Summary:"] + meta["highlights"] + [""]
-    lines += ["Dry run, last lines (secrets redacted):", meta["tail"] or "(no output)", "",
+    heading = "Dry run, last lines (secrets redacted):"
+    if "control" in meta and meta["verb"] == "configure":
+        heading = "Settings before → after:"
+        if meta["options"] == ["--reset"]:
+            lines.append("⚠ Reset clears all overrides, including saved warnings while alerts are off.")
+    lines += [heading, meta["tail"] or "(no output)", "",
               f"Runs: {meta['display']}", f"Commit: {meta['sha'][:12]} (pinned)"]
     if meta["inputs"]:
         lines.append("Inputs: " + ", ".join(f"{n} ({(v or 'missing')[:12]})" for n, v in meta["inputs"].items()))
@@ -2092,6 +2122,12 @@ def dry_run_highlights(rx, output):
 def fit_tail(meta, output):
     """The last dry-run lines (at most MAX_TAIL, cleaned) that fit the card, stored in the request. Lines left
     out at the start or cut at 200 characters are announced, so the owner knows it isn't everything."""
+    if "control" in meta and meta["verb"] == "configure":
+        # Never shorten or drop a row from a settings diff. render_preview enforces the whole card limit.
+        meta["tail"] = output.rstrip("\n")
+        if len(output) > PREVIEW_LIMIT or any(hidden_char(c, lines=True) for c in output):
+            raise Refused("Can't show the complete settings preview. Nothing proposed.")
+        return meta
     every = [x for x in output.strip().splitlines() if x.strip()]
     k = min(MAX_TAIL, len(every))
     while True:
@@ -2311,6 +2347,34 @@ def refresh_venv(m, st):
     return f" Rebuilt its venv ({key}) for the current python."
 
 
+def settings_revision(text):
+    revisions = re.findall(r"(?m)^Settings revision ([0-9]{1,32})$", text)
+    return int(revisions[0]) if len(revisions) == 1 else None
+
+
+def settings_rows(text):
+    return [line for line in text.splitlines() if " = " in line]
+
+
+def check_settings_preview(text, options):
+    header = "Preview only. Restore deployment defaults." if options == ["--reset"] else "Preview only. No change made."
+    # The pinned client shows all four limits, both warnings when enabled, then the reservation estimate.
+    alerts_off = "Alerts off in deployment." in text.splitlines()
+    rows = settings_rows(text)
+    if (header not in text.splitlines() or settings_revision(text) is None or text.count("Approval code") != 1
+            or len(rows) != (5 if alerts_off else 7) or len({row.partition(" = ")[0] for row in rows}) != len(rows)
+            or any(not re.search(r" = \S+ → \S+", row) for row in rows)
+            or (alerts_off and ("--dispatches-15m" in options or "--budget-percent" in options))):
+        raise Refused("Incomplete settings preview. Nothing proposed.")
+
+
+def verified_settings(preview, result):
+    # The client verifies both the receipt and a fresh read. Also check the displayed values against the card.
+    expected = [re.sub(r" = \S+ → ", " = ", row, count=1) for row in settings_rows(preview)]
+    return ("Verified settings change." in result.splitlines() and expected == settings_rows(result)
+            and settings_revision(result) == settings_revision(preview) + 1)
+
+
 def cmd_approve_verb(m, verb, args):
     """An approve verb: dry run now, the apply only after the owner's tap."""
     v = m["verbs"][verb]
@@ -2328,10 +2392,15 @@ def cmd_approve_verb(m, verb, args):
                                       f"{v['code']}); nothing proposed]")
     code = codes[-1]
     argv = build_argv(v["argv"], "python", extra, code)
+    display = display_argv(argv)
+    if "control" in m and verb == "configure":
+        check_settings_preview(text, extra)
+    else:
+        display = clean(display, 300)
     highlights = dry_run_highlights(v["summary"], text)
     trace(highlights=len(highlights))
     meta = {"type": "verb", "app": m["app"], "verb": verb, **used, "options": extra, "code": code,
-            "display": clean(display_argv(argv), 300), "highlights": highlights,
+            "display": display, "highlights": highlights,
             "output": text}
     meta, h = propose(meta, m["approval_ttl"])
     return 0, cut_output(text) + (
@@ -2411,7 +2480,13 @@ def apply_verb(meta):
         raise Refused(f"{verb}'s input files changed in the manifest; run `{verb}` again for a new request")
     trace(app=app, verb=verb, kind="apply")
     # run_app checks the pinned commit and the inputs' hashes under the run lock, right before the run
-    rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"], expect=meta)
+    settings = "control" in m and verb == "configure"
+    try:
+        rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"], expect=meta)
+    except (Failed, OSError):
+        if settings:
+            raise Failed("Change unverified. Read settings and check pending requests before a new preview.") from None
+        raise
     if "control" in m and rc:
         outcome("approval-failed", request=meta["id"], app=app, verb=verb, exit=rc,
                 reason="Change unverified. Check status before retrying.")
@@ -2419,6 +2494,8 @@ def apply_verb(meta):
         outcome("applied", request=meta["id"], app=app, verb=verb, exit=rc)
     tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
     head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
+    if settings and rc:
+        head = f"⚠️ Settings change unverified (request {meta['id']}). Read settings before a new preview."
     return head + ("\n" + tail if tail else ""), rc
 
 
@@ -2617,8 +2694,9 @@ def cmd_status(m):
     lines.append("Secrets (names only):")
     for name, size in secret_status(m).items():
         status = "set" if size is not None else f"MISSING (owner: make app-secret APP={app} NAME={name} FILE=...)"
-        if "control" in m and name == "REPORT_TOKEN" and size is None:
-            status = "optional (report unavailable)"
+        if "control" in m and name != "CONTROL_TOKEN" and size is None:
+            verbs = ", ".join(v for v, token in SITE_TOKENS.items() if token == name)
+            status = f"optional ({verbs} unavailable)"
         lines.append(f"  {name}: {status}")
     if m["inputs"]:
         lines.append("Inputs (put-file): " + ", ".join(m["inputs"]))
