@@ -165,7 +165,8 @@ enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`
 `application/json`, the secret, and the events (**Pushes**, **Pull requests**, and **Workflow runs** for
 [CI results](ci-results.md)). The repo must be on the
 allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default: `github_repo` only; then
-`make apply`). Without a webhook a repo is still checked when the bridge starts, nothing more.
+`make apply`). Without a webhook, the bridge still scans for conflicts and requests pre-merge checks
+at startup. The worker checks individual PRs for `--after` waits separately.
 
 | Command | Does |
 |---|---|
@@ -225,6 +226,13 @@ The new job waits until each PR merges, even if the review is already approved. 
 tell you why it is waiting. If a prerequisite is cancelled or its PR closes without merging, the job shows
 `Blocked` even if the PR later merges. Use `/stopjob ID` to cancel it or tap **Release** under `/job ID` to
 waive the dependencies.
+
+While the host is awake, the worker checks outstanding `--after` PRs every 30 seconds, even across repos.
+If a webhook is missing or delayed, the next check can pick up a merge. The normal scheduler then decides
+when the job can start. A failed check leaves the job waiting. GitHub rate limits can delay the next check.
+
+The worker checks each waiting PR once per pass. With no PRs to wait for, it makes no GitHub requests.
+These checks don't wake the host, keep it awake, scan the repo for conflicts or run pre-merge checks.
 
 Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
 job at a time, as before), `dev_jobs_min_free_mb` (default `1200`) and `dev_jobs_auto_release_minutes` (default

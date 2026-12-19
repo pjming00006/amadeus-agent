@@ -552,9 +552,11 @@ class RootCallsTest(unittest.TestCase):
             self.assertEqual(turn_record.sign("job", {"id": "abc123"}, run, trace_id="t_00000000aaaaaaaa")[0],
                              {"v": 1})
             self.assertEqual(turn_record.check_job({"id": "abc123"}, run, trace_id="t_00000000bbbbbbbb")[0], True)
+            self.assertTrue(turn_record.check_job({"id": "abc123"}, run, inspect_only=True)[0])
             self.assertEqual(turn_record.verify_job({"id": "abc123"}, run)[0], {"v": 1})
         self.assertEqual(seen, [(["sign", "job"], "t_00000000aaaaaaaa", {"id": "abc123"}),
                                 (["check", "job"], "t_00000000bbbbbbbb", {"id": "abc123"}),
+                                (["inspect", "job"], "t_0123456789abcdef", {"id": "abc123"}),
                                 (["verify", "job"], "t_0123456789abcdef", {"id": "abc123"})])
 
     def test_a_refused_verify(self):

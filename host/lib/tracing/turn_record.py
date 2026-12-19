@@ -154,10 +154,10 @@ def sign(what, obj, run=None, trace_id=None):
     return _json_answer(*_root(["sign", what], obj, run, trace_id))
 
 
-def check_job(job, run=None, trace_id=None):
-    """Root checks a queued job's stamp before the runner runs it (once per job). -> (True, None, False) or
-    (None, problem, refused)."""
-    out, problem, refused = _root(["check", "job"], job, run, trace_id)
+def check_job(job, run=None, trace_id=None, *, inspect_only=False):
+    """Root checks a queued job's stamp. Only a claim consumes the run-once ID.
+    -> (True, None, False) or (None, problem, refused)."""
+    out, problem, refused = _root(["inspect" if inspect_only else "check", "job"], job, run, trace_id)
     return (True, None, False) if problem is None else (None, problem, refused)
 
 

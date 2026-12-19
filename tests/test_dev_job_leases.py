@@ -25,7 +25,7 @@ from support import notice_sender
 import support
 
 support.stub_boto3()
-from devjobs import dev_job_cards, dev_job_gates, pr_sync  # noqa: E402
+from devjobs import dev_job_cards, dev_job_gates, dev_job_worker, github_auth, pr_sync  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from tracing import turn_record  # noqa: E402
@@ -423,6 +423,53 @@ class WorkerTest(JobsDirTest):
             except Stop:
                 return None, threads
 
+    def test_missed_webhook_slow_lookup_does_not_block_claims_or_overlap(self):
+        dev_jobs.save_job(job("first1", "done", repo="other", pr_number=10, verdict="approve"))
+        dev_jobs.queue_job(job("wait01", after=["first1"]))
+        entered, finish = threading.Event(), threading.Event()
+
+        def lookup(number):
+            entered.set()
+            if not finish.wait(5):
+                raise TimeoutError
+            return {"merged": True}
+
+        def steps(n, threads):
+            if n <= 2:
+                gh.get_pr.assert_not_called()
+                clock.return_value = 29 if n == 1 else 30
+            elif n == 3:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(threads, {})
+                dev_jobs.save_job(job("other1", repo="free"))
+                clock.return_value = 60
+            elif n == 4:
+                self.assertEqual(list(threads), ["other1"])
+                self.assertTrue(poll.thread.is_alive())
+                finish.set()
+                poll.thread.join(2)
+            else:
+                self.assertEqual(set(threads), {"other1", "wait01"})
+                raise Stop
+
+        gh = mock.Mock()
+        gh.get_pr.side_effect = lookup
+        gh.unmerged_closure_windows.return_value = []
+        with mock.patch.object(dev_job_worker.time, "monotonic", return_value=0) as clock, \
+                mock.patch.object(dev_jobs, "github_repo", return_value="owner/other"), \
+                mock.patch.object(dev_jobs, "GitHubAuth"), mock.patch.object(dev_jobs, "GitHub", return_value=gh):
+            poll = dev_job_worker.DependencyPoll()
+            with mock.patch.object(dev_job_worker, "DependencyPoll", return_value=poll):
+                try:
+                    self.run_main(steps)
+                finally:
+                    finish.set()
+                    if poll.thread:
+                        poll.thread.join(2)
+        gh.get_pr.assert_called_once_with(10)
+        gh.unmerged_closure_windows.assert_called_once_with(10)
+        gh.open_prs.assert_not_called()
+
     def test_two_repos_run_at_once_and_overlapping_scope_waits(self):
         dev_jobs.save_job(job("ra0001", created="2026-12-04T01:00:00Z", scope=["host/lib/**"]))
         dev_jobs.save_job(job("pa0001", created="2026-12-04T01:01:00Z", repo="exampleApp"))
@@ -733,6 +780,124 @@ class PRGateTest(JobsDirTest):
         self.assertEqual(waits, {jid: "Blocked: first1 (#193 closed without merging)" for jid in ("second", "later1")})
         dev_job_gates.request_release("second", "after", "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["second"])
+
+
+class DependencyPollTest(JobsDirTest):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(support.SIGNED_JOBS, clear=True))
+        self.clock = self.enterContext(mock.patch.object(dev_job_worker.time, "monotonic", return_value=0))
+        self.poll = dev_job_worker.DependencyPoll()
+        self.repo = self.enterContext(mock.patch.object(dev_jobs, "github_repo", side_effect=lambda p: f"owner/{p.name}"))
+        self.auth = self.enterContext(mock.patch.object(dev_jobs, "GitHubAuth"))
+        self.request = self.enterContext(mock.patch.object(github_auth, "github_request", return_value={"state": "open"}))
+
+    def tick(self, now):
+        self.clock.return_value = now
+        self.poll.tick(dev_jobs.list_jobs())
+        if self.poll.thread:
+            self.poll.thread.join(2)
+            self.assertFalse(self.poll.thread.is_alive())
+
+    def test_only_active_waits_deduplicated_by_repo_and_pr(self):
+        for jid, repo, number in (("first1", "ra", 12), ("first2", "ra", 12), ("first3", "other", 12),
+                                  ("first4", "ra", 13), ("first5", "other", None)):
+            dev_jobs.save_job(job(jid, "done", repo=repo, pr_number=number, verdict="approve"))
+        dev_job_gates.record_pr_states("ra", {13: "merged"}, 1, "t_12345678")
+        dev_jobs.queue_job(job("wait01", after=["first1", "first3", "first4", "first5"]))
+        dev_jobs.queue_job(job("wait02", after=["first1", "first2"]))
+        self.tick(30)
+        self.tick(59)
+        paths = ["/repos/owner/other/pulls/12", "/repos/owner/ra/pulls/12"]
+        self.assertEqual([c.args[1] for c in self.request.call_args_list], paths)
+        self.tick(60)
+        self.assertEqual([c.args[1] for c in self.request.call_args_list], paths * 2)
+        self.assertEqual(self.auth.call_count, 2)
+        event = support.agent_actions("pr_sync.dependencies")[-1]
+        self.assertEqual((event["outcome"], event["meta"]), ("ok", {"prs": 1, "checked": 1}))
+        self.assertIn(("inspect_job", event["trace_id"]), support.ROOT_CALLS)
+
+    def test_idle_and_inactive_waits_skip_auth_and_github(self):
+        self.tick(30)
+        dev_jobs.save_job(job("first1", "failed", pr_number=1))
+        dev_jobs.save_job(job("first2", "running", pr_number=2, after=["first1"]))
+        dev_jobs.save_job(job("first3", "cancelled", pr_number=3))
+        dev_jobs.save_job(job("first4", "done"))
+        dev_jobs.save_job(job("first5", "done", pr_number=5))
+        dev_jobs.save_job(job("first6", "done", pr_number=6))
+        dev_jobs.save_job(job("ended1", "done", after=["first1"]))
+        for i, after in enumerate((["first1"], ["first3"], ["first4"], ["first5"], ["first6"], ["absent"])):
+            dev_jobs.queue_job(job(f"wait0{i}", after=after))
+        dev_job_gates.request_release("wait00", "after", "t_12345678")
+        dev_job_gates.record_pr_states("ra", {5: "merged", 6: "closed"}, 1, "t_12345678")
+        self.tick(60)
+        dev_jobs.save_job(dict(dev_jobs.load_job("wait02"), after=["first1"]))  # changed after signing
+        self.tick(90)
+        self.assertEqual(support.agent_actions("pr_sync.dependencies")[-1]["reason"], "queue_check_failed")
+        self.repo.assert_not_called()
+        self.auth.assert_not_called()
+        self.request.assert_not_called()
+
+    def test_close_stays_blocked_and_release_stops_reads(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=10, verdict="changes"))
+        dev_jobs.queue_job(job("wait01", after=["first1"]))
+        dev_job_gates.request_release("first1", "lease", "t_12345678")
+        self.request.return_value = {"state": "closed", "merged": False}
+        self.tick(30)
+        self.assertIn("closed without merging", dev_jobs.startable(dev_jobs.list_jobs())[1]["wait01"])
+        self.tick(60)
+        dev_job_gates.request_release("wait01", "after", "t_12345678")
+        self.tick(90)
+        self.assertEqual(ids(dev_jobs.startable(dev_jobs.list_jobs())[0]), ["wait01"])
+        self.assertEqual(self.request.call_count, 1)
+        self.assertEqual(self.auth.call_count, 1)
+
+    def test_failed_lookup_and_rate_limit_retry_without_consuming_the_job(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=10))
+        dev_jobs.save_job(job("first2", "done", pr_number=11))
+        waiter = job("wait03", after=["first1", "first2"])
+        dev_jobs.queue_job(waiter)
+        self.request.side_effect = [TimeoutError(), {"merged": True}, []]
+        self.tick(30)
+        self.assertEqual(support.agent_actions("pr_sync.dependencies")[-1]["reason"], "lookup_failed")
+        self.assertEqual(dev_job_gates.load()["prs"]["ra"], {"11": "merged"})
+        self.clock.return_value = 60
+        self.request.side_effect = [github_auth.GitHubRateLimited("limited", {"Retry-After": "65"}),
+                                    {"merged": True}, []]
+        self.tick(60)
+        self.assertEqual(support.agent_actions("pr_sync.dependencies")[-1]["reason"], "rate_limited")
+        self.tick(124)
+        self.assertEqual(self.request.call_count, 4)
+        self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs())[0], [])
+        self.tick(125)
+        self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs())[0], [waiter])
+        self.assertEqual(self.request.call_count, 6)
+        self.assertTrue(dev_jobs.root_checked(waiter, None, None))
+
+    def test_owner_release_during_lookup_survives_the_result(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=10))
+        dev_jobs.queue_job(job("wait01", after=["first1"]))
+        entered, finish = threading.Event(), threading.Event()
+
+        def lookup(*args):
+            entered.set()
+            if not finish.wait(5):
+                raise TimeoutError
+            return {"state": "closed", "merged": False}
+
+        self.request.side_effect = lookup
+        self.clock.return_value = 30
+        self.poll.tick(dev_jobs.list_jobs())
+        try:
+            self.assertTrue(entered.wait(2))
+            dev_job_gates.request_release("wait01", "after", "t_12345678")
+        finally:
+            finish.set()
+            self.poll.thread.join(2)
+        self.tick(60)
+        self.assertEqual(self.request.call_count, 1)
+        self.assertEqual(dev_job_gates.load()["prs"]["ra"], {"10": "closed"})
+        self.assertEqual(ids(dev_jobs.startable(dev_jobs.list_jobs())[0]), ["wait01"])
 
 
 class AgentDevScopeTest(JobsDirTest):

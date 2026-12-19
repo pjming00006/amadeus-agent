@@ -1,6 +1,8 @@
 """host/lib/devjobs/github_auth.py: which GitHub identity a dev job gets (App, PR token, none). No network."""
 
+import io
 import unittest
+import urllib.error
 from unittest import mock
 
 import support  # (sys.path, env scrub)
@@ -32,6 +34,25 @@ class GitHubAuthTest(unittest.TestCase):
         auth, notes = self.auth({github_auth.TOKEN_PARAM: "pat-value"})
         self.assertEqual((auth.mode, auth.token()), ("pat", "pat-value"))
         self.assertNotIn("pat-value", " ".join(notes))  # never logged
+
+    def test_polling_honors_retry_after_and_exhausted_budget_during_auth(self):
+        secrets = {github_auth.APP_ID_PARAM: "1", github_auth.APP_KEY_PARAM: "key", github_auth.TOKEN_PARAM: "pat"}
+        for status, headers, delay in (
+            (429, {"Retry-After": "75"}, 75),
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1120"}, 120),
+            (403, {}, 60),
+        ):
+            error = urllib.error.HTTPError("url", status, "", headers, io.BytesIO(b"secondary rate limit"))
+            with mock.patch.object(github_auth, "ssm_secret", secrets.get), \
+                    mock.patch.object(github_auth, "app_jwt", return_value="jwt"), \
+                    mock.patch.object(github_auth, "time") as clock, \
+                    mock.patch("urllib.request.urlopen", side_effect=error) as request:
+                clock.monotonic.return_value = 10
+                clock.time.return_value = 1000
+                with self.assertRaises(github_auth.GitHubRateLimited) as caught:
+                    github_auth.GitHubAuth("owner/repo", polling=True)
+                self.assertEqual(caught.exception.retry_at, 10 + delay)
+                self.assertEqual(request.call_count, 1)
 
     def test_app_falls_back_to_the_pr_token(self):
         secrets = {github_auth.APP_ID_PARAM: "1", github_auth.APP_KEY_PARAM: "key", github_auth.TOKEN_PARAM: "pat"}

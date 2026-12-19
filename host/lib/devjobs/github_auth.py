@@ -32,6 +32,19 @@ class GitHubError(Exception):
     """A failed GitHub REST call (method, path, status and the start of the response)."""
 
 
+class GitHubRateLimited(GitHubError):
+    """Earliest monotonic time a background caller should try again."""
+
+    def __init__(self, message, headers):
+        super().__init__(message)
+        retry = headers.get("Retry-After", "")
+        reset = headers.get("X-RateLimit-Reset", "")
+        delay = int(retry) if retry.isdecimal() else 0
+        if headers.get("X-RateLimit-Remaining") == "0" and reset.isdecimal():
+            delay = max(delay, int(reset) - time.time())
+        self.retry_at = time.monotonic() + (delay or 60)
+
+
 def github_request(method, url, token, body=None):
     """One GitHub REST call; `token` is a PAT, an installation token or an App JWT. Never logged."""
     req = urllib.request.Request(
@@ -43,7 +56,14 @@ def github_request(method, url, token, body=None):
         return json.loads(urllib.request.urlopen(req, timeout=30).read() or "null")
     except urllib.error.HTTPError as e:
         path = url.removeprefix(GITHUB_API)
-        raise GitHubError(f"GitHub {method} {path}: {e.code} {e.read().decode(errors='replace')[:300]}") from e
+        detail = e.read().decode(errors="replace")[:300]
+        message = f"GitHub {method} {path}: {e.code} {detail}"
+        headers = e.headers or {}
+        if e.code == 429 or (e.code == 403 and (headers.get("Retry-After")
+                                                or headers.get("X-RateLimit-Remaining") == "0"
+                                                or "rate limit" in detail.lower())):
+            raise GitHubRateLimited(message, headers) from e
+        raise GitHubError(message) from e
 
 
 def ssm_secret(name):
@@ -68,7 +88,7 @@ class GitHubAuth:
     One per job. App installation tokens are minted per job and re-minted when older than
     APP_TOKEN_MAX_AGE, so a long job never uses an expired one."""
 
-    def __init__(self, repo, note=log):
+    def __init__(self, repo, note=log, *, polling=False):
         self.repo, self.note = repo, note
         self.mode = None  # "app" | "pat" | None
         self.app_id = self.app_key = self.installation_id = None
@@ -81,11 +101,15 @@ class GitHubAuth:
                 self._jwt_get_installation()
                 self._mint()
                 self.mode = "app"
+                if polling:
+                    return  # No commit identity needed for PR reads.
                 self.slug = self._app_slug()
                 who = f"{self.slug}[bot]" if self.slug else f"App {self.app_id}"
                 self.note(f"GitHub identity: {who} (GitHub App installation {self.installation_id})")
                 return
             except Exception as e:  # noqa: BLE001  (not installed on the repo, bad key, missing jwt module...)
+                if polling and isinstance(e, GitHubRateLimited):
+                    raise
                 self.note(f"GitHub App unavailable for {repo} ({str(e)[:300]}); trying the PR token")
         pat = ssm_secret(TOKEN_PARAM)
         if pat:
