@@ -1,4 +1,4 @@
-"""PR subscription delivery (lib/devjobs/pr_subscriptions.py is the store, the binding and the events): the FYI card,
+"""PR subscription delivery (lib/devjobs/pr_subscriptions.py stores subscriptions and events): the FYI card,
 one event turn at a time in the subscribing conversation, its prompt, and the owner's Revoke.
 
 tick() (the bridge's main thread, after every SQS poll): a "new" subscription gets its FYI card ("📡 PR subscription
@@ -35,6 +35,7 @@ from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_subscriptions as core
+from devjobs.pr_sub_binding import binding, lookup, waiting_branch
 from ra_common import grants
 from ra_common import signed as ra_signed
 from tracing import turn_record
@@ -115,7 +116,7 @@ def send_card(bridge, sub):
             return core.end(sid, "unverified", trace_id)
         if "job" in kept["bind"] and not core.job_failures().load(kept["bind"]["job"]):
             return  # start --subscribe signs before queueing
-        waiting = core.waiting_branch(kept)
+        waiting = waiting_branch(kept)
         if (waiting or kept.get("initial") or ra_signed.bound_pr(kept)) and not kept.get("observed"):
             try:
                 kept, facts, ended = core.resolve(sub, kept["repo"], core.github(kept["repo"]), trace_id)
@@ -416,19 +417,19 @@ def current_pr(sub, kept, ev, job=None):
     elif ev["kind"] not in core.REVIEW_EVENTS:
         return invalid
     try:
-        number, _ = core.binding(sub, kept, ev["trace_id"], job)
+        number, _ = binding(sub, kept, ev["trace_id"], job)
     except core.Refused:
         return invalid
     if not number or core.bound_pr(sub) != number:
         return invalid
-    worker_match = core.waiting_branch(kept)
+    worker_match = waiting_branch(kept)
     if worker_match and not job:
         return invalid
     try:
         gh = core.github(kept["repo"])
         if gh.repo.lower() != kept["full_name"].lower():
             return invalid
-        pr = core.lookup(kept, gh, number)
+        pr = lookup(kept, gh, number)
     except core.Refused as e:
         if e.reason != "not_setup":
             return invalid

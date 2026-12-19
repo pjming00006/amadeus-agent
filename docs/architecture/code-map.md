@@ -278,9 +278,11 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
                             also a finished job's decision card (report_decision, subscribed conversation or fresh decision route)
 host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
-                            from the owner's chat turn, binding (--pr/--job/--branch), events from each pr_sync scan
+                            from the owner's chat turn, events from each pr_sync scan
                             and from a job's end (job_queue.finish_job), the PR pinned with root,
                             activity lines through root (ra-turn note sub)
+host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
+                            during rescans and delivery
 host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
                             the subscribing conversation, a separate command for a granted review of the pinned head,
                             session resume and failure notices, PR context for a decision turn, NO_UPDATE, Revoke
