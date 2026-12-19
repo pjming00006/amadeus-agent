@@ -695,6 +695,49 @@ class ContinueCliTest(unittest.TestCase):
         self.assertIn("continuing #49", out)
         self.assertIn("continues #49", dev_jobs.describe(job))
 
+    def test_effort_is_signed_and_confirmed_only_when_requested(self):
+        earlier = dev_jobs.load_job("old123")
+        dev_jobs.save_job(dict(earlier, reasoning_effort="max"))
+        with mock.patch.dict(os.environ, {"RA_REASONING_EFFORT": "low", "RA_CONV_ID": "orig0001"}):
+            for args in (("--task", "Fix the export."), ("--continue", "49"), ("--continue", "49", "--review-only")):
+                with self.subTest(args=args):
+                    default, out = self.start(*args)
+                    self.assertNotIn("reasoning_effort", default)
+                    self.assertNotIn("Requested effort", out)
+                    job, out = self.start(*args, "--effort", "high")
+                    self.assertIn(f"Queued job {job['id']}", out)
+                    self.assertIn("First profile: claude-main. Requested effort: high.", out)
+                    self.assertEqual(job["reasoning_effort"], "high")
+                    self.assertEqual(support.SIGNED_COPIES[job["id"]]["job"]["reasoning_effort"], "high")
+                    self.assertTrue(dev_jobs.root_checked(job, None, "42"))
+
+    def test_invalid_and_unsupported_effort_refused_before_signing(self):
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_adc0000000000007"}):
+            for effort in ("", "private level", "ultra"):
+                with self.subTest(effort=effort):
+                    self.assertIn("effort", self.fails("--task", "private prompt", "--effort", effort))
+                    event = support.agent_actions("dev_job.start")[-1]
+                    self.assertEqual((event["trace_id"], event["outcome"], event["reason"], event["meta"]),
+                                     ("t_adc0000000000007", "refused", "unsupported_effort", {}))
+                    self.assertNotIn("private", json.dumps(event))
+        self.assertEqual([j["id"] for j in dev_jobs.list_jobs()], ["old123"])
+
+    def test_effort_preflight_checks_only_applicable_models(self):
+        routing = self.agent_dev.dev_job_routing
+        with mock.patch.object(routing.host_config, "load", return_value={"settings": {"review_model": "review-pin"}}), \
+                mock.patch.object(routing.execution_settings, "effort_control") as control:
+            control.side_effect = lambda report, effort: report.destination.alias != "review-pin"
+            self.assertIn("reviewer", self.fails("--continue", "49", "--effort", "max"))
+            control.side_effect = lambda report, effort: report.destination.alias == "review-pin"
+            self.assertIn("developer", self.fails("--continue", "49", "--effort", "max"))
+            job, _ = self.start("--continue", "49", "--review-only", "--effort", "max")
+            self.assertEqual(job["reasoning_effort"], "max")
+
+    def test_unavailable_adapter_refusal_is_traced(self):
+        with mock.patch.object(self.agent_dev.dev_job_routing.model_capabilities, "adapter", side_effect=FileNotFoundError):
+            self.assertIn("Cannot check", self.fails("--task", "Change", "--effort", "high"))
+        self.assertEqual(support.agent_actions("dev_job.start")[-1]["reason"], "unsupported_effort")
+
     def test_branch_and_explicit_task(self):
         job, _ = self.start("--continue", "agent/original-old123", "--task", "Finish the fix round.")
         self.assertEqual(job["continues"], {"branch": "agent/original-old123"})

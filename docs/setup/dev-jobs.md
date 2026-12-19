@@ -63,13 +63,27 @@ Use `--clear` in place of the model to restore the provider default. When creati
 - Dev fixes, syncs and fixes after a failed repo check use the dev model. If the account refuses the
   review model at launch, the job fails with the model name. `/job ID` shows the models after their turns run.
 
-**Reasoning effort.** Development, fixes, syncs and read-only reviews (including review-only jobs)
-use the selected [profile’s effort](agent-profiles.md). A fallback uses the next profile’s setting.
-Each turn checks the level against its own model. Without a setting, the CLI keeps its default.
+**Reasoning effort.** Add `--effort LEVEL` to `agent-dev start` to override the
+[profile’s effort](agent-profiles.md) for one job. For example,
+`agent-dev start --repo demo --continue 49 --review-only --effort high` requests a high-effort review.
+The queue confirmation names the job ID, first profile and requested level.
+
+- “Start a job to fix the export. Use high effort for the job.” The agent adds `--effort high`.
+- “Use high effort for this chat only. Start a job to fix the export.” The job uses its profile default.
+- “Use high effort and start a job to fix the export.” The agent asks whether you mean chat, the job
+  or both before proceeding.
+
+The job keeps its request through fixes, sync turns, reviews and retries. Each manual `--continue`
+starts a new job. Omit the flag to use the selected profile’s default, even after fallback.
+Without a profile setting, the provider chooses. [Chat effort](chat-reasoning.md) stays separate.
+
+Use a native level supported by the job’s adapter. The CLI checks the first profile’s developer
+and reviewer models when known, or just the reviewer for `--review-only`. The worker skips incompatible
+profiles before work starts. If a later turn cannot send the requested level, the job stops.
 
 The turn trace records the request in `execution.requested.reasoning_effort` and the CLI setting
 in `execution.effective.launch_reasoning_effort`.
-An unsupported level is skipped with `control_unverified`. The trace leaves `execution.effective.reasoning_effort`
+An unsupported profile default is skipped with `control_unverified`. The trace leaves `execution.effective.reasoning_effort`
 unknown because passing the option does not confirm what the model used.
 
 Queue one complete feature per job. For a request with several separable features, queue them with

@@ -22,6 +22,18 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   It needs an open PR. A conflict with the default branch is reported, never merged. A later `--continue` without
   the flag is a normal continuation.
 - Pass `--profile NAME_OR_ID` only if the owner names a profile. Otherwise use the dev route.
+- Pass `--effort LEVEL` only when the owner clearly requests that level for this job. It covers
+  development and review. Use the adapter's own level. If refused, report why and ask before
+  changing or dropping it. Without the flag, even on `--continue` or `--review-only`, use the
+  selected profile's default. Never copy a chat override into a job.
+
+Use these examples to distinguish job and chat requests.
+
+- "Start a dev job to fix the export. Use high effort for the job." Add `--effort high`.
+- "Use high effort for this chat only. Start a job to fix the export." Omit `--effort`.
+- "Use high effort and start a job to fix the export." Before acting, ask "Should high effort
+  apply to this chat, the job, or both?" Ask in chat without an approval card. Clarifying scope
+  alone does not authorize starting a job.
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
 PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 120 min). Progress and
@@ -39,7 +51,8 @@ Rules:
   separable features as distinct jobs, linked with `--after` at queue time to set their order.
   Each job delivers a complete, usable feature regardless of line count. State non-goals and which
   rare cases may be left as follow-ups.
-- After queuing, tell the owner in one line; don't wait for the job.
+- After queuing, confirm the job ID, first profile and any explicitly requested effort in one line.
+  The model's actual effort is unknown. Don't wait for the job.
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.
 

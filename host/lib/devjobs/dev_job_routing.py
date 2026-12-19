@@ -7,6 +7,7 @@ import job_routes
 import model_capabilities
 import named_profiles
 import route_dispatch
+import task_preferences
 import usage_limits
 from devjobs.dev_job_cards import job_account
 from tracing import tracing
@@ -23,8 +24,41 @@ class SafeStartFailure(Exception):
 
 
 def route_fields(job):
-    """Copy the signed profile selection when retrying or continuing a queued job."""
+    """Copy the signed route and explicit effort for retries and worker continuations."""
     return {key: job[key] for key in JOB_ROUTE_FIELDS if key in job}
+
+
+def job_report(sel, readonly):
+    """Inspect the model the adapter will launch for this role, including host defaults."""
+    cfg = host_config.load()
+    model = sel.settings.effective_alias
+    if sel.agent in agent_profiles.NATIVE_MODEL_AGENTS:
+        model = model_capabilities.adapter(sel.agent).job_model(
+            host_config.settings(cfg), model, sel.destination.review_model if readonly else None,
+            accounts.read_only(readonly))
+    target = model_capabilities.Destination(sel.candidate.id, sel.agent, sel.destination.account, model)
+    return model_capabilities.describe(target, cfg)
+
+
+def effort_problem(sel, effort, review_only):
+    """Check all applicable roles before committing to a profile, even when a review runs first."""
+    if effort is None:
+        return None
+    try:
+        task_preferences.validate({"reasoning_effort": effort})
+    except ValueError as e:
+        return str(e)
+    if sel.destination is None:
+        return None  # the worker checks unavailable profiles when walking the saved route
+    for readonly in ((True,) if review_only else (False, True)):
+        try:
+            report = job_report(sel, readonly)
+        except (OSError, ValueError):
+            return f"Cannot check reasoning effort support on {sel.label()}."
+        if not execution_settings.effort_control(report, effort):
+            role = "reviewer" if readonly else "developer"
+            return f"The {role} cannot request {effort} reasoning effort on {sel.label()}."
+    return None
 
 
 def route_problem(sel, root):
@@ -40,7 +74,7 @@ class RouteSteps:
     def init_route(self, job, root):
         self.dev_rules = None
         self.agent, self.account = job.get("agent"), job_account(job)
-        self.model = self.review_model = self.effort = None
+        self.model = self.review_model = self.selection = self.profile_effort = None
         self.route_id, self.route_root = job.get("route_id"), root
         self.ordered_start = False
         self.route_pending = bool(self.route_id)
@@ -54,19 +88,18 @@ class RouteSteps:
         return self.attempt(session, text, workdir, rules, readonly, sandbox)
 
     def turn_execution(self, readonly):
-        """Resolve only the chosen profile's effort for this turn's actual model."""
-        if not self.effort:
+        """Resolve the job override over the selected profile's default for this turn."""
+        effort = self.job.get("reasoning_effort")
+        if self.selection is None or not (effort or self.profile_effort):
             return None
-        cfg = host_config.load()
-        model = self.model
-        if self.agent in agent_profiles.NATIVE_MODEL_AGENTS:
-            model = model_capabilities.adapter(self.agent).job_model(
-                host_config.settings(cfg), model, self.review_model if readonly else None, accounts.read_only(readonly))
-        target = model_capabilities.Destination(self.route_id, self.agent, self.profile_account, model)
-        report = model_capabilities.describe(target, cfg)
-        control = execution_settings.effort_control(report, self.effort)
-        resolved = execution_settings.resolve({"reasoning_effort": self.effort}, {},
-                                              execution_settings.Policy(None, effort_control=control))
+        report = job_report(self.selection, readonly)
+        target = report.destination
+        control = execution_settings.effort_control(report, effort or self.profile_effort)
+        defaults = {"reasoning_effort": self.profile_effort} if self.profile_effort else {}
+        overrides = {"reasoning_effort": effort} if effort else {}
+        resolved = execution_settings.resolve(defaults, overrides, execution_settings.Policy(None, effort_control=control))
+        if effort:
+            resolved.sources["reasoning_effort"] = "job"
         config = execution_settings.snapshot(target.id, target.provider, target.account, report.observed_model_alias,
                                              resolved.effective)
         return execution_settings.attempt_metadata(resolved, config, tracing.new_trace_id())
@@ -112,15 +145,18 @@ class RouteSteps:
             def check(sel):
                 self.check_cancel()
                 why, reason = route_problem(sel, self.route_root)
-                return route_dispatch.Skip(why, reason) if why else None
+                if why:
+                    return route_dispatch.Skip(why, reason)
+                why = effort_problem(sel, self.job.get("reasoning_effort"), self.job.get("review_only"))
+                return route_dispatch.Skip(why, "unsupported_effort") if why else None
 
             def attempt(sel, _, step):
                 self.agent, self.account, self.route_id = sel.agent, sel.account, sel.candidate.id
                 self.model = sel.settings.effective_alias
                 self.review_model = sel.destination.review_model
-                self.profile_account = sel.destination.account
+                self.selection = sel
                 options = named_profiles.launch_args(profiles, sel.destination)
-                self.effort = options.get("execution_defaults", {}).get("reasoning_effort")
+                self.profile_effort = options.get("execution_defaults", {}).get("reasoning_effort")
                 self.update(run_profile_id=sel.candidate.id)
                 self.note(f"Starting on {sel.label()}.")
                 try:
