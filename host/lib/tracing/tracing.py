@@ -204,6 +204,8 @@ def reply_failure_reason(stdout):
     except ValueError:
         return None
     if isinstance(out, dict):
+        if out.get("session_gone") is True and out.get("error"):
+            return "session_gone"
         if out.get("model_refused"):
             return "model_refused"
         if out.get("unavailable"):

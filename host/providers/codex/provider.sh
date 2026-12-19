@@ -439,7 +439,7 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # Args: resumed session id (or ""), codex exit code, stderr tail, and model override (or "" = CLI-managed).
 codex_parse() {
   provider_event_lines | jq -nc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
-     --arg model_refusal "$CODEX_MODEL_REFUSAL" '
+     --arg model_refusal "$CODEX_MODEL_REFUSAL" --arg no_tools "${CODEX_NO_TOOLS:-}" '
     def resets: ([capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first);
     def provider_status($status):
       startswith("unexpected status \($status):") or
@@ -481,6 +481,12 @@ codex_parse() {
     | if $ENV.RA_REPLY_TEXTS == "1" then
         . + {texts: [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text
                      | strings | select(. != "")]}
+      else . end
+    # A resume can fail outright or start a fresh thread. Never use a fresh thread for a subscription.
+    | if $no_tools == "1" and $resume != "" and
+         (($error == null and $sid != null and $sid != $resume) or
+          ($error // "" | test("^(?:Error: )?(?:no rollout found|no session found|thread not found)\\b"; "i"))) then
+        . + {session_gone: true, error: "The saved session was not found.", text: "", session_id: null}
       else . end
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true, resets: ($error | resets)}

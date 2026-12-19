@@ -58,7 +58,9 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                                     {"session_id": "...", "text": "...", "error": null|"..."}
                                     plus "limited": true, "resets": "<text>" when the
                                     provider's usage limit is hit, or "unavailable": "<plain reason>"
-                                    when it couldn't reach its model (then the fallback answers)
+                                    when it couldn't reach its model (then the fallback answers).
+                                    A failed subscription resume sets "session_gone": true only
+                                    when the native session is missing.
   Environment it gets:
     RA_INSTRUCTIONS   extra instructions for the agent (lib/prompts/agent-tasks.md, filled in, plus
                       lib/prompts/agent-memory.md unless provider.sh defines provider_native_memory);
@@ -292,10 +294,13 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_REPLY_TEXTS="1" if reply_texts else None,
                  RA_UNATTENDED_ROUTE="1" if unattended else None)  # None: unset
-    if task_kind in turn_record.SUB_KINDS:
+    subscription = task_kind in turn_record.SUB_KINDS
+    if subscription:
         extra["RA_READONLY"] = "1"
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
-    down = gpu_wake.before_turn(RA_ROOT, agent, turn_channel(), chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    # A subscription may stay silent or deliver one fallback notice. Still check GPU readiness.
+    notices = None if subscription else turn_channel()
+    down = gpu_wake.before_turn(RA_ROOT, agent, notices, chat_id, trace_id, extra)
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)

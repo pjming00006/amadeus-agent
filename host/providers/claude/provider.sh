@@ -198,7 +198,7 @@ CLAUDE_NO_TOOL_ARGS=(--safe-mode --tools "" --permission-mode dontAsk --strict-m
   --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]}')
 
 provider_chat_no_tools() {
-  local dir CLAUDE_NO_TOOLS=1
+  local dir CLAUDE_NO_TOOLS=1 CLAUDE_SUB_RESUME=${1:-}
   dir=$(account_dir) || return 1
   # Managed hooks can still run in safe mode. Fail closed as for model probes.
   if ! claude_probe_is_unmanaged "$dir" /etc/claude-code; then
@@ -349,9 +349,9 @@ claude_chat_run() {
   fi
 }
 
-# A rejected model can exit before emitting a result, even after a review stream starts.
+# A rejected model or missing session can exit before emitting a result.
 claude_chat_command() {
-  if [ -z "${RA_MODEL:-}" ]; then
+  if [ -z "${RA_MODEL:-}" ] && [ -z "${CLAUDE_SUB_RESUME:-}" ]; then
     "$@"
     return
   fi
@@ -359,7 +359,9 @@ claude_chat_command() {
   err=$(mktemp) || return 1
   out=$("$@" 2>"$err") || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
-  if [ "$rc" = 1 ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err" &&
+  if [ "$rc" != 0 ] && [ -n "${CLAUDE_SUB_RESUME:-}" ] && [ -z "$out" ] && [ -s "$err" ]; then
+    jq -nc --arg err "$(tail -c 800 "$err")" '{type:"result", is_error:true, result:$err}'
+  elif [ "$rc" = 1 ] && grep -Eiq "$CLAUDE_MODEL_REFUSAL" "$err" &&
     { [ -z "$out" ] || { [ "${RA_READONLY:-}" = 1 ] &&
       jq -Rne 'all(inputs | (try fromjson catch null) | objects; .type != "result" and has("type"))' \
         <<<"$out" >/dev/null; }; }; then
@@ -414,7 +416,7 @@ claude_chat_json() {
 }
 
 claude_parse() {
-  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" "$CLAUDE_MAIN_MODELS_JQ"'
+  jq -nc --arg model_refusal "$CLAUDE_MODEL_REFUSAL" --arg resume "${CLAUDE_SUB_RESUME:-}" "$CLAUDE_MAIN_MODELS_JQ"'
     # Match known quota wording for classification.
     def quota_label:
       if type == "string" then
@@ -592,6 +594,9 @@ claude_parse() {
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}
     | if $ENV.RA_REPLY_TEXTS == "1" then . + {texts: $texts} else . end
+    | if $resume != "" and (.error // "" | test("^(?:Error: )?No conversation found with session ID\\b"; "i")) then
+        . + {session_gone: true, error: "The saved session was not found.", text: "", session_id: null}
+      else . end
     | if (.error // "" | (rejection == "quota" or test("hit your .*limit|usage limit reached"; "i"))) then
         . + {limited: true, resets: ([.error | capture("resets? (?<r>[^·]+?)\\.? *(?:·|$)"; "i") | .r] | first)}
       else . end
