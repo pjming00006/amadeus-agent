@@ -15,12 +15,14 @@ export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls
 [ -f "$file" ] || { echo "error: FILE '$file' doesn't exist" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 
-python3 -I - "$here" "$aws" "$region" "$id" "$app" "$name" "$file" <<'PY'
+python3 -IB - "$here" "$aws" "$region" "$id" "$app" "$name" "$file" <<'PY'
 import importlib.machinery, importlib.util, secrets, subprocess, sys
 
 here, aws, region, iid, app, name, file = sys.argv[1:]
 sys.path.insert(0, f"{here}/../host/rootlib")
-import ra_common  # noqa: E402,F401 (the repo's copy: the tool's loader uses it, not /usr/local/lib)
+import ra_common  # noqa: E402 (the checkout's copy)
+# agentctl install copies sandbox_net.py into ra_common on the host.
+ra_common.__path__.append(f"{here}/../host/lib")
 loader = importlib.machinery.SourceFileLoader("ra_app", f"{here}/../host/bin/ra-app")
 spec = importlib.util.spec_from_loader("ra_app", loader)
 ra = importlib.util.module_from_spec(spec)

@@ -58,6 +58,7 @@ agent_settings = {
   capacity = "4"
   workdir  = "workspace"
   # chat_fallback = "codex"
+  # site_stats_repo = "example-owner/example-site"  # Optional. See docs/setup/site-stats.md.
 }
 
 instance_type = "t4g.medium"

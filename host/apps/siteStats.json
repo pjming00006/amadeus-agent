@@ -1,0 +1,28 @@
+{
+  "app": "siteStats",
+  "description": "Read site traffic reports",
+  "repo": "{site_stats_repo}",
+  "branch": "main",
+  "python": "3",
+  "requirements": null,
+  "watch": ["tools/site_stats/"],
+  "egress": ["api.cloudflare.com"],
+  "secrets": {
+    "CLOUDFLARE_API_TOKEN": {},
+    "CLOUDFLARE_ACCOUNT_ID": {},
+    "CLOUDFLARE_DATABASE_ID": {}
+  },
+  "env": {
+    "CLOUDFLARE_API_TOKEN": {"secret": "CLOUDFLARE_API_TOKEN"},
+    "CLOUDFLARE_ACCOUNT_ID": {"secret": "CLOUDFLARE_ACCOUNT_ID"},
+    "CLOUDFLARE_DATABASE_ID": {"secret": "CLOUDFLARE_DATABASE_ID"},
+    "TZ": {"owner_timezone": true}
+  },
+  "verbs": {
+    "report": {
+      "kind": "read",
+      "argv": ["{python}", "-I", "tools/site_stats/report.py"],
+      "options": {"--days": "[1-9]|[1-8][0-9]|90"}
+    }
+  }
+}

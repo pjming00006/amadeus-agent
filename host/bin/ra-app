@@ -188,6 +188,7 @@ from ra_common.trace import current_trace_id, link_request_trace
 
 BUNDLE = "/opt/remote-agent"
 MANIFEST_DIR = BUNDLE + "/apps"
+HOST_CONFIG = "/etc/remote-agent/config.json"
 SECRETS_DIR = "/srv/agent/secrets"
 APPS_DIR = "/srv/agent/apps"
 ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl install)
@@ -251,6 +252,10 @@ SANDBOX_HIDDEN = ("-/srv/agent/home", "-/srv/agent/secrets", "-/etc/remote-agent
 
 class ManifestError(Failed):
     """host/apps/<app>.json doesn't pass validate_manifest()."""
+
+
+class AppDisabled(Refused):
+    """An optional app without an installation setting. Skip it during install and listing."""
 
 
 def path(*parts):
@@ -480,6 +485,23 @@ def int_in(v, lo, hi, what):
     return v
 
 
+def site_stats_repo():
+    """Only the deployed settings can select the reporter's source. Never consult the caller's environment."""
+    try:
+        config = files.read_private(HOST_CONFIG, parent=os.path.dirname(HOST_CONFIG), limit=65536)
+        repo = json.loads(config).get("settings", {}).get("site_stats_repo", "")
+    except FileNotFoundError:
+        repo = ""
+    except (OSError, ValueError, AttributeError):
+        raise ManifestError("Cannot read site_stats_repo from the host configuration.") from None
+    if repo == "":
+        raise AppDisabled("To enable siteStats, set agent_settings.site_stats_repo and deploy.")
+    if (not isinstance(repo, str) or not re.match(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/", repo)
+            or repo.lower().endswith(("/.", ".git"))):
+        raise ManifestError("Set site_stats_repo to a GitHub owner/name.")
+    return repo
+
+
 def validate_manifest(m, name):
     """The manifest schema. Returns a normalized copy (defaults filled in) or raises ManifestError."""
     check_keys(m, ("app", "description", "repo", "branch", "python", "requirements", "timeout", "approval_ttl",
@@ -491,9 +513,14 @@ def validate_manifest(m, name):
     out = {"app": app, "description": str(m.get("description") or ""), "user": USER_PREFIX + app.lower()}
     if len(out["user"]) > 32:
         raise ManifestError("app name too long for its system user (ra-app-<name>, 32 characters at most)")
-    if not isinstance(m["repo"], str) or not REPO.fullmatch(m["repo"]) or ".." in m["repo"]:
+    repo = m["repo"]
+    if app == "siteStats":
+        if repo != "{site_stats_repo}":
+            raise ManifestError("siteStats requires the {site_stats_repo} placeholder.")
+        repo = site_stats_repo()
+    if not isinstance(repo, str) or not REPO.fullmatch(repo) or ".." in repo:
         raise ManifestError("\"repo\" must be owner/name")
-    out["repo"] = m["repo"]
+    out["repo"] = repo
     branch = m.get("branch", "main")
     if not isinstance(branch, str) or not BRANCH.fullmatch(branch) or ".." in branch or branch.startswith(("-", "/")):
         raise ManifestError("\"branch\" isn't a plain branch name")
@@ -817,6 +844,8 @@ def cmd_install():
             created = ensure_user(m)
             ensure_app_dirs(m, app_ident(m))
             lines.append(f"{app}: user {m['user']}{' (created)' if created else ''}, dirs ok")
+        except AppDisabled:
+            continue
         except (Failed, Refused, OSError, subprocess.CalledProcessError) as e:
             bad += 1
             lines.append(f"{app}: NOT installed: {e}")
@@ -1068,6 +1097,14 @@ def git_show_file(app, sha, rel):
 def load_state(app):
     st = read_json_private(os.path.join(state_dir(app), "state.json"), {})
     return st if isinstance(st, dict) else {}
+
+
+def pinned_state(m):
+    """Changing the configured site repo requires a fresh approval, even for the same SHA."""
+    st = load_state(m["app"])
+    if m["app"] == "siteStats" and st.get("repo") != m["repo"]:
+        return {}
+    return st
 
 
 def save_state(app, st):
@@ -1614,7 +1651,7 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
     ident = app_ident(m)
     written, changed, t0 = {}, {}, time.time()
     with Lock(f"run-{app}"):
-        st = load_state(app)
+        st = pinned_state(m)
         if not SHA.fullmatch(st.get("sha") or ""):
             raise Refused(f"{app} has no approved commit yet: run `sudo ra-app {app} update` and have the owner "
                           "approve it in Telegram")
@@ -2135,13 +2172,14 @@ def cmd_update(m, summary=()):
     trace(app=app, summary=bool(summary), summary_lines=len(summary), summary_chars=sum(map(len, summary)))
     with Lock(f"repo-{app}"):
         sha = fetch(m)
-        st = load_state(app)
+        st = pinned_state(m)
         old = st.get("sha")
         if old == sha:
             note = refresh_venv(m, st)
             return 0, f"{app} is already pinned at {sha[:12]} (origin/{m['branch']}); nothing to approve.{note}"
         for r in pending_requests():
-            if r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old:
+            if (r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old
+                    and r.get("repo") == m["repo"] and r.get("branch") == m["branch"]):
                 return 0, (f"request {r['id']} for {sha[:12]} is already waiting for the owner in Telegram "
                            f"(expires {local(r['expires'], r.get('tz'))}). To change its summary, --discard it "
                            "and run update again.")
@@ -2264,7 +2302,7 @@ def pin(meta, by):
     if m["repo"] != meta["repo"] or m["branch"] != meta["branch"]:
         raise Refused(f"{app}'s manifest now names another repo or branch; run update again")
     with Lock(f"repo-{app}"):
-        st = load_state(app)
+        st = pinned_state(m)
         if st.get("sha") != meta["old"]:
             raise Refused(f"{app}'s pinned commit changed since this request ({(st.get('sha') or 'none')[:12]}); "
                           "run update again")
@@ -2273,6 +2311,8 @@ def pin(meta, by):
         key, py = build_venv(m, app_ident(m), meta["sha"])
         new = {"sha": meta["sha"], "python": py, "venv": key, "approved_at": int(time.time()), "by_telegram": by,
                "request": meta["id"], "previous": st.get("sha")}
+        if app == "siteStats":
+            new["repo"] = m["repo"]
         with Lock(f"run-{app}"):  # not while a run is between reading the pin and starting
             save_state(app, new)
             prune_venvs(app, {key})
@@ -2459,9 +2499,11 @@ def cmd_list():
     for app in app_names():
         try:
             m = load_manifest(app)
-            sha = load_state(app).get("sha") if is_root() else None
+            sha = pinned_state(m).get("sha") if is_root() else None
             lines.append(f"{app}  {m['repo']}  pinned {sha[:12] if sha else 'nothing yet'}  verbs: "
                          + ", ".join(f"{v} ({d['kind']})" for v, d in m["verbs"].items()))
+        except AppDisabled:
+            continue
         except (Failed, Refused) as e:
             lines.append(f"{app}  BROKEN: {e}")
     return 0, "\n".join(lines) or "(no apps: add host/apps/<app>.json and deploy)"
@@ -2482,7 +2524,7 @@ def last_runs(app, n=RUNS_SHOWN):
 
 def cmd_status(m):
     app = m["app"]
-    st = load_state(app)
+    st = pinned_state(m)
     lines = [f"{app}: {m['description']}".rstrip(": "), f"Repo: {m['repo']} ({m['branch']})"]
     if st.get("sha"):
         lines.append(f"Pinned: {st['sha'][:12]}, approved {utc(st['approved_at'])} (request {st.get('request')}); "
