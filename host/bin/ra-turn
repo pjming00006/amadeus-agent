@@ -21,6 +21,7 @@ only what that turn may ask for (ra_common/signed.py).
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
+  sudo ra-turn inspect job       same check for a queued dependency wait, without consuming the job's run-once ID
   sudo ra-turn attest decision   the worker records a finished review point or a checked acceptance head.
   sudo ra-turn check decision    the worker checks the signed choice against that review point.
   sudo ra-turn continue job      sign a continuation of an already checked job (dev-job worker main process only)
@@ -226,8 +227,8 @@ def checked_jobs():
     return data
 
 
-def cmd_check_job(stdin, now):
-    trace.trace("turn.check_job")
+def cmd_check_job(stdin, now, *, inspect_only=False):
+    trace.trace("turn.inspect_job" if inspect_only else "turn.check_job")
     caller = turn.sudo_caller()
     if turn.proc_cgroup(caller) != JOBS_CGROUP:
         raise Refused("only the dev-job runner (remote-agent-jobs.service) checks jobs")
@@ -238,6 +239,10 @@ def cmd_check_job(stdin, now):
     with approval.Lock(CHECKED_LOCK):
         seen = checked_jobs()
         jid = signed.check_job(key, job, now, seen)
+        if inspect_only:
+            if job.get("status") != "queued":
+                raise Refused("only a queued job can wait for dependencies")
+            return 0
         keep_job(job, job["signed"]["iat"])  # restore an expired Retry copy from the verified record
         files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
     print(f"ok: job {jid} may run")
@@ -391,7 +396,8 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"], ["decision"])) or \
-        (cmd in ("check", "verify", "continue", "migrate") and args == ["job"]) or (cmd in ("attest", "check") and args == ["decision"])
+        (cmd in ("check", "inspect", "verify", "continue", "migrate") and args == ["job"]) or \
+        (cmd in ("attest", "check") and args == ["decision"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -403,6 +409,8 @@ def run(argv, stdin=None, now=None):
         return cmd_sign(args[0], stdin, now)
     if cmd == "check":
         return cmd_check_decision(stdin, now) if args == ["decision"] else cmd_check_job(stdin, now)
+    if cmd == "inspect":
+        return cmd_check_job(stdin, now, inspect_only=True)
     if cmd == "verify":
         return cmd_verify_job(stdin, now)
     if cmd == "continue":

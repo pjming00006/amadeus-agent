@@ -216,16 +216,17 @@ def _sign(what, obj, run=None, trace_id=None):
         return None, str(e), False
 
 
-def _check_job(job, run=None, trace_id=None):
+def _check_job(job, run=None, trace_id=None, *, inspect_only=False):
     if run is not None:
-        return _real_check_job(job, run, trace_id)
+        return _real_check_job(job, run, trace_id, inspect_only=inspect_only)
     import time
-    ROOT_CALLS.append(("check_job", trace_id))
+    ROOT_CALLS.append(("inspect_job" if inspect_only else "check_job", trace_id))
     try:
         jid = ra_common.signed.check_job(SIGN_KEY, job, int(time.time()), SIGNED_JOBS)
     except ra_common.Refused as e:
         return None, str(e), True
-    SIGNED_JOBS[jid] = int(time.time())
+    if not inspect_only:
+        SIGNED_JOBS[jid] = int(time.time())
     return True, None, False
 
 

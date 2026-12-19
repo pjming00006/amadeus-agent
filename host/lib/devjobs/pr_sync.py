@@ -1,6 +1,6 @@
 """Open agent/* PRs that stop merging cleanly while they wait for the owner: one card at a time, Sync on a tap.
 
-When (no timer, nothing that wakes the host, nothing that counts as activity for idle stop, lib/idle_stop.py):
+Full scans (no timer, nothing that wakes the host or counts as activity for idle stop, lib/idle_stop.py):
   - GitHub says something changed: the repo's webhook -> the wake-bot Lambda (src/github_webhook.py: signature,
     allowlist, push to the default branch or an agent PR opened / reopened / ready_for_review / closed /
     synchronize / converted_to_draft) -> {"command": "pr_rescan", "repo": "owner/name", "trace_id"} on the chat
@@ -14,6 +14,7 @@ The card goes to the dev chat when the owner set one (/devchat, lib/chat/dev_cha
 group is followed, a gone one falls back to the owner's chat with a "↪️ Sent here" line, and so does a dev chat the
 owner isn't in), else the owner's chat.
 Dev jobs don't scan when they end: a sync job's push is a pull_request "synchronize" event, a merge a push to main.
+The worker's 30 s fallback calls refresh_dependency_prs for queued dependencies only. It never runs a scan.
 
 scan(repo): fetch origin, list the repo's open PRs on GitHub (same-repo agent/* heads only), order the ones that
 aren't drafts by the time they became ready for review (the latest ready_for_review event, from the issue events
@@ -76,6 +77,7 @@ import named_profiles
 from chat import chat_delivery, dev_chat, owner_notice
 from devjobs import dev_job_gates, pr_validate
 from devjobs.dev_job_git import vault_git_disabled
+from devjobs.github_auth import GitHubRateLimited
 import host_config  # same directory
 from tracing import tracing
 from chat.notice_format import BUTTON, notice, sync_button
@@ -250,16 +252,17 @@ def out_of_date_reason(card, by_number, conflicts, busy, base, base_sha, target)
     return f"#{target['number']} comes first" if target else "nothing to sync now"
 
 
-def refresh_job_prs(repo, gh, trace_id, *, required=None, recover_open_closures=False):
-    """Refresh only relevant PRs. A failed lookup leaves the gate in place."""
+def refresh_job_prs(repo, gh, trace_id, *, required=None, recover_open_closures=False, polling=False):
+    """Return successful and requested counts for this repo. Failed lookups leave gates in place."""
     state = dev_job_gates.load()
-    keys = (dev_job_gates.tracked_prs(dev_jobs().list_jobs(), state) if required is None
-            else {key for key in required if dev_job_gates.pr_status(state, key) != "merged"})
+    terminal = ("merged", "closed") if polling else ("merged",)
+    if required is None:
+        required = dev_job_gates.tracked_prs(dev_jobs().list_jobs(), state)
+    keys = {key for key in required if key[0] == repo and dev_job_gates.pr_status(state, key) not in terminal}
     statuses, closures = {}, {}
+    limited = None
     observed = time.time()
     for name, number in sorted(keys):
-        if name != repo:
-            continue
         try:
             pr = gh.get_pr(number)
             status = dev_job_gates.github_status(pr)
@@ -268,27 +271,65 @@ def refresh_job_prs(repo, gh, trace_id, *, required=None, recover_open_closures=
                 # Recover closes that happened while the bridge was offline, including before a merge.
                 closures[number] = gh.unmerged_closure_windows(number)
         except Exception as e:  # noqa: BLE001
-            log(f"job PR check for {repo} #{number}: {e!r}")
+            if polling and isinstance(e, GitHubRateLimited):
+                limited = e
+                break
+            if not polling:
+                log(f"job PR check for {repo} #{number}: {e!r}")
             tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "github_error", trace_id, pr=number)
             continue
         if status:
             statuses[number] = status
     dev_job_gates.record_pr_states(repo, statuses, observed, trace_id, closures=closures)
+    if limited:
+        raise limited
+    return len(statuses), len(keys)
 
 
 def refresh_dependencies(ids, trace_id):
     """Check dependencies already merged or closed before this job was queued."""
     dj = dev_jobs()
     keys = {key for job in dj.list_jobs() if job["id"] in ids and (key := dev_job_gates.pr_key(job))}
-    for repo in sorted({name for name, _ in keys}):
+    refresh_dependency_prs(keys, trace_id)
+
+
+def refresh_dependency_prs(keys, trace_id, *, clients=None):
+    """The worker keeps clients only for active waits. Enqueue uses a fresh identity."""
+    dj = dev_jobs()
+    polling = clients is not None
+    repos = {name for name, _ in keys}
+    if polling:
+        for stale in clients.keys() - repos:
+            del clients[stale]
+    for repo in sorted(repos):
         try:
-            gh_repo = dj.github_repo(dj.WORKSPACE / repo)
-            auth = dj.GitHubAuth(gh_repo, log)
-            if auth.mode:
-                refresh_job_prs(repo, dj.GitHub(auth, gh_repo), trace_id, required=keys)
+            repo_dir = dj.WORKSPACE / repo
+            if polling and (dj.WORKSPACE.resolve() not in repo_dir.resolve().parents or vault_git_disabled(repo_dir)):
+                tracing.write_action("pr_sync", "pr_sync.dependencies", "refused", "repo_disabled", trace_id)
+                continue
+            gh_repo = dj.github_repo(repo_dir)
+            gh = clients.pop(repo, None) if polling else None
+            if gh is None or gh.repo != gh_repo:
+                auth = dj.GitHubAuth(gh_repo, log, polling=polling)
+                if not auth.mode:
+                    tracing.write_action("pr_sync", "pr_sync.job_pr", "refused", "not_setup", trace_id)
+                    continue
+                gh = dj.GitHub(auth, gh_repo)
+            checked, total = refresh_job_prs(repo, gh, trace_id, required=keys, polling=polling)
+            if polling:
+                ok = checked == total
+                if ok:
+                    clients[repo] = gh
+                tracing.write_action("pr_sync", "pr_sync.dependencies", "ok" if ok else "error",
+                                     None if ok else "lookup_failed", trace_id, prs=total, checked=checked)
         except Exception as e:  # noqa: BLE001
-            log(f"dependency PR check for {repo}: {e!r}")
-            tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "refresh_failed", trace_id, repo=repo)
+            if polling and isinstance(e, GitHubRateLimited):
+                raise
+            if polling:
+                tracing.write_action("pr_sync", "pr_sync.dependencies", "error", "refresh_failed", trace_id)
+            else:
+                log(f"dependency PR check for {repo}: {e!r}")
+                tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "refresh_failed", trace_id, repo=repo)
 
 
 def scan(repo, notices, chat_id, gh=None, trigger="start", trace_id=None, owner=None, note=None):

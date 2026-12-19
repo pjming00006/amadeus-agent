@@ -183,6 +183,19 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertIn("already ran", err)
         self.assertEqual(os.stat(self.rt.CHECKED_FILE).st_mode & 0o777, 0o600)
 
+    def test_wait_inspection_verifies_the_queue_without_consuming_the_job(self):
+        job = dj.new_job("ra", "Fix it", "", "claude", "main", after=["first1"])
+        job["signed"] = json.loads(self.ra_turn(["sign", "job"], job)[1])
+        jobs = self.rt.JOBS_CGROUP
+        inspect = ["inspect", "job"]
+        self.assertEqual(self.ra_turn(inspect, job)[0], 3)
+        self.assertEqual(self.ra_turn(inspect, dict(job, after=["other1"]), jobs)[0], 3)
+        self.assertEqual(self.ra_turn(inspect, dict(job, status="running"), jobs)[0], 3)
+        self.assertEqual(self.ra_turn(inspect, job, jobs)[0], 0)
+        self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["action"], "turn.inspect_job")
+        self.assertEqual(self.ra_turn(["check", "job"], job, jobs)[0], 0)
+        self.assertEqual(self.ra_turn(inspect, job, jobs)[0], 3)
+
     def test_worker_continuation_requires_checked_job_and_preserves_authorization(self):
         parent = dj.new_job("remote-agent", "Fix it", "", "claude", "main", scope=["docs/**"])
         _, stamp, _ = self.ra_turn(["sign", "job"], parent)

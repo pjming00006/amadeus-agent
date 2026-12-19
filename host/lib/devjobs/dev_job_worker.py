@@ -6,7 +6,8 @@ leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), 
 One start per pass, so the next pass sees its lease and, a minute later, its memory. At start, before any queued job,
 recover_jobs() fails interrupted running jobs. The scheduler takes signed decisions on finished jobs and
 expires their held leases before starting queued work. The keep-awake thread covers running jobs and queued
-jobs waiting for a scheduled lease release. After a deploy the worker exits once no job runs,
+jobs waiting for a scheduled lease release. A separate dependency check runs at most every 30 s
+while queued jobs wait for PRs. After a deploy the worker exits once no job runs,
 so systemd restarts it with the new code.
 
 Everything goes through the dev_jobs module (dj.*), so tests patch one place.
@@ -19,10 +20,12 @@ import time
 
 import awake_holds
 from devjobs import dev_job_decision as decisions
+from devjobs.github_auth import GitHubRateLimited
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
 
 AWAKE = threading.Event()  # set: refresh the running jobs' keep-awake holds now (keep_awake)
+DEPENDENCY_INTERVAL = 30
 
 
 def _dj():
@@ -103,6 +106,55 @@ def keep_awake(stop=None):
         except Exception as e:  # noqa: BLE001
             dj.log(f"keep-awake holds for lease auto-release: {e!r}")
         AWAKE.wait(awake_holds.EVERY)
+
+
+class DependencyPoll:
+    """One optional read in flight, independent of running jobs, restart and keep-awake holds."""
+
+    def __init__(self):
+        self.due = time.monotonic() + DEPENDENCY_INTERVAL
+        self.thread = None
+        self.clients = {}
+
+    def tick(self, jobs):
+        if self.thread and self.thread.is_alive():
+            return
+        now = time.monotonic()
+        if now < self.due:
+            return
+        self.due = now + DEPENDENCY_INTERVAL
+        if not any(j.get("status") == "queued" and j.get("after") for j in jobs):
+            self.clients.clear()
+            return
+        self.thread = threading.Thread(target=self.refresh, args=(jobs,), name="dependency-prs", daemon=True)
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.thread = None
+            tracing = _dj().tracing
+            tracing.write_action("pr_sync", "pr_sync.dependencies", "error", "thread_start_failed", tracing.new_trace_id())
+
+    def refresh(self, jobs):
+        dj = _dj()
+        trace_id = dj.tracing.new_trace_id()
+        try:
+            from devjobs import pr_sync
+
+            keys = set()
+            for job, waiting in dj.dev_job_gates.waiting_prs(jobs):
+                ok, _, refused = turn_record.check_job(job, trace_id=trace_id, inspect_only=True)
+                if ok:
+                    keys.update(waiting)
+                else:
+                    dj.tracing.write_action("pr_sync", "pr_sync.dependencies", "refused" if refused else "error",
+                                            "queue_check_failed", trace_id)
+            pr_sync.refresh_dependency_prs(keys, trace_id, clients=self.clients)
+        except GitHubRateLimited as error:
+            self.due = max(self.due, error.retry_at)
+            dj.tracing.write_action("pr_sync", "pr_sync.dependencies", "error", "rate_limited", trace_id)
+        except Exception as error:  # noqa: BLE001 (retry next tick)
+            dj.log(f"dependency refresh: {type(error).__name__}")
+            dj.tracing.write_action("pr_sync", "pr_sync.dependencies", "error", "refresh_failed", trace_id)
 
 
 def auto_release(jobs):
@@ -192,6 +244,7 @@ def main():
     recover_jobs(dj.list_jobs(rejected=rejected), tg, default_chat)
     dj.leases.clear_active(dj.JOBS_DIR)
     threads, acceptance, restart = {}, None, False
+    dependencies = DependencyPoll()
 
     def dispatch_accept(job, complete):
         """Keep checking decision deadlines while the acceptance runs its final check."""
@@ -251,6 +304,8 @@ def main():
             job = start[0] if start else None
             refused = job and not dj.root_checked(job, tg, default_chat, True)
             claimed = job and not refused and dj.claim(job, locked=True)
+        if not restart:
+            dependencies.tick(jobs)
         for source in expired:
             if not decisions.newer_continuation(source, jobs):
                 send_decision(source, tg, default_chat, "⏳ Decision window ended",

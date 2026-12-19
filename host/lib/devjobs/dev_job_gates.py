@@ -94,6 +94,19 @@ def dependency_wait(job, by_id, state):
     return waiting
 
 
+def waiting_prs(jobs):
+    """Yield queued waiters and their unresolved PRs. A blocked job needs an owner decision."""
+    state = load()
+    by_id = {job["id"]: job for job in jobs}
+    for job in queue_order(jobs):
+        wait = dependency_wait(job, by_id, state)
+        if wait and wait[0] == "Waits":
+            keys = {key for jid in job["after"] if (key := pr_key(by_id[jid]))
+                    and pr_status(state, key) != "merged"}
+            if keys:
+                yield job, keys
+
+
 def tracked_prs(jobs, state):
     """Only PRs with a held lease, running jobs with PRs, and active dependencies need GitHub reads."""
     by_id = {job["id"]: job for job in jobs}
