@@ -81,8 +81,11 @@ def jobfail_entry(tg, *, decide=False):
            "finished": dev_jobs.now_iso(), "error": "usage limit", "route_id": CHAIN[0], "route_mode": "down",
            "route_remaining": CHAIN[1:]}
     if decide:
-        job.update(status="done", verdict="needs_decision", decision={"kind": "final", "state": "waiting", "round": 3,
-                                                                    "findings": ["The loop ends too early."]})
+        findings = ["The loop ends too early."]
+        job.update(status="done", verdict="needs_decision", decision={
+            "kind": "final", "state": "waiting", "round": 3, "since": job["finished"],
+            "findings": findings, "history": [{"round": rnd, "findings": findings} for rnd in (1, 2, 3)],
+        })
     dev_jobs.save_job(job)
     job_failures.run(tb, notice_sender(tg), AGENTS,
                      {"chat_id": OWNER, "user_id": OWNER, "jobfail": {"job": job["id"], "decide": decide}})
