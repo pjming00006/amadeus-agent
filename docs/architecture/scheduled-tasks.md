@@ -107,6 +107,29 @@ delivers the card and keeps the occurrence until the owner clears it
 ([Owner to-dos on the group card](telegram.md#owner-to-dos-on-the-group-card)). The delivered card is the run for
 the weekly report (`group_card.todo_card` with `fire`).
 
+### Task grants (what a task's own runs may do)
+
+A task may carry grants: dotted action names its own runs may use beyond an ordinary scheduled run. v1 knows one,
+`checkin.create` (the run may set check-ins, `agent-tasks checkin`, with every check-in limit unchanged). The rules
+live in `wake-bot/src/grants.py` (`grants_of(task)`, `may(run, action)`, `child_grants(parent)`); callers ask it
+and never read a task's grant list themselves.
+
+- **Set once, by the owner.** `agent-tasks create --grant NAME` from the owner's own chat turn (root's signed
+  `origin_kind` is null); any other origin asks for none (`child_grants`). Unknown names, to-dos and one-time
+  tasks are refused. The Confirm card shows a `Grants:` line in its summary, and the task is off until the owner
+  taps Confirm under that exact text. Nothing changes a task's grants afterwards (edit, move and migration keep
+  them).
+- **One enforcement point.** For a scheduled run the bridge passes the firing task's id (`RA_TASK_ID`) to
+  `sudo ra-turn begin`, root keeps it in the turn's record, and `ra-turn sign task` signs it as `origin_task` next
+  to `origin_kind`. The Lambda (`tasks.create_checkin`) loads that task as stored now (it must still exist and be
+  enabled) and asks `grants.may`. The agent's environment (`RA_TASK_KIND`, `RA_TASK_ID`) never counts. A one-time
+  task's schedule is deleted once it fires, so grants are for recurring tasks.
+- **Children get nothing.** Whatever a task, follow-up or check-in run creates records `created_by: {kind, id}`
+  and gets no grants. Follow-up and check-in runs still can't set check-ins.
+- **Shown and logged.** `agent-tasks list` shows `grants` and `created_by`. A check-in decided by a grant records
+  `grant` and `grant_outcome` (`used` / `refused`) in its activity event and in agent-tasks' trace action event;
+  a task created with grants records their names. Names only, no prompt text.
+
 ### Strict commands (no agent, works while the host is broken)
 
 `/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,

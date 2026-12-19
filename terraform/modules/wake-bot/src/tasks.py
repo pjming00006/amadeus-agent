@@ -100,6 +100,7 @@ import chats
 from activity_event import valid_trace_id
 import handler as h
 import email_approval
+import grants
 import owner_decision
 import schedule_store
 import task_preferences
@@ -137,6 +138,7 @@ FOLLOWUP_PREAMBLE = (
     "If nothing changed and there is nothing worth telling the owner, reply with exactly NO_UPDATE "
     "and nothing else.\n\nYour note for this follow-up:\n")
 CHECKIN_MAX_DAYS = 30
+CHECKIN_GRANT = "checkin.create"  # a scheduled task's runs may set check-ins only with it (grants.may)
 CHECKIN_MAX_PENDING = 20
 CHECKIN_MAX_PER_DAY = 2
 CHECKIN_TOPIC_MAX = 200
@@ -517,8 +519,10 @@ def create(*args, **kwargs):
 
 
 def _create(destination, user_id, prompt, summary, expression, until=None, *, enabled=False, profile_id=None,
-           profile_name=None, kind=None, nonce=None, origin_trace_id=None, preferences=None):
-    """Store one schedule, the chat it delivers to (a chats.Destination) and its optional profile pin."""
+           profile_name=None, kind=None, nonce=None, origin_trace_id=None, preferences=None, task_grants=(),
+           created_by=None):
+    """Store one schedule, the chat it delivers to (a chats.Destination) and its optional profile pin.
+    task_grants: grants.requested()'s names (set here only, never changed); created_by: grants.created_by()."""
     profile_id = task_profile_id(profile_id)
     if profile_id and kind == TODO:
         raise ValueError("To-dos do not run a profile.")
@@ -557,6 +561,10 @@ def _create(destination, user_id, prompt, summary, expression, until=None, *, en
         task["kind"] = kind
     if preferences:
         task["preferences"] = preferences
+    if task_grants:
+        task["grants"] = list(task_grants)
+    if created_by:
+        task["created_by"] = created_by
     if not nonce and kind not in (TODO, *BOUNDED_KINDS):
         task["instance_id"] = pysecrets.token_hex(16)
     if nonce:
@@ -946,7 +954,8 @@ def create_followup(req):
                              "Use `agent-tasks create` instead (the owner confirms it).")
         task_id = _create(dest, user_id, FOLLOWUP_PREAMBLE + prompt, f"Follow-up: {reason}", expr, enabled=True,
                          kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
-                         profile_id=request_pin(req), profile_name=req.get("profile_name"), preferences=req.get("preferences"))
+                         profile_id=request_pin(req), profile_name=req.get("profile_name"), preferences=req.get("preferences"),
+                         created_by=grants.created_by(origin_run(req)))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
@@ -1013,7 +1022,11 @@ def checkin_day(schedule, now):
 
 
 def create_checkin(req):
-    if req.get("origin_kind") in (FOLLOWUP, CHECKIN, "jobfail", "peer_mail"):
+    run = origin_run(req)
+    if not grants.may(run, CHECKIN_GRANT):  # the one place a scheduled run's check-in is decided
+        if run.kind == "task":
+            raise grants.Refused(f"This turn can't set a check-in: its scheduled task doesn't hold the {CHECKIN_GRANT} "
+                                 "grant. Suggest it to the owner instead.", CHECKIN_GRANT)
         raise ValueError("This turn can't set a check-in. Suggest it to the owner instead.")
     dest = destination_in(req.get("chat_id"), "A check-in needs an owner chat.", request_platform(req))
     user_id = str(req.get("user_id") or "")
@@ -1044,9 +1057,12 @@ def create_checkin(req):
                              f"The next day with room is {day:%Y-%m-%d}.")
         task_id = _create(dest, user_id, CHECKIN_PREAMBLE + prompt.strip(), topic, f"at({when:%Y-%m-%dT%H:%M:00})",
                           enabled=True, kind=CHECKIN, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"),
-                          profile_id=request_pin(req), profile_name=req.get("profile_name"))
+                          profile_id=request_pin(req), profile_name=req.get("profile_name"),
+                          created_by=grants.created_by(run))
     d = as_dict(*get(task_id), now=now)
     out = {k: d[k] for k in ("id", "kind", "state", "schedule", "timezone", "next_run", "profile", "chat")}
+    if run.kind == "task":
+        out["grant"] = {"name": CHECKIN_GRANT, "outcome": "used"}
     if d.get("profile_name"):
         out["profile_name"] = d["profile_name"]
     if moved_from is not None:
@@ -1089,6 +1105,8 @@ def as_dict(s, t, now=None, inspect_settings=False):
         "chat": chat_label(t),
         "next_run": next_run_text(s.expression, now, end=s.end, zone=zone),
         "active_since": active_since(s),
+        **({"grants": list(grants.grants_of(t))} if grants.grants_of(t) else {}),
+        **({"created_by": t["created_by"]} if isinstance(t.get("created_by"), dict) else {}),
     }
 
 
@@ -1235,9 +1253,17 @@ def handle_request(req):
                         "kind": CHECKIN if action == CHECKIN else TODO if action == "create" and req.get("kind") == TODO else None,
                         "trace_id": valid_trace_id(req.get("trace_id")) if out.get("ok") else None,
                         "origin_trace_id": out.pop("origin_trace_id", None)},
-                       **request_origin(req))
+                       **request_origin(req), **grant_details(out))
         activity.record(source, action, outcome, tid, "agent", summary, details)
     return out
+
+
+def grant_details(out):
+    """Activity details for grants (names and outcome only): a task created with grants, a grant used or refused."""
+    grant = out.get("grant") if isinstance(out.get("grant"), dict) else {}
+    if grant.get("name") in grants.KNOWN and grant.get("outcome") in ("used", "refused"):
+        return {"grant": grant["name"], "grant_outcome": grant["outcome"]}
+    return {"grants": out["grants"]} if out.get("ok") and out.get("grants") else {}
 
 
 CHAT_ACTIONS = ("create", *BOUNDED_KINDS, "edit", "move", "chats", "chat_gone")
@@ -1366,6 +1392,8 @@ def run_request(req):
         if action == "chat_gone":
             return chat_gone_request(req)
         return {"ok": False, "error": f"unknown action {action!r}"}
+    except grants.Refused as e:
+        return {"ok": False, "error": str(e), "grant": {"name": e.grant, "outcome": "refused"}}
     except (ValueError, KeyError) as e:
         return {"ok": False, "error": str(e)}
     except schedule_store.Rejected as e:
@@ -1622,9 +1650,22 @@ def confirm_text(d, warning, legacy_label=None):
         parts = [head, describe(d, next_line=False), f"To-do:\n{d['prompt']}",
                  "When it's due, a card comes here with a Clear button; it stays on this chat's card until cleared."]
         return "\n\n".join(x for x in parts if x)
-    head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
+    head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), ("Grants", grants.describe(d.get("grants") or ())),
+                  warning)
     parts = [head, describe(d, next_line=False, legacy_label=legacy_label), f"Full prompt:\n{d['prompt']}"]
     return "\n\n".join(x for x in parts if x)
+
+
+def origin_run(req):
+    """The signed request's run (grants.Run): root's origin_kind and, for a scheduled run, its firing task as stored
+    now (only while its schedule exists and is enabled: a cancelled task's run holds nothing)."""
+    def lookup(task_id):
+        try:
+            s, t = get(task_id)
+        except (schedule_store.NotFound, KeyError, TypeError, ValueError):
+            return None
+        return t if s.enabled and s.id == task_id else None
+    return grants.run_of(req, lookup)
 
 
 def request_pin(req):
@@ -1647,11 +1688,15 @@ def create_request(req):
     kind = req.get("kind")
     if kind not in (None, "task", TODO):
         raise ValueError(f"Unknown task kind {kind!r}: use a task or a to-do.")
+    run = origin_run(req)
+    task_grants = grants.requested(req.get("grants"), run)
+    if task_grants and (kind == TODO or expr.startswith("at(")):
+        raise ValueError("Grants are for recurring agent tasks (a one-time task is gone once it fires). Nothing created.")
     task_id = create(dest, req.get("user_id", ""), req.get("prompt"), req.get("summary"), expr,
                      req.get("until"), profile_id=request_pin(req), nonce=req.get("nonce"),
                      profile_name=req.get("profile_name"),
                      origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None,
-                     preferences=req.get("preferences"))
+                     preferences=req.get("preferences"), task_grants=task_grants, created_by=grants.created_by(run))
     s, t = get(task_id)
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
@@ -1676,6 +1721,8 @@ def create_request(req):
         out["preferences"] = d["preferences"]
     if d["kind"] == TODO:
         out["kind"] = TODO
+    if d.get("grants"):
+        out["grants"] = d["grants"]
     if elsewhere:
         out.update(chat=chat_label(t), state=f"pending: the user must tap Confirm in {chat_label(t)}")
     if warning:

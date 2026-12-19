@@ -611,7 +611,8 @@ record:
   use in its own signing domain:
   - `sudo ra-turn sign task` (`agent-tasks` create, followup, move): refused in a `jobfail` turn, followup and
     move refused in a follow-up's run (no chains, trace reason `followup_chain`). It drops whatever the client
-    sent for `origin_kind`, `exp`, `nonce` and `sig`, sets `origin_kind` to the turn's recorded kind, `exp` 5
+    sent for `origin_kind`, `origin_task`, `exp`, `nonce` and `sig`, sets `origin_kind` to the turn's recorded
+    kind (and `origin_task` to a scheduled run's recorded task id: [task grants](scheduled-tasks.md)), `exp` 5
     min ahead and a fresh nonce, and signs the canonical JSON (`ra-tasks-request/v1`). The Lambda
     (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
     task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.

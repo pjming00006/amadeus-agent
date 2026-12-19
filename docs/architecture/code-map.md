@@ -105,6 +105,7 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
+wake-bot/src/grants.py          Task grants: what a task's own runs may do (checkin.create), set only at creation
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit

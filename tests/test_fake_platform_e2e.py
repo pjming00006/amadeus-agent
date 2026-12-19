@@ -518,6 +518,7 @@ class FakePlatformTest(Fixture, unittest.TestCase):
         self.run_bridge("the task's turn")
         env = self.agent.envs[-1]
         self.assertEqual((env["RA_TASK_KIND"], env["RA_PLATFORM"], env["RA_CHAT_ID"]), ("task", "fakechat", dm))
+        self.assertEqual(env["RA_TASK_ID"], task_id, "root records the firing task with the turn (task grants)")
         self.assertNotIn("RA_REPLY_TEXTS", env, "a task keeps its final message only (NO_UPDATE)")
         result = self.world.in_chat(dm, "host")[-1]
         self.assertIn("The build is green.", result.text)
