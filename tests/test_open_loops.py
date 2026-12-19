@@ -186,10 +186,30 @@ class PolicyTest(unittest.TestCase):
         for kind in (*turn.READ_ONLY, "peer_mail", "unknown"):
             for verb in store.WRITES:
                 self.assertEqual(store.policy(verb, kind).reason, "read_only", (verb, kind))
-        for kind in (*turn.KINDS, None, "unknown"):
+        for verb in store.WRITES:
+            self.assertEqual(store.policy(verb, "outside").reason, "not_owner_turn", verb)
+        for kind in (*turn.KINDS, None, "unknown", "outside"):
             self.assertIsNone(store.policy("list", kind))
-        self.assertEqual(set(turn.KINDS) - {"mail"}, set(store.CLOSE_ONLY) | (set(store.NO_WRITE) - {"unknown"}),
+        self.assertEqual(set(turn.KINDS) - {"mail"}, set(store.CLOSE_ONLY) | (set(store.NO_WRITE) - {"unknown", "outside"}),
                          "every recorded kind has a rule")
+
+
+class InBridgeTurnTest(unittest.TestCase):
+    """turn_record.in_bridge_turn: under one of the chat bridge's provider_chat turns, from /proc; else False."""
+
+    def test_only_processes_under_a_bridge_turn(self):
+        from tracing import turn_record
+        tree = {300: [(300, 3), (100, 1), (50, 5)], 400: [(400, 4), (60, 6)], 100: [(100, 1), (50, 5)]}
+        with mock.patch.object(turn, "bridge_turns", return_value=[(100, 1)]) as turns, \
+                mock.patch.object(turn, "ancestry", side_effect=lambda pid, proc=None: tree[pid]):
+            self.assertTrue(turn_record.in_bridge_turn(300, bridge_pid=50), "a tool run by a chat turn")
+            self.assertTrue(turn_record.in_bridge_turn(100, bridge_pid=50), "the turn itself")
+            self.assertFalse(turn_record.in_bridge_turn(400, bridge_pid=50), "a dev job or another session")
+            turns.assert_called_with(50, None)
+        with mock.patch.object(turn, "bridge_turns", return_value=[]):
+            self.assertFalse(turn_record.in_bridge_turn(300, bridge_pid=0), "no bridge running")
+        with mock.patch.object(turn, "bridge_main_pid", side_effect=OSError("no systemd")):
+            self.assertFalse(turn_record.in_bridge_turn(300), "can't tell: refused")
 
 
 class ToolTest(unittest.TestCase):
@@ -202,6 +222,8 @@ class ToolTest(unittest.TestCase):
         self.kind = None
         self.enterContext(mock.patch.object(self.tool.turn_record, "current", side_effect=lambda: self.kind))
         self.enterContext(mock.patch.object(self.tool.turn_record, "sandboxed", return_value=False))
+        self.in_bridge = True  # an owner chat turn: under one of the chat bridge's turns
+        self.enterContext(mock.patch.object(self.tool.turn_record, "in_bridge_turn", side_effect=lambda: self.in_bridge))
 
     def run_tool(self, *argv, now=T0):
         buf = io.StringIO()
@@ -243,6 +265,25 @@ class ToolTest(unittest.TestCase):
             self.assertEqual(self.run_tool("list")[0], 0, "reading is never refused")
         self.kind = "task"
         self.assertEqual(self.run_tool("close", item_id)[0], 0, "a scheduled run may close")
+
+    def test_dev_jobs_and_other_sessions_may_not_write(self):
+        item_id = self.run_tool("add", "from an owner chat turn")[1]["item"]["id"]
+        before = self.board.path.read_text()
+        self.in_bridge = False  # no turn record and not under a chat bridge turn: a dev or review job, another session
+        for argv in (("add", "from a dev job"), ("update", item_id, "--text", "x"), ("close", item_id)):
+            with self.subTest(argv=argv):
+                code, out = self.run_tool(*argv)
+                self.assertEqual((code, out["ok"]), (3, False))
+                self.assertIn("isn't an owner chat turn", out["error"])
+                self.assertEqual(self.board.path.read_text(), before)
+        self.assertEqual(self.actions.call_args.args[:4], ("loops", "loops.close", "refused", "not_owner_turn"))
+        self.assertEqual(self.actions.call_args.kwargs, {"turn_kind": "outside"})
+        self.assertEqual(self.run_tool("list")[0], 0, "reading is never refused")
+        self.in_bridge = True
+        self.assertEqual(self.run_tool("add", "owner chat turn again")[0], 0)
+        # A recorded kind decides by itself: the owner's own email turn isn't a chat turn but may write.
+        self.in_bridge, self.kind = False, "mail"
+        self.assertEqual(self.run_tool("add", "from the owner's email")[0], 0)
 
     def test_sandboxed_run_is_told_to_rerun_plainly(self):
         self.kind = "unknown"

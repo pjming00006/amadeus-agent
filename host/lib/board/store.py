@@ -12,7 +12,9 @@ closed or expires.
 
 Who may write (policy()): the kind of turn comes from root's turn record (tracing/turn_record.current(), never
 RA_TASK_KIND or another variable the agent can set):
-  - no record (an owner chat turn, a Remote Control session, a dev job) and "mail" (the owner's own email): everything;
+  - an owner chat turn (no record, under one of the chat bridge's turns) and "mail" (the owner's own email): everything;
+  - no record outside a chat bridge turn ("outside": a dev or review job, which reads third-party repo and PR
+    content, a Remote Control session, any other process): nothing;
   - scheduled runs ("task", "followup"): close only;
   - read-only kinds ("jobfail", "checkin") and correspondent mail ("peer_mail", started by a third party's email):
     nothing;
@@ -51,9 +53,9 @@ ID = re.compile(r"[0-9a-f]{6}")
 SPACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}")
 PER_TURN, OWNER_TTL, AGENT_TTL = "board_items_per_turn", "board_owner_ttl_days", "board_agent_ttl_days"
 WRITES = ("add", "update", "close")
-ANY_WRITE = (None, "mail")  # turn kinds that may add, update and close
+ANY_WRITE = (None, "mail")  # turn kinds that may add, update and close (None: an owner chat turn)
 CLOSE_ONLY = ("task", "followup")  # scheduled runs
-NO_WRITE = ("jobfail", "checkin", "peer_mail", "unknown")
+NO_WRITE = ("jobfail", "checkin", "peer_mail", "unknown", "outside")
 WHY = {
     "task": "a scheduled run may only close items",
     "followup": "a scheduled run may only close items",
@@ -61,6 +63,8 @@ WHY = {
     "checkin": "this check-in turn is read-only",
     "peer_mail": "a turn started by someone else's email can't change the board",
     "unknown": "this turn's kind couldn't be checked",
+    "outside": ("this isn't an owner chat turn (a dev or review job or another session); only owner chat turns, the "
+                "owner's own email and scheduled runs (close only) change the board. Suggest it to the owner instead"),
 }
 
 
@@ -106,7 +110,7 @@ def policy(verb, kind):
         return None
     if kind in CLOSE_ONLY and verb == "close":
         return None
-    reason = "read_only" if kind in NO_WRITE else "turn_kind"
+    reason = "not_owner_turn" if kind == "outside" else "read_only" if kind in NO_WRITE else "turn_kind"
     return Refused(reason, f"Not changed: {WHY.get(kind, 'this turn may not change the board')}.")
 
 

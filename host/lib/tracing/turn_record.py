@@ -106,6 +106,18 @@ def current(pid=None):
         return "unknown"
 
 
+def in_bridge_turn(pid=None, bridge_pid=None, proc=None):
+    """True when process `pid` (default: this one) runs under one of the chat bridge's turns (a provider_chat child of
+    its main process, ra_common.turn.bridge_turns), from /proc alone. A dev or review job, a Remote Control session or
+    a process that left the turn: False. Anything that can't be read: False (callers refuse on it)."""
+    try:
+        main = turn.bridge_main_pid() if bridge_pid is None else bridge_pid
+        turns = set(turn.bridge_turns(main, proc))
+        return bool(turns) and bool(turns & set(turn.ancestry(os.getpid() if pid is None else pid, proc)))
+    except Exception:  # noqa: BLE001  (fail closed)
+        return False
+
+
 def sandboxed():
     """Look for a sandbox after root's records or signature are unavailable."""
     if turn.in_user_namespace():

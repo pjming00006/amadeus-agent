@@ -17,8 +17,9 @@ Each item expires after its last update: board_owner_ttl_days (owner items, defa
 board_agent_ttl_days (the rest, default 3), from the owner's settings (lib/board/store.py).
 
 Who may write comes from root's record of this turn (lib/tracing/turn_record.py), never from the environment: a
-scheduled run may only close; a check-in, a failed-job investigation or a turn started by someone else's email may
-not write; owner chats and the owner's own email may do everything. A refusal changes nothing and says why.
+scheduled run may only close; a check-in, a failed-job investigation, a turn started by someone else's email and any
+process outside a chat bridge turn (a dev or review job, a Remote Control session) may not write; owner chat turns
+and the owner's own email may do everything. A refusal changes nothing and says why.
 
 Each run writes one action event (loops.list / loops.add / loops.update / loops.close, as the agent) with the
 author, outcome, reason and counts only, never the text, id or space (docs/architecture/tracing.md).
@@ -95,8 +96,11 @@ def main(argv=None, board=None, cfg=None, kind=None, now=None):
             return done("ok", ok=True, items=[store.public(i, cfg) for i in items], total=len(items))
         if verb == "update" and args.by and args.text is None:
             raise BadArgs("--by goes with --text")
-        kind = turn_record.current() if kind is None else kind
-        meta["turn_kind"] = kind or "owner"  # a fixed code: owner, a recorded kind or unknown
+        if kind is None:
+            kind = turn_record.current()
+            if kind is None and not turn_record.in_bridge_turn():
+                kind = "outside"  # no record and not a chat bridge turn: a dev or review job, another session
+        meta["turn_kind"] = kind or "owner"  # a fixed code: owner, a recorded kind, outside or unknown
         if kind == "unknown" and turn_record.sandboxed():
             raise store.Refused("sandboxed", turn_record.SANDBOXED.format(cmd="loops"))
         refusal = store.policy(verb, kind)

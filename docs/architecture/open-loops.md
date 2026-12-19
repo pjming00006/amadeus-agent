@@ -4,8 +4,8 @@ Part of the [architecture reference](../ARCHITECTURE.md).
 
 A conversation used to know only itself: "wait until X is done before deploying", said in one chat, stayed
 there. The open-loops board is one short list, shared by every owner conversation, of what is in progress,
-waiting, not to be touched or unfinished. Every owner chat turn sees its top items, so each conversation carries on
-like the same person.
+waiting, not to be touched or unfinished. Every owner chat turn sees its top items (v1: chat turns only), so each
+conversation carries on like the same person.
 
 ## Parts
 
@@ -61,10 +61,11 @@ otherwise). Each line is at most 200 characters of text plus a short head, so th
 about 2,600 characters (`context.block_limit()`). An empty board adds nothing and reads no settings; the settings
 are read once per turn (`host_config.turn_value`).
 
-The block goes first in the prompt, in front of the "[Elsewhere since …]" line, in owner chat turns only
-(`lib/chat/turn_core.py` `chat_turn`): not scheduled tasks, mail, job-failure, check-in or decision turns, Remote
-Control sessions or dev jobs, which can still read it with `loops list`. It never fails a turn: a problem is logged and traced (`board.context`,
-outcome `error`), and the turn goes on without the block.
+In v1 the block goes only into owner chat turns (`lib/chat/turn_core.py` `chat_turn`), first in the prompt, in
+front of the "[Elsewhere since …]" line. The owner's own email turns, scheduled tasks, job-failure, check-in and
+decision turns, Remote Control sessions and dev jobs don't see it; they can still read it with `loops list`. It never
+fails a turn: a problem is logged and traced (`board.context`, outcome `error`), and the turn goes on without the
+block.
 
 ## Which conversations share it
 
@@ -80,7 +81,10 @@ The chat platform's adapter answers through `board_share.ADAPTERS`:
 The kind of turn comes from root's turn record (`lib/tracing/turn_record.current()`,
 [read-only turns](dev-jobs.md#read-only-turns)), never from `RA_TASK_KIND` or another variable the agent can set:
 
-- no record (an owner chat turn, a Remote Control session, a dev job) and `mail` (the owner's own email): all verbs;
+- an owner chat turn (no record, and the process runs under one of the chat bridge's turns:
+  `turn_record.in_bridge_turn()`, from `/proc`) and `mail` (the owner's own email): all verbs;
+- no record outside a chat bridge turn (`outside`: a dev or review job, which reads third-party repo and PR content,
+  a Remote Control session, any other process): no writes (refused `not_owner_turn`);
 - scheduled runs (`task`, `followup`): `close` only;
 - `jobfail`, `checkin` (read-only kinds) and `peer_mail` (a turn started by someone else's email): no writes;
 - records that can't be read: no writes (fail closed); inside Codex's sandbox the command says to rerun it as one

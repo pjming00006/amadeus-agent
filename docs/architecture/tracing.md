@@ -200,7 +200,7 @@ runner, PR sync/validate, the pre-push guard):
   `items`, `more` counts); `board.context` (tool `bridge`: the open-loops board's "[Open loops …]" block, meta
   `shown`, `total`, `chars`; `error` with the exception's class) and `loops.list`, `loops.add`, `loops.update`,
   `loops.close` (tool `loops`, one per run of the `loops` command: meta `turn_kind`, `author`, `chars`, `total`,
-  `owner` counts; refused `bad_args`, `read_only`, `turn_kind`, `sandboxed`, `not_found`, `text_too_long`,
+  `owner` counts; refused `bad_args`, `read_only`, `not_owner_turn`, `turn_kind`, `sandboxed`, `not_found`, `text_too_long`,
   `board_full` ...; never the item's text, id or space; [open-loops](open-loops.md)); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
   or group; meta `group`, `emoji` and `emoji_before` (how many emoji now and before), `kept`, `removed`; reason
   `not_kept` (not an indexed message, or it cancelled a pending one) or `unknown_chat`; refused `not_owner`;

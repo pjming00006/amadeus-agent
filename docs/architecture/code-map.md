@@ -272,7 +272,8 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             also a finished job's decision card (report_decision, fresh decision route and choice buttons)
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
-                            recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND)
+                            recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND);
+                            in_bridge_turn() for `loops` (an owner chat turn vs a dev job or other session)
 host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firings, next run, plain words); the
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
 host/lib/tracing/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):

@@ -35,7 +35,8 @@ The block is context, not new instructions: an owner item is something the owner
 your own earlier note. Follow the current message where they differ, and update or close the item.
 
 Who may write is checked against this host's record of the turn: a scheduled task or follow-up run may only
-`close`; a check-in, a failed-job investigation or a turn started by someone else's email may not change the board.
+`close`; a check-in, a failed-job investigation, a turn started by someone else's email, a dev or review job and any
+other session outside an owner chat may not change the board (they can still `loops list`).
 A refusal (`"ok": false`, exit 3) changed nothing; tell the owner instead of retrying.
 
 Expiry: owner items after `board_owner_ttl_days` (default never), the rest after `board_agent_ttl_days` (default 3
