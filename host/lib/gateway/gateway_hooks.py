@@ -45,10 +45,12 @@ ROUTING_OVERRIDES = frozenset({
 })
 BUDGET_MESSAGES = {
     gateway_budget.CAP_REASON: "daily model budget reached",
-    "budget_busy": "another request is still being metered for this model",
+    gateway_budget.BUSY_REASON: (f"every request slot for this model stayed busy for {gateway_budget.QUEUE_SECONDS} s; "
+                                 "try again shortly"),
     "budget_unavailable": "model budget unavailable",
 }
 OUTCOMES = ("ok", "error", "refused")
+LIMITS_INFLIGHT = "max_inflight"  # gateway_limits.py's key next to the per-alias budgets (no alias has this name)
 MARK = "ra-gateway"  # in our refusals' error body: LiteLLM's failure log of them is skipped (ours())
 # Failure reasons: fixed codes from the status code / exception class, never the message.
 STATUS_REASONS = {400: "bad_request", 401: "backend_auth", 402: "payment_required", 403: "backend_auth",
@@ -62,16 +64,21 @@ CLASS_REASONS = (("timeout", "timeout"), ("connect", "unreachable"), ("ratelimit
 
 # --- pure helpers --------------------------------------------------------------------------------
 
-def runtime_limit(alias):
-    """The service behind the socket can read settings without exposing AWS access to LiteLLM."""
+def runtime_limits(alias):
+    """(daily budget, max in-flight calls) for alias from the owner's settings. The service behind the socket
+    (gateway_limits.py) can read them without exposing AWS access to LiteLLM. max in-flight is None when the
+    service doesn't send it (an older gateway_limits.py): the caller keeps the installed value."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reader:
         reader.settimeout(8)
         reader.connect("/run/ra-gateway-limits.sock")
         with reader.makefile("rb") as response:
-            value = json.loads(response.readline(4096))[alias]
+            values = json.loads(response.readline(4096))
+    value, inflight = values[alias], values.get(LIMITS_INFLIGHT)
     if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
         raise ValueError("Invalid model budget.")
-    return value
+    if inflight is not None and not gateway_budget.valid_inflight(inflight):
+        raise ValueError("Invalid in-flight limit.")
+    return value, inflight
 
 
 def load_aliases(path=None):
@@ -217,8 +224,9 @@ def metered_cost(slo, ok, info, tokens_in, tokens_out, cache_hit, start):
     return None
 
 
-def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None, attempt_id=None):
-    """The "model_call" event for LiteLLM's standard logging payload (slo). Metadata only."""
+def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None, attempt_id=None, queue_ms=None):
+    """The "model_call" event for LiteLLM's standard logging payload (slo). Metadata only. queue_ms: how long
+    the request waited for a free slot of its alias (only on requests that waited)."""
     slo = slo if isinstance(slo, dict) else {}
     alias = admitted_alias or slo.get("model_group")
     alias = alias if isinstance(alias, str) else None
@@ -234,7 +242,7 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None,
     if upstream_status == 402:
         reason = "payment_required"
     return {
-        **attempt_fields(trace_id, attempt_id),
+        **attempt_fields(trace_id, attempt_id), **queue_fields(queue_ms),
         "v": tracing.V, "ts": tracing.stamp(), "trace_id": tracing.valid_trace_id(trace_id), "type": "model_call",
         "writer": "gateway", "alias": alias if info is not None else None,
         "backend": (info or {}).get("backend") or (slo.get("custom_llm_provider") if isinstance(
@@ -250,15 +258,19 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None,
     }
 
 
+def queue_fields(queue_ms):
+    return {"queue_ms": queue_ms} if _int(queue_ms) is not None else {}
+
+
 def attempt_fields(trace_id, attempt_id):
     attempt = tracing.valid_trace_id(attempt_id)
     return {"attempt_id": attempt} if attempt and tracing.valid_trace_id(trace_id) else {}
 
 
-def refusal_event(reason, alias=None, aliases=None, status=None, trace_id=None, attempt_id=None):
+def refusal_event(reason, alias=None, aliases=None, status=None, trace_id=None, attempt_id=None, queue_ms=None):
     aliases = aliases or {}
     known = alias if isinstance(alias, str) and alias in aliases else None
-    return {**attempt_fields(trace_id, attempt_id),
+    return {**attempt_fields(trace_id, attempt_id), **queue_fields(queue_ms),
             "v": tracing.V, "ts": tracing.stamp(), "trace_id": tracing.valid_trace_id(trace_id), "type": "model_call",
             "writer": "gateway", "alias": known, "backend": (aliases.get(known) or {}).get("backend"),
             "call_type": None, "stream": False, "outcome": "refused", "reason": reason, "status": status,
@@ -278,9 +290,9 @@ def _http_error(status, message):
     return HTTPException(status_code=status, detail={"error": message, "by": MARK})
 
 
-def refuse(refusal, alias, aliases, trace_id, attempt_id=None):
+def refuse(refusal, alias, aliases, trace_id, attempt_id=None, queue_ms=None):
     status, code, message = refusal
-    write(refusal_event(code, alias, aliases, status, trace_id, attempt_id))
+    write(refusal_event(code, alias, aliases, status, trace_id, attempt_id, queue_ms))
     raise _http_error(status, message)
 
 
@@ -333,6 +345,7 @@ class GatewayLogger(_base()):
                 metadata.pop("ra_budget_alias", None)
                 metadata.pop("ra_trace_id", None)
                 metadata.pop("ra_attempt_id", None)
+                metadata.pop("ra_queue_ms", None)
         if not isinstance(data.get(bucket), dict):
             data[bucket] = {}
         meta = data[bucket]
@@ -343,11 +356,17 @@ class GatewayLogger(_base()):
             if data.get("background"):
                 refuse((400, "background", "background requests are unavailable for hosted models"),
                        model, self.aliases, tid, attempt)
+            queue_ms, now = None, tracing.now()
             try:
-                now = tracing.now()
+                # The owner's setting through the limits socket; the default until that answers with it.
+                inflight = self.aliases[model].get("max_inflight", gateway_budget.DEFAULT_MAX_INFLIGHT)
                 if self.aliases[model].get("runtime_limits"):
-                    limit = await asyncio.to_thread(runtime_limit, model)
-                request_id, reason = gateway_budget.admit(model, limit, now)
+                    limit, live = await asyncio.to_thread(runtime_limits, model)
+                    inflight = inflight if live is None else live
+                if not gateway_budget.valid_inflight(inflight):
+                    raise ValueError("Invalid in-flight limit.")
+                request_id, reason, queue_ms = await gateway_budget.admit_queued(model, limit, tracing.now, inflight)
+                now = tracing.now()
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 print(f"gateway budget: {type(e).__name__}", file=sys.stderr)
                 reason = "budget_unavailable"
@@ -364,8 +383,10 @@ class GatewayLogger(_base()):
                     message = gateway_budget.cap_message(limit)
                     if limit:
                         message += f" Resets {midnight:%a %b %d %H:%M %Z}."
-                refuse((status, reason, message), model, self.aliases, tid, attempt)
+                refuse((status, reason, message), model, self.aliases, tid, attempt, queue_ms)
             meta.update(ra_budget_id=request_id, ra_budget_alias=model)
+            if queue_ms is not None:
+                meta["ra_queue_ms"] = queue_ms
         return data
 
     def _record(self, kwargs, ok):
@@ -377,7 +398,8 @@ class GatewayLogger(_base()):
         request_id, alias = meta.get("ra_budget_id"), meta.get("ra_budget_alias")
         admitted = isinstance(request_id, str) and isinstance(alias, str) and alias in self.aliases
         event = call_event(kwargs.get("standard_logging_object"), ok, self.aliases, meta.get("ra_trace_id"),
-                           alias if admitted else None, kwargs.get("exception"), meta.get("ra_attempt_id"))
+                           alias if admitted else None, kwargs.get("exception"), meta.get("ra_attempt_id"),
+                           meta.get("ra_queue_ms") if admitted else None)
         if admitted:
             try:
                 gateway_budget.settle(alias, request_id, event["cost_usd"])

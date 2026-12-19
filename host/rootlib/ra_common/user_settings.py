@@ -71,6 +71,9 @@ HOSTED_ALIASES = ("luna", "deepseek-flash", "deepseek-pro")
 for alias in HOSTED_ALIASES:
     key = f"model_gateway_daily_usd_{alias}"
     REGISTRY[key] = quota(alias, 2.0, 0, 1000, "USD per calendar day in the installed time zone, per alias", source=key)
+# host/lib/gateway/gateway_budget.py keeps the same default and range (DEFAULT_MAX_INFLIGHT, MAX_INFLIGHT_RANGE).
+REGISTRY["model_gateway_max_inflight"] = quota("Hosted model calls", 4, 1, 16,
+                                               "in flight at once per alias; more wait up to 2 min")
 
 REGISTRY.update({
     "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)", source="gpu_runtime_hours"),
