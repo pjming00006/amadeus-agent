@@ -9,7 +9,8 @@ can't read either), each in its own signing domain:
   task  agent-tasks create / followup / checkin / move -> the Lambda (wake-bot src/tasks.py verify_signed()) acts only on
         a valid signature. Refused in a read-only turn (jobfail); followup and move are refused in a follow-up's
         run (no chains). The signed request carries origin_kind (the recorded kind, or null), exp and a nonce,
-        so the Lambda takes the origin from root, not from the client.
+        so the Lambda takes the origin from root, not from the client; a scheduled turn's also origin_task (the
+        firing task's id from root's record), whose grants the Lambda checks (src/grants.py).
   job   agent-dev start (and the bridge's Retry / Sync taps) -> a "signed" stamp in the job file; the dev-job
         runner has root check it (`sudo ra-turn check job`, only from remote-agent-jobs.service) before it runs
         the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn. Root also
@@ -52,7 +53,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
 NONCE = re.compile(r"[0-9a-f]{32}").fullmatch
 JOB_ID = re.compile(r"[a-z0-9]{6}").fullmatch
 # Fields root sets: whatever the client sent for them is dropped first.
-TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig", "trace_id")
+TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
 # What a Retry takes over from the failed job (lib/devjobs/job_failures.py retry()): these must still be what root
 # signed, and the new job is built from root's copy of them.
@@ -117,15 +118,18 @@ def parse(data):
 
 # ---- task requests (agent-tasks -> Lambda) -----------------------------------------------------------------
 
-def sign_task(key, req, kind, now, nonce=None):
+def sign_task(key, req, kind, now, nonce=None, task=None):
     """The request as the Lambda wants it: root's fields (TASK_STAMP) replaced, signed. Refused for an action
-    that isn't signed here or that this turn may not ask for."""
+    that isn't signed here or that this turn may not ask for. task: the firing task's id from root's record of a
+    scheduled turn (turn.task_of()), signed as origin_task: the Lambda checks that task's grants (src/grants.py)."""
     action = req.get("action")
     if action not in SIGNED_ACTIONS:
         raise Refused(f"only {', '.join(SIGNED_ACTIONS)} requests are signed")
     refuse_for(kind, action, f"agent-tasks {action}")
     out = {k: v for k, v in req.items() if k not in TASK_STAMP}
     out.update(v=1, origin_kind=kind, exp=int(now) + TASK_TTL, nonce=nonce or secrets.token_hex(16))
+    if kind in turn.TASK_KINDS and isinstance(task, str) and turn.TASK_ID.fullmatch(task):
+        out["origin_task"] = task
     trace_id = current_trace_id()
     if trace_id:
         out["trace_id"] = trace_id

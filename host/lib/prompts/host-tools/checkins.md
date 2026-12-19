@@ -19,4 +19,6 @@ report back. Check agent memory for topics the owner asked you to leave alone.
   makes sense. At most two check-ins are scheduled per local day, with up to 20 waiting.
 - Set it silently. Keep replying to the owner's message as usual without announcing the check-in.
   It appears in `agent-tasks list` as `checkin` and can be removed with `agent-tasks cancel ID`.
-- Never set one during a check-in or follow-up run.
+- Never set one during a check-in or follow-up run. In a scheduled task's run, set one only when that task
+  holds the `checkin.create` grant (`agent-tasks list` shows its `grants`) and its prompt asks for check-ins;
+  without the grant the request is refused. The plans still have to be the owner's own, from their chats.

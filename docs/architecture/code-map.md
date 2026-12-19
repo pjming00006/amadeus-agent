@@ -105,6 +105,7 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
+wake-bot/src/grants.py          Task grants: what a task's own runs may do (checkin.create), set only at creation
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
@@ -449,7 +450,7 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             ARCHITECTURE "Root tools' shared code"
 host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app)
 host/apps/siteStats.json    optional read-only reporter from agent_settings.site_stats_repo (docs/setup/site-stats.md)
-host/apps/siteControl.json  optional website chat controls with signed writes to one Worker (docs/setup/site-control.md)
+host/apps/siteControl.json  private website conversations, usage and signed chat controls on one Worker (docs/setup/site-control.md)
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)

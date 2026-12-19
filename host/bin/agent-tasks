@@ -13,6 +13,7 @@ and gives the owner a Cancel button. A `checkin` is active at once and appears i
                      --prompt 'Summarize new commits in the project' [--until 2026-12-31] [--profile NAME_OR_ID]
   agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
   agent-tasks followup --at '2026-12-02 09:00' --reason '...' --prompt '...'
+  agent-tasks create --schedule 'cron(0 22 * * ? *)' --summary 'Nightly 22:00' --prompt '...' --grant checkin.create
   agent-tasks checkin --in 20m --topic 'Dentist' --prompt 'Ask how the dentist visit went.'
   agent-tasks list
   agent-tasks edit t1a2b --effort low --timeout-seconds 120
@@ -37,7 +38,13 @@ checkin, move and edit go through `sudo ra-turn sign task`, which signs only wha
 kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
 
 checkin: one question about a dated plan. It delivers to the current chat or the destination chosen
-with --chat, using the same chat names and IDs as create. Check-in turns read and ask a question.
+with --chat, using the same chat names and IDs as create. Check-in turns read and ask a question. A scheduled task's
+run may set one only when its task holds the checkin.create grant; follow-up and check-in runs never may.
+
+create --grant NAME: a grant lets the task's own runs do more (v1 knows only checkin.create). Only when the owner
+asks for it in chat; it shows on the Confirm card and is set only at creation (a recurring task, not a to-do). The
+wake bot decides, from root's signed record of which task fired the run (origin_task), never from RA_TASK_KIND or
+RA_TASK_ID; what a task, follow-up or check-in run creates gets no grants and records created_by (`list` shows both).
 
 create --chat CHAT: the task delivers to another chat the bot knows, and its Confirm/Cancel card goes THERE
 (not here): a group title as `agent-tasks chats` prints it (exact, case-insensitive), `private`, or a chat id
@@ -224,7 +231,8 @@ def resolve_target(value, cfg, user_id, platform=DEFAULT_PLATFORM):
 
 def trace(action, out, refused=None, to_chat=None, kind=None):
     """One action event per run: outcome ok | refused | error, metadata only (to_chat: a --chat
-    target chat id; kind: "todo" for create --todo)."""
+    target chat id; kind: "todo" for create --todo; a grant the wake bot used or refused, or the grants a new task
+    asked for: their fixed names only)."""
     ok = isinstance(out, dict) and out.get("ok")
     if ok:
         outcome = "ok"
@@ -242,6 +250,11 @@ def trace(action, out, refused=None, to_chat=None, kind=None):
         meta["to_chat"] = str(to_chat)
     if kind == "todo":
         meta["kind"] = kind
+    grant = out.get("grant") if isinstance(out, dict) and isinstance(out.get("grant"), dict) else {}
+    if grant.get("outcome") in ("used", "refused") and isinstance(grant.get("name"), str):
+        meta.update(grant=grant["name"][:64], grant_outcome=grant["outcome"])  # the wake bot's fixed grant name
+    if isinstance(out, dict) and isinstance(out.get("grants"), list):
+        meta["grants"] = len(out["grants"])
     tracing.write_action("agent-tasks", f"tasks.{action}", outcome, refused or (None if ok else "lambda"), **meta)
 
 
@@ -309,6 +322,9 @@ def main():
                    help="a to-do for the owner: a card with Clear when due, no agent run (--at or cron() only)")
     c.add_argument("--summary", required=True, help="the schedule in plain words, e.g. 'Weekdays 09:00 until Dec 31'")
     c.add_argument("--until", help="last day it may run, YYYY-MM-DD (recurring tasks)")
+    c.add_argument("--grant", action="append", metavar="NAME",
+                   help="let the task's runs do more (only when the owner asks in chat; shown on the Confirm card): "
+                        "checkin.create")
     c.add_argument("--chat", metavar="CHAT",
                    help="deliver to another chat (Confirm card goes there): a group title from `agent-tasks "
                         "chats`, 'private', or a chat id from that list (default: this chat)")
@@ -427,6 +443,8 @@ def main():
             req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
     if a.action == "create":
         req.update(schedule=a.schedule, summary=a.summary, until=a.until)
+        if a.grant:
+            req["grants"] = a.grant  # the wake bot checks the names and who may hand them out (src/grants.py)
         if a.todo:
             req["kind"] = "todo"  # classified here, at creation; nothing changes it later
     elif a.action == "checkin":

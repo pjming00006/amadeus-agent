@@ -89,7 +89,8 @@ class Telegram:
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
-        blocks (lib/chat/telegram_format.py); a part Telegram refuses goes again as its plain Markdown.
+        blocks (lib/chat/telegram_format.py). Use the safe plain version if Telegram refuses the HTML
+        or if a URL only fits without HTML escaping.
         silent=True: disable_notification (no sound/alert). title (default: not markdown): the first
         line is the system message's title, sent bold (telegram_format "System messages").
         errors: a list that gets each refused or failed call's answer (dict, or None when unreachable); a chat
@@ -108,7 +109,7 @@ class Telegram:
         if markdown:
             parts = telegram_format.message_chunks(text, TG_LIMIT)
             if lead is not None:
-                if telegram_format.size(lead.html + "\n\n" + parts[0].html) <= TG_LIMIT:
+                if parts[0].html is not None and telegram_format.size(lead.html + "\n\n" + parts[0].html) <= TG_LIMIT:
                     parts[0] = telegram_format.combine_parts([lead, parts[0]])
                 else:
                     parts.insert(0, lead)
@@ -165,7 +166,7 @@ class Telegram:
                     spans.append(part.transcript_html)
                     continue
                 log(f"telegram refused the HTML ({answer.get('description')}); sending that part as plain text")
-            pieces = [plain[i:i + TG_LIMIT] for i in range(0, len(plain), TG_LIMIT)] or ["(empty reply)"]
+            pieces = list(telegram_format.plain_parts(plain or "(empty reply)", TG_LIMIT))
             expected += len(pieces)
             spans.append(part.transcript_plain)
             for k, piece in enumerate(pieces):

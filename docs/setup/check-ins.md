@@ -15,3 +15,7 @@ The agent chooses a topic group when one fits, or your private chat. A manual
 delivers to the current chat by default. Add `--chat` to choose another chat from
 `agent-tasks chats`. The check-in uses the `checkin` route, which starts at the top of the global
 chain by default and falls back down it.
+
+Scheduled task runs can't set check-ins unless you asked for it when the task was made: ask the agent
+for a recurring task "that may set check-ins". Its Confirm card shows `Grants: checkin.create`, and the
+grant counts only after you tap Confirm.
