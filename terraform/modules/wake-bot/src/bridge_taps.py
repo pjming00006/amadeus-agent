@@ -327,7 +327,8 @@ def handle_revoke_callback(tap, sid):
         record("failed", type(e).__name__)
         return cards.ack(tap, "❌ Revoke not queued. Try again in a minute.")
     record("started")
-    return cards.ack(tap, "⏳ Revoke queued. The host will handle it when awake.")
+    return cards.ack(tap, "⏳ Revoke queued for up to 24 hours without waking the host. "
+                     "Only a closed card confirms cancellation. If it stays open, tap Revoke again.")
 
 
 def handle_capabilities_callback(tap):

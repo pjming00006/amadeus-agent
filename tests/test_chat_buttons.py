@@ -7,6 +7,7 @@ their real button labels; the same data under another label or message doesn't (
 import io
 import json
 import os
+import re
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -230,18 +231,14 @@ class SubscriptionButtonsTest(SubscriptionBase):
         self.deliver()
         self.assertEqual(self.tg.sent, [])
 
-    def test_revoke_stays_queued_and_pauses_delivery_until_root_confirms(self):
+    def queue_revoke(self, sid):
         import handler
         import telegram_bot
 
-        sid = self.subscribe(note="Private owner text", grant=["pr.review"])["id"]
-        pr_sub_turns.tick(self.bridge, self.now)
         (sent,) = self.tg.sent
         card = self.record(sid)["card"]
         message = dict(msg(sent["text"], [sent["buttons"]]), message_id=card["message_id"])
         tap = {"message": message, "id": "tap", "data": sent["buttons"][0][1], "from": {"id": 42}}
-        self.push(HEAD_B)
-        self.assertTrue(self.record(sid)["events"])
         support.LAMBDA_ACTIVITY.clear()
         self.bridge.sqs = queue = mock.Mock()
         with (mock.patch.object(handler, "sqs", queue), mock.patch.object(handler, "CHAT_QUEUE_URL", "q"),
@@ -250,7 +247,7 @@ class SubscriptionButtonsTest(SubscriptionBase):
             ec2.describe_instances.return_value = {"Reservations": [{"Instances": [{"State": {"Name": "stopped"}}]}]}
             result = telegram_bot.handle_callback_query(tap, {})
             self.assertEqual(result["body"], "ok", "toast only, no edit to strip the button")
-            self.assertIn("when awake", api.call_args.kwargs["text"])
+            toast = api.call_args.kwargs["text"]
             self.assertFalse(ec2.mock_calls)
         queue.send_message.assert_called_once()
         raw = queue.send_message.call_args.kwargs["MessageBody"]
@@ -260,6 +257,37 @@ class SubscriptionButtonsTest(SubscriptionBase):
         self.assertEqual((body["chat_id"], body["message_id"], body["token"]), (42, card["message_id"], sid))
         self.assertEqual((event["action"], event["outcome"], event["request_id"], event["details"]["trace_id"]),
                          ("revoke_pr_sub", "started", sid, trace))
+        return toast, raw, event
+
+    def test_expired_revoke_leaves_card_and_grant_active_for_another_tap(self):
+        sid = self.subscribe(grant=["pr.review"])["id"]
+        pr_sub_turns.tick(self.bridge, self.now)
+        toast, _, _ = self.queue_revoke(sid)
+        chat = (support.WAKE_BOT_SRC.parent / "chat.tf").read_text()
+        retention = int(re.search(r"message_retention_seconds\s*=\s*(\d+)", chat)[1])
+        for text in (toast, self.record(sid)["card"]["text"]):
+            self.assertIn(f"up to {retention / 3600:g} hours without waking the host", text)
+            self.assertIn("Only a closed card confirms cancellation", text)
+            self.assertIn("tap Revoke again", text)
+        # SQS dropped the request before the host started. No tap reached the bridge.
+        self.bridge.sqs.receive_message.return_value = {}
+        self.bridge.poll(0)
+        pr_sub_turns.tick(self.bridge, self.now + retention + 1)
+        self.assertTrue(self.record(sid)["card"]["open"])
+        self.assertEqual(self.record(sid)["status"], "active")
+        self.assertNotIn("ended", support.SIGNED_SUBS[sid])
+        self.assertEqual(support.SIGNED_SUBS[sid]["grants"], ["pr.review"])
+        self.assertEqual(self.queue_revoke(sid)[0], toast)
+
+    def test_revoke_stays_queued_and_pauses_delivery_until_root_confirms(self):
+        sid = self.subscribe(note="Private owner text", grant=["pr.review"])["id"]
+        pr_sub_turns.tick(self.bridge, self.now)
+        self.push(HEAD_B)
+        self.assertTrue(self.record(sid)["events"])
+        _, raw, event = self.queue_revoke(sid)
+        queue = self.bridge.sqs
+        body = json.loads(raw)
+        trace = body["trace_id"]
         delivery = {"MessageId": "m1", "ReceiptHandle": "r1", "Body": raw}
         queue.receive_message.return_value = {"Messages": [delivery]}
         with mock.patch.object(turn_record, "end_sub", return_value=(None, "unavailable", False)):

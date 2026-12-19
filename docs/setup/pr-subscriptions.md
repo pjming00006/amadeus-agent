@@ -25,4 +25,8 @@ closed, and the results of dev jobs on them. CI results, PR comments and reviews
 
 In chat, ask for it in your own words, for example "follow PR 12 in web-app and tell me when it's ready for review".
 The agent runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. Ask "what PRs am I following?"
-for `pr-sub list`. Revoke waits for the host to run and does not wake it.
+for `pr-sub list`.
+
+**Revoke** queues a request for up to 24 hours without waking the host. The subscription and any review
+grant remain active until the host cancels them. Only a closed card confirms cancellation. If the card
+is still open after 24 hours, tap **Revoke** again.
