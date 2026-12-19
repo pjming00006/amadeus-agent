@@ -121,11 +121,21 @@ Hosted aliases default to $2 USD each per day, based on the alias's token rates.
 `model_gateway_daily_usd_luna = "0.75"` or `"0"` to pause that alias. The ledger resets at midnight Pacific
 time. The self-hosted alias uses the GPU runtime cap.
 
-The gateway meters one in-flight request per hosted alias and charges it to its start day. It estimates
-successful calls from token usage and preserves costs reported for failed calls. A failed call with no
-token usage or cost settles at zero. A success or a failure with token usage still closes the day's
-budget if its cost cannot be determined. An unresolved request can also close the budget. The last
-admitted request can take the estimate over the cap.
+The gateway admits up to `model_gateway_max_inflight` requests per hosted alias at once (an owner setting,
+`/settings`: default 4, 1 to 16, the same number for each alias). It admits a request while the day's estimated
+spend is under the cap and no call has an unknown cost, and records a reservation before anything goes upstream.
+A request that finds every slot taken waits up to 120 s for one, oldest first. It checks the ledger every half
+second, holding the file lock only for each check, so the gateway keeps serving other calls meanwhile. After
+120 s it gets a 429 `budget_busy`. A request cancelled while it waits gives its place up.
+
+Each call is charged to its start day. A call still running after midnight keeps its slot, and its cost
+stays with the day it started. The gateway estimates successful calls from token usage and preserves costs
+reported for failed calls. A failed call with no token usage or cost settles at zero. A success or a failure
+with token usage still closes the day's budget if its cost cannot be determined. A reservation older than
+20 minutes closes the budget if it is from today (its cost is unknown) and is dropped if it is from an earlier
+day. Calls already in flight when the cap is reached still finish, so the estimate can go over the cap by up
+to `model_gateway_max_inflight` calls (owner decision 2026-12-19: a followup). A ledger written before several
+calls per alias (a single `pending` request) is read as one reservation.
 The private `/var/lib/ra-gateway` ledger survives gateway restarts. Requests refused at the cap return
 429 and emit a `daily_budget` trace. Client logging options cannot suppress budget settlement or
 metadata-only model call traces. The bridge sends one notice per refusal date to the owner's private
@@ -171,6 +181,8 @@ group. The deploy repairs existing daily files and the trace pruner keeps 90 day
 ```
 
 - `start_epoch_s` is LiteLLM's request start in Unix seconds. Older events and gateway refusals omit it.
+- `queue_ms`: how long the request waited for a free slot of its alias, on requests that waited (admitted, or
+  refused with `budget_busy` or another budget reason after waiting). Requests that didn't wait omit it.
 - `usage.cache_hit_tokens`: input tokens the backend served from its cache, from LiteLLM's usage dict
   (`metadata.usage_object`, `prompt_tokens_details.cached_tokens`; for DeepSeek its `prompt_cache_hit_tokens`).
   `null` when the backend didn't say. Events written before this field have no key. `cost_usd` and the daily

@@ -428,7 +428,7 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(self.calls, [("claude", None, "main"), ("claude", None, "alt"),
                                       ("claude", "claude-main-s", "main"), ("claude", "claude-alt-s", "alt")])
         self.assertEqual(self.tg.texts()[-1], "[claude-alt] hi from alt")
-        self.assertEqual(self.tg.texts()[-2], "hi from main")
+        self.assertEqual(self.tg.texts()[-2], "[claude-main] hi from main")
 
     def test_new_switches_account_and_keeps_it(self):
         self.say("main secret")

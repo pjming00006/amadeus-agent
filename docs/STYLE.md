@@ -188,7 +188,7 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
   link is fine.
 - **Agent/account labels:** `claude (main)`, `codex (alt)` (`accounts.label()`). Interactive replies show
   the answering profile and the setting sent to the CLI, such as `[main · high]` or `[alt · default]`
-  (`reply_prefix.py`). The default profile shows the label only for an override or a fallback.
+  (`reply_prefix.py`). Every interactive reply shows the label, including the default profile's.
 - **Quoted titles:** conversation titles in straight double quotes: `Conversation: "Hotel in Kyoto"`.
 
 ## 6. Agent replies (chat and scheduled runs)

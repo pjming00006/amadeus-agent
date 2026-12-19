@@ -30,7 +30,8 @@ conditional leases in the settings prefix. Host approval proposals hold their ex
 file lock while fencing admission with the settings ETag. A settings reduction reads the pending
 count through a fixed SSM document on that host. The report contains a count and a request nonce.
 
-The isolated model gateway reads its current billed-alias limit through a read-only Unix socket.
+The isolated model gateway reads its current billed-alias limits and `model_gateway_max_inflight` through a
+read-only Unix socket.
 The socket service runs as the agent user and reads the shared settings with the host role. The GPU
 boot gets its cap from a parameter under its existing GPU-only SSM path. In-flight model requests
 settle against their original ledger reservation. Active dev jobs and GPU boots retain their

@@ -487,7 +487,6 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         unavailable, catalog_failed = "The profile catalog is unreadable.", True
     dest = chat_selection.target(profile_id, registry)
     label = chat_selection.name(profile_id, registry)
-    is_default = profile_id == chat_selection.legacy_id(default)
     model = dest.alias if dest else None
     selected = job_routes.make_selection("chat", dest, "selected", "selected", ordered=True,
                                          ref=destinations.Ref(profile_id))
@@ -624,7 +623,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             if route is None:
                 limit_notice(channel, msg, label, limit, note=fallback_note, last=history_note)
         else:
-            prefix = reply_prefix.for_attempt(label, trace, is_default=is_default)
+            prefix = reply_prefix.for_attempt(label, trace)
             display, process = answer_of(reply, prefix, history_note)
             buttons = answer_buttons(channel, failed)
             answer = send_turn_reply(channel, msg, display, inbound, buttons=buttons, process=process)
