@@ -1,6 +1,6 @@
 # Read site traffic reports with siteStats
 
-[`siteStats`](../../host/apps/siteStats.json) is an optional [ra-app](ra-app.md) integration.
+[`siteStats`](apps/siteStats.json) is an optional [ra-app](../../../docs/setup/ra-app.md) integration.
 It runs the Python 3 reporter in your site repository on demand. The reporter must work with
 `python3 -I tools/site_stats/report.py`, use only the standard library and honor the HTTPS proxy.
 The only allowed host is `api.cloudflare.com`. The runner sets `TZ` to the owner's time zone.

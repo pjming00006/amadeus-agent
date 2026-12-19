@@ -104,7 +104,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - Inspect routing and profiles or propose changes for owner approval with `sudo ra-routes`. Read routing.md
 - View user settings or request a change for the owner to approve with `sudo ra-settings`: settings.md
 - The owner's Google Calendar, `sudo ra-calendar` (add, move, delete wait for the owner): calendar.md
-- The owner's apps with secrets, including website chat controls and private conversations (`siteControl`), use `sudo ra-app`. Read ra-app.md
+- The owner's apps with secrets use `sudo ra-app`. Read ra-app.md
 - A new private GitHub repo, `sudo ra-repo`: ra-repo.md
 - PR status, CI checks and logs, issues, `sudo ra-github`: ra-github.md
 - Sending a file to the owner's Telegram, `tg-send`; deleting files they sent: files.md

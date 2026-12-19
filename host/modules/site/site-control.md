@@ -1,15 +1,17 @@
 # Read private website conversations and manage chat with siteControl
 
-[`siteControl`](../../host/apps/siteControl.json) is an optional [ra-app](ra-app.md) integration.
+[`siteControl`](apps/siteControl.json) is an optional [ra-app](../../../docs/setup/ra-app.md) integration.
 The pinned Python 3.12 clients in `tools/chat_control/` use the standard library and one HTTPS relay.
 `control.py` receives only the control token. The optional `report.py` receives only the report token
 and reads `GET /v1/report` on the same Worker. `settings.py` uses that report token for reads and
 a separate settings token for previews and approved edits. The optional `archive.py` reads website
 conversations with its own token. [siteStats](site-stats.md) covers site traffic separately.
 
-## Upgrade an existing install
+## Upgrade from a version without archive support
 
-**Pause before deploying.** The new manifest invalidates the old pin even at the same site commit.
+Moving this module preserves the current pin and tokens. Skip this section if the archive verb is already present.
+
+**Pause before adding the archive verb.** Adding a client changes the manifest and invalidates the old pin.
 All verbs need a fresh pin, including the emergency switch. This applies even if you skip the archive.
 
 1. Resolve any pending requests, especially an enable. Ask the agent to [pause and verify](#read-and-verify)
