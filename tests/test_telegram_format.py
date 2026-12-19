@@ -168,6 +168,17 @@ class CodeAndTableTest(unittest.TestCase):
         for table in ("| a | b |\n|---|---|\n| 1 | 2 |", "a | b\n---|---\n1 | 2"):
             self.assertEqual(tf.to_html(prefix.apply(table)), label + "\n\n" + tf.to_html(table))
 
+    def test_table_header_brackets_stay_in_the_cell_with_or_without_a_prefix(self):
+        prefix = reply_prefix.Prefix("main", "high")
+        for cell in ("[USD] Amount", "[USD]", "[main · high] Amount"):
+            with self.subTest(cell=cell):
+                table = f"{cell} | Date\n---|---\n10 | Monday"
+                html = tf.to_html(table)
+                self.assertTrue(html.startswith(f"<pre>{cell} │ Date"), html)
+                self.assertEqual(tf.chunks(table), [(html, table)])
+                self.assertEqual(tf.chunks(prefix.apply(table)),
+                                 [(f"[main · high]\n\n{html}", f"[main · high]\n\n{table}")])
+
     def test_label_lookalikes_inside_code_and_mid_paragraph_are_untouched(self):
         md = "```toml\n[server]  # main config\n[web] | started\n```"
         self.assertEqual(tf.to_html(md), '<pre><code class="language-toml">[server]  # main config\n'

@@ -316,7 +316,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
 
 
 def labeled(profile, reply):
-    return reply_prefix.Prefix(profile).apply(reply)
+    """Unattended replies keep their inline profile label."""
+    return f"{reply_prefix.Prefix(profile).label()} {reply}"
 
 
 def answer_of(reply, prefix=None, history_note=None):

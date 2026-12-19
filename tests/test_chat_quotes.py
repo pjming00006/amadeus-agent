@@ -63,6 +63,35 @@ class LambdaReplyTest(unittest.TestCase):
         self.assertEqual(q["reply_to"], {"from": "bot", "name": None, "text": "[codex] It's 42.",
                                          "partial": False, "media": None, "message_id": 4})
 
+    def test_combined_reply_strips_only_the_answer_label(self):
+        heading = "Earlier messages\n"
+        progress = "Checking 🔎.\n\n[main] example"
+        block = {"type": "expandable_blockquote", "offset": len(heading),
+                 "length": len(progress.encode("utf-16-le")) // 2}
+        for label in ("[main] ", "[main · high] ", "[main · default]\n\n", ""):
+            with self.subTest(label=label):
+                body = "[todo] Done.\n\n[main] example"
+                self.send(text="why?", reply_to_message={"message_id": 4, "from": BOT, "entities": [block],
+                                                         "text": f"{heading}{progress}\n\n{label}{body}"})
+                out = tr.with_reply("why?", self.queued[-1]["reply_to"], ["main"])
+                self.assertEqual(out, "[Replying to the bot's message:]\n> Earlier messages\n> Checking 🔎.\n>"
+                                      "\n> [main] example\n>\n> [todo] Done.\n>\n> [main] example\n\nwhy?")
+
+    def test_combined_plain_reply(self):
+        for label in ("[main]", "[main · high]"):
+            self.send(text="why?", reply_to_message={"message_id": 4, "from": BOT,
+                                                     "text": f"Earlier messages\nChecking.\n\n{label} Done."})
+            out = tr.with_reply("why?", self.queued[-1]["reply_to"], ["main"])
+            self.assertEqual(out, "[Replying to the bot's message:]\n> Earlier messages\n> Checking.\n>\n> Done.\n\nwhy?")
+
+    def test_process_sent_separately_keeps_brackets(self):
+        heading, progress = "Earlier messages\n", "Checking.\n\n[main] example"
+        block = {"type": "expandable_blockquote", "offset": len(heading), "length": len(progress)}
+        self.send(text="why?", reply_to_message={"message_id": 4, "from": BOT, "entities": [block],
+                                                 "text": heading + progress})
+        out = tr.with_reply("why?", self.queued[-1]["reply_to"], ["main"])
+        self.assertIn("> [main] example", out)
+
     def test_partial_quote_preferred(self):
         self.send(text="this part", quote={"text": "line two", "position": 9, "is_manual": True},
                   reply_to_message={"message_id": 4, "from": BOT, "text": "line one\nline two"})

@@ -34,6 +34,7 @@ class Quote:
     partial: bool  # the sender picked this part of the text
     media: str | None  # a label such as "[photo]"
     message_id: object = None  # only for a message in the same chat
+    leading_block_end: int | None = None  # character offset after a collapsed block above the answer
 
 
 @dataclass(frozen=True)

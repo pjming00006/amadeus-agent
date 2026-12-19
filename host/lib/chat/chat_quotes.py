@@ -76,13 +76,13 @@ def one_line(value, limit=NAME_MAX):
     return value if len(value) <= limit else value[:limit].rstrip() + "…"
 
 
-def strip_label(quoted, agents):
+def strip_label(quoted, agents, leading_block_end=None):
     try:
         _, registry = chat_selection.catalog()
     except chat_selection.Failed:
         registry = {}
     labels = {*(agents or ()), *(d.label for d in registry.values()), *(d.ref.id for d in registry.values())}
-    return reply_prefix.strip_known(quoted, labels)
+    return reply_prefix.strip_known(quoted, labels, leading_block_end)
 
 
 def quote_line(line):
@@ -105,7 +105,7 @@ def with_reply(text, reply, agents=(), quote_max=REPLY_QUOTE_MAX):
     who = reply.get("from")
     quoted = str(reply.get("text") or "").strip()
     if who == "bot":
-        quoted = strip_label(quoted, agents)
+        quoted = strip_label(quoted, agents, reply.get("leading_block_end"))
     if len(quoted) > quote_max:
         quoted = quoted[:quote_max].rstrip() + " … [quote truncated]"
     media = one_line(reply.get("media"))

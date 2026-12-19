@@ -103,6 +103,8 @@ def forward_to_chat(event, **extra):
     if quote:  # message_id lets the bridge continue the conversation it belongs to (host/lib/chat/conversations.py)
         extra["reply_to"] = {"from": quote.author, "name": quote.name, "text": quote.text, "partial": quote.partial,
                              "media": quote.media, "message_id": quote.message_id}
+        if quote.leading_block_end is not None:
+            extra["reply_to"]["leading_block_end"] = quote.leading_block_end
     note = h.queue_for_bridge(body(event, **extra))
     return cards.answer(event.destination, note) if note else h.http(200, "ok")  # running: it replies
 
