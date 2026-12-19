@@ -762,7 +762,7 @@ def parse_options(m, verb, args):
             return extra
         if verb != "configure":
             if verb not in m["verbs"] or args:
-                raise Refused("Only archive and configure accept options. See siteControl status for the verbs.")
+                raise Refused("See siteControl status for the verbs and their inputs.")
             return []
         if not args or ("--reset" in args and args != ["--reset"]):
             raise Refused("Specify one or more settings or use --reset alone.")
@@ -1903,17 +1903,28 @@ def archive_page(out, detail):
     return all(row.startswith("{") and row.endswith("}") for row in lines)
 
 
-def archive_stdin(stdin):
-    """A Bash here-string keeps private selectors out of sudo's command log.
-    A no-argument list must also work with an open, idle input pipe."""
-    if stdin.isatty():
-        return []
-    try:
-        if not select.select([stdin], [], [], 0)[0]:
+def archive_input(args, stdin):
+    """sudo logs argv before dispatch. Only accept selectors inside private input."""
+    if args:
+        # One plain command even in sandboxes that disallow shell redirection.
+        if len(args) != 2 or args[0] != "--file" or not re.fullmatch(r"/tmp/ra-archive\.[A-Za-z0-9]{10}", args[1]):
+            raise Refused("Use private input for archive selectors. See siteControl status.")
+        try:
+            line = read_as_caller(args[1], 127)
+        except (OSError, Refused):
+            raise Refused("Could not read private archive input.") from None
+        if not line:
+            raise Refused("Empty archive input file.")
+    else:
+        # A no-argument list must also work with an open, idle input pipe.
+        if stdin.isatty():
             return []
-    except io.UnsupportedOperation:  # in-memory stream
-        pass
-    line = stdin.read1(128)
+        try:
+            if not select.select([stdin], [], [], 0)[0]:
+                return []
+        except io.UnsupportedOperation:  # in-memory stream
+            pass
+        line = stdin.read1(128)
     if len(line) == 128 or not line.isascii():
         raise Refused("Invalid archive options.")
     return line.removesuffix(b"\n").decode("ascii").split(" ") if line else []
@@ -2762,6 +2773,12 @@ def last_runs(app, n=RUNS_SHOWN):
     return out
 
 
+ARCHIVE_USAGE = """sudo ra-app siteControl archive lists recent conversations.
+  Send selectors on stdin or use sudo ra-app siteControl archive --file PATH
+  with a private file from mktemp /tmp/ra-archive.XXXXXXXXXX. Delete it after the read.
+  Use [--conversation ID] [--cursor CURSOR] only in the input line. Never put selectors in sudo arguments."""
+
+
 def cmd_status(m):
     app = m["app"]
     st = pinned_state(m)
@@ -2784,8 +2801,16 @@ def cmd_status(m):
         lines.append("Inputs (put-file): " + ", ".join(m["inputs"]))
     lines.append("Network: " + ("any public host (no \"egress\" list)" if m["egress"] is None else
                                 "only " + (", ".join(m["egress"]) or "nothing") + " (through ra-app's proxy)"))
-    lines.append("Verbs: " + ", ".join(f"{v} ({d['kind']}" + (f"; {' '.join(d['options'])}" if d['options'] else "")
-                                       + ")" for v, d in m["verbs"].items()))
+    verbs = []
+    for verb, spec in m["verbs"].items():
+        if spec.get("token") == "ARCHIVE_TOKEN":
+            verbs.append("archive (read, private input only)")
+        else:
+            options = " ".join(spec["options"])
+            verbs.append(f"{verb} ({spec['kind']}" + (f"; {options}" if options else "") + ")")
+    lines.append("Verbs: " + ", ".join(verbs))
+    if "control" in m:
+        lines.append(ARCHIVE_USAGE)
     with Lock("pending"):
         housekeeping()
         mine = [r for r in pending_requests() if r.get("app") == app]
@@ -2949,7 +2974,7 @@ def cmd_secret_commit(app, name, tid, count, peer):
 
 # ---- command line ----------------------------------------------------------------------------------
 
-USAGE = __doc__.split("\n\n")[1]
+USAGE = __doc__.split("\n\n")[1] + "\n\n" + ARCHIVE_USAGE
 
 
 def dispatch(argv, stdin):
@@ -2987,8 +3012,8 @@ def dispatch(argv, stdin):
         return cmd_put_file(m, args, stdin)
     if verb in m["verbs"] and m["verbs"][verb]["kind"] == "approve":
         return cmd_approve_verb(m, verb, args)
-    if "control" in m and verb == "archive" and not args:
-        args = archive_stdin(stdin)
+    if "control" in m and verb == "archive":
+        args = archive_input(args, stdin)
     return cmd_read(m, verb, args)
 
 

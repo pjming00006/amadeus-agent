@@ -1033,7 +1033,7 @@ if preview:
                      ["--cursor", c + "0"], ["--cursor", c.upper()], ["--cursor", cid], [*detail, "--cursor", c],
                      [*detail, *detail], ["--cursor", c, "--cursor", c], ["--url", "private.test"], ["--delete"]):
             with self.subTest(args=args):
-                rc, out, err = self.main(self.app, "archive", *args)
+                rc, out, err = self.main(self.app, "archive", stdin=(" ".join(args) + "\n").encode())
                 self.assertEqual(rc, 3)
                 self.assertIn("Invalid archive options", err)
                 self.assertNotIn(args[-1], out + err)
@@ -1047,9 +1047,56 @@ if preview:
     def test_archive_standard_input_does_not_wait_for_a_writer(self):
         reader, writer = os.pipe()
         with os.fdopen(reader, "rb") as stdin, os.fdopen(writer, "wb", buffering=0) as sender:
-            self.assertEqual(ra.archive_stdin(stdin), [])
+            self.assertEqual(ra.archive_input([], stdin), [])
             sender.write(f"--cursor {self.list_cursor}\n".encode())
-            self.assertEqual(ra.archive_stdin(stdin), ["--cursor", self.list_cursor])
+            self.assertEqual(ra.archive_input([], stdin), ["--cursor", self.list_cursor])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_archive_sudo_boundary_accepts_private_input_only(self):
+        self.ready()
+        self.upload("ARCHIVE_TOKEN", self.archive_token)
+        detail = ["--conversation", self.conversation]
+        page = [*detail, "--cursor", self.turn_cursor]
+        data = (" ".join(page) + "\n").encode()
+        for args in (detail, ["--cursor", self.list_cursor], page, ["--file", self.conversation]):
+            for stdin in (b"", data):
+                rc, out, err = self.main(self.app, "archive", *args, stdin=stdin)
+                self.assertEqual((rc, out), (3, ""))
+                self.assertIn("private input", err)
+                self.assertNotIn(args[-1], err)
+        self.assertFalse(self.runs)
+        for help_text in (self.ok(self.app, "status"), self.ok("--help")):
+            self.assertIn("sudo ra-app siteControl archive --file PATH", help_text)
+            self.assertIn("selectors on stdin", help_text)
+            self.assertNotIn("archive (read; --conversation", help_text)
+
+        # Capture what sudo would audit, before ra-app can mask anything. Never invoke real sudo.
+        capture = """sudo() { printf '%s\\n' "$@" >&2; cat; }
+sudo ra-app siteControl archive <<< "$1"
+"""
+        shell = subprocess.run(["bash", "-c", capture, "test", " ".join(page)], capture_output=True, check=True)
+        self.assertEqual(shell.stderr.splitlines(), [b"ra-app", b"siteControl", b"archive"])
+        self.assertEqual(shell.stdout, data)
+        self.assertIn("End of results", self.ok(self.app, "archive", stdin=shell.stdout))
+        self.assertEqual(self.runs[-1]["argv"][3:], page)
+
+        # The plain-command form works without shell redirection or a pipeline.
+        path = pathlib.Path(subprocess.check_output(["mktemp", "/tmp/ra-archive.XXXXXXXXXX"], text=True).strip())
+        self.addCleanup(path.unlink, missing_ok=True)
+        command = ["sudo", "ra-app", self.app, "archive", "--file", str(path)]
+        with mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid())}):
+            for invalid in (b"", b"x" * 128, data + data):
+                path.write_bytes(invalid)
+                self.assertEqual(self.main(*command[2:])[0], 3)
+            path.write_bytes(data)
+            self.assertIn("End of results", self.ok(*command[2:]))
+            self.assertEqual(self.runs[-1]["argv"][3:], page)
+            path.unlink()
+            self.assertEqual(self.main(*command[2:])[0], 3)  # file gone, no fallback to a list
+        audit = pathlib.Path(ra.state_root(), "ra-app.log").read_text()
+        self.assertNotIn(str(path), audit)
+        for value in (*page, self.list_cursor):
+            self.assertNotIn(value, audit + " ".join(command))
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_archive_pages_from_pin_are_private_and_untrusted(self):
@@ -1082,9 +1129,10 @@ if preview:
                                                "ARCHIVE_TOKEN": self.archive_token})
                 self.assertIn("--property=PrivateNetwork=yes", ra.sandbox_argv(spec, "/run/test.env"))
             with redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(ra.main([self.app, "archive", *detail, "--cursor", c]), 3)
-                with mock.patch.object(ra, "execute", return_value=(1, (cid + t + self.archive_token).encode())):
-                    self.assertEqual(ra.main([self.app, "archive", *pages[-1]]), 1)
+                self.assertEqual(ra.main([self.app, "archive", *pages[-1]]), 3)
+                with (mock.patch.object(ra, "execute", return_value=(1, (cid + t + self.archive_token).encode())),
+                      mock.patch.object(ra.sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))):
+                    self.assertEqual(ra.main([self.app, "archive"]), 1)
                 self.assertFalse(out.getvalue())
         first, older, turns, last = results
         self.assertEqual(len(first), 11)
@@ -1137,7 +1185,7 @@ if preview:
         for spec in self.runs:
             self.assertNotIn("ARCHIVE_TOKEN", spec["env"])
             self.assertNotIn(self.archive_token, str(spec))
-        self.assertIn("Next cursor", self.ok(self.app, "archive", "--conversation", self.conversation))
+        self.assertIn("Next cursor", self.ok(self.app, "archive", stdin=f"--conversation {self.conversation}".encode()))
         self.assertNotIn(self.archive_token, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
@@ -1147,15 +1195,16 @@ if preview:
         prefix = (ra.ARCHIVE_WARNING + '\n{"answer": "').encode()
         suffix = b'"}\nEnd of results\n'
         page = prefix + b"x" * (65536 - len(prefix + suffix)) + suffix
-        args = [self.app, "archive", "--conversation", self.conversation]
+        args = [self.app, "archive"]
+        data = f"--conversation {self.conversation}".encode()
         with mock.patch.object(ra, "execute", return_value=(0, page)):
-            self.assertEqual(self.ok(*args).encode(), page)
+            self.assertEqual(self.ok(*args, stdin=data).encode(), page)
         with mock.patch.object(ra, "execute", return_value=(0, prefix + self.archive_token.encode() + suffix)):
-            self.assertEqual(self.ok(*args).encode(), prefix + b"[redacted]" + suffix)
+            self.assertEqual(self.ok(*args, stdin=data).encode(), prefix + b"[redacted]" + suffix)
         for output in (page.replace(b"xx", b"xxx", 1), page[:-1], page.split(b"\n", 1)[1], b"raw error\n" + page,
                        prefix + b"\x1b" + suffix, page.replace(b"End of results", b"Next cursor " + self.list_cursor.encode())):
             with mock.patch.object(ra, "execute", return_value=(0, output)):
-                rc, out, err = self.main(*args)
+                rc, out, err = self.main(*args, stdin=data)
                 self.assertEqual((rc, out), (1, ""))
                 self.assertIn("Archive read failed", err)
                 self.assertNotIn("answer", err)

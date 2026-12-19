@@ -89,8 +89,16 @@ Durable Object reads can incur charges. Skip this setup to keep using the other 
    for reads. Verify `sudo ra-app siteControl check` still shows both flags as `no` and confirm
    `report` and `settings` still work if configured. Keep chat paused until separately approved.
 
-The agent runs these commands in Bash on the host from any directory. Pass selectors on standard
-input to keep IDs and cursors out of sudo's command log. Substitute only the returned values.
+The agent runs these commands on the host from any directory. **Never put selectors in sudo
+arguments or filenames.** Sudo logs the command before the app can reject it.
+
+For a sandbox that requires plain commands, run `mktemp /tmp/ra-archive.XXXXXXXXXX`.
+Write just one selector line to that private file, for example `--conversation ID --cursor CURSOR`.
+Use the returned path in `sudo ra-app siteControl archive --file PATH`. Delete the file immediately
+after each read, even on failure. Never put message text in the file.
+
+Where Bash redirection is available, send the same line on standard input. Substitute only
+the returned values.
 
 ```sh
 sudo ra-app siteControl archive
