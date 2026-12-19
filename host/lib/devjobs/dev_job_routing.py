@@ -104,6 +104,18 @@ class RouteSteps:
                                              resolved.effective)
         return execution_settings.attempt_metadata(resolved, config, tracing.new_trace_id())
 
+    def turn_launch_env(self, state):
+        """Refuse a launch that would silently drop the job's explicit effort."""
+        launch = execution_settings.launch_env(state["execution"])
+        effort = self.job.get("reasoning_effort")
+        if effort is not None and launch["RA_REASONING_EFFORT"] != effort:
+            state.update(outcome="refused", reason="unsupported_effort")
+            message = f"This profile cannot request {effort} reasoning effort for this turn."
+            if self.ordered_start:
+                raise SafeStartFailure(message, "missing_reasoning_control")
+            self.fail(message, reason="unsupported_effort")
+        return launch
+
     def turn_sandbox(self, readonly, destination=None):
         if accounts.read_only(readonly) or not self.route_id or self.agent not in agent_profiles.CODEX_AGENTS:
             return accounts.codex_sandbox(self.agent, readonly=readonly)

@@ -63,7 +63,6 @@ from datetime import datetime, timezone
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import cli_guard
-import execution_settings
 from chat import dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
@@ -447,14 +446,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.agent
-        launch = execution_settings.launch_env(state["execution"])
-        effort = self.job.get("reasoning_effort")
-        if effort is not None and launch["RA_REASONING_EFFORT"] != effort:
-            state.update(outcome="refused", reason="unsupported_effort")
-            message = f"This profile cannot request {effort} reasoning effort for this turn."
-            if self.ordered_start:
-                raise SafeStartFailure(message, "missing_reasoning_control")
-            self.fail(message, reason="unsupported_effort")
+        launch = self.turn_launch_env(state)
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
         # A dev turn can write the shared index. Keep its contents out of the reviewer's instructions.
         instructions = rules if readonly else self.with_dev_memory(rules)
