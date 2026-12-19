@@ -76,7 +76,7 @@ from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: 
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
-from chat.notice_format import Detailed, notice, shorten
+from chat.notice_format import Detailed
 from ra_common.text import clip_units
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, PR_FOOTER, PR_SECTIONS, blocking_findings,  # noqa: F401
@@ -374,15 +374,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         if terminal and self.job in dev_job_gates.held_leases(list_jobs(), dev_job_gates.load()):
             lines += (dev_job_gates.hold_notice(self.job),)
             buttons["buttons"] = dev_job_gates.release_buttons(self.job, "lease")
-        summary = []
-        for line in lines:
-            if isinstance(line, tuple) and line[0] == "Reason" and isinstance(line[1], str):
-                reason = line[1]
-                if len(reason) > 200 or "\n" in reason:
-                    line = ("Reason", shorten(reason.splitlines()[0]))
-                    detail = "\n".join(filter(None, (reason, detail)))
-            summary.append(line)
-        msg = notice(head or f"Job {self.job['id']} {title}", shorten(self.job.get("title")), *summary)
+        msg, detail = dev_job_cards.job_update(self.job, title, lines, head, detail)
         self.note(Detailed.build(msg, detail))
         if self.tg:
             card = Detailed.build(f"{emoji} {msg}", clip_units(detail, 2500) if detail else "")

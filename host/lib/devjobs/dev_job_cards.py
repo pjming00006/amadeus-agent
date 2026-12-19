@@ -9,7 +9,7 @@ import host_config  # same directory
 from devjobs.dev_job_decision import choice_text, pending
 from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
-from chat.notice_format import Detailed, compact_duration, shorten
+from chat.notice_format import Detailed, compact_duration, notice, shorten
 
 MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
 
@@ -138,6 +138,20 @@ def profile_label(job):
     if not id_:
         id_ = chat_selection.legacy_id(job.get("agent") or host_config.default_agent(), job_account(job))
     return chat_selection.name(id_)
+
+
+def job_update(job, title, lines, head, detail):
+    """Keep the first line of long reasons in the summary and the full reason in details."""
+    summary = []
+    for line in lines:
+        if isinstance(line, tuple) and line[0] == "Reason" and isinstance(line[1], str):
+            reason = line[1]
+            if len(reason) > 200 or "\n" in reason:
+                line = ("Reason", shorten(reason.splitlines()[0]))
+                detail = "\n".join(filter(None, (reason, detail)))
+        summary.append(line)
+    msg = notice(head or f"Job {job['id']} {title}", shorten(job.get("title")), *summary)
+    return msg, detail
 
 
 def job_card(job, now=None, tz_name=None, position=None, waits=None, held=False, newer=None):
