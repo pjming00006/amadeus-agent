@@ -5,7 +5,7 @@
       NAME is a clone under ~/workspace on the GitHub webhook allowlist. Follow a PR by number, the PR a dev
       job opens or continues, or the unique open PR with the exact agent/* branch. The optional note keeps the
       owner's words. With pr.review, a new head or ready transition may request one review-only job per SHA.
-      Events start when the owner gets the card with Revoke. Revoke waits for the host to run.
+      Events start when the owner gets the card with Revoke.
   pr-sub list
       Every subscription: {"ok", "subscriptions": [{"id", "repo", "bind", "pr", "status", "note", "grants", ...}]}.
   pr-sub cancel ID
@@ -42,7 +42,9 @@ class Parser(argparse.ArgumentParser):
 def parser():
     p = Parser(prog="pr-sub", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="verb", required=True, metavar="subscribe|list|cancel")
-    s = sub.add_parser("subscribe", help="follow a PR from this conversation")
+    s = sub.add_parser("subscribe", help="follow a PR from this conversation",
+                       epilog="Revoke waits up to 24 hours without waking the host. Only a closed card confirms "
+                              "cancellation. If the card is still open after 24 hours, tap Revoke again.")
     s.add_argument("--repo", required=True, metavar="NAME")
     which = s.add_mutually_exclusive_group(required=True)
     which.add_argument("--pr", type=int, metavar="N")
