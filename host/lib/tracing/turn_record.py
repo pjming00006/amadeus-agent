@@ -106,12 +106,21 @@ def current(pid=None):
         return "unknown"
 
 
+SYSTEMCTL = "/usr/bin/systemctl"
+
+
+def _systemctl(argv, **kwargs):
+    """subprocess.run for ra_common.turn.unit_main_pid with systemctl by its absolute path, not PATH's."""
+    return subprocess.run([SYSTEMCTL, *argv[1:]], **kwargs)
+
+
 def in_bridge_turn(pid=None, bridge_pid=None, proc=None):
     """True when process `pid` (default: this one) runs under one of the chat bridge's turns (a provider_chat child of
     its main process, ra_common.turn.bridge_turns), from /proc alone. A dev or review job, a Remote Control session or
-    a process that left the turn: False. Anything that can't be read: False (callers refuse on it)."""
+    a process that left the turn: False. Anything that can't be read: False (callers refuse on it). The bridge's MainPID
+    comes from SYSTEMCTL by absolute path: the caller runs without sudo and could put another `systemctl` first on PATH."""
     try:
-        main = turn.bridge_main_pid() if bridge_pid is None else bridge_pid
+        main = turn.unit_main_pid(turn.BRIDGE_UNIT, _systemctl) if bridge_pid is None else bridge_pid
         turns = set(turn.bridge_turns(main, proc))
         return bool(turns) and bool(turns & set(turn.ancestry(os.getpid() if pid is None else pid, proc)))
     except Exception:  # noqa: BLE001  (fail closed)

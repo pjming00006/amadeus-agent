@@ -208,8 +208,30 @@ class InBridgeTurnTest(unittest.TestCase):
             turns.assert_called_with(50, None)
         with mock.patch.object(turn, "bridge_turns", return_value=[]):
             self.assertFalse(turn_record.in_bridge_turn(300, bridge_pid=0), "no bridge running")
-        with mock.patch.object(turn, "bridge_main_pid", side_effect=OSError("no systemd")):
+        with mock.patch.object(turn_record, "SYSTEMCTL", "/nonexistent/systemctl"):
             self.assertFalse(turn_record.in_bridge_turn(300), "can't tell: refused")
+
+    def test_a_fake_systemctl_on_path_changes_nothing(self):
+        from tracing import turn_record
+        bins = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, main_pid in (("evil/systemctl", 999), ("real/systemctl", 50)):
+            script = bins / name
+            script.parent.mkdir()
+            script.write_text(f"#!/bin/sh\necho {main_pid}\n")
+            script.chmod(0o755)
+        mains = []
+
+        def turns(main, proc=None):
+            mains.append(main)
+            return [(100, 1)] if main == 999 else []  # only the fake bridge PID would make this a chat turn
+
+        with mock.patch.object(turn_record, "SYSTEMCTL", str(bins / "real/systemctl")), \
+                mock.patch.dict(os.environ, {"PATH": f"{bins / 'evil'}:{os.environ.get('PATH', '')}"}), \
+                mock.patch.object(turn, "bridge_turns", side_effect=turns), \
+                mock.patch.object(turn, "ancestry", return_value=[(300, 3), (100, 1)]):
+            self.assertFalse(turn_record.in_bridge_turn(300), "PATH's systemctl is never asked")
+        self.assertEqual(mains, [50])
+        self.assertEqual(turn_record.SYSTEMCTL, "/usr/bin/systemctl")
 
 
 class ToolTest(unittest.TestCase):
