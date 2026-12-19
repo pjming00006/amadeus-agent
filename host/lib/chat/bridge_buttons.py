@@ -45,7 +45,7 @@ from typing import Callable
 from chat import chat_handoff
 from chat.notice_format import BUTTON
 from chat.owner_notice import CommandButton
-from devjobs import dev_job_gates, job_failures, pr_sync
+from devjobs import dev_job_gates, job_failures, pr_sub_turns, pr_sync
 from host_config import log
 from tracing import tracing
 
@@ -127,6 +127,9 @@ ACTIONS = {
     "sync_ignore": Action(lambda b, t: (pr_sync.ignore, t.body, b.notices, getattr(b, "owner", None)), via=None,
                           thread=True),
     "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
+    # Revoke on a PR subscription's FYI card (lib/devjobs/pr_sub_turns.py): ends it (root's copy too).
+    pr_sub_turns.REVOKE: Action(lambda b, t: (pr_sub_turns.revoke, t.body, b.notices), thread=True,
+                                    owner_only=True),
 }
 
 

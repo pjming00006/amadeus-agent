@@ -30,7 +30,7 @@ BUTTON = {
     # The reply buttons' model menu (lib/chat/chat_handoff.py): a submenu opener and its way back, marked by
     # arrows (docs/STYLE.md "Buttons").
     "switch_model": "Switch model ▸", "back": "◂ Back",
-    "ignore": "Ignore", "capabilities": "View Capabilities",
+    "ignore": "Ignore", "capabilities": "View Capabilities", "revoke": "Revoke",
 }
 
 

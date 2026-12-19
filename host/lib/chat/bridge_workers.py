@@ -29,7 +29,7 @@ import idle_stop
 from chat import DEFAULT_PLATFORM, channel_platform, owner_notice
 from chat import chat_album, chat_decisions, mail_turns
 from chat.bridge_controls import record_queued_here, reply_target
-from devjobs import job_failures
+from devjobs import job_failures, pr_sub_turns
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
 from host_config import log  # same directory
@@ -165,7 +165,8 @@ class Workers:
                 del self.running[turn.key]
             self.lane_free[turn.key] = time.monotonic()
             task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else
-                                        job_failures.task_of(body) or chat_decisions.task_of(body))
+                                        job_failures.task_of(body) or chat_decisions.task_of(body)
+                                        or pr_sub_turns.task_of(body))
             self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
                                              not self.pending and not self.running, int(time.time())))
             self.cond.notify_all()

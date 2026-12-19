@@ -4,7 +4,7 @@ Five button prefixes, each taken as a neutral cards.Tap (telegram_cards.parse ma
 routes it here):
   chat:...         handle_chat_callback: New Conversation / Switch model ▸ (and its profile menu) on
                    every agent answer, reply-switch Stay in Previous, a /chats number,
-                   a failed dev job's Retry; chat:capabilities (handle_capabilities_callback) and the PR conflicts
+                   a failed dev job's Retry, a PR subscription's Revoke; chat:capabilities (handle_capabilities_callback) and the PR conflicts
                    card's Sync #N / Ignore (handle_sync_callback)
   joblease:...     handle_job_release_callback: Release on a job's lease or dependencies card
   jobdecision:...  handle_job_decision_callback: Continue / Accept / Stop / +N Rounds / Release on a finished job
@@ -77,7 +77,7 @@ CHAT_CARD_TITLES = {
     "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
-CHAT_DATA = re.compile(r"chat:(?:(stay|go):([0-9a-f]{1,16})|(retry):([a-z0-9]{6}))")
+CHAT_DATA = re.compile(r"chat:(?:(stay|go|subrevoke):([0-9a-f]{1,16})|(retry):([a-z0-9]{6}))")
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
 JOB_RELEASE_DATA = re.compile(r"joblease:(lease|after):([a-z0-9]{6})")
 JOB_DECISION_DATA = re.compile(r"jobdecision:([a-z0-9]{6}):([a-z0-9]+)")
@@ -134,6 +134,8 @@ def chat_button_ok(tap, verb, arg):
     first = text.split("\n", 1)[0]
     if verb == "retry":
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
+    elif verb == "subrevoke":
+        title_ok = first == f"📡 PR subscription {arg}"  # host pr_subscriptions.card_text: the FYI card
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
     if verb == "sync":
@@ -141,7 +143,7 @@ def chat_button_ok(tap, verb, arg):
     elif verb == "go":
         want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
     else:
-        want = {"stay": BUTTON["stay"],
+        want = {"stay": BUTTON["stay"], "subrevoke": BUTTON["revoke"],
                 "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
@@ -242,6 +244,7 @@ def handle_chat_callback(tap):
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
+    chat:subrevoke:<id>    (a PR subscription's FYI card) queue {"command": "revoke_pr_sub"}: the bridge ends it
     chat:capabilities      handle_capabilities_callback
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
     The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
@@ -271,11 +274,11 @@ def handle_chat_callback(tap):
         print(f"chat callback {data} on a message that isn't the bridge's own card")
         activity.record("chat", "tap", "refused", actor=h.who(user_id), subject="not the bridge's own card")
         return cards.ack(tap, NOT_OWN_CARD)
-    action = {"retry": "retry_job"}.get(verb, verb)
+    action = {"retry": "retry_job", "subrevoke": "revoke_pr_sub"}.get(verb, verb)
     trace_id = activity.new_trace_id()
 
     def record(outcome, **why):
-        activity.record("chat", action, outcome, token if verb == "retry" else None, h.who(user_id), "",
+        activity.record("chat", action, outcome, token if verb in ("retry", "subrevoke") else None, h.who(user_id), "",
                         {"conversation": token if verb in ("stay", "go") else None, "trace_id": trace_id, **why})
 
     if not h.CHAT_QUEUE_URL:
@@ -292,7 +295,7 @@ def handle_chat_callback(tap):
             return cards.ack(tap, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
         record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(tap)}…",
-                  "retry": "🛠 Retrying the job…"}[verb]
+                  "retry": "🛠 Retrying the job…", "subrevoke": "🗑 Revoking the subscription…"}[verb]
     cards.toast(tap, result)
     return cards.append_result(tap, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 

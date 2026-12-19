@@ -76,6 +76,8 @@ def finish_job(job, status, outcome, reason=None, **updates):
         elif previous and gates.full_approval(job):
             job_action(previous, "lease", "ok", "release", pr=key[1], trigger="approved",
                        origin_trace_id=job["trace_id"])
+    from devjobs import pr_subscriptions  # lazily: it imports dev_jobs
+    pr_subscriptions.job_ended(job)  # a subscribed PR's event (never raises)
 
 
 def _elapsed_ms(job, start, end):

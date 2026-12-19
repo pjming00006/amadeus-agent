@@ -187,6 +187,7 @@ import ra_common.signed  # noqa: E402
 SIGN_KEY = bytes(range(32))
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
 SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
+SIGNED_SUBS = {}  # subscription id -> root's kept copy (the root-only pr-subscriptions/<id>.json)
 ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under test asked root for
 _real_sign, _real_check_job, _real_verify_job = turn_record.sign, turn_record.check_job, turn_record.verify_job
 
@@ -208,7 +209,17 @@ def _sign(what, obj, run=None, trace_id=None):
                     None, False)
         if what == "decision":
             return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
-        stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time())
+        if what == "sub":
+            out = ra_common.signed.sign_sub(SIGN_KEY, obj, kind, time.time(), turn_record.in_bridge_turn())
+            SIGNED_SUBS[out["id"]] = dict(out)
+            return out, None, False
+        sub = None
+        if kind == "prsub" and (rec := ra_common.turn.sub_of()):
+            kept = SIGNED_SUBS.get(rec["id"])
+            sub = dict(rec, kept=kept if kept and not kept.get("ended") else None)
+        stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time(), sub)
+        if sub and sub["kept"]:
+            SIGNED_SUBS[rec["id"]]["reviews"] = SIGNED_SUBS[rec["id"]].get("reviews", []) + [rec["turn"]]
         keep_signed(obj, stamp["iat"])
         return stamp, None, False
     except ra_common.Refused as e:
@@ -242,6 +253,29 @@ def _verify_job(job, run=None, trace_id=None):
 
 
 turn_record.sign, turn_record.check_job, turn_record.verify_job = _sign, _check_job, _verify_job
+
+
+def _verify_sub(sub_id, run=None, trace_id=None):
+    ROOT_CALLS.append(("verify_sub", trace_id))
+    try:
+        kept = SIGNED_SUBS.get(sub_id)
+        if not kept:
+            raise ra_common.Refused("root has no copy of this subscription")
+        return dict(ra_common.signed.check_sub(SIGN_KEY, kept)), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+
+
+def _end_sub(sub_id, reason, run=None, trace_id=None):
+    import time
+    ROOT_CALLS.append(("end_sub", trace_id))
+    if sub_id not in SIGNED_SUBS:
+        return None, "root has no copy of this subscription", True
+    SIGNED_SUBS[sub_id].setdefault("ended", {"at": int(time.time()), "reason": reason})
+    return {"ok": True}, None, False
+
+
+turn_record.verify_sub, turn_record.end_sub = _verify_sub, _end_sub
 
 
 def _migrate_job(checkpoint, trace_id=None):
@@ -419,6 +453,8 @@ def _isolate_job_failures():
 
     job_failures.SPOOL = JOB_FAILURES / "spool"
     job_failures.DONE = JOB_FAILURES / "job-failures.json"
+    from devjobs import pr_subscriptions
+    pr_subscriptions.STATE = JOB_FAILURES / "pr-subscriptions.json"
 
 
 _isolate_job_failures()
@@ -579,7 +615,9 @@ LAMBDA_ACTIVITY = []  # events the wake-bot Lambda's activity.record() stored (n
 def add_wake_bot_src():
     """Put the wake-bot Lambda's src/ first on sys.path; its activity log goes to LAMBDA_ACTIVITY."""
     from ra_common import destinations
+    from ra_common import grants
     sys.modules.setdefault("destinations", destinations)  # Terraform includes this source in the zip
+    sys.modules.setdefault("grants", grants)  # likewise (ra_common/grants.py, zipped as grants.py)
     os.environ.setdefault("ACCOUNTS", ",".join(TEST_ACCOUNTS))  # Terraform passes agent_settings.accounts
     if str(WAKE_BOT_SRC) not in sys.path[:1]:
         sys.path.insert(0, str(WAKE_BOT_SRC))

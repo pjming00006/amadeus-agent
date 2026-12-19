@@ -180,7 +180,7 @@ enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`
 [CI results](ci-results.md)). The repo must be on the
 allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default: `github_repo` only; then
 `make apply`). Without a webhook, the bridge still scans for conflicts and requests pre-merge checks
-at startup. The worker checks individual PRs for `--after` waits separately.
+at startup. The same webhook feeds [PR subscriptions](pr-subscriptions.md). The worker checks individual PRs for `--after` waits separately.
 
 | Command | Does |
 |---|---|

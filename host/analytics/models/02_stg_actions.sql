@@ -38,7 +38,7 @@ with raw_all as (
   where split_part(action, '.', 1) in (  -- agent action families
     'tg', 'tasks', 'chats', 'devchat', 'mailchat', 'peer', 'overview', 'group_card', 'chat', 'bridge', 'elsewhere',
     'decision', 'dev_job', 'pr_validate', 'pr_sync', 'ci', 'git', 'site_ladder', 'sandbox', 'memory_backup', 'route',
-    'capabilities', 'mcp', 'vault', 'awake', 'owner_notice', 'recall', 'loops', 'board'
+    'capabilities', 'mcp', 'vault', 'awake', 'owner_notice', 'recall', 'loops', 'board', 'pr_sub'
   )
 ), raw as (
   select * replace (case when strlen(meta::varchar) <= 65536 then meta end as meta) from raw_all

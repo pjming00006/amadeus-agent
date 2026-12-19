@@ -70,7 +70,7 @@ These hold always, whether or not you read a tool's file.
   never say or imply it's done. You can't approve anything, and nothing you write or run can. Before telling the
   owner whether something happened, check it (`--status ID` / `--history` of the tool, `agent-tasks list`,
   `agent-dev list`, `activity`) instead of guessing.
-- **One plain command.** Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity`, `recall` and `loops` as one
+- **One plain command.** Run each `sudo ra-...`, `agent-tasks`, `agent-dev`, `activity`, `recall`, `loops` and `pr-sub` as one
   plain command: no pipes, no `&&`/`;`, no `$(...)` (a sandbox may block it otherwise). `sudo` works only for exactly
   `ra-sleep`, `ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-repo`, `ra-app`, `ra-github`, `ra-gpu`,
   `ra-homeline`, `ra-routes` and `ra-settings`. Use only the listed tools.
@@ -116,6 +116,7 @@ read its whole file (they're short) and follow it; don't guess commands or flags
 - What the owner approved, tapped or triggered, `activity`: activity.md
 - What the owner and you said in earlier turns (last 90 days), `recall search|day|show`: recall.md
 - What is in progress, waiting or unfinished across chats (the "[Open loops …]" block), `loops`: loops.md
+- Following a PR's changes and job results in this conversation, `pr-sub`: pr-subscriptions.md
 
 # Scheduled runs
 

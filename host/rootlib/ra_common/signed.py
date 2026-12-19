@@ -10,7 +10,7 @@ can't read either), each in its own signing domain:
         a valid signature. Refused in a read-only turn (jobfail); followup and move are refused in a follow-up's
         run (no chains). The signed request carries origin_kind (the recorded kind, or null), exp and a nonce,
         so the Lambda takes the origin from root, not from the client; a scheduled turn's also origin_task (the
-        firing task's id from root's record), whose grants the Lambda checks (src/grants.py).
+        firing task's id from root's record), whose grants the Lambda checks (ra_common/grants.py).
   job   agent-dev start (and the bridge's Retry / Sync taps) -> a "signed" stamp in the job file; the dev-job
         runner has root check it (`sudo ra-turn check job`, only from remote-agent-jobs.service) before it runs
         the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn. Root also
@@ -19,6 +19,11 @@ can't read either), each in its own signing domain:
   decision  agent-dev decide signs the owner's choice for a finished job. The worker checks the signature
         against the worker-attested review point. Only the same acceptance can resume.
         Refused in the same turns as a job.
+  sub   pr-sub subscribe / agent-dev start --subscribe -> a PR subscription (host lib/devjobs/pr_subscriptions.py),
+        signed only for the owner's own chat turn (no recorded kind, and the caller runs under a chat bridge turn:
+        not a dev or review job, a Remote Control session or any recorded turn). Root keeps its own copy, the one
+        that counts: the bridge reads it back (`ra-turn verify sub`) before each event turn, and sign_job reads it
+        for the pr.review grant (ra_common/grants.py) of the subscription's event turns ("prsub").
   gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
         a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
         signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
@@ -33,13 +38,14 @@ import re
 import secrets
 
 from ra_common.trace import current_trace_id
-from ra_common import Refused, turn
+from ra_common import Refused, grants, turn
 
 TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
 DURABLE_JOB_DOMAIN = "ra-dev-job/v2"
 GPU_DOMAIN = "ra-gpu-request/v1"
 DECISION_DOMAIN = "ra-dev-decision/v1"
+SUB_DOMAIN = "ra-pr-sub/v1"
 DECISIONS = ("continue", "accept", "stop", "more3", "more1", "release")
 GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
@@ -52,6 +58,12 @@ GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})").fullmatch
 HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
 NONCE = re.compile(r"[0-9a-f]{32}").fullmatch
 JOB_ID = re.compile(r"[a-z0-9]{6}").fullmatch
+SUB_ID = re.compile(r"[0-9a-f]{8}").fullmatch
+REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}").fullmatch  # a clone under ~/workspace
+AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9._/-]{1,200}").fullmatch
+NAME_PART = re.compile(r"[a-z][a-z0-9_-]{0,31}").fullmatch
+SUB_NOTE_MAX = 1000
+SUB_REVIEWS_KEPT = 50
 # Fields root sets: whatever the client sent for them is dropped first.
 TASK_STAMP = ("v", "origin_kind", "origin_task", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
@@ -121,7 +133,7 @@ def parse(data):
 def sign_task(key, req, kind, now, nonce=None, task=None):
     """The request as the Lambda wants it: root's fields (TASK_STAMP) replaced, signed. Refused for an action
     that isn't signed here or that this turn may not ask for. task: the firing task's id from root's record of a
-    scheduled turn (turn.task_of()), signed as origin_task: the Lambda checks that task's grants (src/grants.py)."""
+    scheduled turn (turn.task_of()), signed as origin_task: the Lambda checks that task's grants (ra_common/grants.py)."""
     action = req.get("action")
     if action not in SIGNED_ACTIONS:
         raise Refused(f"only {', '.join(SIGNED_ACTIONS)} requests are signed")
@@ -194,10 +206,15 @@ def job_text(job, iat):
     return f"{iat}\n{canonical(body)}"
 
 
-def sign_job(key, job, kind, now):
+def sign_job(key, job, kind, now, sub=None):
     """The stamp for a new job record ({"v", "iat", "sig"}, stored as job["signed"]). Refused in a read-only turn,
-    for a job that isn't a new queued one, or one without a proper id."""
-    refuse_for(kind, "job", "queuing a dev job")
+    for a job that isn't a new queued one, or one without a proper id. In a PR subscription's event turn (kind
+    "prsub"; sub: {"kept": root's copy of the subscription, "pr", "turn"} from turn.sub_of()), only what
+    review_grant() allows."""
+    if kind == grants.SUB_KIND:
+        review_grant(sub, job)
+    else:
+        refuse_for(kind, "job", "queuing a dev job")
     if not JOB_ID(str(job.get("id") or "")) or job.get("status") != "queued":
         raise Refused("only a new queued job with a proper id is signed")
     iat = int(now)
@@ -222,6 +239,79 @@ def check_job(key, job, now, checked):
     if jid in checked:
         raise Refused("this job already ran (a signature runs once)")
     return jid
+
+
+def review_grant(sub, job):
+    """The pr.review grant, the one place it is checked: a PR subscription's event turn may queue only
+    `agent-dev start --continue <its PR> --review-only` in the subscription's repo, once per event turn, and only
+    when root's copy of the subscription (not ended) holds pr.review. Refused otherwise."""
+    kept = sub.get("kept") if isinstance(sub, dict) else None
+    no = f"{turn.WHY[grants.SUB_KIND]}: queuing a dev job is not allowed here. Suggest it to the owner instead"
+    if not isinstance(kept, dict) or kept.get("ended") or type(sub.get("pr")) is not int:
+        raise Refused(no)
+    if not grants.may(grants.Run(grants.SUB_KIND, subscription=kept), "pr.review"):
+        raise Refused(f"{no} (the subscription doesn't hold pr.review)")
+    cont = job.get("continues")
+    if (job.get("review_only") is not True or not isinstance(cont, dict) or cont.get("pr") != sub["pr"]
+            or job.get("repo") != kept.get("repo")):
+        raise Refused(f"the pr.review grant allows only `agent-dev start --repo {kept.get('repo')} --continue "
+                      f"{sub['pr']} --review-only` here")
+    if sub.get("turn") in (kept.get("reviews") or ()):
+        raise Refused("this event turn already queued its review (one per event)")
+
+
+def sign_sub(key, req, kind, now, in_turn):
+    """Root's signed copy of a new PR subscription (the module docstring's "sub"). req: {"id", "repo", "bind":
+    {"pr": N} | {"job": ID} | {"branch": "agent/..."}, "note", "grants", "origin": {"chat_id", "conv_id",
+    "agent", "account"}}. Refused outside the owner's own chat turn (kind: turn.kind_of(), None for it; in_turn:
+    the caller runs under a chat bridge turn) or for a malformed request. -> the copy to keep, with "v", "iat"
+    and "sig"."""
+    if kind is not None:
+        raise Refused(f"a PR subscription can only be set from the owner's own chat turn (this is a {kind} turn). "
+                      "Suggest it to the owner instead")
+    if not in_turn:
+        raise Refused("a PR subscription can only be set from the owner's own chat turn, not from a dev or review "
+                      "job, a Remote Control session or a process outside a chat turn")
+    sid, repo, bind, note = req.get("id"), req.get("repo"), req.get("bind"), req.get("note")
+    if not (isinstance(sid, str) and SUB_ID(sid)):
+        raise Refused("not a subscription id")
+    if not (isinstance(repo, str) and REPO_NAME(repo) and ".." not in repo):
+        raise Refused("not a repo name")
+    if not (isinstance(bind, dict) and len(bind) == 1 and (
+            (type(bind.get("pr")) is int and 0 < bind["pr"] < 10**9)
+            or (isinstance(bind.get("job"), str) and JOB_ID(bind["job"]))
+            or (isinstance(bind.get("branch"), str) and AGENT_BRANCH(bind["branch"]) and ".." not in bind["branch"]))):
+        raise Refused("a subscription binds exactly one of --pr N, --job ID or --branch agent/...")
+    if not (isinstance(note, str) and note.strip() and len(note) <= SUB_NOTE_MAX):
+        raise Refused(f"--note is required (the owner's words, at most {SUB_NOTE_MAX} characters)")
+    try:
+        names = grants.requested(req.get("grants"), grants.Run(kind), grants.SUBSCRIPTION)
+    except ValueError as e:
+        raise Refused(str(e)) from None
+    origin = req.get("origin") if isinstance(req.get("origin"), dict) else {}
+    chat, conv = str(origin.get("chat_id") or ""), str(origin.get("conv_id") or "")
+    if not (re.fullmatch(r"-?[0-9]{1,20}", chat) and re.fullmatch(r"[0-9a-f]{8}", conv)):
+        raise Refused("this turn has no chat conversation to come back to (RA_CHAT_ID, RA_CONV_ID)")
+    origin = {"chat_id": chat, "conv_id": conv,
+              **{k: origin[k] for k in ("agent", "account") if isinstance(origin.get(k), str) and NAME_PART(origin[k])}}
+    out = {"v": 1, "id": sid, "repo": repo, "bind": dict(bind), "note": note.strip(), "grants": list(names),
+           "origin": origin, "iat": int(now)}
+    trace_id = current_trace_id()
+    if trace_id:
+        out["trace_id"] = trace_id
+    out["sig"] = mac(key, SUB_DOMAIN, canonical(out))
+    return out
+
+
+def check_sub(key, kept):
+    """Root's kept copy of a subscription, when its signature is root's and it hasn't ended. Refused otherwise."""
+    body = {k: v for k, v in kept.items() if k not in ("sig", "ended", "reviews")} if isinstance(kept, dict) else None
+    sig = kept.get("sig") if isinstance(kept, dict) else None
+    if not (body and isinstance(sig, str) and HEX64(sig) and verify(key, _message(SUB_DOMAIN, canonical(body)), sig)):
+        raise Refused("root has no valid copy of this subscription")
+    if kept.get("ended"):
+        raise Refused("the subscription has ended")
+    return kept
 
 
 def kept_copy(job, iat):

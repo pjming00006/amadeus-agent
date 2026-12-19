@@ -23,6 +23,7 @@ data "archive_file" "bot" {
         "ra_common/text.py"          = "${path.module}/../../../host/rootlib/ra_common/text.py"
         "ra_common/user_settings.py" = "${path.module}/../../../host/rootlib/ra_common/user_settings.py"
         "destinations.py"            = "${path.module}/../../../host/rootlib/ra_common/destinations.py"
+        "grants.py"                  = "${path.module}/../../../host/rootlib/ra_common/grants.py"
       },
     )
     content {

@@ -24,9 +24,12 @@ Email and scheduled turns ("mail": the owner's own, forwarded or Bcc'd email; "t
 too, only so root can tell where a turn came from: ra-routes refuses routing proposals from them. They change
 nothing else (signed.py signs for them as before).
 
-Read-only kinds (READ_ONLY: failed job investigations and check-ins): the root tools refuse
+Read-only kinds (READ_ONLY: failed job investigations, check-ins and PR subscription events): the root tools refuse
 anything with a side effect (refuse_side_effect()), and root won't sign an agent-tasks request or a dev job
-(ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. Follow-up
+(ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. The one
+exception is a PR subscription's event turn ("prsub") whose subscription holds the pr.review grant: root signs a
+review-only job on that subscription's PR (signed.sign_job). begin's extra argument for it, "SUB/PR", names the
+subscription and PR (sub_of() reads it back); the bridge leaves it out for events that may not review. Follow-up
 runs ("followup") are recorded too, so "no follow-up from a follow-up" doesn't rest on the environment either:
 root signs no followup or move request for them; they keep every other tool.
 
@@ -58,22 +61,27 @@ PROC = "/proc"
 BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
-KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin")
+KINDS = ("jobfail", "followup", "peer_mail", "mail", "task", "checkin", "prsub")
 # Recorded only so root can tell them apart (ra-routes: no routing proposals from email or scheduled turns); they
 # restrict nothing else, so a match on one of the original kinds always wins over them (kind_of()).
 PLAIN_KINDS = ("mail", "task")
 ORIGIN_KINDS = ("peer_mail",)  # kinds whose record may carry the turn's conversation (begin's origin)
 ORIGIN = re.compile(r"(-?[0-9]{1,20})/([0-9a-f]{8})/([a-z][a-z0-9_-]{0,31})/([a-z][a-z0-9_-]{0,31})")
-READ_ONLY = ("jobfail", "checkin")
+READ_ONLY = ("jobfail", "checkin", "prsub")
 # Turns a stored schedule started: begin's extra argument is the firing task's id, task_of() reads it back
 # (signed.py signs it as origin_task, so the wake-bot Lambda checks that task's grants, never the environment).
 TASK_KINDS = ("task", "followup", "checkin")
 TASK_ID = re.compile(r"[tfc][0-9a-f]{4}")
+# A PR subscription's event turn: begin's extra argument is "SUB/PR" (the subscription's id and its bound PR) when the
+# event may use the subscription's pr.review grant (sub_of(); ra_common/signed.py sign_job), else none.
+SUB_KINDS = ("prsub",)
+SUB = re.compile(r"([0-9a-f]{8})/([1-9][0-9]{0,8})")
 NAME = re.compile(r"([0-9]{1,10})-([0-9]{1,20})\.json")
 MAX_FILE = 4096
 MAX_DEPTH = 64
 WHY = {"jobfail": "this turn investigates a failed dev job and is read-only",
-       "checkin": "this check-in turn is read-only"}
+       "checkin": "this check-in turn is read-only",
+       "prsub": "this turn reports an event on a subscribed PR and is read-only"}
 
 
 # ---- /proc ----------------------------------------------------------------------------------------------
@@ -291,6 +299,19 @@ def task_of(pid=None, turns_dir=None, proc=None):
     return task if isinstance(task, str) and TASK_ID.fullmatch(task) else None
 
 
+def sub_of(pid=None, turns_dir=None, proc=None):
+    """{"id", "pr", "turn"} of the PR subscription event turn process `pid` runs under (SUB_KINDS, recorded with
+    "SUB/PR"), only by ancestry and only when exactly one record matches; else None. "turn": that record's
+    "<pid>-<start>", so root can tell one event turn from the next."""
+    under, _ = _matching(pid, turns_dir, proc)
+    r = under[0] if len(under) == 1 and under[0].get("kind") in SUB_KINDS else None
+    sub = r.get("sub") if r else None
+    if not (isinstance(sub, dict) and isinstance(sub.get("id"), str) and type(sub.get("pr")) is int
+            and SUB.fullmatch(f"{sub['id']}/{sub['pr']}")):
+        return None
+    return {"id": sub["id"], "pr": sub["pr"], "turn": f"{r['pid']}-{r['start']}"}
+
+
 def detached(pid=None, bridge_pid=None, proc=None):
     """True when process `pid` (default: this one) runs in the chat bridge's service but the bridge (bridge_pid, its
     MainPID; None: ask systemd, bridge_main_pid()) isn't among its ancestors: a turn's child that detached itself.
@@ -327,11 +348,12 @@ def parse_origin(text):
 
 
 def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=None, now=None, origin=None,
-          task=None):
+          task=None, sub=None):
     """Root: record `pid` (a child of the process that ran sudo, owned by caller_uid) as a turn of `kind`.
     Only for the chat bridge: the caller (sudo_caller(), or `caller`) must be bridge_pid (bridge_main_pid())
     and pid its direct child. origin: "CHAT/CONV/ACCOUNT/AGENT" of the conversation the turn runs in (only for
     ORIGIN_KINDS; origin_of() reads it back). task: the firing task's id (only for TASK_KINDS; task_of()).
+    sub: "SUB/PR" of a PR subscription's event (only for SUB_KINDS; sub_of()).
     -> the record. Prunes records of turns that are over."""
     if kind not in KINDS:
         raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
@@ -339,6 +361,9 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
         raise Refused(f"a {kind} turn has no origin")
     if task is not None and (kind not in TASK_KINDS or not TASK_ID.fullmatch(str(task))):
         raise Refused(f"a {kind} turn has no task" if kind not in TASK_KINDS else "not a task id")
+    m = SUB.fullmatch(str(sub)) if sub is not None else None
+    if sub is not None and (kind not in SUB_KINDS or not m):
+        raise Refused(f"a {kind} turn has no subscription" if kind not in SUB_KINDS else "not SUB/PR")
     origin = parse_origin(origin) if origin is not None else None
     try:
         pid = int(pid)
@@ -374,6 +399,8 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
         r["origin"] = origin
     if task:
         r["task"] = task
+    if m:
+        r["sub"] = {"id": m.group(1), "pr": int(m.group(2))}
     p = os.path.join(d, f"{pid}-{st[1]}.json")
     tmp = f"{p}.tmp{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)

@@ -111,7 +111,7 @@ the weekly report (`group_card.todo_card` with `fire`).
 
 A task may carry grants: dotted action names its own runs may use beyond an ordinary scheduled run. v1 knows one,
 `checkin.create` (the run may set check-ins, `agent-tasks checkin`, with every check-in limit unchanged). The rules
-live in `wake-bot/src/grants.py` (`grants_of(task)`, `may(run, action)`, `child_grants(parent)`); callers ask it
+live in `host/rootlib/ra_common/grants.py` (zipped into the wake bot as `grants.py`) (`grants_of(task)`, `may(run, action)`, `child_grants(parent)`); callers ask it
 and never read a task's grant list themselves.
 
 - **Set once, by the owner.** `agent-tasks create --grant NAME` from the owner's own chat turn (root's signed

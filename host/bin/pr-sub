@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""pr-sub: follow a PR from this conversation: its events come back here (lib/devjobs/pr_subscriptions.py). JSON out.
+
+  pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) --note "the owner's words" [--grant pr.review]
+      Follow a PR of NAME (a clone under ~/workspace whose GitHub webhook reaches this host): --pr a PR number,
+      --job the PR that dev job opens, --branch the open PR whose head is exactly that agent/* branch. --note: what
+      the owner said they want to hear about or have done, in their words (the event turns read it). --grant
+      pr.review: an event turn on new commits or ready for review may run `agent-dev start --continue <that PR>
+      --review-only`, once. The owner gets a card with Revoke; it counts once that card is out.
+  pr-sub list
+      Every subscription: {"ok", "subscriptions": [{"id", "repo", "bind", "pr", "status", "note", "grants", ...}]}.
+  pr-sub cancel ID
+      End one.
+
+subscribe and cancel work only in the owner's own chat turn: root signs the subscription (`sudo ra-turn sign
+sub`) and refuses any other turn kind (a scheduled run, a check-in, an event or investigation turn, a dev or review
+job, a Remote Control session). Each run writes one action event (pr_sub.subscribe / pr_sub.cancel; list writes
+none), metadata only. Exit 0 done, 1 failed, 2 bad arguments, 3 refused (nothing changed).
+"""
+
+import argparse
+import json
+import pathlib
+import sys
+
+# host/lib (this file is linked into /usr/local/bin, so resolve the link first).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import host_config  # noqa: E402
+from devjobs import pr_subscriptions as subs  # noqa: E402
+
+
+class BadArgs(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise BadArgs(message)
+
+
+def parser():
+    p = Parser(prog="pr-sub", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="verb", required=True, metavar="subscribe|list|cancel")
+    s = sub.add_parser("subscribe", help="follow a PR from this conversation")
+    s.add_argument("--repo", required=True, metavar="NAME")
+    which = s.add_mutually_exclusive_group(required=True)
+    which.add_argument("--pr", type=int, metavar="N")
+    which.add_argument("--job", metavar="ID")
+    which.add_argument("--branch", metavar="agent/...")
+    s.add_argument("--note", required=True, help="the owner's words: what they want to hear about or have done")
+    s.add_argument("--grant", action="append", metavar="NAME", help="pr.review (repeatable)")
+    sub.add_parser("list", help="every subscription")
+    c = sub.add_parser("cancel", help="end one")
+    c.add_argument("id", metavar="ID")
+    for sp in (s, c):
+        sp.allow_abbrev = False
+    return p
+
+
+def binding(args):
+    if args.pr is not None:
+        if args.pr <= 0:
+            raise BadArgs("--pr takes a PR number")
+        return {"pr": args.pr}
+    return {"job": args.job} if args.job else {"branch": args.branch}
+
+
+def out(obj):
+    print(json.dumps(obj, indent=1, ensure_ascii=False))
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = parser().parse_args(argv)
+        host_config.env_file_defaults()  # sessions outside the bridge don't inherit RA_NAME/AWS_REGION
+        if args.verb == "list":
+            out({"ok": True, "subscriptions": subs.listing()})
+            return 0
+        if args.verb == "cancel":
+            sub = subs.cancel(args.id)
+            out({"ok": True, "id": sub["id"], "status": "ended"})
+            return 0
+        sub = subs.subscribe(args.repo, binding(args), args.note, args.grant)
+    except BadArgs as e:
+        out({"ok": False, "error": f"pr-sub: {e}"})
+        return 2
+    except subs.Refused as e:
+        out({"ok": False, "error": f"pr-sub: refused: {e}"})
+        return 3
+    except (OSError, ValueError) as e:
+        out({"ok": False, "error": f"pr-sub: failed ({e.__class__.__name__}: {e})"})
+        return 1
+    pr = subs.bound_pr(sub)
+    out({"ok": True, "id": sub["id"], "repo": sub["repo"], "follows": subs.bind_label(sub["bind"]),
+         "pr": pr, "grants": sub["grants"],
+         "state": "waiting for its card: the owner gets a card with Revoke in this chat, then events come back here"})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

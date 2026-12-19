@@ -17,6 +17,7 @@ unrelated changes don't edit the same file.
   - [Login accounts](architecture/accounts.md#login-accounts)
   - [Background dev jobs](architecture/dev-jobs.md#background-dev-jobs)
     - [Read-only turns](architecture/dev-jobs.md#read-only-turns)
+    - [PR subscriptions](architecture/pr-subscriptions.md#pr-subscriptions)
   - [Email (Gmail, send-only)](architecture/email.md#email-gmail-send-only)
   - [Reading forwarded email (ra-mail)](architecture/mail.md#reading-forwarded-email-ra-mail)
     - [Archive and owner's notes (`ra-mail archive`)](architecture/mail.md#archive-and-owners-notes-ra-mail-archive)

@@ -575,6 +575,8 @@ allowed review end a new job or continuation with a final decision. Sync and rev
 user, so nothing the bridge writes is safe from the agent either. For the kinds that need it, root keeps the
 record:
 
+- **PR subscription events** (`prsub`) are read-only the same way, except for one review-only job under the
+  `pr.review` grant ([PR subscriptions](pr-subscriptions.md#read-only-and-the-prreview-grant)).
 - **Record.** `accounts.start_chat` starts `provider_chat` with its stdin still empty, then runs
   `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail`, `followup` and `peer_mail` turns,
   and for `mail` (the owner's own, forwarded or Bcc'd email) and `task` (scheduled) turns, which root records only so

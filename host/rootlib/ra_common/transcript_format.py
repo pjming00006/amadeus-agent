@@ -8,7 +8,7 @@ INPUT_BYTES = 2 * 1024 * 1024
 RECORD_BYTES = 256 * 1024
 TRUNCATED = "\n[truncated]"
 TEXT_FIELDS = ("user_text", "reply_text")
-KINDS = ("chat", "task", "followup", "mail", "jobfail", "decision")  # a record's turn kind
+KINDS = ("chat", "task", "followup", "mail", "jobfail", "decision", "prsub")  # a record's turn kind
 
 
 def encode(record):

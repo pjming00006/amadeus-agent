@@ -14,7 +14,7 @@ select 'stg_actions.action_family.accepted_values', 'warn', count(*) from (
     'email', 'mail', 'drive', 'calendar', 'app', 'repo', 'turn', 'homeline', 'github', 'tg', 'tasks', 'chats',
     'devchat', 'mailchat', 'peer', 'overview', 'group_card', 'chat', 'bridge', 'elsewhere', 'decision', 'dev_job',
     'pr_validate', 'pr_sync', 'git', 'site_ladder', 'browser', 'laptop_browser', 'gpu', 'gateway', 'power',
-    'sandbox', 'memory_backup', 'recall'
+    'sandbox', 'memory_backup', 'recall', 'pr_sub'
   )
 )
 union all

@@ -3,6 +3,7 @@
 
   agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--after JOB_ID ...] [--keep-hold] [--title TEXT] [--profile NAME_OR_ID] [--effort LEVEL]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--review-only] [--task TEXT] [--title TEXT] [--effort LEVEL] [...]
+  agent-dev start ... --subscribe [--note TEXT] [--grant pr.review]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
@@ -39,6 +40,13 @@ PR doesn't inherit it.
 dev_jobs_auto_release_minutes, default 120): it stays until merge, close, approval or the owner's Release.
 A continuation keeps the earlier job's choice unless overridden. Unanswered decisions release their files after 4 h.
 
+--subscribe: this conversation follows the PR the new job opens (lib/devjobs/pr_subscriptions.py, as `pr-sub
+subscribe --job <new id>`): its pushes, ready for review, merge or close, and the job's own result come back here.
+Only in the owner's own chat turn. --note: the owner's words for the event turns (default: the job's title).
+--grant pr.review: an event turn on new commits or ready for review may queue one review-only job on that PR.
+In such a turn (root records it as "prsub") `agent-dev start --repo NAME --continue <that PR> --review-only` is the
+only job root signs, and only with that grant.
+
 decide answers a finished job that needs an owner's decision. Early choices are continue, accept or stop.
 Final choices are more3, more1 or release. The worker checks the root-signed choice before acting.
 Files are released after 4 h and the choice stays open. Run decide only when the owner asks in chat.
@@ -66,15 +74,16 @@ from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import dev_job_decision as decisions  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_job_routing  # noqa: E402
+from devjobs import pr_subscriptions as subs  # noqa: E402
 import host_config  # noqa: E402
 import job_routes  # noqa: E402
 import named_profiles  # noqa: E402
 import route_dispatch  # noqa: E402
-from tracing import turn_record  # noqa: E402
+from tracing import tracing, turn_record  # noqa: E402
 
 
-NO_JOBFAIL = ("error: this turn investigates a failed job or explains a decision: it can't start, cancel or "
-              "decide jobs. Suggest it to the owner instead.")
+NO_JOBFAIL = ("error: this turn investigates a failed job, explains a decision or reports a PR subscription event: "
+              "it can't start, cancel or decide jobs. Suggest it to the owner instead.")
 
 
 def refuse_start(reason, message):
@@ -82,7 +91,14 @@ def refuse_start(reason, message):
     sys.exit(f"error: {message}")
 
 
-def cmd_start(a):
+def cmd_start(a, review_grant=False):
+    if (a.note or a.grant) and not a.subscribe:
+        refuse_start("subscribe_options", "--note and --grant go with --subscribe")
+    if a.subscribe:
+        try:
+            subs.owner_turn()  # before anything is queued
+        except subs.Refused as e:
+            refuse_start(e.reason, str(e))
     if a.review_only and not a.continue_ref:
         refuse_start("review_only_needs_continue",
                      "--review-only needs --continue PR_OR_BRANCH: it reviews an existing PR once")
@@ -137,8 +153,16 @@ def cmd_start(a):
                      profile_id=pin, route_id=sel.candidate.id, route_mode=sel.mode,
                      route_remaining=[candidate.candidate.id for candidate in remaining])
     job_id = job["id"]
-    dj.queue_job(job)  # root signs it before it is saved
+    try:
+        dj.queue_job(job)  # root signs it before it is saved
+    except ValueError:
+        if review_grant:
+            tracing.write_action("pr_sub", "pr_sub.action", "refused", "root_refused", tracing.current_trace_id())
+        raise
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
+    if review_grant:  # a PR subscription's event turn used its pr.review grant (root checked it)
+        tracing.write_action("pr_sub", "pr_sub.action", "ok", None, tracing.current_trace_id(), job_id=job_id,
+                             grant="pr.review", pr=cont.get("pr") if cont else None)
     if after:
         from devjobs import pr_sync
         pr_sync.refresh_dependencies(after, job["trace_id"])
@@ -157,6 +181,13 @@ def cmd_start(a):
     effort = f" Requested effort: {a.effort}." if a.effort else ""
     print(f"Queued job {job_id}{what} ({where}). First profile: {sel.label()}.{effort} Progress comes on Telegram. "
           f"/jobs lists jobs, /stopjob {job_id} cancels.")
+    if a.subscribe:
+        try:
+            sub = subs.subscribe(a.repo, {"job": job_id}, a.note or title or task.splitlines()[0][:200], a.grant)
+        except subs.Refused as e:
+            sys.exit(f"error: job {job_id} is queued, but this conversation is NOT subscribed to its PR: {e}")
+        print(f"Subscription {sub['id']}: this conversation follows the PR of job {job_id} once the owner's card "
+              "(with Revoke) is out.")
 
 def cmd_decide(a):
     outcome, _, message = decisions.submit(a.id, a.choice)
@@ -185,6 +216,10 @@ def main():
     s.add_argument("--title", help="short PR title")
     s.add_argument("--profile", metavar="NAME_OR_ID", help="pin a profile")
     s.add_argument("--effort", metavar="LEVEL", help="request this reasoning effort for this job's dev and review turns")
+    s.add_argument("--subscribe", action="store_true",
+                   help="this conversation follows the new job's PR (pr-sub subscribe --job <id>)")
+    s.add_argument("--note", help="with --subscribe: the owner's words for the event turns (default: the title)")
+    s.add_argument("--grant", action="append", metavar="NAME", help="with --subscribe: pr.review")
     s.add_argument("--agent", "--account", dest="old_route", nargs="?", const="", help=argparse.SUPPRESS)
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
@@ -195,8 +230,11 @@ def main():
     a = ap.parse_args()
     if getattr(a, "old_route", None) is not None:
         s.error("--agent and --account were removed. Use --profile NAME_OR_ID.")
-    if a.cmd in ("start", "cancel", "decide") and (turn_record.read_only()
-                                                  or os.environ.get("RA_TASK_KIND") == "jobfail"):
+    # A PR subscription's event turn may ask for one review-only job on its PR; root decides (pr.review grant).
+    review_grant = (a.cmd == "start" and a.review_only and bool(a.continue_ref) and not a.subscribe
+                    and turn_record.current() == subs.KIND)
+    if a.cmd in ("start", "cancel", "decide") and not review_grant and (
+            turn_record.read_only() or os.environ.get("RA_TASK_KIND") == "jobfail"):
         if a.cmd == "cancel":
             dj.trace_cancel_refusal(a.id)
         elif a.cmd == "decide":
@@ -209,7 +247,7 @@ def main():
         sys.exit(NO_JOBFAIL)
     try:
         if a.cmd == "start":
-            cmd_start(a)
+            cmd_start(a, review_grant)
         elif a.cmd == "list":
             print(dj.jobs_summary(dj.local_tz_name()))
         elif a.cmd == "show":

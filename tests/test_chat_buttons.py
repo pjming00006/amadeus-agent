@@ -20,6 +20,7 @@ from chat import chat_idle  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 from devjobs import job_failures  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
+from devjobs import pr_sub_turns  # noqa: E402
 
 h = None
 
@@ -155,6 +156,18 @@ class RealCardsTest(unittest.TestCase):
         self.ok(sent["text"], [sent["buttons"]])
         other = msg(sent["text"].replace("ab12cd", "ffffff"), [sent["buttons"]])
         self.assertFalse(button_ok(other, "chat:retry:ab12cd", "retry", "ab12cd"))
+
+    def test_pr_subscription_revoke(self):
+        kept = {"id": "0123abcd", "repo": "r", "bind": {"pr": 7}, "note": "Tell me.", "grants": ["pr.review"]}
+        text = pr_sub_turns.card_text({"pr": {"number": 7}}, kept)
+        from chat.owner_notice import CommandButton
+        rows = [rendered([CommandButton("Revoke", "revoke_pr_sub", "0123abcd")])]
+        self.assertEqual(rows, [[("Revoke", "chat:subrevoke:0123abcd")]])
+        self.ok(text, rows)
+        self.assertFalse(button_ok(msg(text.replace("0123abcd", "ffffffff"), rows), "chat:subrevoke:0123abcd",
+                                   "subrevoke", "0123abcd"))
+        self.assertFalse(button_ok(msg(text, [[("Got it", "chat:subrevoke:0123abcd")]]), "chat:subrevoke:0123abcd",
+                                   "subrevoke", "0123abcd"))
 
     def test_pr_conflicts_card(self):
         for pr, waiting in (({"number": 7, "title": "One", "files": ["a"]}, 0),

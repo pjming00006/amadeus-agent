@@ -69,7 +69,8 @@ provider_install() {
 # investigation is still refused (here and by `ra-turn sign`). `activity` too: it trusts only root-owned
 # host log files, which the sandbox also shows as uid 65534 (it dropped the host half). `recall` too: the transcript
 # store is root:agent 0750, and the sandbox drops the agent group. `loops` too: it reads root's turn records (who
-# may write the open-loops board) and writes the board in the agent's state dir. None of the five
+# may write the open-loops board) and writes the board in the agent's state dir. `pr-sub` too: it reads root's
+# turn records and calls `sudo ra-turn sign sub`, like agent-dev. None of the six
 # reaches further than the agent user and sudoers already allow. For all of these, only a single plain
 # command matches: pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
 # hence ra-email --body-file and lib/prompts/agent-tasks.md's "one plain command" rule. It grants nothing beyond
@@ -89,7 +90,8 @@ prefix_rule(pattern=["agent-tasks"], decision="allow")
 prefix_rule(pattern=["agent-dev"], decision="allow")
 prefix_rule(pattern=["activity"], decision="allow")
 prefix_rule(pattern=["recall"], decision="allow")
-prefix_rule(pattern=["loops"], decision="allow")'
+prefix_rule(pattern=["loops"], decision="allow")
+prefix_rule(pattern=["pr-sub"], decision="allow")'
 codex_ensure_rules() {
   local dir f tmp rules=$CODEX_RULES
   # Let host turns submit an eval without giving the sandbox write access to the eval state.

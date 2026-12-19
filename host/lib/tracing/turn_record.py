@@ -4,7 +4,8 @@ root sign what a turn asks for (ra_common/signed.py).
 started(p, kind): accounts.start_chat calls it right after provider_chat started (RA_TASK_KIND), before the
 bridge writes the prompt to its stdin; for the kinds in RECORDED it runs `sudo -n /usr/local/bin/ra-turn begin KIND PID`
 (+ CHAT/CONV/ACCOUNT/AGENT for a peer_mail turn that resumes a conversation: ra-email's peer delegations; + the
-firing task's id, RA_TASK_ID, for a task, followup or checkin run).
+firing task's id, RA_TASK_ID, for a task, followup or checkin run; + "SUB/PR", RA_TASK_ID too, for a PR subscription
+event that may use its pr.review grant).
 A failure stops the turn before it saw anything (fail closed): a jobfail turn must be read-only, and a follow-up's
 run must not be able to set more follow-ups.
 
@@ -47,6 +48,7 @@ RA_TURN = "/usr/local/bin/ra-turn"
 RECORDED = turn.KINDS
 READ_ONLY = turn.READ_ONLY
 TASK_KINDS = turn.TASK_KINDS
+SUB_KINDS = turn.SUB_KINDS
 TIMEOUT = 20
 CGROUP_FS = "/sys/fs/cgroup"
 STRAY_PASSES = 5  # a stray that keeps forking gets this many SIGKILL rounds
@@ -67,10 +69,16 @@ def task_arg(env):
     return task if turn.TASK_ID.fullmatch(task) else None
 
 
+def sub_arg(env):
+    """A PR subscription event turn's "SUB/PR" for `ra-turn begin` (the bridge set RA_TASK_ID), or None."""
+    sub = str((env or {}).get("RA_TASK_ID") or "")
+    return sub if turn.SUB.fullmatch(sub) else None
+
+
 def record(kind, pid, run=None, origin=None):
     """Record provider_chat process `pid` as a `kind` turn (origin: its conversation, ORIGIN_KINDS only; or the
     firing task's id, TASK_KINDS only). -> None, or why it couldn't."""
-    extra = origin and kind in (*turn.ORIGIN_KINDS, *turn.TASK_KINDS)
+    extra = origin and kind in (*turn.ORIGIN_KINDS, *turn.TASK_KINDS, *turn.SUB_KINDS)
     argv = ["sudo", "-n", RA_TURN, "begin", kind, str(pid)] + ([origin] if extra else [])
     try:
         p = (run or subprocess.run)(argv, capture_output=True, text=True, timeout=TIMEOUT)
@@ -88,7 +96,7 @@ def started(p, kind, kill_wait=10, run=None, env=None):
     if kind not in RECORDED:
         return None
     problem = record(kind, p.pid, run, origin_arg(env) if kind in turn.ORIGIN_KINDS
-                     else task_arg(env) if kind in TASK_KINDS else None)
+                     else task_arg(env) if kind in TASK_KINDS else sub_arg(env) if kind in turn.SUB_KINDS else None)
     if not problem:
         return None
     chat_turn.kill_group(p)
@@ -181,9 +189,21 @@ def _json_answer(out, problem, refused):
 
 
 def sign(what, obj, run=None, trace_id=None):
-    """Root's signature for an agent-tasks request (what="task": the signed request) or a new dev job ("job": its
-    "signed" stamp). -> (dict, problem, refused)."""
+    """Root's signature for an agent-tasks request (what="task": the signed request), a new dev job ("job": its
+    "signed" stamp) or a new PR subscription ("sub": root's signed copy). -> (dict, problem, refused)."""
     return _json_answer(*_root(["sign", what], obj, run, trace_id))
+
+
+def verify_sub(sub_id, run=None, trace_id=None):
+    """Root's copy of PR subscription `sub_id` (the chat bridge only) while valid and not ended.
+    -> (dict, problem, refused)."""
+    return _json_answer(*_root(["verify", "sub"], {"id": sub_id}, run, trace_id))
+
+
+def end_sub(sub_id, reason, run=None, trace_id=None):
+    """Root ends PR subscription `sub_id` (the chat bridge, or the owner's chat turn with reason "cancelled").
+    -> (dict, problem, refused)."""
+    return _json_answer(*_root(["end", "sub"], {"id": sub_id, "reason": reason}, run, trace_id))
 
 
 def check_job(job, run=None, trace_id=None, *, inspect_only=False):

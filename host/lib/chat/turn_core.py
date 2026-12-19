@@ -68,10 +68,11 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
     RA_PLATFORM       the chat platform of RA_CHAT_ID ("telegram"; unset with no chat): agent-tasks sends it with
                       the chat id, tg-send picks its notice adapter by it (docs/architecture/chat-channels.md)
-    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail"; root
-                      records all but "decision": lib/tracing/turn_record.py
+    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail", "prsub";
+                      root records all but "decision": lib/tracing/turn_record.py
     RA_TASK_ID        a scheduled run's task id (task, followup, checkin): root records it with the turn, and signs
-                      it with agent-tasks requests (the wake bot checks that task's grants; never this variable)
+                      it with agent-tasks requests (the wake bot checks that task's grants; never this variable);
+                      a prsub turn's "SUB/PR" (lib/devjobs/pr_sub_turns.py: root reads its pr.review grant)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_GPU_READY      1 when the bridge saw the GPU box healthy, or woke it (lib/chat/gpu_wake.py): don't wake it again
     RA_TRACE_ID       the request's trace id (lib/tracing/tracing.py): inherited by the agent's commands, kept by
@@ -106,7 +107,7 @@ from chat import chat_handoff
 from chat import DEFAULT_PLATFORM, channel_platform, gpu_wake
 import host_config  # same directory
 import job_routes
-from devjobs import job_failures
+from devjobs import job_failures, pr_sub_turns
 from chat import mail_turns
 from chat import chat_files, chat_quotes, reply_prefix
 from ra_common import Failed, destinations
@@ -259,6 +260,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
             turn = current_turn()
     if task_kind in turn_record.TASK_KINDS and trace.get("task_id"):
         launch["task_id"] = trace["task_id"]  # root records the firing task with the turn (its grants: wake-bot)
+    elif task_kind in turn_record.SUB_KINDS and trace.get("sub_turn"):
+        launch["task_id"] = trace.pop("sub_turn")  # "SUB/PR": the PR subscription's pr.review grant (ra-turn)
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
@@ -363,6 +366,8 @@ def handle(channel, allowed, state, msg, turn=None):
         return chat_decisions.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("jobfail"):
         return job_failures.run(sys.modules[__name__], channel, agents, msg, state, turn.lock, allowed=allowed)
+    if msg.get(pr_sub_turns.KIND):
+        return pr_sub_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     if msg.get("mail"):
         return mail_turns.run(sys.modules[__name__], channel, agents, msg, state, turn.lock)
     inbound = None
@@ -435,8 +440,10 @@ def handle(channel, allowed, state, msg, turn=None):
 
 
 def turn_kind(body):
-    """"task" (never aborted by /new; task idle clock): scheduled, mail, jobfail and decision turns; else "chat"."""
-    return "task" if any(body.get(k) for k in ("task", "mail", "jobfail", chat_decisions.KIND)) else "chat"
+    """"task" (never aborted by /new; task idle clock): scheduled, mail, jobfail, decision and PR subscription
+    turns; else "chat"."""
+    return "task" if any(body.get(k) for k in ("task", "mail", "jobfail", chat_decisions.KIND,
+                                               pr_sub_turns.KIND)) else "chat"
 
 
 def current_selection(state, key, *, preserve_route=False):

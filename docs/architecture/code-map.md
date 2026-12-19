@@ -105,7 +105,8 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
-wake-bot/src/grants.py          Task grants: what a task's own runs may do (checkin.create), set only at creation
+wake-bot/src/grants.py          zipped from host/rootlib/ra_common/grants.py: what a task's runs (checkin.create) or a PR
+                                subscription's event turns (pr.review) may do, set only at creation; root reads it too
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
 host/lib/chat/settings_barrier.py  Per-chat wait for setting changes, with a 10-second limit
@@ -127,6 +128,8 @@ host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in p
 host/lib/prompts/host-tools/checkins.md guidance for setting a one-time question about the owner's plan
 host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall` (vs `activity`)
 host/lib/prompts/host-tools/loops.md when to add, update and close open-loops board items with `loops`
+host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conversation with `pr-sub`
+host/lib/prompts/pr-subscription.md  a PR subscription's read-only event turn (PR text in an untrusted block)
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -272,6 +275,11 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
                             also a finished job's decision card (report_decision, fresh decision route and choice buttons)
+host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
+                            from the owner's chat turn, binding (--pr/--job/--branch), events from each pr_sync scan
+                            and from a job's end (job_queue.finish_job), session-gone notice, decision-turn resume
+host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
+                            the subscribing conversation (pr.review: one review-only job), NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND);
@@ -336,6 +344,8 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             "Writers": the one helper per writer, all through activity_event.make)
 host/bin/loops              on the host, no sudo: list / add / update / close open-loops board items (JSON); who may
                             write from root's turn record; metadata-only loops.* actions
+host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a PR subscription (JSON); subscribe and
+                            cancel only in the owner's chat turn (root signs); metadata-only pr_sub.* actions
 host/bin/recall             on the host, no sudo: search / day / show the protected transcripts (what was said in earlier
                             turns), read-only, output as untrusted data, metadata-only recall.* actions
                             (docs/architecture/chat-channels.md "Searching transcripts")

@@ -27,7 +27,7 @@ from chat import email_relay, gateway_budget_notice, gpu_idle_notice, mail_turns
 from chat.bridge_controls import Controls, command_name
 from chat.bridge_handoff import Handoff
 from chat.bridge_workers import Workers
-from devjobs import job_failures
+from devjobs import job_failures, pr_sub_turns
 from tracing import tracing
 
 log = host_config.log
@@ -154,7 +154,7 @@ class Bridge(Controls, Handoff, Workers):
                 self.ci_tick()
                 self.poll(wait)
                 # spooled turns, decisions, pinned cards, GPU idle and gateway budget notices
-                for feature in (mail_turns, job_failures, chat_decisions, overview, group_cards,
+                for feature in (mail_turns, job_failures, pr_sub_turns, chat_decisions, overview, group_cards,
                                 gpu_idle_notice, gateway_budget_notice):
                     feature.tick(self)
                 self.idle_tick()

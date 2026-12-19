@@ -31,7 +31,9 @@ in is skipped with a "↪️ Sent here" line under the label.
 
 Decision turns (lib/devjobs/dev_job_decision.py): report_decision spools a job that needs an early or final
 choice. The bridge starts a fresh, read-only conversation on the decision route, in the origin chat when
-available. Its reply carries the owner's choice buttons. If no profile answers, the bridge sends the findings
+available; for a PR a conversation subscribed to (lib/devjobs/pr_subscriptions.py take_decision) it resumes that
+conversation instead (subscribed_decision), with the same card, buttons and choices. A failed job whose PR has a
+subscription gets that subscription's event in place of an investigation (why_not). Its reply carries the owner's choice buttons. If no profile answers, the bridge sends the findings
 and buttons itself. These turns use task id "jobdecide-<id>" and done key "<id>.decide" and don't count
 toward the investigation limit.
 
@@ -51,12 +53,13 @@ import re
 import secrets
 import threading
 import time
+import types
 from datetime import datetime, timezone
 
 import accounts  # same directory
 import job_routes
 from chat import chat_selection
-from devjobs import dev_job_cards, dev_job_decision, dev_job_gates
+from devjobs import dev_job_cards, dev_job_decision, dev_job_gates, pr_subscriptions
 import named_profiles
 import route_dispatch
 from chat import chat_delivery
@@ -192,6 +195,8 @@ def why_not(job, now, decide=False):
         return "it failed too long ago"
     if (job.get("origin") or {}).get("kind") == KIND:
         return "an investigation turn queued it"
+    if not decide and pr_subscriptions.reported(job["id"]):
+        return "a PR subscription reports it in its conversation"
     return None
 
 
@@ -437,6 +442,36 @@ def decision_card(job, label, reply="", recommendation=None, profile=None):
     return Detailed.build(summary, detail)
 
 
+def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state, lock):
+    """A subscribed PR's decision turn in the subscribing conversation (pr_subscriptions.take_decision): ->
+    (result like unattended_turn.dispatch's, (conv id, subscription record)), or None (no subscription waits for
+    this decision). The conversation can't be resumed: the subscription ends with its notice, and None too (the card
+    still comes from a fresh conversation)."""
+    taken = pr_subscriptions.take_decision(job["id"])
+    if not taken:
+        return None
+    kept, sub, ev = taken
+    chat = str(kept["origin"]["chat_id"])  # the card still goes where decision cards go (msg["chat_id"])
+    origin = pr_subscriptions.resumable(state, lock, chat, kept, agents)
+    if not origin:
+        pr_subscriptions.trace("turn", "skipped", "not_resumable", ev["trace_id"], sub=sub["id"])
+        pr_subscriptions.gone(notices, msg["chat_id"], sub, ev, msg.get("user_id"))
+        return None
+    cid, dest, session, options, _ = origin
+    trace.update(origin_trace_id=ev["trace_id"])
+    pr_subscriptions.trace("turn", "ok", "started", ev["trace_id"], sub=sub["id"], event="job", grant=False)
+    text = pr_subscriptions.decision_context(kept, sub, ev) + prompt_text
+    reply = tb.run_agent(dest.agent, session, text, chat, msg.get("user_id"), account=dest.account,
+                         trace=trace, task_kind=KIND, conv_id=cid, model=dest.alias, **options)
+    if reply[2] is not None or trace.get("outcome") == "error" or not reply[0]:
+        pr_subscriptions.trace("turn", "skipped", "resume_failed", ev["trace_id"], sub=sub["id"])
+        pr_subscriptions.gone(notices, msg["chat_id"], sub, ev, msg.get("user_id"))
+        return None
+    selected = types.SimpleNamespace(agent=dest.agent, candidate=types.SimpleNamespace(id=dest.ref.id),
+                                     destination=types.SimpleNamespace(account=dest.account))
+    return (selected, reply, trace), (cid, sub, text, chat)
+
+
 def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock):
     """Deliver and index the decision reply, or deliver the digest when no profile can answer."""
     chat, owner = msg["chat_id"], msg.get("user_id")
@@ -444,13 +479,17 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
     prompt_text = decision_prompt(job)
     transcript_prompt = f"{label}\n\n{job.get('task') or ''}"
     outcome = "refused"
-    try:
-        candidates = route_dispatch.plan("decision", tb.default_agent())
-        result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
-    except job_routes.RouteError:
-        job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=task["id"])
-        result = None
-        outcome = "error"
+    subscribed = subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state, lock)
+    if subscribed:
+        result, subscribed = subscribed
+    else:
+        try:
+            candidates = route_dispatch.plan("decision", tb.default_agent())
+            result, _ = unattended_turn.dispatch(tb, agents, msg, run, prompt_text, trace, KIND, candidates)
+        except job_routes.RouteError:
+            job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=task["id"])
+            result = None
+            outcome = "error"
     selected, session, reply, recommendation = None, None, "", None
     if result:
         selected, (session, raw_reply, limit), trace = result
@@ -484,7 +523,13 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock)
     dev_job_gates.remember_card(job["id"], "decision", sent,
                                 dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),
                                 {button.token: button.label for button in buttons}, card)
-    if reply:
+    if reply and subscribed:
+        cid, sub, text, sub_chat = subscribed
+        conv_id = unattended_turn.park_resumed(tb, state, lock, sub_chat, cid, sent, task, agent,
+                                               selected.destination.account, session, text, reply) or cid
+        unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
+                                      profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)
+    elif reply:
         conv_id = unattended_turn.park_reply(tb, state, lock, sent, task, selected, session, prompt_text, reply)
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, agent=agent,
                                       profile_id=selected.candidate.id, conv_id=conv_id, sent=sent, reply=reply)

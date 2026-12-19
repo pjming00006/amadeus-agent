@@ -2,13 +2,15 @@
 """ra-turn: record which bridge turn a process is, where the agent can't change it (ra_common/turn.py), and sign
 only what that turn may ask for (ra_common/signed.py).
 
-  sudo ra-turn begin KIND PID [ORIGIN|TASK]
+  sudo ra-turn begin KIND PID [ORIGIN|TASK|SUB/PR]
                                  the chat bridge's main process, right after it starts provider_chat (PID, its own
                                  child) and before it sends the prompt: KIND is jobfail (a failed dev job's
                                  read-only investigation), followup (a follow-up's run) or peer_mail (a
                                  correspondent's email); ORIGIN (peer_mail only): CHAT/CONV/ACCOUNT/AGENT of the
                                  conversation it runs in, what ra-email records for a peer draft proposed there;
-                                 TASK (task, followup, checkin): the firing task's id, signed as origin_task
+                                 TASK (task, followup, checkin): the firing task's id, signed as origin_task;
+                                 SUB/PR (prsub, a PR subscription's read-only event turn): the subscription and PR
+                                 whose pr.review grant the turn may use (sign job)
   sudo ra-turn status [PID]      the recorded kind PID (default: the caller) runs in, or "none"
   sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
                                  wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
@@ -17,6 +19,14 @@ only what that turn may ask for (ra_common/signed.py).
                                  Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
   sudo ra-turn sign decision     agent-dev decide: the owner's choice for a finished dev job ({"job",
                                  "choice"} on stdin) -> the signed decision; refused where `sign job` is
+  sudo ra-turn sign sub          pr-sub subscribe / agent-dev start --subscribe: a new PR subscription (JSON on stdin)
+                                 -> root's signed copy, kept in SECRETS_DIR/pr-subscriptions/<id>.json (the one that
+                                 counts). Only from the owner's own chat turn (no recorded kind, under a chat
+                                 bridge turn)
+  sudo ra-turn verify sub        the chat bridge, before a subscription's FYI card or event turn ({"id"} on stdin):
+                                 root's copy while it is valid and not ended, else refused (3)
+  sudo ra-turn end sub           end a subscription ({"id", "reason"} on stdin): the chat bridge (Revoke tap, a
+                                 merged or closed PR, a session gone) or the owner's own chat turn (pr-sub cancel)
   sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
                                  stdin): root's copy of the job when the fields a Retry takes are still what root
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
@@ -115,7 +125,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, agent_profiles, approval, files, routes, signed, trace, turn  # noqa: E402
+from ra_common import activity, agent_profiles, approval, files, grants, routes, signed, trace, turn  # noqa: E402
 
 USAGE = __doc__.split("\n\n")[1]
 SECRETS_DIR = "/srv/agent/secrets"
@@ -125,6 +135,9 @@ CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
 KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 DECISION_DIR = os.path.join(SECRETS_DIR, "dev-jobs-decision-points")
+SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
+SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
+END_REASONS = ("revoked", "cancelled", "merged", "closed", "session_gone", "no_pr", "card_failed", "unverified")
 JOBS_UNIT = "remote-agent-jobs.service"
 JOBS_CGROUP = f"/system.slice/{JOBS_UNIT}"  # agentctl's JOBS_UNIT
 
@@ -163,6 +176,66 @@ def keep_job(job, iat):
                         json.dumps(signed.kept_copy(job, iat), ensure_ascii=False, sort_keys=True))
 
 
+def sub_path(sid):
+    return os.path.join(SUB_DIR, f"{sid}.json")
+
+
+def read_sub(sid):
+    """Root's kept copy of subscription `sid`, or None."""
+    if not (isinstance(sid, str) and signed.SUB_ID(sid)) or not os.path.lexists(sub_path(sid)):
+        return None
+    try:
+        kept = json.loads(files.read_private(sub_path(sid), SUB_DIR, text=True))
+    except ValueError:
+        return None
+    return kept if isinstance(kept, dict) and kept.get("id") == sid else None
+
+
+def write_sub(kept):
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(SUB_DIR)
+    files.write_private(sub_path(kept["id"]), json.dumps(kept, ensure_ascii=False, sort_keys=True))
+
+
+def in_bridge_turn():
+    """The process that ran sudo runs under one of the chat bridge's turns (ra_common/turn.py bridge_turns)."""
+    turns = set(turn.bridge_turns(turn.bridge_main_pid()))
+    return bool(turns) and bool(turns & set(turn.ancestry(os.getpid())))
+
+
+def sub_subject(kept):
+    bind = kept.get("bind") or {}
+    return (f"#{bind['pr']}" if "pr" in bind else f"job {bind['job']}" if "job" in bind else "a branch") + \
+        f" in {kept.get('repo')}"
+
+
+def cmd_sign_sub(req, kind, now):
+    with approval.Lock(SUB_LOCK):
+        if read_sub(req.get("id")) or (isinstance(req.get("id"), str) and os.path.lexists(sub_path(req["id"]))):
+            raise Refused("this subscription id is taken; run the command again")
+        out = signed.sign_sub(load_key(), req, kind, now, in_bridge_turn())
+        write_sub(out)
+    trace.trace(sub=out["id"], grant=",".join(out["grants"]) or None)
+    activity.record("github", "subscribe", "started", out["id"], "agent", sub_subject(out),
+                    {"repo": out["repo"], "grants": out["grants"]}, tool="ra-turn")
+    return out
+
+
+def review_sub(kind):
+    """sign_job's subscription for a prsub turn: {"kept", "pr", "turn"} from root's record and copy, or None."""
+    if kind != grants.SUB_KIND:
+        return None
+    sub = turn.sub_of()
+    if not sub:
+        return None
+    kept = read_sub(sub["id"])
+    try:
+        kept = signed.check_sub(load_key(), kept) if kept else None
+    except Refused:
+        kept = None
+    return dict(sub, kept=kept)
+
+
 def cmd_sign(what, stdin, now):
     kind = turn.kind_of()  # this process's own ancestry: the turn that ran sudo (Failed: records unreadable)
     trace.trace(f"turn.sign_{what}", kind=kind or "none")
@@ -187,12 +260,64 @@ def cmd_sign(what, stdin, now):
             if "decision" in kept:
                 raise Refused("this job already has a decision")
         trace.trace(choice=out["choice"])
+    elif what == "sub":
+        out = cmd_sign_sub(req, kind, now)
     else:
         trace.trace(job=job_id_of(req))
-        out = signed.sign_job(load_key(), req, kind, now)
+        sub = review_sub(kind)
+        out = signed.sign_job(load_key(), req, kind, now, sub)
+        if sub and sub.get("kept"):  # the pr.review grant: one review job per event turn
+            trace.trace(sub=sub["id"], grant="pr.review")
+            with approval.Lock(SUB_LOCK):
+                kept = read_sub(sub["id"])
+                kept["reviews"] = (kept.get("reviews") or [])[-signed.SUB_REVIEWS_KEPT + 1:] + [sub["turn"]]
+                write_sub(kept)
         prune_kept_jobs(now)
         keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_verify_sub(stdin):
+    trace.trace("turn.verify_sub")
+    if turn.sudo_caller() != turn.bridge_main_pid():
+        raise Refused("only the chat bridge verifies a subscription")
+    req = read_stdin(stdin)
+    sid = req.get("id") if isinstance(req.get("id"), str) and signed.SUB_ID(req["id"]) else None
+    trace.trace(sub=sid or "other")
+    kept = read_sub(sid)
+    if not kept:
+        raise Refused("root has no copy of this subscription")
+    print(json.dumps(signed.check_sub(load_key(), kept), ensure_ascii=False))
+    return 0
+
+
+def cmd_end_sub(stdin, now):
+    trace.trace("turn.end_sub")
+    bridge = turn.sudo_caller() == turn.bridge_main_pid()
+    if not bridge:
+        kind = turn.kind_of()
+        if kind is not None or turn.detached() or not in_bridge_turn():
+            raise Refused("only the chat bridge or the owner's own chat turn ends a subscription")
+    req = read_stdin(stdin)
+    sid = req.get("id") if isinstance(req.get("id"), str) and signed.SUB_ID(req["id"]) else None
+    reason = req.get("reason") if req.get("reason") in END_REASONS else None
+    trace.trace(sub=sid or "other", why=reason)
+    if not reason or (not bridge and reason != "cancelled"):
+        raise Refused("not a reason to end a subscription")
+    with approval.Lock(SUB_LOCK):
+        kept = read_sub(sid)
+        if not kept:
+            raise Refused("root has no copy of this subscription")
+        if kept.get("ended"):
+            print(json.dumps({"ok": True, "already": True}))
+            return 0
+        kept["ended"] = {"at": int(now), "reason": reason}
+        write_sub(kept)
+    activity.record("github", "unsubscribe", "cancelled" if reason in ("revoked", "cancelled") else "done", sid,
+                    "owner" if reason in ("revoked", "cancelled") else "system", sub_subject(kept),
+                    {"reason": reason}, tool="ra-turn")
+    print(json.dumps({"ok": True}))
     return 0
 
 
@@ -396,9 +521,10 @@ def run(argv, stdin=None, now=None):
             raise Refused(f"not a process id: {pid!r}") from None
         print(turn.kind_of(pid) or "none")
         return 0
-    ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"], ["decision"])) or \
+    ok = (cmd == "begin" and len(args) in (2, 3)) or \
+        (cmd == "sign" and args in (["task"], ["job"], ["decision"], ["sub"])) or \
         (cmd in ("check", "inspect", "verify", "continue", "migrate") and args == ["job"]) or \
-        (cmd in ("attest", "check") and args == ["decision"])
+        (cmd in ("attest", "check") and args == ["decision"]) or (cmd in ("verify", "end") and args == ["sub"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -413,7 +539,9 @@ def run(argv, stdin=None, now=None):
     if cmd == "inspect":
         return cmd_check_job(stdin, now, inspect_only=True)
     if cmd == "verify":
-        return cmd_verify_job(stdin, now)
+        return cmd_verify_sub(stdin) if args == ["sub"] else cmd_verify_job(stdin, now)
+    if cmd == "end":
+        return cmd_end_sub(stdin, now)
     if cmd == "continue":
         return cmd_continue_job(stdin, now)
     if cmd == "attest":
@@ -423,10 +551,11 @@ def run(argv, stdin=None, now=None):
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
-    extra = args[2] if len(args) == 3 else None  # a task kind's firing task id, else the turn's origin
-    task_kind = args[0] in turn.TASK_KINDS
-    r = turn.begin(args[0], args[1], caller, turn.bridge_main_pid(), origin=None if task_kind else extra,
-                   task=extra if task_kind else None)
+    extra = args[2] if len(args) == 3 else None  # a task kind's firing task id, a prsub's SUB/PR, else the origin
+    task_kind, sub_kind = args[0] in turn.TASK_KINDS, args[0] in turn.SUB_KINDS
+    r = turn.begin(args[0], args[1], caller, turn.bridge_main_pid(),
+                   origin=None if task_kind or sub_kind else extra, task=extra if task_kind else None,
+                   sub=extra if sub_kind else None)
     files.journal("ra-turn", f"turn {r['kind']}: pid {r['pid']} (uid {caller}, {r['cgroup'] or 'no cgroup'})")
     print(f"recorded: {r['kind']} turn, process {r['pid']}")
     return 0
@@ -437,6 +566,7 @@ REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "
                   "turn.sign_decision": ("job", "decide"), "turn.check_decision": ("job", "decide"),
                   "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
                   "turn.continue_job": ("job", "queue"), "turn.migrate_job": ("job", "run"),
+                  "turn.sign_sub": ("github", "subscribe"), "turn.end_sub": ("github", "unsubscribe"),
                   "turn.begin": ("chat", "turn")}
 REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked (a decide: the agent ran it)
 
