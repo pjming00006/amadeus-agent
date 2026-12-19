@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 
+from ra_common.text import Detailed
+
 TOP_N = 5
 _ce = None
 
@@ -96,12 +98,13 @@ def report(today=None):
     total = sum(services.values())
     lines = [f"💵 AWS bill: {money(total, unit)}", f"Period: {period_label(start, end)} ({what}, whole account)"]
     top = sorted(((a, n) for n, a in services.items() if round(a, 2) != 0), reverse=True)
+    breakdown = []
     for amount, name in top[:TOP_N]:
-        lines.append(f"  {money(amount, unit)}  {short_service(name)}")
+        breakdown.append(f"  {money(amount, unit)}  {short_service(name)}")
     if len(top) > TOP_N:
         rest = sum(a for a, _ in top[TOP_N:])
         n = len(top) - TOP_N
-        lines.append(f"  {money(rest, unit)}  {n} other service{'s' if n > 1 else ''}")
+        breakdown.append(f"  {money(rest, unit)}  {n} other service{'s' if n > 1 else ''}")
 
     # Estimate for the whole current month: actuals so far (through yesterday) + forecast from today.
     try:
@@ -112,4 +115,4 @@ def report(today=None):
         lines.append(f"Forecast: not available yet ({error_text(e)})")
 
     lines.append("Cost Explorer data lags ~24h; today isn't included. Each /bill costs $0.02 (2 API calls).")
-    return "\n".join(lines)
+    return Detailed.build("\n".join(lines), "\n".join(breakdown))

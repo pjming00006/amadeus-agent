@@ -523,7 +523,9 @@ class HostTest(Base):
         email_relay.run_repo_created(notice_sender(tg), body, runner)
         self.assertEqual(self.agentctl_calls[-1], ("clone", f"{OWNER}/notes"))
         self.assertEqual(len(sent), 1)
-        self.assertIn(f"{OWNER}/notes: cloned into ~/workspace/notes", sent[0][1])
+        result = sent[0][1]
+        self.assertTrue(result.startswith(f"✅ Repo cloned\nRepo: {OWNER}/notes\nSaved to: ~/workspace/notes"))
+        self.assertIn("main @ abc1234", result.detail)
         self.assertEqual(self.main("--list-pending")[1].strip(), "(no repo requests waiting)")
         with self.assertRaises(rr.Refused):  # used up
             self.main("--created", stdin=json.dumps(body["repo_created"]).encode())
@@ -535,7 +537,12 @@ class HostTest(Base):
         self.clone_rc = 128
         code, out, _ = self.main("--created", stdin=json.dumps(self.queued[0]["repo_created"]).encode())
         self.assertEqual(code, 1)
-        self.assertIn("cloning it failed", json.loads(out.strip().splitlines()[-1])["text"])
+        result = json.loads(out.strip().splitlines()[-1])
+        self.assertTrue(result["detailed"])
+        summary, detail = result["text"].split("── Details ──")
+        self.assertIn("cloning it failed", summary)
+        self.assertIn("Retry from an SSM shell", summary)
+        self.assertIn("main @ abc1234", detail)
 
     def test_created_only_for_our_own_requests(self):
         with self.assertRaises(rr.Refused):

@@ -590,6 +590,16 @@ def title_entities(text):
     return [{"type": "bold", "offset": 0, "length": n}] if n else []
 
 
+def notice_entities(text, detail="", title=True):
+    """A literal notice. A missing, truncated or ambiguous range stays fully visible."""
+    entities = title_entities(text) if title else []
+    if detail and text.count(detail) == 1:
+        before, _, after = text.partition(detail)
+        if before.endswith("\n") and (not after or after.startswith("\n")):
+            entities.append({"type": "expandable_blockquote", "offset": size(before), "length": size(detail)})
+    return entities
+
+
 def card_html(text):
     """A card's Markdown -> Telegram HTML: **bold** -> <b>, md_escape()'s backslash escapes -> the character,
     everything else literal (HTML-escaped, line breaks kept). Unlike to_html(), nothing else is parsed, so

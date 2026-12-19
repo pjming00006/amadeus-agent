@@ -827,7 +827,7 @@ def preview_zone(meta):
 def render_preview(meta, h):
     """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
     tz = preview_zone(meta)
-    lines = [f"📅 Approve this calendar change? (request {meta['id']})",
+    lines = ["📅 Approve this calendar change?",
              f"Action: {VERB[meta['action']]}",
              f"Calendar: {meta['calendar']}" + (f" ({meta['account']})" if meta.get("account") else "")]
     if meta["action"] == "add":
@@ -850,9 +850,9 @@ def render_preview(meta, h):
             if ev.get("recurring"):
                 lines.append("⚠ Only this occurrence of a recurring event.")
     lines += ["Guests: none; Google emails nobody.",
-              f"Expires: {moment(datetime.datetime.fromtimestamp(meta['expires'], tz))}  ·  hash {h}",
+              f"Expires: {moment(datetime.datetime.fromtimestamp(meta['expires'], tz))}",
               "Nothing changes in your calendar until you tap Approve."]
-    text = "\n".join(lines)
+    text = approval.Detailed.build("\n".join(lines), f"Calendar request {meta['id']}\nHash: {h}")
     if len(text.encode("utf-16-le")) // 2 > PREVIEW_LIMIT:
         raise Refused("the request doesn't fit one Telegram message (shorten the description)")
     return text
@@ -1024,7 +1024,7 @@ def take_request(token, now):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not approval.matches_preview(render_preview(meta, h), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         link_request_trace(meta)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
@@ -1083,7 +1083,7 @@ def apply_approval(token, now=None, cfg=None):
         _approved = None
     outcome("changed", request=rid, action=action, calendar=meta["calendar"], event_id=out.get("id") or
             (meta.get("event") or {}).get("id"))
-    lines = [DONE[action], f"Request: {rid}", f"Event: {title}"]
+    lines = [DONE[action], f"Event: {title}"]
     tz = preview_zone(meta)
     if action == "delete":
         lines.append(f"Was: {when_of(meta['event'], tz)}")
@@ -1091,6 +1091,7 @@ def apply_approval(token, now=None, cfg=None):
         lines.append(f"When: {when_of(meta['body'], tz)}")
     if out.get("htmlLink"):
         lines.append(f"Link: {clean(out['htmlLink'], 500)}")
+    lines.append(f"Request: {rid}")
     return "\n".join(lines)
 
 
@@ -1124,7 +1125,7 @@ def cmd_approval(stdin):
             {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
-    print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
+    print(json.dumps(approval.notice_result(text, code, notified), ensure_ascii=False))
     return code
 
 

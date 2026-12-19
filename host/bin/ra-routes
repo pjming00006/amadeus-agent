@@ -551,8 +551,8 @@ def profile_preview(meta, h):
         references = reference_summary(meta["profile_id"], meta["profile_ref_count"], refs)
     else:
         references = ["Used by: " + ", ".join(refs)] if refs else []
-    return "\n".join([
-        f"🤖 Change agent profile? (request {meta['id']})",
+    return approval.Detailed.build("\n".join([
+        "🤖 Change agent profile?",
         f"Profile: {meta['profile_id']}",
         *([f"Based on: {meta['profile_source']}"] if "profile_source" in meta else []),
         f"Now: {meta['profile_was']}",
@@ -562,8 +562,8 @@ def profile_preview(meta, h):
            "A refused model shows when the profile first runs."]
           if meta.get("profile_model_check") == "skipped" else []),
         *(["Saved references keep this ID. The retired profile cannot run."] if meta["op"] == "retire" else []),
-        f"Expires: {moment(meta['expires'])}  ·  hash {h}",
-        "Nothing changes until you tap Approve."])
+        f"Expires: {moment(meta['expires'])}",
+        "Nothing changes until you tap Approve."]), f"Agent request {meta['id']}\nHash: {h}")
 
 
 def apply_profile_tap(meta, token):
@@ -686,15 +686,15 @@ def render_preview(meta, h):
     if "mode" in meta and meta["kind"] != destinations.CHAT:
         default = "default (down if ranked, top if off-list)" if meta["v"] < 3 else "down"
         extra.append(f"Fallback: {meta['mode'] or default}")
-    return "\n".join([
-        f"🧭 Change job routing? (request {meta['id']})",
+    return approval.Detailed.build("\n".join([
+        "🧭 Change job routing?",
         f"Work: {routes.LABELS[meta['kind']]}",
         f"Now: {previous}",
         f"New: {new}",
         *extra,
         "Asked by: the agent, in a chat turn",
-        f"Expires: {moment(meta['expires'])}  ·  hash {h}",
-        "Nothing changes until you tap Approve."])
+        f"Expires: {moment(meta['expires'])}",
+        "Nothing changes until you tap Approve."]), f"Agent request {meta['id']}\nHash: {h}")
 
 
 def invoke_bot(payload):
@@ -808,7 +808,7 @@ def take_request(token, now):
         raise Refused(f"request {rid} doesn't match the approved one")
     if meta["expires"] <= now:
         raise Refused(f"request {rid} expired")
-    if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
+    if not approval.matches_preview(render_preview(meta, h), token["p"]):
         raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
     used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
     files.write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))

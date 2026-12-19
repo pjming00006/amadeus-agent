@@ -528,9 +528,9 @@ Telegram) and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/sr
 - after a tap the message gets `<emoji> <Result>` appended (`✅ Confirmed: ...`, `🗑 Cancelled`), keeping the
   title bold.
 
-Two kinds of message stay unformatted on purpose: the ra-email/ra-drive/ra-app/ra-calendar approval previews and the /sendas
-menu, because their taps are only honoured on a message without formatting entities (and a preview is
-re-rendered and compared byte for byte). `tests/test_system_messages.py` keeps CJK text out of every
+Keep the decision, target, warnings and outcome visible. A card can mark one secondary section
+for an expandable blockquote. Approval taps must match the producer's exact range and preview.
+The `/sendas` menu and repo creation preview stay plain. `tests/test_system_messages.py` keeps CJK text out of every
 Telegram-facing module.
 
 ### Usage-limit fallback

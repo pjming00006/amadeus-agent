@@ -411,9 +411,9 @@ class RequestBase(Base):
         prop = [c["calendar_proposal"] for c in self.bot.calls if "calendar_proposal" in c][-1]
         return prop["id"], prop["hash"], prop["text"]
 
-    def tap(self, data, text, user=42, secret="s", markup=None):
+    def tap(self, data, text, user=42, secret="s", markup=None, entities=None):
         cq = {"id": "q1", "from": {"id": user}, "data": data,
-              "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": text, "entities": entities,
                           "reply_markup": support.approval_markup(data) if markup is None else markup}}
         h._secrets["telegram-webhook-secret"] = "s"
         return telegram_bot.handle_telegram({"body": json.dumps({"callback_query": cq})},
@@ -462,13 +462,13 @@ class AddTest(RequestBase):
         rid, rh, text = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30",
                                      "--location", "Salon", "--description", "Ask for Sam")
         self.assertEqual(self.cal.writes(), [])
-        self.assertTrue(text.startswith(f"📅 Approve this calendar change? (request {rid})\nAction: ADD a new event\n"
+        self.assertTrue(text.startswith("📅 Approve this calendar change?\nAction: ADD a new event\n"
                                         f"Calendar: primary ({OWNER})\nTitle: Haircut\nWhen: "), text)
         self.assertIn(" 11:00 – 11:30 P", text)
         self.assertIn("Where: Salon", text)
         self.assertIn("── description ──\nAsk for Sam\n── end ──", text)
         self.assertIn("Guests: none; Google emails nobody.", text)
-        self.assertTrue(text.endswith("Nothing changes in your calendar until you tap Approve."))
+        self.assertIn("Nothing changes in your calendar until you tap Approve.\n── Details ──", text)
         self.assertNotIn("UTC", text)
         self.assertIn(rid, self.ok("--list-pending"))
 
@@ -486,7 +486,8 @@ class AddTest(RequestBase):
                                             "start": {"dateTime": f"{D}T11:00:00", "timeZone": TZ.key},
                                             "end": {"dateTime": f"{D}T11:30:00", "timeZone": TZ.key}})
         notice = [c["calendar_notice"]["text"] for c in self.bot.calls if "calendar_notice" in c][-1]
-        self.assertTrue(notice.startswith(f"✅ Event added\nRequest: {rid}\nEvent: Haircut\nWhen: "), notice)
+        self.assertTrue(notice.startswith("✅ Event added\nEvent: Haircut\nWhen: "), notice)
+        self.assertIn(f"Request: {rid}", notice)
         self.assertIn("Link: https://www.google.com/calendar/event?eid=", notice)
         code, result, _ = self.approve(self.token(rid, rh, text))
         self.assertEqual(code, 3)
@@ -767,8 +768,8 @@ class EndToEndTest(RequestBase):
         self.wire_lambda()
         rid, rh, _ = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30")
         method, shown = self.tg[-1]
-        self.assertNotIn("entities", shown)  # no bold title: the tap checks for automatic entities only
-        self.tap(f"calendar:a:{rid}:{rh}", shown["text"].replace("\n", "\r\n") + " ")
+        self.assertEqual([e["type"] for e in shown["entities"]], ["expandable_blockquote"])
+        self.tap(f"calendar:a:{rid}:{rh}", shown["text"], entities=shown["entities"])
         body, = self.queued
         code, result, err = self.approve(body["calendar_approval"])
         self.assertEqual(code, 0, err)

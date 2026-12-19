@@ -80,7 +80,8 @@ from devjobs.dev_job_git import vault_git_disabled
 from devjobs.github_auth import GitHubRateLimited
 import host_config  # same directory
 from tracing import tracing
-from chat.notice_format import BUTTON, notice, sync_button
+from chat.notice_format import BUTTON, Detailed, notice, sync_button
+from ra_common.text import clip_units, one_line
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-sync.json"
 CARD_ID = re.compile(r"[0-9a-f]{8}")
@@ -442,7 +443,10 @@ def mark_out_of_date(notices, card, why):
     if card.get("message_id") and card.get("text"):
         try:
             message = notices.message_ref(owner_notice.Origin(card["chat_id"]), card["message_id"])
-            notices.edit_notice(message, f"{card['text']}\n\n🗑 Out of date: {why}.")
+            original = Detailed.restore(card["text"])
+            footer = f"\n🗑 Out of date: {why}."
+            notices.edit_notice(message, original.with_footer(footer) if isinstance(original, Detailed)
+                                else f"{original}\n{footer}")
         except Exception as e:  # noqa: BLE001  (a tap on it is still refused: the card isn't live)
             log(f"PR conflicts card: couldn't mark it out of date: {e!r}")
 
@@ -450,18 +454,21 @@ def mark_out_of_date(notices, card, why):
 def card_message(repo, base, base_sha, pr, card, waiting=0):
     """(text, button rows) of the conflicts card for one PR ({"number", "title", "files", "cause", "overlaps"})."""
     from devjobs.dev_job_sync import files_line
-    lines = [f"#{pr['number']} · {short(pr['title'])}", f"  Conflicts: {files_line(pr['files'])}",
-             "  Validate: not run (conflicts)"]
+    count = len(pr["files"])
+    files = files_line([one_line(path, 256) for path in pr["files"]])
+    detail = [f"Base: {base} {base_sha[:7]}", f"Conflicts: {files}"]
     if pr.get("cause"):
-        lines.append(f"  Likely cause: {pr['cause']}")
+        detail.append(f"Likely cause: {one_line(pr['cause'])}")
+    overlap = None
     if pr.get("overlaps"):
-        lines.append(f"  Overlaps: {', '.join(f'#{n}' for n in pr['overlaps'][:5])} (same files; likely another "
-                     "sync after this one)")
-    tail = ([f"{waiting} more conflicting PRs wait for their turn." if waiting > 1 else
-             "1 more conflicting PR waits for its turn."] if waiting else []) + \
-        [f"Sync merges {base} into the branch in a dev job, then reviews the merge."]
-    text = notice(f"⚠️ PR conflicts with {base}", ("Repo", repo), ("Base", f"{base} {base_sha[:7]}")) + \
-        "\n\n" + "\n".join(lines) + "\n\n" + "\n".join(tail)
+        overlap = f"Overlaps: {', '.join(f'#{n}' for n in pr['overlaps'][:5])} (same files; likely another sync after this one)"
+    wait = (f"{waiting} more conflicting PRs wait for their turn." if waiting > 1 else
+            "1 more conflicting PR waits for its turn." if waiting else None)
+    summary = notice(f"⚠️ PR conflicts with {base}", ("Repo", repo), f"#{pr['number']} · {one_line(pr['title'], 200)}",
+                     f"{count} conflicting file{'s' if count != 1 else ''} · Validate: not run (conflicts)",
+                     f"Sync merges {base} into the branch in a dev job, then reviews the merge.",
+                     "Ignore skips this PR at this base commit.", overlap, wait)
+    text = Detailed.build(summary, clip_units("\n".join(detail), 2400))
     return text, [[(sync_button(pr["number"]), f"chat:sync:{card}:{pr['number']}"),
                    (BUTTON["ignore"], f"chat:syncignore:{card}")]]
 

@@ -236,12 +236,13 @@ class ScanTest(GitCase):
         self.assertEqual(self.scan(), 76)
         (text,) = self.cards()
         self.assertEqual(text, "\n".join([
-            "⚠️ PR conflicts with main", "Repo: r", f"Base: main {sha[:7]}", "",
-            "#76 · Activity log", "  Conflicts: 2 files: f.txt, g.txt", "  Validate: not run (conflicts)",
-            "  Likely cause: #75 Approvals go to the chat",
-            "  Overlaps: #77, #81 (same files; likely another sync after this one)", "",
-            "1 more conflicting PR waits for its turn.",
-            "Sync merges main into the branch in a dev job, then reviews the merge."]))
+            "⚠️ PR conflicts with main", "Repo: r", "#76 · Activity log",
+            "2 conflicting files · Validate: not run (conflicts)",
+            "Sync merges main into the branch in a dev job, then reviews the merge.",
+            "Ignore skips this PR at this base commit.",
+            "Overlaps: #77, #81 (same files; likely another sync after this one)",
+            "1 more conflicting PR waits for its turn.", "── Details ──", f"Base: main {sha[:7]}",
+            "Conflicts: 2 files: f.txt, g.txt", "Likely cause: #75 Approvals go to the chat"]))
         card = self.card_id()
         rows = self.tg.sent[-1]["buttons"]
         self.assertEqual(rows, [[("Sync #76", f"chat:sync:{card}:76"), ("Ignore", f"chat:syncignore:{card}")]])
@@ -273,7 +274,10 @@ class ScanTest(GitCase):
         self.assertEqual(self.scan(), 76)
         FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", draft=True), pr(77, "agent/b-bbbbbb")]
         self.assertEqual(self.scan(), 77)
-        self.assertEqual(self.edits()[-1][2].splitlines()[-1], "🗑 Out of date: #76 is a draft now.")
+        updated = self.edits()[-1][2]
+        self.assertEqual(updated.splitlines()[-1], "🗑 Out of date: #76 is a draft now.")
+        self.assertIn("Conflicts:", updated.detail)
+        self.assertNotIn("Out of date", updated.detail)
         FakeGitHub.ready_times = {76: ["2026-12-02T08:00:00Z"]}  # ready again, now after #77
         FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa"), pr(77, "agent/b-bbbbbb")]
         self.assertEqual(self.scan(), None)  # #77's card stays
@@ -398,7 +402,7 @@ class ProgressionTest(GitCase):
                 mock.patch.object(dev_jobs, "GitHub", lambda a, repo: self.gh):
             self.assertEqual(pr_sync.ignore(card, notice_sender(self.tg), 1), "r")
             self.assertTrue(pr_sync.wait_for_rescans())
-        self.assertEqual(self.cards()[-1].split("\n")[4], "#78 · A change")  # the rescan sent #78's card
+        self.assertEqual(self.cards()[-1].split("\n")[2], "#78 · A change")  # the rescan sent #78's card
         self.assertEqual(self.edits(), [])  # the ignored card isn't touched (the Lambda marked it)
         self.assertIsNone(pr_sync.ignore(card, notice_sender(self.tg), 1))  # a second Ignore changes nothing
         self.assertTrue(self.tap(f"{card}:76").startswith("⚠️ Card out of date"))

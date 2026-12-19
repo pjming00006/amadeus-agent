@@ -164,6 +164,17 @@ class JobCardsTest(unittest.TestCase):
         self.assertIn("Selected profile: claude-main", text)
         self.assertIn("Error: boom", text)
 
+    def test_verbose_job_keeps_warning_before_log_tail(self):
+        log = self.tmp / "job.log"
+        log.write_text("old line\n" + "line <&> 😀\n" * 15)
+        j = job("abcdef", "failed", "2026-12-02T02:02:00Z", error="check failed", branch="agent/example")
+        text = cards.describe(j, verbose=True, now=NOW, tz_name=LA, log_path=log)
+        self.assertIn("Error: check failed", text.removesuffix(text.detail))
+        self.assertIn("Branch: agent/example", text.detail)
+        self.assertIn("Log (last 15 lines)", text.detail)
+        self.assertEqual(text.detail.count("line <&> 😀"), 15)
+        self.assertNotIn("old line", text)
+
     def test_new_jobs_keep_long_titles(self):
         j = dev_jobs.new_job("r", "task", LONG_TITLE, "claude", "main")
         self.assertEqual(j["title"], LONG_TITLE)

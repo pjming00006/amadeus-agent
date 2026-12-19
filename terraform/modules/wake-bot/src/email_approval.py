@@ -87,6 +87,7 @@ import unicodedata
 
 import activity
 import cards
+from ra_common.text import Detailed
 import chats
 import handler as h
 import owner_decision
@@ -215,6 +216,7 @@ def handle_proposal(req, kind="email"):
     # (ra-email says so with "allow": false; the preview names the addresses it would allow).
     rows = [row for row in k["buttons"] if not (kind == "email" and req.get("allow") is False
                                                 and any(letter == "a" for letter, _ in row))]
+    detail = cards.detail_section(text) if req.get("detailed") is True else ""
     separate_line = None
     if reason:
         line = delivery_note(("approval", kind), reason)
@@ -222,8 +224,7 @@ def handle_proposal(req, kind="email"):
             text = f"{text}\n{line}"
         else:
             separate_line = line  # Keep a full-size preview intact and show its routing line just before it.
-    # PLAIN (no title): the tap checks the preview has no formatting beyond the platform's automatic links.
-    card = cards.Card(chat, text, cards.actions(kind, rows, did, dh))
+    card = cards.Card(chat, text, cards.actions(kind, rows, did, dh), detail=detail)
     r = send_routed(card, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"),
                     separate_line=separate_line)
     if not r.ok:
@@ -245,10 +246,12 @@ def handle_notice(req, kind="email"):
         return {"ok": False, "error": "bad notice"}
     line = delivery_note(("approval", kind), reason) if reason else None
     room = TG_MAX - (1 + utf16_len(line) if line else 0)
-    text = text.encode("utf-16-le")[:2 * room].decode("utf-16-le", errors="ignore")
+    if utf16_len(text) > room:
+        text = text.encode("utf-16-le")[:2 * (room - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
+    detail = cards.detail_section(text) if req.get("detailed") is True else ""
     if line:
         text = with_note(text, line)
-    result = send_routed(cards.Card(chat, text, style=cards.TITLED), asked=asked, kind=kind, reason=reason,
+    result = send_routed(cards.Card(chat, text, style=cards.TITLED, detail=detail), asked=asked, kind=kind, reason=reason,
                          trace_id=req.get("trace_id"))
     return {"ok": result.ok}
 
@@ -309,9 +312,26 @@ def handle_callback(tap, kind="email"):
         print(f"rejected {kind} callback from {user_id}")
         record("refused", "not allowed")
         return cards.ack(tap, "Not allowed.")
+    retry_footer = routing_footer = None
+    if text and kind == "email":
+        preview, _, footer = text.rpartition("\n")
+        if preview and footer.startswith(EMAIL_QUOTA_FOOTER):
+            retry_footer, text = footer, preview
+    if text and tap.private:
+        preview, _, footer = text.rpartition("\n")
+        if kind == "peer":
+            recognized = MAIL_FALLBACK_FOOTER.fullmatch(footer)
+        else:
+            recognized = any(footer == delivery_note(("approval", kind), reason) for reason in REASONS)
+        if preview and recognized:
+            routing_footer, text = footer, preview  # Root still compares the entire original preview.
+    # A folded tap signs a separate digest. Neither injected line breaks in a normalized
+    # preview nor a forged marker in plain-only content can authorize a different boundary.
+    folded = tap.markup != cards.PLAIN
+    valid_format = not folded or cards.matches_detail(tap, cards.detail_section(text))
     # The tapped button must carry the label handle_proposal gives that action: with the bot token the agent
     # could put "Discard" on a send/share/approve button, or a button on a message of its own.
-    if (not text or tap.markup != cards.PLAIN or (kind == "email" and (type(tap.message) is not int or tap.message <= 0))
+    if (not text or not valid_format or (kind == "email" and (type(tap.message) is not int or tap.message <= 0))
             or not tap.label_is(*filter(None, (k["labels"][tap.action], k.get("old_labels", {}).get(tap.action))))):
         print(f"{kind} callback on a message that can't be a preview")
         record("refused", "not the request's own preview")
@@ -324,21 +344,8 @@ def handle_callback(tap, kind="email"):
         record("failed", "approvals aren't set up")
         return cards.ack(tap, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
     record("discarded" if action == "discard" else "approved")
-    retry_footer = routing_footer = None
-    if kind == "email":
-        preview, _, footer = text.rpartition("\n")
-        if preview and footer.startswith(EMAIL_QUOTA_FOOTER):
-            retry_footer, text = footer, preview
-    if tap.private:
-        preview, _, footer = text.rpartition("\n")
-        if kind == "peer":
-            recognized = MAIL_FALLBACK_FOOTER.fullmatch(footer)
-        else:
-            recognized = any(footer == delivery_note(("approval", kind), reason) for reason in REASONS)
-        if preview and recognized:
-            routing_footer, text = footer, preview  # Root still compares the entire original preview.
     token = {"v": 1, "id": rid, "h": tap.token, "a": action, "exp": int(time.time()) + APPROVAL_TTL,
-             "p": preview_sha(text), "u": user_id}
+             "p": Detailed.restore(text).digest() if folded else preview_sha(text), "u": user_id}
     if kind == "email":
         # Root requires a card-specific MAC on the buttons before accepting a quota footer.
         token.update(card=f"{chat_id}:{tap.message}",

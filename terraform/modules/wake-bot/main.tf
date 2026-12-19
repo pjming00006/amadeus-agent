@@ -20,6 +20,7 @@ data "archive_file" "bot" {
         "task_preferences.py"        = "${path.module}/../../../host/lib/task_preferences.py"
         "ra_common/__init__.py"      = "${path.module}/../../../host/rootlib/ra_common/__init__.py"
         "ra_common/owner_tz.py"      = "${path.module}/../../../host/rootlib/ra_common/owner_tz.py"
+        "ra_common/text.py"          = "${path.module}/../../../host/rootlib/ra_common/text.py"
         "ra_common/user_settings.py" = "${path.module}/../../../host/rootlib/ra_common/user_settings.py"
         "destinations.py"            = "${path.module}/../../../host/rootlib/ra_common/destinations.py"
       },

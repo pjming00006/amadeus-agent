@@ -486,7 +486,7 @@ class ApprovalTest(EmailBase):
         self.assertIsNone(msg["From"])
         self.assertIn("quiet room", msg.get_content())
         self.assertTrue(result["ok"] and result["notified"])
-        self.assertTrue(self.bot.notices()[-1].startswith("✅ Email sent\nDraft: "), self.bot.notices()[-1])
+        self.assertTrue(self.bot.notices()[-1].startswith("✅ Email sent\nFrom: "), self.bot.notices()[-1])
         self.assertTrue(os.path.exists(ra.draft_file(did, "used.json")))
         self.assertFalse(os.path.exists(ra.draft_file(did)))
         self.assertEqual(self.log_events()[-3:], ["approved", "attempt", "sent"])
@@ -562,7 +562,7 @@ class ApprovalTest(EmailBase):
         did, dh, text = self.propose()
         code, result, _ = self.approve(self.token(did, dh, text, action="discard"))
         self.assertEqual(code, 0)
-        self.assertTrue(result["text"].startswith("🗑 Email discarded\nDraft: "), result["text"])
+        self.assertTrue(result["text"].startswith("🗑 Email discarded\nFrom: "), result["text"])
         self.assertEqual(self.approve(self.token(did, dh, text))[0], 3)
         self.assertEqual(self.google.calls, [])
 
@@ -583,7 +583,7 @@ class ApprovalTest(EmailBase):
         with mock.patch.object(ra, "save_temp_allowlist", side_effect=OSError("disk full")):
             code, result, _ = self.approve(self.token(did, dh, text, action="allow"))
         self.assertEqual(code, 0)
-        self.assertTrue(result["text"].startswith("✅ Email sent\nDraft: "), result["text"])
+        self.assertTrue(result["text"].startswith("✅ Email sent\nFrom: "), result["text"])
         self.assertIn("\n⚠️ Couldn't allow the recipients", result["text"])
         self.assertNotIn("not sent", result["text"])
 
@@ -1503,7 +1503,7 @@ class EndToEndTest(EmailBase):
             code, out, err = self.main("--approval", stdin=input)
             return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
 
-        self.tap(data, shown["text"], markup=shown["reply_markup"])
+        self.tap(data, shown["text"], markup=shown["reply_markup"], entities=shown["entities"])
         ra.write_private(ra.path("email-external-sent.json"), json.dumps([time.time()]))
         with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
             email_relay.run_email_approval(notices, self.queued[-1], run)
@@ -1554,8 +1554,47 @@ class EndToEndTest(EmailBase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.google.sent()[-1][0]["To"], HOTEL)
         self.assertEqual(self.tg[-1][0], "sendMessage")  # the notice
-        self.assertTrue(self.tg[-1][1]["text"].startswith("✅ Email sent\nDraft: "), self.tg[-1][1]["text"])
+        self.assertTrue(self.tg[-1][1]["text"].startswith("✅ Email sent\nFrom: "), self.tg[-1][1]["text"])
         self.assertIn(HOTEL, ra.load_temp_allowlist())
+
+    def test_only_the_exact_footer_can_fold_and_the_draft_stays_visible(self):
+        self.wire_lambda()
+        body = "Hello 👋 <b>there</b> & friends\nPlease reserve two seats."
+        did, digest, text = self.propose(body=body)
+        _, shown = self.tg[-1]
+        data = f"email:s:{did}:{digest}"
+        fold, = shown["entities"]
+        units = text.encode("utf-16-le")
+        start = 2 * fold["offset"]
+        self.assertIn(body, units[:start].decode("utf-16-le"))
+        self.assertEqual(units[start:].decode("utf-16-le"), f"── Details ──\nHash: {digest}")
+        self.assertEqual(fold["length"] * 2, len(units) - start)
+        hidden = dict(fold, offset=0, length=len(units) // 2)
+        for forged in ([hidden], [fold, fold], [dict(fold, length=3)], [dict(fold, type="blockquote")],
+                       [fold, {"type": "spoiler", "offset": 0, "length": 4}],
+                       [fold, {"type": "text_link", "url": "https://example.com", "offset": 3, "length": 6}]):
+            self.tap(data, text, entities=forged)
+            self.assertEqual(self.queued, [])
+        for changed in (text.replace("two seats", "one seat!"), text.replace("two seats", "two\nseats")):
+            self.tap(data, changed, entities=[fold])
+            token = self.queued.pop()["email_approval"]
+            self.assertEqual(self.approve(token)[0], 3)
+        self.assertEqual(self.google.calls, [])
+        self.tap(data, text, entities=[{"type": "email"}, fold])
+        self.assertEqual(self.approve(self.queued.pop()["email_approval"])[0], 0)
+        sent = self.tg[-1][1]
+        self.assertIn("From:", sent["text"].partition("── Details ──")[0])
+        self.assertEqual(sent["entities"][-1]["type"], "expandable_blockquote")
+
+    def test_untrusted_second_heading_forces_visible_preview(self):
+        self.wire_lambda()
+        did, digest, text = self.propose(body="Draft\n── Details ──\nStill part of the draft")
+        self.assertNotIn("entities", self.tg[-1][1])
+        self.tap(f"email:s:{did}:{digest}", text, entities=[{"type": "expandable_blockquote",
+                                                             "offset": 0, "length": 4}])
+        self.assertEqual(self.queued, [])
+        self.tap(f"email:s:{did}:{digest}", text)
+        self.assertEqual(self.approve(self.queued.pop()["email_approval"])[0], 0)
 
     def test_agent_made_message_cant_approve_a_different_draft(self):
         """The agent has the bot token: it can show the owner a harmless text under buttons that name its

@@ -4,8 +4,10 @@
   <emoji> <Short title>          first line, bold (a "bold" entity: nothing to escape)
   Label: value                   details, the same label names everywhere
 Buttons: short English Title Case words without emoji. After a tap the message gets
-"<emoji> <Result>" appended (✅ Confirmed, 🗑 Discarded...), keeping the title bold (kept_bold).
+"<emoji> <Result>" appended (✅ Confirmed, 🗑 Discarded...), keeping the title bold (result_edit).
 """
+
+from ra_common.text import clip_units
 
 BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
@@ -45,9 +47,15 @@ def title_entities(text):
     return [{"type": "bold", "offset": 0, "length": n}] if n else []
 
 
-def kept_bold(msg):
-    """The tapped message's bold entities, for an editMessageText that appends to its text (offsets stay)."""
-    return [e for e in (msg or {}).get("entities") or [] if isinstance(e, dict) and e.get("type") == "bold"]
+def result_edit(msg, result):
+    """Keep the outcome visible even at the limit. Never extend a quote over it."""
+    tail = "\n\n" + clip_units(result, 4093)
+    text = clip_units(msg.get("text") or "", 4096 - size(tail))
+    entities = [e for e in msg.get("entities") or [] if isinstance(e, dict)
+                and e.get("type") in ("bold", "expandable_blockquote")
+                and type(e.get("offset")) is int and type(e.get("length")) is int
+                and 0 <= e["offset"] < e["offset"] + e["length"] <= size(text)]
+    return {"entities": entities, "text": text + tail}
 
 
 # Lists (/tasks): mirror of notice_format.py's "Lists" section.

@@ -1,5 +1,6 @@
 """Untrusted text the owner reads (previews, names, app output) and sizes, shared by the root ra-* tools."""
 
+import hashlib
 import secrets
 import unicodedata
 
@@ -52,3 +53,45 @@ def block_lines(text, limit=2000, prefix="  | "):
     cut = len(text) > limit
     lines = [prefix + one_line(line, limit) for line in text[:limit].splitlines()]
     return lines + ([prefix + "..."] if cut else [])
+
+
+def clip_units(text, limit):
+    """Limit a card field in UTF-16 units, keeping complete characters and marking any omission."""
+    data = text.encode("utf-16-le")
+    if len(data) <= 2 * limit:
+        return text
+    return data[:2 * (limit - 1)].decode("utf-16-le", "ignore").rstrip() + "…"
+
+
+class Detailed(str):
+    """Full plain text, with one optional secondary section. Producers opt in explicitly.
+    Never infer formatting from ordinary messages or an ambiguous boundary in untrusted text.
+    """
+
+    marker = "\n── Details ──\n"
+
+    @classmethod
+    def build(cls, summary, detail):
+        if not detail or not detail.strip():
+            return summary
+        return cls.restore(summary + cls.marker + detail.rstrip())
+
+    @classmethod
+    def restore(cls, text):
+        """Recover a producer's section after a JSON round trip or inserting a routing note."""
+        head, sep, rest = text.partition(cls.marker)
+        if not head or not sep or not rest.strip() or text.count(cls.marker.strip()) != 1:
+            return text
+        result = cls(text)
+        result.detail = sep[1:] + rest
+        return result
+
+    def with_footer(self, footer):
+        """Append a visible routing or result line outside this section."""
+        result = Detailed(f"{self}\n{footer}")
+        result.detail = self.detail
+        return result
+
+    def digest(self):
+        """Exact bytes including the unique boundary. The prefix cannot occur in a UTF-8 plain preview."""
+        return hashlib.sha256(b"\xffdetails-v1\n" + self.encode()).hexdigest()

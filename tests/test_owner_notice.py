@@ -8,6 +8,7 @@ import support  # noqa: F401
 from chat import (  # noqa: E402
     chat_delivery, chat_titles, dev_chat, owner_notice, telegram_api, telegram_format, telegram_groups, telegram_notices,
 )
+from chat.notice_format import Detailed  # noqa: E402
 from chat.text_turn import Destination, MessageRef  # noqa: E402
 
 TRACE = "t_" + "a" * 16
@@ -32,6 +33,42 @@ class OwnerNoticeTest(unittest.TestCase):
                 with self.assertRaises(owner_notice.DeliveryError):
                     self.channel.send_text(owner_notice.Origin(address), "Update")
             self.client.call.assert_not_called()
+
+    def test_literal_details_keep_utf16_offsets_and_outcome_visible(self):
+        summary = "⚠️ Job failed 😀\nCheck the PR before merging."
+        card = Detailed.build(summary, "Log: <&>\n**literal** 😀")
+        self.assertEqual(str(card), summary + "\n── Details ──\nLog: <&>\n**literal** 😀")
+        sent = self.channel.send_text(owner_notice.Private(42), card)
+        params = self.client.call.call_args.kwargs
+        self.assertNotIn("parse_mode", params)
+        title, quote = params["entities"]
+        self.assertEqual([title["type"], quote["type"]], ["bold", "expandable_blockquote"])
+        self.assertEqual(params["text"].encode("utf-16-le")[2 * quote["offset"]:].decode("utf-16-le"), card.detail)
+        self.channel.finish_card(sent.messages[0], card, "✅ Done", presentation=params["entities"])
+        edited = self.client.call.call_args.kwargs
+        self.assertTrue(edited["text"].endswith("\n\n✅ Done"))
+        self.assertEqual(edited["entities"], params["entities"])
+        self.assertEqual(quote["offset"] + quote["length"], telegram_format.size(card))
+        for plain in (str(card), Detailed.build(summary, " "), Detailed.build(card, "ambiguous")):
+            self.channel.send_text(owner_notice.Private(42), plain)
+            self.assertEqual(self.client.call.call_args.kwargs["entities"], [title])
+
+    def test_notice_fallback_and_long_button_result(self):
+        card = Detailed.build("🛠 Job abc123 needs a decision\nReview the draft.", "😀" * 3000)
+        button = owner_notice.CommandButton("+1 Round", "decide_job", "abc123:more1")
+        self.client.call.side_effect = [{"ok": False, "error_code": 400, "description": "can't parse entities"},
+                                        {"ok": True, "result": {"message_id": 7}}, {"ok": True}]
+        sent = self.channel.send_text(owner_notice.Private(42), card, buttons=[button])
+        self.assertFalse(sent.failed)
+        first, retry = [call.kwargs for call in self.client.call.call_args_list]
+        self.assertEqual(first.pop("entities")[-1]["type"], "expandable_blockquote")
+        self.assertEqual(first, retry)
+        self.assertTrue(first["text"].endswith("…"))
+        self.assertLessEqual(telegram_format.size(first["text"]), telegram_notices.TEXT_LIMIT - 350)
+        self.channel.finish_card(sent.messages[0], first["text"], "✅ Done " + "😀" * 3000)
+        edited = self.client.call.call_args.kwargs
+        self.assertIn("\n\n✅ Done", edited["text"])
+        self.assertLessEqual(telegram_format.size(edited["text"]), telegram_notices.TEXT_LIMIT)
 
     def test_command_card_keeps_buttons_and_title_together_and_removes_buttons_on_edit(self):
         title = "🛠 Job abc123 needs a decision"

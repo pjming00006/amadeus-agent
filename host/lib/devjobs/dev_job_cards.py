@@ -9,7 +9,7 @@ import host_config  # same directory
 from devjobs.dev_job_decision import choice_text, pending
 from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
-from chat.notice_format import compact_duration, shorten
+from chat.notice_format import Detailed, compact_duration, shorten
 
 MAX_ROUNDS = 3  # default, including jobs admitted before per-job budgets
 
@@ -189,6 +189,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
     pin = job.get("profile_id")
     route = (("Profile pin", chat_selection.name(pin) if pin else "Default"),
              ("Selected profile", profile_label(job)))
+    details = []
     for label, value in (*route,
                          ("Dev model", job.get("run_dev_model")), ("Review model", job.get("run_review_model")),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
@@ -198,8 +199,13 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None, *, waits
                          ("Unread files", ", ".join(job.get("unread_files") or [])),
                          ("Error", job.get("error"))):
         if value:
-            text += f"\n{label}: {value}"
+            if label in ("Repo", "Keep hold", "Mode", "Unread files", "Error"):
+                text += f"\n{label}: {value}" if label != "Error" else f"\nError: {shorten(value)}"
+                if label != "Error" or shorten(value) == value:
+                    continue
+            details.append(f"{label}: {value}")
     if log_path and log_path.exists():
-        tail = log_path.read_text(errors="replace").strip().splitlines()[-15:]
-        text += "\n\nLog:\n" + "\n".join(tail)
-    return text
+        log = log_path.read_text(errors="replace").strip().splitlines()
+        if log:
+            details += ["Log:" if len(log) <= 15 else "Log (last 15 lines):", *log[-15:]]
+    return Detailed.build(text, "\n".join(details))

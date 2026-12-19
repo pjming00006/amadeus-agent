@@ -535,6 +535,7 @@ class TasksTest(unittest.TestCase):
         other_msg = self.confirmation(other)
         out = self.create(schedule="cron(0 9 ? * MON-FRI *)", summary="Weekdays 09:00")
         real = self.confirmation(out)
+        self.assertEqual(real["text"].count("Remind the owner to call mom"), 1)
         on = f"task:on:{out['id']}"
         confirm_only = {"inline_keyboard": [[{"text": "Confirm", "callback_data": on}]]}
         cases = {
@@ -543,6 +544,8 @@ class TasksTest(unittest.TestCase):
             "no keyboard": {k: v for k, v in real.items() if k != "reply_markup"},
             "relabelled": dict(real, reply_markup={"inline_keyboard": [[{"text": "Cancel", "callback_data": on}]]}),
             "edited text": dict(real, text=real["text"].replace("Remind the owner to call mom", "Say hi")),
+            "hidden prompt": dict(real, entities=[*real["entities"], {"type": "expandable_blockquote",
+                                                                       "offset": 21, "length": 10}]),
             "hidden formatting": dict(real, entities=[{"type": "spoiler", "offset": 0, "length": 5}]),
         }
         for why, m in cases.items():

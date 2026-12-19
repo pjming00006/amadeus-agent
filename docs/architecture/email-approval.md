@@ -92,10 +92,12 @@ sequenceDiagram
   message, or whose subject, body or attachment names contain invisible characters (controls, format
   characters such as zero-width space/joiners, U+FEFF, soft hyphen, bidi controls and the tag block,
   variation selectors and other default-ignorables), is refused; the preview also replaces any such
-  character by `U+FFFD`. CRLF bodies are normalised to LF. The Lambda sends it as plain text. On the tap, Telegram hands the
-  Lambda the message's text; the Lambda signs its SHA-256 (after NFC and whitespace collapsing, which Telegram
-  may change), and refuses messages with hidden formatting entities (spoilers, text links …). The host
-  re-renders the preview and requires the same hash.
+  character by `U+FFFD`. CRLF bodies are normalised to LF. The Lambda keeps the draft visible.
+  A folded tap must have a single expandable quote exactly over the details heading and hash.
+  The Lambda signs a distinct digest of the exact UTF-8 preview including that boundary. Root
+  re-renders the preview and checks the digest. A fully visible tap uses the original digest
+  after NFC and whitespace normalization. Spoilers, hidden links and other unexpected formatting
+  invalidate the tap.
 - **The key.** `make email-approval-key` first rotates the webhook secret (`wake-setup.sh telegram
   --new-webhook-secret`), then runs a Diffie-Hellman exchange (RFC 3526 group 14, stdlib; code in ra-email,
   loaded by `scripts/email-approval-key.sh` on the laptop) with root on the host over SSM Run Command
@@ -164,7 +166,7 @@ agent could misreport it; the signed confirmation and each draft's From line com
 ### Correspondent cards
 
 The host spools a root-owned preview with a stable request ID and request hash. The bridge
-posts it without formatting the preview. The Lambda checks the webhook secret, owner and
+keeps sender, subject and destination visible and can fold the stored path and identifiers. The Lambda checks the webhook secret, owner and
 button label and signs the tap in the `ra-mail-peer/v1` domain. Root checks the request and
 preview hashes, expiry, and single use. A Process tap also rechecks the current receive rule,
 off switch and loop pause before it queues a fresh mail turn. `/peer` changes use the

@@ -94,6 +94,27 @@ def msg_button(tap):
     return f"number {tap.labels[0]}" if tap.labels else "it"
 
 
+def job_summary(tap):
+    """Only a bold title and one exact secondary section. Check the target above the fold."""
+    if tap.markup in (cards.PLAIN, cards.TITLED):
+        return tap.text or ""
+    detail = cards.detail_section(tap.text)
+    if not cards.matches_detail(tap, detail, titled=True):
+        return ""
+    visible = tap.text.removesuffix(detail)
+    body = detail.partition("\n")[2]
+    if tap.kind == "jobdecision":
+        if ("\nOpen findings: " not in visible or "\nFiles " not in visible
+                or not body.startswith(("Agent assessment (unverified):\n", "· "))):
+            return ""
+    elif tap.kind == "chat":
+        if "\nIgnore skips this PR at this base commit." not in visible or not body.startswith("Base: "):
+            return ""
+    elif "\nLease: held by PR #" not in visible:
+        return ""
+    return visible
+
+
 def chat_button_ok(tap, verb, arg):
     """The tapped chat: button is one the bridge made: its label says what it does (the bridge's BUTTON
     names) and it sits under that card (its first line; a job's Retry under that job's failure message;
@@ -101,7 +122,7 @@ def chat_button_ok(tap, verb, arg):
     look-alike button or message ("Got it" that queues a sync job and is logged as the owner's choice),
     as for the email and deploy buttons. Not a MAC: the bridge runs as the agent's user, so no key there
     would be secret from it; the agent can still copy a whole card, and then the owner sees what it does."""
-    labels, text = tap.labels, tap.text
+    labels, text = tap.labels, job_summary(tap) if verb in ("sync", "syncignore") else tap.text
     if not labels or not isinstance(text, str) or not text:
         return False
     first = text.split("\n", 1)[0]
@@ -355,7 +376,7 @@ def handle_job_release_callback(tap):
         activity.record("job", action, "refused", jid, actor, subject, {"reason": "not_allowed"})
         return cards.ack(tap, "Not allowed.")
     labels = tap.labels
-    first = (tap.text or "").split("\n", 1)[0]
+    first = job_summary(tap).split("\n", 1)[0]
     titles = ({f"🛠 Job {jid} dependencies"} if kind == "after" else
               {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention")}
               | {f"❌ Job {jid} failed", f"🛠 Job {jid} lease"})
@@ -398,7 +419,7 @@ def handle_job_decision_callback(tap):
         record("refused", "not_allowed")
         return cards.ack(tap, "Not allowed.")
     text = tap.text or ""
-    first = text.split("\n", 1)[0].strip("*")
+    first = job_summary(tap).split("\n", 1)[0].strip("*")
     title = f"🛠 Job {jid} needs a decision"
     labels = tap.labels
     if (first != title and not first.startswith(title + " · ")) or not labels or any(

@@ -755,8 +755,9 @@ class DecisionTurnTest(BridgeBase):
         self.work_once()
         (card,) = self.tg.sent
         label, data = card["buttons"][1]
-        entities = [{"type": "bold", "offset": 0, "length": 32},
-                    {"type": "text_link", "offset": 40, "length": 8, "url": job["pr_url"]}]
+        from chat import telegram_format
+        entities = telegram_format.notice_entities(card["text"], card["text"].detail)
+        self.assertEqual(entities[-1]["type"], "expandable_blockquote")
         cq = {"id": "tap", "from": {"id": int(OWNER)}, "data": data, "message": {
             "message_id": card["ids"][0], "chat": {"id": int(OWNER), "type": "private"},
             "text": card["text"], "entities": entities,
@@ -784,6 +785,12 @@ class DecisionTurnTest(BridgeBase):
             mock.patch.object(dev_jobs, "GitHubAuth", DecisionAuth),
             mock.patch.object(dev_jobs, "GitHub", FakeGitHub),
         ):
+            moved = [entities[0], dict(entities[1], offset=entities[0]["length"] + 1)]
+            self.assertIsNone(tap("hidden", dict(cq, message=dict(cq["message"], entities=moved))))
+            forged = card["text"].replace("── Details ──\n", "").replace("Open findings: ", "── Details ──\nOpen findings: ")
+            hidden = "── Details ──" + forged.partition("── Details ──")[2]
+            self.assertIsNone(tap("moved", dict(cq, message=dict(cq["message"], text=forged,
+                                                                  entities=telegram_format.notice_entities(forged, hidden)))))
             for cached in ({}, {"prs": {job["repo"]: {"7": "open"}}}):
                 with (
                     mock.patch.object(dev_job_gates, "load", return_value=cached),

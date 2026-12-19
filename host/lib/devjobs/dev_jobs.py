@@ -76,7 +76,8 @@ from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: 
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
-from chat.notice_format import notice
+from chat.notice_format import Detailed, notice, shorten
+from ra_common.text import clip_units
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from devjobs.dev_job_pr import (FOLLOWUPS_SECTION, PR_FOOTER, PR_SECTIONS, blocking_findings,  # noqa: F401
                               extract_pr_body, format_findings, has_pr_sections, parse_review, pr_body)
@@ -200,7 +201,7 @@ def telegram_command(text, tz_name=None, *, on_outcome=None):
                 job_action({}, "cancel", "refused", "missing_id")
             return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
-            return "🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True, tz_name=tz_name)
+            return Detailed.restore("🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True, tz_name=tz_name))
         return request_cancel(parts[1], on_outcome=on_outcome)
     except (ValueError, FileNotFoundError):
         if on_outcome:
@@ -367,16 +368,25 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.logf.flush()
         log(f"job {self.job['id']}: {msg.splitlines()[0] if msg else ''}")
 
-    def tell(self, title, *lines, emoji="🛠", head=None, terminal=False):
+    def tell(self, title, *lines, emoji="🛠", head=None, terminal=False, detail=None):
         """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (notice_format)."""
         buttons = {}
         if terminal and self.job in dev_job_gates.held_leases(list_jobs(), dev_job_gates.load()):
             lines += (dev_job_gates.hold_notice(self.job),)
             buttons["buttons"] = dev_job_gates.release_buttons(self.job, "lease")
-        msg = notice(head or f"Job {self.job['id']} {title}", *lines)
-        self.note(msg)
+        summary = []
+        for line in lines:
+            if isinstance(line, tuple) and line[0] == "Reason" and isinstance(line[1], str):
+                reason = line[1]
+                if len(reason) > 200 or "\n" in reason:
+                    line = ("Reason", shorten(reason.splitlines()[0]))
+                    detail = "\n".join(filter(None, (reason, detail)))
+            summary.append(line)
+        msg = notice(head or f"Job {self.job['id']} {title}", shorten(self.job.get("title")), *summary)
+        self.note(Detailed.build(msg, detail))
         if self.tg:
-            dev_chat.send(self.tg, self.chat_id, f"{emoji} {msg}", self.owner, self.job["id"],
+            card = Detailed.build(f"{emoji} {msg}", clip_units(detail, 2500) if detail else "")
+            dev_chat.send(self.tg, self.chat_id, card, self.owner, self.job["id"],
                           trace_id=self.job.get("trace_id"), **buttons)
 
     def update(self, **kw):
@@ -773,7 +783,8 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
         else:
             runner.tell("done with findings", ("Review", f"still has findings after {job.get('round') or dev_job_cards.review_rounds(job)} rounds"),
                         ("Link", target), followups_detail, None if job.get("review_published") else review_note,
-                        format_findings(result, blocking_only=True)[:2500], emoji="⚠️", terminal=True)
+                        "Review the findings before merging.", detail=format_findings(result, blocking_only=True),
+                        emoji="⚠️", terminal=True)
     finally:
         if job.pop("checkpoint", None) or job.get("waiting"):
             job.pop("waiting", None)

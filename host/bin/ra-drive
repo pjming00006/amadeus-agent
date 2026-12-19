@@ -1317,7 +1317,7 @@ def permission_body(meta):
 def render_preview(meta, h):
     """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
     f = meta["file"]
-    lines = [f"📁 Approve this Google Drive share? (request {meta['id']})",
+    lines = ["📁 Approve this Google Drive share?",
              f"File: {clean(f['name'], 200)}",
              f"Type: {f['kind']}" + (f" · {size_text(f['size'])}" if f.get("size") is not None else "")
              + f" · owner {clean(f.get('owner') or '-', 100)}",
@@ -1330,9 +1330,9 @@ def render_preview(meta, h):
     else:
         lines += [f"Share with: {meta['to']}, who {ROLE_LABEL[meta['role']]} it",
                   f"Google emails them a notification: {'yes' if meta['notify'] else 'no'}"]
-    lines += [f"Expires: {utc(meta['expires'])}  ·  hash {h}",
+    lines += [f"Expires: {utc(meta['expires'])}",
               "Nothing is shared until you tap Share. Undo later in Drive: Share -> remove access."]
-    text = "\n".join(lines)
+    text = approval.Detailed.build("\n".join(lines), f"Share request {meta['id']}\nHash: {h}")
     if utf16_len(text) > PREVIEW_LIMIT:
         raise Refused("the request doesn't fit one Telegram message")
     return text
@@ -1423,7 +1423,7 @@ def take_request(token, now):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not approval.matches_preview(render_preview(meta, h), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         link_request_trace(meta)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
@@ -1469,14 +1469,14 @@ def apply_approval(token, now=None, cfg=None):
     finally:
         _share_approved = None
     outcome("shared", request=rid, file=f["id"], action=meta["action"], to=meta["to"], role=meta["role"])
-    text = f"✅ Shared\nRequest: {rid}\nFile: {label}\nWith: {who}"
+    text = f"✅ Shared\nFile: {clean(f['name'], 200)}\nWith: {who}"
     try:
         link = drive.file(f["id"], "id,webViewLink").get("webViewLink")
         if link:
             text += f"\nLink: {link}"
     except (Failed, Refused):
         pass
-    return text
+    return approval.Detailed.build(text, f"Request: {rid}\nID: {f['id']}")
 
 
 def cmd_approval(stdin):
@@ -1509,7 +1509,7 @@ def cmd_approval(stdin):
             {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
-    print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
+    print(json.dumps(approval.notice_result(text, code, notified), ensure_ascii=False))
     return code
 
 

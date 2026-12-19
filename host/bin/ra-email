@@ -1085,19 +1085,20 @@ def render_preview(meta, h):
     for a in meta.get("attachments") or []:
         name = a["name"] if len(a["name"]) <= 80 else a["name"][:77] + "..."
         lines.append(f"Attachment: {name} ({size_text(a['size'])})")
-    lines += [f"Expires: {utc(meta['expires'])}  ·  hash {h}",
+    lines += [f"Expires: {utc(meta['expires'])}" + (f"  ·  hash {h}" if v < 4 else ""),
               "── body (HTML source) ──" if meta.get("html") else "── body ──"]
     head = display_safe("\n".join(lines)) + "\n"
     body = display_safe(meta["body"].strip())
     tail = "\n── end ──\nNothing is sent until you tap Send."
-    room = PREVIEW_LIMIT - utf16_len(head) - utf16_len(tail) - 80
+    footer = approval.Detailed.build(tail, f"Hash: {h}") if v >= 4 else tail
+    room = PREVIEW_LIMIT - utf16_len(head) - utf16_len(footer) - 80
     if room < 200:
         raise Refused("the recipients, subject and attachment names are too long to show in one Telegram "
                       "message; use fewer recipients or shorter names")
     if utf16_len(body) > room:  # the owner must see the whole body: no truncation
         raise Refused(f"the body is too long to show the owner in one Telegram message (about {room} "
                       f"characters fit, it has {utf16_len(body)}); shorten it")
-    return head + body + tail
+    return approval.Detailed.restore(head + body + footer) if v >= 4 else head + body + tail
 
 
 def invoke_bot(payload):
@@ -1192,7 +1193,7 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
             did = secrets.token_hex(6)
             if not any(n.startswith(did + ".") for n in os.listdir(d)):
                 break
-        meta = {"v": 3, "id": did, "created": now, "expires": now + (PEER_DRAFT_TTL if peers else DRAFT_TTL), "to": rcpts,
+        meta = {"v": 4, "id": did, "created": now, "expires": now + (PEER_DRAFT_TTL if peers else DRAFT_TTL), "to": rcpts,
                 "cc": list(headers["cc"]), "reply_to": headers["reply_to"],
                 "sender": mode, "sender_choice": how, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
@@ -1362,7 +1363,7 @@ def take_draft(token, now, registry, key):
         if meta["expires"] <= now:
             raise Refused(f"draft {did} expired")
         preview = render_preview(meta, h)
-        if not signed.matches(approval.preview_sha(preview), token["p"]):
+        if not approval.matches_preview(preview, token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
         link_request_trace(meta)
         why = sender_still_set_up(meta) if token["a"] != "discard" else None
@@ -1448,8 +1449,8 @@ def send_approved(token, now, key):
           temp_allow=token["a"] == "allow")
     if token["a"] == "discard":
         log_event("discarded", rcpts, subject, draft=did, hash=h, by="telegram")
-        return (f"🗑 Email discarded\nDraft: {did}\nTo: {', '.join(rcpts)}\n"
-                + (f"Cc: {', '.join(meta['cc'])}\n" if meta.get("cc") else "") + f"Subject: {subject}")
+        return (f"🗑 Email discarded\n{card_from_line(*draft_sender(meta))}\nTo: {', '.join(rcpts)}\n"
+                + (f"Cc: {', '.join(meta['cc'])}\n" if meta.get("cc") else "") + f"Subject: {subject}\nDraft: {did}")
     log_event("approved", rcpts, subject, draft=did, hash=h, action=token["a"], by=token["u"])
     extra = {"draft": did, "hash": h, "external": meta["external"], "cc": meta["cc"],
              "eml_sha256": meta["eml_sha256"]}
@@ -1471,8 +1472,8 @@ def send_approved(token, now, key):
     else:
         msg_id = deliver(raw, rcpts, subject, meta["external"], reserved=True, **extra)
         warning = ""
-    text = (f"✅ Email sent\nDraft: {did}\nTo: {', '.join(rcpts)}\n" + (f"Cc: {', '.join(meta['cc'])}\n" if meta["cc"] else "")
-            + f"Subject: {subject}\nGmail ID: {msg_id}")
+    text = (f"✅ Email sent\n{card_from_line(*draft_sender(meta))}\nTo: {', '.join(rcpts)}\n" + (f"Cc: {', '.join(meta['cc'])}\n" if meta["cc"] else "")
+            + f"Subject: {subject}")
     if token["a"] == "allow":
         try:  # it's sent: whatever happens here must not read as "not sent"
             allowlist = effective_allowlist(registry)
@@ -1488,7 +1489,7 @@ def send_approved(token, now, key):
                 text += f"\nAllowed until {utc(until)}: {', '.join(add)}"
         except (OSError, ValueError, Refused, Failed) as e:
             text += f"\n⚠️ Couldn't allow the recipients for {TEMP_ALLOW_DAYS} days: {e}"
-    return text + warning
+    return approval.Detailed.build(text + warning, f"Draft: {did}\nGmail ID: {msg_id}")
 
 
 def cmd_approval(stdin):
@@ -1543,7 +1544,7 @@ def cmd_approval(stdin):
                 {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
-    result = {"text": text, "ok": code == 0, "notified": notified}
+    result = approval.notice_result(text, code, notified)
     if quota is not None:
         result.update(quota_refusal=True, preview=quota.preview, quota_footer=quota.footer,
                       quota_hash=quota.retry_hash)

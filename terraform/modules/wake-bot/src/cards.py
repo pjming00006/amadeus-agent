@@ -2,7 +2,7 @@
 
 Model (no chat-platform field names):
   Card    destination (an opaque id the adapter gave: the owner's private chat or a checked group), text, style
-          (PLAIN: no formatting at all; TITLED: first line shown as a title; HTML: the text is HTML) and rows of
+          (PLAIN: no title styling; TITLED: first line shown as a title; HTML: the text is HTML) and rows of
           Actions.
   Action  one button: label (shown as is), kind (the card family: "email", "task", "deploy", ...), action (a short
           verb or letter), request_id and token (request hash, nonce or signature). Empty parts are left out.
@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, replace
 import importlib
 
 from chats import DEFAULT_PLATFORM, Destination
+from ra_common.text import Detailed
 
 PLAIN, TITLED, HTML = "plain", "titled", "html"
 FORMATTED = "formatted"
@@ -62,6 +63,7 @@ class Card:
     text: str
     actions: tuple = ()
     style: str = PLAIN
+    detail: str = ""  # already in text, including its heading, excluding any routing/result footer
 
 
 @dataclass(frozen=True)
@@ -153,7 +155,7 @@ def reply(card):
 
 def answer(destination, text):
     """reply with a plain text, its first line shown as the title."""
-    return reply(Card(destination, text, style=TITLED))
+    return reply(Card(destination, text, style=TITLED, detail=getattr(text, "detail", "")))
 
 
 def answer_long(destination, text):
@@ -190,6 +192,16 @@ def tell_moved(group):
 def parse(raw, headers=None, platform=DEFAULT_PLATFORM):
     """That platform's adapter's tap event -> Tap."""
     return adapter(platform).parse(raw, headers)
+
+
+def detail_section(text):
+    """Only a single, full-line boundary can identify the optional detail suffix."""
+    return getattr(Detailed.restore(text or ""), "detail", "")
+
+
+def matches_detail(tap, detail, *, titled=False):
+    """Require exactly the formatting of this producer's detail, never general rich text."""
+    return bool(detail) and adapter(tap.platform).matches_detail(tap, detail, titled=titled)
 
 
 def authentic(tap):

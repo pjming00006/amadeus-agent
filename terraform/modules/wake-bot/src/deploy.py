@@ -13,7 +13,7 @@ checks taps). The host can invoke this Lambda, but not with the webhook secret.
 
 The agent holds the bot token, so it could put a deploy button for any SHA under any bot message
 (by editing a card's buttons), labelled anything. So the Lambda binds its buttons to itself: <mac> is
-an HMAC-SHA256 of "<sha>[:now]" under the webhook secret (Lambda-only: the host role is denied it,
+an HMAC-SHA256 of "<sha>[:now]" and the complete overview text under the webhook secret (Lambda-only: the host role is denied it,
 chat.tf), base64url, cut to 12 characters (72 bits; every guess costs the owner a tap). A tap is
 accepted only with a valid MAC, a label that is exactly that button's ("Deploy <short>" / "… Now")
 and a message that is a /deploy overview for that SHA. Buttons from before a webhook secret
@@ -36,10 +36,10 @@ the full one. Only when GitHub can't be asked (no token, GitHub down) does a sho
 (the build still resolves it; details "resolved": false says the ids won't match).
 """
 
-import html
 import json
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -103,6 +103,7 @@ def main_head(token):
 
 def subject(commit):
     s = (commit.get("commit") or {}).get("message", "").split("\n", 1)[0].strip()
+    s = "".join("�" if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in s)
     return s if len(s) <= 80 else s[:79] + "…"
 
 
@@ -128,28 +129,27 @@ def label(sha, now):
     return f"Deploy {sha[:7]}{' Now' if now else ''}"
 
 
-def buttons(sha, key):
+def buttons(sha, key, text=""):
     """The card's one row: Deploy and Deploy Now for sha, each bound to it by its MAC."""
     return (tuple(cards.Action(label(sha, now), "deploy", action, sha,
-                               owner_decision.sign("deploy", key.encode(), {"sha": sha, "now": now}))
+                               owner_decision.sign("deploy", key.encode(), {"sha": sha, "now": now, "text": text}))
                   for action, now in NOW_ACTIONS.items()),)
 
 
 def main_reply(last, token, key):
-    """(html_text, card action rows) for main's head, buttons signed with key (() when main was rewritten:
+    """(plain text, card action rows) for main's head, buttons signed with key (() when main was rewritten:
     the deployer would refuse them). Raises on any other GitHub error."""
     sha, subj = main_head(token)
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("unexpected SHA from GitHub")
-    e = html.escape
-    # Telegram reports the title as OVERVIEW_TITLE (is_own_button).
-    lines = ["🚀 <b>Deploy main</b>", f"Main: <b>{sha[:7]}</b> {e(subj)}", f"Commit: <code>{sha}</code>",
-             f"Last deploy: {e(last[:7]) if last else 'none yet'}", ""]
+    lines = [OVERVIEW_TITLE, f"Main: {sha[:7]}", f"Last deploy: {last[:7] if last else 'none yet'}",
+             f"Repo: {DEPLOY_REPO}", "Deploy applies infrastructure changes and updates the host."]
+    detail = [f"Commit: {sha}", f"Subject (unverified): {subj}"]
     if not last:
         lines.append("No Telegram deploy yet.")
     elif last == sha:
         lines.append("Nothing new since the last deploy.")
-        lines += [f"{e(k)}: {e(v)}" for k, v in restarts.forecast([], AGENT_PROVIDER)]
+        lines += [f"{k}: {v}" for k, v in restarts.forecast([], AGENT_PROVIDER)]
     else:
         try:
             cmp = github_get(f"compare/{last}...{sha}", token)
@@ -159,29 +159,30 @@ def main_reply(last, token, key):
             cmp = {"status": "gone"}
         if cmp.get("status") in ("behind", "diverged", "gone"):
             # check-commits.sh refuses every deploy until main contains last-sha again: no buttons.
-            lines += [f"⚠️ Main was rewritten: it no longer contains the last deploy ({e(last[:7])}).",
+            lines += [f"⚠️ Main was rewritten: it no longer contains the last deploy ({last[:7]}).",
                       "/deploy will refuse it. Review main, then deploy from the laptop (make deploy) "
-                      "and run make deploy-mark SHA=&lt;sha&gt;.",
-                      f"Review: {e(review_link(None, sha))}"]
+                      "and run make deploy-mark SHA=<sha>.",
+                      f"Review: {review_link(None, sha)}"]
             return "\n".join(lines), ()
         commits = cmp.get("commits") or []
         n = cmp.get("ahead_by", len(commits))
-        lines.append(f"{n} commit{'' if n == 1 else 's'} since the last deploy:")
+        lines.append(f"{n} commit{'' if n == 1 else 's'} since the last deploy.")
         for c in reversed(commits[-MAX_SUBJECTS:]):  # newest first
-            lines.append(f"• {e(subject(c))}")
-        if n > MAX_SUBJECTS:
-            lines.append(f"…and {n - MAX_SUBJECTS} more")
+            detail.append(f"• {subject(c)}")
+        if n > min(len(commits), MAX_SUBJECTS):
+            detail.append(f"…and {n - min(len(commits), MAX_SUBJECTS)} more")
         files = cmp.get("files") or []
         paths = [p for f in files for p in (f.get("filename"), f.get("previous_filename")) if p]
-        lines += [f"{e(k)}: {e(v)}" for k, v in
+        lines += [f"{k}: {v}" for k, v in
                   restarts.forecast(paths, AGENT_PROVIDER, complete=len(files) < restarts.GITHUB_FILES_MAX)]
         unmerged = not_merged_on_github(commits, sha)
         if unmerged:
             lines.append(f"⚠️ Not merged on GitHub: {', '.join(c[:7] for c in unmerged[:5])}"
                          f"{'…' if len(unmerged) > 5 else ''}. The deploy will refuse "
                          f"{'it' if len(unmerged) == 1 else 'them'}.")
-    lines.append(f"Review: {e(review_link(last, sha))}")
-    return "\n".join(lines), buttons(sha, key)
+    detail.append(f"Review: {review_link(last, sha)}")
+    text = "\n".join([*lines, "── Details ──", *detail])
+    return text, buttons(sha, key, text)
 
 
 def not_merged_on_github(commits, head):
@@ -274,7 +275,7 @@ def deploy_overview(chat_id):
     except Exception as e:  # noqa: BLE001
         print(f"github lookup: {e!r}")
         return plain(f"GitHub lookup failed ({type(e).__name__})")
-    return cards.Card(chat_id, text, rows, cards.HTML)
+    return cards.Card(chat_id, text, rows, cards.TITLED, cards.detail_section(text))
 
 
 def record(sha, now, outcome, via, **details):
@@ -334,11 +335,17 @@ def handle_callback(tap):
 def is_own_button(tap, sha, now):
     """The tapped button is one main_reply made: its MAC, its exact label, under an overview for that SHA."""
     key = h.secret("telegram-webhook-secret")
-    if not key or not owner_decision.verify("deploy", key.encode(), {"sha": sha, "now": now, "sig": tap.token}):
-        return False
     text = tap.text
-    return (tap.label_is(label(sha, now)) and text is not None
-            and text.startswith(OVERVIEW_TITLE + "\n") and f"\nCommit: {sha}\n" in text)
+    if (not key or not tap.label_is(label(sha, now)) or not text or not text.startswith(OVERVIEW_TITLE + "\n")
+            or f"\nCommit: {sha}\n" not in text):
+        return False
+    token = {"sha": sha, "now": now, "sig": tap.token}
+    if owner_decision.verify("deploy", key.encode(), dict(token, text=text)):
+        return tap.markup in (cards.PLAIN, cards.TITLED) or cards.matches_detail(
+            tap, cards.detail_section(text), titled=True)
+    # Old menus signed the target alone. Never allow a fold on one of those buttons.
+    return (not cards.detail_section(text) and owner_decision.verify("deploy", key.encode(), token) and
+            cards.adapter(tap.platform).legacy_deploy_markup(tap, sha))
 
 
 def is_main_head(sha):

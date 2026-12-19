@@ -45,7 +45,7 @@ from chat import chat_delivery, chat_kind, conversations, dev_chat, unattended_t
 from chat.chat_reply import model_refusal
 from devjobs.job_failures import untrusted
 from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
-from chat.notice_format import notice
+from chat.notice_format import Detailed, notice
 
 if TYPE_CHECKING:
     from chat.telegram_notices import TelegramNotices
@@ -279,7 +279,7 @@ def send_fallback(notices, owner, card, reason, what, trace_id=None, at="dispatc
                                         ("Reason", detail or REASONS.get(reason, reason)),
                                         "Tap New Conversation to handle it fresh."),
                        owner, what, check_migration=private_group, fallback=fallback, trace_id=trace_id)
-    return bool(chat_delivery.send(notices, chat, card["text"], owner, what, exact=True, check_migration=private_group, title=False,
+    return bool(chat_delivery.send(notices, chat, Detailed.restore(card["text"]), owner, what, exact=True, check_migration=private_group, title=False,
                                    fallback=fallback, trace_id=trace_id, buttons=card_buttons(card, PEER_BUTTONS)).ids)
 
 
@@ -385,7 +385,7 @@ def send_notices(bridge, now):
                 preview = card["fallback"]
             else:
                 letters = RESUME_BUTTONS
-        sent = chat_delivery.send(bridge.notices, chat, preview, owner, ("mail", card["id"]), exact=True,
+        sent = chat_delivery.send(bridge.notices, chat, Detailed.restore(preview), owner, ("mail", card["id"]), exact=True,
                                   check_migration=private_group, fallback=fallback, title=False, buttons=card_buttons(card, letters))
         if sent.ids:
             mark_done(name, now)

@@ -31,7 +31,7 @@ import re
 import subprocess
 
 from chat import owner_notice
-from chat.notice_format import notice
+from chat.notice_format import Detailed, notice
 from tracing import tracing
 from host_config import log  # noqa: F401  (same directory)
 
@@ -106,7 +106,9 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
             text = notice(structured["title"], *(tuple(line) if isinstance(line, list) else line
                                                  for line in structured["lines"]))
         else:
-            text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
+            text = result.get("text") or Detailed.build(failed, stderr_tail(p, 500))
+            if result.get("detailed") is True:
+                text = Detailed.restore(text)
     except Exception as e:  # noqa: BLE001
         log(f"{key.replace('_', ' ')} error: {e!r}")
         record("bridge.approval_relay", "error",

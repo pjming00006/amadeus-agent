@@ -1,20 +1,12 @@
-"""The Telegram deploy result (deploy.sh's last message), built for a phone: docs/STYLE.md, bold label → value
-lines, plain words, no raw logs (they stay in the build log). Embedded in the CodeBuild project like
-check-commits.sh (modules/deployer/main.tf), so a commit can't change it. Stdlib only.
-
-  python3 deploy_notice.py done|failed --chat ID --sha SHA [options]  -> sendMessage JSON on stdout
-
-done:   title, what shipped (PR titles from the merge commits), what restarted / restarts later / stayed up
-        (agentctl install's "RA_DEPLOY <what> <unit>" lines), infra changes in plain words, how long it took.
-failed: where it stopped, why in one line, what state that leaves (nothing changed / infra updated / host
-        rolled back), the log link.
-The restart rules are docs/ARCHITECTURE.md §6 "What restarts after a host deploy".
+"""Phone deploy results. CodeBuild embeds this stdlib script in its size-limited buildspec.
+deploy.sh supplies commit titles, plan counts and RA_DEPLOY restart markers. Logs stay in the build.
 """
 
 import argparse
 import json
 import re
 import sys
+import unicodedata
 
 LIMIT = 4000
 QUIET_MINUTES = 10  # agentctl RESTART_QUIET_MINUTES
@@ -74,7 +66,8 @@ def commit_titles(raw):
         if m:
             title = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
             subject = f"{title} (#{m[1]})" if title else f"PR #{m[1]}"
-        out.append(" ".join(subject.split()))
+        out.append("".join("�" if unicodedata.category(c) in ("Cf", "Cc") else c
+                           for c in " ".join(subject.split())))
     return out
 
 
@@ -109,7 +102,7 @@ def infra_text(plan):
 
 # --- Messages -------------------------------------------------------------------------------------
 
-def build(title, rows):
+def build(title, rows, detail=()):
     """rows: ("Label", "value") pairs shown as bold "Label → value", or plain strings. -> (text, entities)."""
     lines, entities = [title], [{"type": "bold", "offset": 0, "length": size(title)}]
     offset = size(title) + 1
@@ -127,28 +120,14 @@ def build(title, rows):
         lines.append(line)
         offset += size(line) + 1
     text = "\n".join(lines)
+    if detail:
+        text += "\n── Details ──\n" + "\n".join(detail).rstrip()
     if size(text) > LIMIT:
-        text = text[:LIMIT - 1] + "…"
-        entities = [e for e in entities if e["offset"] + e["length"] <= LIMIT - 1]
+        text = text.encode("utf-16-le")[:2 * (LIMIT - 1)].decode("utf-16-le", "ignore").rstrip() + "…"
+        entities = [e for e in entities if e["offset"] + e["length"] < size(text)]
+    if detail and size(text) > offset + size("── Details ──\n…"):
+        entities.append({"type": "expandable_blockquote", "offset": offset, "length": size(text) - offset})
     return text, entities
-
-
-def shipped(titles, mode, last):
-    """What shipped: the newest title, then the rest (up to MAX_MORE) as "+N more" lines."""
-    rows = []
-    if mode == "same":
-        rows.append("Redeploy: nothing new since the last deploy.")
-    elif mode == "older":
-        rows.append(f"Rollback: older than the last deploy ({last[:7]}).")
-    if titles:
-        rows.append(titles[0])
-    more = titles[1:]
-    if more:
-        rows.append(f"+{len(more)} more:")
-        rows += [f"• {t}" for t in more[:MAX_MORE]]
-        if len(more) > MAX_MORE:
-            rows.append(f"• …and {len(more) - MAX_MORE} more")
-    return rows
 
 
 def restart_rows(notes, short):
@@ -175,14 +154,28 @@ def restart_rows(notes, short):
 
 def done_message(a):
     short = a.sha[:7]
-    rows = shipped(commit_titles(a.commits), a.mode, a.last)
+    titles = commit_titles(a.commits)
+    rows, detail = [], []
+    if a.mode == "same":
+        rows.append("Redeploy: nothing new since the last deploy.")
+    elif a.mode == "older":
+        rows.append(f"Rollback: older than the last deploy ({a.last[:7]}).")
+    if titles:
+        rows.append(("Commits", len(titles)))
+        detail = ["Titles (unverified):", titles[0]]
+        more = titles[1:]
+        if more:
+            detail.append(f"+{len(more)} more:")
+            detail += [f"• {t}" for t in more[:MAX_MORE]]
+            if len(more) > MAX_MORE:
+                detail.append(f"• …and {len(more) - MAX_MORE} more")
     rows += restart_rows(host_notes(a.host), short)
     rows.append(("Infra", infra_text(a.plan)))
     rows.append(("Took", a.seconds and duration(int(a.seconds))))
     if a.woke:
         rows.append("Woke the host for it.")
     rows.append(("Log", a.log))
-    return build(f"✅ Deployed {short}", rows)
+    return build(f"✅ Deployed {short}", rows, detail)
 
 
 def host_why(host_out, status):
@@ -236,11 +229,14 @@ def state_text(a):
 
 def failed_message(a):
     why, extra = why_text(a)
-    rows = [("Where", WHERE.get(a.stage, a.stage)), ("Why", why), ("State", state_text(a)), *extra]
+    if len(why) > 220:
+        extra.insert(0, why)
+        why = why[:219] + "…"
+    rows = [("Where", WHERE.get(a.stage, a.stage)), ("Why", why), ("State", state_text(a))]
     if a.woke:
         rows.append("Woke the host for it.")
     rows += [("Log", a.log), "Forward this to the agent to investigate."]
-    return build(f"❌ Deploy failed: {a.sha[:7] or '?'}", rows)
+    return build(f"❌ Deploy failed: {a.sha[:7] or '?'}", rows, extra)
 
 
 def read(path):

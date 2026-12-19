@@ -34,7 +34,7 @@ class JobSteps:
             files = ("Conflicts", files_line(error.files) if error.files else None)
             next_step = "Not ready to merge: the branch must merge cleanly first."
         self.tell("needs attention", ("Reason", str(error)), files, ("Link", job.get("pr_url") or job.get("compare_url")),
-                  followups_line(job), error.details, next_step, emoji="⚠️", terminal=True)
+                  followups_line(job), next_step, detail=error.details, emoji="⚠️", terminal=True)
 
     def begin_continuation(self, pr):
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
@@ -98,7 +98,7 @@ class JobSteps:
         self.tell("review has findings", ("Review", "1 round, review only"),
                   ("Findings", len(blocking_findings(result))), ("Link", target), followups_detail,
                   "The review is on the PR. The PR's author pushes the fixes, then run the review again.",
-                  format_findings(result, blocking_only=True)[:2500], emoji="⚠️", terminal=True)
+                  detail=format_findings(result, blocking_only=True), emoji="⚠️", terminal=True)
 
     def review_only_round(self, summary, last_comment):
         """Exactly one review round, posted on the PR. -> (verdict, review). NeedsAttention when the branch

@@ -1529,8 +1529,9 @@ def run_venv_steps(m, d, req, pybin, py):
         for argv in steps:
             code, out = execute(dict(base, argv=argv))
             if code != 0:
-                raise Failed(f"building the venv failed (exit {code}): "
-                             + clean(out.decode("utf-8", "replace").strip()[-600:], 600))
+                log = out.decode("utf-8", "replace").strip()
+                tail = ("… " if len(log) > 600 else "") + clean(log[-600:], 600)
+                raise Failed(approval.Detailed.build(f"building the venv for {app} failed (exit {code})", tail))
 
 
 def prune_venvs(app, keep):
@@ -1824,6 +1825,7 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             elif egress is not None:
                 notes = egress.report()
                 if notes:
+                    used["network_refused"] = egress.counts["refused"]
                     out = out + (b"" if out.endswith(b"\n") or not out else b"\n") + "\n".join(notes).encode() + b"\n"
         finally:
             # also when ra-app is stopped mid-run (execute() has stopped the unit): keep refreshed tokens
@@ -2101,51 +2103,66 @@ def render_preview(meta, h):
 
 
 def render_update(meta):
-    """📦 card: merged PRs (else commit subjects), the agent's summary (marked unchecked), then what ra-app checked
-    itself: warnings, size, expiry and the link to the full diff."""
-    lines = [f"📦 {meta['app']}: approve new code? (request {meta['id']})"] + meta["changes"]
-    more = meta["changes_total"] - len(meta["changes"])
-    noun = "PR" if meta["changes_kind"] == "pr" else "commit"
-    if more > 0:
-        lines.append(f"… and {more} more {noun}{'s' if more != 1 else ''}")
-    if meta["changes_kind"] == "pr" and meta.get("others"):
-        lines.append(f"Also {meta['others']} commit{'s' if meta['others'] != 1 else ''} not from a PR")
-    if meta.get("summary"):
-        lines += ["", "What changed (written by the agent, NOT checked by the system):"]
-        lines += [f"• {b}" for b in meta["summary"]]
-    lines += ["", "Facts the system checked:"] + [f"⚠️ {w}" for w in meta["warnings"]]
+    """Put the pin and its verified effects before any commit or agent prose."""
+    old = meta["old"][:12] if meta["old"] else "none"
+    lines = [f"📦 {meta['app']}: approve new code?",
+             f"Pin: {old} → {meta['sha'][:12]}", f"Repo: {meta['repo']} ({meta['branch']})",
+             "Approve pins this exact commit. It then runs with the app's secrets.",
+             "Facts the system checked:", *[f"⚠️ {w}" for w in meta["warnings"]]]
     if "control" in meta:
         lines.append(f"Worker: {meta['control']['worker']}")
     if not meta["old"]:
         lines.append("First version: nothing is pinned yet")
     n = meta["files"]
     lines.append(f"{n} file{'s' if n != 1 else ''} · +{meta['added']} −{meta['removed']}" if n else "No file changes")
+    noun = "PR" if meta["changes_kind"] == "pr" else "commit"
+    total = meta["changes_total"]
+    lines.append(f"{total} {noun}{'s' if total != 1 else ''}")
+    if meta["changes_kind"] == "pr" and meta.get("others"):
+        lines.append(f"Also {meta['others']} commit{'s' if meta['others'] != 1 else ''} not from a PR")
+    lines.append(f"Expires: {local(meta['expires'], meta['tz'], short=True)} · Nothing changes until you tap Approve.")
     view = "View full changes" if "/compare/" in meta["url"] else "View the code"
-    lines += [f"Expires: {local(meta['expires'], meta['tz'], short=True)} · {view}: {meta['url']}",
-              "Approve pins this exact commit; it then runs with the app's secrets. Nothing changes until you tap "
-              "Approve."]
-    return "\n".join(lines)
+    detail = [f"App request {meta['id']}", f"{view}: {meta['url']}", "Titles (unverified):", *meta["changes"]]
+    more = total - len(meta["changes"])
+    if more > 0:
+        detail.append(f"… and {more} more {noun}{'s' if more != 1 else ''}")
+    if meta.get("summary"):
+        detail += ["What changed (written by the agent, NOT checked by the system):"]
+        detail += [f"• {b}" for b in meta["summary"]]
+    if meta.get("summary_cut"):
+        detail.append("… Agent summary shortened to fit.")
+    return approval.Detailed.build("\n".join(lines), "\n".join(detail))
 
 
 def render_verb(meta):
-    """🧾 card: the dry-run lines the manifest's "summary" regex picked, the dry run's last lines, then the run."""
-    lines = [f"🧾 {meta['app']}: approve {meta['verb']}? (request {meta['id']})"]
+    """The exact run, warnings and selected observations stay above the redacted excerpt."""
+    lines = [f"🧾 {meta['app']}: approve {meta['verb']}?"]
     if "control" in meta:
         lines += [f"Worker: {meta['control']['worker']}", f"Repo: {meta['control']['repo']}"]
-    if meta["highlights"]:
-        lines += ["Summary:"] + meta["highlights"] + [""]
-    heading = "Dry run, last lines (secrets redacted):"
-    if "control" in meta and meta["verb"] == "configure":
-        heading = "Settings before → after:"
-        if meta["options"] == ["--reset"]:
-            lines.append("⚠ Reset clears all overrides, including saved warnings while alerts are off.")
-    lines += [heading, meta["tail"] or "(no output)", "",
-              f"Runs: {meta['display']}", f"Commit: {meta['sha'][:12]} (pinned)"]
+    if meta.get("effect"):
+        lines.append(f"Action: {meta['effect']}")
+    if meta.get("network_refused"):
+        lines.append(f"⚠️ Dry run blocked {meta['network_refused']} network request(s). Check the output.")
+    lines += [f"Runs: {meta['display']}", f"Commit: {meta['sha'][:12]} (pinned)"]
+    detail = [f"App request {meta['id']}"]
     if meta["inputs"]:
-        lines.append("Inputs: " + ", ".join(f"{n} ({(v or 'missing')[:12]})" for n, v in meta["inputs"].items()))
+        detail.append("Inputs: " + ", ".join(f"{n} ({(v or 'missing')[:12]})" for n, v in meta["inputs"].items()))
+    if "control" in meta and meta["verb"] == "configure":
+        if meta["options"] == ["--reset"]:
+            lines.append("⚠️ Reset clears all overrides, including saved warnings while alerts are off.")
+        lines.append("Settings before → after:")
+        for row in meta["tail"].splitlines():
+            if re.fullmatch(r"Settings revision [0-9]+|Approval code [0-9a-f]{24}", row):
+                detail.append(row)
+            else:
+                lines.append(row)
+    else:
+        if meta["highlights"]:
+            lines += ["Dry run (app output, unverified):", *meta["highlights"]]
+        detail += ["Dry run, last lines (secrets redacted):", meta["tail"] or "(no output)"]
     lines += [f"Expires: {local(meta['expires'], meta['tz'], short=True)}",
               "Nothing is applied until you tap Approve."]
-    return "\n".join(lines)
+    return approval.Detailed.build("\n".join(lines), "\n".join(detail))
 
 
 def render_preview_v1(meta, h):
@@ -2194,6 +2211,7 @@ def fit_update(meta):
     and the link always stay."""
     while not fits(meta):
         if meta.get("summary"):
+            meta["summary_cut"] = True
             meta["summary"] = meta["summary"][:-1]
             if not meta["summary"]:
                 del meta["summary"]
@@ -2493,7 +2511,7 @@ def cmd_approve_verb(m, verb, args):
     highlights = dry_run_highlights(v["summary"], text)
     trace(highlights=len(highlights))
     meta = {"type": "verb", "app": m["app"], "verb": verb, **used, "options": extra, "code": code,
-            "display": display, "highlights": highlights,
+            "display": display, "effect": clean(v.get("description"), 200), "highlights": highlights,
             "output": text}
     meta, h = propose(meta, m["approval_ttl"])
     return 0, cut_output(text) + (
@@ -2522,7 +2540,7 @@ def take_request(token, now):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not signed.matches(approval.preview_sha(render_preview(meta, h)), token["p"]):
+        if not approval.matches_preview(render_preview(meta, h), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         link_request_trace(meta)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
@@ -2558,7 +2576,8 @@ def pin(meta, by):
             prune_venvs(app, {key})
     outcome("pinned", app=app, sha=meta["sha"], old=meta["old"], request=meta["id"])
     trace(app=app)
-    return f"✅ {app} now runs {meta['sha'][:12]} (was {(meta['old'] or 'nothing')[:12]}); venv {key} ready."
+    summary = f"✅ {app} now runs {meta['sha'][:12]} (was {(meta['old'] or 'nothing')[:12]})"
+    return approval.Detailed.build(summary, f"Environment: venv {key} ready.")
 
 
 def apply_verb(meta):
@@ -2575,7 +2594,7 @@ def apply_verb(meta):
     # run_app checks the pinned commit and the inputs' hashes under the run lock, right before the run
     settings = "control" in m and verb == "configure"
     try:
-        rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"], expect=meta)
+        rc, text, used = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"], expect=meta)
     except (Failed, OSError):
         if settings:
             raise Failed("Change unverified. Read settings and check pending requests before a new preview.") from None
@@ -2587,9 +2606,21 @@ def apply_verb(meta):
         outcome("applied", request=meta["id"], app=app, verb=verb, exit=rc)
     tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
     head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
-    if settings and rc:
-        head = f"⚠️ Settings change unverified (request {meta['id']}). Read settings before a new preview."
-    return head + ("\n" + tail if tail else ""), rc
+    if "control" in meta:
+        if settings and rc:
+            head = f"⚠️ Settings change unverified (request {meta['id']}). Read settings before a new preview."
+        head += f"\nWorker: {meta['control']['worker']}"
+    if used.get("network_refused"):
+        head += f"\n⚠️ Blocked {used['network_refused']} network request(s). Check the output."
+    if settings and not rc:
+        # verified_settings already checked these rows against the approved diff.
+        return head + "\n" + tail, rc
+    if rc and not settings:
+        head += ("\nChange unverified. Check status before retrying." if "control" in meta else
+                 "\nCheck the result before retrying.")
+    if len(text.strip()) > NOTICE_OUTPUT:
+        tail = "… Earlier output omitted.\n" + tail
+    return approval.Detailed.build(head, "App output (unverified):\n" + tail) if tail else head, rc
 
 
 def apply_approval(token, now=None):
@@ -2633,6 +2664,8 @@ def cmd_approval(stdin):
         outcome("approval-refused", reason=str(e), **({"request": rid} if rid else {}))
     except Failed as e:
         code, text = 1, f"{failed}: {e}"
+        if e.args and isinstance(e.args[0], approval.Detailed):
+            text = approval.Detailed.restore(text)
         outcome("approval-failed", reason=str(e)[:300], **({"request": rid} if rid else {}))
     notified = True
     try:
@@ -2640,7 +2673,7 @@ def cmd_approval(stdin):
             {"text": text}, chat, trace_id=current_trace_id())})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
-    print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
+    print(json.dumps(approval.notice_result(text, code, notified), ensure_ascii=False))
     return code
 
 

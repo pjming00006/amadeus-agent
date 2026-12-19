@@ -1131,7 +1131,7 @@ def legacy_confirm_label(task):
     return f"{agent} · {account} account"
 
 
-def describe(d, next_line=True, legacy_label=None):
+def describe(d, next_line=True, legacy_label=None, *, excerpt=True):
     until = f" until {d['until']}" if d["until"] else ""
     nxt = f"\n   Next run: {d['next_run']}" if next_line and d.get("next_run") else ""
     if d.get("kind") == TODO:  # no agent runs it: the owner's own action item
@@ -1139,9 +1139,9 @@ def describe(d, next_line=True, legacy_label=None):
                 f"   {d['schedule']} {d['timezone']}{until}")
     profile = legacy_label or f"Profile: {task_profile_label(d['profile'], d.get('profile_name'))}"
     preferences = f"\n   Execution settings: {task_preferences.summary(d['preferences'])}" if d.get("preferences") else ""
+    prompt = f"\n   {d['prompt'][:100]}" if excerpt else ""
     return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
-            f"   {d['schedule']} {d['timezone']}{until} · {profile}\n"
-            f"   {d['prompt'][:100]}{preferences}")
+            f"   {d['schedule']} {d['timezone']}{until} · {profile}{prompt}{preferences}")
 
 
 def next_run_short(expr, now=None, end=None, *, zone=None):
@@ -1649,12 +1649,12 @@ def confirm_text(d, warning, legacy_label=None):
     title and shows its text instead of a prompt (no agent runs it)."""
     if d.get("kind") == TODO:
         head = notice("⏰ New to-do: confirm?", ("Next run", d["next_run"]), warning)
-        parts = [head, describe(d, next_line=False), f"To-do:\n{d['prompt']}",
-                 "When it's due, a card comes here with a Clear button; it stays on this chat's card until cleared."]
+        parts = [head, describe(d, next_line=False),
+                 "When due, this stays on the chat's card until you tap Clear.", f"To-do:\n{d['prompt']}"]
         return "\n\n".join(x for x in parts if x)
     head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), ("Grants", grants.describe(d.get("grants") or ())),
                   warning)
-    parts = [head, describe(d, next_line=False, legacy_label=legacy_label), f"Full prompt:\n{d['prompt']}"]
+    parts = [head, describe(d, next_line=False, legacy_label=legacy_label, excerpt=False), f"Full prompt:\n{d['prompt']}"]
     return "\n\n".join(x for x in parts if x)
 
 

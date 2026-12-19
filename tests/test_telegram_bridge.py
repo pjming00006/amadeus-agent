@@ -700,8 +700,10 @@ class HostReportTest(unittest.TestCase):
     def test_report_reads_this_machine(self):
         import host_status
         text = host_status.report("Chat: idle")
-        for part in ("RAM", "Disk /", "Load", "CPUs", "Dev jobs", "Chat: idle", "Auto-stop"):
-            self.assertIn(part, text)
+        for part in ("RAM", "Disk /", "Load", "CPUs"):
+            self.assertIn(part, text.detail)
+        for part in ("Dev jobs", "Chat: idle", "Auto-stop"):
+            self.assertIn(part, text.removesuffix(text.detail))
         self.assertLess(len(text), 1000)
 
 

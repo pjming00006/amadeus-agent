@@ -232,7 +232,7 @@ class StatesTest(ValidateCase):
         self.assertIn("#77 ✅ validate passed", text)
         self.assertEqual([r["meta"]["pr"] for r in self.runs()], [77])
         card = [s["text"] for s in self.tg.sent if s["text"].startswith("⚠️ PR conflicts")][0]
-        self.assertIn("  Validate: not run (conflicts)", card)
+        self.assertIn("Validate: not run (conflicts)", card)
 
     def test_drafts_and_prs_with_a_dev_job_wait(self):
         self.open_pr(76, "agent/a-aaaaaa", {"a.txt": "a\n"}, draft=True)

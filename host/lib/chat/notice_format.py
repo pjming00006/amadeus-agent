@@ -14,6 +14,9 @@ terraform/modules/wake-bot/src/tgfmt.py mirrors this module (keep the two in ste
 
 import re
 
+import host_config  # noqa: F401  (sets up the host’s ra_common import path)
+from ra_common.text import Detailed as Detailed  # shared by host notices, root previews and the wake bot
+
 # The characters md_escape() puts a backslash before (a regex character class body). Chat adapters that render the
 # Markdown read the same set back (Telegram: telegram_format.BACKSLASH).
 MD_SPECIAL = r"\\`*_{}\[\]()#+\-.!|~>"

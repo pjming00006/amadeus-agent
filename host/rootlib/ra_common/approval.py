@@ -28,6 +28,7 @@ import re
 import unicodedata
 
 from ra_common import Failed, Refused, files, signed, user_settings
+from ra_common.text import Detailed
 
 APPROVAL_TTL = user_settings.APPROVAL_HOUR  # the Lambda's signature is valid this long (email_approval.APPROVAL_TTL)
 REQUEST_ID = re.compile(r"[0-9a-f]{12}")
@@ -129,6 +130,13 @@ def preview_sha(text):
     return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
 
 
+def matches_preview(expected, digest):
+    """Plain fallback keeps the original check. Only root's own Detailed render
+    authorizes a folded tap, bound to the exact bytes including the boundary."""
+    return (signed.matches(preview_sha(expected), digest)
+            or isinstance(expected, Detailed) and signed.matches(expected.digest(), digest))
+
+
 def load_approval_key(p, parent, private=False):
     """The shared approval key (hex in the root-only file p; parent: its directory, checked first when given;
     private: p may not be group/other-readable either, ra-app's rule)."""
@@ -194,8 +202,15 @@ def request_chat(environ=None):
     return int(v) if CHAT_ID(v) else None
 
 
+def notice_result(text, code, notified):
+    """Carry the same secondary section to the bridge if the direct notice failed."""
+    return with_chat({"text": text, "ok": code == 0, "notified": notified}, None)
+
+
 def with_chat(body, chat, *, trace_id=None):
     """A proposal / notice body for the Lambda, with the request's chat and current trace when available."""
+    if isinstance(body.get("text"), Detailed):
+        body = dict(body, detailed=True)
     if trace_id:
         body = dict(body, trace_id=trace_id)
     return dict(body, chat=chat) if chat is not None else body

@@ -117,6 +117,7 @@ from ra_common import activity, approval, files, history, turn  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
 from ra_common.trace import current_trace_id, link_request_trace
+from ra_common.text import clip_units, one_line
 
 SECRETS_DIR = "/srv/agent/secrets"
 PENDING = "repo-pending"
@@ -342,15 +343,19 @@ def cmd_created(stdin):
     link_request_trace(meta)
     os.unlink(request_file(rid))
     repo = f"{meta['owner']}/{meta['name']}"
+    target = f"~/workspace/{meta['name']}"
     if workspace_taken(meta["name"]):
-        code, out = 1, f"~/workspace/{meta['name']} appeared meanwhile; not cloning over it"
+        code, out = 1, ""
+        summary = f"⚠️ {repo} was created. {target} already exists. Check it before cloning."
     else:
         code, out = agentctl("clone", repo, timeout=240)  # inside the bridge's 300 s
-    tail = "\n".join(out.strip().splitlines()[-3:])
-    text = (f"📦 {repo}: cloned into ~/workspace/{meta['name']}.\n{tail}" if code == 0 else
-            f"📦 {repo} was created, but cloning it failed (exit {code}):\n{tail}\n"
-            f"Retry from an SSM shell: sudo agentctl clone {repo}")
-    print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+        summary = (f"✅ Repo cloned\nRepo: {repo}\nSaved to: {target}" if code == 0 else
+                   f"⚠️ {repo} was created, but cloning it failed (exit {code}).\n"
+                   f"Retry from an SSM shell: sudo agentctl clone {repo}")
+    lines = out.strip().splitlines()
+    tail = (["… Earlier lines omitted."] if len(lines) > 3 else []) + [one_line(line, 3000) for line in lines[-3:]]
+    text = approval.Detailed.build(summary, clip_units("\n".join(tail), 3200))
+    print(json.dumps(approval.notice_result(text, code, False), ensure_ascii=False))
     log_event("cloned" if code == 0 else "clone-failed", rid, repo, {"workspace": f"~/workspace/{meta['name']}"})
     trace(outcome="ok" if code == 0 else "error", request_id=rid)
     return 0 if code == 0 else 1

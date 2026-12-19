@@ -438,6 +438,7 @@ class ProposalTest(RaRoutesBase):
         data = f"routes:{letter}:" + data.split(":", 2)[2]
         cq = {"id": "cq", "from": {"id": 42}, "data": data,
               "message": {"chat": {"id": 42}, "message_id": 5, "text": text or shown["text"],
+                          "entities": shown.get("entities") if text is None else [],
                           "reply_markup": support.approval_markup(data, label)}}
         queued = []
         h = self.h
@@ -456,9 +457,9 @@ class ProposalTest(RaRoutesBase):
         self.assertIn("NOT changed yet: request", out)
         self.assertEqual(self.rules(), {}, "nothing changes before the tap")
         text = self.shown[-1]["text"]
-        self.assertTrue(text.startswith("🧭 Change job routing? (request "), text)
+        self.assertTrue(text.startswith("🧭 Change job routing?\nWork: "), text)
         self.assertIn("Work: Fresh email turns\nNow: default\nNew: deepseek", text)
-        self.assertTrue(text.endswith("Nothing changes until you tap Approve."))
+        self.assertIn("Nothing changes until you tap Approve.\n── Details ──", text)
         self.assertEqual([b["text"] for b in self.shown[-1]["reply_markup"]["inline_keyboard"][0]],
                          ["Approve", "Discard"])
         [edited] = self.tap(text=text.replace("deepseek", "codex"))  # signed, but not what root showed

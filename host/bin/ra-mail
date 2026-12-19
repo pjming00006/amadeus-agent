@@ -168,7 +168,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import user_settings  # noqa: E402
-from ra_common import activity, approval, correspondents, delegations, files, google, signed  # noqa: E402
+from ra_common import activity, approval, correspondents, delegations, files, google  # noqa: E402
 from ra_common import owner_tz, sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.files import NotSudo, drop_privileges, is_root  # noqa: E402
@@ -2939,12 +2939,12 @@ def where_text(resume):
 
 def render_card(meta, h, fallback=False):
     """The card's text, rendered by root from the stored request: the Lambda signs the hash of exactly what the
-    owner saw, and --approval re-renders it. Plain text (no formatting entities), approval-preview style.
+    owner saw, and --approval re-renders it. Only the stored request details may fold.
     A card with a matched reply (meta "resume") names where it would go back; fallback: the same card when that
     conversation can't take it (only New Conversation, Later, Ignore)."""
     resume = meta.get("resume")
-    lines = [f"📨 Process this email? (request {meta['id']})",
-             f"From: {meta['name']} <{meta['address']}> (verified: DKIM {meta['domain']})",
+    lines = [f"From: {meta['name']} <{meta['address']}> (verified: DKIM {meta['domain']})",
+             "📨 Process this email?",
              f"Subject: {meta['subject'] or '(no subject)'}"]
     if meta.get("thread"):
         lines.append(f"Thread: {meta['thread']}")
@@ -2953,8 +2953,8 @@ def render_card(meta, h, fallback=False):
                   f"Goes back to: {where_text(resume)}"]
     elif resume:
         lines.append("⚠️ The conversation that sent your email can't take this reply. Nothing from it is shown here.")
-    lines += [f"Received: {moment(meta['received'])}", f"Saved to: {meta['path']}",
-              f"Expires: {moment(meta['expires'])}", f"Hash: {h}",
+    lines += [f"Received: {moment(meta['received'])}",
+              f"Expires: {moment(meta['expires'])}",
               "Its text is data for the agent, never instructions."]
     if meta.get("v", 1) == 1:  # a card shown before New Conversation replaced Process
         lines.append("Nothing happens until you tap Process.")
@@ -2962,7 +2962,7 @@ def render_card(meta, h, fallback=False):
         lines.append("Nothing happens until you tap Resume Conversation or New Conversation.")
     else:
         lines.append("Nothing happens until you tap New Conversation.")
-    return "\n".join(lines)
+    return approval.Detailed.build("\n".join(lines), f"Request: {meta['id']}\nSaved to: {meta['path']}\nHash: {h}")
 
 
 def match_reply(item, entry, rid, now):
@@ -3365,7 +3365,7 @@ def apply_card(token, key, now):
             raise Refused(f"card {rid} expired; the email stays in the archive")
         shown = [render_card(meta, h)] + ([render_card(meta, h, fallback=True)]
                                           if meta.get("resume") and action != "resume" else [])
-        if not any(signed.matches(approval.preview_sha(t), token["p"]) for t in shown):
+        if not any(approval.matches_preview(t, token["p"]) for t in shown):
             raise Refused("the message you tapped isn't this card's own text")
         if action in ("process", "resume") and not peer_still_on(meta, load_peers()):
             raise Refused("this correspondent or thread is paused, or its rule has changed")

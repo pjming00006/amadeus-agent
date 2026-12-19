@@ -69,7 +69,8 @@ def with_note(text, line, markdown=False):
     if markdown:
         from chat.notice_format import md_escape
         line = md_escape(line)
-    return f"{head}\n{line}" + (f"\n{rest}" if rest else "")
+    shown = f"{head}\n{line}" + (f"\n{rest}" if rest else "")
+    return text.restore(shown) if getattr(text, "detail", "") else shown
 
 
 def report(what, chat_id, reason, sent_to=None, *, notice_only=False, daily_fallback=False, platform=DEFAULT_PLATFORM):
@@ -125,7 +126,10 @@ def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=
     reason = fallback_reason(fallback)
     line = fallback_note(what, fallback, reason=reason)
     # Peer approvals hash the original preview. The adapter removes only this footer before signing.
-    text = f"{text}\n{line}" if exact else with_note(text, line, kw.get("markdown"))
+    if exact:
+        text = text.with_footer(line) if getattr(text, "detail", "") else f"{text}\n{line}"
+    else:
+        text = with_note(text, line, kw.get("markdown"))
     sent = notices.send_text(Origin(chat), text, **kw)
     ids = sent.ids or []
     action = "mailchat.fallback" if what[0] in ("mail", "peer_mail") else "chat_delivery.fallback"
