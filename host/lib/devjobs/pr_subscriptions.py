@@ -57,10 +57,6 @@ import threading
 import time
 
 import host_config  # same directory
-import named_profiles
-from chat import chat_selection, conversations
-from chat.notice_format import notice
-from chat.owner_notice import Origin
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery
 from ra_common import signed as ra_signed
 from tracing import tracing, turn_record
@@ -74,10 +70,6 @@ GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 LIVE = ("new", "active")
 REVIEW_EVENTS = ("push", "ready")  # events whose turn may use pr.review
-EVENT_WORDS = {"push": "new commits", "ready": "ready for review", "merged": "merged",
-               "closed": "closed without merging"}
-JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed",
-             "decision": "needs your decision"}
 ENDED_KEPT = 7 * 86400
 log = host_config.log
 _lock = threading.Lock()  # the bridge's threads (rescan, main, workers); the file lock covers the worker process
@@ -769,7 +761,7 @@ def take_decision(job_id):
     return kept, record, ev
 
 
-# --- Ending, resuming (the bridge; lib/devjobs/pr_sub_turns.py delivers and writes the prompts) ------------------------------------
+# --- Ending a subscription (the bridge) -------------------------------------------------------------------
 
 def pending_end(sid):
     return _ending.get(sid)
@@ -790,75 +782,3 @@ def end(sid, reason, trace_id=None):
     _ending.pop(sid, None)
     trace("end", "ok", reason, trace_id, sub=sid)
     return True
-
-
-def failure_reason(session, limit, trace_turn):
-    """chat_reply uses a limit object for both quota and structured provider outages."""
-    if limit is not None:
-        return "provider_error" if isinstance(limit, dict) and limit.get("unavailable") else "usage_limit"
-    if not session or trace_turn.get("outcome") in ("error", "aborted", "refused"):
-        return "provider_error"
-    return None
-
-
-def retry(ev):
-    return job_failures().retry_buttons(ev["job"]) if ev["kind"] == "job" and ev.get("result") == "failed" else None
-
-
-def label(ev, number):
-    """Use the failed-job heading the Retry card verifier expects, even when the provider couldn't answer."""
-    where = f"📡 {f'#{number}' if number else 'PR'}"
-    if retry(ev):
-        return f"🛠 Job {ev['job']} failed · {where}"
-    return f"{where} · {event_words(ev)}"
-
-
-def fallback_notice(notices, chat, sub, ev, reason, message, extra=None):
-    number = bound_pr(sub)
-    heading = label(ev, number) if retry(ev) else f"📡 {f'#{number}' if number else 'PR'} changed, {message}"
-    text = notice(heading, ("Reason", message) if retry(ev) else None, ("Repo", sub["repo"]),
-                  ("Event", event_words(ev)), ("Subscription", sub["id"]), extra)
-    try:
-        notices.send_text(Origin(str(chat)), text, buttons=retry(ev), trace_id=ev["trace_id"])
-    except Exception as e:  # noqa: BLE001
-        log(f"PR subscription {sub['id']}: notice not sent: {e!r}")
-    note(sub, ev, "notice" if reason == "session_gone" else "failed", reason)
-
-
-def gone(notices, chat, sub, ev):
-    ended = end(sub["id"], "session_gone", ev["trace_id"])
-    message = "session gone, subscription ended" if ended else "session gone, cancellation pending"
-    fallback_notice(notices, chat, sub, ev, "session_gone", message)
-
-
-def failed(notices, kept, sub, ev, reason):
-    why = "usage limit" if reason == "usage_limit" else "provider error"
-    extra = "This was the last event." if ev.get("last") else "The subscription stays on."
-    fallback_notice(notices, kept["origin"]["chat_id"], sub, ev, reason, f"not handled ({why})", extra)
-
-
-def resumable(state, lock, chat_id, kept, agents):
-    """(conv_id, dest, session, options, profile_id) of the subscribing conversation when it can be resumed as root
-    recorded it (the same agent and account: job_failures.origin_identity), else None."""
-    origin = kept.get("origin") or {}
-    cid = origin.get("conv_id")
-    with lock:
-        conv = conversations.get(state.get(str(chat_id)) or {}, cid) if cid else None
-        dest = chat_selection.current(conv) if conv else None
-        if not dest or not conv.get("session") or conv.get("gateway_work") or \
-                job_failures().origin_identity(conv, origin, agents) is None:
-            return None
-        session, profile_id = conv["session"], conv.get("profile_id")
-    try:
-        options = named_profiles.launch_options(profile_id, dest.agent)
-    except ValueError:
-        return None
-    return cid, dest, session, options, profile_id
-
-
-def event_words(ev):
-    if ev["kind"] == "job":
-        return f"dev job {ev['job']} {JOB_WORDS.get(ev.get('result'), 'ended')}"
-    if ev["kind"] == "ended":
-        return "its job ended without a PR"
-    return ", ".join(EVENT_WORDS[c] for c in ev.get("changes") or [ev["kind"]])

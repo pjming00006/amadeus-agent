@@ -12,9 +12,9 @@ subscribing conversation resumes without tools. Only the bridge's separate revie
 with SUB/PR/HEAD, after a verified transition and an explicit request under pr.review.
 A reply of exactly NO_UPDATE sends nothing; any other goes out labeled "📡 #N · <event>"
 (a failed job's "🛠 Job <id> failed · 📡 #N", with Retry, as the wake bot checks it) and is indexed in that
-conversation. Not resumable: pr_subscriptions.gone() (one notice, then it ends). A usage limit or a provider error:
-pr_subscriptions.failed() (one notice; it stays). A merged or closed PR's event (or a --job binding's job that ended
-without a PR) is the last: the subscription ends after it.
+conversation. If the session is gone, gone() sends a notice and ends the subscription. For a usage limit or a
+provider error, failed() sends a notice and keeps the subscription active. A merged or closed PR's event (or a
+--job binding's job that ended without a PR) is the last event. The subscription ends after it.
 revoke() (bridge_buttons "revoke_pr_sub", owner only; the Lambda checked the card): ends it, root's copy too.
 """
 
@@ -29,7 +29,8 @@ import time
 
 import host_config  # same directory
 import idle_stop
-from chat import unattended_turn
+import named_profiles
+from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_subscriptions as core
@@ -45,6 +46,10 @@ DATA = PROMPTS / "pr-subscription-data.md"
 DECISION = PROMPTS / "pr-subscription-decision.md"
 PUSHES_SHOWN = 20  # more pushes than this: the first and last ten, the rest counted
 TITLE_CHARS, BODY_CHARS, ERROR_CHARS = 300, 3000, 1500
+EVENT_WORDS = {"push": "new commits", "ready": "ready for review", "merged": "merged",
+               "closed": "closed without merging"}
+JOB_WORDS = {"approved": "approved", "findings": "ended with findings left", "failed": "failed",
+             "decision": "needs your decision"}
 log = host_config.log
 
 
@@ -189,7 +194,7 @@ def queue_event(bridge, sub, now):
     if not chat:
         drop_event(sub["id"], ev["id"])
         core.trace("turn", "skipped", "chat_unavailable", ev["trace_id"], sub=sub["id"])
-        return core.gone(bridge.notices, bridge.owner, sub, ev)
+        return gone(bridge.notices, bridge.owner, sub, ev)
     activity = bridge.activity()  # outside the lock: runs provider.sh
     with bridge.cond:
         bridge.enqueue(mid, {"handle": None, "sent": now * 1000,
@@ -278,7 +283,7 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
     job_line = ""
     body = ""
     if ev["kind"] == "job":
-        words = core.JOB_WORDS.get(ev.get("result"), "ended")
+        words = JOB_WORDS.get(ev.get("result"), "ended")
         if ev.get("result") == "decision" and not ev.get("decision_turn"):
             words += "; its decision card, with the choices, is in another conversation"
         job_line = f"Job: {ev['job']} ({words})\n"
@@ -286,7 +291,7 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
             body = f"Job {ev['job']} error:\n{str(job.get('error') or '-')[:ERROR_CHARS]}\n\n"
     body += str(pr.get("body") or "")[:BODY_CHARS]
     facts = fill(FACTS, {"SUB": kept["id"], "NOTE": kept["note"], "REPO": kept["repo"], "PR": str(number or "?"),
-                         "EVENT": core.event_words(ev), "HEAD": head if core.SHA.fullmatch(head) else "-",
+                         "EVENT": event_words(ev), "HEAD": head if core.SHA.fullmatch(head) else "-",
                          "AUTHOR": author if core.GITHUB_LOGIN.fullmatch(author) else "-",
                          "LINK": compare_link(url, first_old(ev), ev.get("head")), "JOB": job_line,
                          "PUSHES": pushes_text(ev.get("pushes"))})
@@ -397,6 +402,78 @@ def request_review(kept, ev):
         return None
 
 
+def failure_reason(session, limit, trace_turn):
+    """chat_reply uses a limit object for both quota and structured provider outages."""
+    if limit is not None:
+        return "provider_error" if isinstance(limit, dict) and limit.get("unavailable") else "usage_limit"
+    if not session or trace_turn.get("outcome") in ("error", "aborted", "refused"):
+        return "provider_error"
+    return None
+
+
+def retry(ev):
+    return core.job_failures().retry_buttons(ev["job"]) if ev["kind"] == "job" and ev.get("result") == "failed" else None
+
+
+def label(ev, number):
+    """Use the failed-job heading the Retry card verifier expects, even when the provider couldn't answer."""
+    where = f"📡 {f'#{number}' if number else 'PR'}"
+    if retry(ev):
+        return f"🛠 Job {ev['job']} failed · {where}"
+    return f"{where} · {event_words(ev)}"
+
+
+def fallback_notice(notices, chat, sub, ev, reason, message, extra=None):
+    number = core.bound_pr(sub)
+    heading = label(ev, number) if retry(ev) else f"📡 {f'#{number}' if number else 'PR'} changed, {message}"
+    text = notice(heading, ("Reason", message) if retry(ev) else None, ("Repo", sub["repo"]),
+                  ("Event", event_words(ev)), ("Subscription", sub["id"]), extra)
+    try:
+        notices.send_text(Origin(str(chat)), text, buttons=retry(ev), trace_id=ev["trace_id"])
+    except Exception as e:  # noqa: BLE001
+        log(f"PR subscription {sub['id']}: notice not sent: {e!r}")
+    core.note(sub, ev, "notice" if reason == "session_gone" else "failed", reason)
+
+
+def gone(notices, chat, sub, ev):
+    ended = core.end(sub["id"], "session_gone", ev["trace_id"])
+    message = "session gone, subscription ended" if ended else "session gone, cancellation pending"
+    fallback_notice(notices, chat, sub, ev, "session_gone", message)
+
+
+def failed(notices, kept, sub, ev, reason):
+    why = "usage limit" if reason == "usage_limit" else "provider error"
+    extra = "This was the last event." if ev.get("last") else "The subscription stays on."
+    fallback_notice(notices, kept["origin"]["chat_id"], sub, ev, reason, f"not handled ({why})", extra)
+
+
+def resumable(state, lock, chat_id, kept, agents):
+    """(conv_id, dest, session, options, profile_id) of the subscribing conversation when it can be resumed as root
+    recorded it (the same agent and account: job_failures.origin_identity), else None."""
+    origin = kept.get("origin") or {}
+    cid = origin.get("conv_id")
+    with lock:
+        conv = conversations.get(state.get(str(chat_id)) or {}, cid) if cid else None
+        dest = chat_selection.current(conv) if conv else None
+        if not dest or not conv.get("session") or conv.get("gateway_work") or \
+                core.job_failures().origin_identity(conv, origin, agents) is None:
+            return None
+        session, profile_id = conv["session"], conv.get("profile_id")
+    try:
+        options = named_profiles.launch_options(profile_id, dest.agent)
+    except ValueError:
+        return None
+    return cid, dest, session, options, profile_id
+
+
+def event_words(ev):
+    if ev["kind"] == "job":
+        return f"dev job {ev['job']} {JOB_WORDS.get(ev.get('result'), 'ended')}"
+    if ev["kind"] == "ended":
+        return "its job ended without a PR"
+    return ", ".join(EVENT_WORDS[c] for c in ev.get("changes") or [ev["kind"]])
+
+
 def run(tb, notices, agents, msg, state, lock):
     """The worker runs one event turn (turn_core.handle): resume the subscribing conversation."""
     d = msg.get(core.KIND) if isinstance(msg.get(core.KIND), dict) else {}
@@ -420,10 +497,10 @@ def run(tb, notices, agents, msg, state, lock):
     if not kept:
         core.trace("turn", "skipped", "unverified", trace_id, sub=sub["id"])
         return core.note(sub, ev, "skipped", "unverified")
-    origin = core.resumable(state, lock, chat_id, kept, agents)
+    origin = resumable(state, lock, chat_id, kept, agents)
     if not origin:
         core.trace("turn", "skipped", "not_resumable", trace_id, sub=sub["id"])
-        return core.gone(notices, chat_id, sub, ev)
+        return gone(notices, chat_id, sub, ev)
     cid, dest, session, options, profile_id = origin
     may_review = may_use_review(kept, ev, pr)
     number = (pr or {}).get("number") or core.bound_pr(sub)
@@ -438,10 +515,10 @@ def run(tb, notices, agents, msg, state, lock):
         unattended_turn.record_result(notices, chat_id, core.KIND, trace_turn, text, agent=dest.agent,
                                       profile_id=dest.ref.id, conv_id=conv_id, sent=sent, reply=reply, outcome=outcome)
 
-    if reason := core.failure_reason(new_session, limit, trace_turn):
+    if reason := failure_reason(new_session, limit, trace_turn):
         record(trace_turn.get("outcome") if trace_turn.get("outcome") in ("aborted", "refused") else "error")
         core.trace("turn", "error", reason, trace_id, sub=sub["id"])
-        core.failed(notices, kept, sub, ev, reason)
+        failed(notices, kept, sub, ev, reason)
     elif (reply or "").strip() == core.NO_UPDATE:
         record("no_update")
         core.trace("turn", "ok", "no_update", trace_id, sub=sub["id"])
@@ -454,8 +531,8 @@ def run(tb, notices, agents, msg, state, lock):
             else:
                 core.trace("action", "refused", "not_eligible", trace_id, grant="pr.review", pr=number)
                 reply = "This event doesn’t allow a review job."
-        heading = core.label(ev, number)
-        buttons = core.retry(ev)
+        heading = label(ev, number)
+        buttons = retry(ev)
         sent = unattended_turn.send(tb, notices, chat_id, heading, None, dest.agent, reply, dest.account, buttons,
                                     owner, (core.KIND, sub["id"]), profile=dest.label, trace_id=trace_id)
         task = {"id": task_id(sub["id"]), "summary": heading.removeprefix("📡 "), "icon": "📡",

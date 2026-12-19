@@ -464,7 +464,7 @@ def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state
         pr_subscriptions.trace("turn", "skipped", "unverified", ev["trace_id"], sub=sub["id"])
         pr_subscriptions.note(sub, ev, "skipped", "unverified")
         return None, (None, sub, "", msg["chat_id"], ev)
-    origin = available and pr_subscriptions.resumable(state, lock, chat, kept, agents)
+    origin = available and pr_sub_turns.resumable(state, lock, chat, kept, agents)
     if not origin:
         pr_subscriptions.trace("turn", "skipped", "not_resumable", ev["trace_id"], sub=sub["id"])
         ended = pr_subscriptions.end(sub["id"], "session_gone", ev["trace_id"])
@@ -476,7 +476,7 @@ def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state
     text = pr_sub_turns.decision_context(kept, sub, ev, pr) + prompt_text
     reply = tb.run_agent(dest.agent, session, text, chat, msg.get("user_id"), account=dest.account,
                          trace=trace, task_kind=pr_subscriptions.KIND, conv_id=cid, model=dest.alias, **options)
-    if reason := pr_subscriptions.failure_reason(reply[0], reply[2], trace):
+    if reason := pr_sub_turns.failure_reason(reply[0], reply[2], trace):
         pr_subscriptions.trace("turn", "error", reason, ev["trace_id"], sub=sub["id"])
         pr_subscriptions.note(sub, ev, "failed", reason)
         ev["notice"] = f"Assessment skipped ({reason.replace('_', ' ')}). The subscription stays on."

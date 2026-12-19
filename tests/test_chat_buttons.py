@@ -166,7 +166,7 @@ class RealCardsTest(unittest.TestCase):
 
     def test_a_pr_subscriptions_failed_job_reply_keeps_retry(self):
         """pr_sub_turns' reply to a subscribed PR's failed job: as Telegram shows it (its bold label, plain)."""
-        label = subs.label({"kind": "job", "result": "failed", "job": "ab12cd"}, 7)
+        label = pr_sub_turns.label({"kind": "job", "result": "failed", "job": "ab12cd"}, 7)
         rows = [rendered(job_failures.retry_buttons("ab12cd"))]
         self.ok(f"{label}\n\nIt failed in a deploy; Retry should do.", rows)
         self.assertFalse(button_ok(msg("📡 #7 · dev job ab12cd failed\n\nx", rows), "chat:retry:ab12cd", "retry",

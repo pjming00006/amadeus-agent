@@ -566,28 +566,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
 
-    def record_pr(self, pr):
-        self.pr_number = pr["number"]
-        self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
-
-    def pr_comment(self, number, body, *, stage):
-        """A continue, salvage or sync note. A stale subscription review stops before commenting."""
-        if not (self.gh and number):
-            job_action(self.job, "comment", "refused", "no_pr" if not number else "no_github_identity", stage=stage)
-            return False
-        options = {}
-        if head := self.job.get("expected_head"):
-            self.verify_pr(stage)
-            options["commit_id"] = head
-        try:
-            self.gh.comment(number, body, **options)
-        except Exception as e:  # noqa: BLE001
-            job_action(self.job, "comment", "error", "github_error", stage=stage, pr=number)
-            self.note(f"couldn't comment on the PR: {str(e)[:300]}")
-            return False
-        job_action(self.job, "comment", "ok", stage=stage, pr=number)
-        return True
-
     def publish_fix(self, dev_dir, branch, head, gh, pr_number, reply):
         """After a dev fix turn: push new commits, if any, and update the PR description either way
         (a finding may be about the description alone)."""

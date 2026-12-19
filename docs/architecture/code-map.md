@@ -279,11 +279,11 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             also a finished job's decision card (report_decision, fresh decision route and choice buttons)
 host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
                             from the owner's chat turn, binding (--pr/--job/--branch), events from each pr_sync scan
-                            and from a job's end (job_queue.finish_job), the PR pinned with root, session-gone and
-                            failure notices, decision-turn resume, activity lines through root (ra-turn note sub)
+                            and from a job's end (job_queue.finish_job), the PR pinned with root,
+                            activity lines through root (ra-turn note sub)
 host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
                             the subscribing conversation, a separate command for a granted review of the pinned head,
-                            the PR context a subscribed decision turn reads, NO_UPDATE, Revoke
+                            session resume and failure notices, PR context for a decision turn, NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND);
