@@ -1235,7 +1235,7 @@ def check_archive_token(m, name, data, ident):
             stored = read_private(secret_path(m, other), [ident[0]], 66)
         except FileNotFoundError:
             continue
-        if hmac.compare_digest(data.strip(), stored.strip()):
+        if signed.matches(data.strip(), stored.strip()):
             raise Refused("Use a separate ARCHIVE_TOKEN for private website conversations.")
 
 
