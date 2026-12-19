@@ -23,7 +23,7 @@ ACTIONS is the one table. Per action:
   thread     run on its own short-lived thread (GitHub calls, dev-job commands)
   owner_only only the owner may tap it (decide_job); anyone else is refused like a user not allowed
   delete     "first": the queue message goes before anything runs; "after": once the command ran (decide_job: a
-             restart before it ran sees the tap again)
+             restart before it ran sees the tap again); "confirmed": keep it queued on errors (Revoke)
   reply      the BUTTON name of its label when the button goes on every agent answer (reply_buttons(): new,
              switch_menu). Such a button carries no state: a tap acts on the chat as it is when the
              bridge handles it. Adding one: an entry here with reply set, its callback data in the chat adapter
@@ -50,7 +50,7 @@ from host_config import log
 from tracing import tracing
 
 SETTING, LANE = "setting", "lane"
-FIRST, AFTER = "first", "after"
+FIRST, AFTER, CONFIRMED = "first", "after", "confirmed"
 
 
 @dataclass(frozen=True)
@@ -127,9 +127,9 @@ ACTIONS = {
     "sync_ignore": Action(lambda b, t: (pr_sync.ignore, t.body, b.notices, getattr(b, "owner", None)), via=None,
                           thread=True),
     "capabilities": Action(lambda b, t: (b.show_capabilities, t.body)),
-    # Revoke on a PR subscription's FYI card (lib/devjobs/pr_sub_turns.py): ends it (root's copy too).
-    pr_sub_turns.REVOKE: Action(lambda b, t: (pr_sub_turns.revoke, t.body, b.notices), thread=True,
-                                    owner_only=True),
+    # Finish Revoke in the poll thread before the decision and subscription ticks can queue work.
+    pr_sub_turns.REVOKE: Action(lambda b, t: (pr_sub_turns.revoke, t.body, b.notices), owner_only=True,
+                               delete=CONFIRMED),
 }
 
 
@@ -165,7 +165,7 @@ def tap(bridge, body, mid, receipt, sent):
     body = dict(body, trace_id=trace_id)
     user_id = str(body.get("user_id"))
     if user_id not in bridge.allowed or (spec.owner_only and user_id != str(bridge.owner)):
-        if spec.delete == AFTER:
+        if spec.delete != FIRST:
             bridge.delete(receipt)
         tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
         log(f"ignored a button from user {body.get('user_id')}")
@@ -177,19 +177,22 @@ def tap(bridge, body, mid, receipt, sent):
         target, args = bridge.answer, (body["chat_id"], spec.name, fn, *args)
     else:
         target = fn
-    if spec.delete == AFTER:
-        target, args = then_delete(spec.name, target, args, lambda: bridge.delete(receipt)), ()
+    if spec.delete != FIRST:
+        target, args = then_delete(spec.name or action, target, args, lambda: bridge.delete(receipt),
+                                   keep_on_error=spec.delete == CONFIRMED), ()
     if not spec.thread:
         return target(*args)
     threading.Thread(target=target, **({"args": tuple(args)} if args else {}), daemon=True).start()
     return None
 
 
-def then_delete(name, command, args, delete):
+def then_delete(name, command, args, delete, *, keep_on_error=False):
     """command(*args), then delete the queue message: a tap kept queued until its command has run."""
     def run():
-        command(*args)
-        delete()
+        result = command(*args)
+        if not keep_on_error or (result and result[0] in ("ok", "refused")):
+            delete()
+        return result
 
     run.__name__ = run.__qualname__ = name  # the thread's target is named after the action ("decide")
     return run

@@ -575,6 +575,26 @@ class CallbackTest(LambdaBase):
         self.assertEqual(got, [("retry_job", "failed", "OSError"), ("retry_job", "started", None)])
         self.assertEqual(len(sent), 1)
 
+    def test_subscription_revoke_waits_for_the_owner_and_the_queue(self):
+        data = "chat:subrevoke:0123abcd"
+        card = ("📡 PR subscription 0123abcd\nNote: private", support.approval_markup(data, "Revoke"))
+        with mock.patch.dict(os.environ, ALLOWED_USER_IDS="42,77"), mock.patch.object(h, "ALLOWED_USER_IDS", {"42", "77"}):
+            self.assertEqual(telegram_bot.handle_callback_query(tap(data, 77, *card), {})["body"], "ok")
+        with (mock.patch.dict(os.environ, ALLOWED_USER_IDS="42"),
+              mock.patch.object(h, "send_to_bridge", side_effect=OSError), redirect_stdout(io.StringIO())):
+            self.assertEqual(telegram_bot.handle_callback_query(tap(data, 42, *card), {})["body"], "ok")
+        self.assertFalse(self.pushed)
+        denied, failed = self.events("chat")
+        self.assertEqual((denied["action"], denied["outcome"], denied["details"]["reason"]),
+                         ("revoke_pr_sub", "refused", "not_allowed"))
+        self.assertTrue(denied["details"]["trace_id"])
+        self.assertEqual((failed["action"], failed["outcome"], failed["request_id"]),
+                         ("revoke_pr_sub", "failed", "0123abcd"))
+        self.assertEqual(failed["details"]["reason"], "OSError")
+        self.assertTrue(failed["details"]["trace_id"])
+        self.assertNotIn("private", json.dumps(self.events()))
+        self.assertIn("Try again", self.tg[-1][1]["text"])
+
     def test_owner_job_release_checks_the_card_and_records_dispatch(self):
         for kind, title, action in (("lease", "⚠️ Job ab12cd done with findings", "release_lease"),
                                     ("after", "🛠 Job ab12cd dependencies", "release_dependencies")):
