@@ -49,6 +49,8 @@ Emoji reactions ("reaction", private chats and groups): stored, then context lin
 (lib/chat/chat_decisions.py receive); a chat turn reads any newer ones first (catch_up) before it takes its lines.
 What happened in other chats since a conversation's last turn: one "[Elsewhere since …]" line first in its
 chat turn's prompt, under "[Chat: …]" (lib/chat/chat_elsewhere.py).
+The open-loops board (lib/board/): its short block goes first, when the chat platform's adapter says this chat
+shares it (lib/chat/board_share.py).
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]", then "[Chat: …]");
@@ -90,6 +92,8 @@ import agent_memory  # same directory
 import prompt_profile
 import route_dispatch
 from chat import chat_decisions, chat_elsewhere, chat_reactions
+from chat import board_share
+from board import context as board_context
 from chat import chat_idle, chat_selection, chat_titles, conversations
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import profile_error, start_failure, unavailable_before_dispatch
@@ -522,6 +526,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, timezone_name(), save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, timezone_name(), save_state, trace["trace_id"])  # other chats
+    prompt = board_context.for_turn(prompt, board_share.shares(channel_platform(channel), key), timezone_name(),
+                                    trace["trace_id"])  # the open-loops board, when this chat shares it
     if turn.aborted:
         record("aborted")
         return "refused", "superseded"

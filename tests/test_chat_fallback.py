@@ -406,11 +406,11 @@ class CodexParserTest(unittest.TestCase):
 RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-gpu", "ra-sleep", "ra-turn", "ra-routes", "ra-settings"]], decision="allow")'
 # ra-sandbox (no sudo) runs outside codex's sandbox too: it is its own bwrap sandbox, which can't nest.
 SANDBOX_RULE = 'prefix_rule(pattern=["ra-sandbox"], decision="allow")'
-# agent-tasks / agent-dev / activity / recall read root-owned state (turn records, activity log, transcript store)
+# agent-tasks / agent-dev / activity / recall / loops read root-owned state (turn records, activity log, transcript store)
 # that codex's user + PID namespaces hide, and the first two run `sudo ra-turn sign`: outside the sandbox too, as
 # one plain command.
 HOST_RULES = [f'prefix_rule(pattern=["{name}"], decision="allow")'
-              for name in ("agent-tasks", "agent-dev", "activity", "recall")]
+              for name in ("agent-tasks", "agent-dev", "activity", "recall", "loops")]
 EVAL_TRIGGER = ["/usr/bin/python3", "-I", "/opt/remote-agent/llm-eval/run.py", "start-detached"]
 EVAL_RULE = f'prefix_rule(pattern={json.dumps(EVAL_TRIGGER)}, decision="allow")'
 
@@ -468,7 +468,7 @@ class CodexRulesTest(unittest.TestCase):
         for cmd, want in ((["sudo", "ra-mail", "list"], "allow"), (["sudo", "rm", "-rf", "/"], None),
                           (["agent-tasks", "create", "--at", "2026-12-07 09:00"], "allow"),
                           (["agent-dev", "start", "--repo", "r"], "allow"), (["activity", "-n", "5"], "allow"),
-                          (["recall", "search", "hotel"], "allow"),
+                          (["recall", "search", "hotel"], "allow"), (["loops", "close", "a1b2c3"], "allow"),
                           (["agentctl", "install"], None), (EVAL_TRIGGER + ["--agents", "claude"], "allow"),
                           (EVAL_TRIGGER[:-1] + ["run"], None), (["/tmp/python3", *EVAL_TRIGGER[1:]], None)):
             p = subprocess.run(["codex", "execpolicy", "check", "--rules", str(self.rules), *cmd],

@@ -42,6 +42,7 @@ unrelated changes don't edit the same file.
   - [Chat compaction](architecture/chat-compaction.md#chat-compaction)
   - [Host instructions (core + on-demand tool files)](architecture/host-instructions.md#host-instructions-core--on-demand-tool-files)
   - [User settings](architecture/user-settings.md)
+  - [Open-loops board](architecture/open-loops.md#open-loops-board)
   - [Job routing](architecture/routing.md#job-routing)
 - [3. Telegram message routing](architecture/telegram.md#3-telegram-message-routing)
   - [Files (photos and documents)](architecture/telegram.md#files-photos-and-documents)

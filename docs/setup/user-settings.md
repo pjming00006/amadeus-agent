@@ -33,6 +33,14 @@ nightly timer deletes older sessions. Change it with `/settings set raw_log_rete
 uses it. The protected transcript store keeps its own 90 days. See
 [Raw CLI log retention](../architecture/chat-channels.md#raw-cli-log-retention).
 
+The open-loops board ([Open loops](../architecture/open-loops.md)) has three settings:
+- `board_items_per_turn` (default 8, range 0 to 50): how many items each owner turn shows; `0` turns the block off.
+- `board_owner_ttl_days` (default `never`, or 1 to 365): days an item recording your own words is kept after its
+  last update.
+- `board_agent_ttl_days` (default 3, or 1 to 365, or `never`): the same for the agent's (and system) items.
+Change one with `/settings set board_agent_ttl_days 7` or `/settings set board_owner_ttl_days never`. A TTL change
+applies to every item at once, counted from each item's last update.
+
 A tighter limit is refused when existing commitments exceed it. For example, four live schedules
 prevent lowering the task quota to three. Apply checks again in case more work was accepted after
 the card was posted. Recent usage remains in its original window. Running dev jobs and GPU boots

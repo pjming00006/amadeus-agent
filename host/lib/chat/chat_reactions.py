@@ -24,7 +24,6 @@ Pure functions on the chat dict: the bridge holds its state lock and saves.
 """
 
 import time
-from datetime import datetime
 
 from chat import chat_kind, conversations
 import host_config  # same directory
@@ -111,10 +110,7 @@ def take(chat, conv_id, tz=None, t=None):
 
 def when(epoch, tz=None, t=None):
     """"19:24" today, else "12/01 19:24" (owner's local time)."""
-    zone = host_config.zone(tz or "UTC")
-    at = datetime.fromtimestamp(epoch or 0, zone)
-    today = datetime.fromtimestamp(t or time.time(), zone).date()
-    return at.strftime("%H:%M" if at.date() == today else "%m/%d %H:%M")
+    return host_config.compact_time(epoch, tz, t or time.time())
 
 
 def line(r, tz=None, t=None):

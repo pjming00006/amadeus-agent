@@ -3,6 +3,8 @@
 The owner can change runtime preferences for the whole install. The registry in
 `ra_common/user_settings.py` defines each setting's type, validation, default source and approval risk.
 The first setting is `timezone`, an IANA time zone.
+A setting with a `never` text (`Setting.never`, e.g. the open-loops board's TTLs) also takes the value `never`,
+stored as that string and shown as "never (<its text>)" (`limit_text()`).
 
 - **User settings** are applied at runtime. The wake bot owns the state in `user-settings/` in the
   activity bucket. Writes compare the S3 ETag so a stale command or card cannot overwrite a newer change.

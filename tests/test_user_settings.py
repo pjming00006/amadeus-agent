@@ -417,6 +417,29 @@ class SettingsTest(unittest.TestCase):
             with mock.patch.object(host_config, "operational_limit", lambda key, fallback=None, v=odd: v):
                 self.assertEqual(chat_handoff.cap_setting(), 100_000, odd)
 
+    def test_open_loops_board_settings_take_never_and_reach_the_board(self):
+        from board import store as board_store
+
+        self.assertEqual(board_store.settings(self.store), board_store.Settings(8, "never", 3, True), "defaults")
+        changed = self.command("/settings set board_agent_ttl_days never")
+        self.assertIn("Limit: never (kept until closed)", changed)
+        self.assertIn("Limit: 30 days an owner item", self.command("/settings set board_owner_ttl_days 30"))
+        self.assertIn("Use a whole number from 1 to 365, or never.",
+                      self.command("/settings set board_owner_ttl_days 0"))
+        self.assertIn("Limit: 0 items shown", self.command("/settings set board_items_per_turn 0"))
+        self.assertEqual(board_store.settings(self.store), board_store.Settings(0, 30, "never", True))
+        limits = self.command("/settings limits")
+        self.assertIn("Open loops from the agent · never (kept until closed) (stored)", limits)
+        # The agent asks in chat; the owner's Apply makes it so.
+        code, out, err = self.tool("propose", "board_agent_ttl_days", "5")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Waiting for your approval to set board_agent_ttl_days to 5 days", out)
+        self.tap(self.sent[-1][1])
+        self.assertEqual(self.store().effective("board_agent_ttl_days"), (5, "stored"))
+        code, out, err = self.tool("propose", "board_owner_ttl_days", "never")
+        self.assertEqual(code, 0, err)
+        self.assertIn("to never (kept until closed)", out)
+
     def test_next_host_turn_and_new_schedules_use_the_runtime_zone(self):
         instant = datetime(2026, 12, 10, 20, tzinfo=timezone.utc)
         sched = FakeScheduler(lambda: instant)

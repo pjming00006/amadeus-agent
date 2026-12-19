@@ -346,6 +346,14 @@ def zone(tz_name):
         return timezone.utc
 
 
+def compact_time(epoch, tz_name, now):
+    """"19:24" when epoch is on now's local day, else "12/01 19:24" (docs/STYLE.md section 5, lists)."""
+    from datetime import datetime
+    tz = zone(tz_name or "UTC")
+    at = datetime.fromtimestamp(epoch or 0, tz)
+    return at.strftime("%H:%M" if at.date() == datetime.fromtimestamp(now, tz).date() else "%m/%d %H:%M")
+
+
 def write_json(path, obj, indent=None, *, mode=None, unique_temp=False):
     """Write JSON atomically and create its parent. Use unique_temp for concurrent writers."""
     path = pathlib.Path(path)
