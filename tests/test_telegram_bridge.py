@@ -799,14 +799,6 @@ class SchedulerTest(unittest.TestCase):
         self.assertIsNone(self.pick())
 
 
-def drain_events():
-    """bridge.drain action events written so far (RA_TRACES: support's temporary dir), oldest first."""
-    out = []
-    for f in sorted(pathlib.Path(os.environ["RA_TRACES"], "turns").glob("*.jsonl")):
-        out += [e for e in map(json.loads, f.read_text().splitlines()) if e.get("action") == "bridge.drain"]
-    return out
-
-
 class ConcurrencyTest(unittest.TestCase):
     """Two chats at once through the real workers (fake SQS/Telegram/agent)."""
 
@@ -814,6 +806,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.enterContext(patch.object(tb.job_routes, "problem", return_value=None))
         self.addCleanup(self.tmp.cleanup)
+        self.enterContext(patch.dict(os.environ, RA_TRACES=self.tmp.name))
         patches = {"STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json", "chat_agents": lambda: ["fake"],
                    "default_agent": lambda: "fake", "run_agent": self.fake_agent}
         for k, v in patches.items():
@@ -909,6 +902,12 @@ class ConcurrencyTest(unittest.TestCase):
         self.pump(lambda: MAIN + "reply to a1" in self.tg.texts() and self.idle())
         self.assertNotIn(MAIN + "reply to b1", self.tg.texts())
 
+    def drain_event(self):
+        events = [e for path in pathlib.Path(self.tmp.name, "turns").glob("*.jsonl")
+                  for e in map(json.loads, path.read_text().splitlines()) if e.get("action") == "bridge.drain"]
+        self.assertEqual(len(events), 1)
+        return events[0]
+
     def test_drain_waits_then_reports_interrupted_turns(self):
         self.sqs.send("a1", chat_id=1)
         self.sqs.send("t1", chat_id=2, task={"id": "t1"})
@@ -922,20 +921,24 @@ class ConcurrencyTest(unittest.TestCase):
         while "a1" not in self.aborted and time.monotonic() < end:
             time.sleep(0.01)
         self.assertEqual(self.aborted, ["a1"], "the chat turn is stopped; the task ends with the process")
-        event = [e for e in drain_events() if e["reason"] == "interrupted"][-1]
-        self.assertEqual((event["outcome"], event["reason"]), ("ok", "interrupted"))
-        self.assertEqual({k: event["meta"][k] for k in ("running", "interrupted", "chat", "task")},
-                         {"running": 2, "interrupted": 2, "chat": 1, "task": 1})
         self.bridge.poll(wait=0.05)
         time.sleep(0.1)
         self.assertNotIn(("start", "later"), self.log, "nothing new starts while stopping; it stays in SQS")
+        # The interrupted task can still write traces after drain returns.
         self.release.set()
+        with self.bridge.cond:
+            self.assertTrue(self.bridge.cond.wait_for(lambda: not self.bridge.running, timeout=10))
+        event = self.drain_event()
+        self.assertEqual((event["outcome"], event["reason"]), ("ok", "interrupted"))
+        self.assertEqual({k: event["meta"][k] for k in ("running", "interrupted", "chat", "task")},
+                         {"running": 2, "interrupted": 2, "chat": 1, "task": 1})
 
     def test_drain_with_nothing_running_returns_at_once(self):
         start = time.monotonic()
         self.assertEqual(self.bridge.drain(5), 0)
         self.assertLess(time.monotonic() - start, 1)
-        self.assertEqual((drain_events()[-1]["reason"], drain_events()[-1]["meta"]["running"]), (None, 0))
+        event = self.drain_event()
+        self.assertEqual((event["reason"], event["meta"]["running"]), (None, 0))
 
 
 if __name__ == "__main__":
