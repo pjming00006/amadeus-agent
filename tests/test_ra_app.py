@@ -825,6 +825,7 @@ class SiteStatsTest(SiteAppTest):
 class SiteControlTest(SiteAppTest):
     app = "siteControl"
     bearer = "ab01" * 16
+    report_token = "ef45" * 16
     host = "switch.example.test"
     repo = "example-owner/example-site"
     argv = ("-I", "tools/chat_control/control.py")
@@ -864,14 +865,17 @@ class SiteControlTest(SiteAppTest):
         self.assertEqual(m["watch"], ["tools/chat_control/"])
         self.assertFalse(m["requirements"] or m["inputs"] or m["files"] or m["data_dirs"] or m["touch"])
         self.assertEqual(m["egress"], [self.host])
-        self.assertEqual(m["env"], {"CHAT_WORKER_HOST": {"value": self.host}, "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"}})
-        self.assertEqual(list(m["secrets"]), ["CONTROL_TOKEN"])
-        self.assertTrue(m["secrets"]["CONTROL_TOKEN"]["redact"])
-        for bad in (b"", b"0" * 63, b"1" * 65, b"A" * 64, b"z" * 64, b"ab\ncd", b" " + b"0" * 64):
-            with self.assertRaises(ra.Refused):
-                ra.check_secret_value(m, "CONTROL_TOKEN", bad)
+        self.assertEqual(m["env"], {"CHAT_WORKER_HOST": {"value": self.host},
+                                    "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"},
+                                    "REPORT_TOKEN": {"secret": "REPORT_TOKEN"}})
+        self.assertEqual(set(m["secrets"]), {"CONTROL_TOKEN", "REPORT_TOKEN"})
+        for name, secret in m["secrets"].items():
+            self.assertTrue(secret["redact"])
+            for bad in (b"", b"0" * 63, b"1" * 65, b"A" * 64, b"z" * 64, b"ab\ncd", b" " + b"0" * 64):
+                with self.assertRaises(ra.Refused):
+                    ra.check_secret_value(m, name, bad)
         self.assertEqual({v: d["kind"] for v, d in m["verbs"].items()},
-                         {"check": "read", "pause": "approve", "enable": "approve"})
+                         {"check": "read", "report": "read", "pause": "approve", "enable": "approve"})
         for verb, spec in m["verbs"].items():
             self.assertFalse(spec["options"] or spec["inputs"])
             for arg in ("--apply", "--confirm", "--host=other.test", "--url", "--token=" + self.bearer,
@@ -882,7 +886,10 @@ class SiteControlTest(SiteAppTest):
         self.assertNotIn(self.bearer, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
         raw = json.loads((ROOT / "host/apps/siteControl.json").read_text())
         for override in ({"repo": self.repo}, {"egress": None}, {"egress": ["{site_control_host}", "other.test"]},
-                         {"env": {"CHAT_WORKER_HOST": {"value": self.host}}}):
+                         {"env": {"CHAT_WORKER_HOST": {"value": self.host}}},
+                         {"env": dict(raw["env"], EXTRA={"secret": "CONTROL_TOKEN"})},
+                         {"files": [{"path": "token", "secret": "CONTROL_TOKEN"}]},
+                         {"secrets": dict(raw["secrets"], REPORT_TOKEN={"redact": False})}):
             with self.assertRaises(ra.ManifestError):
                 ra.validate_manifest(dict(raw, **override), self.app)
         self.assertFalse(self.runs or self.proposals())
@@ -914,7 +921,12 @@ elif action != "status" or args:
 print("Owner enabled =", state.read_text() if state.exists() else "no")
 print("Chat available = no")
 """)
-        self.sha = self.commit("v2", "Add control client")
+        script.with_name("report.py").write_text("""import os, sys
+assert sys.flags.isolated and len(sys.argv) == 1
+print(os.environ["REPORT_TOKEN"], file=sys.stderr)
+print("Daily usage = 7 turns")
+""")
+        self.sha = self.commit("v2", "Add control and report clients")
         self.ok(self.app, "update")
         prop, = self.proposals()
         self.assertIn("tools/chat_control/", prop["text"])
@@ -925,13 +937,99 @@ print("Chat available = no")
     def ready(self):
         prop = self.prepare()
         self.assertEqual(self.main(self.app, "check")[0], 3)
+        self.assertEqual(self.main(self.app, "report")[0], 3)
         self.assertEqual(self.approve(self.token(prop))[0], 0)
         self.assertIn("missing secret", self.main(self.app, "check")[2])
         self.upload("CONTROL_TOKEN", self.bearer)
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_report_is_a_pinned_read_with_only_its_own_token(self):
+        self.ready()
+        self.upload("REPORT_TOKEN", self.report_token)
+        (self.remote / "tools/chat_control/report.py").write_text('raise SystemExit("unapproved")')
+        self.commit("v3", "Change report")
+        self.ok(self.app, "update")
+        pending = self.proposals()
+        traces = self.tmp / "actions"
+        with (mock.patch("ra_common.trace.TRACE_DIR", str(traces)), mock.patch.object(ra.signal, "signal"),
+              mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef", "REPORT_TOKEN": "caller",
+                                           "CONTROL_TOKEN": "caller", "HTTPS_PROXY": "http://other.test",
+                                           "CHAT_WORKER_HOST": "other.test"}),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(ra.main([self.app, "report", "--url=other.test"]), 3)
+            self.assertEqual(ra.main([self.app, "report"]), 0)
+        self.assertEqual(self.proposals(), pending)
+        spec, = self.runs
+        self.assertEqual(spec["argv"], [sys.executable, "-I", "tools/chat_control/report.py"])
+        self.assertEqual(spec["env"], {"CHAT_WORKER_HOST": self.host, "HTTPS_PROXY": "http://127.0.0.1:3128",
+                                       "REPORT_TOKEN": self.report_token})
+        self.assertIn("--property=PrivateNetwork=yes", ra.sandbox_argv(spec, "/run/test.env"))
+        self.assertIn("[redacted]", out.getvalue())
+        self.assertIn("Daily usage = 7 turns", out.getvalue())
+        events = [json.loads(line) for p in traces.glob("*.jsonl") for line in p.read_text().splitlines()]
+        self.assertEqual([e["outcome"] for e in events], ["refused", "ok"])
+        self.assertEqual(events[-1]["trace_id"], "t_0123456789abcdef")
+        self.assertEqual(events[-1]["meta"]["kind"], "read")
+        self.assertEqual(events[-1]["meta"]["verb"], "report")
+        audit = pathlib.Path(ra.state_root(), "ra-app.log").read_text()
+        self.assertEqual(json.loads(audit.splitlines()[-1])["args"], [self.app, "report"])
+        logs = audit + json.dumps(events) + pathlib.Path(ra.state_dir(self.app), "runs.jsonl").read_text()
+        for value in ("other.test", "Daily usage", self.report_token, self.bearer):
+            self.assertNotIn(value, logs)
+        self.assertNotIn(self.report_token, out.getvalue() + err.getvalue() + str(self.bot.calls))
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_failed_report_redacts_and_never_falls_back(self):
+        self.ready()
+        self.upload("REPORT_TOKEN", self.report_token)
+        with mock.patch.object(ra, "execute", return_value=(1, self.report_token.encode())) as run:
+            rc, out, err = self.main(self.app, "report")
+        run.assert_called_once()
+        self.assertEqual(rc, 1)
+        self.assertIn("[redacted]", out)
+        self.assertNotIn(self.report_token, out + err)
+        self.assertEqual(len(self.proposals()), 1)  # Only the initial pin.
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_missing_or_invalid_token_only_blocks_its_own_client(self):
+        self.ready()
+        self.assertIn("REPORT_TOKEN: optional", self.ok(self.app, "status"))
+        with mock.patch.dict(os.environ, {"REPORT_TOKEN": self.report_token}):
+            self.assertIn("missing secret(s) REPORT_TOKEN", self.main(self.app, "report")[2])
+        self.assertFalse(self.runs)
+        m = ra.load_manifest(self.app)
+        ra.write_private(ra.secret_path(m, "REPORT_TOKEN"), "invalid", owner=self.ident)
+        self.assertIn("REPORT_TOKEN must contain", self.main(self.app, "report")[2])
+        self.assertFalse(self.runs)
+        self.ok(self.app, "check")
+        self.ok(self.app, "pause")
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 0)
+        self.upload("REPORT_TOKEN", self.report_token)
+        os.unlink(ra.secret_path(m, "CONTROL_TOKEN"))
+        self.assertIn("missing secret(s) CONTROL_TOKEN", self.main(self.app, "check")[2])
+        self.assertIn("Daily usage", self.ok(self.app, "report"))
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_changed_manifest_needs_a_fresh_pin_even_at_the_same_commit(self):
+        self.ready()
+        self.ok(self.app, "pause")
+        preview = self.token(self.proposals()[-1])
+        manifest = pathlib.Path(ra.MANIFEST_DIR, self.app + ".json")
+        raw = json.loads(manifest.read_text())
+        raw["verbs"]["report"]["description"] = "Daily usage"
+        manifest.write_text(json.dumps(raw))
+        for verb in ("check", "report", "pause"):
+            self.assertIn("no approved commit", self.main(self.app, verb)[2])
+        self.assertIn("NOT pinned yet", self.ok(self.app, "update"))
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 0)
+        self.assertEqual(self.approve(preview)[0], 3)
+        self.assertIn("Owner enabled = no", self.ok(self.app, "check"))
+        self.assertIn("missing secret(s) REPORT_TOKEN", self.main(self.app, "report")[2])
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_signed_transitions_readback_and_trace(self):
         self.ready()
+        self.upload("REPORT_TOKEN", self.report_token)
         (self.remote / self.argv[1]).write_text('raise SystemExit("unapproved")')
         self.commit("v3", "Change client")
         self.ok(self.app, "update")
@@ -974,6 +1072,7 @@ print("Chat available = no")
             self.assertEqual((spec["user"], spec["timeout"]), ("ra-app-sitecontrol", 45))
             self.assertEqual(spec["env"]["CHAT_WORKER_HOST"], self.host)
             self.assertEqual(spec["env"]["CONTROL_TOKEN"], self.bearer)
+            self.assertNotIn("REPORT_TOKEN", spec["env"])
             self.assertEqual(spec["env"]["HTTPS_PROXY"], "http://127.0.0.1:3128")
             self.assertNotIn("CLOUDFLARE_API_TOKEN", spec["env"])
             self.assertIn("--property=PrivateNetwork=yes", ra.sandbox_argv(spec, "/run/test.env"))
@@ -988,6 +1087,7 @@ print("Chat available = no")
     @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_egress_only_connect_to_worker_on_443(self):
         self.ready()
+        self.upload("REPORT_TOKEN", self.report_token)
 
         def resolve(host, port):
             if (host, port) != (self.host, 443):
@@ -1011,6 +1111,7 @@ print("Chat available = no")
         with socket.create_server(("127.0.0.1", 0)) as upstream, mock.patch.object(ra.sandbox_net, "Proxy", proxy):
             upstream.settimeout(10)
             self.ok(self.app, "check")
+            self.ok(self.app, "report")
         meta = ra.TRACE["meta"]
         self.assertEqual((meta["egress_allowed"], meta["egress_hosts"]), (1, [self.host]))
         self.assertEqual(meta["egress_refused"], 4)

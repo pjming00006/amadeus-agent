@@ -1,6 +1,6 @@
 {
   "app": "siteControl",
-  "description": "Check, pause or enable website chat",
+  "description": "Check, pause or enable website chat and read daily usage",
   "repo": "{site_control_repo}",
   "branch": "main",
   "python": "3.12",
@@ -9,13 +9,19 @@
   "watch": ["tools/chat_control/"],
   "egress": ["{site_control_host}"],
   "secrets": {
-    "CONTROL_TOKEN": {"max_bytes": 66}
+    "CONTROL_TOKEN": {"max_bytes": 66},
+    "REPORT_TOKEN": {"max_bytes": 66}
   },
   "env": {
     "CHAT_WORKER_HOST": {"value": "{site_control_host}"},
-    "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"}
+    "CONTROL_TOKEN": {"secret": "CONTROL_TOKEN"},
+    "REPORT_TOKEN": {"secret": "REPORT_TOKEN"}
   },
   "verbs": {
+    "report": {
+      "kind": "read",
+      "argv": ["{python}", "-I", "tools/chat_control/report.py"]
+    },
     "check": {
       "kind": "read",
       "argv": ["{python}", "-I", "tools/chat_control/control.py", "status"]
