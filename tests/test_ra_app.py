@@ -23,6 +23,7 @@ import time
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from unittest import mock
 
 from support import notice_sender
@@ -988,16 +989,32 @@ print("Chat available = no")
     def test_egress_only_connect_to_worker_on_443(self):
         self.ready()
 
+        def resolve(host, port):
+            if (host, port) != (self.host, 443):
+                raise OSError("offline")
+            return [(socket.AF_INET, upstream.getsockname())]
+
         def during(spec):
+            request = f"CONNECT {self.host}:443 HTTP/1.1\r\n\r\nx".encode()
+            self.assertIn(b"200 Connection established", self.ask_proxy(spec["proxy_socket"], request))
+            with upstream.accept()[0] as conn:
+                conn.settimeout(10)
+                self.assertEqual(conn.recv(1), b"x")
             for target in ("CONNECT other.test:443", "CONNECT sub.switch.example.test:443",
                            "CONNECT switch.example.test:80", "GET http://switch.example.test:443/"):
                 reply = self.ask_proxy(spec["proxy_socket"], f"{target} HTTP/1.1\r\n\r\n".encode())
                 self.assertIn(b"403 Forbidden", reply)
 
         self.during_run = during
-        with mock.patch.object(socket, "getaddrinfo", side_effect=OSError("offline")):
+        # Substitute only DNS so the forked proxy still enforces the runner's actual allowlist.
+        proxy = partial(ra.sandbox_net.Proxy, resolver=resolve)
+        with socket.create_server(("127.0.0.1", 0)) as upstream, mock.patch.object(ra.sandbox_net, "Proxy", proxy):
+            upstream.settimeout(10)
             self.ok(self.app, "check")
-        self.assertEqual(ra.TRACE["meta"]["egress_refused_reasons"], ["https_only", "not_listed"])
+        meta = ra.TRACE["meta"]
+        self.assertEqual((meta["egress_allowed"], meta["egress_hosts"]), (1, [self.host]))
+        self.assertEqual(meta["egress_refused"], 4)
+        self.assertEqual(meta["egress_refused_reasons"], ["https_only", "not_listed"])
 
     @unittest.skipUnless(HAVE_GIT, "needs git")
     def test_update_and_apply_bind_target_even_when_commit_is_identical(self):
