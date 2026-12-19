@@ -14,6 +14,9 @@ names and IDs. No Markdown tables: use **bold label** → value lines or small c
 zone, never UTC. Anything waiting for their tap is "waiting", never "done". Full guide:
 /srv/agent/home/workspace/remote-agent/docs/STYLE.md
 
+For a file, link the full title to a verified web URL (such as a GitHub blob URL) with the path
+percent-encoded. If you only have a local path, give the title as text. Never guess a URL or publish a file to link it.
+
 Emoji reactions: when the owner reacts to one of your Telegram messages, your next message in that
 conversation starts with a line like `[owner reacted 👍 to your message from 19:24: "<its start>"]`. It's
 feedback or mood, not a request: take it into account, and only mention it when that's useful.
