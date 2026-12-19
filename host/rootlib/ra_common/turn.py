@@ -65,6 +65,10 @@ PLAIN_KINDS = ("mail", "task")
 ORIGIN_KINDS = ("peer_mail",)  # kinds whose record may carry the turn's conversation (begin's origin)
 ORIGIN = re.compile(r"(-?[0-9]{1,20})/([0-9a-f]{8})/([a-z][a-z0-9_-]{0,31})/([a-z][a-z0-9_-]{0,31})")
 READ_ONLY = ("jobfail", "checkin")
+# Turns a stored schedule started: begin's extra argument is the firing task's id, task_of() reads it back
+# (signed.py signs it as origin_task, so the wake-bot Lambda checks that task's grants, never the environment).
+TASK_KINDS = ("task", "followup", "checkin")
+TASK_ID = re.compile(r"[tfc][0-9a-f]{4}")
 NAME = re.compile(r"([0-9]{1,10})-([0-9]{1,20})\.json")
 MAX_FILE = 4096
 MAX_DEPTH = 64
@@ -279,6 +283,14 @@ def origin_of(pid=None, turns_dir=None, proc=None):
     return dict(found[0]) if len(found) == 1 and len(under) == 1 else None
 
 
+def task_of(pid=None, turns_dir=None, proc=None):
+    """The firing task's id recorded for the scheduled turn process `pid` runs under (TASK_KINDS), only by ancestry
+    and only when exactly one record matches and it has a well-formed id; else None."""
+    under, _ = _matching(pid, turns_dir, proc)
+    task = under[0].get("task") if len(under) == 1 and under[0].get("kind") in TASK_KINDS else None
+    return task if isinstance(task, str) and TASK_ID.fullmatch(task) else None
+
+
 def detached(pid=None, bridge_pid=None, proc=None):
     """True when process `pid` (default: this one) runs in the chat bridge's service but the bridge (bridge_pid, its
     MainPID; None: ask systemd, bridge_main_pid()) isn't among its ancestors: a turn's child that detached itself.
@@ -314,15 +326,19 @@ def parse_origin(text):
     return dict(zip(("chat", "conv", "account", "agent"), m.groups()))
 
 
-def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=None, now=None, origin=None):
+def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=None, now=None, origin=None,
+          task=None):
     """Root: record `pid` (a child of the process that ran sudo, owned by caller_uid) as a turn of `kind`.
     Only for the chat bridge: the caller (sudo_caller(), or `caller`) must be bridge_pid (bridge_main_pid())
     and pid its direct child. origin: "CHAT/CONV/ACCOUNT/AGENT" of the conversation the turn runs in (only for
-    ORIGIN_KINDS; origin_of() reads it back). -> the record. Prunes records of turns that are over."""
+    ORIGIN_KINDS; origin_of() reads it back). task: the firing task's id (only for TASK_KINDS; task_of()).
+    -> the record. Prunes records of turns that are over."""
     if kind not in KINDS:
         raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
     if origin is not None and kind not in ORIGIN_KINDS:
         raise Refused(f"a {kind} turn has no origin")
+    if task is not None and (kind not in TASK_KINDS or not TASK_ID.fullmatch(str(task))):
+        raise Refused(f"a {kind} turn has no task" if kind not in TASK_KINDS else "not a task id")
     origin = parse_origin(origin) if origin is not None else None
     try:
         pid = int(pid)
@@ -356,6 +372,8 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
          "parent": st[0], "parent_start": parent[1] if parent else None, "at": int(now or time.time())}
     if origin:
         r["origin"] = origin
+    if task:
+        r["task"] = task
     p = os.path.join(d, f"{pid}-{st[1]}.json")
     tmp = f"{p}.tmp{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)

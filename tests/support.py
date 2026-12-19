@@ -81,7 +81,7 @@ sys.modules.setdefault("ra_common.sandbox_net", _sandbox_net)
 ra_common.sandbox_net = _sandbox_net
 
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_DEFAULT_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
-             "RA_CHAT_ID", "RA_PLATFORM", "RA_CONV_ID", "RA_TASK_KIND", "RA_AGENT"):
+             "RA_CHAT_ID", "RA_PLATFORM", "RA_CONV_ID", "RA_TASK_KIND", "RA_TASK_ID", "RA_AGENT"):
     os.environ.pop(_var, None)
 
 # Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/devjobs/dev_jobs.py
@@ -204,7 +204,8 @@ def _sign(what, obj, run=None, trace_id=None):
     try:
         kind = ra_common.turn.kind_of()
         if what == "task":
-            return ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time()), None, False
+            return (ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time(), task=ra_common.turn.task_of()),
+                    None, False)
         if what == "decision":
             return ra_common.signed.sign_decision(SIGN_KEY, obj, kind, time.time()), None, False
         stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time())
@@ -294,17 +295,18 @@ def agent_actions(action):
     return out
 
 
-def signed_task(req, kind=None, now=None):
-    """A task request as root would sign it for a turn of `kind` at `now` (for the Lambda's tests)."""
+def signed_task(req, kind=None, now=None, task=None):
+    """A task request as root would sign it for a turn of `kind` at `now` (for the Lambda's tests); task: a scheduled
+    run's recorded task id (origin_task)."""
     import time
-    return ra_common.signed.sign_task(SIGN_KEY, req, kind, time.time() if now is None else now)
+    return ra_common.signed.sign_task(SIGN_KEY, req, kind, time.time() if now is None else now, task=task)
 
 
 @contextlib.contextmanager
-def live_turn(kind, pid=None, cgroup=None):
+def live_turn(kind, pid=None, cgroup=None, task=None):
     """A root record (ra_common.turn) of a live `kind` turn whose provider_chat is process `pid` (default: this test
-    process, so everything it runs is part of that turn), as ra-turn would write it. Files owned by the test user
-    count as root's meanwhile."""
+    process, so everything it runs is part of that turn), as ra-turn would write it (task: a scheduled run's
+    firing task id). Files owned by the test user count as root's meanwhile."""
     t = ra_common.turn
     pid = pid or os.getpid()
     start = t.proc_stat(pid)[1]
@@ -314,7 +316,7 @@ def live_turn(kind, pid=None, cgroup=None):
     with open(p, "w") as f:
         ppid = t.proc_stat(pid)[0]
         json.dump({"v": 1, "kind": kind, "pid": pid, "start": start, "cgroup": cgroup, "parent": ppid,
-                   "parent_start": t.proc_stat(ppid)[1], "at": 0}, f)
+                   "parent_start": t.proc_stat(ppid)[1], "at": 0, **({"task": task} if task else {})}, f)
     os.chmod(p, 0o644)
     old, t.ROOT_UID = t.ROOT_UID, os.geteuid()
     try:

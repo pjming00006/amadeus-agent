@@ -68,6 +68,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       the chat id, tg-send picks its notice adapter by it (docs/architecture/chat-channels.md)
     RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision", "mail", "peer_mail"; root
                       records all but "decision": lib/tracing/turn_record.py
+    RA_TASK_ID        a scheduled run's task id (task, followup, checkin): root records it with the turn, and signs
+                      it with agent-tasks requests (the wake bot checks that task's grants; never this variable)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_GPU_READY      1 when the bridge saw the GPU box healthy, or woke it (lib/chat/gpu_wake.py): don't wake it again
     RA_TRACE_ID       the request's trace id (lib/tracing/tracing.py): inherited by the agent's commands, kept by
@@ -251,6 +253,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
             launch["replay_check"] = replay_check
         if task_kind and not session and turn is None:
             turn = current_turn()
+    if task_kind in turn_record.TASK_KINDS and trace.get("task_id"):
+        launch["task_id"] = trace["task_id"]  # root records the firing task with the turn (its grants: wake-bot)
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
@@ -266,7 +270,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None, execution=None, ordered=False, replay_check=None, sandbox=None, reply_texts=False):
+               model=None, execution=None, ordered=False, replay_check=None, sandbox=None, reply_texts=False,
+               task_id=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
     check_abort = turn and unattended
@@ -275,7 +280,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_PLATFORM=turn_platform() if chat_id else None,
                  RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
-                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
+                 RA_TASK_KIND=task_kind or None, RA_TASK_ID=task_id or None, RA_CONV_ID=conv_id or None,
+                 RA_MODEL=model or None,
                  RA_CODEX_SANDBOX=sandbox,
                  RA_ORDERED_ROUTE="1" if ordered else None,
                  RA_REPLY_TEXTS="1" if reply_texts else None,

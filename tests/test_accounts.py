@@ -597,6 +597,7 @@ class BridgeAccountTest(TempHome):
             self.assertTrue(seen["CLAUDE_CONFIG_DIR"].endswith("/.claude-alt"))
             self.assertEqual(seen["RA_ACCOUNT"], "alt")
             self.assertNotIn("RA_TASK_KIND", seen, "chat turns aren't task runs")
+            self.assertNotIn("RA_TASK_ID", seen)
             tb.run_agent("claude", None, "hi", task_kind="followup")
             self.assertEqual(seen["RA_TASK_KIND"], "followup")
             seen.clear()
