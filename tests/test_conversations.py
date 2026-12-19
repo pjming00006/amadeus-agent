@@ -179,7 +179,7 @@ class SwitchTest(ConversationTestBase):
         self.assertRegex(notice["buttons"][0][1], r"^chat:stay:[0-9a-f]{1,16}$")
         self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"), "the turn runs in A's session")
         self.assertIn("[Replying to the bot's message:]", self.calls[-1][2])
-        self.assertEqual(answer["text"], "claude: more on that")
+        self.assertEqual(answer["text"], "[claude-main] claude: more on that")
         chat = self.chat()
         self.assertEqual((chat["profile_id"], chat["title"]), ("claude-main", "topic A: gardening"))
         self.assertEqual(cv.conv_of(chat, answer["ids"][0]), chat["conv_id"])
@@ -593,7 +593,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.bridge.idle_tick(t0 + 35 * 60)
         self.assertEqual(len(self.tg.sent), n, "no new message: nothing notifies the owner")
         self.assertEqual(self.edits(), [{"chat_id": 1, "message_id": reply["ids"][-1], "html": True,
-                                         "text": "claude: a long topic\n\n💤 Idle 35 min · context ~170k · "
+                                         "text": "[claude-main] claude: a long topic\n\n💤 Idle 35 min · context ~170k · "
                                                  "last reply $0.62",
                                          "buttons": REPLY_ROW}])
         self.assertEqual(reply["buttons"], REPLY_ROW, "the answer had the pair already; the edit keeps it")
@@ -896,8 +896,8 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual((agent, session), ("codex", None))
         self.assertEqual(prompt, "\n".join([
             self.HEADING.format("claude-main", ""),
-            "> --- Owner:", "> a long topic", "> --- Reply (claude-main):", "> claude: a long topic",
-            "> --- Owner:", "> and the hotel?", "> --- Reply (claude-main):", "> claude: and the hotel?",
+            "> --- Owner:", "> a long topic", "> --- Reply (claude-main):", "> [claude-main] claude: a long topic",
+            "> --- Owner:", "> and the hotel?", "> --- Reply (claude-main):", "> [claude-main] claude: and the hotel?",
             "", "thanks"]))
         chat = self.chat()
         self.assertEqual(chat["handoff"], {"from": [old], "since": chat["convs"][old]["created"],
@@ -969,7 +969,7 @@ class BridgeControlsTest(ConversationTestBase):
         day = self.transcripts()
         t = self.idle_chat()
         self.say("second", sent=(t + 1) * 1000)
-        block = chat_handoff.with_handoff("", "claude-main", [("second", "claude: second", "claude-main")],
+        block = chat_handoff.with_handoff("", "claude-main", [("second", "[claude-main] claude: second", "claude-main")],
                                           True)
         with self.handoff_cap(-(-len(block) // 4)):  # the owner's handoff_history_tokens, lower than 100K
             self.switch((t + 2) * 1000)
@@ -996,7 +996,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.switch((t + 2) * 1000)
         self.tapped()
         self.assertIn("Carrying: 2 turns\n", self.tg.texts()[-1])
-        block = chat_handoff.with_handoff("", "claude-main", [("second", "claude: second", "claude-main")],
+        block = chat_handoff.with_handoff("", "claude-main", [("second", "[claude-main] claude: second", "claude-main")],
                                           True)
         with self.handoff_cap(-(-len(block) // 4)):
             self.say("third", sent=(t + 3) * 1000)

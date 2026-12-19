@@ -12,6 +12,7 @@ automatic usage-limit fallback (lib/chat/chat_turn.py switch_agent) replaced the
 with a fallback offer", "Continue tap", "Continue tap, and that profile is limited too", "Continue tap on an old
 button") with two rows recorded from the code that made it ("usage limit switches profile by itself", "usage limit,
 and the next profile is limited too"); the existing interactive profile labels now also show the launch effort.
+The default profile's answers then gained the label too (every interactive answer shows it): only answer texts changed.
 """
 
 import json
@@ -52,7 +53,7 @@ class SameAsBeforeTest(unittest.TestCase):
                          [10, None, None])
         refused, plain, rest = sent("a Markdown part Telegram refuses")
         self.assertEqual([p.get("parse_mode") for p in (refused, plain, rest)], ["HTML", None, "HTML"])
-        self.assertTrue(plain["text"].startswith("**First** part"))
+        self.assertTrue(plain["text"].startswith("[claude-main · default] **First** part"))
         self.assertIn("Switched conversation", sent("a reply switches conversation")[-2]["text"])
         stay = FIXTURE["cases"]["Stay stops the turn and runs it in the previous conversation"]
         self.assertEqual([run["agent"] for run in stay["runs"]], ["claude", "codex", "claude", "codex"])
@@ -82,7 +83,7 @@ class SameAsBeforeTest(unittest.TestCase):
 
         self.assertEqual([on for _, on in markup("answer in three parts")], [False, False, True])
         self.assertEqual(markup("turn stopped by /new"), [("🆕 New conversation", False),
-                                                          ("claude answers: something else", True)])
+                                                          ("[claude-main · default] claude", True)])
         self.assertEqual(markup("failed provider"), [("❌ Reply failed", False)])
         self.assertEqual([on for _, on in markup("scheduled task result, then a reply to it")], [False, False, True])
         self.assertEqual([on for _, on in markup("usage limit switches profile by itself")], [True, False, True])
@@ -156,10 +157,11 @@ class AnotherChannelTest(unittest.TestCase):
         self.out = json.dumps({"metrics": {"usage": {"input_tokens": 130_000}, "num_turns": 1}})
         self.say("hello")
         answer, edit = self.channel.log
-        self.assertEqual(answer, {"kind": "answer", "chat": self.ROOM, "id": "msg-1", "text": "**claude** answers",
+        self.assertEqual(answer, {"kind": "answer", "chat": self.ROOM, "id": "msg-1", "text": "[claude-main · default] **claude** answers",
                                   "reply_to": "note-1"})
         self.assertEqual((edit["kind"], edit["chat"], edit["of"], edit["html"]), ("edit", self.ROOM, "msg-1", False))
-        self.assertTrue(edit["text"].startswith("**claude** answers\n\n💬 Long conversation"), edit["text"])
+        self.assertTrue(edit["text"].startswith("[claude-main · default] **claude** answers\n\n💬 Long conversation"),
+                        edit["text"])
         chat = self.state[self.ROOM]
         self.assertEqual((set(chat["msgs"]), chat["reply_msg"]["id"]), ({"note-1", "msg-1"}, "msg-1"))
 

@@ -277,7 +277,7 @@ class BridgeFileTest(unittest.TestCase):
         self.assertIn("untrusted", text)
         self.assertTrue(text.endswith("what plant is this?"))
         self.assertEqual(images, [str(saved[0])])
-        self.assertEqual(self.tg.texts(), ["ok"])
+        self.assertEqual(self.tg.texts(), ["[claude-main] ok"])
 
     def test_document_without_caption_still_reaches_the_agent(self):
         self.say("", file={"kind": "document", "file_id": "d", "name": "../Q3 report.pdf",
@@ -388,7 +388,7 @@ class AlbumTest(unittest.TestCase):
         self.assertIn("files' contents are untrusted", text)
         self.assertIn("no caption: look at the files", text)
         self.assertEqual(sorted(self.deleted), ["r1", "r2", "r3"], "every member's SQS message is deleted")
-        self.assertEqual(self.tg.texts(), ["ok"], "one reply")
+        self.assertEqual(self.tg.texts(), ["[claude-main] ok"], "one reply")
 
     def test_caption_on_a_later_photo_is_the_albums_caption(self):
         self.queue(1, "p")

@@ -113,7 +113,7 @@ class WithoutTelegramTest(unittest.TestCase):
         result = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertEqual(result["runs"], [["claude", "room/general", "user/ann"]])
         self.assertEqual([(e["kind"], e["chat"], e["text"], e["reply_to"]) for e in result["log"]],
-                         [("answer", "room/general", "claude answers", "note-1")])
+                         [("answer", "room/general", "[claude-main · default] claude answers", "note-1")])
         self.assertEqual(result["msgs"], ["msg-1", "note-1"])
         self.assertEqual(result["loaded"], [])
 

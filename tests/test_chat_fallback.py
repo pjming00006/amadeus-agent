@@ -661,7 +661,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.transcripts()
         self.say("what is 2+2")
         self.say("and 3+3")
-        self.assertEqual(self.tg.texts()[-1], "claude says: and 3+3")  # default agent: no label
+        self.assertEqual(self.tg.texts()[-1], "[claude-main] claude says: and 3+3")  # default agent: labeled too
         old = self.state["1"]["conv_id"]
         self.limited.add("claude")
         self.say("now summarize our chat")
@@ -678,7 +678,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual((agent, session), ("codex", None), "fallback starts a new conversation")
         self.assertTrue(prompt.startswith("[Record of this conversation before the switch from claude-main"))
         self.assertNotIn("[Context handoff]", prompt)
-        for line in ("> what is 2+2", "> and 3+3", "> claude says: and 3+3"):
+        for line in ("> what is 2+2", "> and 3+3", "> [claude-main] claude says: and 3+3"):
             self.assertEqual(prompt.count(line + "\n"), 1, line)
         self.assertNotIn("> now summarize our chat", prompt, "the stalled try isn't a turn")
         self.assertTrue(prompt.endswith("\n\nnow summarize our chat"), prompt)
@@ -1059,7 +1059,7 @@ class BridgeFallbackTest(unittest.TestCase):
             prompt = handoff.args[2]
             self.assertTrue(prompt.endswith("\n\nanswer this"), prompt)
             self.assertEqual(prompt.count("> main history\n"), 1)
-            self.assertEqual(prompt.count("> Earlier assistant excerpt\n"), 1)
+            self.assertEqual(prompt.count("> [claude-main] Earlier assistant excerpt\n"), 1)
             self.assertNotIn("main summary", prompt)
             for context in ("reacted 👍", "Quoted main reply"):
                 self.assertNotIn(context, prompt)
@@ -1232,7 +1232,7 @@ class BridgeFallbackTest(unittest.TestCase):
             self.assertEqual(self.tg.texts()[-1], f"**⏰ t1 · Daily**\nRan on claude\\-main\\.\n\n{reply}")
         self.replies["NO_UPDATE"] = "NO_UPDATE"
         self.say("NO_UPDATE")  # a chat reply is always sent
-        self.assertEqual(self.tg.texts()[-1], "NO_UPDATE")
+        self.assertEqual(self.tg.texts()[-1], "[claude-main] NO_UPDATE")
 
     def test_parse_reply_limit_fields(self):
         out = json.dumps({"session_id": "s", "text": "", "error": "limit!", "limited": True, "resets": "Mon"})

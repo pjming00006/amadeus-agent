@@ -14,7 +14,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: what is 2+2",
+      "text": "[claude-main · default] claude answers: what is 2+2",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -93,7 +93,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "claude answers: what is 2+2",
+      "text": "[claude-main · default] claude answers: what is 2+2",
       "html": true,
       "buttons": true
      }
@@ -113,7 +113,7 @@
      "sendMessage",
      {
       "chat_id": -1001234,
-      "text": "claude answers: what is 2+2",
+      "text": "[claude-main · default] claude answers: what is 2+2",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -189,7 +189,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "claude answers: what is 2+2",
+      "text": "[claude-main · default] claude answers: what is 2+2",
       "html": true,
       "buttons": true
      }
@@ -209,7 +209,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "<b>Part 1</b>\n\n$PARAGRAPH\n\n$PARAGRAPH\n\n<b>Part 2</b>",
+      "text": "[claude-main · default]\n\n<b>Part 1</b>\n\n$PARAGRAPH\n\n$PARAGRAPH\n\n<b>Part 2</b>",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -336,7 +336,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "Use <b>this</b> <a href=\"https://example.com/a_b?x=1&amp;y=2\">guide</a>:\n\n<pre><code class=\"language-python\">if a &lt; b:\n    print('a &amp; b')</code></pre>\n\n• <code>one_two</code>\n• <i>three</i>",
+      "text": "[claude-main · default] Use <b>this</b> <a href=\"https://example.com/a_b?x=1&amp;y=2\">guide</a>:\n\n<pre><code class=\"language-python\">if a &lt; b:\n    print('a &amp; b')</code></pre>\n\n• <code>one_two</code>\n• <i>three</i>",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -415,7 +415,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "Use <b>this</b> <a href=\"https://example.com/a_b?x=1&amp;y=2\">guide</a>:\n\n<pre><code class=\"language-python\">if a &lt; b:\n    print('a &amp; b')</code></pre>\n\n• <code>one_two</code>\n• <i>three</i>",
+      "text": "[claude-main · default] Use <b>this</b> <a href=\"https://example.com/a_b?x=1&amp;y=2\">guide</a>:\n\n<pre><code class=\"language-python\">if a &lt; b:\n    print('a &amp; b')</code></pre>\n\n• <code>one_two</code>\n• <i>three</i>",
       "html": true,
       "buttons": true
      }
@@ -435,7 +435,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "<b>First</b> part\n\n$PARAGRAPH\n\n$PARAGRAPH",
+      "text": "[claude-main · default] <b>First</b> part\n\n$PARAGRAPH\n\n$PARAGRAPH",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -448,7 +448,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "**First** part\n\n$PARAGRAPH\n\n$PARAGRAPH",
+      "text": "[claude-main · default] **First** part\n\n$PARAGRAPH\n\n$PARAGRAPH",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -560,7 +560,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: plan the garden",
+      "text": "[claude-main · default] claude answers: plan the garden",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -672,7 +672,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: and the roses?",
+      "text": "[claude-main · default] claude answers: and the roses?",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 40,
@@ -768,7 +768,7 @@
       "conv": "$id2",
       "reply": "$time",
       "id": 1005,
-      "text": "claude answers: and the roses?",
+      "text": "[claude-main · default] claude answers: and the roses?",
       "html": true,
       "buttons": true
      },
@@ -858,7 +858,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: plan the garden",
+      "text": "[claude-main · default] claude answers: plan the garden",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -1176,7 +1176,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: plan the garden",
+      "text": "[claude-main · default] claude answers: plan the garden",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -1514,7 +1514,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: what is this?",
+      "text": "[claude-main · default] claude answers: what is this?",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -1595,7 +1595,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "claude answers: what is this?",
+      "text": "[claude-main · default] claude answers: what is this?",
       "html": true,
       "buttons": true
      }
@@ -1625,7 +1625,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: [no caption: look at the file and reply briefly about it, or ask what to do with it]",
+      "text": "[claude-main · default] claude answers: [no caption: look at the file and reply briefly about it, or ask what to do with it]",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -1706,7 +1706,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "claude answers: [no caption: look at the file and reply briefly about it, or ask what to do with it]",
+      "text": "[claude-main · default] claude answers: [no caption: look at the file and reply briefly about it, or ask what to do with it]",
       "html": true,
       "buttons": true
      }
@@ -1736,7 +1736,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: summarize",
+      "text": "[claude-main · default] claude answers: summarize",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -1815,7 +1815,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "claude answers: summarize",
+      "text": "[claude-main · default] claude answers: summarize",
       "html": true,
       "buttons": true
      }
@@ -1855,7 +1855,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: both of these",
+      "text": "[claude-main · default] claude answers: both of these",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -1937,7 +1937,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "claude answers: both of these",
+      "text": "[claude-main · default] claude answers: both of these",
       "html": true,
       "buttons": true
      }
@@ -1992,7 +1992,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: both of these",
+      "text": "[claude-main · default] claude answers: both of these",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -2073,7 +2073,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1002,
-      "text": "claude answers: both of these",
+      "text": "[claude-main · default] claude answers: both of these",
       "html": true,
       "buttons": true
      }
@@ -2261,7 +2261,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: hello",
+      "text": "[claude-main · default] claude answers: hello",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -2710,7 +2710,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: something else",
+      "text": "[claude-main · default] claude answers: something else",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 30,
@@ -2800,7 +2800,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1002,
-      "text": "claude answers: something else",
+      "text": "[claude-main · default] claude answers: something else",
       "html": true,
       "buttons": true
      }
@@ -2858,7 +2858,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: tell me more",
+      "text": "[claude-main · default] claude answers: tell me more",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 20,
@@ -2982,7 +2982,7 @@
       "conv": "$id2",
       "reply": "$time",
       "id": 1003,
-      "text": "claude answers: tell me more",
+      "text": "[claude-main · default] claude answers: tell me more",
       "html": true,
       "buttons": true
      }
@@ -3018,7 +3018,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "A long topic with <b>bold</b> text &amp; more\n\n$PARAGRAPH\n\n$PARAGRAPH",
+      "text": "[claude-main · default] A long topic with <b>bold</b> text &amp; more\n\n$PARAGRAPH\n\n$PARAGRAPH",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -3085,7 +3085,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "claude answers: go on",
+      "text": "[claude-main · default] claude answers: go on",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 20,
@@ -3197,7 +3197,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1003,
-      "text": "claude answers: go on",
+      "text": "[claude-main · default] claude answers: go on",
       "html": true,
       "buttons": true
      },
@@ -3222,7 +3222,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "<b>Done</b>",
+      "text": "[claude-main · default] <b>Done</b>",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -3249,7 +3249,7 @@
      "editMessageText",
      {
       "chat_id": 42,
-      "text": "<b>Done</b>\n\n💬 Long conversation · context ~130k tokens per call",
+      "text": "[claude-main · default] <b>Done</b>\n\n💬 Long conversation · context ~130k tokens per call",
       "disable_web_page_preview": true,
       "reply_markup": {
        "inline_keyboard": [
@@ -3325,7 +3325,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1001,
-      "text": "<b>Done</b>",
+      "text": "[claude-main · default] <b>Done</b>",
       "html": true,
       "buttons": true
      },
@@ -3358,7 +3358,7 @@
      "sendMessage",
      {
       "chat_id": -1001234,
-      "text": "the group answer",
+      "text": "[claude-main · default] the group answer",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 20,
@@ -3385,7 +3385,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "the private answer",
+      "text": "[claude-main · default] the private answer",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -3474,7 +3474,7 @@
       "conv": "$id1",
       "reply": "$time",
       "id": 1002,
-      "text": "the private answer",
+      "text": "[claude-main · default] the private answer",
       "html": true,
       "buttons": true
      }
@@ -3518,7 +3518,7 @@
       "conv": "$id2",
       "reply": "$time",
       "id": 1001,
-      "text": "the group answer",
+      "text": "[claude-main · default] the group answer",
       "html": true,
       "buttons": true
      }
