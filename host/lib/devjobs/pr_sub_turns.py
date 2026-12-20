@@ -35,6 +35,7 @@ from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_subscriptions as core
+from devjobs.dev_job_pr import format_review_reports
 from devjobs.pr_sub_binding import binding, lookup, waiting_branch
 from ra_common import grants
 from ra_common import signed as ra_signed
@@ -356,37 +357,6 @@ def fill(path, values):
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), path.read_text())
 
 
-def review_data(job):
-    """Latest full round and any subsequent merge review. Older records have only a digest."""
-    reviews = job.get("review_reports")
-    legacy = reviews is None
-    if legacy:
-        decision = job.get("decision") or {}
-        history = job.get("review_history") or decision.get("history")
-        reviews = history[-1:] if history else [decision]
-    parts = []
-    count = chars = 0
-    for review in reviews:
-        findings = review.get("findings") or []
-        if not findings:
-            continue
-        rnd = review.get("round", job.get("round", "?"))
-        label = "Merge review" if rnd == "merge" else f"Review round {rnd}"
-        if review.get("unpublished"):
-            label += " (not published to GitHub)"
-        if legacy:
-            # The job verdict can be "needs_decision" even though the reviewer requested changes.
-            label += f" (older digest, may be incomplete) · job verdict: {job.get('verdict') or 'unknown'}"
-        else:
-            label += f" · verdict: {review['verdict']}"
-        parts.extend([label, *findings])
-        count += len(findings)
-        chars += sum(map(len, findings))
-    if job.get("followups"):
-        parts.append(f"Accepted findings / followups: {job['followups']}")
-    return "\n".join(parts), {"findings": count, "finding_chars": chars}
-
-
 def context(kept, sub, ev, pr=None, job=None, tag=None):
     """(facts, data, counts) shared by the event turn and a subscribed job's decision turn: the owner's note,
     repo, PR, event, head, author, compare range and pushes (lib/prompts/pr-subscription-facts.md); the PR's title
@@ -410,7 +380,7 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
         if job and ev.get("result") == "failed":
             body = f"Job {ev['job']} error:\n{str(job.get('error') or '-')[:ERROR_CHARS]}\n\n"
         if job:
-            review, counts = review_data(job)
+            review, counts = format_review_reports(job)
             if review:
                 body += f"Job {ev['job']} review:\n{review}\n\n"
                 if pr.get("body"):
