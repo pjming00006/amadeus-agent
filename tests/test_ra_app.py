@@ -37,6 +37,7 @@ import owner_decision  # noqa: E402
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
+import prompt_profile  # noqa: E402
 from chat import email_relay  # noqa: E402
 
 ea = h = None
@@ -141,7 +142,7 @@ class ManifestTest(unittest.TestCase):
     def test_runner_has_no_app_names(self):
         core = (ROOT / "host/bin/ra-app").read_text()
         for manifest in [*(ROOT / "host/apps").glob("*.json"), *ROOT.glob("host/modules/*/apps/*.json")]:
-            self.assertNotIn(manifest.stem, core)
+            self.assertNotIn(manifest.stem.lower(), core.lower())
 
     def test_shipped_manifests_validate(self):
         """Every manifest that ships in host/apps/ (there may be none) and every test manifest validates."""
@@ -664,6 +665,28 @@ class Base(unittest.TestCase):
         code, res, err = self.approve(self.token(self.proposals()[-1]))
         self.assertEqual(code, 0, res)
         return res
+
+
+class ModuleTest(Base):
+    """A temporary host bundle and settings file for the optional app suites."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.tmp / "config.json"
+        patch = mock.patch.object(ra, "HOST_CONFIG", str(self.config))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def install(self):
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}), mock.patch.object(ra, "ensure_user", return_value=False):
+            return self.ok("--install")
+
+    def prompts(self):
+        # Chat and scheduled turns rely on instructions() reading the host configuration.
+        with mock.patch.object(prompt_profile, "RA_ROOT", self.tmp), \
+                mock.patch.object(prompt_profile.host_config, "HOST_CONFIG", self.config):
+            return [prompt_profile.instructions(agent, "Asia/Tokyo", "Sat 12:00", "/f")
+                    for agent in ("claude", "local")]
 
 
 def load_tests(loader, tests, pattern):

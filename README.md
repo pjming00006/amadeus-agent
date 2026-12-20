@@ -121,7 +121,6 @@ AWS SSM Session Manager, with no SSH keys.
     - [Repo trust tiers](docs/setup/ra-app.md#repo-trust-tiers)
     - [Add a new app](docs/setup/ra-app.md#add-a-new-app)
     - [Optional app modules](host/modules/)
-    - [Bookkeeping example](docs/setup/ra-app.md#bookkeeping-example)
   - [Activity log](docs/setup/activity-log.md#activity-log)
   - [Reading traces](docs/setup/traces.md#reading-traces)
     - [Metrics with DuckDB](docs/setup/traces.md#metrics-with-duckdb)
