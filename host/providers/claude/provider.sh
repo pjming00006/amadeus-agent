@@ -594,6 +594,11 @@ claude_parse() {
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}
     | if $ENV.RA_REPLY_TEXTS == "1" then . + {texts: $texts} else . end
+    # Verify the ordered copy spans every event for this ID, even after the
+    # progress budget ran out. Never treat an isolated suffix as the answer.
+    | if $public.recovery and (.error == null) and ((.text // "") | test("^\\s*$|�"))
+         and ([$ev[] | select(.type == "assistant" and .message.id? == $public.last_id)] | length) == $public.blocks
+      then . + {recovery: $public.recovery} else . end
     | if $resume != "" and (.error // "" | test("^(?:Error: )?No conversation found with session ID\\b"; "i")) then
         . + {session_gone: true, error: "The saved session was not found.", text: "", session_id: null}
       else . end

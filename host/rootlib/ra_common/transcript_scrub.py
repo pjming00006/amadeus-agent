@@ -70,7 +70,8 @@ RULES = (
     (r"(?<![A-Za-z0-9])(?:AIza[A-Za-z0-9_-]{35}|ya29\.[A-Za-z0-9_-]{20,})", REDACTED),
     (r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}", REDACTED),
     (r"(?i)(?<![A-Za-z0-9])xapp-[\w-]+", REDACTED),
-    (r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s?#]+@", KEEP_PREFIX + "@"),
+    # The authority starts at //, including network paths and Markdown-wrapped schemes.
+    (r"(//)[^/\s?#]+@", KEEP_PREFIX + "@"),
     (r"(?<![A-Za-z0-9])xox[a-z]-(?:[A-Za-z0-9-]{10,}|[A-Za-z0-9]{8,})", REDACTED),
     (r"(?<![0-9])[0-9]{6,16}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])", REDACTED),
     # An adjacent MM/YY or MM/YYYY expiry starts a separate numeric field.

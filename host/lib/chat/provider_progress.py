@@ -24,12 +24,15 @@ class Messages:
         self.boundary = adapter.get("boundary")
         self.messages = {}
         self.final = None
+        self.last_id = None
+        self.last_blocks = []
         self.gap = False
 
     def missing(self):
         # Without an ID, a different event (including a child) can precede the lost
         # message's suffix. Wait for a provider boundary, never guess from ordering.
         self.messages = {key: None if isinstance(key, str) else value for key, value in self.messages.items()}
+        self.last_blocks.clear()
         self.gap = True
 
     def accept(self, raw, *, preview=True):
@@ -41,15 +44,23 @@ class Messages:
             if selected is None:
                 return None
             key, text, final = selected
-            if final and not preview:
-                self.final = text  # provider-selected answer, independent of process limits
             if key is None:
+                if final and not preview:
+                    self.final = text  # provider-selected completed answer
                 key = len(self.messages)  # completed item
             elif not isinstance(key, str) or not 0 < len(key) <= 256:
                 self.missing()
                 return None
             elif self.gap:
                 text = None
+            elif not preview and final:
+                # The ordered parser needs one answer independently of the optional
+                # progress budget. It verifies the block count against the raw stream
+                # before using this copy, so a disjoint suffix alone cannot qualify.
+                if key != self.last_id:
+                    self.last_id = key
+                    self.last_blocks.clear()
+                self.last_blocks.append(text)
             if key not in self.messages and len(self.messages) >= MAX_MESSAGES:
                 return None  # never evict a blocked ID and later accept its suffix
             previous = self.messages.get(key, "")
@@ -61,20 +72,27 @@ class Messages:
             value = previous + text
             # A later suffix can remove a token boundary. Once rejected, never
             # reclassify that message for either the live or the persistent view.
-            if not public_text.allowed(value):
+            if public_text.blocked(value):
+                if key == self.last_id:
+                    self.last_blocks.clear()
                 self.messages[key] = None
                 return None
             self.messages[key] = value
             if preview and len(value) <= 4096 and value.strip():
-                if not isinstance(key, str) or public_text.allowed(value, partial=True):
+                if public_text.ready(value, partial=isinstance(key, str)):
                     return value
         except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
             self.missing()
         return None
 
     def result(self):
-        return {"texts": [text for text in self.messages.values() if text and text.strip()],
-                "final": self.final}
+        result = {"texts": [text for text in self.messages.values() if text and text.strip() and public_text.ready(text)],
+                  "final": self.final}
+        if self.last_blocks and not self.messages.get(self.last_id):
+            answer = "".join(self.last_blocks)
+            if public_text.allowed(answer):
+                result.update(last_id=self.last_id, blocks=len(self.last_blocks), recovery=answer)
+        return result
 
 
 def relay(path):

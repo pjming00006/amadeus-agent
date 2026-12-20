@@ -10,15 +10,29 @@ from chat import owner_notice, public_text, turn_channel
 from tracing import tracing
 
 
+def retire(turn, preview):
+    if preview:
+        try:
+            delivery = turn_channel.delivery.get()
+            preview.abort(turn.abort_reason if turn.aborted else "superseded",
+                          not_before=delivery.not_before if delivery else 0)
+        except Exception:  # noqa: BLE001
+            tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", preview.trace_id)
+
+
 def discard(turn, *, continuing=False):
     with turn.lock:
         preview, turn.preview = turn.preview, None
-    if preview:
+        if not continuing:
+            control, turn.stop_control = turn.stop_control, None
+    if not continuing:
+        retire(turn, control)
+    elif preview:
+        # Only freeze updates. Keep the visible control until another attempt
+        # takes over, including during preflight and the switch notice.
         try:
-            deadline = preview.abort(turn.abort_reason if turn.aborted else "superseded")
-            # Retire the writer. The turn retains its Stop control through the
-            # cooldown, until the next attempt binds its own or the turn ends.
-            if continuing and deadline:
+            deadline = preview.pause()
+            if deadline:
                 turn.interrupted.wait(max(0, deadline - time.monotonic()))
         except Exception:  # noqa: BLE001
             tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", preview.trace_id)
@@ -35,13 +49,13 @@ def interactive(turn, channel, msg):
                 turn.preview_channel = channel
         except Exception:  # noqa: BLE001 (offline or unregistered platform: final answer only)
             pass
-    binding = turn_channel.interruption.set(turn.interrupted if turn.preview_channel else None)
+    binding = turn_channel.delivery.set(turn_channel.TurnDelivery(turn.interrupted))
     try:
         yield
     finally:
-        turn_channel.interruption.reset(binding)
         discard(turn)
-        turn.preview_channel = turn.stop_control = None
+        turn_channel.delivery.reset(binding)
+        turn.preview_channel = None
 
 
 def receive(reader, done, preview):
@@ -74,9 +88,9 @@ def receive(reader, done, preview):
                         continue
                     sequence += 1
                     answer += payload.decode()
-                    if len(answer) > 4096 or not public_text.allowed(answer):
+                    if len(answer) > 4096 or public_text.blocked(answer):
                         answer = None
-                    elif public_text.allowed(answer, partial=True):
+                    elif public_text.ready(answer, partial=True):
                         preview.answer_delta(answer[sent:])
                         sent = len(answer)
             except UnicodeDecodeError:
@@ -84,6 +98,28 @@ def receive(reader, done, preview):
             except Exception:  # noqa: BLE001 (preview errors never affect the provider contract)
                 tracing.write_action("bridge", "bridge.preview", "error", "bad_update", preview.trace_id)
                 return
+
+
+def open_preview(turn, trace_id):
+    """Bind Stop before a slow login or model readiness check."""
+    if not turn.preview_channel or turn.aborted:
+        return None
+    try:
+        body = turn.body or {}
+        preview = turn.preview_channel.preview(owner_notice.Origin(body.get("chat_id", turn.key)),
+                                               reply_to=body.get("message_id"), trace_id=trace_id,
+                                               started=turn.started_at)
+        if preview is not None:
+            with turn.lock:
+                turn.preview = preview
+                old, turn.stop_control = turn.stop_control, preview
+                if turn.aborted:
+                    preview.cancel()
+            retire(turn, old)
+        return preview
+    except Exception:  # noqa: BLE001
+        tracing.write_action("bridge", "bridge.preview", "error", "start_failed", trace_id)
+        return None
 
 
 @contextmanager
@@ -94,10 +130,6 @@ def launch(turn, extra, trace_id):
     if not channel or turn.aborted:
         yield {}
         return
-    discard(turn, continuing=True)
-    if turn.aborted:
-        yield {}
-        return
     reader = writer = None
     done = threading.Event()
     try:
@@ -105,16 +137,8 @@ def launch(turn, extra, trace_id):
         try:
             reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
             writer.setblocking(False)
-            body = turn.body or {}
-            preview = channel.preview(owner_notice.Origin(body.get("chat_id", turn.key)),
-                                      reply_to=body.get("message_id"), trace_id=trace_id,
-                                      started=turn.started_at)
-            if preview is not None:
-                with turn.lock:
-                    turn.preview = preview
-                    turn.stop_control = preview.matches
-                    if turn.aborted:
-                        preview.cancel()
+            preview = turn.preview or open_preview(turn, trace_id)
+            if preview is not None and not turn.aborted:
                 threading.Thread(target=receive, args=(reader, done, preview), daemon=True).start()
                 reader = None  # the receiver owns it now
                 extra["RA_PROGRESS_FD"] = str(writer.fileno())

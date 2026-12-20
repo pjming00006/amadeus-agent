@@ -75,10 +75,10 @@ OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this ch
 #           its waiting messages
 #   agent   copies the chat state (under the lock, so it's right straight after /new), then
 #           checks logins (seconds) on its own short-lived thread
-#   report  local reads, well under a second: answered inline
+#   report  local reads and delivery on a short-lived thread
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
-#   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
-#   chats   the recent conversations (lib/chat/conversations.py), or switches to one: inline; devchat: lib/chat/dev_chat.py
+#   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: own thread
+#   chats   the recent conversations (lib/chat/conversations.py), or switches to one: own thread; devchat: lib/chat/dev_chat.py
 #   overview  /overview [on|off]: the pinned overview in the owner's private chat (lib/chat/overview.py), own thread
 COMMANDS = {"new": "new", "reasoning": "reasoning", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
             "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
@@ -111,6 +111,21 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
+
+    threaded_notices = False
+
+    def post(self, fn, *args, **kwargs):
+        """Keep delivery and its acknowledgement together, off the running bridge's poll thread."""
+        if not self.threaded_notices:  # synchronous bridge before workers start
+            return fn(*args, **kwargs)
+
+        def deliver():
+            try:
+                fn(*args, **kwargs)
+            except Exception as error:  # noqa: BLE001
+                log(f"bridge notice failed: {type(error).__name__}")
+
+        threading.Thread(target=deliver, daemon=True).start()
 
     def start_setting(self, body, sent, action, operation, receipt):
         key = str(body["chat_id"])
@@ -161,7 +176,7 @@ class Controls:
         except Exception as e:  # noqa: BLE001
             log(f"error handling {action}: {e!r}")
             result = "error", "command_failed"
-        if result is not None:  # a queued /here leaves its outcome to the worker or /new
+        if result is not None:  # queued /here and posted reports trace the outcome at completion
             tracing.write_action("bridge", f"bridge.{action}", *result, trace_id)
         return result
 
@@ -253,7 +268,7 @@ class Controls:
             return result
         self.delete(receipt)
         if how is None:
-            self.notices.send_text(owner_notice.Origin(body["chat_id"]), self.tb.UNKNOWN)
+            self.post(self.notices.send_text, owner_notice.Origin(body["chat_id"]), self.tb.UNKNOWN)
             return
         if how == "mailchat":
             return self.cmd_mailchat(body["chat_id"], text, mail_order(body))
@@ -262,7 +277,9 @@ class Controls:
         if name == "stopjob":
             return self.control(body, name, self.cmd_stopjob, body["chat_id"], text)
         if traced:
-            return self.control(body, name, getattr(self, f"cmd_{how}"), body["chat_id"], text)
+            return self.control(body, name, getattr(self, f"cmd_{how}"), body, text)
+        if how == "report":
+            return self.post(self.cmd_report, body["chat_id"], text)
         getattr(self, f"cmd_{how}")(body["chat_id"], text)
 
     def cmd_mailchat(self, chat_id, text, order=None):
@@ -297,7 +314,7 @@ class Controls:
             nonlocal outcome
             outcome = status, reason
 
-        self.notices.send_text(owner_notice.Origin(chat_id), self.tb.job_command(text, on_outcome=record))
+        self.post(self.notices.send_text, owner_notice.Origin(chat_id), self.tb.job_command(text, on_outcome=record))
         return outcome
 
     def cmd_slow(self, chat_id, text):
@@ -317,13 +334,22 @@ class Controls:
     def answer_fast(self, chat_id, text, note, chat):
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
 
-    def cmd_where(self, chat_id, text):
-        report = conversations.where_report(self.chat_copy(chat_id), self.tb.timezone_name(), self.tb.default_agent())
-        sent = self.notices.send_text(owner_notice.Origin(chat_id), report).ids
-        return ("ok", None) if sent else ("error", "send_failed")
+    def post_report(self, body, name, report, buttons=None):
+        # Prepare the snapshot and /chats numbering in command order. Only the
+        # send and its outcome trace can wait for delivery on a separate thread.
+        def send():
+            sent = self.notices.send_text(owner_notice.Origin(body["chat_id"]), report, buttons=buttons).ids
+            return ("ok", None) if sent else ("error", "send_failed")
 
-    def cmd_chats(self, chat_id, text):
+        self.post(self.control, body, name, send)
+
+    def cmd_where(self, body, text):
+        report = conversations.where_report(self.chat_copy(body["chat_id"]), self.tb.timezone_name(), self.tb.default_agent())
+        self.post_report(body, "where", report)
+
+    def cmd_chats(self, body, text):
         """/chats: the recent list; /chats <n>: switch to number n of it."""
+        chat_id = body["chat_id"]
         arg = text.split()[1] if len(text.split()) > 1 else ""
         if not arg:
             tz_name = self.tb.timezone_name()
@@ -333,8 +359,8 @@ class Controls:
                                                            self.tb.default_agent())
                 if chat is not None:
                     self.tb.save_state(self.state)
-            sent = self.notices.send_text(owner_notice.Origin(chat_id), text, buttons=buttons).ids
-            return ("ok", None) if sent else ("error", "send_failed")
+            self.post_report(body, "chats", text, buttons)
+            return
         with self.lock:
             chat = self.state.get(str(chat_id)) or {}
             try:
@@ -403,14 +429,14 @@ class Controls:
             log(f"chat {key}: /here kept a quote for the next message")
             reply = notice("📎 Quote kept", ("Conversation", conversations.quoted(where)),
                            "Your next message here gets it as context.")
-            self.notices.send_text(owner_notice.Origin(body["chat_id"]), reply)
+            self.post(self.notices.send_text, owner_notice.Origin(body["chat_id"]), reply)
             return "ok", "quote_kept"
         if not rest:
             self.delete(receipt)
             reply = notice("ℹ️ /here", "Usage: reply to a message with /here [text]",
                            "Answers in the current conversation (the quote as context), "
                            "never switches. Without text, the quote goes with your next message.")
-            self.notices.send_text(owner_notice.Origin(body["chat_id"]), reply)
+            self.post(self.notices.send_text, owner_notice.Origin(body["chat_id"]), reply)
             return "noop", "usage"
         self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True, queued_here=True))
 
@@ -654,7 +680,7 @@ class Controls:
             if due:
                 self.tb.save_state(self.state)
         for key, info, target in due:
-            chat_idle.show(self.notices, chat_ref(key), info, target, tracing.new_trace_id())
+            self.post(chat_idle.show, self.notices, chat_ref(key), info, target, tracing.new_trace_id())
 
 
 def chat_ref(key):

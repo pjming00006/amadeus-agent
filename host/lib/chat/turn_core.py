@@ -416,6 +416,14 @@ def handle(channel, allowed, state, msg, turn=None):
     if not text and not files:
         return "noop", "empty_message"
 
+    with live_reply.interactive(turn, channel, msg):
+        return interactive_message(channel, state, key, msg, turn, agents, files, text, inbound, route_state,
+                                   preserve_route, trace_id)
+
+
+def interactive_message(channel, state, key, msg, turn, agents, files, text, inbound, route_state,
+                        preserve_route, trace_id):
+    chat_id = msg["chat_id"]
     tb = sys.modules[__name__]
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
@@ -428,6 +436,8 @@ def handle(channel, allowed, state, msg, turn=None):
             profile_id = chat_selection.profile_id(state[key], default_agent())
     if note:  # the switch notice goes out before anything runs
         channel.send_text(owner_notice.Origin(chat_id), note[0], reply_to=msg.get("message_id"), buttons=note[1])
+    if turn.aborted:
+        return "refused", "superseded"
     images, saved_files = [], []
     if files:
         now = chat_files.local_now(timezone_name())
@@ -449,10 +459,9 @@ def handle(channel, allowed, state, msg, turn=None):
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
-    with live_reply.interactive(turn, channel, msg):
-        return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
-                         len(files), message=message, saved_files=saved_files,
-                         route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
+    return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
+                     len(files), message=message, saved_files=saved_files,
+                     route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
 
 
 def turn_kind(body):
@@ -524,7 +533,16 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 unavailable = str(e)
         else:
             explicit_chain = route_state is not None and route_state.get("chain") is not None
-            unavailable = job_routes.problem(selected, agents, check_login=explicit_chain, root=RA_ROOT)
+            if explicit_chain:
+                live_reply.open_preview(turn, trace_id)
+            unavailable = turn_channel_api.wait_for_readiness(
+                lambda: job_routes.problem(selected, agents, check_login=explicit_chain, root=RA_ROOT),
+                turn.interrupted if explicit_chain else None)
+            if turn.aborted:
+                record("aborted")
+                return "refused", "superseded"
+            if unavailable and turn.preview:
+                live_reply.discard(turn, continuing=True)
 
     needs = {need} if need else set()
     if saved_files or (not unavailable and need and saved_paths):
@@ -635,7 +653,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             remember(chat, "assistant", reply, profile_id)
         conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
                                     chat_idle.context_of(turn.metrics) if limit is None else None)
-    if not commit_turn(state, key, turn, agent, account, session, "turn", update):
+    if not commit_turn(state, key, turn, agent, account, session, "turn", update, final=limit is None):
         record("aborted")
         return
     ids, parts, display, outcome, buttons, process = [], [], "", "error", None, None
@@ -660,7 +678,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                                   last=history_note)
     finally:
         if not turn.transcript_recorded:  # An automatic fallback can finish and record this turn.
-            record(outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
+            record("aborted" if turn.aborted else outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
         if before is not None and not turn.aborted:
             recall_shadow.measure(user_text, channel_platform(channel), key, initial_conv, trace_id, before)
     if limit is None and trace.get("outcome") != "error":
@@ -683,7 +701,7 @@ def other_channel_platform():
     return channel_platform(channel) if channel is not NOTICES else None
 
 
-def commit_turn(state, key, turn, agent, account, session, what, update):
+def commit_turn(state, key, turn, agent, account, session, what, update, *, final=True):
     platform = other_channel_platform()
 
     def marked(chat):  # saved with the session it commits, before any reply is sent
@@ -691,7 +709,7 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
         if platform:
             chat["platform"] = platform
     return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, what,
-                                     marked if platform else update, save_state)
+                                     marked if platform else update, save_state, final=final)
 
 
 def limit_notice(channel, msg, profile, limit, *, note=None, last=None):

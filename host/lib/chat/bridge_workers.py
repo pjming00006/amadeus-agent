@@ -58,6 +58,7 @@ class Workers:
     tb = None  # the bridge module (set by Bridge)
 
     def start(self):
+        self.threaded_notices = True
         for i in range(MAX_TURNS):
             threading.Thread(target=self.work, name=f"agent-worker-{i + 1}", daemon=True).start()
 

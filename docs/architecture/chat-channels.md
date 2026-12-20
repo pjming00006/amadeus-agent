@@ -353,9 +353,14 @@ Claude events can share a message ID. The selector joins text blocks for that ID
 write. An excluded or oversized message stays excluded, including later continuations. Events with
 no usable ID cannot supply Claude progress. A broken line invalidates open IDs. Claude progress
 resumes with a fresh ID after a top-level tool result. Codex supplies completed message items.
-Each attempt tracks up to 256 messages
-of 16,384 characters each. Live snapshots are limited to 4,096 characters. The checks cover internal
-headers, control blocks, provider diagnostics and known credential shapes. They cannot recognize
+Each attempt tracks up to 256 progress messages of 16,384 characters each. Live snapshots are
+limited to 4,096 characters. The ordered Claude parser also keeps one candidate answer outside
+those limits. For an empty or damaged result it checks the message ID and event count against the
+original stream before offering that answer to the usual repair step.
+
+Both views exclude bridge context, control blocks, provider diagnostics and known credential
+shapes. The reader waits for nested objects and arrays to close before showing their contents.
+It holds a URL authority until it can rule out credentials. These checks cannot recognize
 arbitrary secrets in prose.
 
 `RA_PROGRESS_FD` carries a nonblocking local datagram per public snapshot, `progress ` followed by
@@ -379,8 +384,8 @@ Check the
 when updating the pins. The Claude install pin is 2.1.332. It can update after install.
 Gateway profiles use the same Codex filter.
 
-The turn binds Stop before checking model readiness. Stop releases the worker even if a shared GPU
-wake is still running. A wake already requested can finish. The turn checks cancellation before
+The turn binds Stop before checking login or model readiness. Stop releases the worker even if a
+login check or shared GPU wake is still running. A wake already requested can finish. The turn checks cancellation before
 starting the provider. Each attempt keeps only the latest preview. A quiet model gets **Working**.
 The local model warming notice appears in the same preview so Stop stays visible.
 [Private drafts](https://core.telegram.org/bots/api#sendmessagedraft) use one nonzero ID and
@@ -396,6 +401,9 @@ Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
 delay and retry decision for a create, edit, draft or delete. The module ships with the wake bot.
 `deliver` applies the policy to synchronous calls outside the bridge lock. Its optional flood
 callback can interrupt the wait. Preview updates use a timer to retry the latest value once.
+The bridge prepares conversation reports in command order. It delivers reports and idle notices
+on separate threads so the queue can still dispatch Stop. Other inline controls and feature ticks
+keep their single attempt on the poll thread.
 A dependent PR will move the remaining Telegram clients, including cards and wake-bot calls,
 to this interface.
 
@@ -408,9 +416,11 @@ to this interface.
 - On a [flood limit](https://core.telegram.org/bots/api#responseparameters), the adapter respects
   `retry_after` and retries just the refused part once. Two refused edits allow a normal send after
   cleanup and cooldown. A second refused send ends delivery.
-- The old writer stops before fallback. Its visible Stop control remains valid through the wait
-  before a switch or limit notice. Stop and `/new` can interrupt that wait. The next attempt replaces
-  the binding. A timer can clean up the retired group message after cooldown.
+- Saving a stalled attempt leaves the turn open. The old writer stops before fallback. Its visible
+  Stop control stays valid through login checks and waits for a switch or limit notice.
+  Telegram can expire a private draft during a long cooldown. A group keeps its button until the
+  next attempt takes over or the turn ends. Stop and `/new` interrupt these waits. With streaming
+  off, `/new` still interrupts notice retries. A timer can clean up the retired group message after cooldown.
   `bridge.preview_cleanup` records the result. A bridge restart drops pending timers.
 
 The verified webhook receives [`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped).
@@ -437,7 +447,7 @@ Failure notices do not count as answers. Traces store no text.
 3. Repeat and tap **Stop** during work. Check that updates end, no final follows, the other chat
    finishes and a follow-up resumes the same conversation. Leave an approval open and check it still works.
 4. On an install with a cold model, tap **Stop** on **Working** before readiness. Check that no provider
-   starts. If a profile hits a limit during a preview cooldown, tap the visible **Stop** and check that
+   starts. If a profile hits a limit, tap **Stop** during the switch or cooldown. Check that
    no fallback starts. An old tap must leave the next turn alone.
 5. Turn streaming off, repeat in both chats and confirm the normal formatted reply arrives with no live
    preview. Restore the previous setting.

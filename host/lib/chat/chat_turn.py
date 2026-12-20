@@ -14,7 +14,7 @@ from dataclasses import replace
 import job_routes
 import named_profiles
 import route_dispatch
-from chat import owner_notice, reasoning, reply_prefix
+from chat import owner_notice, reasoning, reply_prefix, turn_channel
 from chat import chat_handoff, chat_idle, chat_reply, chat_selection, conversations, transcript_record
 from chat.chat_history import remember
 from chat.chat_reply import limit_note, parse_reply, profile_error
@@ -253,7 +253,11 @@ def dispatch(tb, plan, selected, problem, run, needs, agents, registry, trace_id
     def check(sel):
         if sel is selected:
             return problem
-        why = job_routes.problem(sel, agents)
+        delivery = turn_channel.delivery.get()
+        interrupted = delivery.interrupted if delivery else None
+        why = turn_channel.wait_for_readiness(lambda: job_routes.problem(sel, agents), interrupted)
+        if interrupted and interrupted.is_set():
+            return route_dispatch.Skip("Turn stopped", "superseded")
         if why:
             return route_dispatch.Skip(why, job_routes.skip_code(sel, agents))
         if needs and not needs.issubset(tb.agent_features(sel.agent, sel.settings.effective_alias)):
@@ -329,9 +333,16 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     selected = registry = None
     skip_reason = "preflight"
     try:
-        profiles, registry = chat_selection.catalog()
+        catalog = turn_channel.wait_for_readiness(chat_selection.catalog, turn.interrupted)
+        if turn.aborted:
+            record("refused", "superseded")
+            return "refused", "superseded"
+        profiles, registry = catalog
         selected, = job_routes.chat_candidates([id_], registry, route["mode"])
-        problem = job_routes.problem(selected, agents)
+        problem = turn_channel.wait_for_readiness(lambda: job_routes.problem(selected, agents), turn.interrupted)
+        if turn.aborted:
+            record("refused", "superseded")
+            return "refused", "superseded"
         if not problem and needs and not needs.issubset(
             tb.agent_features(selected.agent, selected.settings.effective_alias)
         ):
@@ -378,7 +389,6 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
         fresh.pop("stalled", None)
         conversations.start_new(fresh, id_, t, title=current.get("title"), history=[], handoff=handoff)
         tb.save_chat(state, key, fresh)
-        turn.committed = False
     turn.conv_id = fresh["conv_id"]
     if turn.aborted:
         record("refused", "superseded")
@@ -387,6 +397,8 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     back_cmd = chat_selection.new_text(route.get("start") or old_profile, registry)
     text = notice("🔀 Switched profile", ("Profile", label), ("Reason", why), f"{back_cmd} switches back.")
     channel.send_text(owner_notice.Origin(chat_id), text)
+    if turn.aborted:
+        return "refused", "superseded"
     images = stalled.get("images") or []
     paths = stalled.get("attachment_paths") or images
     attachment_count = stalled.get("attachment_count", len(paths) or int(bool(needs)))
@@ -439,7 +451,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
             remember(chat, "assistant", reply, id_)
         conv = conversations.record(chat, tb.default_agent(), last, chat_idle.context_of(turn.metrics)
                                     if limit is None else None)
-    if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
+    if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update, final=limit is None):
         append("aborted")
         return
     display, ids, parts, outcome, process = "", [], [], "error", None
@@ -458,7 +470,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
         conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts, bool(buttons))
     finally:
         if not turn.transcript_recorded:
-            append(outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
+            append("aborted" if turn.aborted else outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
 
@@ -468,6 +480,8 @@ def continue_route(tb, channel, state, key, msg, agents, turn, route, profile, l
     """After a replay-safe refusal or a preflight skip: the walk found a next eligible profile (route target), so the
     turn advances to it at once (switch_agent); else one notice (tb.limit_notice: the reason, Resets and note) and
     the message stays stalled."""
+    if turn.aborted:
+        return "refused", "superseded"
     if route.get("target"):
         return switch_agent(tb, channel, state, key, msg, agents, turn, route["target"], route["reason"], trace_id,
                             inbound=inbound)

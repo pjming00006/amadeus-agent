@@ -2,6 +2,7 @@
 
 import mimetypes
 import os
+import time
 
 import host_config
 from ra_common import user_settings
@@ -10,7 +11,7 @@ from chat.owner_notice import CommandButton, Delivery, DeliveryError, Dev, Named
 from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
 from chat.text_turn import Destination, MessageRef
-from chat.turn_channel import Answer, interruption
+from chat.turn_channel import Answer, delivery, polling
 from ra_common.text import Detailed, clip_units
 
 
@@ -136,9 +137,22 @@ class TelegramNotices:
             if telegram_format.size(text) > card_limit:
                 clipped = clip_units(text, card_limit)
                 text = Detailed.restore(clipped) if isinstance(text, Detailed) else clipped
-        if (cancel := interruption.get()) is not None and hasattr(self._client, "preview_call"):
+        if (turn := delivery.get()) is not None and hasattr(self._client, "preview_call"):
+            cancel = turn.interrupted
             # Pre-commit notices can be interrupted even while the turn is between attempts.
-            options["send_part"] = lambda _, send: send(lambda decision: decision.retry and cancel.wait(decision.delay))
+            def send_part(_, send):
+                def wait(decision):
+                    turn.not_before = time.monotonic() + decision.delay
+                    cancel.wait(decision.delay)
+                    return cancel.is_set()
+
+                return None if cancel.is_set() else send(wait)
+
+            options["send_part"] = send_part
+        elif polling.get() and hasattr(self._client, "preview_call"):
+            # Unmigrated inline controls and feature ticks keep their single attempt.
+            # A caller that needs a result after cooldown must run off the poll thread.
+            options["send_part"] = lambda _, send: send(lambda decision: True)
         ids = self._client.send(chat, text, errors=errors, sent=parts, **options)
         gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None

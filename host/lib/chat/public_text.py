@@ -10,8 +10,13 @@ from ra_common import transcript_scrub
 CONTROL = re.compile(
     r"<\||</?(?:think(?:ing)?|analysis|reasoning|tool(?:_call|_result|_use)?|system|debug|developer|prompt|function_calls)\b"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY", re.I)
+# Bridge context is a bracketed envelope. Reject the whole message, including any
+# quote, caption or prompt following a header. Decisions can lack an owner field.
+CONTEXT = re.compile(
+    r"\[\s*(?:(?:Now|Chat|Context):|Feed since\b|Open loops,|Record of this conversation before the switch\b"
+    r"|Replying to\b|owner\b|(?:\d\d/\d\d )?\d\d:\d\d\s|The file(?:'s|s') contents\b|no caption:)", re.I)
 PRIVATE = re.compile(
-    r"NO_UPDATE|\[(?:(?:Now|Chat|Context):|Feed since\b|Open loops,|Record of this conversation before the switch\b)"
+    r"NO_UPDATE"
     r"|(?:^|\n)\s*(?:\[?debug\b|traceback|API Error|system prompt|developer message|tool (?:input|output))"
     r"|[\[{,]\s*[\x22'](?:role|type|tool_result|tool_use|tool_call)[\x22']\s*:"
     r"|\bBearer\b(?=\s|<|\x60|\*)|\bsk-[\w-]{10,}"
@@ -29,9 +34,9 @@ ASSIGNMENT = re.compile(
 TOKEN_STARTS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "xox", "xapp-", "AKIA", "ASIA", "AIza", "ya29.")
 PARTIAL_STARTS = sorted({re.escape(token[:i]) for token in TOKEN_STARTS for i in range(1, len(token))})
 PENDING = re.compile(
-    rf"(?:<[^>]*|\[[^\]]*|(?<![a-z0-9])(?:{'|'.join(PARTIAL_STARTS)})"
+    rf"(?:<[^>]*|(?<![a-z0-9])(?:{'|'.join(PARTIAL_STARTS)})"
     rf"|(?:{'|'.join(map(re.escape, TOKEN_STARTS))})[\w-]*"
-    r"|\b[a-z][a-z0-9+.-]*://[^/\s?#]*|&(?:#?\w*)|\{[^}]*"
+    r"|//[^/\s?#]*|&(?:#?\w*)"
     r"|\d[ -]?|\d{6,16}:[\w-]*|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
 
 
@@ -41,11 +46,41 @@ def candidates(text):
 
 
 def unsafe(text):
-    return (ASSIGNMENT.search(text) or PRIVATE.search(text) or chat_reply.usage_limit(text)
+    return (CONTEXT.search(text) or ASSIGNMENT.search(text) or PRIVATE.search(text) or chat_reply.usage_limit(text)
             or transcript_scrub.scrub_counted(text)[1])
 
 
+def open_structure(text):
+    """Hold an entire object or array until its last field can identify tool output."""
+    stack = []
+    quoted = escaped = False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif stack and char == '"':
+            quoted = True
+        elif stack and char in "]}":
+            if stack.pop() != char:
+                return True
+    return bool(stack)
+
+
+def blocked(text):
+    """A definite exclusion retires the logical message, even if a suffix changes word boundaries."""
+    return any(CONTROL.search(value) or unsafe(value) for value in candidates(text))
+
+
+def ready(text, *, partial=False):
+    """Incomplete structures stay private even when a stream ends early."""
+    return not any(open_structure(value) or (partial and PENDING.search(value)) for value in candidates(text))
+
+
 def allowed(text, *, partial=False):
-    """An incomplete value may become safe later. Always recheck the entire logical message."""
-    return all(not (CONTROL.search(value) or unsafe(value) or (partial and PENDING.search(value)))
-               for value in candidates(text))
+    return not blocked(text) and ready(text, partial=partial)

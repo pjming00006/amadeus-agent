@@ -280,12 +280,17 @@ class Preview:
             self.closed = self.cancelled = True
             self.condition.notify()
 
-    def abort(self, reason):
+    def pause(self):
+        """Stop the writer without dismissing the turn's active control."""
+        self.close()
+        return self.target.cooldown
+
+    def abort(self, reason, *, not_before=0):
         if not self.finished:
+            self.target.cooldown = max(self.target.cooldown, not_before)
             self.cancel()
             self.close()
             self.record(reason)
-        return self.target.cooldown
 
     def close(self):
         with self.condition:
@@ -299,9 +304,9 @@ class Preview:
             self.stats["failures"] += 1
         elif self.cancelled and not self.worker_cleaned:
             self.cleanup()
-        self.finished = True
 
     def record(self, reason=None):
+        self.finished = True
         failed = self.stats["failures"] > 0
         tracing.write_action("bridge", "bridge.preview", "error" if failed else "ok",
                              "preview_failed" if failed else None, self.trace_id,

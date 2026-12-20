@@ -212,7 +212,14 @@ def parse_reply(agent, returncode, stdout, stderr):
         texts = out["texts"] if isinstance(out["texts"], list) else []
         if texts and isinstance(texts[0], str):  # the echoed chat metadata is at the start of the first message
             texts = [NOW_LINE.sub("", texts[0], count=1), *texts[1:]]
-        return out.get("session_id"), structured(NOW_LINE.sub("", out.get("text") or "", count=1), texts), limit
+        final = NOW_LINE.sub("", out.get("text") or "", count=1)
+        recovery = out.get("recovery")
+        # Only supply a missing last text if structured() will consume it as
+        # the answer. An unrelated damaged result must never expand history.
+        if (isinstance(recovery, str) and recovery.strip() and (not texts or texts[-1] != recovery)
+                and (not final.strip() or repaired(final, recovery) is not None)):
+            texts.append(recovery)
+        return out.get("session_id"), structured(final, texts), limit
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 

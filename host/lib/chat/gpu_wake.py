@@ -23,12 +23,10 @@ to wake the box. Metadata only.
 
 import json
 import subprocess
-import threading
 import time
-from contextvars import copy_context
 from functools import partial
 
-from chat import owner_notice
+from chat import owner_notice, turn_channel
 from chat import chat_files
 from chat.notice_format import notice
 from tracing import tracing
@@ -119,25 +117,10 @@ def before_turn(ra_root, agent, notices, chat_id, trace_id, extra, *, interrupte
 def wait_for_turn(turn, *args):
     """Stop waiting promptly. An already issued shared wake may still finish."""
     preview = getattr(turn, "preview", None)
-    if not preview:
+    delivery = turn_channel.delivery.get()
+    if delivery is None:
         return before_turn(*args)
-    interrupted = turn.interrupted
-    done = threading.Event()
-    results = []
-
-    def prepare():
-        try:
-            results.append(before_turn(*args, interrupted=interrupted, warming=preview.working))
-        except Exception as error:  # noqa: BLE001 (propagate on the turn worker)
-            results.append(error)
-        finally:
-            done.set()
-
-    threading.Thread(target=copy_context().run, args=(prepare,), daemon=True).start()
-    while not done.wait(0.05):
-        if interrupted.is_set():
-            return None
-    result = results[0]
-    if isinstance(result, Exception):
-        raise result
-    return result
+    interrupted = delivery.interrupted
+    warming = preview.working if preview else None
+    return turn_channel.wait_for_readiness(
+        lambda: before_turn(*args, interrupted=interrupted, warming=warming), interrupted)

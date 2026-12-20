@@ -29,4 +29,5 @@ def progress(event):
     texts = [block.get("text") for block in blocks if block["type"] == "text"]
     if not all(isinstance(text, str) for text in texts):
         return key, None, False
-    return key, "".join(texts), False
+    # A top-level text can also repair a successful empty or damaged CLI result.
+    return key, "".join(texts), True

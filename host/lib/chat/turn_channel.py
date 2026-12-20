@@ -1,14 +1,64 @@
 """What a chat platform must do for the bridge to run agent turns on it."""
 
-from contextvars import ContextVar
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+import threading
 from dataclasses import dataclass, field
 from typing import BinaryIO, NotRequired, Protocol, TypedDict
 
 from chat.owner_notice import DirectTarget, NoticeChannel
 
 
-# Includes notices sent by readiness checks and profile switches on the same turn.
-interruption = ContextVar("turn_interruption", default=None)
+@dataclass
+class TurnDelivery:
+    """Pre-commit notices and cleanup share cancellation and any outstanding delivery delay."""
+    interrupted: threading.Event
+    not_before: float = 0
+
+
+delivery = ContextVar("turn_delivery", default=None)
+
+
+# Inline controls and feature ticks must not sleep through the next queue poll.
+polling = ContextVar("bridge_polling", default=False)
+
+
+@contextmanager
+def poll_thread():
+    binding = polling.set(True)
+    try:
+        yield
+    finally:
+        polling.reset(binding)
+
+
+def wait_for_readiness(check, interrupted):
+    """Release a cancelled turn while an already issued readiness check finishes.
+    Only the turn worker may launch a provider or change conversation state.
+    """
+    if interrupted is None:
+        return check()
+    if interrupted.is_set():
+        return None
+    done = threading.Event()
+    results = []
+
+    def prepare():
+        try:
+            results.append(check())
+        except Exception as error:  # noqa: BLE001 (propagate on the turn worker)
+            results.append(error)
+        finally:
+            done.set()
+
+    threading.Thread(target=copy_context().run, args=(prepare,), daemon=True).start()
+    while not done.wait(0.05):
+        if interrupted.is_set():
+            return None
+    result = results[0]
+    if isinstance(result, Exception):
+        raise result
+    return result
 
 
 class ShownPart(TypedDict):
@@ -53,9 +103,10 @@ class Preview(Protocol):
     def answer_delta(self, text: str) -> None: ...
     def matches(self, token: str, message_id) -> bool: ...
     def cancel(self) -> None: ...
-    def abort(self, reason: str) -> float | None:
-        """Retire this attempt and return any monotonic deadline for the turn's next delivery."""
+    def pause(self) -> float | None:
+        """Freeze the writer and return any monotonic deadline for the turn's next delivery."""
         ...
+    def abort(self, reason: str, *, not_before: float = 0) -> None: ...
     def resolved(self, reply: str) -> None: ...
     def finalize(self, destination: DirectTarget, text: str, **options) -> Answer | None: ...
 

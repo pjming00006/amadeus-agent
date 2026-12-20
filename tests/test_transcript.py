@@ -56,6 +56,8 @@ class ScrubTest(unittest.TestCase):
             "xoxr-12345-67890-abc",
             "xapp-1-TEST-12345-synthetic",
             "https://reader:synthetic-value@example.invalid/",
+            "_https://reader:synthetic-value@example.invalid/path_",
+            "//reader:synthetic-value@example.invalid/path",
             "123456789:" + "aB-_" * 8 + "xyz",
             "Authorization: Bearer abc.def_123~456==",
             "Authorization: Bearer short",

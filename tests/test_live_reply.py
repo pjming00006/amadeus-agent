@@ -22,8 +22,8 @@ from test_telegram_bridge import FakeSQS
 from test_local_provider import GatewayChatHarness
 from chat import chat_bridge, chat_turn, live_reply, owner_notice, telegram_api, telegram_preview, turn_core as tb
 from ra_common.user_settings import Store
-from chat.turn_channel import Process
-from chat import chat_handoff, telegram_failures
+from chat.turn_channel import Process, poll_thread
+from chat import chat_decisions, chat_files, chat_handoff, chat_quotes, chat_reactions, telegram_failures
 
 
 def setUpModule():
@@ -60,6 +60,24 @@ print(json.dumps({
 
 REAL_BEFORE_TURN = tb.gpu_wake.before_turn
 FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
+
+
+def private_messages():
+    reaction = dict(emoji=["👍"], msg_at=70000)
+    decision = dict(source="email", rid="d123", subject="hidden", last=70000,
+                    parts=[("owner", "approved", None, "approve")])
+    return (
+        "_https://reader:hidden@example.invalid/path_",
+        "//reader:hidden@example.invalid/path",
+        '```json\n{"input":{"command":"hidden","arg":"} \\" {"},"type":"tool_use"}\n```',
+        chat_quotes.with_reply("Question", {"from": "owner", "text": "hidden"}),
+        chat_quotes.with_reply("Question", {"from": "bot", "text": "hidden", "partial": True}),
+        chat_reactions.line(reaction, "UTC", 70100),
+        chat_reactions.line(dict(reaction, removed=True, excerpt="hidden"), "UTC", 70100),
+        chat_decisions.line_of(decision, "UTC", 70100),
+        chat_decisions.line_of(decision, "UTC", 170100),
+        chat_files.file_line(Path("hidden"), {"name": "file.txt"}),
+    )
 
 
 class Client(telegram_api.Telegram):
@@ -269,6 +287,19 @@ class LiveTest(unittest.TestCase):
         preview.answer_delta.assert_called_once_with("Checking. ")
         preview.progress.assert_called_once_with("Visible note.")
         for text in ("See https://example.invalid/guide", "```python\nprint('hello')\n```"):
+            preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
+            preview.progress.assert_any_call(text)
+            self.assertEqual("".join(c.args[0] for c in preview.answer_delta.call_args_list), text)
+
+    def test_public_boundaries_across_every_character(self):
+        for text in private_messages():
+            with self.subTest(text=text):
+                preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
+                preview.progress.assert_called_once_with("Visible note.")
+                shown = "".join(c.args[0] for c in preview.answer_delta.call_args_list)
+                self.assertTrue(any(start.startswith(shown) for start in ("_https://", "//", "```json\n")), shown)
+        for text in ("_https://example.invalid/path_", "//example.invalid/path",
+                     '```json\n{"example":{"value":"}"},"ok":true}\n```'):
             preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
             preview.progress.assert_any_call(text)
             self.assertEqual("".join(c.args[0] for c in preview.answer_delta.call_args_list), text)
@@ -725,6 +756,193 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.client.delivered, [old])
         self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
 
+    def test_group_control_survives_rate_limited_switch_notice(self):
+        self.enable_fallback()
+        _, gate = self.begin(-100)
+        old = self.progress()
+        turn = self.bridge.running["-100"]
+        with patch.object(telegram_preview, "threading", wraps=threading) as threads, \
+                patch.object(self.client, "call", return_value=FLOOD) as send, \
+                patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called)
+            threads.Timer = Mock()
+            self.assertIn("Switched profile", send.call_args.kwargs["text"])
+            self.assertEqual(self.client.delivered, [old])  # no delete or keyboard removal
+            self.stop(-100, old)
+            self.wait(lambda: not self.bridge.running)
+            self.assertEqual(self.client.delivered, [old])
+            delay, callback, args = threads.Timer.call_args.args
+            self.assertAlmostEqual(delay, 90, delta=2)
+            self.assertEqual(args[0].message, 91)
+            self.assertIs(callback, telegram_preview.delayed_cleanup)
+        send.assert_called_once()
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(turn.abort_reason, "owner_stop")
+        self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+        self.stop(-100, old)
+        self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
+
+    def test_stop_during_fallback_login_keeps_stalled_session(self):
+        self.enable_fallback()
+        _, gate = self.begin(42)
+        old = self.progress()
+        turn = self.bridge.running["42"]
+        paused, release = threading.Event(), threading.Event()
+
+        def login(*args, **kwargs):
+            if "stalled" in self.bridge.state["42"]:
+                paused.set()
+                release.wait(8)
+            return None
+
+        with patch.object(tb.job_routes, "problem", side_effect=login):
+            try:
+                os.write(gate, b"q")
+                self.wait(paused.is_set)
+                self.assertFalse(turn.committed)
+                self.stop(42, old)
+                self.wait(lambda: not self.bridge.running)
+                self.assertEqual(turn.abort_reason, "owner_stop")
+                self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+                self.assertEqual(self.client.delivered, [old])
+                self.assertEqual(len(self.launches), 1)
+                self.assertIn("stalled", self.bridge.state["42"])
+            finally:
+                release.set()
+        self.begin(42)
+        self.stop(42, old)
+        self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
+        self.complete()
+        self.assertEqual([run[0] for run in self.launches], ["claude", "claude"])
+
+    def test_private_stop_during_initial_login(self):
+        paused, release = threading.Event(), threading.Event()
+
+        def login(*args, **kwargs):
+            paused.set()
+            release.wait(8)
+
+        with patch.object(tb, "load_route_state", return_value={"chain": []}), \
+                patch.object(tb.job_routes, "problem", side_effect=login):
+            try:
+                self.queue.send("Check.", chat_id=42)
+                self.bridge.poll(wait=0)
+                self.wait(lambda: paused.is_set() and self.client.delivered)
+                self.stop(42, self.client.delivered[0])
+                self.wait(lambda: not self.bridge.running)
+                self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+                self.assertFalse(self.launches)
+            finally:
+                release.set()
+
+    def test_new_interrupts_conversation_notice_before_provider_setup(self):
+        self.settings["telegram_streaming"] = "off"
+        refused = []
+        request = self.client.call
+
+        def send(method, **params):
+            if params.get("text") == "Switched conversation":
+                refused.append(params)
+                return FLOOD
+            return request(method, **params)
+
+        with patch.object(tb.chat_quotes, "route_reply", return_value=(None, ("Switched conversation", None))), \
+                patch.object(self.client, "call", side_effect=send):
+            self.queue.send("Check.", chat_id=42)
+            self.bridge.poll(wait=0)
+            self.wait(lambda: refused)
+            turn = self.bridge.running["42"]
+            self.queue.send("/new", chat_id=42)
+            self.bridge.poll(wait=0)
+            self.wait(lambda: not self.bridge.running)
+            self.assertTrue(turn.aborted)
+        self.assertEqual(len(refused), 1)
+        self.assertFalse(self.launches)
+        self.begin(42)
+        self.complete()
+
+    def test_new_interrupts_switch_notice_with_streaming_off(self):
+        self.enable_fallback()
+        self.settings["telegram_streaming"] = "off"
+        _, gate = self.begin(42)
+        turn = self.bridge.running["42"]
+        refused = []
+        request = self.client.call
+
+        def send(method, **params):
+            if "Switched profile" in params.get("text", ""):
+                refused.append(params)
+                return FLOOD
+            return request(method, **params)
+
+        with patch.object(self.client, "call", side_effect=send), \
+                patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called)
+            self.queue.send("/new", chat_id=42)
+            self.bridge.poll(wait=0)
+            self.wait(lambda: not self.bridge.running)
+            self.assertTrue(turn.aborted)
+            self.assertEqual(len(self.runs), 1)
+            self.begin(42)
+            self.complete()
+        self.assertEqual(len(refused), 1)
+        self.assertTrue(all(fd is None for _, fd, _ in self.launches))
+
+    def test_new_interrupts_gpu_readiness_with_streaming_off(self):
+        self.settings["telegram_streaming"] = "off"
+        paused, release = threading.Event(), threading.Event()
+
+        def status(*args):
+            paused.set()
+            release.wait(8)
+            return 0, {"state": "stopped"}
+
+        with patch.object(tb.gpu_wake, "before_turn", REAL_BEFORE_TURN), \
+                patch.object(tb.gpu_wake, "needs_gpu", return_value=True), \
+                patch.object(tb.gpu_wake, "ra_gpu", side_effect=status) as gpu:
+            try:
+                self.queue.send("Check.", chat_id=42)
+                self.bridge.poll(wait=0)
+                self.wait(paused.is_set)
+                self.queue.send("/new", chat_id=42)
+                self.bridge.poll(wait=0)
+                self.wait(lambda: not self.bridge.running)
+                self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+                self.assertFalse(self.launches)
+            finally:
+                release.set()
+            gpu.assert_called_once()
+
+    def test_ordinary_report_cooldown_does_not_delay_another_chats_stop(self):
+        self.begin(42)
+        old = self.progress()
+        turn = self.bridge.running["42"]
+        paused, release = threading.Event(), threading.Event()
+
+        def wait(delay):
+            paused.set()
+            release.wait(8)
+
+        with poll_thread(), patch.object(telegram_failures, "time") as clock, \
+                patch.object(self.client, "call", side_effect=[FLOOD, {"ok": True, "result": {"message_id": 93}}]) as call:
+            clock.sleep.side_effect = wait
+            self.queue.send("/where", chat_id=-100)
+            try:
+                self.bridge.poll(wait=0)
+                self.wait(paused.is_set)
+                self.stop(42, old)
+                self.wait(lambda: not self.bridge.running)
+                self.assertEqual(turn.abort_reason, "owner_stop")
+                self.assertEqual(call.call_count, 1)
+                clock.sleep.assert_called_once_with(90)
+            finally:
+                release.set()
+            self.wait(lambda: any(e.get("action") == "bridge.where" and e["outcome"] == "ok" for e in self.events))
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+
     def test_group_stop_during_refusal_cooldown_prevents_switch(self):
         self.enable_fallback()
         _, gate = self.begin(-100)
@@ -1072,7 +1290,12 @@ class WrapperTest(GatewayChatHarness):
                       note("p" * 18000 + "password = ", key="long"), note("hidden-value", key="long"),
                       note(None, key="malformed"), note("hidden-value", key="malformed"),
                       note("hidden", key="excluded", is_api_error_message=True), note("hidden", key="excluded"),
-                      note("Checking ", key="safe"), note("the docs.", key="safe"), public]
+                      note('```json\n{"input":{"command":"hidden"}')]
+            for i, text in enumerate(private_messages()):
+                split = (text.index("@") if "@" in text else text.index(',"type"') if "type" in text
+                         else text.index("]"))
+                events.extend([note(text), note(text[:split], key=f"split{i}"), note(text[split:], key=f"split{i}")])
+            events.extend([note("Checking ", key="safe"), note("the docs.", key="safe"), public])
             final = [note("Done."), {"type": "result", "subtype": "success", "result": "Done.",
                                      "session_id": "s", "num_turns": 2, "is_error": False}]
         else:
@@ -1082,6 +1305,7 @@ class WrapperTest(GatewayChatHarness):
             events = [{"type": "thread.started", "thread_id": "s"}, {"type": "turn.started"},
                       item("reasoning", "hidden"), item("command_execution", "hidden"),
                       dict(item("agent_message", "hidden"), agent_id="child"),
+                      *(item("agent_message", private) for private in private_messages()),
                       item("agent_message", "https://reader:hidden@example.invalid/"),
                       item("agent_message", "xapp-1-TEST-hidden"), item("agent_message", "[Feed since 9: hidden]"),
                       item("agent_message", "Checking the docs."), item("agent_message", "Visible note.")]
@@ -1167,6 +1391,39 @@ class WrapperTest(GatewayChatHarness):
         self.assertEqual(sink.getvalue(), raw)
         self.assertEqual([call.args[1] for call in write.call_args_list],
                          [b"progress Checking password", b"progress Visible note."])
+
+    def test_claude_final_recovery_is_independent_of_progress_limits(self):
+        def note(key, text, **extra):
+            return dict(type="assistant", parent_tool_use_id=None, message=dict(
+                role="assistant", id=key, content=[dict(type="text", text=text)])) | extra
+
+        self.fake("claude", 'cat >/dev/null\ncat "$HOME/events"\n')
+        script = (f". '{support.ROOT}/host/lib/common.sh'; . '{support.ROOT}/host/providers/claude/provider.sh'; "
+                  "provider_chat")
+        for overflow in ("length", "count"):
+            notes = [note(str(i), "Checking.") for i in range(256 if overflow == "count" else 1)]
+            final = "Result " + ("example " * 2100 if overflow == "length" else "") + "界."
+            for result in ("", final.replace("界", "�")):
+                self.events([*notes, note("last", final[:-2]), note("last", final[-2:]),
+                             note("child", "hidden", parent_tool_use_id="tool"),
+                             note("error", "hidden", is_api_error_message=True),
+                             dict(type="result", subtype="success", is_error=False, result=result, session_id="s")])
+                for live in (False, True):
+                    rx, tx = socket.socketpair(type=socket.SOCK_DGRAM)
+                    with self.subTest(live=live, overflow=overflow, damaged=bool(result)), rx, tx:
+                        env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work),
+                                   RA_LAUNCH_SETTINGS='{"tool_trace":"off"}', RA_ACCOUNT_DIR=str(self.tmp / self.ACCOUNT_DIR),
+                                   RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_MODEL="model")
+                        if live:
+                            env["RA_PROGRESS_FD"] = str(tx.fileno())
+                        proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, input="",
+                                              pass_fds=(tx.fileno(),) if live else (), text=True, capture_output=True,
+                                              timeout=10, check=True)
+                        session, reply, limit = tb.parse_reply("claude", 0, proc.stdout, proc.stderr)
+                        self.assertEqual((session, limit), ("s", None))
+                        self.assertEqual(reply.final, final)
+                        self.assertEqual(reply.process, ("Checking.",))
+                        self.assertNotIn("hidden", proc.stdout + proc.stderr)
 
     def test_claude_with_model_override(self):
         self.check_wrapper("claude", "model")
