@@ -1,7 +1,5 @@
 """Telegram group lookups, migration handling and pinned cards."""
 
-import math
-import time
 from dataclasses import dataclass
 
 import host_config
@@ -57,31 +55,13 @@ def _card_result(answer, chat, operation):
 class TelegramGroups:
     def __init__(self, client):
         self._client = client
-        self._limits = {}
-
-    def retry_after(self, chat):
-        remaining = self._limits.get(chat, 0) - time.monotonic()
-        return max(0, math.ceil(remaining))
-
-    def defer(self, chat, delay):
-        if delay:
-            self._limits[chat] = max(self._limits.get(chat, 0), time.monotonic() + delay)
-
-    def _call(self, method, **params):
-        # Card maintenance and group checks run on ticks. Never sleep on the poll thread.
-        chat = params.get("chat_id")
-        if delay := self.retry_after(chat):
-            return {"ok": False, "error_code": 429, "parameters": {"retry_after": delay}}
-        answer = self._client.call(method, **params)
-        self.defer(chat, decide("read", answer).delay)
-        return answer
 
     def send_card(self, chat, text, *, html=False):
         # Pinning needs a single, unsplit send and the exact outcome of that request.
         chat = int(chat)
         formatting = {"parse_mode": "HTML"} if html else {"entities": telegram_format.title_entities(text)}
         params = dict(chat_id=chat, text=text, disable_web_page_preview=True, disable_notification=True, **formatting)
-        answer = with_entities("card", lambda **kw: self._call("sendMessage", **kw), params)
+        answer = with_entities("card", lambda **kw: self._client.call("sendMessage", **kw), params)
         return _card_result(answer, chat, "card")
 
     def edit_card(self, chat, message_id, text, *, html=False, buttons=None):
@@ -93,22 +73,22 @@ class TelegramGroups:
             params.setdefault("reply_markup", {"inline_keyboard": []})
             params["entities"] = telegram_format.title_entities(text)
         params["message_id"] = message_id
-        answer = with_entities("edit", lambda **kw: self._call("editMessageText", **kw), params)
+        answer = with_entities("edit", lambda **kw: self._client.call("editMessageText", **kw), params)
         return _card_result(answer, chat, "edit")
 
     def pin(self, chat, message_id):
         chat = int(chat)
-        answer = self._call("pinChatMessage", chat_id=chat, message_id=message_id, disable_notification=True)
+        answer = self._client.call("pinChatMessage", chat_id=chat, message_id=message_id, disable_notification=True)
         return _card_result(answer, chat, "pin")
 
     def unpin(self, chat, message_id, *, missing_ok=False):
         chat = int(chat)
-        answer = self._call("unpinChatMessage", chat_id=chat, message_id=message_id)
+        answer = self._client.call("unpinChatMessage", chat_id=chat, message_id=message_id)
         return _card_result(answer, chat, "unpin_missing_ok" if missing_ok else "unpin")
 
     def chat_info(self, chat):
         chat = int(chat)
-        answer = self._call("getChat", chat_id=chat)
+        answer = self._client.call("getChat", chat_id=chat)
         result = _result(answer)
         info = None
         if result is not None:
@@ -119,10 +99,10 @@ class TelegramGroups:
                           status.unavailable)
 
     def bot_id(self):
-        return (_result(self._call("getMe")) or {}).get("id")
+        return (_result(self._client.call("getMe")) or {}).get("id")
 
     def member_info(self, chat, user_id, *, bot=False):
-        answer = self._call("getChatMember", chat_id=int(chat), user_id=int(user_id))
+        answer = self._client.call("getChatMember", chat_id=int(chat), user_id=int(user_id))
         status = decide("read", answer)
         member = _result(answer) or {}
         present = membership_status(answer)
@@ -134,13 +114,13 @@ class TelegramGroups:
     def private_group_failure(self, chat, owner):
         """Reason the existing owner-and-bot check failed, or None when it passed."""
         try:
-            answer = self._call("getChatMember", chat_id=int(chat), user_id=int(owner))
+            answer = self._client.call("getChatMember", chat_id=int(chat), user_id=int(owner))
             member = membership_status(answer)
             if member is False:
                 return "owner_absent"
             if member is None:
                 return chat_failure_reason(answer)
-            answer = self._call("getChatMemberCount", chat_id=int(chat))
+            answer = self._client.call("getChatMemberCount", chat_id=int(chat))
         except Exception:  # noqa: BLE001
             return "check_failed"
         if decide("read", answer).ok:

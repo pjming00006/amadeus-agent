@@ -66,7 +66,7 @@ from datetime import datetime, timezone
 
 import named_profiles
 from chat import chat_delivery, chat_elsewhere, chat_kind, chat_selection
-from chat import chat_reactions, owner_notice
+from chat import chat_reactions, owner_notice, turn_channel
 from chat.notice_format import notice
 from chat import conversations
 import host_config  # same directory
@@ -577,6 +577,7 @@ def apply(bridge, st, events, now):
     return kept
 
 
+@turn_channel.poll_thread()  # Also called under the decisions lock at startup and on catch-up threads.
 def queue_wake(bridge, st, where, key, now):
     """One turn in the conversation, within the limits (else its line just waits). -> queued?"""
     chat_key, conv = where

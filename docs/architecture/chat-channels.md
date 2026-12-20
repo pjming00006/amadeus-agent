@@ -482,23 +482,31 @@ Failure notices do not count as answers. Traces store no text.
 
 - The host bridge, jobs and task alerts use `telegram_notices` and `telegram_api`.
   Only a definite chat failure before any part arrived allows migration or private fallback.
-  The same rule applies at the new address. A lost edit or flood limit withholds a replacement
-  idle notice, approval result or PR status. The mail spool retires uncertain sends and traces
+  The same rule applies at the new address. If the new send times out or hits a flood limit,
+  the host still updates the dev route and reports the move for verification. Only complete delivery
+  sets `sent_to`. Task alerts distinguish partial delivery from a lost acknowledgement or refusal.
+  A lost edit or flood limit withholds a replacement idle notice, approval result or PR status.
+  The mail spool retires uncertain sends and traces
   the failure. PR scans suppress another copy for the same conflict or unchanged status.
   Daily budget and decision wake notices count an uncertain attempt against their daily limit.
   [To-dos](telegram.md#owner-to-dos-on-the-group-card) stay available for manual resend.
   [Subscription outcomes](pr-subscriptions.md) follow the same fallback rule.
 - `telegram_groups` checks membership, titles and pins. Group cards and the private overview
   remember an unconfirmed create across refreshes. Check the chat before resetting the overview
-  with `/overview off` then `/overview on`. Card maintenance and inline sends share a local
-  cooldown per chat. Reads, pins and unpins have no immediate retry. Typing waits until the
+  with `/overview off` then `/overview on`. The host client keeps one flood deadline per chat
+  across edits, sends, previews, uploads and group checks, including the final refusal.
+  Polling and decision wake notices never wait out a flood limit, even at startup or during
+  catch-up. A new worker notice during a cooldown returns the remaining delay.
+  Reads, pins and unpins have no immediate retry. Typing waits until the
   next refresh or the flood deadline, whichever comes later.
 - `chat_files` uses one `getFile` and streams the binary response with size and completeness
-  checks. `tg-send` uses one multipart upload. Neither repeats a failed transfer.
+  checks. Both stages share a file download cooldown because neither takes a chat ID.
+  `tg-send` uses one multipart upload. Neither repeats a failed transfer.
 - The wake bot packages the same host file as `chat/telegram_failures.py`.
   `telegram_chats` checks destinations. `telegram_bot` checks and repairs the webhook,
   and handles callback acknowledgements and edits for `telegram_cards`. They never sleep
-  for a retry. Failed checks leave membership unverified. The existing private approval
+  for a retry. A generic lookup refusal leaves reachability unknown. Only a migration or a
+  confirmed unavailable chat verifies a gone-chat report. The existing private approval
   route still applies before sending.
 - Root tools and `agent-tasks` invoke the wake bot for cards. The SDK makes one invocation
   attempt for proposals, notices and signed task requests. An unconfirmed outcome never

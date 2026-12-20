@@ -179,6 +179,49 @@ class AlertTest(unittest.TestCase):
                                           "Until then its results come to your private chat.")
         self.assertEqual(list(f), LABELS[:9] + ["Chat", "Delivered to", "What to do"] + LABELS[9:])
 
+    def fallback_alert(self, text, *answers):
+        from chat import telegram_api
+
+        client = telegram_api.Telegram("offline")
+        run = task_alerts.Run({"id": "t1"}, "task", "agent", "main", "UTC", owner=USER)
+        with mock.patch.object(client, "_request", side_effect=[FakeTelegram.GONE, *answers]) as request, \
+                mock.patch.object(chat_delivery, "report") as report:
+            sent = chat_delivery.send(notice_sender(client), -1009, text, USER, ("task", "t1"))
+            run.chat_gone(sent)
+            report.assert_called_once()
+            self.assertIsNone(report.call_args.kwargs["sent_to"])
+            self.assertEqual([call.args[1]["chat_id"] for call in request.call_args_list], [-1009] + [USER] * len(answers))
+        return task_alerts.load(task_alerts.ALERTS)["failures"][-1]["chat"], self.body()[1]
+
+    def test_partial_private_fallback_preserves_confirmed_ids(self):
+        chat, fields = self.fallback_alert("x" * 9000, {"ok": True, "result": {"message_id": 71}}, FakeTelegram.GONE)
+        self.assertEqual(chat["ids"], [71])
+        self.assertFalse(chat["complete"] or chat["unconfirmed"])
+        self.assertEqual(fields["Delivery"], "1 part confirmed in your private chat. The rest was not sent.")
+
+    def test_partial_private_fallback_with_a_lost_acknowledgement(self):
+        chat, fields = self.fallback_alert("x" * 9000, {"ok": True, "result": {"message_id": 71}}, None)
+        self.assertEqual(chat["ids"], [71])
+        self.assertTrue(chat["unconfirmed"])
+        self.assertEqual(fields["Delivery"], "1 part confirmed in your private chat. The rest was unconfirmed.")
+
+    def test_lost_private_acknowledgement_is_not_reported_as_nowhere(self):
+        chat, fields = self.fallback_alert("result", None)
+        self.assertTrue(chat["unconfirmed"])
+        self.assertEqual(chat["ids"], [])
+        self.assertEqual(fields["Delivery"], "Unconfirmed. Check your private chat.")
+
+    def test_migration_without_confirmation_does_not_claim_a_private_fallback(self):
+        from chat import telegram_api
+
+        client = telegram_api.Telegram("offline")
+        moved = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1007}}
+        with mock.patch.object(client, "_request", side_effect=[moved, None]), mock.patch.object(chat_titles, "record_migration"):
+            self.task(chat_id=-1009, notices=notice_sender(client))
+        _, fields = self.body()
+        self.assertEqual(fields["Delivery"], "Unconfirmed. Check the new group (-1007).")
+        self.assertNotIn("What to do", fields)
+
     def test_a_gone_chat_with_no_update_sends_nothing(self):
         self.tg.refuse["-1009"] = FakeTelegram.GONE
         self.task("quiet", chat_id=-1009)

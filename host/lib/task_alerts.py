@@ -250,13 +250,14 @@ class Run:
                                   (self.kind, self.task_id), group_title=self.task.get("chat_title"),
                                   trace_id=(trace or {}).get("trace_id"))
         detail = " ".join((reason, *(line for line in extra if isinstance(line, str))))
-        self.failed(detail, trace, gone=sent if sent.reason and not sent.moved_to else None)
+        self.failed(detail, trace, gone=sent if sent.reason and not (sent.moved_to and sent.complete) else None)
 
     def chat_gone(self, sent, trace=None):
-        """The task's chat couldn't be used (sent: chat_delivery.Delivery). A migrated group needs nothing (the
-        Lambda moved the task to the new chat id); otherwise the failure email says what to do."""
+        """A migration resolves routing, but only a complete send resolves delivery."""
         if not sent.moved_to:
             self.failed(CHAT_GONE, trace, gone=sent)
+        elif not sent.complete:
+            self.failed("delivery to the new group was incomplete or unconfirmed", trace, gone=sent)
 
     def finished(self, trace):
         """After the last turn: email when the trace says it failed ("error"; run_agent fills in
@@ -272,7 +273,8 @@ class Run:
                   "reason": one_line(reason, REASON_CHARS), "trace_id": (trace or {}).get("trace_id")}
         if gone is not None:
             fields["chat"] = {"id": gone.asked, "reason": one_line(gone.reason, REASON_CHARS),
-                              "delivered": bool(gone.complete and gone.fell_back)}
+                              "moved_to": gone.moved_to, "ids": gone.ids or [],
+                              "complete": gone.complete, "unconfirmed": gone.unconfirmed}
         if not RUN_ASYNC:
             return self._alert(fields)
         threading.Thread(target=self._alert, args=(fields,), daemon=True, name="task-alert").start()
@@ -353,10 +355,28 @@ class Run:
         else:
             fallback = f"not tried ({self.fallback_note or 'no replay-safe refusal'})"
         chat = fields.get("chat")
-        gone = [("Chat", f"{chat['id']} isn't reachable: {chat['reason']}"),
-                ("Delivered to", "your private chat instead" if chat["delivered"] else "nowhere"),
-                ("What to do", f"/cancel {self.task_id} in Telegram, then create it again from another chat. "
-                               "Until then its results come to your private chat.")] if chat else []
+        gone = []
+        if chat:
+            moved = chat["moved_to"]
+            target = f"the new group ({moved})" if moved else "your private chat"
+            gone.append(("Chat", f"{chat['id']} moved to {moved}" if moved else
+                         f"{chat['id']} isn't reachable: {chat['reason']}"))
+            if chat["complete"]:
+                gone.append(("Delivered to", "your private chat instead"))
+            elif chat["ids"]:
+                rest = "unconfirmed" if chat["unconfirmed"] else "not sent"
+                count = len(chat["ids"])
+                parts = "1 part" if count == 1 else f"{count} parts"
+                gone.append(("Delivery", f"{parts} confirmed in {target}. The rest was {rest}."))
+            elif chat["unconfirmed"]:
+                gone.append(("Delivery", f"Unconfirmed. Check {target}."))
+            else:
+                gone.append(("Delivered to", "nowhere"))
+            if not moved:
+                advice = f"/cancel {self.task_id} in Telegram, then create it again from another chat."
+                if chat["complete"]:
+                    advice += " Until then its results come to your private chat."
+                gone.append(("What to do", advice))
         lines = [("Task", self.task_id), ("Summary", one_line(summary, 200) or "-"), ("Kind", self.kind),
                  ("Schedule", schedule), ("Scheduled for", scheduled_for), ("Started", shown(self.started, self.tz)),
                  ("Profile", profile), ("Fallback", fallback),
@@ -365,7 +385,7 @@ class Run:
                  ("Host", f"{host_config.ra_name()} ({socket.gethostname()})")]
         body = "\n".join(f"{k}: {v}" for k, v in lines) + "\n"
         if chat and fields["reason"] == CHAT_GONE:
-            title = f"{'⚠️' if chat['delivered'] else '❌'} Task {self.task_id}: chat not reachable"
+            title = f"{'⚠️' if chat['complete'] else '❌'} Task {self.task_id}: chat not reachable"
         else:
             title = f"❌ Task {self.task_id} failed"
         title += f": {one_line(summary, 80)}" if summary.strip() else ""

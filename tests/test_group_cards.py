@@ -166,6 +166,12 @@ class GroupCardTest(unittest.TestCase):
         self.assertEqual(self.tg.calls, [])
 
     def test_live_pin_failure_and_ambiguous_send_do_not_duplicate(self):
+        from chat import telegram_api
+
+        client = telegram_api.Telegram("offline")
+        client._request = lambda method, params: self.tg.call(method, **params)
+        self.bridge.notices = support.notice_sender(client)
+        self.bridge.groups = self.bridge.notices.groups
         self.tg.pin_error = {"ok": False, "error_code": 429, "parameters": {"retry_after": 17}}
         self.promote()
         mid = self.card()["mid"]
@@ -175,7 +181,7 @@ class GroupCardTest(unittest.TestCase):
         self.tg.pin_error = None
         self.flush()
         self.assertFalse(self.card()["pinned"])
-        with mock.patch("chat.telegram_groups.time.monotonic", return_value=time.monotonic() + 20):
+        with mock.patch("chat.telegram_api.time.monotonic", return_value=time.monotonic() + 20):
             self.flush()
         self.assertTrue(self.card()["pinned"])
         self.assertEqual(list(self.tg.sent_cards), [(FIRST, mid)])

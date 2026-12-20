@@ -3,6 +3,8 @@
 import io
 import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
@@ -21,9 +23,10 @@ import handler
 import telegram_bot
 import telegram_cards
 import telegram_chats
-from chat import chat_delivery, chat_idle, chat_titles, owner_notice, telegram_api, telegram_failures as policy, telegram_notices
+from chat import chat_delivery, chat_idle, chat_titles, dev_chat, owner_notice, telegram_api, telegram_failures as policy, telegram_notices
 from chat.notice_format import Detailed
 from chat.turn_channel import poll_thread
+from devjobs import pr_validate
 
 OK = {"ok": True, "result": {"message_id": 71, "chat": {"id": -7, "type": "group"}, "date": 1700000000}}
 FORMAT = {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities: private text"}
@@ -61,7 +64,12 @@ class TelegramTest(unittest.TestCase):
         self.enterContext(patch.object(handler, "secret", return_value="private-token"))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.log = self.enterContext(patch.object(telegram_api, "log"))
-        self.sleep = self.enterContext(patch.object(policy.time, "sleep"))
+        self.clock = self.enterContext(patch.object(telegram_api, "time")).monotonic
+        self.clock.return_value = 100
+        self.sleep = self.enterContext(patch.object(policy.time, "sleep", side_effect=self.advance))
+
+    def advance(self, seconds):
+        self.clock.return_value += seconds
 
     def tearDown(self):
         logs = self.output.getvalue() + str(self.log.call_args_list)
@@ -106,18 +114,51 @@ class TelegramTest(unittest.TestCase):
             self.assertEqual(http.call_count, 2)
 
     def test_polling_defers_only_the_affected_chat(self):
-        with poll_thread(), patch("time.monotonic", return_value=100) as clock, self.wire((429, FLOOD), OK, OK) as http:
+        with poll_thread(), self.wire((429, FLOOD), OK, OK) as http:
             def send(chat):
                 return self.notices.send_text(owner_notice.Origin(chat), "hello")
 
             self.assertEqual(send(-7).retry_after, 17)
-            clock.return_value += 5
+            self.advance(5)
             self.assertEqual(send(-7).retry_after, 12)
             self.assertTrue(send(-8).ids)
-            clock.return_value += 12
+            self.advance(12)
             self.assertTrue(send(-7).ids)
             self.assertEqual(http.call_count, 3)
         self.sleep.assert_not_called()
+
+    def test_pr_status_edits_and_worker_notices_share_the_chat_deadline(self):
+        snap = {"repo": "r", "base": "main", "base_sha": "b" * 40,
+                "prs": [{"number": 1, "head": "a" * 40, "kind": "check"}]}
+        status = {"chat_id": -7, "message_id": 71, "text": "old"}
+        state = {"repos": {"r": {"results": {}, "status": status}}}
+        with self.wire((429, FLOOD), OK, OK) as http, patch.object(pr_validate, "save_state"), \
+                patch.object(pr_validate.tracing, "write_action"):
+            self.assertEqual(pr_validate.show(self.notices, -7, snap, state, {}, None), "unconfirmed")
+            self.advance(5)
+            self.assertEqual(pr_validate.show(self.notices, -7, snap, state, {1: "running"}, None), "unconfirmed")
+            self.assertEqual(self.notices.send_text(owner_notice.Origin("-7"), "update").retry_after, 12)
+            self.assertTrue(self.notices.send_text(owner_notice.Origin(-8), "update").complete)
+            self.assertEqual(http.call_count, 2)
+            self.advance(12)
+            self.assertEqual(pr_validate.show(self.notices, -7, snap, state, {1: "running"}, None), "edited")
+            self.assertEqual([json.loads(c.args[0].data).get("message_id") for c in http.call_args_list], [71, None, 71])
+        self.sleep.assert_not_called()
+
+    def test_terminal_worker_flood_holds_later_sends_and_cards(self):
+        def send():
+            return self.notices.send_text(owner_notice.Origin(-7), "update")
+
+        with self.wire((429, FLOOD), (429, FLOOD), OK) as http:
+            self.assertEqual(send().retry_after, 17)
+            self.advance(5)
+            self.assertEqual(send().retry_after, 12)
+            self.assertFalse(self.notices.groups.pin(-7, 71).ok)
+            self.assertEqual(http.call_count, 2)
+            self.advance(12)
+            self.assertTrue(send().complete)
+            self.assertEqual(http.call_count, 3)
+        self.sleep.assert_called_once_with(17)
 
     def test_flood_is_only_retried_for_normal_delivery(self):
         with self.wire((429, FLOOD), OK, (429, FLOOD), (429, FLOOD)) as http:
@@ -130,13 +171,18 @@ class TelegramTest(unittest.TestCase):
             self.assertFalse(policy.decide(op, FLOOD).retry)
 
     def test_chat_checks_only_act_on_definite_refusals(self):
-        for answer, target, unavailable in [((400, MOVED), -1007, False), ((400, MISSING), None, True),
-                                            ((403, KICKED), None, True), ((502, MOVED), None, False)]:
+        for answer, target, unavailable, reachable in [
+            ((400, MOVED), -1007, False, False), ((400, MISSING), None, True, False),
+            ((403, KICKED), None, True, False), ((502, MOVED), None, False, None),
+            ((401, {"ok": False, "error_code": 401, "description": "Unauthorized"}), None, False, None),
+            ((400, FORMAT), None, False, None), ((403, dict(KICKED, description="Forbidden")), None, False, None),
+        ]:
             with self.subTest(answer=answer), self.wire(answer, answer) as http:
                 host = self.notices.groups.chat_info(-7)
                 wake = telegram_chats.state(telegram_chats.parse(-7))
                 self.assertEqual((host.moved_to, host.unavailable), (target, unavailable))
                 self.assertEqual(wake.moved_to, telegram_chats.parse(target))
+                self.assertIs(wake.reachable, reachable)
                 self.assertEqual(http.call_count, 2)
         for member in ({"status": "restricted", "is_member": False}, {"status": "restricted"}, []):
             answer = {"ok": True, "result": member}
@@ -145,14 +191,32 @@ class TelegramTest(unittest.TestCase):
                 self.assertEqual(telegram_cards.route(-7, 42)[0], 42)
                 self.assertEqual(http.call_count, 2)
 
-    def test_migrated_timeout_stops_before_private_fallback(self):
-        with self.wire((400, MOVED), TimeoutError()) as http, patch.object(chat_titles, "record_migration"):
-            sent = chat_delivery.send(self.notices, -7, self.text, 42, ("task", "t1"))
+    def test_migration_is_reported_even_when_the_new_send_is_not_confirmed(self):
+        for failure in (TimeoutError(), (429, FLOOD)):
+            with self.subTest(failure=failure), poll_thread(), self.wire((400, MOVED), failure) as http, \
+                    patch.object(chat_titles, "record_migration"), patch.object(chat_delivery, "report") as report:
+                sent = chat_delivery.send(self.notices, -7, self.text, 42, ("task", "t1"))
+                self.assertEqual((sent.asked, sent.moved_to, sent.reason), ("-7", "-1007", "group upgraded to a supergroup"))
+                self.assertTrue(sent.failed)
+                self.assertEqual((sent.unconfirmed, sent.retry_after), (True, 0) if isinstance(failure, Exception) else (False, 17))
+                self.assertEqual([json.loads(c.args[0].data)["chat_id"] for c in http.call_args_list], [-7, "-1007"])
+                report.assert_called_once_with(("task", "t1"), "-7", sent.reason, sent_to=None, platform="telegram")
+
+    def test_migrated_timeout_updates_the_stored_dev_route_without_a_resend(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(dev_chat, "STATE", Path(folder) / "dev.json"), \
+                patch.object(chat_titles, "record_migration"), patch.object(chat_delivery, "report") as report, \
+                patch.object(dev_chat.tracing, "write_action"), self.wire((400, MOVED), TimeoutError()) as http:
+            dev_chat.save("-7", "Dev")
+            where = {"chat": "-7"}
+            sent = pr_validate.send(self.notices, where, self.text, 42)
             self.assertTrue(sent.unconfirmed)
-            self.assertEqual([json.loads(c.args[0].data)["chat_id"] for c in http.call_args_list], [-7, "-1007"])
+            self.assertEqual((dev_chat.get(), where["chat"]), ("-1007", "-1007"))
+            self.assertEqual(http.call_count, 2)
+            report.assert_called_once_with(("devchat", "validate"), "-7", sent.reason, sent_to=None, platform="telegram")
 
     def test_idle_edit_never_creates_a_replacement_when_unconfirmed_or_limited(self):
         for answer in ((502, KICKED), (429, FLOOD), TimeoutError()):
+            self.advance(17)
             with self.wire(answer) as http, patch.object(chat_idle.tracing, "write_action") as trace:
                 self.assertFalse(chat_idle.show(self.notices, -7, {}, (71, "idle", False, False), None))
                 http.assert_called_once()
@@ -188,6 +252,7 @@ class TelegramTest(unittest.TestCase):
 
     def test_file_errors_are_safe_and_single_shot(self):
         for failure in [TimeoutError("private text"), (502, OK), (429, FLOOD), (403, KICKED), b"private text"]:
+            self.advance(17)
             with self.subTest(failure=failure), self.wire(failure, failure) as http:
                 with self.assertRaises(owner_notice.DeliveryError) as upload:
                     self.notices.send_file(owner_notice.Origin(-7), "file.pdf", b"private text")
@@ -199,6 +264,7 @@ class TelegramTest(unittest.TestCase):
                     self.assertNotIn("https://", str(error))
         info = {"ok": True, "result": {"file_path": "files/a", "file_size": 3}}
         for failure in [(429, FLOOD), (502, FORMAT), OSError("private text"), b"a"]:
+            self.advance(17)
             with self.wire(info, failure) as http, self.assertRaises(OSError) as error:
                 self.host.download("id", io.BytesIO(), 50)
             self.assertNotIn("private", str(error.exception))
@@ -206,6 +272,20 @@ class TelegramTest(unittest.TestCase):
         with self.wire(OK, info, b"abc"):
             self.assertEqual(self.notices.send_file(owner_notice.Origin(-7), "a.jpg", b"abc"), "photo")
             self.assertEqual(self.host.download("id", io.BytesIO(), 50), 3)
+        self.sleep.assert_not_called()
+
+    def test_file_flood_limits_survive_the_failed_transfer(self):
+        info = {"ok": True, "result": {"file_path": "files/a"}}
+        with self.wire((429, FLOOD), info, (429, FLOOD), OK) as http:
+            for _ in range(2):
+                with self.assertRaises(owner_notice.DeliveryError):
+                    self.notices.send_file(owner_notice.Origin(-7), "file.pdf", b"sample")
+            with self.assertRaises(OSError):
+                self.host.download("id", io.BytesIO(), 50)
+            with self.assertRaisesRegex(ValueError, "rate limited"):
+                self.host.download("id", io.BytesIO(), 50)
+            self.assertTrue(self.notices.send_text(owner_notice.Origin(-8), "other chat").complete)
+            self.assertEqual(http.call_count, 4)
         self.sleep.assert_not_called()
 
     def test_setup_and_deploy_use_the_same_rules(self):

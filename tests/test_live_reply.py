@@ -99,6 +99,7 @@ def private_messages():
 
 class Client(telegram_api.Telegram):
     def __init__(self):
+        super().__init__("offline")
         self.calls = []
         self.delivered = []
         self.fail = False
@@ -532,9 +533,14 @@ class LiveTest(unittest.TestCase):
                 return FLOOD
             return original(method, params, preview)
 
-        with patch.object(self.client, "_request", request), patch.object(telegram_preview, "time", wraps=time) as clock:
+        def advance(delay):
+            log.append(delay)
+            clock.monotonic.return_value += delay
+
+        with patch.object(self.client, "_request", request), patch.object(telegram_preview, "time", wraps=time) as clock, \
+                patch.object(telegram_api, "time", clock):
             clock.monotonic.return_value = math.ceil(time.monotonic())
-            clock.sleep.side_effect = log.append
+            clock.sleep.side_effect = advance
             self.complete()
         self.assertEqual(log, [("editMessageText", 91), 90, ("editMessageText", 91), 90,
                                ("deleteMessage", 91), 90, ("deleteMessage", 91), ("sendMessage", None)])
@@ -680,8 +686,12 @@ class LiveTest(unittest.TestCase):
         with patch.object(self.client, "call", client.call), patch.object(tb, "answer_of", return_value=(text, None)), \
                 patch.object(telegram_api.urllib.request, "urlopen", side_effect=http), \
                 patch.object(telegram_failures, "time", wraps=time) as clock, \
-                patch.object(telegram_preview, "time", wraps=time) as live_clock:
-            clock.sleep.return_value = live_clock.sleep.return_value = None
+                patch.object(telegram_preview, "time", wraps=time) as live_clock, \
+                patch.object(telegram_api, "time") as client_clock:
+            client_clock.monotonic.return_value = 100
+            def advance(delay):
+                client_clock.monotonic.return_value += math.ceil(delay)
+            clock.sleep.side_effect = live_clock.sleep.side_effect = advance
             os.write(gate, b"x")
             self.wait(lambda: not self.bridge.running)
         self.assertEqual(len(self.runs), before + 1)

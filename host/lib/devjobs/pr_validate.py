@@ -451,7 +451,7 @@ def send(notices, where, text, owner, **kw):
     Return the delivery with the destination of its message references."""
     fallback = where.get("fallback") if isinstance(where, dict) else None
     sent = notices.send_dev(chat_of(where), text, owner, ("devchat", "validate"), fallback, **kw)
-    if isinstance(where, dict) and (sent.moved_to or sent.fell_back) and sent.messages:
+    if isinstance(where, dict) and (sent.moved_to or (sent.fell_back and sent.messages)):
         where.update(chat=sent.chat_id, fallback=sent.fallback)
     return sent
 

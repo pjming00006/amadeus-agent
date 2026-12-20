@@ -1,6 +1,9 @@
 """Minimal Bot API client for the host's Telegram adapter."""
 
 import json
+import math
+import threading
+import time
 import uuid
 import urllib.request
 
@@ -17,15 +20,35 @@ class Telegram:
     def __init__(self, token):
         self.base = f"https://api.telegram.org/bot{token}"
         self.file_base = f"https://api.telegram.org/file/bot{token}"
+        self._limits = {}
+        self._limits_lock = threading.Lock()
+
+    def retry_after(self, chat):
+        with self._limits_lock:
+            return max(0, math.ceil(self._limits.get(str(chat), 0) - time.monotonic()))
+
+    def _defer(self, chat, delay):
+        if delay:
+            with self._limits_lock:
+                key = str(chat)
+                self._limits[key] = max(self._limits.get(key, 0), time.monotonic() + delay)
+
+    def _limited(self, chat, request):
+        """One deadline per chat, including the last refusal. Never hold the lock over I/O or a wait."""
+        if delay := self.retry_after(chat):
+            return {"ok": False, "error_code": 429, "parameters": {"retry_after": delay}}
+        answer = request()
+        self._defer(chat, decide("read", answer).delay)
+        return answer
 
     def call(self, method, **params):
         """-> the Bot API's JSON answer ({"ok": false, "description": ...} on a refusal such as
         HTTP 400 "can't parse entities"), or None when Telegram couldn't be reached."""
-        return self._request(method, params)
+        return self._limited(params.get("chat_id", method), lambda: self._request(method, params))
 
     def preview_call(self, method, **params):
         """A short, silent request. Never log a response body, URL or preview text."""
-        return self._request(method, params, preview=True)
+        return self._limited(params.get("chat_id", method), lambda: self._request(method, params, preview=True))
 
     def _request(self, method, params, preview=False):
         answer = receive(lambda: telegram_failures.post(f"{self.base}/{method}", params, 1.5 if preview else 20))
@@ -220,6 +243,7 @@ class Telegram:
                     out.write(chunk)
         except Exception as error:  # noqa: BLE001 (the URL, headers and exceptions can carry secrets)
             decision = decide("read", telegram_failures.error_answer(error))
+            self._defer("getFile", decision.delay)
             raise OSError(f"download failed: {decision.reason}") from None
         if total > limit:
             raise ValueError(f"the file is over the {limit // (1024 * 1024)} MB limit")
@@ -246,4 +270,4 @@ class Telegram:
             with urllib.request.urlopen(req, timeout=300) as resp:
                 return json.loads(resp.read())
 
-        return receive(request)
+        return self._limited(chat_id, lambda: receive(request))

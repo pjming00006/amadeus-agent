@@ -92,4 +92,6 @@ def state(destination, *, follow=True):
     new = migrated_to(destination, answer) if follow else None
     if status.ok:
         return State(title_of(answer), not new, new)
-    return State(None, False, new, status.reason)
+    # A refusal can concern the request itself, without saying anything about the destination.
+    reachable = False if status.unavailable or status.chat_reason == "migrated" else None
+    return State(None, reachable, new, status.reason)

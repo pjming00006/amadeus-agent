@@ -246,7 +246,8 @@ class TasksTest(unittest.TestCase):
             (body,), _ = queue.call_args
             self.assertTrue(email_relay.wanted(body))
             self.assertEqual(tasks.activity.RECORDED[-1]["details"]["trace_id"], body["trace_id"])
-            tg = mock.Mock()
+            tg = mock.Mock(spec=support.FakeTelegram)
+            tg.send.return_value = [71]
             with mock.patch.object(email_relay.tracing, "write_action") as trace:
                 email_relay.relay(notice_sender(tg), body)
             chat_id, reply = tg.send.call_args.args
@@ -440,6 +441,14 @@ class TasksTest(unittest.TestCase):
         ev, = events
         self.assertEqual((ev["action"], ev["outcome"], ev["actor"], ev["details"]["telegram"]),
                          ("deliver", "failed", "system", "bot was kicked"))
+
+    def test_a_generic_lookup_refusal_cannot_confirm_a_gone_chat(self):
+        for code, description in ((401, "Unauthorized"), (400, "Bad Request: invalid parameter")):
+            with self.subTest(code=code):
+                self.bot_api({-1009: {"ok": False, "error_code": code, "description": description}})
+                out, events = self.gone("ab12cd", kind="job")
+                self.assertIs(out["confirmed"], False)
+                self.assertEqual(events[0]["actor"], "agent")
 
     def test_a_chat_telegram_still_knows_is_only_the_agents_report(self):
         self.bot_api({-1009: self.TRIP})

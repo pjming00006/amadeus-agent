@@ -147,7 +147,7 @@ def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=
     # A cached migration only changes the notice.
     if claimed or (raw_reason is not None and fallback.reason == "migrated"):
         report(report_what or what, str(fallback.chat_id), raw_reason or reason,
-               sent_to=chat if ids else None, notice_only=raw_reason is None, daily_fallback=True,
+               sent_to=chat if sent.complete else None, notice_only=raw_reason is None, daily_fallback=True,
                platform=channel_platform(notices))
     return replace(sent, ids=ids, reason=raw_reason or reason, fell_back=True, asked=str(fallback.chat_id),
                     fallback=fallback)
@@ -171,21 +171,19 @@ def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=No
     if new and (check_migration is None or check_migration(notices, new, owner)):
         chat_titles.record_migration(chat_id, new)
         moved = notices.send_text(Origin(new), text, **kw)
-        if moved.ids:
-            host_config.log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
-            report(report_what or what, str(chat_id), reason, sent_to=new, platform=channel_platform(notices))
+        if moved.ids or not moved.failure:
+            # The migration is confirmed independently of delivery at the new address.
+            host_config.log(f"{what[0]} {what[1]}: chat {chat_id} became {new}")
+            report(report_what or what, str(chat_id), reason, sent_to=new if moved.complete else None,
+                   platform=channel_platform(notices))
             return replace(moved, reason=reason, moved_to=new, asked=str(chat_id))
-        if moved.failure:
-            reason = moved.failure.reason
-        else:
-            # The migrated send may already have landed. Only a definite refusal can reroute the card.
-            return replace(moved, asked=str(chat_id))
+        reason = moved.failure.reason
     if alternate:
         fallback = Fallback(str(chat_id), gone.code, group_title)
         line = fallback_note(what, fallback)
         rerouted = alternate(with_note(text, line, kw.get("markdown")), **kw)
         if rerouted is not None:
-            report(report_what or what, str(chat_id), reason, sent_to=rerouted.chat_id if rerouted.ids else None,
+            report(report_what or what, str(chat_id), reason, sent_to=rerouted.chat_id if rerouted.complete else None,
                    platform=channel_platform(notices))
             return replace(rerouted, asked=str(chat_id), fell_back=True)
     if not owner or str(owner) == str(chat_id):

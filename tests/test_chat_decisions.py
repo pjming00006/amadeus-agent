@@ -348,6 +348,28 @@ class ActiveTest(Base):
         st["wakes"] = [[self.now, f"c{i}"] for i in range(cd.WAKE_PER_DAY)]
         self.assertFalse(cd.queue_wake(self.bridge, st, (OWNER, "other001"), "x", self.now))
 
+    def test_catch_up_flood_releases_decisions_for_the_next_poll(self):
+        from chat import telegram_api, telegram_failures, turn_channel
+
+        st = cd.load(self.now)
+        st["wakes"] = [[self.now, f"c{i}"] for i in range(cd.WAKE_PER_DAY)]
+        cd.save(st, self.now)
+        self.propose("app", "ab12cd34ef56", "apply", notify=True)
+        self.record("app", "discard", "discarded", "ab12cd34ef56")
+        self.bridge.notices = notice_sender(telegram_api.Telegram("offline"))
+        flood = {"ok": False, "error_code": 429, "parameters": {"retry_after": 17}}
+        with mock.patch.object(telegram_failures, "post", side_effect=[flood, {"ok": True, "result": {"message_id": 9}}]) as post, \
+                mock.patch.object(telegram_failures.time, "sleep") as sleep:
+            self.assertEqual(cd.catch_up(bridge=self.bridge, now=self.now, wait=2), "read")
+            self.assertFalse(cd._lock.locked())
+            self.assertEqual(len(self.lines()), 1)
+            post.assert_called_once()
+            with turn_channel.poll_thread():
+                self.tick(1)
+                sent = self.bridge.notices.send_text(cd.owner_notice.Origin(GROUP), "Next chat")
+                self.assertEqual(sent.ids, [9])
+            sleep.assert_not_called()
+
     def test_daily_wake_limit_notice_is_not_replayed_after_lost_response(self):
         st = cd.load(self.now)
         st["wakes"] = [[self.now, f"c{i}"] for i in range(cd.WAKE_PER_DAY)]

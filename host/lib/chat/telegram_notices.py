@@ -137,27 +137,23 @@ class TelegramNotices:
             if telegram_format.size(text) > card_limit:
                 clipped = clip_units(text, card_limit)
                 text = Detailed.restore(clipped) if isinstance(text, Detailed) else clipped
-        if (turn := delivery.get()) is not None and hasattr(self._client, "preview_call"):
-            # Pre-commit notices can be interrupted even while the turn is between attempts.
-            def send_part(_, send):
-                def wait(decision):
-                    turn.defer(time.monotonic() + decision.delay)
-                    return turn.wait()
+        if hasattr(self._client, "preview_call"):
+            if polling.get():
+                # Inline controls and shared locks must never wait for a flood retry.
+                options["send_part"] = lambda _, send: send(lambda decision: True)
+            elif (turn := delivery.get()) is not None:
+                # Pre-commit notices can be interrupted even while the turn is between attempts.
+                def send_part(_, send):
+                    def wait(decision):
+                        turn.defer(time.monotonic() + decision.delay)
+                        return turn.wait()
 
-                return None if turn.wait() else send(wait)
+                    return None if turn.wait() else send(wait)
 
-            options["send_part"] = send_part
-        elif polling.get() and hasattr(self._client, "preview_call"):
-            # Unmigrated inline controls and feature ticks keep their single attempt.
-            # A caller that needs a result after cooldown must run off the poll thread.
-            if delay := self.groups.retry_after(int(chat)):
+                options["send_part"] = send_part
+            elif delay := self._client.retry_after(chat):
+                # A new worker notice during an existing cooldown should not tie up the worker.
                 return Delivery([], telegram_destination(chat), failed=True, retry_after=delay)
-
-            def hold(decision):
-                self.groups.defer(int(chat), decision.delay)
-                return True
-
-            options["send_part"] = lambda _, send: send(hold)
         ids = self._client.send(chat, text, errors=errors, sent=parts, **options)
         status = errors[-1] if errors else None
         failure = None
