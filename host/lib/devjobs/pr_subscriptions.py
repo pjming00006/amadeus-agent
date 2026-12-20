@@ -624,8 +624,12 @@ def branch_head(job):
 
 def capture_head(job):
     """Publish the job's last remote head in the same save as its terminal status."""
+    if not job.get("branch"):
+        return
     try:
-        if job.get("branch") and any(live(s) and s["repo"] == job["repo"] for s in snapshot().values()):
+        # A later Subscription needs the failed fix's head even when the last review is older.
+        failed_pr = job.get("status") == "failed" and job_pr(job)
+        if failed_pr or any(live(s) and s["repo"] == job["repo"] for s in snapshot().values()):
             job["finished_head"] = branch_head(job)
     except Exception as e:  # noqa: BLE001  (a subscription cannot prevent finishing the job)
         log(f"PR subscriptions: couldn't record the job head ({type(e).__name__})")

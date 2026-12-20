@@ -313,12 +313,22 @@ class SharedContextTest(Base):
         self.assertEqual(self.record(sid)["events"], [])
 
     def test_failed_fix_belongs_to_finished_head_and_does_not_repeat_previous_review(self):
-        failed_job(JOB, pr_number=7, status="failed", verdict="changes", round=1,
-                   review_commit=HEAD_B, finished_head=HEAD_A, review_history=[{"findings": ["private"]}])
-        self.active()
+        job = failed_job(JOB, pr_number=7, status="running", verdict="changes", round=1,
+                         review_commit=HEAD_A, review_history=[{"findings": ["private"]}])
+        self.gh.prs[7]["head"]["sha"] = HEAD_B
+        with mock.patch.object(dev_jobs, "git", return_value=HEAD_B):
+            job_queue.finish_job(job, "failed", "error")
+        self.assertEqual(dev_jobs.load_job(JOB)["finished_head"], HEAD_B)
+        sid = self.active()
         item, = board_store.Board().read()
         self.assertIn("PR #7 job failed", item["text"])
         self.assertNotIn("review round", item["text"])
+
+        subs.cancel(sid)
+        self.gh.prs[7]["head"]["sha"] = HEAD_C
+        self.active()
+        item, = board_store.Board().read()
+        self.assertIn("PR #7 waiting for review", item["text"])
 
     def test_newer_queued_ready_event_wins_over_an_older_review(self):
         failed_job(JOB, pr_number=7, status="done", verdict="approve", review_commit=HEAD_A,
