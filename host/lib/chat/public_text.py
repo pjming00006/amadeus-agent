@@ -70,6 +70,13 @@ FIELD = re.compile(r'\s*(:)\s*')
 NEXT_FIELD = re.compile(r'\s*,\s*')
 DECODER = json.JSONDecoder()
 
+# Only recognize typed declarations with schema keywords. A properties map
+# can also hold real credentials, even ones labelled with type "string".
+SCHEMA_TYPES = ("string", "number", "integer", "boolean", "object", "array", "null")
+SCHEMA_ANNOTATIONS = {"title": str, "description": str, "format": str, "pattern": str,
+                      "minLength": int, "maxLength": int, "nullable": bool, "readOnly": bool,
+                      "writeOnly": bool, "deprecated": bool}
+
 
 def incomplete_object(text):
     """Wait for the whole JSON object. A trailing field can identify a tool call."""
@@ -92,10 +99,18 @@ def private_block(text):
     return any(private(v) for v in candidates(text))
 
 
+def schema_definition(value):
+    if not isinstance(value, dict):
+        return False
+    types = value.get("type")
+    if not isinstance(types, list):
+        types = [types]
+    return (bool(types) and all(t in SCHEMA_TYPES for t in types)
+            and all(type(v) is SCHEMA_ANNOTATIONS.get(k) for k, v in value.items() if k != "type"))
+
+
 def schema_declarations(text):
-    """Offsets after the colons of object-valued JSON Schema properties.
-    Only the property name is a declaration. Keep checking its contents for credentials.
-    """
+    """Locate property separators in the original JSON, before Markdown unescaping."""
     for properties in PROPERTIES.finditer(text):
         pos = properties.end()
         try:
@@ -104,8 +119,8 @@ def schema_declarations(text):
                 if not (field := FIELD.match(text, end)):
                     break
                 definition, end = DECODER.raw_decode(text, field.end())
-                if isinstance(definition, dict):
-                    yield field.end(1)
+                if schema_definition(definition):
+                    yield field.start(1)
                 if not (comma := NEXT_FIELD.match(text, end)):
                     break
                 pos = comma.end()
@@ -115,15 +130,14 @@ def schema_declarations(text):
 
 def recoverable(text):
     """Check assignments only after assembling the entire answer. A schema can span events."""
-    if incomplete_object(text):
+    if incomplete_object(text) or private_block(text):
         return False
-    for value in candidates(text):
-        if private(value):
-            return False
-        assignments = {match.end() for match in ASSIGNMENT.finditer(value)}
-        if assignments and assignments.difference(schema_declarations(value)):
-            return False
-    return True
+    # Mask only the verified colons for the assignment check. Screen all values
+    # and other occurrences of the same key in every rendered spelling.
+    source = list(text)
+    for colon in schema_declarations(text):
+        source[colon] = " "
+    return not any(ASSIGNMENT.search(v) for v in candidates("".join(source)))
 
 
 def ready(text, *, partial=False):

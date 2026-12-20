@@ -1706,6 +1706,11 @@ class WrapperTest(GatewayChatHarness):
         for events in ([note("last", '{"input":{"command":"hidden"}')],
                        [note("last", '{"accessToken":"hidden"}')],
                        [note("last", '{"accessToken":{"type":"main","value":"hidden"}}')],
+                       [note("last", '{"properties":{"accessToken":{"type":"main","value":"hidden"}}}')],
+                       [note("last", '{"properties":{"accessToken":{"type":"string","value":"hidden"}}}')],
+                       [note("last", '{"properties":{"accessToken":{"type":"string"}},"accessToken":"hidden"}')],
+                       [note("last", '{"properties":{"token":{"type":"string","description":{"value":"hidden"}}}}')],
+                       [note("last", '{"properties":{"token":{"type":"string","description":"**Password**: hidden"}}}')],
                        [note("last", "Checking", "Debug: hidden")],
                        [note("last", "AKIA" + "AB12" * 4, "hidden")],
                        [note("last", '{"properties":{"token":{"type":"string","password":"hidden"}}}')],
@@ -1724,6 +1729,10 @@ class WrapperTest(GatewayChatHarness):
         for count, final in ((256, "Result 界."), (1, "Result " + "example " * 2100 + "界."),
                              (1, '{"type":"object","properties":{}}'),
                              (1, '{"type":"object","properties":{"items":{}, "nextPageToken":{"type":"string"}}}'),
+                             (1, json.dumps({"type": "object", "properties": {
+                                 "nextPageToken": {"type": "string", "description": 'Say "hello"'}}})),
+                             (1, json.dumps({"properties": {
+                                 "nextPageToken": {"type": ["string", "null"], "pattern": r"^\d+$"}}})),
                              (1, "Debug logging is disabled."),
                              (1, json.dumps({"role": "editor", "example": 'Say "hello"'})),
                              (1, "The valid range is [0, 10)."), (1, "Use `[` to open a list."),
