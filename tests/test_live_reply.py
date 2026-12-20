@@ -56,6 +56,8 @@ print(json.dumps({
 }.get(command, dict(session_id="session", text="**Done.**", texts=["Checking now.", "**Done.**"]))))
 """
 
+FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
+
 
 class Client(telegram_api.Telegram):
     def __init__(self):
@@ -188,6 +190,30 @@ class LiveTest(unittest.TestCase):
         preview.progress.assert_called_once_with("Visible note.")
         preview.answer_delta.assert_not_called()
 
+    def test_quoted_credentials_and_unfinished_values_stay_out_of_previews(self):
+        for key, value in ((b'{"password":', b'"example-value"}'),
+                           (b"{'access_token': ", b"'example-value'}"),
+                           (b'{"api_key": ', b'"example-value"}'),
+                           (b"**Secret access key** = ", b"example-value"),
+                           (b"aws_secret_access_key = ", b"A" * 40),
+                           (b"&quot;AWS_SECRET_ACCESS_KEY&quot;: ", b"B" * 40),
+                           (b"`aws_secret` ", b"C" * 40),
+                           (b"aws_secret<code>", b"D" * 40),
+                           (b"Bearer`", b"example-value`")):
+            with self.subTest(key=key):
+                preview = self.filtered([b"progress " + key + value])
+                preview.progress.assert_called_once_with("Visible note.")
+                preview = self.filtered([b"delta " + key + value[:-1], b"delta " + value[-1:]])
+                preview.answer_delta.assert_not_called()
+                preview = self.filtered([b"delta " + key[:3], b"delta " + key[3:] + value[:3],
+                                         b"delta " + value[3:]])
+                shown = "".join(c.args[0] for c in preview.answer_delta.call_args_list)
+                self.assertTrue(key[:3].decode().startswith(shown))
+        note = b'Checking the password reset flow. {"status":"pending"}'
+        preview = self.filtered([b"progress " + note, b"delta The token ", b"delta count is 42."])
+        preview.progress.assert_any_call(note.decode())
+        self.assertEqual([c.args[0] for c in preview.answer_delta.call_args_list], ["The token ", "count is 42."])
+
     def test_deltas_do_not_release_partial_tokens_or_contents_of_control_blocks(self):
         self.filtered([b"progress <system-reminder>", b"progress hidden"]).progress.assert_not_called()
         for first, second in ((b"ghp_abc", b"d" * 34), (b"xoxb-123-", b"456-abcdefgh"),
@@ -281,6 +307,19 @@ class LiveTest(unittest.TestCase):
             self.assertIsNone(group.replace({"chat_id": -100, "text": "Done."}))
         self.assertEqual([c.args[0] for c in call.call_args_list], ["editMessageText", "editMessageText", "deleteMessage"])
 
+    def test_flood_after_lost_edit_does_not_authorize_a_second_copy(self):
+        self.begin(-100)
+        self.progress()
+        with patch.object(self.client, "preview_call", side_effect=[None, FLOOD, None]) as request, \
+                patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.sleep.return_value = None
+            os.write(self.runs[-1][1], b"x")
+            self.wait(lambda: not self.bridge.running)
+        clock.sleep.assert_called_once()
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["editMessageText", "editMessageText", "deleteMessage"])
+        self.assertEqual([m for m, _, _ in self.client.calls], ["sendMessage"])
+        self.assertEqual(self.record.call_args.kwargs["reply_text"], "")
+
     def test_rate_limited_final_edit_waits_then_retries_same_message(self):
         self.begin(-100)
         self.progress()
@@ -302,17 +341,80 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(log[0], log[2])
         self.assertEqual(self.stats()[0]["flood_limits"], 1)
 
-    def test_long_flood_limit_stops_cleanup_plain_retry_and_remaining_parts(self):
+    def check_initial_flood(self, chat, method):
+        with patch.object(self.client, "preview_call", return_value=FLOOD) as request, \
+                patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic()
+            clock.sleep.return_value = None
+            self.begin(chat)
+            preview = self.bridge.running[str(chat)].preview
+            self.wait(lambda: not preview.worker.is_alive())
+            self.assertEqual(request.call_args.args[0], method)
+            self.assertFalse(self.client.calls)
+            self.complete()
+        clock.sleep.assert_called_once_with(90)
+        self.assertEqual([c[0] for c in self.client.calls], ["sendMessage"])
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.stats()[0]["flood_limits"], 1)
+        self.assertIn("Done.", self.record.call_args.kwargs["reply_text"])
+
+    def test_long_private_draft_cooldown_keeps_final(self):
+        self.check_initial_flood(42, "sendMessageDraft")
+
+    def test_long_group_send_cooldown_keeps_final(self):
+        self.check_initial_flood(-100, "sendMessage")
+
+    def test_repeated_long_edit_cooldown_falls_back_once_after_waiting(self):
         self.begin(-100)
         self.progress()
-        refusal = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
-        with patch.object(self.client, "preview_call", return_value=refusal) as edit, \
-                patch.object(tb, "answer_of", return_value=("A paragraph. " * 650, None)):
-            os.write(self.runs[-1][1], b"x")
+        log = []
+        original = self.client._request
+
+        def request(method, params, preview=False):
+            log.append((method, params.get("message_id")))
+            if method == "editMessageText" or (method == "deleteMessage" and log.count(("deleteMessage", 91)) == 1):
+                return FLOOD
+            return original(method, params, preview)
+
+        with patch.object(self.client, "_request", request), patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic()
+            clock.sleep.side_effect = log.append
+            self.complete()
+        self.assertEqual(log, [("editMessageText", 91), 90, ("editMessageText", 91), 90,
+                               ("deleteMessage", 91), 90, ("deleteMessage", 91), ("sendMessage", None)])
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.stats()[0]["flood_limits"], 3)
+        self.assertIn("Done.", self.record.call_args.kwargs["reply_text"])
+
+    def test_flooded_group_update_cleans_only_stopped_message_after_cooldown(self):
+        _, gate = self.begin(-100)
+        old = self.progress()
+        preview = self.bridge.running["-100"].preview
+        with patch.object(self.client, "preview_call", return_value=FLOOD) as request, \
+                patch.object(telegram_preview, "threading", wraps=threading) as threads, \
+                patch.object(telegram_preview, "time", wraps=time) as clock:
+            threads.Timer = Mock()
+            preview.target.interval = 0
+            clock.monotonic.return_value = time.monotonic()
+            os.write(gate, b"p")
+            self.wait(lambda: not preview.worker.is_alive())
+            self.assertEqual(request.call_args.args[0], "editMessageText")
+            self.stop(-100, old)
             self.wait(lambda: not self.bridge.running)
-        self.assertEqual(edit.call_count, 1)
-        self.assertEqual([c[0] for c in self.client.calls], ["sendMessage"])
-        self.assertEqual(self.record.call_args.kwargs["reply_text"], "")
+            self.assertEqual(request.call_count, 1)
+            threads.Timer.return_value.start.assert_called_once()
+            delay, callback, args = threads.Timer.call_args.args
+            self.assertEqual(delay, 90)
+        self.note = "Another check."
+        self.begin(-100)
+        self.wait(lambda: self.client.calls[-1][1].get("text") == self.note)
+        with patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.monotonic.return_value = preview.target.cooldown
+            callback(*args)
+        self.assertEqual(self.client.calls[-1], ("deleteMessage", {"chat_id": -100, "message_id": 91}, True))
+        cleanup, = [e for e in self.events if e.get("action") == "bridge.preview_cleanup"]
+        self.assertEqual((cleanup["trace_id"], cleanup["outcome"]), (preview.trace_id, "ok"))
+        self.assertEqual(self.complete()["message_id"], 92)
 
     def test_long_group_answer_reuses_first_part_and_keeps_last_buttons(self):
         self.begin(-100)

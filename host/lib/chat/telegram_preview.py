@@ -6,7 +6,6 @@ import time
 
 from chat import telegram_api
 from chat.notice_format import BUTTON
-from chat.turn_channel import Answer
 from ra_common.text import clip_units
 from tracing import tracing
 
@@ -14,7 +13,6 @@ from tracing import tracing
 class Target:
     """A preview refusal must not trigger more requests during a flood-control interval."""
     cooldown = 0
-    wait_budget = 10
     floods = 0
 
     def request(self, method, **params):
@@ -30,15 +28,12 @@ class Target:
         except Exception:  # noqa: BLE001 (the final send must not depend on the preview transport)
             return {}
 
-    def ready(self):
+    def wait_for_delivery(self):
+        """Only the committed reply waits here, outside the bridge lock and preview worker."""
         wait = self.cooldown - time.monotonic()
-        if wait > self.wait_budget:
-            return False
         if wait > 0:
             time.sleep(wait)
-            self.wait_budget -= wait
         self.cooldown = 0
-        return True
 
 
 class Private(Target):
@@ -99,10 +94,12 @@ class Group(Target):
             return bool(self.message)
 
     def clear(self):
+        """None means a prior flood limit prevented even attempting cleanup."""
         if not self.message:
             return True
         if self.cooldown > time.monotonic():
-            return False
+            return None
+        self.cooldown = 0
         params = dict(chat_id=self.chat, message_id=self.message)
         if self.request("deleteMessage", **params).get("ok"):
             return True
@@ -120,13 +117,17 @@ class Group(Target):
             if result.get("ok") or (result.get("error_code") == 400
                                     and "message is not modified" in str(result.get("description")).lower()):
                 return {"ok": True, "result": {"message_id": self.message}}
-            if result.get("error_code") == 429:
-                if attempt or not self.ready():
-                    return result
-                continue
-            if not ambiguous and result.get("error_code") in (400, 403):
-                self.clear()
-                return NotImplemented if self.ready() else {"error_code": 429}
+            code = result.get("error_code")
+            if code == 429:
+                self.wait_for_delivery()
+                if not attempt:
+                    continue
+            if not ambiguous and code in (400, 403, 429):
+                if not self.clear() and self.cooldown:
+                    self.wait_for_delivery()
+                    self.clear()
+                self.wait_for_delivery()
+                return NotImplemented
             ambiguous = True
         # Lost responses: only a confirmed deletion makes another persistent send safe.
         deletion = self.request("deleteMessage", chat_id=self.chat, message_id=self.message)
@@ -135,6 +136,13 @@ class Group(Target):
         if deletion.get("ok"):
             return NotImplemented
         return None
+
+
+def delayed_cleanup(target, trace_id):
+    """One retry for this retired attempt only. Never look up the chat's current preview."""
+    cleared = target.clear()
+    tracing.write_action("bridge", "bridge.preview_cleanup", "ok" if cleared else "error",
+                         None if cleared else "cleanup_failed", trace_id, flood_limits=target.floods)
 
 
 class Preview:
@@ -218,8 +226,20 @@ class Preview:
             self.stats["failures"] += 1
         finally:
             self.worker_cleaned = self.cancelled
-            if self.worker_cleaned and not self.target.clear():
-                self.stats["failures"] += 1
+            if self.worker_cleaned:
+                self.cleanup()
+
+    def cleanup(self):
+        cleared = self.target.clear()
+        if cleared:
+            return
+        if cleared is False:
+            self.stats["failures"] += 1
+        if self.target.cooldown:
+            delay = max(0, self.target.cooldown - time.monotonic())
+            retry = threading.Timer(delay, delayed_cleanup, (self.target, self.trace_id))
+            retry.daemon = True
+            retry.start()
 
     def cancel(self):
         """Called under the bridge lock. Never wait for a network operation here."""
@@ -242,8 +262,7 @@ class Preview:
             self.cancel()
             self.stats["failures"] += 1
         elif self.cancelled and not self.worker_cleaned:
-            if not self.target.clear():
-                self.stats["failures"] += 1
+            self.cleanup()
         self.finished = True
 
     def record(self, reason=None):
@@ -263,8 +282,7 @@ class Preview:
             return result
 
         try:
-            if not self.target.ready():
-                return Answer()
+            self.target.wait_for_delivery()
             if self.cancelled or not self.target.message:
                 return None
             return self.send_answer(destination, text, edit_first=edit, **options)

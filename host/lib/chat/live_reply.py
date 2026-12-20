@@ -1,6 +1,7 @@
 """An optional, lossy side channel for one interactive provider attempt. stdout remains authoritative."""
 
 from contextlib import contextmanager
+import html
 import re
 import socket
 import threading
@@ -18,8 +19,15 @@ PRIVATE = re.compile(
     r"NO_UPDATE|\[(?:Now|Chat|Context):"
     r"|(?:^|\n)\s*(?:\[?debug\b|traceback|API Error|system prompt|developer message|tool (?:input|output))"
     r"|^\s*[\[{][\s\S]*[\x22'](?:role|type)[\x22']\s*:"
-    r"|(?:api[_ -]?key|password|secret|token|authorization)\s*[:=]|\bBearer\s+|\bsk-[\w-]{10,}"
+    r"|\bBearer\b(?=\s|<|\x60|\*)|\bsk-[\w-]{10,}"
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", re.I)
+
+# Reject the assignment before the value arrives. The transcript scrubber can
+# also recognize an AWS secret with just whitespace between the name and value.
+ASSIGNMENT = re.compile(
+    r"\baws_secret(?:_access_key)?\b"
+    r"|(?:(?:api|access|private)[_ -]?key|password|passwd|secret(?:[_ -]?(?:access[_ -]?)?key)?|token|authorization)"
+    r"""\\?["']?\s*[:=]""", re.I)
 
 # Hold unfinished token shapes until they can be classified. Never release a suffix
 # after dropping a delta (it could be the body of a reasoning block or a key).
@@ -29,8 +37,11 @@ PENDING = re.compile(
 
 
 def unsafe(text):
-    return (PRIVATE.search(text) or chat_reply.usage_limit(text)
-            or transcript_scrub.scrub_counted(text)[1])
+    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(text), flags=re.I)
+    for candidate in (text, plain) if plain != text else (text,):
+        if ASSIGNMENT.search(candidate) or PRIVATE.search(candidate):
+            return True
+    return chat_reply.usage_limit(text) or transcript_scrub.scrub_counted(text)[1]
 
 
 def discard(turn):
