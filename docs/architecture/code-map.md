@@ -526,6 +526,8 @@ laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdl
 .github/workflows/validate.yml  make validate-code (no Terraform) on main pushes outside the documentation filters and
                             on manual runs; terraform.yml: make validate-terraform on main pushes that change Terraform
                             or its tooling, and on manual runs
+.github/workflows/release.yml  GitHub Release from an annotated vX.Y or vX.Y.Z tag (title + notes from the tag
+                            message), public mirror only; manual run backfills an existing tag (export/README.md "Release")
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them);
                             fakechat.py: a made-up chat platform (Lambda adapters + host turn channel), the reference for

@@ -100,6 +100,9 @@ class DependabotConfigTest(unittest.TestCase):
                 self.assertNotIn("secrets.", text)
                 self.assertNotIn("id-token", text)
                 perms = yaml.safe_load(text)["permissions"]
+                if wf.name == "release.yml":  # creates the Release page; tests/test_release_workflow.py
+                    self.assertEqual(perms, {"contents": "write"})
+                    continue
                 self.assertEqual(perms.get("contents"), "read")
                 self.assertTrue(set(perms.values()) <= {"read", "write"})
                 self.assertTrue({k for k, v in perms.items() if v == "write"} <= {"issues"})
