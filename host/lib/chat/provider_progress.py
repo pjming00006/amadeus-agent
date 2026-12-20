@@ -22,8 +22,9 @@ def relay(path):
             continue
         try:
             for text in extract(json.loads(line)):
-                if isinstance(text, str) and text.strip():
-                    os.write(fd, b"progress " + text[:4096].encode())
+                # Never cut a credential or control sequence before the receiver screens it.
+                if isinstance(text, str) and len(text) <= 4096 and text.strip():
+                    os.write(fd, b"progress " + text.encode())
         except Exception:  # noqa: BLE001 (including malformed events and nonblocking writes)
             continue
 

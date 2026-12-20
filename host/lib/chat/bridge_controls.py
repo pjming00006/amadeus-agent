@@ -454,7 +454,7 @@ class Controls:
         def update_queue():
             nonlocal stopped
             cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
-            if cur and cur.kind == "chat" and not cur.committed:
+            if cur and cur.kind == "chat" and not cur.committed and not cur.aborted:
                 cur.abort()
                 if cur.sent <= sent:
                     stopped = True

@@ -98,6 +98,8 @@ class Turn:
 
     def abort(self, reason="new"):
         with self._plock:
+            if self.aborted:
+                return
             self.aborted, self.abort_reason = True, reason
             proc = self.proc
         if proc is not None:

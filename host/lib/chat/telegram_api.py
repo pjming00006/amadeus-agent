@@ -139,8 +139,12 @@ class Telegram:
                      for p in telegram_format.split_messages(text, TG_LIMIT)]
         ids = []
         first_sent = len(sent) if sent is not None else 0
+        replacing = edit_first is not None
 
         class Gone(Exception):
+            pass
+
+        class FloodLimit(Exception):
             pass
 
         def call(params, **extra):
@@ -161,6 +165,8 @@ class Telegram:
                     sent.append({"id": mid, "text": params.get("text"), "html": extra.get("parse_mode") == "HTML"})
             elif errors is not None:
                 errors.append(answer)
+            if replacing and answer and answer.get("error_code") == 429:
+                raise FloodLimit  # Neither plain formatting nor the next part can bypass the cooldown.
             if chat_gone(answer):
                 raise Gone(answer)
             return answer
@@ -171,6 +177,8 @@ class Telegram:
         except Gone as e:
             complete = False
             log(f"telegram: chat {chat_id} can't be used ({chat_gone(e.args[0])[0]}); rest not sent")
+        except FloodLimit:
+            complete = False
         if sent is not None and ids:
             if not complete:
                 sent[first_sent]["transcript_text"] = None

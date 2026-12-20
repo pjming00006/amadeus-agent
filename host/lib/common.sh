@@ -81,7 +81,12 @@ provider_live() {
   relay="$(dirname "${BASH_SOURCE[0]}")/chat/provider_progress.py"
   adapter="$(dirname "${BASH_SOURCE[1]}")/progress.py"
   (exec {RA_PROGRESS_FD}>&-; unset RA_PROGRESS_FD; "$@") |
-    { python3 -I "$relay" "$adapter" 2>/dev/null || cat; }
+    { python3 -I "$relay" "$adapter" 2>/dev/null || {
+      # A failed reader may have consumed tool events. Both parsers treat a null
+      # event as proof the stream is incomplete, even before a quota rejection.
+      printf '\nnull\n'
+      cat
+    }; }
   return "${PIPESTATUS[0]}"
 }
 

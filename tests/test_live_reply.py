@@ -8,12 +8,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
 import support
 import test_wake_bot_telegram_replay as webhook
+from test_chat_fallback import provider_call
 from test_telegram_bridge import FakeSQS
 from test_local_provider import GatewayChatHarness
 from chat import chat_bridge, chat_turn, live_reply, owner_notice, telegram_api, telegram_preview, turn_core as tb
@@ -31,14 +34,26 @@ sys.stdin.read()
 write = os.environ.get("RA_PROGRESS_FD")
 if write:
     for event in ["unknown hidden", "progress NO_UPDATE", "progress debug: hidden", "progress token=hidden",
-                  "progress Checking now."]:
+                  "progress " + sys.argv[2]]:
         os.write(int(write), event.encode())
 control = int(sys.argv[1])
-if os.read(control, 1) == b"d":
+command = os.read(control, 1)
+if command == b"p":
+    os.write(int(write), b"progress Outdated.")
+    command = os.read(control, 1)
+if command == b"a":
+    os.write(int(write), b"progress **Done.**")
+    command = os.read(control, 1)
+if command == b"d":
     for event in ("delta First ", "delta answer"):
         os.write(int(write), event.encode())
     os.read(control, 1)
-print(json.dumps(dict(session_id="session", text="**Done.**", texts=["Checking now.", "**Done.**"])))
+print(json.dumps({
+    b"q": dict(error="Quota exceeded.", safe_retry="quota", limited=True),
+    b"e": dict(error="Provider failure"),
+    b"f": dict(session_id="session", text="Done.", texts=["Done."]),
+    b"s": dict(session_id="session", text="NO_UPDATE")
+}.get(command, dict(session_id="session", text="**Done.**", texts=["Checking now.", "**Done.**"]))))
 """
 
 
@@ -63,6 +78,8 @@ class LiveTest(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.client = Client()
         self.events, self.runs, self.sessions = [], [], []
+        self.launches = []
+        self.note = "Checking now."
         self.settings = {}
         self.store = Store(None, None, {"timezone": "UTC"})
         self.store.read = lambda: ({"values": self.settings.copy()}, None)
@@ -93,9 +110,10 @@ class LiveTest(unittest.TestCase):
 
     def start(self, agent, account, session, extra, root, *, pass_fds=(), **kwargs):
         self.sessions.append(session)
+        self.launches.append((agent, extra.get("RA_PROGRESS_FD"), pass_fds))
         reader, writer = os.pipe()
         with os.fdopen(reader, "rb"):
-            proc = subprocess.Popen([sys.executable, "-c", FAKE, str(reader)], text=True,
+            proc = subprocess.Popen([sys.executable, "-c", FAKE, str(reader), self.note], text=True,
                                     pass_fds=(*pass_fds, reader), start_new_session=True,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     env={k: v for k, v in extra.items() if v is not None})
@@ -108,9 +126,9 @@ class LiveTest(unittest.TestCase):
             self.assertLess(time.monotonic(), end, (len(self.runs), self.client.calls))
             time.sleep(0.01)
 
-    def begin(self, chat):
+    def begin(self, chat, sent=None):
         n = len(self.runs)
-        self.queue.send("Please check.", chat_id=chat)
+        self.queue.send("Please check.", chat_id=chat, sent=sent)
         self.bridge.poll(wait=0)
         self.wait(lambda: len(self.runs) > n)
         return self.runs[-1]
@@ -147,17 +165,12 @@ class LiveTest(unittest.TestCase):
         self.assertLessEqual(stats["first_progress_ms"], stats["first_answer_ms"])
         self.assertGreaterEqual(stats["updates"], 2)
 
-    def test_filter_never_offers_control_frames_to_the_adapter(self):
-        from unittest.mock import Mock
-        import threading
-
+    def filtered(self, frames):
         done, preview = threading.Event(), Mock()
-        preview.progress.side_effect = lambda _: done.set()
+        preview.progress.side_effect = lambda text: done.set() if text == "Visible note." else None
         reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
         with writer:
-            for frame in (b"reasoning hidden", b"progress NO_UPDATE", b"progress [Now: hidden]",
-                          b"progress [DEBUG] hidden", b"progress <system-reminder>hidden",
-                          b"progress token=hidden", b"progress Visible note."):
+            for frame in [*frames, b"progress Visible note."]:
                 writer.send(frame)
             timer = threading.Timer(1, done.set)
             timer.start()
@@ -165,8 +178,62 @@ class LiveTest(unittest.TestCase):
                 live_reply.receive(reader, done, preview)
             finally:
                 timer.cancel()
+        return preview
+
+    def test_filter_never_offers_control_frames_to_the_adapter(self):
+        preview = self.filtered([b"reasoning hidden", b"progress NO_UPDATE", b"progress [Now: hidden]",
+                                 b"progress [DEBUG] hidden", b"progress token=hidden",
+                                 b"progress ghp_" + b"a" * 36, b"progress xoxb-123-456-abcdefgh",
+                                 b"progress 123456789:" + b"A" * 35])
         preview.progress.assert_called_once_with("Visible note.")
         preview.answer_delta.assert_not_called()
+
+    def test_deltas_do_not_release_partial_tokens_or_contents_of_control_blocks(self):
+        self.filtered([b"progress <system-reminder>", b"progress hidden"]).progress.assert_not_called()
+        for first, second in ((b"ghp_abc", b"d" * 34), (b"xoxb-123-", b"456-abcdefgh"),
+                              (b"123456789:abc", b"A" * 32), (b"<thi", b"nk>"), (b"<analysis>", b"hidden"),
+                              (b"<tool_", b"result>"), (b"sk-abc", b"a" * 20), (b"NO_UP", b"DATE"),
+                              (b"[DE", b"BUG] hidden")):
+            with self.subTest(first=first):
+                preview = self.filtered([b"delta " + first, b"delta " + second, b"delta hidden"])
+                preview.answer_delta.assert_not_called()
+        preview = self.filtered([b"delta The tests ", b"delta passed."])
+        self.assertEqual([c.args[0] for c in preview.answer_delta.call_args_list], ["The tests ", "passed."])
+
+    def stats(self):
+        return [e["meta"] for e in self.events if e.get("action") == "bridge.preview"]
+
+    def test_final_only_is_answer_latency_and_not_progress(self):
+        self.note = "Done."
+        _, gate = self.begin(42)
+        self.wait(lambda: any(p.get("text") == "Done." for _, p, _ in self.client.calls))
+        os.write(gate, b"f")
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertNotIn("first_progress_ms", stats)
+        self.assertIn("first_answer_ms", stats)
+
+    def test_failure_notice_is_not_an_answer(self):
+        _, gate = self.begin(42)
+        self.progress()
+        os.write(gate, b"e")
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertIn("first_progress_ms", stats)
+        self.assertNotIn("first_answer_ms", stats)
+        self.assertFalse(stats["cancelled"])
+
+    def test_progress_then_completed_final_uses_observed_answer_time(self):
+        _, gate = self.begin(42)
+        self.progress()
+        os.write(gate, b"a")
+        self.wait(lambda: self.client.calls[-1][1].get("text") == "**Done.**")
+        observed = self.bridge.running["42"].preview.last[1]
+        os.write(gate, b"x")
+        self.wait(lambda: not self.bridge.running)
+        stats, = self.stats()
+        self.assertLess(stats["first_progress_ms"], observed)
+        self.assertEqual(stats["first_answer_ms"], observed)
 
     def test_group_edits_in_place(self):
         self.begin(-100)
@@ -175,6 +242,8 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(final["message_id"], 91)
         self.assertEqual([m for m, _, _ in self.client.calls].count("sendMessage"), 1)
         self.assertNotIn("chat:stop:", str(final))
+        stats, = self.stats()
+        self.assertLessEqual(stats["first_progress_ms"], stats["first_answer_ms"])
 
     def test_preview_failure_never_relaunches(self):
         self.client.fail = True
@@ -208,9 +277,42 @@ class LiveTest(unittest.TestCase):
     def test_refusal_after_ambiguous_edit_does_not_resend(self):
         group = telegram_preview.Group(self.client, -100, 7)
         group.message = 91
-        with patch.object(self.client, "preview_call", side_effect=[None, {"error_code": 429}, None]) as call:
+        with patch.object(self.client, "preview_call", side_effect=[None, {"error_code": 400}, None]) as call:
             self.assertIsNone(group.replace({"chat_id": -100, "text": "Done."}))
         self.assertEqual([c.args[0] for c in call.call_args_list], ["editMessageText", "editMessageText", "deleteMessage"])
+
+    def test_rate_limited_final_edit_waits_then_retries_same_message(self):
+        self.begin(-100)
+        self.progress()
+        log = []
+        original = self.client.preview_call
+
+        def edit(method, **params):
+            log.append((method, params))
+            if len(log) == 1:
+                return {"ok": False, "error_code": 429, "parameters": {"retry_after": 3}}
+            return original(method, **params)
+
+        with patch.object(self.client, "preview_call", edit), patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.sleep.side_effect = lambda delay: log.append(delay)
+            final = self.complete()
+        self.assertEqual(final["message_id"], 91)
+        self.assertEqual(len(log), 3)
+        self.assertAlmostEqual(log[1], 3, delta=0.1)
+        self.assertEqual(log[0], log[2])
+        self.assertEqual(self.stats()[0]["flood_limits"], 1)
+
+    def test_long_flood_limit_stops_cleanup_plain_retry_and_remaining_parts(self):
+        self.begin(-100)
+        self.progress()
+        refusal = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
+        with patch.object(self.client, "preview_call", return_value=refusal) as edit, \
+                patch.object(tb, "answer_of", return_value=("A paragraph. " * 650, None)):
+            os.write(self.runs[-1][1], b"x")
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(edit.call_count, 1)
+        self.assertEqual([c[0] for c in self.client.calls], ["sendMessage"])
+        self.assertEqual(self.record.call_args.kwargs["reply_text"], "")
 
     def test_long_group_answer_reuses_first_part_and_keeps_last_buttons(self):
         self.begin(-100)
@@ -230,35 +332,123 @@ class LiveTest(unittest.TestCase):
 
     def test_no_preview_for_background_turns_or_cards(self):
         channel = self.bridge.notices
-        with patch.object(channel, "preview", side_effect=AssertionError) as preview:
-            for name, module, action in (("task", tb, "run_task"), ("mail", tb.mail_turns, "run"),
-                                         ("jobfail", tb.job_failures, "run"),
-                                         (tb.chat_decisions.KIND, tb.chat_decisions, "run"),
-                                         (tb.pr_sub_turns.KIND, tb.pr_sub_turns, "run")):
-                with patch.object(module, action) as dispatch:
-                    tb.handle(channel, {"42"}, {}, {"chat_id": 42, "user_id": "42", name: {"kind": "followup"}})
-                    dispatch.assert_called_once()
+        chat = dict(tb.new_chat(), session="saved", conv_id="c1")
+        state = {"42": chat}
+        tb.chat_reactions.add_line(chat, "c1", "event", "Decision recorded.")
+        self.enterContext(patch.object(tb.job_routes, "load", return_value={"rules": {}}))
+        self.enterContext(patch.object(tb.mail_turns, "route", return_value=(42, None)))
+        self.enterContext(patch.multiple(tb.job_failures, load=lambda _: {"id": "job1"},
+                                         why_not=lambda *_: None, prompt=lambda *a, **kw: "Investigate."))
+        self.enterContext(patch.object(tb.job_failures.dev_chat, "get", return_value=None))
+        sub = tb.pr_sub_turns
+        kept = {"origin": {"chat_id": "42", "conv_id": "c1"}}
+        event = {"kind": "closed", "trace_id": "t_1234567890abcdef"}
+        self.enterContext(patch.object(tb.turn_record, "verify_sub", return_value=(kept, None, False)))
+        self.enterContext(patch.multiple(sub, take_event=lambda *_: ({"id": "sub1"}, event),
+                                         current_pr=lambda *_: (kept, {"number": 1}, None),
+                                         prompt=lambda *_: ("Check the PR.", {})))
+        self.enterContext(patch.object(sub.core, "note"))
+        self.enterContext(patch.object(tb.job_failures, "origin_identity", return_value=("fake", "main")))
+        mail = {"id": "m1", "forwards": [{"id": "1", "kind": "direct", "received": "", "path": "mail", "note": ""}]}
+        cases = [{"task": {"id": "t1", "kind": kind}} for kind in ("task", "followup", "checkin")]
+        cases += [{"mail": mail}, {"jobfail": {"job": "job1"}}, {tb.chat_decisions.KIND: {"conv_id": "c1"}},
+                  {sub.KIND: {"sub": "sub1", "event": "event1"}}]
+        with patch.object(channel, "preview", wraps=channel.preview) as preview, ThreadPoolExecutor(1) as pool:
+            for i, case in enumerate(cases):
+                msg = dict(case, chat_id=42, user_id="42", text="Check.")
+                future = pool.submit(tb.handle, channel, {"42"}, state, msg)
+                self.wait(lambda: len(self.runs) > i or future.done())
+                if future.done():
+                    self.fail(f"no provider for {case}: {future.result()}")
+                proc, gate = self.runs[i]
+                try:
+                    self.assertIsNone(proc.poll())
+                    self.assertEqual(self.launches[i][1:], (None, ()))
+                    preview.assert_not_called()
+                finally:
+                    os.write(gate, b"s")
+                future.result(5)
+            self.assertFalse(self.client.calls)
             channel.send_text(owner_notice.Origin(42), "Approval", buttons=[("Apply", "card:apply")])
             preview.assert_not_called()
         self.assertIn("card:apply", str(self.client.calls))
 
-    def test_attempt_replacement_discards_pending_updates_and_takes_one_snapshot(self):
+    def enable_fallback(self):
+        self.enterContext(patch.multiple(tb, default_agent=lambda: "claude", chat_agents=lambda: ["claude", "codex"]))
+        self.enterContext(patch.object(tb.host_config, "chat_fallback", return_value=["codex"]))
+        self.enterContext(patch.object(tb.chat_handoff, "carry", return_value=("", False)))
+
+    def test_safe_fallback_discards_updates_and_takes_one_snapshot(self):
+        self.enable_fallback()
         self.enterContext(patch.object(telegram_preview.Private, "interval", 30))
-        channel = self.bridge.notices
-        turn = chat_turn.Turn("42", body={"chat_id": 42})
-        with tb.host_config.turn_settings(), live_reply.interactive(turn, channel, turn.body):
-            with live_reply.launch(turn, {}, "t_12345678"):
-                old = turn.preview
-                old.progress("First attempt.")
-                self.wait(lambda: self.client.calls)
-                old.progress("Outdated.")
-            self.settings["telegram_streaming"] = "off"
-            with live_reply.launch(turn, {}, "t_12345678"):
-                self.assertFalse(turn.preview.matches(old.target.token, None))
-                old.progress("Outdated.")
-                turn.preview.progress("Second attempt.")
-                self.wait(lambda: len(self.client.calls) > 1)
-        self.assertEqual([p["text"] for _, p, _ in self.client.calls], ["First attempt.", "Second attempt."])
+        _, gate = self.begin(42)
+        old = self.progress()
+        attempt = self.bridge.running["42"].preview
+        os.write(gate, b"p")
+        self.wait(lambda: attempt.text == "Outdated.")
+        self.settings["telegram_streaming"] = "off"
+        self.note = "Second attempt."
+        os.write(gate, b"q")
+        self.wait(lambda: any(p.get("text") == self.note for _, p, _ in self.client.calls))
+        self.assertEqual([a for a, _, _ in self.launches], ["claude", "codex"])
+        self.stop(42, old)
+        self.assertIsNone(self.runs[-1][0].poll())
+        self.complete()
+        self.assertNotIn("Outdated.", str(self.client.calls))
+        self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
+        first, second = self.stats()
+        self.assertTrue(first["superseded"])
+        self.assertFalse(first["cancelled"])
+        self.assertNotIn("first_answer_ms", first)
+        self.assertIn("first_answer_ms", second)
+
+    def test_relay_losing_a_tool_event_blocks_automatic_replay(self):
+        self.enable_fallback()
+        tool = {"type": "item.completed", "item": {"id": "item_1", "type": "command_execution"}}
+        failure = {"type": "turn.failed", "error": {"message": "Quota exceeded. Check your plan and billing details."}}
+        script = """
+        exec 9>/dev/null
+        python3() {
+          if [[ $2 == */provider_progress.py ]]; then read -r _; return 1; fi
+          command python3 "$@"
+        }
+        run_cli() { provider_live cat; }
+        run_cli | codex_parse '' 1 ''
+        """
+        valid = provider_call("codex", "codex_parse '' 1 ''", json.dumps(failure) + "\n", {"RA_ORDERED_ROUTE": "1"})
+        self.assertEqual(valid["safe_retry"], "quota")
+        parsed = provider_call("codex", script, json.dumps(tool) + "\n" + json.dumps(failure) + "\n",
+                               {"RA_ORDERED_ROUTE": "1", "RA_PROGRESS_FD": "9"})
+        self.assertNotIn("safe_retry", parsed)
+        self.assertEqual(parsed["error"], valid["error"])
+        with patch(__name__ + ".FAKE", f"import sys; sys.stdin.read(); print({json.dumps(parsed)!r})"):
+            self.begin(42)
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(len(self.runs), 1)
+
+    def test_delayed_new_cannot_replay_a_stopped_turn(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def cleanup(_):
+            entered.set()
+            release.wait(5)
+
+        with patch.object(tb.turn_record, "kill_strays", cleanup):
+            self.begin(42, sent=1000)
+            turn = self.bridge.running["42"]
+            self.stop(42, self.progress())
+            try:
+                self.assertTrue(entered.wait(2))
+                self.queue.send("/new", chat_id=42, sent=900)
+                self.bridge.poll(wait=0)
+                self.wait(lambda: self.bridge.state.get("42", {}).get("new_at") == 900)
+                with self.bridge.cond:
+                    self.assertEqual(turn.abort_reason, "owner_stop")
+                    self.assertFalse(self.bridge.pending)
+            finally:
+                release.set()
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(len(self.runs), 1)
 
     def test_new_stops_and_drops_pending_updates(self):
         proc, _ = self.begin(-100)
@@ -276,7 +466,7 @@ class LiveTest(unittest.TestCase):
         self.complete()
         self.assertEqual([m for m, _, _ in self.client.calls], ["sendMessage"])
 
-    def stop(self, chat, params, actor=42):
+    def stop(self, chat, params, actor=42, queue_error=False):
         if chat > 0:
             event = {"stopped_message_generation": {"chat": {"id": actor, "type": "private", "first_name": "Test"},
                                                     "draft_id": params["draft_id"]}}
@@ -287,14 +477,23 @@ class LiveTest(unittest.TestCase):
                                         "message": {"chat": {"id": chat, "type": "supergroup"}, "message_id": 91,
                                                     "date": 1765513800, "text": params["text"],
                                                     "reply_markup": params["reply_markup"]}}}
-        log = webhook.run({"update_id": 777, **event})["log"]
+        log = webhook.run({"update_id": 777, **event}, queue_error=queue_error)["log"]
         self.assertNotIn("Checking now.", str(log))
         records = [e[1] for e in log if e[0] == "activity" and e[1]["action"] == "stop_reply"]
         queued = [e[2] for e in log if e[0] == "sqs" and json.loads(e[2]).get("command")]
-        if actor != 42:
-            self.assertEqual(records[0]["outcome"], "refused")
+        before = len(self.events)
+        state = {"traced": {}}
+        for _ in range(2):  # overlapping reads of the activity log
+            tb.chat_decisions.traced_taps(state, records)
+        if actor != 42 or queue_error:
+            self.assertEqual(records[0]["outcome"], "failed" if queue_error else "refused")
             self.assertFalse(queued)
+            trace, = self.events[before:]
+            self.assertEqual((trace["action"], trace["trace_id"]), ("bridge.stop_reply", records[0]["details"]["trace_id"]))
+            self.assertEqual((trace["outcome"], trace["reason"]),
+                             ("error", "queue_failed") if queue_error else ("refused", "not_allowed"))
             return
+        self.assertFalse(self.events[before:])
         self.assertEqual(records[0]["outcome"], "started")
         self.assertEqual(len(queued), 1)
         mid = self.queue.send("")
@@ -307,11 +506,16 @@ class LiveTest(unittest.TestCase):
         proc, _ = self.begin(chat)
         params = self.progress()
         self.stop(chat, params, actor=43)
+        self.stop(chat, params, queue_error=True)
         self.assertIsNone(proc.poll())
         self.stop(chat, params)
         self.wait(lambda: not self.bridge.running)
         self.assertLess(proc.returncode, 0)
         self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+        stopped, = self.stats()
+        self.assertTrue(stopped["cancelled"])
+        self.assertFalse(stopped["superseded"])
+        self.assertNotIn("first_answer_ms", stopped)
         self.assertFalse(any("Done." in str(p) for _, p, _ in self.client.calls))
         if chat < 0:
             self.assertIn("deleteMessage", [m for m, _, _ in self.client.calls])
@@ -324,8 +528,42 @@ class LiveTest(unittest.TestCase):
         self.complete()
         self.assertEqual(len(self.runs), 2)
         self.assertEqual([e["outcome"] for e in self.events if e.get("action") == "bridge.stop_reply"],
-                         ["ok", "refused", "refused"])
-        self.assertTrue(any(e.get("meta", {}).get("cancelled") for e in self.events))
+                         ["refused", "error", "ok", "refused", "refused"])
+
+    def check_unconfirmed_group(self, delayed):
+        release = threading.Event()
+        original = self.client.preview_call
+
+        def deliver(method, **params):
+            result = original(method, **params)
+            if method == "sendMessage":
+                if not delayed:
+                    return None
+                release.wait(5)
+            return result
+
+        with patch.object(self.client, "preview_call", deliver):
+            proc, _ = self.begin(-100)
+            params = self.progress()
+            preview = self.bridge.running["-100"].preview
+            if not delayed:
+                self.wait(lambda: not preview.worker.is_alive())
+            try:
+                self.assertIsNone(preview.target.message)
+                self.stop(-100, params)
+                self.assertEqual(preview.target.message, 91)
+                self.wait(lambda: proc.poll() is not None)
+            finally:
+                release.set()
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual([c[0] for c in self.client.calls], ["sendMessage", "deleteMessage"])
+        self.assertEqual(self.client.calls[-1][1]["message_id"], 91)
+
+    def test_group_stop_before_send_ack(self):
+        self.check_unconfirmed_group(True)
+
+    def test_group_stop_after_lost_send_ack(self):
+        self.check_unconfirmed_group(False)
 
     def test_stop_keeps_the_previous_session_and_another_busy_chat(self):
         self.begin(42)

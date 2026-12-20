@@ -587,6 +587,24 @@ class PushTest(Base):
         return activity_event.make("peer", "process", outcome, "a1b2c3d4e5f6", "owner", "",
                                    {"tap": True}, at(self.now - ago))
 
+    def test_overlapping_polls_trace_each_lambda_only_stop_once(self):
+        def stop(n, outcome, reason):
+            return activity_event.make("chat", "stop_reply", outcome, None, "owner", "",
+                                       {"trace_id": f"t_{n:016x}", "reason": reason}, at(self.now - 20))
+
+        events = [stop(1, "failed", "queue_failed"), stop(2, "failed", "private detail"),
+                  stop(3, "refused", "wrong_card"), stop(4, "started", None)]
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(self.tmp / "traces")}), \
+                mock.patch.object(cd, "s3_client", lambda: FakeS3(events)):
+            self.tick(remote=True)
+            self.tick(60, remote=True)
+            taps = self.traced("bridge.stop_reply")
+        self.assertEqual(sorted((e["trace_id"], e["outcome"], e["reason"]) for e in taps),
+                         [("t_0000000000000001", "error", "queue_failed"),
+                          ("t_0000000000000002", "error", "unknown"),
+                          ("t_0000000000000003", "refused", "wrong_card")])
+        self.assertNotIn("private detail", json.dumps(taps))
+
     def test_a_refused_peer_tap_whose_push_was_lost_is_traced_from_the_log(self):
         """The Lambda refused the tap (root never sees it) and its push never arrived (queue down, or the
         message expired while the host was off): the bucket read writes the bridge's peer.tap event once."""

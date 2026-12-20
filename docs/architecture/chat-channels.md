@@ -347,6 +347,9 @@ The wrapper copies the CLI stream to its usual parser. Before shell buffering, a
 filter selects complete public messages. It writes `progress ` and UTF-8 text in one nonblocking local
 datagram to `RA_PROGRESS_FD`. The bridge also accepts `delta ` followed by public answer text.
 Only the offline fake sends deltas today. The model and tools run with the descriptor closed.
+The bridge checks completed messages and accumulated deltas against the transcript credential rules.
+It drops oversized messages and stops reading after an unsafe delta or a private control block.
+If the relay fails, the wrapper marks the event stream incomplete so a later refusal cannot replay work.
 The side channel carries no final result and cannot request a retry. Check the
 [Claude stream flags](https://code.claude.com/docs/en/cli-reference),
 [assistant message fields](https://code.claude.com/docs/en/agent-sdk/typescript) and
@@ -363,15 +366,23 @@ Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
 ([Telegram limits](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)).
 A refused preview falls back to ordinary delivery. A lost final edit response can be retried on the same
 message. If neither the edit nor deletion can be confirmed, delivery is uncertain and a second copy is withheld.
+For [flood control](https://core.telegram.org/bots/api#responseparameters), the adapter waits for
+`retry_after` and retries the final edit once on the same message. A delay beyond the 10-second budget
+or another rate limit ends delivery without a cleanup request or a plain-text retry.
 
 The verified webhook receives [`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped).
 It has no sender field. Only the owner's private chat can supply that identity. Groups use a
 `chat:stop:` callback with the Stop label, owner ID, message ID and a random turn token.
+If the send response is delayed or lost, a verified tap can supply the missing message ID.
+Once known, that ID must match.
 Both paths queue `stop_reply` without waking the host. The poll thread checks the owner and matches
 the active chat and attempt before terminating its process group. A committed reply is already finished.
-The wake bot records the request or refusal. The bridge traces the result, including stale taps.
-`bridge.preview` records counts, cancellation, failures and milliseconds from turn start to first progress
-and first answer text (the final answer when there are no deltas). It stores no text.
+The wake bot records the request or refusal. The bridge traces queued taps at dispatch and reads
+refusals and queue failures from the activity log with the original trace ID.
+`bridge.preview` counts updates, rate limits and failures. It distinguishes owner cancellation from a
+superseded attempt. It measures first progress and first answer text in milliseconds from turn start.
+The bridge compares completed messages with the parsed final so a lone answer counts only as an answer.
+Failure notices do not count as answers. Traces store no text.
 
 **Real-client smoke check after deployment**
 

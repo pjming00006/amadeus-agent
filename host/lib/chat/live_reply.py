@@ -7,15 +7,30 @@ import threading
 
 import host_config
 from chat import chat_reply, owner_notice
+from ra_common import transcript_scrub
 from tracing import tracing
 
 # Reject control messages even inside public text. Only the provider adapter may select public fields.
+CONTROL = re.compile(
+    r"<\||</?(?:think(?:ing)?|analysis|reasoning|tool(?:_call|_result|_use)?|system|debug|developer|prompt|function_calls)\b"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY", re.I)
 PRIVATE = re.compile(
-    r"NO_UPDATE|<\|[^>]*\||</?(?:think(?:ing)?|analysis|reasoning|tool(?:_call|_result)?|system|debug)\b"
+    r"NO_UPDATE|\[(?:Now|Chat|Context):"
     r"|(?:^|\n)\s*(?:\[?debug\b|traceback|API Error|system prompt|developer message|tool (?:input|output))"
-    r"|</?(?:system-reminder|developer|prompt|tool_use|function_calls)\b|^\s*[\[{].*[\x22'](?:role|type)[\x22']\s*:"
+    r"|^\s*[\[{][\s\S]*[\x22'](?:role|type)[\x22']\s*:"
     r"|(?:api[_ -]?key|password|secret|token|authorization)\s*[:=]|\bBearer\s+|\bsk-[\w-]{10,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", re.I)
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", re.I)
+
+# Hold unfinished token shapes until they can be classified. Never release a suffix
+# after dropping a delta (it could be the body of a reasoning block or a key).
+PENDING = re.compile(
+    r"(?:<[^>]*|\[[^\]]*|(?:gh[po]_|github_pat_|sk-|xox[a-z]-|AKIA|ASIA)[\w-]*"
+    r"|\d{6,16}(?::[\w-]*)?|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
+
+
+def unsafe(text):
+    return (PRIVATE.search(text) or chat_reply.usage_limit(text)
+            or transcript_scrub.scrub_counted(text)[1])
 
 
 def discard(turn):
@@ -23,7 +38,7 @@ def discard(turn):
         preview, turn.preview = turn.preview, None
     if preview:
         try:
-            preview.abort()
+            preview.abort(turn.abort_reason if turn.aborted else "superseded")
         except Exception:  # noqa: BLE001
             tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", preview.trace_id)
 
@@ -48,6 +63,8 @@ def interactive(turn, channel, msg):
 
 def receive(reader, done, preview):
     """One datagram per public event. No backpressure on the provider or reads of its stderr."""
+    answer = ""
+    sent = 0
     with reader:
         reader.settimeout(0.2)
         while not done.is_set():
@@ -62,12 +79,20 @@ def receive(reader, done, preview):
             try:
                 kind, _, data = frame.partition(b" ")
                 text = data.decode()
-                if not text or PRIVATE.search(text) or chat_reply.NOW_LINE.match(text) or chat_reply.usage_limit(text):
+                if not text:
                     continue
                 if kind == b"progress":
-                    preview.progress(text)
+                    if CONTROL.search(text):
+                        return  # a later block may still belong to this control sequence
+                    if not unsafe(text):
+                        preview.progress(text)
                 elif kind == b"delta":
-                    preview.answer_delta(text)
+                    answer += text
+                    if len(answer) > 4096 or CONTROL.search(answer) or unsafe(answer):
+                        return
+                    if not PENDING.search(answer):
+                        preview.answer_delta(answer[sent:])
+                        sent = len(answer)
             except Exception:  # noqa: BLE001 (preview errors never affect the provider contract)
                 tracing.write_action("bridge", "bridge.preview", "error", "bad_update", preview.trace_id)
                 return

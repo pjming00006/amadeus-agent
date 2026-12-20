@@ -6,11 +6,42 @@ import time
 
 from chat import telegram_api
 from chat.notice_format import BUTTON
+from chat.turn_channel import Answer
 from ra_common.text import clip_units
 from tracing import tracing
 
 
-class Private:
+class Target:
+    """A preview refusal must not trigger more requests during a flood-control interval."""
+    cooldown = 0
+    wait_budget = 10
+    floods = 0
+
+    def request(self, method, **params):
+        try:
+            result = self.client.preview_call(method, **params)
+            if not isinstance(result, dict):
+                return {}
+            if result.get("error_code") == 429:
+                delay = (result.get("parameters") or {}).get("retry_after")
+                self.cooldown = time.monotonic() + (delay if type(delay) is int and delay > 0 else 1)
+                self.floods += 1
+            return result
+        except Exception:  # noqa: BLE001 (the final send must not depend on the preview transport)
+            return {}
+
+    def ready(self):
+        wait = self.cooldown - time.monotonic()
+        if wait > self.wait_budget:
+            return False
+        if wait > 0:
+            time.sleep(wait)
+            self.wait_budget -= wait
+        self.cooldown = 0
+        return True
+
+
+class Private(Target):
     interval, refresh = 1.05, 20  # the ephemeral draft expires after 30 seconds
     message = None
 
@@ -19,29 +50,37 @@ class Private:
         self.token = str(secrets.randbelow(2**31 - 1) + 1)
 
     def update(self, text):
-        result = self.client.preview_call("sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
-                                          text=text, can_stop=True)
+        result = self.request("sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
+                              text=text, can_stop=True)
         return bool(result and result.get("ok"))
+
+    def matches(self, message_id):
+        return message_id is None
 
     def clear(self):
         # A native Stop dismisses the draft. A normal send (including /new) supersedes it.
         return True
 
 
-class Group:
+class Group(Target):
     interval, refresh = 3.5, None  # stay below 20 updates/minute in a group
 
     def __init__(self, client, chat, reply_to):
         self.client, self.chat, self.reply_to = client, chat, reply_to
         self.token = secrets.token_hex(12)
         self.message = None
+        self.pending = False
+        self.lock = threading.Lock()
 
-    def request(self, method, **params):
-        try:
-            result = self.client.preview_call(method, **params)
-            return result if isinstance(result, dict) else {}
-        except Exception:  # noqa: BLE001 (the final send must not depend on the preview transport)
-            return {}
+    def matches(self, message_id):
+        # Only called after owner, chat and attempt token match. A callback can
+        # arrive before the send response, or be our only proof of delivery.
+        if type(message_id) is not int or message_id <= 0:
+            return False
+        with self.lock:
+            if self.pending and self.message is None:
+                self.message = message_id
+            return self.message == message_id
 
     def update(self, text):
         buttons = [(BUTTON["stop_reply"], f"chat:stop:{self.token}")]
@@ -49,33 +88,51 @@ class Group:
         if self.message:
             result = self.request("editMessageText", message_id=self.message, **params)
             return bool(result.get("ok"))
+        with self.lock:
+            self.pending = True
         result = self.request("sendMessage", disable_notification=True, **params)
-        if result.get("ok"):
-            self.message = result["result"]["message_id"]
-        return bool(self.message)
+        with self.lock:
+            if result.get("ok"):
+                self.message = result["result"]["message_id"]
+            if self.message or result.get("error_code") in (400, 403, 429):
+                self.pending = False
+            return bool(self.message)
 
     def clear(self):
         if not self.message:
             return True
+        if self.cooldown > time.monotonic():
+            return False
         params = dict(chat_id=self.chat, message_id=self.message)
         if self.request("deleteMessage", **params).get("ok"):
             return True
+        if self.cooldown > time.monotonic():
+            return False
         return bool(self.request("editMessageReplyMarkup", **params, reply_markup={"inline_keyboard": []}).get("ok"))
 
     def replace(self, params):
         """Retry an ambiguous edit only against the same id. A new send needs a definite refusal."""
         params.pop("reply_parameters", None)
         params.setdefault("reply_markup", {"inline_keyboard": []})
+        ambiguous = False
         for attempt in range(2):
             result = self.request("editMessageText", message_id=self.message, **params)
             if result.get("ok") or (result.get("error_code") == 400
                                     and "message is not modified" in str(result.get("description")).lower()):
                 return {"ok": True, "result": {"message_id": self.message}}
-            if attempt == 0 and result.get("error_code") in (400, 403, 429):
+            if result.get("error_code") == 429:
+                if attempt or not self.ready():
+                    return result
+                continue
+            if not ambiguous and result.get("error_code") in (400, 403):
                 self.clear()
-                return NotImplemented
+                return NotImplemented if self.ready() else {"error_code": 429}
+            ambiguous = True
         # Lost responses: only a confirmed deletion makes another persistent send safe.
-        if self.request("deleteMessage", chat_id=self.chat, message_id=self.message).get("ok"):
+        deletion = self.request("deleteMessage", chat_id=self.chat, message_id=self.message)
+        if deletion.get("error_code") == 429:
+            return deletion
+        if deletion.get("ok"):
             return NotImplemented
         return None
 
@@ -88,13 +145,13 @@ class Preview:
         self.worker_cleaned = False
         self.closed = self.finished = self.cancelled = False
         self.text = self.answer = ""
+        self.first = self.last = None
         self.stats = dict(updates=0, failures=0)
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
 
     def matches(self, token, message_id):
-        return (not self.closed and self.target.token == token
-                and self.target.message == message_id and (message_id is not None or isinstance(self.target, Private)))
+        return not self.closed and self.target.token == token and self.target.matches(message_id)
 
     def progress(self, text):
         self.publish("progress", text)
@@ -106,12 +163,30 @@ class Preview:
         with self.condition:
             if self.closed:
                 return
-            self.stats.setdefault(f"first_{kind}_ms", int((time.monotonic() - self.started) * 1000))
+            elapsed = int((time.monotonic() - self.started) * 1000)
+            self.stats.setdefault(f"first_{kind}_ms", elapsed)
             if kind == "answer":
                 self.answer = clip_units(self.answer + text, telegram_api.TG_LIMIT)
                 text = self.answer
+            else:
+                self.last = (" ".join(text.split()), elapsed)
+                self.first = self.first or self.last
             self.text = clip_units(text, telegram_api.TG_LIMIT)
             self.condition.notify()
+
+    def resolved(self, reply):
+        """Completed assistant messages have no phase. Match the parsed final before counting them."""
+        if not reply:
+            return
+        final = " ".join(reply.split())
+        with self.condition:
+            elapsed = int((time.monotonic() - self.started) * 1000)
+            if self.last and self.last[0] == final:
+                elapsed = self.last[1]
+            if self.first and self.first[0] == final:
+                self.stats.pop("first_progress_ms", None)
+                elapsed = self.first[1]
+            self.stats.setdefault("first_answer_ms", elapsed)
 
     def run(self):
         # A quiet model still needs a Stop control. Give a fast first note a chance to replace the placeholder.
@@ -152,11 +227,11 @@ class Preview:
             self.closed = self.cancelled = True
             self.condition.notify()
 
-    def abort(self):
+    def abort(self, reason):
         if not self.finished:
             self.cancel()
             self.close()
-            self.record()
+            self.record(reason)
 
     def close(self):
         with self.condition:
@@ -171,23 +246,25 @@ class Preview:
                 self.stats["failures"] += 1
         self.finished = True
 
-    def record(self):
+    def record(self, reason=None):
         failed = self.stats["failures"] > 0
         tracing.write_action("bridge", "bridge.preview", "error" if failed else "ok",
                              "preview_failed" if failed else None, self.trace_id,
-                             cancelled=self.cancelled, **self.stats)
+                             cancelled=reason == "owner_stop", superseded=reason == "superseded",
+                             flood_limits=self.target.floods, **self.stats)
 
     def finalize(self, destination, text, **options):
-        self.stats.setdefault("first_answer_ms", int((time.monotonic() - self.started) * 1000))
         self.close()
 
         def edit(params):
             result = self.target.replace(params)
-            if result is None or result is NotImplemented:
+            if result is None or result is NotImplemented or not result.get("ok"):
                 self.stats["failures"] += 1
             return result
 
         try:
+            if not self.target.ready():
+                return Answer()
             if self.cancelled or not self.target.message:
                 return None
             return self.send_answer(destination, text, edit_first=edit, **options)

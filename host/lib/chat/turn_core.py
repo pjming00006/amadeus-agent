@@ -264,10 +264,15 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
+    if (preview := getattr(turn, "preview", None)) and outcome == "ok" and not turn.aborted:
+        try:
+            preview.resolved(getattr(result[1], "final", result[1]))
+        except Exception:  # noqa: BLE001 (preview metrics must not break final delivery)
+            tracing.write_action("bridge", "bridge.preview", "error", "metrics_failed", trace["trace_id"])
     trace["requested_model"] = model
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
-    if getattr(turn, "preview", None) and (turn.aborted or result[2] is not None):
+    if preview and (turn.aborted or result[2] is not None):
         live_reply.discard(turn)
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
                                                         error=result[1] if outcome == "error" else None,
