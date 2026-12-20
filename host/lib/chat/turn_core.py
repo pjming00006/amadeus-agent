@@ -273,7 +273,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     if preview and (turn.aborted or result[2] is not None):
-        live_reply.discard(turn)
+        live_reply.discard(turn, continuing=not turn.aborted)
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
                                                         error=result[1] if outcome == "error" else None,
                                                         execution=trace.get("execution") or None)

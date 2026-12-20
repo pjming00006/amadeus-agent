@@ -66,9 +66,10 @@ RULES = (
     (r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])", REDACTED),
     (rf"(?i)(\baws_secret(?:_access_key)?\b{AWS_SEPARATOR})"
      r"[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])", KEEP_PREFIX),
-    (r"(?<![A-Za-z0-9])(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}", REDACTED),
+    (r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}", REDACTED),
+    (r"(?<![A-Za-z0-9])(?:AIza[A-Za-z0-9_-]{35}|ya29\.[A-Za-z0-9_-]{20,})", REDACTED),
     (r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}", REDACTED),
-    (r"(?<![A-Za-z0-9])xox[a-z]-(?:[A-Za-z0-9]+-)*[A-Za-z0-9]{8,}", REDACTED),
+    (r"(?<![A-Za-z0-9])xox[a-z]-(?:[A-Za-z0-9-]{10,}|[A-Za-z0-9]{8,})", REDACTED),
     (r"(?<![0-9])[0-9]{6,16}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])", REDACTED),
     # An adjacent MM/YY or MM/YYYY expiry starts a separate numeric field.
     (r"(?<![0-9])[0-9]+(?:[ -](?![0-9]{1,2}/(?:[0-9]{2}|[0-9]{4})(?![0-9]))[0-9]+)*", card_replacement),

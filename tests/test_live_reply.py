@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import select
 import socket
 import subprocess
 import sys
@@ -86,6 +85,7 @@ class LiveTest(unittest.TestCase):
         self.store = Store(None, None, {"timezone": "UTC"})
         self.store.read = lambda: ({"values": self.settings.copy()}, None)
         self.enterContext(patch.object(tb.host_config, "owner_settings_store", return_value=self.store))
+        self.enterContext(patch.object(tb.host_config, "chat_fallback", return_value=[]))
         self.enterContext(patch.multiple(tb, STATE_FILE=tmp / "chats.json", instructions=lambda _: "",
                                          default_agent=lambda: "fake", chat_agents=lambda: ["fake"],
                                          load_route_state=lambda _: {}))
@@ -216,6 +216,7 @@ class LiveTest(unittest.TestCase):
 
     def test_deltas_do_not_release_partial_tokens_or_contents_of_control_blocks(self):
         self.filtered([b"progress <system-reminder>", b"progress hidden"]).progress.assert_not_called()
+        self.filtered([b"progress &lt;analysis&gt;hidden", b"progress hidden"]).progress.assert_not_called()
         for first, second in ((b"ghp_abc", b"d" * 34), (b"xoxb-123-", b"456-abcdefgh"),
                               (b"123456789:abc", b"A" * 32), (b"<thi", b"nk>"), (b"<analysis>", b"hidden"),
                               (b"<tool_", b"result>"), (b"sk-abc", b"a" * 20), (b"NO_UP", b"DATE"),
@@ -225,6 +226,22 @@ class LiveTest(unittest.TestCase):
                 preview.answer_delta.assert_not_called()
         preview = self.filtered([b"delta The tests ", b"delta passed."])
         self.assertEqual([c.args[0] for c in preview.answer_delta.call_args_list], ["The tests ", "passed."])
+
+    def test_token_families_and_card_groups_never_reach_the_adapter(self):
+        for secret in ("ghs_" + "A" * 36, "ghu_" + "B" * 36, "ghr_" + "C" * 36,
+                       "ya29." + "Ab1_" * 10, "AIza" + "abc-_" * 7, "xoxr-12345-67890-abc",
+                       "4111 1111 1111 1111", "3782-822463-10005", "4000 0000 0000 0000 006"):
+            with self.subTest(prefix=secret[:4]):
+                preview = self.filtered([b"progress " + secret.encode()])
+                preview.progress.assert_called_once_with("Visible note.")
+                preview = self.filtered([b"delta Checking. ", *(b"delta " + c.encode() for c in secret),
+                                         b"delta  hidden"])
+                preview.answer_delta.assert_called_once_with("Checking. ")
+        note = "Checking order 1234 5678 from 2026-12-12."
+        preview = self.filtered([b"progress " + note.encode(), b"delta Checking order 1234 ",
+                                 b"delta 5678 from 2026-12-12."])
+        preview.progress.assert_any_call(note)
+        preview.answer_delta.assert_called_once_with(note)
 
     def stats(self):
         return [e["meta"] for e in self.events if e.get("action") == "bridge.preview"]
@@ -432,6 +449,72 @@ class LiveTest(unittest.TestCase):
         self.assertIn("chat:new", str(parts[-1]))
         self.assertEqual(self.record.call_args.kwargs["reply_text"], process.joined)
 
+    def test_rate_limited_part_after_edit_retries_only_that_part(self):
+        self.begin(-100)
+        self.progress()
+        text = "A paragraph. " * 650
+        process = Process(("Checking now.",), "Checking now.\n\n" + text)
+        log, original = [], self.client.call
+
+        def send(method, **params):
+            log.append((method, params))
+            if len(log) == 1:
+                return FLOOD
+            return original(method, **params)
+
+        with patch.object(self.client, "call", send), patch.object(tb, "answer_of", return_value=(text, process)), \
+                patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic()
+            clock.sleep.side_effect = log.append
+            os.write(self.runs[-1][1], b"x")
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(log[0][0], "sendMessage")
+        self.assertEqual(log[1:3], [90, log[0]])
+        self.assertGreater(len(log), 3)
+        self.assertEqual([m for m, _, _ in self.client.calls].count("editMessageText"), 1)
+        parts = self.client.delivered[1:]
+        self.assertIn("Earlier messages", parts[0]["text"])
+        self.assertEqual(parts[0]["message_id"], 91)
+        self.assertNotIn("chat:new", str(parts[:-1]))
+        self.assertIn("chat:new", str(parts[-1]))
+        indexed = self.bridge.state["-100"]["msgs"]
+        self.assertIn("91", indexed)
+        self.assertTrue(all(str(i + 92) in indexed for i in range(1, len(parts))))
+        self.assertEqual(self.record.call_args.kwargs["reply_text"], process.joined)
+        self.assertEqual(self.stats()[0]["flood_limits"], 1)
+        self.assertEqual(len(self.runs), 1)
+
+    def test_private_persistent_send_retries_after_flood_without_repeating_draft(self):
+        self.begin(42)
+        self.progress()
+        original = self.client.call
+        with patch.object(self.client, "call", side_effect=[FLOOD, unittest.mock.DEFAULT], wraps=original) as send, \
+                patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic()
+            clock.sleep.return_value = None
+            self.complete()
+        clock.sleep.assert_called_once_with(90)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+        self.assertEqual([m for m, _, _ in self.client.calls], ["sendMessageDraft", "sendMessage"])
+        self.assertEqual(len(self.runs), 1)
+
+    def test_repeated_part_flood_stops_without_plain_retry_or_next_part(self):
+        self.begin(-100)
+        self.progress()
+        with patch.object(self.client, "call", return_value=FLOOD) as send, \
+                patch.object(tb, "answer_of", return_value=("A paragraph. " * 650, None)), \
+                patch.object(telegram_preview, "time", wraps=time) as clock:
+            clock.sleep.return_value = None
+            os.write(self.runs[-1][1], b"x")
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+        clock.sleep.assert_called_once()
+        self.assertEqual(self.stats()[0]["flood_limits"], 2)
+        self.assertIsNone(self.record.call_args.kwargs["reply_text"])
+        self.assertEqual(len(self.runs), 1)
+
     def test_no_preview_for_background_turns_or_cards(self):
         channel = self.bridge.notices
         chat = dict(tb.new_chat(), session="saved", conv_id="c1")
@@ -479,6 +562,58 @@ class LiveTest(unittest.TestCase):
         self.enterContext(patch.multiple(tb, default_agent=lambda: "claude", chat_agents=lambda: ["claude", "codex"]))
         self.enterContext(patch.object(tb.host_config, "chat_fallback", return_value=["codex"]))
         self.enterContext(patch.object(tb.chat_handoff, "carry", return_value=("", False)))
+
+    def flooded_attempt(self, chat):
+        with patch.object(self.client, "preview_call", return_value=FLOOD):
+            _, gate = self.begin(chat)
+            turn = self.bridge.running[str(chat)]
+            self.wait(lambda: not turn.preview.worker.is_alive())
+        return turn, gate
+
+    def test_preview_cooldown_precedes_terminal_limit_notice(self):
+        turn, gate = self.flooded_attempt(42)
+        before = []
+        with patch.object(turn.interrupted, "wait", side_effect=lambda delay: before.append(
+                (delay, len(self.client.calls), turn.preview))):
+            os.write(gate, b"q")
+            self.wait(lambda: not self.bridge.running)
+        (delay, calls, preview), = before
+        self.assertAlmostEqual(delay, 90, delta=2)
+        self.assertEqual((calls, preview), (0, None))
+        self.assertEqual(len(self.client.delivered), 1)
+        self.assertIn("Usage limit reached", self.client.delivered[0]["text"])
+        self.assertEqual(len(self.runs), 1)
+
+    def test_preview_cooldown_precedes_switch_notice_and_new_preview(self):
+        self.enable_fallback()
+        turn, gate = self.flooded_attempt(-100)
+        self.note = "Second attempt."
+        before = []
+        with patch.object(turn.interrupted, "wait", side_effect=lambda delay: before.append(
+                (delay, len(self.client.calls), len(self.runs)))):
+            os.write(gate, b"q")
+            self.wait(lambda: any(p.get("text") == self.note for p in self.client.delivered))
+        (delay, calls, runs), = before
+        self.assertAlmostEqual(delay, 90, delta=2)
+        self.assertEqual((calls, runs), (0, 1))
+        self.assertIn("Switched profile", self.client.delivered[0]["text"])
+        self.assertEqual(self.client.delivered[1]["text"], self.note)
+        self.complete()
+        self.assertEqual([a for a, _, _ in self.launches], ["claude", "codex"])
+        self.assertEqual([s["flood_limits"] for s in self.stats()], [1, 0])
+
+    def test_new_interrupts_cooldown_before_fallback(self):
+        self.enable_fallback()
+        turn, gate = self.flooded_attempt(42)
+        with patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called)
+            self.queue.send("/new", chat_id=42)
+            self.bridge.poll(wait=0)
+            self.wait(lambda: not self.bridge.running)
+        self.assertTrue(turn.aborted)
+        self.assertEqual(len(self.runs), 1)
+        self.assertNotIn("Switched profile", str(self.client.calls))
 
     def test_safe_fallback_discards_updates_and_takes_one_snapshot(self):
         self.enable_fallback()
@@ -723,16 +858,21 @@ class WrapperTest(GatewayChatHarness):
 
     def check_wrapper(self, provider, model):
         if provider == "claude":
-            def note(text, **extra):
+            def note(*texts, **extra):
                 return {"type": "assistant", "parent_tool_use_id": None, "uuid": "123", "session_id": "s",
                         "message": {"type": "message", "role": "assistant", "model": "model",
-                                    "content": [{"type": "thinking", "thinking": "hidden"},
-                                                {"type": "text", "text": text},
-                                                {"type": "tool_use", "input": {"prompt": "hidden"}}]}, **extra}
+                                    "content": [{"type": "text", "text": t} for t in texts]}, **extra}
 
+            public = note("Visible ", "note.")
+            public["message"]["content"].extend([{"type": "thinking", "thinking": "hidden"},
+                                                 {"type": "tool_use", "input": {"prompt": "hidden"}}])
             events = [{"type": "system", "subtype": "init", "session_id": "s"},
                       note("hidden", parent_tool_use_id="tool"), note("hidden", agent_id="child"),
-                      note("hidden", error="authentication_failed"), note("Visible note.")]
+                      note("hidden", error="authentication_failed"),
+                      note("Capacity window closed.", is_api_error_message=True, api_error="usage_limit_reached"),
+                      note("Account window closed.", is_api_error_message=True),
+                      note("Session window closed.", api_error="usage_limit_reached"),
+                      note("password = ", "hidden-value"), public, note("<thi", "nk>hidden")]
             final = [note("Done."), {"type": "result", "subtype": "success", "result": "Done.",
                                      "session_id": "s", "num_turns": 2, "is_error": False}]
         else:
@@ -763,8 +903,16 @@ class WrapperTest(GatewayChatHarness):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(tx.fileno(),),
                                   start_new_session=True) as proc:
                 try:
-                    self.assertTrue(select.select([rx], [], [], 5)[0], proc.poll())
-                    self.assertEqual(rx.recv(1024), b"progress Visible note.")
+                    done, preview = threading.Event(), Mock()
+                    if provider != "claude":
+                        preview.progress.side_effect = lambda _: done.set()
+                    # Claude's final split control tag closes the reader. No part of it may escape.
+                    receiver = threading.Thread(target=live_reply.receive, args=(rx, done, preview), daemon=True)
+                    receiver.start()
+                    receiver.join(5)
+                    self.assertFalse(receiver.is_alive(), proc.poll())
+                    preview.progress.assert_called_once_with("Visible note.")
+                    preview.answer_delta.assert_not_called()
                     self.assertIsNone(proc.poll())
                     os.write(gate, b"go\n")
                     out, err = proc.communicate(timeout=10)

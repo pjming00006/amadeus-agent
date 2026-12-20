@@ -15,15 +15,21 @@ class Target:
     cooldown = 0
     floods = 0
 
+    def flooded(self, result):
+        if not result or result.get("ok") or result.get("error_code") != 429:
+            return False
+        params = result.get("parameters")
+        delay = params.get("retry_after") if isinstance(params, dict) else None
+        self.cooldown = time.monotonic() + (delay if type(delay) is int and delay > 0 else 1)
+        self.floods += 1
+        return True
+
     def request(self, method, **params):
         try:
             result = self.client.preview_call(method, **params)
             if not isinstance(result, dict):
                 return {}
-            if result.get("error_code") == 429:
-                delay = (result.get("parameters") or {}).get("retry_after")
-                self.cooldown = time.monotonic() + (delay if type(delay) is int and delay > 0 else 1)
-                self.floods += 1
+            self.flooded(result)
             return result
         except Exception:  # noqa: BLE001 (the final send must not depend on the preview transport)
             return {}
@@ -252,6 +258,7 @@ class Preview:
             self.cancel()
             self.close()
             self.record(reason)
+        return self.target.cooldown
 
     def close(self):
         with self.condition:
@@ -274,17 +281,31 @@ class Preview:
 
     def finalize(self, destination, text, **options):
         self.close()
+        replace = bool(self.target.message)
 
-        def edit(params):
-            result = self.target.replace(params)
-            if result is None or result is NotImplemented or not result.get("ok"):
-                self.stats["failures"] += 1
+        def send_part(params, send):
+            nonlocal replace
+            if replace:
+                replace = False
+                result = self.target.replace(params)
+                if result is NotImplemented or not result or not result.get("ok"):
+                    self.stats["failures"] += 1
+                if result is not NotImplemented:
+                    return result
+            # A definite refusal permits one retry of this send only. An ambiguous
+            # edit or send must never turn into another persistent copy.
+            result = send()
+            if self.target.flooded(result):
+                self.target.wait_for_delivery()
+                result = send()
+                if self.target.flooded(result):
+                    self.stats["failures"] += 1
             return result
 
         try:
             self.target.wait_for_delivery()
-            if self.cancelled or not self.target.message:
+            if self.cancelled:
                 return None
-            return self.send_answer(destination, text, edit_first=edit, **options)
+            return self.send_answer(destination, text, send_part=send_part, **options)
         finally:
             self.record()

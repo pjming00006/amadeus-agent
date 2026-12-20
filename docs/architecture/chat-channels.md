@@ -347,8 +347,9 @@ The wrapper copies the CLI stream to its usual parser. Before shell buffering, a
 filter selects complete public messages. It writes `progress ` and UTF-8 text in one nonblocking local
 datagram to `RA_PROGRESS_FD`. The bridge also accepts `delta ` followed by public answer text.
 Only the offline fake sends deltas today. The model and tools run with the descriptor closed.
+Claude's filter skips API errors and joins an event's public text blocks before screening.
 The bridge checks completed messages and accumulated deltas against the transcript credential rules.
-It blocks quoted credential assignments and AWS secret fields before any value reaches the preview.
+It blocks credential assignments and holds incomplete token prefixes and card number groups.
 It drops oversized messages and stops reading after an unsafe delta or a private control block.
 If the relay fails, the wrapper marks the event stream incomplete so a later refusal cannot replay work.
 The side channel carries no final result and cannot request a retry. Check the
@@ -368,9 +369,12 @@ Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
 A refused preview falls back to ordinary delivery. A lost final edit response can be retried on the same
 message. If neither the edit nor deletion can be confirmed, delivery is uncertain and a second copy is withheld.
 On a [flood limit](https://core.telegram.org/bots/api#responseparameters), preview updates stop.
-The committed reply waits out `retry_after` in its turn worker. The bridge keeps accepting controls.
+The turn worker waits out `retry_after` before the answer, a usage-limit notice or a profile switch.
+The bridge keeps accepting controls. A `/new` can interrupt the wait before fallback.
 If Telegram refuses the final edit with a rate limit, the adapter retries once on the same message.
 After two definite refusals it clears the preview and sends the answer normally.
+For a rate-limited send, it retries only the refused part once. A second refusal stops delivery
+and marks the transcript incomplete. The provider never runs again for a delivery failure.
 If a cooldown prevents cleanup on Stop or fallback, a timer retries once for that message only.
 `bridge.preview_cleanup` records the result. A bridge restart drops a pending timer.
 

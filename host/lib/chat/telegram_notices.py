@@ -142,6 +142,8 @@ class TelegramNotices:
         return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
 
     def preview(self, destination, *, reply_to, trace_id, started):
+        if not hasattr(self._client, "preview_call"):
+            return None
         chat = _chat(destination)
         if chat_kind.is_private(chat):
             target = telegram_preview.Private(self._client, int(chat))
@@ -151,12 +153,12 @@ class TelegramNotices:
             return None
         return telegram_preview.Preview(target, self.send_answer, trace_id, started)
 
-    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None, edit_first=None):
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None, send_part=None):
         """Send an agent's Markdown as Telegram HTML, long answers in parts; buttons on the last part. process: the
         turn's earlier messages, first, in one expandable blockquote (the newest part, chat_reply.capped_process)."""
         parts, extra, cut = [], {}, False
-        if edit_first:
-            extra["edit_first"] = edit_first
+        if send_part:
+            extra["send_part"] = send_part
         if process and process.texts:
             extra["lead"], cut = _process_lead(process.texts)
         ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,

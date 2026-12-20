@@ -5,6 +5,7 @@ import html
 import re
 import socket
 import threading
+import time
 
 import host_config
 from chat import chat_reply, owner_notice
@@ -29,27 +30,36 @@ ASSIGNMENT = re.compile(
     r"|(?:(?:api|access|private)[_ -]?key|password|passwd|secret(?:[_ -]?(?:access[_ -]?)?key)?|token|authorization)"
     r"""\\?["']?\s*[:=]""", re.I)
 
-# Hold unfinished token shapes until they can be classified. Never release a suffix
-# after dropping a delta (it could be the body of a reasoning block or a key).
+# Hold even a split prefix, and digits up to and including a possible card group separator.
+# Never release a suffix after dropping a delta (it could be the body of a reasoning block or a key).
+TOKEN_STARTS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "xox", "AKIA", "ASIA", "AIza", "ya29.")
+PARTIAL_STARTS = sorted({re.escape(token[:i]) for token in TOKEN_STARTS for i in range(1, len(token))})
 PENDING = re.compile(
-    r"(?:<[^>]*|\[[^\]]*|(?:gh[po]_|github_pat_|sk-|xox[a-z]-|AKIA|ASIA)[\w-]*"
-    r"|\d{6,16}(?::[\w-]*)?|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
+    rf"(?:<[^>]*|\[[^\]]*|(?<![a-z0-9])(?:{'|'.join(PARTIAL_STARTS)})"
+    rf"|(?:{'|'.join(map(re.escape, TOKEN_STARTS))})[\w-]*"
+    r"|\d[ -]?|\d{6,16}:[\w-]*|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
+
+
+def candidates(text):
+    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(text), flags=re.I)
+    return (text, plain) if plain != text else (text,)
 
 
 def unsafe(text):
-    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(text), flags=re.I)
-    for candidate in (text, plain) if plain != text else (text,):
-        if ASSIGNMENT.search(candidate) or PRIVATE.search(candidate):
-            return True
-    return chat_reply.usage_limit(text) or transcript_scrub.scrub_counted(text)[1]
+    return (ASSIGNMENT.search(text) or PRIVATE.search(text) or chat_reply.usage_limit(text)
+            or transcript_scrub.scrub_counted(text)[1])
 
 
-def discard(turn):
+def discard(turn, *, continuing=False):
     with turn.lock:
         preview, turn.preview = turn.preview, None
     if preview:
         try:
-            preview.abort(turn.abort_reason if turn.aborted else "superseded")
+            deadline = preview.abort(turn.abort_reason if turn.aborted else "superseded")
+            # Retire the text and Stop token immediately. Only the turn worker waits,
+            # before it can issue a limit/switch notice or open the next preview.
+            if continuing and deadline:
+                turn.interrupted.wait(max(0, deadline - time.monotonic()))
         except Exception:  # noqa: BLE001
             tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", preview.trace_id)
 
@@ -92,18 +102,25 @@ def receive(reader, done, preview):
                 text = data.decode()
                 if not text:
                     continue
-                if kind == b"progress":
-                    if CONTROL.search(text):
-                        return  # a later block may still belong to this control sequence
-                    if not unsafe(text):
-                        preview.progress(text)
-                elif kind == b"delta":
+                if kind == b"delta":
                     answer += text
-                    if len(answer) > 4096 or CONTROL.search(answer) or unsafe(answer):
+                    if len(answer) > 4096:
                         return
-                    if not PENDING.search(answer):
-                        preview.answer_delta(answer[sent:])
-                        sent = len(answer)
+                    text = answer
+                elif kind != b"progress":
+                    continue
+                forms = candidates(text)
+                if any(CONTROL.search(value) for value in forms):
+                    return  # a later block may still belong to this control sequence
+                if any(unsafe(value) for value in forms):
+                    if kind == b"delta":
+                        return
+                    continue
+                if kind == b"progress":
+                    preview.progress(text)
+                elif not any(PENDING.search(value) for value in forms):
+                    preview.answer_delta(answer[sent:])
+                    sent = len(answer)
             except Exception:  # noqa: BLE001 (preview errors never affect the provider contract)
                 tracing.write_action("bridge", "bridge.preview", "error", "bad_update", preview.trace_id)
                 return
@@ -117,7 +134,10 @@ def launch(turn, extra, trace_id):
     if not channel or turn.aborted:
         yield {}
         return
-    discard(turn)
+    discard(turn, continuing=True)
+    if turn.aborted:
+        yield {}
+        return
     reader = writer = None
     done = threading.Event()
     try:

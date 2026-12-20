@@ -104,7 +104,7 @@ class Telegram:
         return answer
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
-             errors=None, sent=None, lead=None, edit_first=None):
+             errors=None, sent=None, lead=None, send_part=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
@@ -121,6 +121,7 @@ class Telegram:
         lead (markdown only): a telegram_format.MessageChunk shown before the text (the process block,
         telegram_format.process_block), in the first part when both fit, else as a part of its own; the text's
         own parts stay as they are.
+        send_part: a live reply can edit the first part or retry a refused part before it is indexed.
         -> the sent parts' message_ids
         (the bridge indexes them, lib/chat/conversations.py); [] when nothing got through."""
         detail = getattr(text, "detail", "") if not markdown else ""
@@ -139,7 +140,6 @@ class Telegram:
                      for p in telegram_format.split_messages(text, TG_LIMIT)]
         ids = []
         first_sent = len(sent) if sent is not None else 0
-        replacing = edit_first is not None
 
         class Gone(Exception):
             pass
@@ -148,16 +148,13 @@ class Telegram:
             pass
 
         def call(params, **extra):
-            nonlocal edit_first
             if silent:
                 params["disable_notification"] = True
-            # A group preview replaces just the first send. Count it exactly like the ordinary answer.
-            answer = NotImplemented
-            if edit_first:
-                edit, edit_first = edit_first, None
-                answer = edit({**params, **extra})
-            if answer is NotImplemented:
-                answer = self._with_entities("sendMessage", **params, **extra)
+
+            def send():
+                return self._with_entities("sendMessage", **params, **extra)
+
+            answer = send_part({**params, **extra}, send) if send_part else send()
             mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
             if mid:
                 ids.append(mid)
@@ -165,7 +162,7 @@ class Telegram:
                     sent.append({"id": mid, "text": params.get("text"), "html": extra.get("parse_mode") == "HTML"})
             elif errors is not None:
                 errors.append(answer)
-            if replacing and answer and answer.get("error_code") == 429:
+            if send_part and answer and answer.get("error_code") == 429:
                 raise FloodLimit  # Neither plain formatting nor the next part can bypass the cooldown.
             if chat_gone(answer):
                 raise Gone(answer)

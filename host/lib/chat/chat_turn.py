@@ -66,6 +66,7 @@ class Turn:
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
         self.preview_channel = self.preview = None
+        self.interrupted = threading.Event()
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
         self.transcript_recorded = False  # shared with any automatic fallback for this turn
@@ -101,6 +102,7 @@ class Turn:
             if self.aborted:
                 return
             self.aborted, self.abort_reason = True, reason
+            self.interrupted.set()
             proc = self.proc
         if proc is not None:
             kill_group(proc)
@@ -170,10 +172,11 @@ def provider_result(agent, p, out, err, timed_out, timeout):
 
 def run_with_typing(run_agent, notices, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
                     model=None, **options):
-    """Run the provider turn while showing a typing indicator."""
+    """Live previews replace the typing pulse, which would otherwise bypass their rate limit."""
     stop = threading.Event()
-    threading.Thread(target=notices.typing_while, args=(owner_notice.Origin(msg["chat_id"]), stop),
-                     daemon=True).start()
+    if not getattr(turn, "preview_channel", None):
+        threading.Thread(target=notices.typing_while, args=(owner_notice.Origin(msg["chat_id"]), stop),
+                         daemon=True).start()
     try:
         extra = dict(options)
         if images:
