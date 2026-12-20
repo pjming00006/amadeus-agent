@@ -1,6 +1,7 @@
 # Code map
 
 Part of the [architecture reference](../ARCHITECTURE.md). Paths are relative to the repository root.
+See the [glossary](../GLOSSARY.md) for shared context and [where to look](../GLOSSARY.md#where-to-look).
 
 ```
 terraform/bootstrap/        state bucket (local state, run once)
@@ -105,7 +106,7 @@ wake-bot/src/inbound_rules.py   Rules for incoming events: who is allowed, comma
 wake-bot/src/reasoning_control.py  explicit reasoning commands and leading owner requests
 wake-bot/src/telegram_inbound.py  Telegram adapter for incoming events: update fields, chat types, media, download limit
 wake-bot/src/tasks.py           Rules for tasks, to-dos and follow-ups: limits, confirm, what may fire, cards
-host/rootlib/ra_common/grants.py  task grants (checkin.create) and PR subscription grants (pr.review), set at creation.
+host/rootlib/ra_common/grants.py  task grants (checkin.create) and Subscription grants (pr.review), set at creation.
                                 Root reads it and Terraform packages it as grants.py in the wake bot
 wake-bot/src/schedule_store.py  Stored schedules: the neutral record, the store port and its two errors
 wake-bot/src/eventbridge_schedules.py  EventBridge Scheduler adapter for stored schedules, and migrate_one_time
@@ -127,10 +128,10 @@ host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in p
                             both load only the core: each tool's rules are prompts/host-tools/<name>.md, read on demand
 host/lib/prompts/host-tools/checkins.md guidance for setting a one-time question about the owner's plan
 host/lib/prompts/host-tools/recall.md when to search earlier turns with `recall` (vs `activity`)
-host/lib/prompts/host-tools/loops.md when to add, update and close open-loops board items with `loops`
+host/lib/prompts/host-tools/loops.md when to add, update and close Open loops items with `loops`
 host/lib/prompts/host-tools/pr-subscriptions.md when to follow a PR from a conversation with `pr-sub`
-host/lib/prompts/pr-subscription.md  a PR subscription's read-only event turn: -facts.md (note, PR, event, compare
-                            range), -data.md (PR text in an untrusted block), -decision.md (before a subscribed decision)
+host/lib/prompts/pr-subscription.md  a read-only PR Subscription Feed turn: -facts.md (note, PR, event, compare
+                            range), -data.md (untrusted PR text and findings), -decision.md (before a subscribed decision)
 host/lib/prompts/pr-subscription-review.md  the exact reply offered only for an eligible pr.review event
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
@@ -204,9 +205,9 @@ host/lib/chat/overview.py        the pinned overview in the owner's private chat
 host/lib/chat/group_cards.py     owner-authorized group conversation pins: lifecycle, menus and scoped quota cache
 host/lib/chat/todos.py           the owner's fired to-dos (agent-tasks create --todo): one occurrence per (task, due) in
                             todos.json until cleared, card text, Clear button; written only by group_cards' worker
-host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
-                            turn, first line of a chat turn (digest fed by chat_decisions' reads + job records; ids only)
-host/lib/board/__init__.py  the open-loops board (docs/architecture/open-loops.md): one global list of what is in
+host/lib/chat/chat_elsewhere.py  "[Feed since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
+                            turn in the private chat, from chat_decisions' activity reads and job records
+host/lib/board/__init__.py  Open loops (docs/architecture/open-loops.md): one global list of what is in
                             progress, waiting, not to be touched or unfinished, shared by every owner conversation
 host/lib/board/store.py     its items (id, text <= 200, author, space label, created/updated), expiry from the last
                             update (board_owner_ttl_days / board_agent_ttl_days), order and cap, which turn kinds may write
@@ -277,13 +278,13 @@ host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigatio
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py;
                             also a finished job's decision card (report_decision, subscribed conversation or fresh decision route)
-host/lib/devjobs/pr_subscriptions.py  PR subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
+host/lib/devjobs/pr_subscriptions.py  Subscriptions (docs/architecture/pr-subscriptions.md): the store, root-signed set up
                             from the owner's chat turn, events from each pr_sync scan
                             and from a job's end (job_queue.finish_job), the PR pinned with root,
                             activity lines through root (ra-turn note sub)
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
-host/lib/devjobs/pr_sub_turns.py      their delivery: the FYI card with Revoke, one read-only "prsub" turn per event in
+host/lib/devjobs/pr_sub_turns.py      PR Subscription Feed, FYI card with Revoke, one read-only "prsub" turn per event in
                             the subscribing conversation, a separate command for a granted review of the pinned head,
                             session resume and failure notices, PR context for a decision turn, NO_UPDATE, Revoke
 host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
@@ -348,9 +349,9 @@ host/bin/activity           on the host, no sudo: the owner's activity log, read
                             Telegram command, deploy results): this host's root-written half + the Lambda's
                             S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log",
                             "Writers": the one helper per writer, all through activity_event.make)
-host/bin/loops              on the host, no sudo: list / add / update / close open-loops board items (JSON); who may
+host/bin/loops              on the host, no sudo: list / add / update / close Open loops items (JSON); who may
                             write from root's turn record; metadata-only loops.* actions
-host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a PR subscription (JSON on stdout only);
+host/bin/pr-sub             on the host, no sudo: subscribe / list / cancel a Subscription (JSON on stdout only);
                             only in the owner's chat turn (root signs); metadata-only pr_sub.* actions
 host/bin/recall             on the host, no sudo: search / day / show the protected transcripts (what was said in earlier
                             turns), read-only, output as untrusted data, metadata-only recall.* actions
@@ -485,7 +486,7 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             signs agent-tasks create/followup/move/edit (the Lambda requires it, origin_kind from root)
                             and new dev jobs only for turns that may ask, never for a process detached from its
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
-                            rebuilds from it). For PR subscriptions, sign/verify/pin/note/end sub keep the binding,
+                            rebuilds from it). For Subscriptions, sign/verify/pin/note/end sub keep the binding,
                             observed heads, review eligibility and final PR event with root.
                             `attest decision` binds a finished job's review point before
                             `sign decision` / `check decision` take the owner's choice; the bridge kills a turn's detached leftovers at its end

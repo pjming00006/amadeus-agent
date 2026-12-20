@@ -47,10 +47,8 @@ never switches; /new or /here sent as a reply hands the quote on (bare: to the n
 Emoji reactions ("reaction", private chats and groups): stored, then context lines on that conversation's next turn
 (lib/chat/chat_reactions.py). Owner decisions the Lambda pushes ("activity_event"): the same kind of line, at once
 (lib/chat/chat_decisions.py receive); a chat turn reads any newer ones first (catch_up) before it takes its lines.
-What happened in other chats since a conversation's last turn: one "[Elsewhere since …]" line first in its
-chat turn's prompt, under "[Chat: …]" (lib/chat/chat_elsewhere.py).
-The open-loops board (lib/board/): its short block goes first, when the chat platform's adapter says this chat
-shares it (lib/chat/board_share.py).
+The "[Feed since …]" line summarizes other chats in the owner's private chat (lib/chat/chat_elsewhere.py).
+Open loops (lib/board/) goes before it when the adapter shares the list (lib/chat/board_share.py).
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]", then "[Chat: …]");

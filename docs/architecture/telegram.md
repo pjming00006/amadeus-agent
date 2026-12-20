@@ -324,14 +324,14 @@ flowchart LR
   is unknown or the send fails because the group is unusable, the private reply gets one `↪️ Sent here` line
   with a reason and where to make the next request.
 
-### What happened elsewhere
+### Feed
 
-In the owner's private chat, a turn gets one background line about other chats and conversations
-since this conversation's last turn (`host/lib/chat/chat_elsewhere.py`). It's the first line of the turn's
-prompt, so it sits right under `[Now: …]` and `[Chat: …]`:
+In the owner's private chat, the Feed summarizes other chats and conversations since this conversation's
+last turn (`host/lib/chat/chat_elsewhere.py`). When there are updates, this line follows the chat headers
+and any [Open loops](open-loops.md) block.
 
 ```
-[Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
+[Feed since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
 ```
 
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /

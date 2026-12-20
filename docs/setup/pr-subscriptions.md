@@ -1,6 +1,6 @@
-# PR subscriptions: adding a repo
+# Add a repo for Subscriptions
 
-A conversation can follow a PR of any repo cloned in `~/workspace` whose GitHub webhook reaches this host
+A Subscription lets one conversation follow a PR of any repo cloned in `~/workspace` whose GitHub webhook reaches this host
 ([how it works](../architecture/pr-subscriptions.md)). For a repo other than this one:
 
 1. Give the agent the repo the way any repo is added ([repos](repos.md#giving-the-agent-repos)): clone it on the
@@ -20,8 +20,9 @@ A conversation can follow a PR of any repo cloned in `~/workspace` whose GitHub 
    webhook secret serves every repo.
 
 Without a webhook, subscribed PRs are checked only when the chat bridge starts (it scans every repo a dev job ran on
-or a live subscription follows). There is no polling timer. Same-repo `agent/*` PRs report new commits, ready for review, merged or
-closed, and the results of dev jobs on them. CI results, PR comments and reviews are not events.
+or a live Subscription follows). There is no polling timer. For same-repo `agent/*` PRs, the PR Subscription Feed reports new
+commits, readiness, merges, closures and dev job results, including review findings. CI results, PR comments
+and GitHub reviews alone don't trigger events.
 
 Follow a branch or job before its PR exists to get one event when the PR opens ready for review.
 With `pr.review`, that event can start a review once per commit SHA. An existing PR waits for the next
@@ -32,6 +33,6 @@ In chat, ask for it in your own words, for example "follow PR 12 in web-app and 
 The agent runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. Ask "what PRs am I following?"
 for `pr-sub list`.
 
-**Revoke** queues a request for up to 24 hours without waking the host. The subscription and any review
+**Revoke** queues a request for up to 24 hours without waking the host. The Subscription and any review
 grant remain active until the host cancels them. Only a closed card confirms cancellation. If the card
 is still open after 24 hours, tap **Revoke** again.

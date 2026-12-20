@@ -357,6 +357,10 @@ class SyncInJobTest(MainMoves, GitJobTest):
                       f"```json\n{json.dumps(review)}\n```"]
         job = self.run_job(task=task)
         self.assertEqual((job["verdict"], job["round"], job["followups"]), ("approve", 1, 1))
+        (report,) = job["review_reports"]
+        self.assertEqual(report["verdict"], "approve")
+        self.assertIn("[followup · R-STRICT-1]", report["findings"][0])
+        self.assertIn(report["findings"][0], self.gh.comments()[-1])
         self.assertEqual(self.roles(), ["dev", "review"])
         ((_, body),) = self.gh.bodies()
         self.assertIn("## Follow-ups\n", body)
@@ -456,6 +460,8 @@ class SyncInJobTest(MainMoves, GitJobTest):
         job = self.run_job()
         self.assertEqual(job["verdict"], "needs attention")
         self.assertIn("findings on the merge resolution", self.tg.texts()[-1])
+        self.assertEqual([r["round"] for r in job["review_reports"]], [1, "merge"])
+        self.assertIn("off-by-one in loop", job["review_reports"][-1]["findings"][0])
         self.assertIn("off-by-one in loop", self.tg.texts()[-1])
 
     def test_needs_decision_stops_for_the_owner(self):

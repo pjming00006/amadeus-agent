@@ -23,7 +23,7 @@ import host_config
 from devjobs import dev_job_git, review_policy
 from devjobs.dev_job_cards import MAX_ROUNDS, review_rounds
 from devjobs.dev_job_diff import write_piece, write_review_diff
-from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, format_findings
+from devjobs.dev_job_pr import EARLIER, FINAL, REASK, add_followups, find_review, finding_texts, format_findings
 from devjobs.dev_job_sync import NeedsAttention
 from devjobs.job_queue import job_action
 from tracing import tracing
@@ -143,8 +143,12 @@ class ReviewSteps:
     def post_review(self, rnd, result, commit):
         """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
         self.result = result
-        self.update(review_published=False, review_commit=commit)
+        # The decision digest shortens blocking findings and drops the rest. Keep the full round
+        # for the PR Subscription Feed. A later merge review only covers the resolution.
+        reviews = self.job.get("review_reports", []) if rnd == "merge" else []
+        review = {"round": rnd, "verdict": result["verdict"], "findings": finding_texts(result["findings"])}
         if self.gh and self.pr_number:
+            self.update(review_published=False, review_commit=commit)
             self.verify_pr("publish")
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
@@ -156,8 +160,12 @@ class ReviewSteps:
                 where = "the merge review" if rnd == "merge" else f"review round {rnd}"
                 self.fail(f"Could not publish {where} to GitHub (PR #{self.pr_number}). {str(e)[:300]}",
                           reason="review_publication")
-            self.update(review_published=True)
+            self.update(review_published=True, review_reports=[*reviews, review])
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
+        else:
+            # A Subscription by job can end with only a compare link.
+            review["unpublished"] = True
+            self.update(review_published=False, review_commit=commit, review_reports=[*reviews, review])
         if rnd != "merge":
             self.followup_findings.clear()  # full reviews report all still-open follow-ups
         for finding in result["findings"]:

@@ -33,11 +33,11 @@ flowchart LR
   - `ra-gpu` (root): `ra_common.activity.record("gpu", start | stop, started | done | refused, ...)`: a start
     that changed something, a refused start, a stop asked (`started`), the stop it later observed (`done`,
     actor `system`, once per run) and the stop asked at the host's power-off;
-  - `ra-turn` (root) for [PR subscriptions](pr-subscriptions.md): `github subscribe` (started) and `unsubscribe`
+  - `ra-turn` (root) for [Subscriptions](pr-subscriptions.md): `github subscribe` (started) and `unsubscribe`
     (cancelled or done, with the reason), `github pr_review` (started, request id the review job's id) when it signs
     a review under the `pr.review` grant, and `github pr_event` lines the chat bridge asks for (`sudo ra-turn note
     sub`, the bridge's main process only): `started` when an event matches, `noop` for a push kept while a job runs,
-    a silent `NO_UPDATE` or a skipped turn, `sent`, `failed`, `done` for a notice; request id the subscription's id,
+    a silent `NO_UPDATE` or a skipped turn, `sent`, `failed`, `done` for a notice; request id the Subscription's id,
     details fixed codes and ids only (`event`, `step`, `reason`, `job`, `pr`, `trace_id`);
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
@@ -53,8 +53,8 @@ flowchart LR
   build records its result with the full SHA, and passes it to the host as `RA_DEPLOY_SHA`, which `agentctl
   update` uses for its update / rollback events. So `merge()` and the bridge's decision lines
   (`host/lib/chat/chat_decisions.py`) fold the owner's `/deploy`, the result and a rollback into one request.
-- **In the owner's private chat.** The same reads feed the "[Elsewhere since …]" line with IDs, outcomes and
-  chat labels (`host/lib/chat/chat_elsewhere.py`, [telegram.md](telegram.md#what-happened-elsewhere)). Only the
+- **In the owner's private chat.** The same reads supply the "[Feed since …]" line with IDs, outcomes and
+  chat labels (`host/lib/chat/chat_elsewhere.py`, [telegram.md](telegram.md#feed)). Only the
   agent's own request events carry their origin (`conv`, `chat`). An owner's tap carries
   just the request id, so it's matched to its request, and owner commands and deploy results have no origin.
 - **Host half.** The root tools record through `ra_common.activity`: `from_audit()` maps `proposed`, `approved`,

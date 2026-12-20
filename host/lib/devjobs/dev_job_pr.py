@@ -127,15 +127,22 @@ def finding_location(finding):
     return f"{file}:{line}" if line else file
 
 
+def finding_texts(findings):
+    """One complete string per finding, as graded and printed on the PR."""
+    out = []
+    for i, f in enumerate(findings, 1):
+        rule = f" · {f['rule']}" if "model_severity" in f and "rule" in f else ""
+        text = f"{i}. [{f.get('severity', '?')}{rule}] {finding_location(f)}: {f.get('issue', '')}"
+        if f.get("fix"):
+            text += f"\n   Suggested fix: {f['fix']}"
+        out.append(text)
+    return out
+
+
 def format_findings(result, *, blocking_only=False):
     findings = blocking_findings(result) if blocking_only else result["findings"]
     out = [f"Reviewer summary: {result['summary']}", ""] if findings == result["findings"] else []
-    for i, f in enumerate(findings, 1):
-        rule = f" · {f['rule']}" if "model_severity" in f and "rule" in f else ""
-        out.append(f"{i}. [{f.get('severity', '?')}{rule}] {finding_location(f)}: {f.get('issue', '')}")
-        if f.get("fix"):
-            out.append(f"   Suggested fix: {f['fix']}")
-    return "\n".join(out)
+    return "\n".join(out + finding_texts(findings))
 
 
 def add_followups(body, findings, *, keep_existing=False):

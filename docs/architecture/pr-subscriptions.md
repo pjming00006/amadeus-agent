@@ -1,17 +1,18 @@
-# PR subscriptions
+# Subscription and PR Subscription Feed
 
-Part of the [architecture reference](../ARCHITECTURE.md). A subscription brings PR events and dev job results
-back to the owner's original conversation. See [adding a repo](../setup/pr-subscriptions.md) for setup.
+Part of the [architecture reference](../ARCHITECTURE.md). A Subscription links one conversation to one PR.
+The PR Subscription Feed brings PR events and dev job results back to that conversation.
+See [adding a repo](../setup/pr-subscriptions.md) for setup.
 
 ## Setting one up
 
 - Run `pr-sub subscribe --repo NAME (--pr N | --job ID | --branch agent/...) [--note TEXT] [--grant pr.review]`.
   The note keeps the owner's instructions for later events.
 - `agent-dev start ... --subscribe [--note TEXT] [--grant pr.review]` follows the new job's PR. The note defaults
-  to the job title. The subscription is signed and saved before queueing. A refusal queues nothing. If queueing
-  fails, the CLI cancels the subscription or leaves it inactive and gives the owner its ID to retry cancellation.
-- `pr-sub list` reads a snapshot without rewriting state. `pr-sub cancel ID` asks root to end the subscription.
-  These commands and subscription creation run only in the owner's chat turn. The client checks the turn.
+  to the job title. The Subscription is signed and saved before queueing. A refusal queues nothing. If queueing
+  fails, the CLI cancels the Subscription or leaves it inactive and gives the owner its ID to retry cancellation.
+- `pr-sub list` reads a snapshot without rewriting state. `pr-sub cancel ID` asks root to end the Subscription.
+  These commands and Subscription creation run only in the owner's chat turn. The client checks the turn.
   Root checks ancestry and recorded turn kinds before signing or accepting a cancellation. Deploy decisions
   have a quiet turn kind for this check (`ra_common/turn.py`, `kind_of(quiet=True)`).
 - Root keeps the signed repository, binding, note, grants and origin (chat, conversation, agent and account).
@@ -32,7 +33,7 @@ The bridge rechecks the clone, signed repository, GitHub client and both sides o
 - `--job ID` follows the PR the job opens or continues. Root checks the repository and PR or branch against
   its kept job. For older jobs whose signed copy has expired, use `--pr N` directly. A terminal job without
   a PR cannot be subscribed to. If a followed job ends without a PR,
-  the subscription ends after any final result, including a failure before the worker starts.
+  the Subscription ends after any final result, including a failure before the worker starts.
 - `--branch agent/...` follows the unique open same-repo PR with that exact head ref. Zero or multiple matches
   leave it waiting. The bridge checks again when it sends the FYI card, using GitHub's head filter.
 
@@ -46,15 +47,15 @@ over matching branches when deciding which jobs are covered (`dev_job_leases.sam
 ## Events
 
 `pr_sync` checks the current head, draft flag and state on webhook rescans and at bridge startup. Startup
-includes repos followed by live subscriptions. No periodic polling fallback is installed.
+includes repos followed by live Subscriptions. No periodic polling fallback is installed.
 
 - A new SHA, becoming ready for review, merging or closing produces one event. Changes found together share
   one event. Each head counts once. A merge or close is final. Root retains the state and event trace ID
-  so delivery can finish during a GitHub outage. A queued event alone cannot end a subscription.
-- A waiting `--branch` or `--job` subscription gets one `ready` event if the PR opens ready for review.
+  so delivery can finish during a GitHub outage. A queued event alone cannot end a Subscription.
+- A waiting `--branch` or `--job` Subscription gets one `ready` event if the PR opens ready for review.
   This works with or without a grant. An existing PR or a draft sets the baseline. When a running job
   opens the PR, its result covers the opening and there is no separate turn or review. If the job
-  finished before the PR opened, the subscription still gets the event even on the same SHA.
+  finished before the PR opened, the Subscription still gets the event even on the same SHA.
 - Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
   commit count when available, and old and new heads. A newly opened PR uses the job base when known,
   whether the opened scan or job completion arrives first. A continuation uses the branch's initial remote
@@ -63,15 +64,15 @@ includes repos followed by live subscriptions. No periodic polling fallback is i
 - `job_queue` calls `pr_subscriptions.job_ended` for job results. Approval, findings or failure produces
   one event. A failed job's event replaces the investigation. Its reply or fallback notice carries **Retry**.
   The investigation waits on the spool during activation. If the FYI card fails, normal failure handling resumes.
-- When a job needs a decision the oldest subscription resumes its conversation for the assessment. The owner
-  gets the usual card and choices in that chat. Other subscriptions report where the decision is pending.
+- When a job needs a decision the oldest Subscription resumes its conversation for the assessment. The owner
+  gets the usual card and choices in that chat. Other Subscriptions report where the decision is pending.
   A skipped assessment leaves one card with the findings, reason and buttons. Only the owner chooses.
-  The subscription that took the decision gets the outcome in the same chat, including retries and
+  The Subscription that took the decision gets the outcome in the same chat, including retries and
   the end of the four-hour hold. The bridge sends each `decision` event as a notice on its next poll,
-  without an agent turn. If the subscription ends or delivery fails, the notice goes through the
+  without an agent turn. If the Subscription ends or delivery fails, the notice goes through the
   usual dev chat route. With `/devchat off`, if the job started in the same unavailable group,
   the owner gets the notice privately. `pr_sub.decision` records the destination and delivery status.
-  For a job with a compare link and no PR, the decision card is the subscription's last event.
+  For a job with a compare link and no PR, the decision card is the Subscription's last event.
 
 The [trace](tracing.md) runs from `pr_sub.received` and `pr_sub.matched` through the turn and any review
 request. Root writes [activity](activity-log.md) for events and granted reviews with the same trace ID.
@@ -81,13 +82,20 @@ These records contain metadata only.
 
 `pr_sub_turns` verifies root's copy again when taking an event. It resumes the recorded agent and account in
 the original conversation. The prompt includes the owner's note, repo, PR, event, head, author, compare link
-and retained pushes. PR text and job errors are untrusted data inside a block with a fresh tag. Subscribed
-decisions read that context before the decision request.
+and retained pushes. PR text, job errors and review findings share one untrusted block with a fresh tag.
+Subscribed decisions read that context before the decision request.
+
+After posting a review, `dev_job_review.py` saves the round, verdict and every graded finding in the job's
+`review_reports`. The PR Subscription Feed gets the latest full round and any later merge review,
+including suggested fixes and advisory findings even on approval. It includes the job's followup count
+when present. If a job ends with only a compare link, the same review is marked unpublished.
+The agent can advise on each finding without tools. Finding count and length are uncapped.
+Older jobs may have only a shortened digest of blocking findings in `review_history` or `decision.history`.
 
 An exact `NO_UPDATE` reply, ignoring surrounding whitespace, sends no event message. The GPU readiness check
 runs without a warming notice. If the provider reports a missing session or the profile no longer matches,
-the owner gets one notice and the subscription ends. A usage limit or
-provider error skips this event with one notice. A nonterminal subscription stays active. There is no
+the owner gets one notice and the Subscription ends. A usage limit or
+provider error skips this event with one notice. A nonterminal Subscription stays active. There is no
 provider fallback for these turns because the owner subscribed from a specific session.
 If GitHub is unavailable after matching, the bridge sends a notice or decision digest to the verified
 destination without offering a review. Before the first pin, the signed branch and verified job suffice for
@@ -102,13 +110,13 @@ provider gets no shell, MCP tools or grant credentials.
 
 Only the bridge can attest a fresh GitHub observation to root. Root compares it with its protected baseline
 and records eligibility for an observed new head or ready transition on an open PR under the event trace ID.
-For a first observation, root checks that the signed subscription had no initial PR and that GitHub's
-`created_at` is later than the signed subscription time. A missing timestamp or a tie counts as a baseline.
+For a first observation, root checks that the signed Subscription had no initial PR and that GitHub's
+`created_at` is later than the signed Subscription time. A missing timestamp or a tie counts as a baseline.
 Baselines, job results, suppressed pushes and queue entries alone cannot authorize reviews.
 
 With `pr.review` and the same live head, the prompt offers the exact reply `REQUEST_PR_REVIEW`. The bridge
 then registers a separate child with `SUB/PR/HEAD` and runs only
-`agent-dev start --repo NAME --continue N --review-only`. Under the subscription lock root checks the pin,
+`agent-dev start --repo NAME --continue N --review-only`. Under the Subscription lock root checks the pin,
 grant, trace and fixed job fields and consumes the head once. The brief is fixed. Event text cannot supply
 risk decisions, dependencies or lease options. Finishing an event clears unused eligibility.
 

@@ -33,7 +33,7 @@ nightly timer deletes older sessions. Change it with `/settings set raw_log_rete
 uses it. The protected transcript store keeps its own 90 days. See
 [Raw CLI log retention](../architecture/chat-channels.md#raw-cli-log-retention).
 
-The open-loops board ([Open loops](../architecture/open-loops.md)) has three settings:
+[Open loops](../architecture/open-loops.md) has three settings:
 - `board_items_per_turn` (default 8, range 0 to 50): how many items each owner turn shows; `0` turns the block off.
 - `board_owner_ttl_days` (default `never`, or 1 to 365): days an item recording your own words is kept after its
   last update.

@@ -1,4 +1,4 @@
-"""Offline tests for the "[Elsewhere since …]" line (lib/chat/chat_elsewhere.py): what happened in other chats and
+"""Offline tests for the "[Feed since …]" line (lib/chat/chat_elsewhere.py): what happened in other chats and
 conversations, in front of a chat turn.
 
 - end to end: a task confirmed in a group -> one line in the owner's private conversation's next chat turn
@@ -58,7 +58,7 @@ class DigestTest(unittest.TestCase):
                  item(T0 - 50, "t2222", conv="bbbb0002", chat=OWNER, shown=["aaaa0001"]),
                  item(T0 - 40, "t3333", conv="bbbb0002", chat=OWNER)]
         line, shown, more = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
-        self.assertEqual(line, "[Elsewhere since 01:00: 01:59 task t3333 confirmed here (another conversation)]")
+        self.assertEqual(line, "[Feed since 01:00: 01:59 task t3333 confirmed here (another conversation)]")
         self.assertEqual((shown, more), (1, 0))
         self.assertEqual(ce.digest(items[:1], OWNER, "aaaa0001", T0 - 3600, "UTC", T0), ("", 0, 0))
 
@@ -66,13 +66,13 @@ class DigestTest(unittest.TestCase):
         items = [item(T0 - 600 + i * 60, f"t{i:04d}") for i in range(8)]
         line, shown, more = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
         self.assertEqual((shown, more), (5, 3))
-        self.assertTrue(line.startswith("[Elsewhere since 01:00: 01:57 task t0007 confirmed · 01:56 task t0006"))
+        self.assertTrue(line.startswith("[Feed since 01:00: 01:57 task t0007 confirmed · 01:56 task t0006"))
         self.assertTrue(line.endswith("01:53 task t0003 confirmed · +3 more]"))
 
     def test_local_time_zone_and_other_days(self):
         items = [item(T0 - 86000, "t1111", noted=T0 - 60), item(T0 - 120, "t2222")]
         line, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "America/Los_Angeles", T0)
-        self.assertEqual(line, "[Elsewhere since 17:00: 17:58 task t2222 confirmed · 12/03 18:06 task t1111 confirmed]")
+        self.assertEqual(line, "[Feed since 17:00: 17:58 task t2222 confirmed · 12/03 18:06 task t1111 confirmed]")
 
     def test_where_names_chats_from_the_cache_only(self):
         chat_titles.STATE.write_text(json.dumps({GROUP: {"title": 'Remi"nders]', "checked": T0, "seen": T0}}))
@@ -113,7 +113,7 @@ class DigestTest(unittest.TestCase):
                 for ev in (result, intent):
                     ce.note(st, ev, None, [], T0 - 60, T0 - 60)
                 line, _, _ = ce.digest(st.get("elsewhere", []), OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
-                expected = "[Elsewhere since 01:00: 01:59 task t1234 cancelled]" if outcome == "cancelled" else ""
+                expected = "[Feed since 01:00: 01:59 task t1234 cancelled]" if outcome == "cancelled" else ""
                 self.assertEqual(line, expected)
 
     def test_dev_jobs_from_their_records(self):
@@ -131,7 +131,7 @@ class DigestTest(unittest.TestCase):
         items = ce.job_items(T0 - 3600, jobs)
         self.assertEqual(sorted(i["rid"] for i in items), ["abc123", "m1lke7"])
         line, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
-        self.assertEqual(line, '[Elsewhere since 01:00: 01:59 job m1lke7 done (PR #125) in a group]')
+        self.assertEqual(line, '[Feed since 01:00: 01:59 job m1lke7 done (PR #125) in a group]')
 
 
 class WatermarkTest(unittest.TestCase):
@@ -150,11 +150,11 @@ class WatermarkTest(unittest.TestCase):
 
     def test_fresh_conversation_looks_back_two_hours_then_only_newer(self):
         items = [item(T0 - 3 * 3600, "t0old"), item(T0 - 3600, "t1new")]
-        self.assertEqual(self.run_turn(items, T0), "[Elsewhere since 00:00: 01:00 task t1new confirmed]\nhello")
+        self.assertEqual(self.run_turn(items, T0), "[Feed since 00:00: 01:00 task t1new confirmed]\nhello")
         self.assertEqual(self.state[OWNER]["elsewhere"], {"aaaa0001": T0})
         self.assertEqual(self.run_turn(items, T0 + 60), "hello", "already shown")
         late = items + [item(T0 - 300, "t2late", noted=T0 + 90)]  # an event read late (the bucket's poll)
-        self.assertEqual(self.run_turn(late, T0 + 120), "[Elsewhere since 02:01: 01:55 task t2late confirmed]\nhello")
+        self.assertEqual(self.run_turn(late, T0 + 120), "[Feed since 02:01: 01:55 task t2late confirmed]\nhello")
 
     def test_gone_conversations_lose_their_watermark(self):
         self.state[OWNER]["elsewhere"] = {"gone0000": T0 - 50, "bbbb0002": T0 - 50}
@@ -164,7 +164,7 @@ class WatermarkTest(unittest.TestCase):
     def test_never_older_than_lookback(self):
         self.state[OWNER]["elsewhere"] = {"aaaa0001": T0 - 3 * 86400}
         items = [item(T0 - 2 * 86400, "t0old", noted=T0 - 10), item(T0 - 3600, "t1new")]
-        self.assertEqual(self.run_turn(items, T0), "[Elsewhere since 12/04 02:00: 01:00 task t1new confirmed]\nhello")
+        self.assertEqual(self.run_turn(items, T0), "[Feed since 12/04 02:00: 01:00 task t1new confirmed]\nhello")
 
     def test_a_broken_digest_never_fails_the_turn(self):
         traces = self.dir / "traces"
@@ -197,7 +197,7 @@ class WatermarkTest(unittest.TestCase):
 
 
 def pin_clock(test, at):
-    """Run the test's clock from `at` (time.time and the activity log's event stamps), so the "[Elsewhere since
+    """Run the test's clock from `at` (time.time and the activity log's event stamps), so the "[Feed since
     HH:MM: …]" line doesn't depend on when the suite runs (near midnight UTC "since" is on the previous day and
     gets its date)."""
     start, real = time.time(), time.time
@@ -232,7 +232,7 @@ class BridgeTest(Base):
         self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1, "the asking conversation's own line")
         text = self.say("what's new?")
         first = text.splitlines()[0]
-        self.assertRegex(first, r'^\[Elsewhere since \d\d:\d\d: \d\d:\d\d task t9a1 confirmed in group '
+        self.assertRegex(first, r'^\[Feed since \d\d:\d\d: \d\d:\d\d task t9a1 confirmed in group '
                                 r'\(untrusted title\) "Reminders"\]$')
         self.assertNotIn("Remind me", first, "metadata only")
         self.assertNotIn("Elsewhere", self.say("and now?"), "once per conversation")
@@ -276,7 +276,7 @@ class BridgeJustAfterMidnightTest(BridgeTest):
         self.record("task", "confirm", "confirmed", "t9a1", "owner")
         self.tick()
         self.assertRegex(self.say("what's new?").splitlines()[0],
-                         r'^\[Elsewhere since 12/04 22:30: 00:30 task t9a1 confirmed in group '
+                         r'^\[Feed since 12/04 22:30: 00:30 task t9a1 confirmed in group '
                          r'\(untrusted title\) "Reminders"\]$')
 
 

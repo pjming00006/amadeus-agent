@@ -2,7 +2,7 @@
 
 In the owner's private chat, a turn gets, after its time, chat and optional context-size headers, at most one line like
 
-    [Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
+    [Feed since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
 
 newest first, at most MAX_ITEMS items ("+N more" for the rest), times in the owner's zone (chat_reactions.when),
 chat names from chat_titles' cache (no getChat in a turn). No line when nothing happened. The digest contains
@@ -194,7 +194,7 @@ def digest(items, chat_key, conv_id, since, tz, now):
     mine.sort(key=lambda i: -int(i.get("at") or 0))
     shown, more = mine[:MAX_ITEMS], len(mine) - MAX_ITEMS
     parts = [text_of(i, chat_key, tz, now) for i in shown] + ([f"+{more} more"] if more > 0 else [])
-    return f"[Elsewhere since {chat_reactions.when(since, tz, now)}: {' · '.join(parts)}]", len(shown), max(more, 0)
+    return f"[Feed since {chat_reactions.when(since, tz, now)}: {' · '.join(parts)}]", len(shown), max(more, 0)
 
 
 def since_for(chat, conv_id, now):

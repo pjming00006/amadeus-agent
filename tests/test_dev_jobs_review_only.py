@@ -90,11 +90,16 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         self.assertIn("· review only", dev_jobs.describe(job))
 
     def test_findings_are_posted_and_left_to_the_author(self):
-        self.steps = [REVIEW_CHANGES]
+        issue = "A long explanation. " * 30 + "The loop skips the last item."
+        self.steps = [REVIEW_CHANGES.replace("off-by-one in loop", issue)]
         job = self.review_only()
         self.assertEqual((job["status"], job["verdict"]), ("done", "changes"))
         self.assert_review_only(job)
         self.assertIn("round 1/1: 🔁 Changes requested", self.gh.comments()[-1])
+        finding = f"1. [major] host/x.py:7: {issue}\n   Suggested fix: use range(n)"
+        self.assertIn(finding, self.gh.comments()[-1])
+        self.assertEqual(job["review_reports"], [{"round": 1, "verdict": "changes", "findings": [finding]}])
+        self.assertLess(len(job["review_history"][0]["findings"][0]), len(issue))
         last = self.tg.texts()[-1]
         self.assertIn("review has findings", last.splitlines()[0])
         self.assertIn("The review is on the PR. The PR's author pushes the fixes", last)
