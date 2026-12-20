@@ -196,9 +196,12 @@ runner, PR sync/validate, the pre-push guard):
   More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
   refused `off` / `bad_event`), `decision.reconcile` (a delayed move proposal links to the original push trace
   through `origin_trace_id`, `request_id` and `card_id`), and `decision.catch_up` (the read of the activity log before a chat turn; `error`
-  on a timeout) (tool `bridge`); `elsewhere.digest` (tool `bridge`: the "[Feed since …]" line, meta
-  `items`, `more` counts); `board.context` (tool `bridge`: the "[Open loops …]" block, meta
-  `shown`, `total`, `chars`; `error` with the exception's class) and `loops.list`, `loops.add`, `loops.update`,
+  on a timeout) (tool `bridge`). Two bridge actions share the turn's `trace_id` for joins to tokens and cost.
+  `elsewhere.digest` records Feed `chars`, `items` shown, `more` omitted, `subscriptions` among those shown and
+  `chat_kind` (`private` or `non-private`). An empty Feed has zero counts. A disabled Feed records
+  `skipped` with reason `setting_off`. `board.context` records Open loops `chars`, `shown`, `total` and counts
+  by author among those shown (`system`, `agent`, `owner`). Neither includes item text. Errors carry the
+  exception class. The command records `loops.list`, `loops.add`, `loops.update`,
   `loops.close` (tool `loops`, one per run of the `loops` command: meta `turn_kind`, `author`, `chars`, `total`,
   `owner` counts; refused `bad_args`, `read_only`, `not_owner_turn`, `turn_kind`, `sandboxed`, `not_found`, `text_too_long`,
   `board_full` ...; never the item's text, id or space; [Open loops](open-loops.md)); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
@@ -244,6 +247,11 @@ runner, PR sync/validate, the pre-push guard):
   decision's own as its `origin_trace_id`. Never the note, PR text or branch names
   ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
   `finding_chars` at start, the count and total length of the supplied finding texts.
+  `elsewhere.add` tracks each saved Feed entry from activity or a Subscription. Dev job summaries come
+  directly from job records at read time. `board.add`,
+  `board.update` and `board.close` track the system item's lifecycle. These actions record `sub` and
+  `item` IDs, outcome and any failure reason. Activity entries have no `sub`. A full board records `refused` with reason `board_full`
+  and no item ID.
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
@@ -399,6 +407,10 @@ and close only with the corresponding owner switch and authorization. Compare th
 `/srv/agent/traces/actions/` with the originating turns, request IDs and laptop session ID.
 
 #### Analytics (DuckDB)
+
+`marts.mart_turn_start_context` includes `feed_chars_per_turn` and `open_loops_chars_per_turn`.
+Each is the daily mean by entry, role, provider and model. Attempts under the same chat trace share
+the same context. Missing sizes count as zero, including turns before size tracking began.
 
 A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
 (as the agent user, `host/lib/tracing/trace_analytics.py`) runs the SQL in `host/analytics/`: each

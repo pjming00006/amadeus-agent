@@ -34,7 +34,7 @@ import named_profiles
 from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
-from devjobs import pr_subscriptions as core
+from devjobs import pr_sub_context, pr_subscriptions as core
 from devjobs.dev_job_pr import format_review_reports
 from devjobs.pr_sub_binding import binding, lookup, waiting_branch
 from ra_common import grants
@@ -70,6 +70,9 @@ def tick(bridge, now=None):
 def _tick(bridge, now):
     with core.locked() as st:
         core.prune(st, now)
+        for sub in st["subs"].values():
+            if sub["status"] == "active" and "loop_id" not in sub:  # active before this feature shipped
+                pr_sub_context.board(sub, sub.get("trace_id"), sub["events"][-1] if sub["events"] else None)
         # Take notices before sending, like take_event. They need no agent turn or free session.
         outcomes = [(sub, ev) for sub in st["subs"].values() for ev in sub["events"] if ev.get("kind") == "decision"]
         for sub, ev in outcomes:
@@ -136,6 +139,8 @@ def deliver_outcome(bridge, sub, ev):
     if reason:
         fallback = {"id": ev["job"], "trace_id": trace_id, "chat_id": default}
         core.send_dev_outcome(fallback, bridge.notices, bridge.owner, ev["text"])
+    if not reason:
+        sub["origin"] = kept["origin"]
     core.note(sub, ev, "failed" if reason else "delivered", reason)
 
 
@@ -202,6 +207,8 @@ def send_card(bridge, sub):
         if record and record.get("status") == "new":
             record.update(status="active", card={"chat_id": message.destination.chat_id if message.destination else chat,
                                                  "message_id": message.message_id, "text": text, "open": True})
+            record.update(repo=kept["repo"], origin=kept["origin"])
+            pr_sub_context.activate(st, record, trace_id)
     core.trace("card", "ok", None, trace_id, sub=sid)
 
 
@@ -439,6 +446,7 @@ def take_decision(job_id):
         core.trace("turn", "skipped", "unverified", ev["trace_id"], sub=record["id"])
         core.end(record["id"], "unverified", ev["trace_id"])
         return None, record, ev  # keep the decision card, with no provider call
+    record["origin"] = kept["origin"]
     core.note(record, ev, "matched")
     return kept, record, ev
 
@@ -704,6 +712,7 @@ def run(tb, notices, agents, msg, state, lock):
         if refused:
             core.end(sub["id"], "unverified", trace_id)
         return log(f"PR subscription {sub['id']}: root's copy unavailable: {problem}")
+    sub["origin"] = kept["origin"]
     chat_id = str(kept["origin"]["chat_id"])
     if str(msg.get("chat_id")) != chat_id:  # queued for another chat than root's: nothing goes there
         core.trace("turn", "skipped", "chat_mismatch", trace_id, sub=sub["id"])

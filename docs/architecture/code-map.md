@@ -206,13 +206,13 @@ host/lib/chat/group_cards.py     owner-authorized group conversation pins: lifec
 host/lib/chat/todos.py           the owner's fired to-dos (agent-tasks create --todo): one occurrence per (task, due) in
                             todos.json until cleared, card text, Clear button; written only by group_cards' worker
 host/lib/chat/chat_elsewhere.py  "[Feed since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
-                            turn in the private chat, from chat_decisions' activity reads and job records
+                            turn, from activity reads, job records and Subscription updates
 host/lib/board/__init__.py  Open loops (docs/architecture/open-loops.md): one global list of what is in
                             progress, waiting, not to be touched or unfinished, shared by every owner conversation
 host/lib/board/store.py     its items (id, text <= 200, author, space label, created/updated), expiry from the last
                             update (board_owner_ttl_days / board_agent_ttl_days), order and cap, which turn kinds may write
 host/lib/board/context.py   its one turn-context provider: the "[Open loops …]" block in front of an owner turn
-host/lib/chat/board_share.py     does this conversation share the board? asks the platform's adapter (none: no)
+host/lib/chat/board_share.py     asks the adapter about Open loops and the Feed switch for this conversation
 host/lib/chat/telegram_board.py  Telegram's answer: every owner chat (private or group) shares it
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat/gpu_wake.py        before a turn of an agent whose provider_features says "local-model": `sudo ra-gpu
@@ -283,6 +283,7 @@ host/lib/devjobs/pr_subscriptions.py  Subscriptions (docs/architecture/pr-subscr
                             from the owner's chat turn, events from each pr_sync scan
                             and from a job's end (job_queue.finish_job), the PR pinned with root,
                             activity lines through root (ra-turn note sub)
+host/lib/devjobs/pr_sub_context.py    short Subscription updates for the Feed and host-managed Open loops items
 host/lib/devjobs/pr_sub_binding.py    identifies the PR for --pr, --job or --branch and verifies worker matches
                             during rescans and delivery
 host/lib/devjobs/pr_sub_turns.py      PR Subscription Feed, FYI card with Revoke, one read-only "prsub" turn per event in

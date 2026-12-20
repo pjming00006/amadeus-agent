@@ -8,4 +8,8 @@ from chat import chat_kind
 
 
 def shares_board(chat_key):
-    return chat_kind.classify("telegram", chat_key) in ("private", "group")
+    return feed_kind(chat_key) is not None
+
+
+def feed_kind(chat_key):
+    return {"private": "private", "group": "non-private"}.get(chat_kind.classify("telegram", chat_key))

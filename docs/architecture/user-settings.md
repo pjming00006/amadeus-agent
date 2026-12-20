@@ -2,7 +2,10 @@
 
 The owner can change runtime preferences for the whole install. The registry in
 `ra_common/user_settings.py` defines each setting's type, validation, default source and approval risk.
-The first setting is `timezone`, an IANA time zone.
+The time zone uses an IANA name. `feed_private` and `feed_non_private` each take `on` (default) or `off`.
+The platform adapter selects the switch for each owner conversation. The time header, [Feed](telegram.md#feed)
+and [Open loops](open-loops.md) share one settings read per turn. If storage is unavailable, the Feed uses
+its default. Both `/settings` and `sudo ra-settings show` show the switches and their sources.
 A setting with a `never` text (`Setting.never`, e.g. expiry times for Open loops) also takes the value `never`,
 stored as that string and shown as "never (<its text>)" (`limit_text()`).
 

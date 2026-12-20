@@ -27,7 +27,7 @@ import time
 
 import host_config  # same directory
 from chat import dev_chat
-from devjobs import dev_job_git, dev_job_leases, dev_job_recovery
+from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
 from devjobs.dev_job_cards import parse_time
 from devjobs.pr_sub_binding import Refused, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup
 from ra_common import signed as ra_signed
@@ -55,6 +55,13 @@ def trace(step, outcome, reason, trace_id, **meta):
 
 def note(sub, ev, step, reason=None, **meta):
     """One activity line for an event (root writes it: `ra-turn note sub`, the chat bridge only). Best effort."""
+    if step == "delivered":
+        try:
+            with locked() as st:
+                pr_sub_context.feed(st, sub, ev)
+        except Exception as exc:  # noqa: BLE001 (Feed storage must not block activity or ending the Subscription)
+            tracing.write_action("pr_sub", "elsewhere.add", "error", type(exc).__name__, ev.get("trace_id"),
+                                 sub=sub["id"], item=ev.get("id"))
     _, problem, _ = turn_record.note_sub(sub["id"], ev["kind"], step, trace_id=ev.get("trace_id"), reason=reason,
                                          job=meta.get("job") or ev.get("job"), pr=meta.get("pr") or bound_pr(sub))
     if problem:
@@ -116,8 +123,11 @@ def bind_label(bind):
     return f"the PR of branch {bind['branch']}"
 
 
-def end_local(sub, ended, trace_id):
+def end_local(st, sub, ended, trace_id):
     """Apply root's recorded ending under the lock. A fresh confirmation allows another card edit."""
+    if sub.get("status") == "active":
+        pr_sub_context.feed(st, sub, {"kind": "end", "reason": ended["reason"], "trace_id": trace_id})
+        pr_sub_context.board(sub, trace_id, close=True)
     # Dropping an undelivered result must not suppress the job's ordinary failure report.
     pending = {ev.get("job") for ev in sub["events"] if ev.get("kind") == "job"}
     sub["jobs"] = [jid for jid in sub.get("jobs", []) if jid not in pending]
@@ -297,7 +307,7 @@ def discard(sid, trace_id=None):
     with locked() as st:
         sub = st["subs"].get(sid)
         if sub and sub.get("card", {}).get("open"):
-            end_local(sub, reply["ended"], trace_id)
+            end_local(st, sub, reply["ended"], trace_id)
         else:
             st["subs"].pop(sid, None)
     trace("cancel", "ok", "job_not_queued", trace_id, sub=sid)
@@ -347,7 +357,7 @@ def cancel(sid):
     with locked() as st:
         sub = st["subs"].get(sid)
         if sub:
-            end_local(sub, reply["ended"], trace_id)
+            end_local(st, sub, reply["ended"], trace_id)
     trace("cancel", "ok", None, trace_id, sub=sid)
     return sub
 
@@ -525,7 +535,8 @@ def changed(kept, facts, ended, trigger, scan_trace):
             # A delivered result already carried this protected head, even if local history was rewound.
             sub["shas"].append(head)
         opened_ready = False
-        if not sub.get("pr") or bound_pr(sub) != facts["number"]:
+        newly_bound = not sub.get("pr") or bound_pr(sub) != facts["number"]
+        if newly_bound:
             job = job_failures().load(busy) if busy else None
             opened_ready = ra_signed.opened_ready(kept, facts) and (not busy or finished_before_open(job, facts))
             adopt(sub, facts, job_base(job or {}))
@@ -548,6 +559,7 @@ def changed(kept, facts, ended, trigger, scan_trace):
             seen["head"] = head
         if opened_ready or (seen.get("draft") and not facts["draft"] and facts["state"] == "open"):
             changes.append("ready")
+        draft_changed = seen.get("draft") != facts["draft"]
         seen["draft"] = facts["draft"]
         if facts["state"] in ("merged", "closed") and seen.get("state") == "open":
             changes.append(facts["state"])
@@ -572,6 +584,9 @@ def changed(kept, facts, ended, trigger, scan_trace):
                                                  trace_id=event["trace_id"] if event else scan_trace)
             if problem:
                 raise Refused("pin_refused", "root could not verify the PR observation")
+        if sub["status"] == "active" and (newly_bound or draft_changed or notes):
+            latest = notes[-1][0] if notes else None
+            pr_sub_context.board(sub, latest["trace_id"] if latest else scan_trace, latest)
         record = json.loads(json.dumps(sub))
     return [(record, *n) for n in notes]
 
@@ -685,8 +700,11 @@ def job_ended(job):
                     add_job_event(sub, job, result, head, decision_turn=result == "decision" and i == 0)
                 elif sub["bind"].get("job") == job["id"] and not bound_pr(sub) and not any(
                         e.get("last") for e in sub["events"]):
-                    sub["events"].append(new_event("ended", "job_end", job.get("trace_id"), sub,
-                                                   reason="no_pr", last=True, job=job["id"]))
+                    ev = new_event("ended", "job_end", job.get("trace_id"), sub,
+                                   reason="no_pr", last=True, job=job["id"])
+                    sub["events"].append(ev)
+                    if sub["status"] == "active":
+                        pr_sub_context.board(sub, ev["trace_id"], ev)
     except Exception as e:  # noqa: BLE001  (the worker goes on)
         log(f"PR subscriptions: job {job.get('id')}: {e!r}")
 
@@ -709,21 +727,31 @@ def add_job_event(sub, job, result, head, decision_turn=False):
         sub["seen"]["head"] = head
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
-                   old=old, pushes=sub["pushes"], last=no_pr, decision_turn=decision_turn)
+                   old=old, pushes=sub["pushes"], last=no_pr, decision_turn=decision_turn,
+                   **pr_sub_context.review_counts(job))
     sub["pushes"] = []
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)
+    if sub["status"] == "active":
+        pr_sub_context.board(sub, ev["trace_id"], ev)
 
 
 def queue_decision_outcome(job, text):
     """Only the subscription that took the decision turn gets its notices, including retries and late choices."""
     try:
         with locked() as st:
+            outcome = {"kind": "decision", "decision": (job.get("decision") or {}).get("state"), "job": job["id"]}
+            target = next((s for s in st["subs"].values() if live(s) and job["id"] in s.get("decisions", [])), None)
+            trace_id = job.get("trace_id")
+            if target:
+                ev = new_event(trigger="job_decision", origin_trace_id=trace_id, sub=target, text=text, **outcome)
+                target["events"].append(ev)
+                trace_id = ev["trace_id"]
+            # Every conversation following this decision should stop showing it as pending.
             for sub in st["subs"].values():
-                if live(sub) and job["id"] in sub.get("decisions", []):
-                    sub["events"].append(new_event("decision", "job_decision", job.get("trace_id"), sub,
-                                                   job=job["id"], text=text))
-                    return True
+                if sub["status"] == "active" and sub.get("loop_decision") == job["id"]:
+                    pr_sub_context.board(sub, trace_id, outcome)
+            return bool(target)
     except Exception:  # noqa: BLE001  (a broken store must not suppress the ordinary notice)
         trace("decision", "error", "queue_failed", job.get("trace_id"), job_id=job["id"])
     return False
@@ -778,7 +806,7 @@ def end(sid, reason, trace_id=None):
     with locked() as st:
         sub = st["subs"].get(sid)
         if sub:
-            end_local(sub, reply["ended"], trace_id)
+            end_local(st, sub, reply["ended"], trace_id)
     _ending.pop(sid, None)
     trace("end", "ok", reply["ended"]["reason"], trace_id, sub=sid)
     return reply

@@ -1,13 +1,15 @@
 # User settings
 
-- Send `/settings` to see your time zone and whether it comes from a stored choice or the Terraform default.
+- Send `/settings` to see your time zone, both Feed switches and the source of each value.
+- Use `/settings set feed_non_private off` to hide the Feed in groups or `/settings set feed_private off`
+  to hide it in private chats. Both default to `on`. Each switch leaves Open loops and PR event turns alone.
 - Send `/settings set timezone Asia/Tokyo` to change it. Use an IANA name such as `Europe/Paris`.
 - If the agent proposes a change, tap **Apply** or **Discard** in the private chat.
 
 Once confirmed, the new zone applies to the next turn, host tools and newly created reminders. Existing
 schedules keep their original zone. Set `timezone` in `terraform.tfvars` to choose the install default.
 
-On the host, `sudo ra-settings show` reads the setting and `sudo ra-settings propose timezone Asia/Tokyo`
+On the host, `sudo ra-settings show` shows the same settings and `sudo ra-settings propose timezone Asia/Tokyo`
 asks for your approval. Proposals use the shared approval key. If the install has no key yet, run
 `make email-approval-key` from the repo on your laptop once.
 
@@ -37,7 +39,8 @@ uses it. The protected transcript store keeps its own 90 days. See
 - `board_items_per_turn` (default 8, range 0 to 50): how many items each owner turn shows; `0` turns the block off.
 - `board_owner_ttl_days` (default `never`, or 1 to 365): days an item recording your own words is kept after its
   last update.
-- `board_agent_ttl_days` (default 3, or 1 to 365, or `never`): the same for the agent's (and system) items.
+- `board_agent_ttl_days` (default 3, or 1 to 365, or `never`): the same for agent items.
+  The host keeps Subscription items open until the Subscription ends.
 Change one with `/settings set board_agent_ttl_days 7` or `/settings set board_owner_ttl_days never`. A TTL change
 applies to every item at once, counted from each item's last update.
 

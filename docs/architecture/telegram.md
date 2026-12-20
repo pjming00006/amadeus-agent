@@ -326,9 +326,11 @@ flowchart LR
 
 ### Feed
 
-In the owner's private chat, the Feed summarizes other chats and conversations since this conversation's
+In owner chats, the Feed summarizes other chats and conversations since this conversation's
 last turn (`host/lib/chat/chat_elsewhere.py`). When there are updates, this line follows the chat headers
-and any [Open loops](open-loops.md) block.
+and any [Open loops](open-loops.md) block. The platform adapter selects the [setting](user-settings.md)
+through `board_share.feed_kind`. Telegram uses `feed_private` for private chats and `feed_non_private` for
+groups. Both default to `on`. Platforms without an adapter get no Feed.
 
 ```
 [Feed since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
@@ -336,26 +338,27 @@ and any [Open loops](open-loops.md) block.
 
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /
   cancelled, deploy result and rollback, email sent / discarded, Drive share done, calendar change approved,
-  repo created, ra-app request approved; plus dev jobs queued / done / failed. No pure reads, no refusals.
+  repo created, ra-app request approved, dev jobs queued / done / failed, and [Subscription](pr-subscriptions.md)
+  starts, delivered events and endings. Each Subscription appears only outside its own conversation.
 - **Not repeated here:** a request made in this conversation (its decision lines say it) and anything
   `chat_decisions` put in this conversation as a line (e.g. a deploy result in the owner's current one).
 - Each item shows a source, ID, outcome, PR number when available and where it happened. Cached group titles
   are quoted, capped at 64 characters and marked as untrusted.
 - **Where it comes from, fast:** no S3 read of its own. `chat_decisions` already reads both halves of the
   activity log (and gets the pushes, plus a turn's catch-up) and hands every new event to `chat_elsewhere.note()`,
-  which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn only reads that file (written
-  atomically, so no lock and no wait on a running S3 read) and the dev job records changed since the window
+  which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn reads that file (written
+  atomically, so no lock and no wait on a running S3 read), the Subscription digest and dev job records changed since the window
   opened (`~/.local/state/remote-agent/jobs/`). An event's origin: the agent's request carries its
   conversation and chat (`RA_CONV_ID` / `RA_CHAT_ID` via `ra_common.activity.origin()` and the Lambda's
   `tasks.request_origin`); the owner's tap only carries the request id and takes its request's origin. The
   owner's own commands (`/at`, `/every`, `/deploy`) have none: they show in every conversation.
-- **Watermark** per conversation in the chat state (`"elsewhere": {conv_id: epoch}`), moved at each chat turn;
+- **Watermark** per conversation in the chat state (`"elsewhere": {conv_id: epoch}`), moved at each enabled chat turn;
   an item counts when the bridge noted it after that (an event read late still shows once). A fresh
   conversation looks back 2 h, none more than 24 h. At most 5 items, newest first, `+N more` for the rest, times
   in the owner's zone.
 - **Never fails a turn:** any problem is logged and traced (`elsewhere.digest`, outcome `error`, the exception's
-  class), and the turn goes on without the line. A turn with a line traces `elsewhere.digest` `ok` with
-  `items` / `more` counts. Only chat turns get it (not scheduled tasks, mail, job-failure or decision turns).
+  class), and the turn goes on without the line. Enabled turns [trace](tracing.md) the size and counts. Disabled turns trace `setting_off`.
+  Only chat turns get it (not scheduled tasks, mail, job-failure or decision turns).
 - The agent's instructions (`lib/prompts/agent-tasks.md`) call it background, not a request.
 
 ### Conversations (reply-to-switch)

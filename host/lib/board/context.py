@@ -2,7 +2,7 @@
 
     [Open loops, shared by the owner's chats (owner items first, 3 of 11; `loops list` for all):
     - a1b2c3 · owner · 12/18 22:10 · wait until the migration is done before deploying
-    - d4e5f6 · agent · 12/19 08:02 · [ops] PR #331 waits for review round 2
+    - d4e5f6 · agent · 12/19 08:02 · [ops] Ask the owner before merging PR #331
     - …]
 
 Owner items come first, then the rest, each most recently updated first, at most board_items_per_turn (default 8;
@@ -13,7 +13,7 @@ Which conversations get it is the caller's: the chat bridge asks its platform's 
 (lib/chat/board_share.py) and passes the answer as `shares`. Nothing here knows a platform or a group.
 
 Never fails a turn: any problem is logged and traced (action "board.context", outcome "error", the exception's
-class name) and the turn goes on without the block. A turn with a block traces "ok" with shown/total counts only.
+class name) and the turn goes on without the block. A turn with a block traces "ok" with the size and item counts.
 """
 
 import time
@@ -58,11 +58,14 @@ def for_turn(text, shares, tz_name, trace_id=None, now=None, board=None, cfg=Non
         if not stored:
             return text
         cfg = cfg or store.settings()
-        out, shown, total = block(store.ordered(store.live(stored, cfg, now)), cfg.per_turn, tz_name, now)
+        items = store.ordered(store.live(stored, cfg, now))
+        out, shown, total = block(items, cfg.per_turn, tz_name, now)
         if not out:
             return text
         tracing.write_action("bridge", "board.context", "ok", None, trace_id, shown=shown, total=total,
-                             chars=len(out))
+                             chars=len(out), system=sum(i["author"] == "system" for i in items[:shown]),
+                             agent=sum(i["author"] == "agent" for i in items[:shown]),
+                             owner=sum(i["author"] == "owner" for i in items[:shown]))
         return f"{out}\n{text}"
     except Exception as e:  # noqa: BLE001  (background context only: never fail a turn)
         host_config.log(f"board: no block for this turn: {e!r}")

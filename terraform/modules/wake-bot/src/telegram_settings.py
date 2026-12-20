@@ -68,8 +68,7 @@ def command(text, chat, user, date, update_id, headers):
                 reply = Detailed.build(summary, "\n\n".join(quotas) + "\n\nSystem ceilings (read-only)\n"
                                        + "\n".join(user_settings.SYSTEM_CEILINGS))
             elif not args:
-                value, source = store.effective("timezone")
-                reply = notice("⚙️ User settings", ("Time zone", f"{value} ({source})"),
+                reply = notice("⚙️ User settings", *store.preferences(),
                                "See /settings limits for operational quotas.")
             else:
                 if len(args) != 3 or args[0] != "set":

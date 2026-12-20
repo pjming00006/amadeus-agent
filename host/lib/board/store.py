@@ -4,7 +4,8 @@ An item: {"id" (6 hex), "text" (one line, at most TEXT_MAX characters), "author"
 "space" (optional neutral label of a space or chat, never used to pick who sees it), "created", "updated" (epoch
 seconds)}. "expires" isn't stored: it is "updated" plus the author's TTL under the owner's current settings
 (board_owner_ttl_days for owner items, board_agent_ttl_days for agent and system items; "never": no expiry), so a
-settings change applies to every item at once. Expired items are hidden on read and dropped at the next write.
+settings change applies at once. A host item linked by "subscription" stays until the host closes it.
+Expired items are hidden on read and dropped at the next write.
 
 The file (STORE, the agent user's state dir) is rewritten atomically under an flock (LOCK), so two turns that write
 at once don't lose each other's change. At most MAX_LIVE live items: past that an add is refused until something is
@@ -92,8 +93,11 @@ class Settings:
 def settings(loader=None):
     """The board's three settings from one read of the owner's runtime settings (once per bridge turn)."""
     def read():
-        store = (loader or host_config.owner_settings_store)()
-        state, _ = store.read()
+        if loader:
+            store = loader()
+            state, _ = store.read()
+        else:
+            store, state = host_config.owner_settings_snapshot()
         return Settings(store.effective(PER_TURN, state)[0], store.effective(OWNER_TTL, state)[0],
                         store.effective(AGENT_TTL, state)[0], True)
 
@@ -141,6 +145,8 @@ def ttl_days(author, cfg):
 
 def expires(item, cfg):
     """Epoch seconds the item expires at, or None (never, or the settings are unknown)."""
+    if item.get("subscription"):
+        return None  # the host closes this item when its Subscription ends
     days = ttl_days(item.get("author"), cfg)
     if not cfg.known or days == user_settings.NEVER or type(days) is not int:
         return None
@@ -201,13 +207,15 @@ class Board:
             yield items
             host_config.write_json(self.path, {"v": 1, "items": items}, mode=0o600, unique_temp=True)
 
-    def _find(self, items, item_id):
+    def _find(self, items, item_id, subscription):
         for i in items:
             if i["id"] == item_id:
+                if i.get("subscription") != subscription:
+                    raise Refused("managed_item", "Only the host can change its Subscription item.")
                 return i
         raise Refused("not_found", f"Not changed: no open item {item_id!r} (closed, expired or never there).")
 
-    def add(self, text, author, cfg, space=None, now=None):
+    def add(self, text, author, cfg, space=None, now=None, *, subscription=None):
         now = int(now or time.time())
         if author not in AUTHORS:
             raise Refused("bad_author", f"Not changed: author is one of {', '.join(AUTHORS)}.")
@@ -221,10 +229,13 @@ class Board:
             while item_id in ids:
                 item_id = secrets.token_hex(3)
             item = {"id": item_id, "text": text, "author": author, "space": space, "created": now, "updated": now}
+            if subscription:
+                item["subscription"] = subscription
             items.append(item)
         return item
 
-    def update(self, item_id, cfg, text=None, author=None, space=None, clear_space=False, now=None):
+    def update(self, item_id, cfg, text=None, author=None, space=None, clear_space=False, now=None,
+               *, subscription=None):
         """New text (author: whose words they are, default agent), a new or no space, or nothing: a touch that
         restarts its expiry. The author changes only with the text."""
         now = int(now or time.time())
@@ -234,7 +245,7 @@ class Board:
                 raise Refused("bad_author", f"Not changed: author is one of {', '.join(AUTHORS)}.")
         space = clean_space(space)
         with self._changing(cfg, now) as items:
-            item = self._find(items, item_id)
+            item = self._find(items, item_id, subscription)
             if text is not None:
                 item["text"], item["author"] = text, author
             if clear_space:
@@ -244,9 +255,9 @@ class Board:
             item["updated"] = now
         return item
 
-    def close(self, item_id, cfg, now=None):
+    def close(self, item_id, cfg, now=None, *, subscription=None):
         now = int(now or time.time())
         with self._changing(cfg, now) as items:
-            item = self._find(items, item_id)
+            item = self._find(items, item_id, subscription)
             items.remove(item)
         return item
