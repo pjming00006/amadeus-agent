@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -497,7 +498,7 @@ class LiveTest(unittest.TestCase):
     def check_initial_flood(self, chat, method):
         with patch.object(self.client, "preview_call", return_value=FLOOD) as request, \
                 patch.object(telegram_preview, "time", wraps=time) as clock:
-            clock.monotonic.return_value = time.monotonic()
+            clock.monotonic.return_value = math.ceil(time.monotonic())
             clock.sleep.return_value = None
             self.begin(chat)
             preview = self.bridge.running[str(chat)].preview
@@ -530,7 +531,7 @@ class LiveTest(unittest.TestCase):
             return original(method, params, preview)
 
         with patch.object(self.client, "_request", request), patch.object(telegram_preview, "time", wraps=time) as clock:
-            clock.monotonic.return_value = time.monotonic()
+            clock.monotonic.return_value = math.ceil(time.monotonic())
             clock.sleep.side_effect = log.append
             self.complete()
         self.assertEqual(log, [("editMessageText", 91), 90, ("editMessageText", 91), 90,
@@ -548,7 +549,7 @@ class LiveTest(unittest.TestCase):
                 patch.object(telegram_preview, "time", wraps=time) as clock:
             threads.Timer = Mock()
             preview.target.interval = 0
-            clock.monotonic.return_value = time.monotonic()
+            clock.monotonic.return_value = math.ceil(time.monotonic())
             os.write(gate, b"p")
             self.wait(lambda: not preview.worker.is_alive())
             self.assertEqual(request.call_args.args[0], "editMessageText")
@@ -601,7 +602,7 @@ class LiveTest(unittest.TestCase):
 
         with patch.object(self.client, "call", send), patch.object(tb, "answer_of", return_value=(text, process)), \
                 patch.object(telegram_preview, "time", wraps=time) as clock:
-            clock.monotonic.return_value = time.monotonic()
+            clock.monotonic.return_value = math.ceil(time.monotonic())
             clock.sleep.side_effect = log.append
             os.write(self.runs[-1][1], b"x")
             self.wait(lambda: not self.bridge.running)
@@ -627,7 +628,7 @@ class LiveTest(unittest.TestCase):
         original = self.client.call
         with patch.object(self.client, "call", side_effect=[FLOOD, unittest.mock.DEFAULT], wraps=original) as send, \
                 patch.object(telegram_preview, "time", wraps=time) as clock:
-            clock.monotonic.return_value = time.monotonic()
+            clock.monotonic.return_value = math.ceil(time.monotonic())
             clock.sleep.return_value = None
             self.complete()
         clock.sleep.assert_called_once_with(90)
