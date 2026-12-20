@@ -147,7 +147,7 @@ DECISION_DIR = os.path.join(SECRETS_DIR, "dev-jobs-decision-points")
 SUB_DIR = os.path.join(SECRETS_DIR, "pr-subscriptions")  # root's copy of every PR subscription it signed
 SUB_LOCK = os.path.join(SECRETS_DIR, "pr-subscriptions.lock")
 END_REASONS = ("revoked", "cancelled", "merged", "closed", "session_gone", "no_pr", "card_failed", "unverified")
-SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "ended")
+SUB_EVENTS = ("push", "ready", "merged", "closed", "job", "decision", "ended")
 # note sub: step -> activity outcome. matched: a turn will look at it; the rest: what became of it.
 SUB_STEPS = {"matched": "started", "suppressed": "noop", "delivered": "sent", "silent": "noop", "failed": "failed",
              "skipped": "noop", "notice": "done"}

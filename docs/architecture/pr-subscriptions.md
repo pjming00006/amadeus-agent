@@ -62,6 +62,11 @@ includes repos followed by live subscriptions. No periodic polling fallback is i
 - When a job needs a decision the oldest subscription resumes its conversation for the assessment. The owner
   gets the usual card and choices in that chat. Other subscriptions report where the decision is pending.
   A skipped assessment leaves one card with the findings, reason and buttons. Only the owner chooses.
+  The subscription that took the decision gets the outcome in the same chat, including retries and
+  the end of the four-hour hold. The bridge sends each `decision` event as a notice on its next poll,
+  without an agent turn. If the subscription ends or delivery fails, the notice goes through the
+  usual dev chat route. With `/devchat off`, if the job started in the same unavailable group,
+  the owner gets the notice privately. `pr_sub.decision` records the destination and delivery status.
   For a job with a compare link and no PR, the decision card is the subscription's last event.
 
 The [trace](tracing.md) runs from `pr_sub.received` and `pr_sub.matched` through the turn and any review

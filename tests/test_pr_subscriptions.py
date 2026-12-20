@@ -24,8 +24,8 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from chat import bridge_buttons, chat_reply, turn_core  # noqa: E402
-from devjobs import dev_jobs, job_failures, job_queue  # noqa: E402
+from chat import bridge_buttons, chat_reply, dev_chat, turn_core  # noqa: E402
+from devjobs import dev_job_decision, dev_job_worker, dev_jobs, job_failures, job_queue  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
 from ra_common import Refused, grants, signed, turn  # noqa: E402
@@ -1431,6 +1431,173 @@ class JobEventTest(Base):
         self.work_once()
         self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [OWNER])
         self.assertEqual(self.calls[0]["chat"], OWNER)
+
+    DEV_CHAT = "-1001111"
+    SUB_CHAT = "-1002222"
+
+    def configure_dev_chat(self, *, enabled=True):
+        self.enterContext(mock.patch.object(dev_chat, "STATE", self.tmp / "dev-chat.json"))
+        self.enterContext(mock.patch.object(dev_chat, "_checked", {}))
+        if enabled:
+            dev_chat.save(self.DEV_CHAT, "Dev")
+        self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}}}
+
+    def subscribed_card(self, *, second=False, job_chat=OWNER, dev_enabled=True):
+        self.configure_dev_chat(enabled=dev_enabled)
+        sid = self.active(env=dict(ENV, RA_CHAT_ID=self.SUB_CHAT))
+        self.bridge.state[self.SUB_CHAT] = self.bridge.state.pop(OWNER)
+        if second:
+            other = self.subscribe()["id"]
+            turns.tick(self.bridge, self.now)
+            self.tg.sent.clear()
+        job = self.decision_job(chat_id=job_chat, trace_id=tracing.new_trace_id())
+        dev_job_decision.attest(job)
+        subs.job_ended(job)
+        job_failures.report_decision(job, now=self.now)
+        job_failures.tick(self.bridge, self.now)
+        self.work_once()
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT])
+        self.tg.sent.clear()
+        if second:
+            self.assertFalse(self.record(other)["events"][0]["decision_turn"])
+        return sid, job
+
+    def send_choice(self, choice):
+        self.assertEqual(dev_job_decision.submit(JOB, choice)[0], "ok")
+        job, lines = dev_job_decision.apply_submission(JOB)
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, *lines)
+
+    def test_acceptance_goes_only_to_the_subscription_that_took_the_decision(self):
+        sid, job = self.subscribed_card(second=True)
+        self.tamper(sid, origin={"chat_id": "-1003333"})
+        with mock.patch.object(dev_job_decision, "accept", return_value=([], HEAD_A)):
+            self.send_choice("accept")
+        (event,) = self.record(sid)["events"]
+        self.assertEqual(event["kind"], "decision")
+        self.assertEqual(sum(e["kind"] == "decision" for s in subs.snapshot().values() for e in s["events"]), 1)
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        (sent,) = self.tg.sent
+        self.assertEqual(str(sent["chat_id"]), self.SUB_CHAT)
+        self.assertEqual(sent["text"], f"✅ Accepted with follow-ups\nJob: {JOB}\nLink: {job['pr_url']}")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.bridge.pending), 1, "only the second subscription's original job turn")
+        action = support.agent_actions("pr_sub.decision")[-1]
+        self.assertEqual((action["trace_id"], action["outcome"], action["meta"]),
+                         (event["trace_id"], "ok", {"destination": "subscription", "sub": sid}))
+
+    def test_window_ending_and_late_stop_both_return_to_the_subscriber(self):
+        _, job = self.subscribed_card()
+        (expired,) = dev_job_decision.expire([job], now=dev_job_decision.deadline(job))
+        dev_job_worker.send_decision(expired, self.bridge.notices, OWNER, "⏳ Decision window ended")
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([(str(m["chat_id"]), m["text"].splitlines()[0]) for m in self.tg.sent],
+                         [(self.SUB_CHAT, "⏳ Decision window ended"), (self.SUB_CHAT, "🚫 Files released")])
+
+    def test_retry_and_final_attention_notice_keep_the_same_owner(self):
+        _, job = self.subscribed_card()
+        with mock.patch.object(dev_job_decision, "accept", side_effect=OSError("offline")):
+            self.send_choice("accept")
+        turns.tick(self.bridge, self.now)
+        retry = dev_jobs.load_job(job["id"])
+        retry["decision"]["retry_at"] = 0
+        dev_jobs.save_job(retry)
+        with mock.patch.object(dev_job_decision, "accept", side_effect=dev_jobs.JobError("branch changed")):
+            source, lines = dev_job_decision.apply_submission(JOB)
+        dev_job_worker.send_decision(source, self.bridge.notices, OWNER, *lines)
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([(str(m["chat_id"]), m["text"].splitlines()[0]) for m in self.tg.sent],
+                         [(self.SUB_CHAT, "⏳ Acceptance will retry"), (self.SUB_CHAT, "❌ Acceptance needs attention")])
+
+    def test_continue_returns_one_notice_without_reporting_the_child(self):
+        sid, _ = self.subscribed_card()
+        self.root_notes(sid)
+        with mock.patch.object(dev_job_decision, "queue_more", return_value="abc456"):
+            self.send_choice("continue")
+        (event,) = self.record(sid)["events"]
+        turns.tick(self.bridge, self.now)
+        (sent,) = self.tg.sent
+        self.assertEqual(str(sent["chat_id"]), self.SUB_CHAT)
+        self.assert_activity(event["trace_id"], ["delivered"])
+        self.assertIn("Continuation: abc456", sent["text"])
+        self.assertEqual(self.record(sid)["jobs"], [JOB])
+        self.assertFalse(self.bridge.pending)
+
+    def test_unsubscribed_outcome_uses_the_dev_chat_immediately(self):
+        self.configure_dev_chat()
+        job = self.decision_job(trace_id=tracing.new_trace_id())
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, "🚫 Files released")
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.DEV_CHAT])
+        action = support.agent_actions("pr_sub.decision")[-1]
+        self.assertEqual((action["trace_id"], action["outcome"], action["meta"]),
+                         (job["trace_id"], "ok", {"destination": "dev_chat", "job_id": JOB}))
+
+    def test_a_pending_decision_turn_does_not_own_notices_yet(self):
+        self.configure_dev_chat()
+        sid = self.active()
+        job = self.decision_job()
+        subs.job_ended(job)
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, "⏳ Decision window ended")
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.DEV_CHAT])
+        (event,) = self.record(sid)["events"]
+        self.assertTrue(event["decision_turn"])
+
+    def test_ending_before_or_after_queueing_falls_back_to_the_dev_chat(self):
+        sid, job = self.subscribed_card()
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, "⏳ Acceptance will retry")
+        subs.cancel(sid)
+        turns.tick(self.bridge, self.now)
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, "❌ Acceptance needs attention")
+        self.assertEqual([(str(m["chat_id"]), m["text"].splitlines()[0]) for m in self.tg.sent],
+                         [(self.DEV_CHAT, "⏳ Acceptance will retry"), (self.DEV_CHAT, "❌ Acceptance needs attention")])
+
+    def test_failed_subscription_delivery_falls_back_once(self):
+        sid, _ = self.subscribed_card(job_chat=self.SUB_CHAT)
+        self.tg.refuse[self.SUB_CHAT] = self.tg.GONE
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT, self.DEV_CHAT])
+        self.assertEqual(self.tg.sent[0]["text"], self.tg.sent[1]["text"])
+        failed, sent = support.agent_actions("pr_sub.decision")[-2:]
+        self.assertEqual((failed["reason"], failed["meta"]["sub"]), ("delivery_failed", sid))
+        self.assertEqual((sent["trace_id"], sent["outcome"], sent["meta"]["destination"]),
+                         (failed["trace_id"], "ok", "dev_chat"))
+
+    def test_refused_job_group_falls_back_privately_with_dev_chat_off(self):
+        sid, _ = self.subscribed_card(job_chat=self.SUB_CHAT, dev_enabled=False)
+        self.tamper(sid, origin={"chat_id": "-1003333"})
+        self.tg.refuse[self.SUB_CHAT] = self.tg.GONE
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT, OWNER])
+        self.assertEqual(self.tg.sent[0]["text"], self.tg.sent[1]["text"])
+        self.assertEqual(support.agent_actions("pr_sub.decision")[-1]["outcome"], "ok")
+
+    def test_refused_subscription_keeps_a_different_job_group_with_dev_chat_off(self):
+        job_chat = "-1003333"
+        self.subscribed_card(job_chat=job_chat, dev_enabled=False)
+        self.tg.refuse[self.SUB_CHAT] = self.tg.GONE
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT, job_chat])
+
+    def test_unsubscribed_job_keeps_its_group_with_dev_chat_off(self):
+        self.configure_dev_chat(enabled=False)
+        job = self.decision_job(chat_id=self.SUB_CHAT)
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, "🚫 Files released")
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT])
+
+    def test_unverified_destination_falls_back_without_using_the_local_chat(self):
+        sid, _ = self.subscribed_card()
+        self.send_choice("stop")
+        self.tamper(sid, origin={"chat_id": "-1003333"})
+        with mock.patch.object(turn_record, "verify_sub", return_value=(None, "unavailable", False)):
+            turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.DEV_CHAT])
+        self.assertEqual(self.notes(sid, event="decision", step="failed")[-1]["reason"], "unverified")
 
     def test_revoke_takes_priority_over_a_waiting_decision(self):
         sid = self.active()

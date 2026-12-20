@@ -69,7 +69,13 @@ def tick(bridge, now=None):
 def _tick(bridge, now):
     with core.locked() as st:
         core.prune(st, now)
+        # Take notices before sending, like take_event. They need no agent turn or free session.
+        outcomes = [(sub, ev) for sub in st["subs"].values() for ev in sub["events"] if ev.get("kind") == "decision"]
+        for sub, ev in outcomes:
+            sub["events"].remove(ev)
         subs = json.loads(json.dumps(st["subs"]))
+    for sub, ev in outcomes:
+        deliver_outcome(bridge, sub, ev)
     for sub in subs.values():
         if sub.get("status") == "ended" and (sub.get("card") or {}).get("open") and not sub["card"].get("close_failed"):
             close_card(bridge.notices, sub)
@@ -88,6 +94,48 @@ def chat_of(bridge, kept):
     chat = str((kept.get("origin") or {}).get("chat_id") or "")
     ok = chat and core.job_failures().can_use_origin(bridge.notices, chat, bridge.owner, bridge.allowed)
     return chat if ok else None
+
+
+def send_outcome(bridge, sub, ev, job, kept):
+    """Return a fallback reason unless the notice reached the signed subscription chat."""
+    trace_id = ev["trace_id"]
+    if not kept or not job or job["id"] not in sub.get("decisions", []):
+        return "unverified"
+    number, _ = binding(sub, kept, trace_id, job)
+    verified = dict(sub, repo=kept["repo"], bind=kept["bind"], full_name=kept["full_name"])
+    if not number or number != core.bound_pr(sub) or not core.covers(verified, job):
+        return "unverified"
+    chat = chat_of(bridge, kept)
+    if not chat:
+        return "chat_unavailable"
+    sent = bridge.notices.send_text(Origin(chat), ev["text"], trace_id=trace_id)
+    return None if sent.ids else "delivery_failed"
+
+
+def deliver_outcome(bridge, sub, ev):
+    """Fall back even when cancellation followed queueing."""
+    sid, trace_id = sub["id"], ev.get("trace_id")
+    if not (isinstance(ev.get("job"), str) and ra_signed.JOB_ID(ev["job"]) and isinstance(ev.get("text"), str)):
+        core.trace("decision", "refused", "invalid_event", trace_id, sub=sid)
+        return
+    job = core.job_failures().load(ev["job"])
+    default = (job or {}).get("chat_id")
+    try:
+        if core.live(sub):
+            kept, _, _ = turn_record.verify_sub(sid, trace_id=trace_id)
+            # With /devchat off, don't retry the same unavailable group as the job's default.
+            if kept and str(default) == str(kept["origin"]["chat_id"]):
+                default = bridge.owner
+            reason = send_outcome(bridge, sub, ev, job, kept)
+        else:
+            reason = "subscription_ended"
+    except Exception:  # noqa: BLE001  (the dev chat is still available)
+        reason = "delivery_failed"
+    core.trace("decision", "error" if reason else "ok", reason, trace_id, sub=sid, destination="subscription")
+    if reason:
+        fallback = {"id": ev["job"], "trace_id": trace_id, "chat_id": default}
+        core.send_dev_outcome(fallback, bridge.notices, bridge.owner, ev["text"])
+    core.note(sub, ev, "failed" if reason else "delivered", reason)
 
 
 def card_text(sub, kept):
@@ -373,6 +421,7 @@ def take_decision(job_id):
                        and e.get("job") == job_id), None)
             if core.live(sub) and ev:
                 sub["events"].remove(ev)
+                sub.setdefault("decisions", []).append(job_id)
                 record = json.loads(json.dumps(sub))
                 break
         else:
