@@ -1435,21 +1435,22 @@ class JobEventTest(Base):
     DEV_CHAT = "-1001111"
     SUB_CHAT = "-1002222"
 
-    def configure_dev_chat(self):
+    def configure_dev_chat(self, *, enabled=True):
         self.enterContext(mock.patch.object(dev_chat, "STATE", self.tmp / "dev-chat.json"))
         self.enterContext(mock.patch.object(dev_chat, "_checked", {}))
-        dev_chat.save(self.DEV_CHAT, "Dev")
+        if enabled:
+            dev_chat.save(self.DEV_CHAT, "Dev")
         self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}}}
 
-    def subscribed_card(self, *, second=False):
-        self.configure_dev_chat()
+    def subscribed_card(self, *, second=False, job_chat=OWNER, dev_enabled=True):
+        self.configure_dev_chat(enabled=dev_enabled)
         sid = self.active(env=dict(ENV, RA_CHAT_ID=self.SUB_CHAT))
         self.bridge.state[self.SUB_CHAT] = self.bridge.state.pop(OWNER)
         if second:
             other = self.subscribe()["id"]
             turns.tick(self.bridge, self.now)
             self.tg.sent.clear()
-        job = self.decision_job(trace_id=tracing.new_trace_id())
+        job = self.decision_job(chat_id=job_chat, trace_id=tracing.new_trace_id())
         dev_job_decision.attest(job)
         subs.job_ended(job)
         job_failures.report_decision(job, now=self.now)
@@ -1552,7 +1553,7 @@ class JobEventTest(Base):
                          [(self.DEV_CHAT, "⏳ Acceptance will retry"), (self.DEV_CHAT, "❌ Acceptance needs attention")])
 
     def test_failed_subscription_delivery_falls_back_once(self):
-        sid, _ = self.subscribed_card()
+        sid, _ = self.subscribed_card(job_chat=self.SUB_CHAT)
         self.tg.refuse[self.SUB_CHAT] = self.tg.GONE
         self.send_choice("stop")
         turns.tick(self.bridge, self.now)
@@ -1563,6 +1564,31 @@ class JobEventTest(Base):
         self.assertEqual((failed["reason"], failed["meta"]["sub"]), ("delivery_failed", sid))
         self.assertEqual((sent["trace_id"], sent["outcome"], sent["meta"]["destination"]),
                          (failed["trace_id"], "ok", "dev_chat"))
+
+    def test_refused_job_group_falls_back_privately_with_dev_chat_off(self):
+        sid, _ = self.subscribed_card(job_chat=self.SUB_CHAT, dev_enabled=False)
+        self.tamper(sid, origin={"chat_id": "-1003333"})
+        self.tg.refuse[self.SUB_CHAT] = self.tg.GONE
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT, OWNER])
+        self.assertEqual(self.tg.sent[0]["text"], self.tg.sent[1]["text"])
+        self.assertEqual(support.agent_actions("pr_sub.decision")[-1]["outcome"], "ok")
+
+    def test_refused_subscription_keeps_a_different_job_group_with_dev_chat_off(self):
+        job_chat = "-1003333"
+        self.subscribed_card(job_chat=job_chat, dev_enabled=False)
+        self.tg.refuse[self.SUB_CHAT] = self.tg.GONE
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT, job_chat])
+
+    def test_unsubscribed_job_keeps_its_group_with_dev_chat_off(self):
+        self.configure_dev_chat(enabled=False)
+        job = self.decision_job(chat_id=self.SUB_CHAT)
+        dev_job_worker.send_decision(job, self.bridge.notices, OWNER, "🚫 Files released")
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT])
 
     def test_unverified_destination_falls_back_without_using_the_local_chat(self):
         sid, _ = self.subscribed_card()

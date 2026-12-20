@@ -96,12 +96,9 @@ def chat_of(bridge, kept):
     return chat if ok else None
 
 
-def send_outcome(bridge, sub, ev, job):
+def send_outcome(bridge, sub, ev, job, kept):
     """Return a fallback reason unless the notice reached the signed subscription chat."""
-    if not core.live(sub):
-        return "subscription_ended"
     trace_id = ev["trace_id"]
-    kept, _, _ = turn_record.verify_sub(sub["id"], trace_id=trace_id)
     if not kept or not job or job["id"] not in sub.get("decisions", []):
         return "unverified"
     number, _ = binding(sub, kept, trace_id, job)
@@ -122,13 +119,21 @@ def deliver_outcome(bridge, sub, ev):
         core.trace("decision", "refused", "invalid_event", trace_id, sub=sid)
         return
     job = core.job_failures().load(ev["job"])
+    default = (job or {}).get("chat_id")
     try:
-        reason = send_outcome(bridge, sub, ev, job)
+        if core.live(sub):
+            kept, _, _ = turn_record.verify_sub(sid, trace_id=trace_id)
+            # With /devchat off, don't retry the same unavailable group as the job's default.
+            if kept and str(default) == str(kept["origin"]["chat_id"]):
+                default = bridge.owner
+            reason = send_outcome(bridge, sub, ev, job, kept)
+        else:
+            reason = "subscription_ended"
     except Exception:  # noqa: BLE001  (the dev chat is still available)
         reason = "delivery_failed"
     core.trace("decision", "error" if reason else "ok", reason, trace_id, sub=sid, destination="subscription")
     if reason:
-        fallback = {"id": ev["job"], "trace_id": trace_id, "chat_id": (job or {}).get("chat_id")}
+        fallback = {"id": ev["job"], "trace_id": trace_id, "chat_id": default}
         core.send_dev_outcome(fallback, bridge.notices, bridge.owner, ev["text"])
     core.note(sub, ev, "failed" if reason else "delivered", reason)
 
