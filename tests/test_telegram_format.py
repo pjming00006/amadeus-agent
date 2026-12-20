@@ -248,7 +248,7 @@ class FakeTelegramAPI(telegram_api.Telegram):
         self.calls.append(params)
         if self.refuse and params.get("parse_mode") == "HTML" and self.refuse in params["text"]:
             return {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"}
-        return {"ok": True}
+        return {"ok": True, "result": {"message_id": len(self.calls)}}
 
 
 class SendTest(unittest.TestCase):

@@ -410,7 +410,7 @@ def reply_sent(chat, conv_id, parts, buttons=False):
         last = parts[-1]
         chat["reply_msg"] = {"conv": conv_id, "reply": chat["last_reply"], "id": last.get("id"),
                              "text": last.get("text"), "html": bool(last.get("html"))}
-        if buttons:
+        if last.get("buttons", buttons):
             chat["reply_msg"]["buttons"] = True
 
 

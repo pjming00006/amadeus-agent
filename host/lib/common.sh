@@ -94,16 +94,33 @@ provider_live() {
 # normal jq input, leaving blank lines and JSON validation to each adapter.
 # Both adapters treat "null" as an invalid event after fromjson, blocking replay.
 provider_event_lines() {
-  python3 -I -c 'import json, sys
+  # Only interactive replies need the public view. Keep raw event strings separate from
+  # its typed trailer, so provider JSON can never supply the trailer or affect retry evidence.
+  local helper="" adapter=""
+  if [ "${RA_REPLY_TEXTS:-}" = 1 ] && [ "${RA_ORDERED_ROUTE:-}" = 1 ] && [ "${RA_UNATTENDED_ROUTE:-}" != 1 ]; then
+    helper="$(dirname "${BASH_SOURCE[0]}")/chat/provider_progress.py"
+    adapter="$(dirname "${BASH_SOURCE[1]}")/progress.py"
+  fi
+  python3 -I -c 'import json, runpy, sys
+helper, adapter = sys.argv[1:]
+try:
+    messages = runpy.run_path(helper)["Messages"](adapter) if helper else None
+except Exception:
+    messages = None
 for raw in sys.stdin.buffer:
     try:
         line = raw.removesuffix(b"\n").decode("utf-8")
     except UnicodeDecodeError:
         line = "null"
-    print(json.dumps(line))' || {
+    print(json.dumps(line))
+    if messages and line.strip():
+        messages.accept(line, preview=False)
+if helper:
+    print(json.dumps(messages.result() if messages else {"texts": []}))' "$helper" "$adapter" 2>/dev/null || {
     # Even a reader failure after a terminal rejection must block replay.
     local rc=$?
     printf '\n"null"\n'
+    if [ -n "$helper" ]; then printf '%s\n' '{"texts":[]}'; fi
     return "$rc"
   }
 }

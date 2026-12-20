@@ -272,6 +272,7 @@ Only these files under `host/lib/chat/` may call the Telegram Bot API directly o
 - `telegram_format.py`
 - `telegram_groups.py`
 - `telegram_notices.py`
+- `telegram_preview.py`
 
 Root-tool approval cards still go through the wake bot (see Wake-bot owner cards).
 
@@ -297,7 +298,7 @@ chat is named by platform and id (`turn_core.chat_line`), never looked up on Tel
   turn (`turn_core.chat_turn`, and the automatic fallback's next profile) the reply has two parts, like the
   ChatGPT and Claude apps: the **final** answer, always shown in full, and the **process**, the earlier
   assistant messages of the turn (before and between its tool calls). The provider runs with `RA_REPLY_TEXTS=1`
-  and returns every message as `"texts"`; `chat_reply.structured` makes a `Reply` of them. The final is the
+  and returns the screened public messages as `"texts"`; `chat_reply.structured` makes a `Reply` of them. The final is the
   result's text, or the last text when the result has none or is a broken copy of it (U+FFFD where the text
   has a character: the Claude CLI's result once cut a CJK character that way, and the old exact comparison
   then sent the answer twice). A process text is dropped when, normalized (no Markdown or HTML markup,
@@ -343,40 +344,74 @@ Only an interactive chat can open a `TurnChannel.preview`. The platform switch c
 [turn settings snapshot](../setup/user-settings.md#live-chat-replies). An unsupported channel, a failed
 settings read or an off switch keeps ordinary delivery. Background turns, cards and notices stay separate.
 
-The wrapper copies the CLI stream to its usual parser. Before shell buffering, a provider-specific
-filter selects complete public messages. It writes `progress ` and UTF-8 text in one nonblocking local
-datagram to `RA_PROGRESS_FD`. The bridge also accepts `delta ` followed by public answer text.
-Only the offline fake sends deltas today. The model and tools run with the descriptor closed.
-Claude's filter skips API errors and joins an event's public text blocks before screening.
-The bridge checks completed messages and accumulated deltas against the transcript credential rules.
-It blocks credential assignments and holds incomplete token prefixes and card number groups.
-It drops oversized messages and stops reading after an unsafe delta or a private control block.
-If the relay fails, the wrapper marks the event stream incomplete so a later refusal cannot replay work.
-The side channel carries no final result and cannot request a retry. Check the
+The provider wrapper keeps the original CLI events for session, outcome, tool tracing and retry
+decisions. Its live tap and ordered reply parser use the same provider selectors and
+`chat.public_text` checks. The parser collects Earlier messages even with previews off. It keeps the
+provider's final answer separate. A dropped preview never authorizes another provider run.
+
+Claude events can share a message ID. The selector joins text blocks for that ID before the lossy
+write. An excluded or oversized message stays excluded, including later continuations. Events with
+no usable ID cannot supply Claude progress. A broken line invalidates open IDs. Claude progress
+resumes with a fresh ID after a top-level tool result. Codex supplies completed message items.
+Each attempt tracks up to 256 messages
+of 16,384 characters each. Live snapshots are limited to 4,096 characters. The checks cover internal
+headers, control blocks, provider diagnostics and known credential shapes. They cannot recognize
+arbitrary secrets in prose.
+
+`RA_PROGRESS_FD` carries a nonblocking local datagram per public snapshot, `progress ` followed by
+UTF-8 text. A future incremental adapter can send `delta <sequence> <text>` starting at zero.
+The reader screens the accumulated answer and holds uncertain prefixes. A gap retires that answer
+stream. Only the offline fake sends deltas today. If the relay loses raw events, the wrapper marks
+the stream incomplete to block automatic replay.
+
+The host chat bridge runs the relay as the agent user. It can read the installed `lib/chat`,
+`rootlib/ra_common` and provider modules. Claude calls it from `claude_chat_command`. Codex and
+the local and DeepSeek gateway profiles use `codex_chat`. The wrapper closes the descriptor before
+launching the CLI. The relay runs outside Codex's tool sandbox and needs no files in the workspace,
+network access or extra permissions. Scheduled, mail, decision, subscription and dev or review turns
+use the ordinary parser without a live tap. Remote Control, the separate Slack service and
+`ra-sandbox` do not run the relay.
+
+Check the
 [Claude stream flags](https://code.claude.com/docs/en/cli-reference),
 [assistant message fields](https://code.claude.com/docs/en/agent-sdk/typescript) and
 [Codex 0.173.0 exec events](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs)
 when updating the pins. The Claude install pin is 2.1.332. It can update after install.
 Gateway profiles use the same Codex filter.
 
-Each attempt keeps only the latest preview. A quiet model gets a **Working** placeholder.
+The turn binds Stop before checking model readiness. Stop releases the worker even if a shared GPU
+wake is still running. A wake already requested can finish. The turn checks cancellation before
+starting the provider. Each attempt keeps only the latest preview. A quiet model gets **Working**.
+The local model warming notice appears in the same preview so Stop stays visible.
 [Private drafts](https://core.telegram.org/bots/api#sendmessagedraft) use one nonzero ID and
 `can_stop`. The bridge refreshes them within their 30-second lifetime. The normal send persists the answer.
 A group gets a silent message with **Stop**. The adapter edits that message into the first formatted part,
 then sends any other parts as usual. Only the final parts enter the reply index and transcript.
 Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
 ([Telegram limits](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)).
-A refused preview falls back to ordinary delivery. A lost final edit response can be retried on the same
-message. If neither the edit nor deletion can be confirmed, delivery is uncertain and a second copy is withheld.
-On a [flood limit](https://core.telegram.org/bots/api#responseparameters), preview updates stop.
-The turn worker waits out `retry_after` before the answer, a usage-limit notice or a profile switch.
-The bridge keeps accepting controls. A `/new` can interrupt the wait before fallback.
-If Telegram refuses the final edit with a rate limit, the adapter retries once on the same message.
-After two definite refusals it clears the preview and sends the answer normally.
-For a rate-limited send, it retries only the refused part once. A second refusal stops delivery
-and marks the transcript incomplete. The provider never runs again for a delivery failure.
-If a cooldown prevents cleanup on Stop or fallback, a timer retries once for that message only.
-`bridge.preview_cleanup` records the result. A bridge restart drops a pending timer.
+
+**Delivery failures**
+
+`chat.telegram_failures.decide(operation, answer, formatted=…, retried=…)` returns the outcome,
+delay and retry decision for a create, edit, draft or delete. The module ships with the wake bot.
+`deliver` applies the policy to synchronous calls outside the bridge lock. Its optional flood
+callback can interrupt the wait. Preview updates use a timer to retry the latest value once.
+A dependent PR will move the remaining Telegram clients, including cards and wake-bot calls,
+to this interface.
+
+- Only a confirmed formatting refusal permits plain text. A timeout, transport loss or unreadable
+  server response leaves a send uncertain. Delivery stops at that part. The host records only known
+  IDs, marks the transcript incomplete and keeps buttons off earlier parts.
+- The adapter can repeat a final edit on the same ID. If both the edit and deletion are uncertain,
+  it withholds a second copy. An unacknowledged group preview can remain in the chat if no tap
+  supplies its ID. The bridge cannot edit or remove it.
+- On a [flood limit](https://core.telegram.org/bots/api#responseparameters), the adapter respects
+  `retry_after` and retries just the refused part once. Two refused edits allow a normal send after
+  cleanup and cooldown. A second refused send ends delivery.
+- The old writer stops before fallback. Its visible Stop control remains valid through the wait
+  before a switch or limit notice. Stop and `/new` can interrupt that wait. The next attempt replaces
+  the binding. A timer can clean up the retired group message after cooldown.
+  `bridge.preview_cleanup` records the result. A bridge restart drops pending timers.
 
 The verified webhook receives [`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped).
 It has no sender field. Only the owner's private chat can supply that identity. Groups use a
@@ -401,7 +436,11 @@ Failure notices do not count as answers. Traces store no text.
    one persistent answer and the normal buttons on its last part.
 3. Repeat and tap **Stop** during work. Check that updates end, no final follows, the other chat
    finishes and a follow-up resumes the same conversation. Leave an approval open and check it still works.
-4. Turn streaming off, repeat in both chats and confirm only the final arrives. Restore the previous setting.
+4. On an install with a cold model, tap **Stop** on **Working** before readiness. Check that no provider
+   starts. If a profile hits a limit during a preview cooldown, tap the visible **Stop** and check that
+   no fallback starts. An old tap must leave the next turn alone.
+5. Turn streaming off, repeat in both chats and confirm the normal formatted reply arrives with no live
+   preview. Restore the previous setting.
 
 ## Wake-bot owner cards
 

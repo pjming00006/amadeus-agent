@@ -1,32 +1,105 @@
-"""Copy the CLI stream intact to the final parser. A slow or missing preview drops updates only."""
+"""One public view of provider events, for the lossy preview tap and the ordered reply parser."""
 
 import json
 import os
+from pathlib import Path
 import runpy
 import sys
+
+HOST = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(HOST / "lib"), str(HOST / "rootlib")]
+from chat import public_text  # noqa: E402
+
+MAX_LINE = 1024 * 1024
+MAX_MESSAGES = 256
+MAX_TEXT = 16384
+
+
+class Messages:
+    """Bounded per attempt. Every datagram is self-contained, even if the last write failed."""
+
+    def __init__(self, path):
+        adapter = runpy.run_path(path)
+        self.extract = adapter["progress"]
+        self.boundary = adapter.get("boundary")
+        self.messages = {}
+        self.final = None
+        self.gap = False
+
+    def missing(self):
+        # Without an ID, a different event (including a child) can precede the lost
+        # message's suffix. Wait for a provider boundary, never guess from ordering.
+        self.messages = {key: None if isinstance(key, str) else value for key, value in self.messages.items()}
+        self.gap = True
+
+    def accept(self, raw, *, preview=True):
+        try:
+            event = json.loads(raw)
+            if self.gap and self.boundary and self.boundary(event):
+                self.gap = False
+            selected = self.extract(event)
+            if selected is None:
+                return None
+            key, text, final = selected
+            if final and not preview:
+                self.final = text  # provider-selected answer, independent of process limits
+            if key is None:
+                key = len(self.messages)  # completed item
+            elif not isinstance(key, str) or not 0 < len(key) <= 256:
+                self.missing()
+                return None
+            elif self.gap:
+                text = None
+            if key not in self.messages and len(self.messages) >= MAX_MESSAGES:
+                return None  # never evict a blocked ID and later accept its suffix
+            previous = self.messages.get(key, "")
+            if text is None or previous is None or len(previous) + len(text) > MAX_TEXT:
+                self.messages[key] = None
+                return None
+            if not text:
+                return None
+            value = previous + text
+            # A later suffix can remove a token boundary. Once rejected, never
+            # reclassify that message for either the live or the persistent view.
+            if not public_text.allowed(value):
+                self.messages[key] = None
+                return None
+            self.messages[key] = value
+            if preview and len(value) <= 4096 and value.strip():
+                if not isinstance(key, str) or public_text.allowed(value, partial=True):
+                    return value
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            self.missing()
+        return None
+
+    def result(self):
+        return {"texts": [text for text in self.messages.values() if text and text.strip()],
+                "final": self.final}
 
 
 def relay(path):
     try:
-        extract = runpy.run_path(path)["progress"]
+        messages = Messages(path)
         fd = int(os.environ["RA_PROGRESS_FD"])
+        os.set_blocking(fd, False)
     except Exception:  # noqa: BLE001 (optional adapter)
-        extract = None
+        messages = None
     partial = False
-    while line := sys.stdin.buffer.readline(256 * 1024):
+    while line := sys.stdin.buffer.readline(MAX_LINE):
         sys.stdout.buffer.write(line)
         sys.stdout.buffer.flush()
-        # Forward a large tool result in bounded pieces. Never parse a fragment as a new event.
         fragment, partial = partial, not line.endswith(b"\n")
-        if not extract or fragment or partial:
+        if messages is None:
+            continue
+        if fragment or partial:
+            if not fragment:
+                messages.missing()
             continue
         try:
-            for text in extract(json.loads(line)):
-                # Never cut a credential or control sequence before the receiver screens it.
-                if isinstance(text, str) and len(text) <= 4096 and text.strip():
-                    os.write(fd, b"progress " + text.encode())
-        except Exception:  # noqa: BLE001 (including malformed events and nonblocking writes)
-            continue
+            if text := messages.accept(line):
+                os.write(fd, b"progress " + text.encode())
+        except (OSError, UnicodeError):
+            pass  # lossy, even for the first block of a message
 
 
 if __name__ == "__main__":

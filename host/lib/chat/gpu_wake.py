@@ -23,7 +23,9 @@ to wake the box. Metadata only.
 
 import json
 import subprocess
+import threading
 import time
+from contextvars import copy_context
 from functools import partial
 
 from chat import owner_notice
@@ -64,7 +66,7 @@ def ra_gpu(args, trace_id, timeout, run=subprocess.run):
     return p.returncode, out if isinstance(out, dict) else {}
 
 
-def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
+def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic, *, interrupted=None):
     """-> (ready, why). ready: the box is healthy, woke up, or doesn't exist (RA_GPU_READY=1: the provider skips its
     own wake). why: None, or why it didn't get healthy (for unavailable()). (False, None): couldn't tell (no
     ra-gpu, no answer); the provider's own `ra-gpu start --wait` has the last word.
@@ -75,8 +77,12 @@ def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
         return False, None
     if state in ("absent", "healthy"):
         return True, None
+    if interrupted and interrupted.is_set():
+        return False, None
     if send:
         send(WARMING)
+    if interrupted and interrupted.is_set():
+        return False, None
     began = clock()
     code, out = ra_gpu(["start", "--wait", "--timeout", str(WAIT_MINUTES)], trace_id, WAIT_MINUTES * 60 + 60, run)
     result = out.get("result") or ("healthy" if code == 0 else "error")
@@ -93,16 +99,45 @@ def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
         "ra-gpu refused to start it (sudo ra-gpu status)" if code == 3 else "ra-gpu couldn't start it")
 
 
-def before_turn(ra_root, agent, notices, chat_id, trace_id, extra):
+def before_turn(ra_root, agent, notices, chat_id, trace_id, extra, *, interrupted=None, warming=None):
     """The bridge's hook before each provider_chat call: for an agent with FEATURE, ensure_ready() (the notice
     goes to chat_id through notices) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
     extra["RA_GPU_READY"] = None
     if not needs_gpu(ra_root, agent, extra.get("RA_MODEL")):
         return None
     send = partial(notices.send_text, owner_notice.Origin(chat_id)) if notices is not None and chat_id else None
-    ready, why = ensure_ready(send, trace_id)
+    if interrupted and interrupted.is_set():
+        return None
+    ready, why = ensure_ready(warming or send, trace_id, **({"interrupted": interrupted} if interrupted else {}))
     if why:
         return unavailable(why)
     if ready:
         extra["RA_GPU_READY"] = "1"
     return None
+
+
+def wait_for_turn(turn, *args):
+    """Stop waiting promptly. An already issued shared wake may still finish."""
+    preview = getattr(turn, "preview", None)
+    if not preview:
+        return before_turn(*args)
+    interrupted = turn.interrupted
+    done = threading.Event()
+    results = []
+
+    def prepare():
+        try:
+            results.append(before_turn(*args, interrupted=interrupted, warming=preview.working))
+        except Exception as error:  # noqa: BLE001 (propagate on the turn worker)
+            results.append(error)
+        finally:
+            done.set()
+
+    threading.Thread(target=copy_context().run, args=(prepare,), daemon=True).start()
+    while not done.wait(0.05):
+        if interrupted.is_set():
+            return None
+    result = results[0]
+    if isinstance(result, Exception):
+        raise result
+    return result

@@ -571,10 +571,10 @@ claude_parse() {
            else {} end)
         | with_entries(select(.value != null))
       end;
-    def reply($stream; $ordered):
+    def reply($stream; $ordered; $public):
     [$stream[] | objects] as $ev
     | ($ev | main_models | if length == 1 then .[0] else null end) as $main_model
-    | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
+    | ($public.texts // [$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
         | .message? | objects | .content? | arrays | .[] | objects | select(.type == "text") | .text | select(. != "")]) as $texts
     | ([$ev[] | select(.type == "result" or (has("type") | not))] | last) as $result
     | if $result == null then null else
@@ -621,7 +621,8 @@ claude_parse() {
       else . end
     end;
     if $ENV.RA_ORDERED_ROUTE == "1" then
-      [inputs | select(test("\\S")) | (try fromjson catch null)] as $stream
-      | {reply: reply($stream; true), events: [$stream[] | summary]}
-    else reply([inputs]; false) | objects end'
+      [inputs] as $lines
+      | [$lines[] | strings | select(test("\\S")) | (try fromjson catch null)] as $stream
+      | {reply: reply($stream; true; ($lines[-1] | objects // null)), events: [$stream[] | summary]}
+    else reply([inputs]; false; null) | objects end'
 }

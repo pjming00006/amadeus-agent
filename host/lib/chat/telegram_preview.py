@@ -4,7 +4,7 @@ import secrets
 import threading
 import time
 
-from chat import telegram_api
+from chat import telegram_api, telegram_failures
 from chat.notice_format import BUTTON
 from ra_common.text import clip_units
 from tracing import tracing
@@ -15,24 +15,28 @@ class Target:
     cooldown = 0
     floods = 0
 
-    def flooded(self, result):
-        if not result or result.get("ok") or result.get("error_code") != 429:
-            return False
-        params = result.get("parameters")
-        delay = params.get("retry_after") if isinstance(params, dict) else None
-        self.cooldown = time.monotonic() + (delay if type(delay) is int and delay > 0 else 1)
+    def flood(self, decision):
+        self.cooldown = time.monotonic() + decision.delay
         self.floods += 1
-        return True
+
+    def send_flood(self, decision):
+        self.flood(decision)
+        if decision.retry:
+            self.wait_for_delivery()
 
     def request(self, method, **params):
         try:
             result = self.client.preview_call(method, **params)
-            if not isinstance(result, dict):
-                return {}
-            self.flooded(result)
-            return result
+            return result if isinstance(result, dict) else {}
         except Exception:  # noqa: BLE001 (the final send must not depend on the preview transport)
             return {}
+
+    def update_request(self, operation, method, **params):
+        result = self.request(method, **params)
+        decision = telegram_failures.decide(operation, result)
+        if decision.delay:
+            self.flood(decision)
+        return decision, result
 
     def wait_for_delivery(self):
         """Only the committed reply waits here, outside the bridge lock and preview worker."""
@@ -51,9 +55,9 @@ class Private(Target):
         self.token = str(secrets.randbelow(2**31 - 1) + 1)
 
     def update(self, text):
-        result = self.request("sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
-                              text=text, can_stop=True)
-        return bool(result and result.get("ok"))
+        decision, _ = self.update_request("draft", "sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
+                                          text=text, can_stop=True)
+        return decision
 
     def matches(self, message_id):
         return message_id is None
@@ -87,17 +91,17 @@ class Group(Target):
         buttons = [(BUTTON["stop_reply"], f"chat:stop:{self.token}")]
         params = telegram_api.Telegram._message(self.chat, text, self.reply_to if not self.message else None, buttons)
         if self.message:
-            result = self.request("editMessageText", message_id=self.message, **params)
-            return bool(result.get("ok"))
+            decision, _ = self.update_request("edit", "editMessageText", message_id=self.message, **params)
+            return decision
         with self.lock:
             self.pending = True
-        result = self.request("sendMessage", disable_notification=True, **params)
+        decision, result = self.update_request("create", "sendMessage", disable_notification=True, **params)
         with self.lock:
-            if result.get("ok"):
+            if decision.outcome == "ok":
                 self.message = result["result"]["message_id"]
-            if self.message or result.get("error_code") in (400, 403, 429):
+            if self.message or decision.outcome != "unknown":
                 self.pending = False
-            return bool(self.message)
+            return decision
 
     def clear(self):
         """None means a prior flood limit prevented even attempting cleanup."""
@@ -107,41 +111,42 @@ class Group(Target):
             return None
         self.cooldown = 0
         params = dict(chat_id=self.chat, message_id=self.message)
-        if self.request("deleteMessage", **params).get("ok"):
+        decision, _ = self.update_request("delete", "deleteMessage", **params)
+        if decision.outcome == "ok":
             return True
-        if self.cooldown > time.monotonic():
+        if decision.delay:
             return False
-        return bool(self.request("editMessageReplyMarkup", **params, reply_markup={"inline_keyboard": []}).get("ok"))
+        decision, _ = self.update_request("edit", "editMessageReplyMarkup", **params,
+                                          reply_markup={"inline_keyboard": []})
+        return decision.outcome == "ok"
 
     def replace(self, params):
-        """Retry an ambiguous edit only against the same id. A new send needs a definite refusal."""
+        """An uncertain edit permits a fresh send only after confirmed deletion."""
         params.pop("reply_parameters", None)
         params.setdefault("reply_markup", {"inline_keyboard": []})
-        ambiguous = False
-        for attempt in range(2):
-            result = self.request("editMessageText", message_id=self.message, **params)
-            if result.get("ok") or (result.get("error_code") == 400
-                                    and "message is not modified" in str(result.get("description")).lower()):
-                return {"ok": True, "result": {"message_id": self.message}}
-            code = result.get("error_code")
-            if code == 429:
+
+        def edit():
+            return self.request("editMessageText", message_id=self.message, **params)
+
+        result = telegram_failures.deliver("edit", edit, flood=self.send_flood)
+        decision = telegram_failures.decide("edit", result, formatted=bool(params.get("parse_mode")))
+        if decision.outcome == "ok":
+            return {"ok": True, "result": {"message_id": self.message}}
+        if decision.outcome == "plain":
+            return result  # keep this ID for the first plain part
+        self.wait_for_delivery()
+        if decision.outcome == "unknown":
+            deletion = telegram_failures.deliver(
+                "delete", lambda: self.request("deleteMessage", chat_id=self.chat, message_id=self.message),
+                flood=self.send_flood)
+            if telegram_failures.decide("delete", deletion).outcome != "ok":
+                return None
+        else:
+            if not self.clear() and self.cooldown:
                 self.wait_for_delivery()
-                if not attempt:
-                    continue
-            if not ambiguous and code in (400, 403, 429):
-                if not self.clear() and self.cooldown:
-                    self.wait_for_delivery()
-                    self.clear()
-                self.wait_for_delivery()
-                return NotImplemented
-            ambiguous = True
-        # Lost responses: only a confirmed deletion makes another persistent send safe.
-        deletion = self.request("deleteMessage", chat_id=self.chat, message_id=self.message)
-        if deletion.get("error_code") == 429:
-            return deletion
-        if deletion.get("ok"):
-            return NotImplemented
-        return None
+                self.clear()
+            self.wait_for_delivery()
+        return NotImplemented
 
 
 def delayed_cleanup(target, trace_id):
@@ -156,6 +161,7 @@ class Preview:
         self.target, self.send_answer = target, send_answer
         self.trace_id, self.started = trace_id, started
         self.condition = threading.Condition()
+        self.retry = None
         self.worker_cleaned = False
         self.closed = self.finished = self.cancelled = False
         self.text = self.answer = ""
@@ -165,7 +171,14 @@ class Preview:
         self.worker.start()
 
     def matches(self, token, message_id):
-        return not self.closed and self.target.token == token and self.target.matches(message_id)
+        return self.target.token == token and self.target.matches(message_id)
+
+    def working(self, text):
+        """A readiness notice in the preview keeps the private Stop control on screen."""
+        with self.condition:
+            if not self.closed:
+                self.text = text
+                self.condition.notify()
 
     def progress(self, text):
         self.publish("progress", text)
@@ -202,7 +215,14 @@ class Preview:
                 elapsed = self.first[1]
             self.stats.setdefault("first_answer_ms", elapsed)
 
-    def run(self):
+    def resume(self):
+        with self.condition:
+            if not self.closed:
+                self.target.cooldown = 0
+                self.worker = threading.Thread(target=self.run, args=(True,), daemon=True)
+                self.worker.start()
+
+    def run(self, retried=False):
         # A quiet model still needs a Stop control. Give a fast first note a chance to replace the placeholder.
         due, last, sent = time.monotonic() + 0.5, None, 0
         try:
@@ -223,9 +243,16 @@ class Preview:
                         self.condition.wait(delay)
                     if self.closed:
                         return
-                if not self.target.update(text):
+                decision = self.target.update(text)
+                if decision.outcome != "ok":
                     self.stats["failures"] += 1
+                    with self.condition:
+                        if not self.closed and decision.retry and not retried:
+                            self.retry = threading.Timer(decision.delay or self.target.interval, self.resume)
+                            self.retry.daemon = True
+                            self.retry.start()
                     return
+                retried = False
                 self.stats["updates"] += 1
                 last, sent = text, time.monotonic()
         except Exception:  # noqa: BLE001
@@ -263,6 +290,8 @@ class Preview:
     def close(self):
         with self.condition:
             self.closed = True
+            if self.retry:
+                self.retry.cancel()
             self.condition.notify()
         self.worker.join(1.75)
         if self.worker.is_alive():
@@ -286,20 +315,18 @@ class Preview:
         def send_part(params, send):
             nonlocal replace
             if replace:
-                replace = False
                 result = self.target.replace(params)
+                if result is not NotImplemented and telegram_failures.decide(
+                        "edit", result, formatted=bool(params.get("parse_mode"))).outcome == "plain":
+                    return result
+                replace = False
                 if result is NotImplemented or not result or not result.get("ok"):
                     self.stats["failures"] += 1
                 if result is not NotImplemented:
                     return result
-            # A definite refusal permits one retry of this send only. An ambiguous
-            # edit or send must never turn into another persistent copy.
-            result = send()
-            if self.target.flooded(result):
-                self.target.wait_for_delivery()
-                result = send()
-                if self.target.flooded(result):
-                    self.stats["failures"] += 1
+            result = send(self.target.send_flood)
+            if telegram_failures.decide("create", result).delay:
+                self.stats["failures"] += 1
             return result
 
         try:

@@ -65,7 +65,7 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
-        self.preview_channel = self.preview = None
+        self.preview_channel = self.preview = self.stop_control = None
         self.interrupted = threading.Event()
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
@@ -104,7 +104,7 @@ class Turn:
             self.aborted, self.abort_reason = True, reason
             self.interrupted.set()
             proc = self.proc
-        if proc is not None:
+        if proc is not None and proc.poll() is None:
             kill_group(proc)
         if preview := self.preview:
             preview.cancel()

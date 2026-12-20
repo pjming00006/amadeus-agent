@@ -1,9 +1,14 @@
 """What a chat platform must do for the bridge to run agent turns on it."""
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import BinaryIO, Protocol, TypedDict
+from typing import BinaryIO, NotRequired, Protocol, TypedDict
 
 from chat.owner_notice import DirectTarget, NoticeChannel
+
+
+# Includes notices sent by readiness checks and profile switches on the same turn.
+interruption = ContextVar("turn_interruption", default=None)
 
 
 class ShownPart(TypedDict):
@@ -13,6 +18,7 @@ class ShownPart(TypedDict):
     id: str | int
     text: str
     html: bool
+    buttons: NotRequired[bool]  # override requested state after incomplete delivery
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,7 @@ class Preview(Protocol):
 
     trace_id: str
 
+    def working(self, text: str) -> None: ...
     def progress(self, text: str) -> None: ...
     def answer_delta(self, text: str) -> None: ...
     def matches(self, token: str, message_id) -> bool: ...

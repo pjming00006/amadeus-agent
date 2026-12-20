@@ -1,5 +1,6 @@
 """Webhook to busy chat worker and back, with a provider paused on a pipe and no external calls."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
@@ -21,6 +23,7 @@ from test_local_provider import GatewayChatHarness
 from chat import chat_bridge, chat_turn, live_reply, owner_notice, telegram_api, telegram_preview, turn_core as tb
 from ra_common.user_settings import Store
 from chat.turn_channel import Process
+from chat import chat_handoff, telegram_failures
 
 
 def setUpModule():
@@ -44,7 +47,7 @@ if command == b"a":
     os.write(int(write), b"progress **Done.**")
     command = os.read(control, 1)
 if command == b"d":
-    for event in ("delta First ", "delta answer"):
+    for event in ("delta 0 First ", "delta 1 answer"):
         os.write(int(write), event.encode())
     os.read(control, 1)
 print(json.dumps({
@@ -55,6 +58,7 @@ print(json.dumps({
 }.get(command, dict(session_id="session", text="**Done.**", texts=["Checking now.", "**Done.**"]))))
 """
 
+REAL_BEFORE_TURN = tb.gpu_wake.before_turn
 FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
 
 
@@ -172,7 +176,14 @@ class LiveTest(unittest.TestCase):
         preview.progress.side_effect = lambda text: done.set() if text == "Visible note." else None
         reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
         with writer:
+            sequence = 0
             for frame in [*frames, b"progress Visible note."]:
+                if frame == b"gap":
+                    sequence += 1
+                    continue
+                if frame.startswith(b"delta "):
+                    frame = f"delta {sequence} ".encode() + frame[6:]
+                    sequence += 1
                 writer.send(frame)
             timer = threading.Timer(1, done.set)
             timer.start()
@@ -215,8 +226,10 @@ class LiveTest(unittest.TestCase):
         self.assertEqual([c.args[0] for c in preview.answer_delta.call_args_list], ["The token ", "count is 42."])
 
     def test_deltas_do_not_release_partial_tokens_or_contents_of_control_blocks(self):
-        self.filtered([b"progress <system-reminder>", b"progress hidden"]).progress.assert_not_called()
-        self.filtered([b"progress &lt;analysis&gt;hidden", b"progress hidden"]).progress.assert_not_called()
+        for tag in (b"<system-reminder>", b"&lt;analysis&gt;hidden"):
+            preview = self.filtered([b"progress " + tag, b"delta " + tag, b"delta hidden"])
+            preview.progress.assert_called_once_with("Visible note.")
+            preview.answer_delta.assert_not_called()
         for first, second in ((b"ghp_abc", b"d" * 34), (b"xoxb-123-", b"456-abcdefgh"),
                               (b"123456789:abc", b"A" * 32), (b"<thi", b"nk>"), (b"<analysis>", b"hidden"),
                               (b"<tool_", b"result>"), (b"sk-abc", b"a" * 20), (b"NO_UP", b"DATE"),
@@ -228,7 +241,7 @@ class LiveTest(unittest.TestCase):
         self.assertEqual([c.args[0] for c in preview.answer_delta.call_args_list], ["The tests ", "passed."])
 
     def test_token_families_and_card_groups_never_reach_the_adapter(self):
-        for secret in ("ghs_" + "A" * 36, "ghu_" + "B" * 36, "ghr_" + "C" * 36,
+        for secret in ("xapp-1-TEST-12345-synthetic", "ghs_" + "A" * 36, "ghu_" + "B" * 36, "ghr_" + "C" * 36,
                        "ya29." + "Ab1_" * 10, "AIza" + "abc-_" * 7, "xoxr-12345-67890-abc",
                        "4111 1111 1111 1111", "3782-822463-10005", "4000 0000 0000 0000 006"):
             with self.subTest(prefix=secret[:4]):
@@ -242,6 +255,23 @@ class LiveTest(unittest.TestCase):
                                  b"delta 5678 from 2026-12-12."])
         preview.progress.assert_any_call(note)
         preview.answer_delta.assert_called_once_with(note)
+
+    def test_internal_context_userinfo_and_gaps(self):
+        for text in ("https://reader:synthetic-value@example.invalid/", "[Feed since 09:00: hidden]",
+                     "[Open loops, shared by the owner's chats (owner items first, 1 of 1): hidden]",
+                     chat_handoff.heading("main", False) + " hidden", '```json\n{"type":"tool_result","content":"hidden"}\n```'):
+            with self.subTest(text=text):
+                preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
+                preview.progress.assert_called_once_with("Visible note.")
+                shown = "".join(c.args[0] for c in preview.answer_delta.call_args_list)
+                self.assertTrue(shown in ("https://", "```json\n", "") or "https://".startswith(shown), shown)
+        preview = self.filtered([b"delta Checking. ", b"gap", b"delta hidden"])
+        preview.answer_delta.assert_called_once_with("Checking. ")
+        preview.progress.assert_called_once_with("Visible note.")
+        for text in ("See https://example.invalid/guide", "```python\nprint('hello')\n```"):
+            preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
+            preview.progress.assert_any_call(text)
+            self.assertEqual("".join(c.args[0] for c in preview.answer_delta.call_args_list), text)
 
     def stats(self):
         return [e["meta"] for e in self.events if e.get("action") == "bridge.preview"]
@@ -419,7 +449,8 @@ class LiveTest(unittest.TestCase):
             self.stop(-100, old)
             self.wait(lambda: not self.bridge.running)
             self.assertEqual(request.call_count, 1)
-            threads.Timer.return_value.start.assert_called_once()
+            threads.Timer.return_value.cancel.assert_called_once()
+            self.assertEqual(threads.Timer.return_value.start.call_count, 2)
             delay, callback, args = threads.Timer.call_args.args
             self.assertEqual(delay, 90)
         self.note = "Another check."
@@ -515,6 +546,81 @@ class LiveTest(unittest.TestCase):
         self.assertIsNone(self.record.call_args.kwargs["reply_text"])
         self.assertEqual(len(self.runs), 1)
 
+    def check_http(self, streaming, failure, *, recovered=False):
+        self.settings["telegram_streaming"] = "on" if streaming else "off"
+        self.client.calls.clear()
+        self.client.delivered.clear()
+        before = len(self.runs)
+        _, gate = self.begin(42)
+        if streaming:
+            self.progress()
+        sent = []
+
+        def http(request, timeout):
+            params = json.loads(request.data)
+            sent.append(params)
+            if len(sent) > 1 and not (recovered and len(sent) == 3):
+                if isinstance(failure, Exception):
+                    raise failure
+                code, body = failure
+                raise urllib.error.HTTPError(request.full_url, code, "error", {}, io.BytesIO(body))
+            return io.BytesIO(json.dumps({"ok": True, "result": {"message_id": 200 + len(sent)}}).encode())
+
+        text = "First paragraph.\n\n" + "z" * 3999
+        client = telegram_api.Telegram("offline")
+        with patch.object(self.client, "call", client.call), patch.object(tb, "answer_of", return_value=(text, None)), \
+                patch.object(telegram_api.urllib.request, "urlopen", side_effect=http), \
+                patch.object(telegram_failures, "time", wraps=time) as clock, \
+                patch.object(telegram_preview, "time", wraps=time) as live_clock:
+            clock.sleep.return_value = live_clock.sleep.return_value = None
+            os.write(gate, b"x")
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(len(self.runs), before + 1)
+        self.assertEqual(sent[0]["text"], "First paragraph.")
+        self.assertNotIn("reply_markup", sent[0])
+        self.assertIn("chat:new", str(sent[1]["reply_markup"]))
+        chat = self.bridge.state["42"]
+        self.assertIn("201", chat["msgs"])
+        self.assertEqual(chat["reply_msg"]["id"], 203 if recovered else 201)
+        self.assertEqual(bool(chat["reply_msg"].get("buttons")), recovered)
+        if recovered:
+            self.assertIn("203", chat["msgs"])
+            self.assertIn("First paragraph.", self.record.call_args.kwargs["reply_text"])
+        else:
+            self.assertIsNone(self.record.call_args.kwargs["reply_text"])
+            info = {"minutes": 35}
+            target = tb.chat_idle.edit_target(chat, info, float(chat["last_reply"]))
+            self.assertEqual((target[0], target[-1]), (201, False))
+            tb.chat_idle.show(self.bridge.notices, 42, info, target, None)
+            self.assertNotIn("chat:new", str(self.client.calls[-1]))
+        return sent, (live_clock if streaming else clock).sleep
+
+    def test_http_unknown_or_nonformat_refusal_never_resends_last_part(self):
+        for streaming in (False, True):
+            for failure in ((502, b"<html>"), TimeoutError(), urllib.error.URLError("lost"),
+                            (400, b'{"ok":false,"error_code":400,"description":"Bad Request: invalid button"}')):
+                with self.subTest(streaming=streaming, failure=failure):
+                    sent, sleep = self.check_http(streaming, failure)
+                    self.assertEqual(len(sent), 2)
+                    sleep.assert_not_called()
+
+    def test_http_format_refusal_and_flood_retry_only_the_refused_part(self):
+        for streaming in (False, True):
+            for failure, recovered in (((400, b"""{"ok":false,"error_code":400,"description":"can't parse entities"}"""), True),
+                                       ((429, json.dumps(FLOOD).encode()), True),
+                                       ((429, json.dumps(FLOOD).encode()), False)):
+                with self.subTest(streaming=streaming, failure=failure, recovered=recovered):
+                    sent, sleep = self.check_http(streaming, failure, recovered=recovered)
+                    self.assertEqual(len(sent), 3)
+                    if failure[0] == 429:
+                        sleep.assert_called_once()
+                        self.assertAlmostEqual(sleep.call_args.args[0], 90, delta=0.1)
+                        self.assertEqual(sent[1], sent[2])
+                    else:
+                        self.assertEqual(sent[1].pop("parse_mode"), "HTML")
+                        self.assertEqual(sent[1], sent[2])
+                        sleep.assert_not_called()
+
     def test_no_preview_for_background_turns_or_cards(self):
         channel = self.bridge.notices
         chat = dict(tb.new_chat(), session="saved", conv_id="c1")
@@ -601,6 +707,89 @@ class LiveTest(unittest.TestCase):
         self.complete()
         self.assertEqual([a for a, _, _ in self.launches], ["claude", "codex"])
         self.assertEqual([s["flood_limits"] for s in self.stats()], [1, 0])
+
+    def test_private_stop_interrupts_rate_limited_switch_notice(self):
+        self.enable_fallback()
+        _, gate = self.begin(42)
+        old = self.progress()
+        turn = self.bridge.running["42"]
+        with patch.object(self.client, "call", return_value=FLOOD) as send, \
+                patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called)
+            self.stop(42, old)
+            self.wait(lambda: not self.bridge.running)
+        send.assert_called_once()
+        self.assertEqual(turn.abort_reason, "owner_stop")
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.client.delivered, [old])
+        self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+
+    def test_group_stop_during_refusal_cooldown_prevents_switch(self):
+        self.enable_fallback()
+        _, gate = self.begin(-100)
+        old = self.progress()
+        turn = self.bridge.running["-100"]
+        with patch.object(self.client, "preview_call", return_value=FLOOD), \
+                patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+            os.write(gate, b"p")
+            self.wait(lambda: turn.preview.target.floods)
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called)
+            self.stop(-100, old)
+            self.wait(lambda: not self.bridge.running)
+        self.assertEqual(turn.abort_reason, "owner_stop")
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+        self.assertEqual(self.client.delivered, [old])
+        self.stop(-100, old)
+        self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
+
+    def test_stop_during_readiness_releases_worker_without_launch(self):
+        for chat in (42, -100):
+            with self.subTest(chat=chat):
+                paused, release = threading.Event(), threading.Event()
+
+                def status(args, *_, paused=paused, release=release, chat=chat):
+                    if chat > 0 and args == ["status"]:
+                        return 0, {"state": "stopped"}
+                    paused.set()
+                    release.wait(8)
+                    return 0, {"state": "stopped"}
+
+                self.client.calls.clear()
+                self.client.delivered.clear()
+                with patch.object(tb.gpu_wake, "before_turn", REAL_BEFORE_TURN), \
+                        patch.object(tb.gpu_wake, "needs_gpu", return_value=True), \
+                        patch.object(tb.gpu_wake, "ra_gpu", side_effect=status) as gpu:
+                    self.queue.send("Check.", chat_id=chat)
+                    self.bridge.poll(wait=0)
+                    try:
+                        self.wait(lambda: paused.is_set() and self.client.delivered)
+                        params = self.client.delivered[0]
+                        self.assertIn("warming up" if chat > 0 else "Working", params["text"])
+                        self.stop(chat, params)
+                        self.wait(lambda: not self.bridge.running)
+                        self.stop(chat, params)
+                        self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+                        self.assertFalse(self.launches)
+                    finally:
+                        release.set()
+                    self.assertEqual([call.args[0][0] for call in gpu.call_args_list],
+                                     ["status", "start"] if chat > 0 else ["status"])
+        self.begin(42)
+        self.complete()
+
+    def test_private_draft_resumes_after_rate_limit(self):
+        with patch.object(self.client, "preview_call", wraps=self.client.preview_call,
+                          side_effect=[dict(FLOOD, parameters={"retry_after": 1}), unittest.mock.DEFAULT]) as call:
+            self.begin(42)
+            params = self.progress()
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+        self.stop(42, params)
+        self.wait(lambda: not self.bridge.running)
+        self.assertEqual(len(self.runs), 1)
 
     def test_new_interrupts_cooldown_before_fallback(self):
         self.enable_fallback()
@@ -858,9 +1047,11 @@ class WrapperTest(GatewayChatHarness):
 
     def check_wrapper(self, provider, model):
         if provider == "claude":
-            def note(*texts, **extra):
+            ids = iter(range(100))
+
+            def note(*texts, key=None, **extra):
                 return {"type": "assistant", "parent_tool_use_id": None, "uuid": "123", "session_id": "s",
-                        "message": {"type": "message", "role": "assistant", "model": "model",
+                        "message": {"type": "message", "role": "assistant", "model": "model", "id": key or str(next(ids)),
                                     "content": [{"type": "text", "text": t} for t in texts]}, **extra}
 
             public = note("Visible ", "note.")
@@ -872,7 +1063,16 @@ class WrapperTest(GatewayChatHarness):
                       note("Capacity window closed.", is_api_error_message=True, api_error="usage_limit_reached"),
                       note("Account window closed.", is_api_error_message=True),
                       note("Session window closed.", api_error="usage_limit_reached"),
-                      note("password = ", "hidden-value"), public, note("<thi", "nk>hidden")]
+                      note("password = ", "hidden-value"), note("<thi", "nk>hidden"),
+                      note("password = ", key="split"), note("hidden-value", key="split"),
+                      note("AKIA" + "AB12" * 4, key="blocked"), note("hidden", key="blocked"),
+                      note("<system-reminder>", key="control"), note("hidden", key="control"),
+                      note("xapp-", key="token"), note("1-test-hidden", key="token"),
+                      note("https://reader:", key="url"), note("hidden@example.invalid/", key="url"),
+                      note("p" * 18000 + "password = ", key="long"), note("hidden-value", key="long"),
+                      note(None, key="malformed"), note("hidden-value", key="malformed"),
+                      note("hidden", key="excluded", is_api_error_message=True), note("hidden", key="excluded"),
+                      note("Checking ", key="safe"), note("the docs.", key="safe"), public]
             final = [note("Done."), {"type": "result", "subtype": "success", "result": "Done.",
                                      "session_id": "s", "num_turns": 2, "is_error": False}]
         else:
@@ -881,7 +1081,10 @@ class WrapperTest(GatewayChatHarness):
 
             events = [{"type": "thread.started", "thread_id": "s"}, {"type": "turn.started"},
                       item("reasoning", "hidden"), item("command_execution", "hidden"),
-                      item("agent_message", "Visible note.")]
+                      dict(item("agent_message", "hidden"), agent_id="child"),
+                      item("agent_message", "https://reader:hidden@example.invalid/"),
+                      item("agent_message", "xapp-1-TEST-hidden"), item("agent_message", "[Feed since 9: hidden]"),
+                      item("agent_message", "Checking the docs."), item("agent_message", "Visible note.")]
             final = [item("agent_message", "Done."), {"type": "turn.completed"}]
         self.events(events)
         (self.tmp / "final").write_text("".join(json.dumps(e) + "\n" for e in final))
@@ -904,14 +1107,14 @@ class WrapperTest(GatewayChatHarness):
                                   start_new_session=True) as proc:
                 try:
                     done, preview = threading.Event(), Mock()
-                    if provider != "claude":
-                        preview.progress.side_effect = lambda _: done.set()
-                    # Claude's final split control tag closes the reader. No part of it may escape.
+                    preview.progress.side_effect = lambda text: done.set() if text == "Visible note." else None
                     receiver = threading.Thread(target=live_reply.receive, args=(rx, done, preview), daemon=True)
                     receiver.start()
                     receiver.join(5)
                     self.assertFalse(receiver.is_alive(), proc.poll())
-                    preview.progress.assert_called_once_with("Visible note.")
+                    shown = [c.args[0] for c in preview.progress.call_args_list]
+                    self.assertEqual(shown, (["Checking "] if provider == "claude" else [])
+                                     + ["Checking the docs.", "Visible note."])
                     preview.answer_delta.assert_not_called()
                     self.assertIsNone(proc.poll())
                     os.write(gate, b"go\n")
@@ -920,8 +1123,50 @@ class WrapperTest(GatewayChatHarness):
                     if proc.poll() is None:
                         chat_turn.kill_group(proc)
                 self.assertEqual(proc.returncode, 0, err)
-                self.assertEqual(json.loads(out)["text"], "Done.")
-                self.assertNotIn(b"hidden", err)
+                self.check_rendered(provider, out, err)
+            # Streaming disabled uses the same public collector without a preview socket.
+            del env["RA_PROGRESS_FD"]
+            os.write(gate, b"go\n")
+            ordinary = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, input=b"",
+                                      capture_output=True, timeout=10, check=True)
+            self.check_rendered(provider, ordinary.stdout, ordinary.stderr)
+
+    def check_rendered(self, provider, out, err):
+        self.assertEqual(json.loads(out)["text"], "Done.")
+        session, reply, limit = tb.parse_reply(provider, 0, out.decode(), err.decode())
+        self.assertEqual((session, limit), ("s", None))
+        display, process = tb.answer_of(reply)
+        self.assertEqual(process.texts, ("Checking the docs.", "Visible note."))
+        client = Client()
+        answer = support.notice_sender(client).send_answer(owner_notice.Origin(42), display, process=process)
+        self.assertIn("Earlier messages", answer.parts[0]["text"])
+        self.assertIn("Done.", answer.parts[0]["text"])
+        transcript = tb.transcript_record.delivered_text(answer.parts, display, process)
+        self.assertEqual(transcript, "Checking the docs.\n\nVisible note.\n\nDone.")
+        for forbidden in ("hidden", "window closed", "password", "reader:", "xapp-"):
+            self.assertNotIn(forbidden, str((out, err, client.delivered, transcript)))
+
+    def test_lost_datagram_and_malformed_input_cannot_publish_continuations(self):
+        from chat import provider_progress
+
+        def block(key, text):
+            return json.dumps({"type": "assistant", "parent_tool_use_id": None,
+                               "message": {"role": "assistant", "id": key,
+                                           "content": [{"type": "text", "text": text}]}}).encode() + b"\n"
+
+        raw = (block("one", "Checking password") + block("one", " = hidden") + b'{"type":\n'
+               + block("other", "uncertain") + block("two", "hidden continuation")
+               + b'{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result"}]}}\n'
+               + block("two", "still hidden") + block("three", "Visible note."))
+        source, sink = io.BytesIO(raw), io.BytesIO()
+        with patch.object(provider_progress.sys, "stdin", Mock(buffer=source)), \
+                patch.object(provider_progress.sys, "stdout", Mock(buffer=sink)), \
+                patch.dict(os.environ, RA_PROGRESS_FD="99"), patch.object(os, "set_blocking"), \
+                patch.object(os, "write", side_effect=[BlockingIOError(), 1]) as write:
+            provider_progress.relay(str(support.ROOT / "host/providers/claude/progress.py"))
+        self.assertEqual(sink.getvalue(), raw)
+        self.assertEqual([call.args[1] for call in write.call_args_list],
+                         [b"progress Checking password", b"progress Visible note."])
 
     def test_claude_with_model_override(self):
         self.check_wrapper("claude", "model")

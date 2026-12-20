@@ -1,53 +1,13 @@
 """An optional, lossy side channel for one interactive provider attempt. stdout remains authoritative."""
 
 from contextlib import contextmanager
-import html
-import re
 import socket
 import threading
 import time
 
 import host_config
-from chat import chat_reply, owner_notice
-from ra_common import transcript_scrub
+from chat import owner_notice, public_text, turn_channel
 from tracing import tracing
-
-# Reject control messages even inside public text. Only the provider adapter may select public fields.
-CONTROL = re.compile(
-    r"<\||</?(?:think(?:ing)?|analysis|reasoning|tool(?:_call|_result|_use)?|system|debug|developer|prompt|function_calls)\b"
-    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY", re.I)
-PRIVATE = re.compile(
-    r"NO_UPDATE|\[(?:Now|Chat|Context):"
-    r"|(?:^|\n)\s*(?:\[?debug\b|traceback|API Error|system prompt|developer message|tool (?:input|output))"
-    r"|^\s*[\[{][\s\S]*[\x22'](?:role|type)[\x22']\s*:"
-    r"|\bBearer\b(?=\s|<|\x60|\*)|\bsk-[\w-]{10,}"
-    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", re.I)
-
-# Reject the assignment before the value arrives. The transcript scrubber can
-# also recognize an AWS secret with just whitespace between the name and value.
-ASSIGNMENT = re.compile(
-    r"\baws_secret(?:_access_key)?\b"
-    r"|(?:(?:api|access|private)[_ -]?key|password|passwd|secret(?:[_ -]?(?:access[_ -]?)?key)?|token|authorization)"
-    r"""\\?["']?\s*[:=]""", re.I)
-
-# Hold even a split prefix, and digits up to and including a possible card group separator.
-# Never release a suffix after dropping a delta (it could be the body of a reasoning block or a key).
-TOKEN_STARTS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "xox", "AKIA", "ASIA", "AIza", "ya29.")
-PARTIAL_STARTS = sorted({re.escape(token[:i]) for token in TOKEN_STARTS for i in range(1, len(token))})
-PENDING = re.compile(
-    rf"(?:<[^>]*|\[[^\]]*|(?<![a-z0-9])(?:{'|'.join(PARTIAL_STARTS)})"
-    rf"|(?:{'|'.join(map(re.escape, TOKEN_STARTS))})[\w-]*"
-    r"|\d[ -]?|\d{6,16}:[\w-]*|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
-
-
-def candidates(text):
-    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(text), flags=re.I)
-    return (text, plain) if plain != text else (text,)
-
-
-def unsafe(text):
-    return (ASSIGNMENT.search(text) or PRIVATE.search(text) or chat_reply.usage_limit(text)
-            or transcript_scrub.scrub_counted(text)[1])
 
 
 def discard(turn, *, continuing=False):
@@ -56,8 +16,8 @@ def discard(turn, *, continuing=False):
     if preview:
         try:
             deadline = preview.abort(turn.abort_reason if turn.aborted else "superseded")
-            # Retire the text and Stop token immediately. Only the turn worker waits,
-            # before it can issue a limit/switch notice or open the next preview.
+            # Retire the writer. The turn retains its Stop control through the
+            # cooldown, until the next attempt binds its own or the turn ends.
             if continuing and deadline:
                 turn.interrupted.wait(max(0, deadline - time.monotonic()))
         except Exception:  # noqa: BLE001
@@ -75,17 +35,19 @@ def interactive(turn, channel, msg):
                 turn.preview_channel = channel
         except Exception:  # noqa: BLE001 (offline or unregistered platform: final answer only)
             pass
+    binding = turn_channel.interruption.set(turn.interrupted if turn.preview_channel else None)
     try:
         yield
     finally:
+        turn_channel.interruption.reset(binding)
         discard(turn)
-        turn.preview_channel = None
+        turn.preview_channel = turn.stop_control = None
 
 
 def receive(reader, done, preview):
     """One datagram per public event. No backpressure on the provider or reads of its stderr."""
     answer = ""
-    sent = 0
+    sent = sequence = 0
     with reader:
         reader.settimeout(0.2)
         while not done.is_set():
@@ -99,28 +61,26 @@ def receive(reader, done, preview):
                 return
             try:
                 kind, _, data = frame.partition(b" ")
-                text = data.decode()
-                if not text:
-                    continue
-                if kind == b"delta":
-                    answer += text
-                    if len(answer) > 4096:
-                        return
-                    text = answer
-                elif kind != b"progress":
-                    continue
-                forms = candidates(text)
-                if any(CONTROL.search(value) for value in forms):
-                    return  # a later block may still belong to this control sequence
-                if any(unsafe(value) for value in forms):
-                    if kind == b"delta":
-                        return
-                    continue
                 if kind == b"progress":
-                    preview.progress(text)
-                elif not any(PENDING.search(value) for value in forms):
-                    preview.answer_delta(answer[sent:])
-                    sent = len(answer)
+                    text = data.decode()
+                    if text.strip() and len(text) <= 4096 and public_text.allowed(text):
+                        preview.progress(text)
+                elif kind == b"delta" and answer is not None:
+                    # A gap permanently retires this answer stream. Independent completed
+                    # progress messages are still useful.
+                    index, _, payload = data.partition(b" ")
+                    if index != str(sequence).encode() or not payload:
+                        answer = None
+                        continue
+                    sequence += 1
+                    answer += payload.decode()
+                    if len(answer) > 4096 or not public_text.allowed(answer):
+                        answer = None
+                    elif public_text.allowed(answer, partial=True):
+                        preview.answer_delta(answer[sent:])
+                        sent = len(answer)
+            except UnicodeDecodeError:
+                answer = None
             except Exception:  # noqa: BLE001 (preview errors never affect the provider contract)
                 tracing.write_action("bridge", "bridge.preview", "error", "bad_update", preview.trace_id)
                 return
@@ -152,6 +112,7 @@ def launch(turn, extra, trace_id):
             if preview is not None:
                 with turn.lock:
                     turn.preview = preview
+                    turn.stop_control = preview.matches
                     if turn.aborted:
                         preview.cancel()
                 threading.Thread(target=receive, args=(reader, done, preview), daemon=True).start()

@@ -305,18 +305,20 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     # A subscription may stay silent or deliver one fallback notice. Still check GPU readiness.
     notices = None if subscription else turn_channel()
-    down = gpu_wake.before_turn(RA_ROOT, agent, notices, chat_id, trace_id, extra)
-    if check_abort and turn.aborted:
-        return (None, "", None), "aborted", turn.abort_reason, ""
-    if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
-        if execution:
-            execution.clear()
-        return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
     with live_reply.launch(turn if reply_texts and not task_kind else None, extra, trace_id) as preview_options:
         if check_abort and turn.aborted:
             return (None, "", None), "aborted", turn.abort_reason, ""
+        down = gpu_wake.wait_for_turn(turn, RA_ROOT, agent, notices, chat_id, trace_id, extra)
+        if check_abort and turn.aborted:
+            return (None, "", None), "aborted", turn.abort_reason, ""
+        if down:  # same fallback as a provider refusal before dispatch
+            if execution:
+                execution.clear()
+            return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
         try:
             legacy_resume = not task_kind and accounts.saved_gateway_session(agent, account, session, RA_ROOT)
+            if check_abort and turn.aborted:
+                return (None, "", None), "aborted", turn.abort_reason, ""
             p = accounts.start_chat(agent, account or accounts.default(), session, extra, RA_ROOT,
                                     legacy_gateway_resume=legacy_resume, errors="replace", **preview_options)
         except (ValueError, OSError) as e:
