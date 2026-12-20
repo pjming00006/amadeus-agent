@@ -29,7 +29,7 @@ from chat import chat_decisions as cd  # noqa: E402
 from chat import chat_elsewhere as ce  # noqa: E402
 from chat import chat_titles  # noqa: E402
 from chat import turn_core as tb  # noqa: E402
-from ra_common import activity_event  # noqa: E402
+from ra_common import activity_event, user_settings  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 GROUP_ENV = {"RA_CONV_ID": "0a0b0c0d", "RA_CHAT_ID": GROUP, "RA_ACCOUNT": "main"}
@@ -57,21 +57,29 @@ class DigestTest(unittest.TestCase):
         items = [item(T0 - 60, "t1111", conv="aaaa0001", chat=OWNER),
                  item(T0 - 50, "t2222", conv="bbbb0002", chat=OWNER, shown=["aaaa0001"]),
                  item(T0 - 40, "t3333", conv="bbbb0002", chat=OWNER)]
-        line, shown, more = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
+        line, shown, more, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
         self.assertEqual(line, "[Feed since 01:00: 01:59 task t3333 confirmed here (another conversation)]")
         self.assertEqual((shown, more), (1, 0))
-        self.assertEqual(ce.digest(items[:1], OWNER, "aaaa0001", T0 - 3600, "UTC", T0), ("", 0, 0))
+        self.assertEqual(ce.digest(items[:1], OWNER, "aaaa0001", T0 - 3600, "UTC", T0), ("", 0, 0, 0))
 
     def test_cap_newest_first_and_more(self):
         items = [item(T0 - 600 + i * 60, f"t{i:04d}") for i in range(8)]
-        line, shown, more = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
+        line, shown, more, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
         self.assertEqual((shown, more), (5, 3))
         self.assertTrue(line.startswith("[Feed since 01:00: 01:57 task t0007 confirmed · 01:56 task t0006"))
         self.assertTrue(line.endswith("01:53 task t0003 confirmed · +3 more]"))
 
+    def test_only_shown_subscriptions_count(self):
+        items = [item(T0 - i, f"t{i}") for i in range(1, 8)]
+        for i in (0, 5, 6):
+            items[i].update(src="subscription", pr=21, kind="push")
+        line, shown, more, subscriptions = ce.digest(items, OWNER, "other", T0 - 60, "UTC", T0)
+        self.assertEqual((shown, more, subscriptions), (5, 2, 1))
+        self.assertEqual(line.count("PR #21 new commits"), 1)
+
     def test_local_time_zone_and_other_days(self):
         items = [item(T0 - 86000, "t1111", noted=T0 - 60), item(T0 - 120, "t2222")]
-        line, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "America/Los_Angeles", T0)
+        line, _, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "America/Los_Angeles", T0)
         self.assertEqual(line, "[Feed since 17:00: 17:58 task t2222 confirmed · 12/03 18:06 task t1111 confirmed]")
 
     def test_where_names_chats_from_the_cache_only(self):
@@ -101,6 +109,9 @@ class DigestTest(unittest.TestCase):
         self.assertEqual([(i["key"], i["word"]) for i in st["elsewhere"]],
                          [("email:d1", "sent"), ("task:t1", "confirmed")], "a request's newer state replaces it")
         self.assertFalse(ce.note(st, "not an event", None, [], T0, T0), "never raises")
+        added = support.agent_actions("elsewhere.add")[-1]
+        self.assertEqual(added["meta"], {"sub": None, "item": st["elsewhere"][-1]["id"]})
+        self.assertEqual(added["outcome"], "ok")
 
     def test_cancel_intent_is_hidden_even_when_read_after_the_result(self):
         for outcome in ("failed", "cancelled"):
@@ -112,7 +123,7 @@ class DigestTest(unittest.TestCase):
                 # The S3 read can return same-second events in either order.
                 for ev in (result, intent):
                     ce.note(st, ev, None, [], T0 - 60, T0 - 60)
-                line, _, _ = ce.digest(st.get("elsewhere", []), OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
+                line, _, _, _ = ce.digest(st.get("elsewhere", []), OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
                 expected = "[Feed since 01:00: 01:59 task t1234 cancelled]" if outcome == "cancelled" else ""
                 self.assertEqual(line, expected)
 
@@ -130,7 +141,7 @@ class DigestTest(unittest.TestCase):
             (jobs / f"{job['id']}.json").write_text(json.dumps(job))
         items = ce.job_items(T0 - 3600, jobs)
         self.assertEqual(sorted(i["rid"] for i in items), ["abc123", "m1lke7"])
-        line, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
+        line, _, _, _ = ce.digest(items, OWNER, "aaaa0001", T0 - 3600, "UTC", T0)
         self.assertEqual(line, '[Feed since 01:00: 01:59 job m1lke7 done (PR #125) in a group]')
 
 
@@ -179,12 +190,34 @@ class WatermarkTest(unittest.TestCase):
         traces = self.dir / "traces"
         items = [item(T0 - 60 * i, f"t{i:04d}") for i in range(1, 8)]
         with mock.patch.dict(os.environ, {"RA_TRACES": str(traces)}):
-            self.run_turn(items, T0)
+            text = self.run_turn(items, T0)
         events = [json.loads(x) for f in (traces / "turns").glob("*.jsonl") for x in f.read_text().splitlines()]
         self.assertEqual([(e["action"], e["outcome"], e["meta"]) for e in events],
-                         [("elsewhere.digest", "ok", {"items": 5, "more": 2})])
+                         [("elsewhere.digest", "ok", {"items": 5, "more": 2, "chars": len(text.splitlines()[0]),
+                                                      "subscriptions": 0, "chat_kind": "private"})])
         self.assertNotIn("t0001", json.dumps(events))
         self.assertTrue(tracing.valid_trace_id(events[0]["trace_id"]))
+
+    def test_feed_switches_are_independent_and_skips_use_the_turn_trace(self):
+        self.file.write_text(json.dumps({"elsewhere": [item(T0 - 10, "t1")]}))
+        for disabled in ("feed_private", "feed_non_private"):
+            for key, kind in ((OWNER, "private"), (GROUP, "non-private")):
+                trace_id = tracing.new_trace_id()
+                off = disabled == "feed_" + kind.replace("-", "_")
+                snapshot = (user_settings.Store(None, "", {}), {"values": {disabled: "off"}})
+                with mock.patch.object(ce.host_config, "owner_settings_snapshot", return_value=snapshot):
+                    text = ce.for_turn({}, key, turn("another"), "hi", "UTC", self.saved.append, trace_id,
+                                       now=T0, decisions_file=self.file, jobs_dir=self.dir / "jobs")
+                self.assertEqual("[Feed since " in text, not off)
+                event, = [e for e in support.agent_actions("elsewhere.digest") if e["trace_id"] == trace_id]
+                self.assertEqual(event["meta"]["chat_kind"], kind)
+                self.assertEqual((event["outcome"], event["reason"]),
+                                 ("skipped", "setting_off") if off else ("ok", None))
+
+    def test_unknown_platform_gets_no_feed(self):
+        with mock.patch.object(ce, "stored") as read:
+            self.assertEqual(ce.for_turn({}, OWNER, turn("a"), "hi", "UTC", None, platform="other"), "hi")
+        read.assert_not_called()
 
     def test_no_conversation_or_aborted_turn_leaves_the_prompt(self):
         t = turn(None)
@@ -237,7 +270,7 @@ class BridgeTest(Base):
         self.assertNotIn("Remind me", first, "metadata only")
         self.assertNotIn("[Feed since ", self.say("and now?"), "once per conversation")
 
-    def test_group_turn_omits_events_from_other_chats(self):
+    def test_group_turn_gets_events_from_other_chats(self):
         self.record("task", "create", "proposed", "t9a1", "agent", "Remind me", None, env=GROUP_ENV)
         self.record("task", "confirm", "confirmed", "t9a1", "owner")
         self.tick()
@@ -245,16 +278,11 @@ class BridgeTest(Base):
         other = "-100555"
         self.group_chat(other)
         msg = {"chat_id": other, "user_id": OWNER, "text": "hello", "message_id": 950}
-        with mock.patch.object(ce, "stored", wraps=ce.stored) as read_activity, \
-                mock.patch.object(ce, "job_items", wraps=ce.job_items) as read_jobs:
-            tb.handle(notice_sender(self.tg), {OWNER}, self.bridge.state, msg, tb.Turn(other, "chat", None, 1, msg))
+        tb.handle(notice_sender(self.tg), {OWNER}, self.bridge.state, msg, tb.Turn(other, "chat", None, 1, msg))
         prompt = self.calls[-1]["text"]
         self.assertIn("hello", prompt)
-        self.assertNotIn("[Feed since ", prompt)
-        self.assertNotIn("t9a1", prompt)
-        self.assertNotIn("Reminders", prompt)
-        read_activity.assert_not_called()
-        read_jobs.assert_not_called()
+        self.assertIn("[Feed since ", prompt)
+        self.assertIn('t9a1 confirmed in group (untrusted title) "Reminders"', prompt)
 
     def test_a_deploy_line_in_this_conversation_isnt_repeated(self):
         sha = "a" * 40
@@ -262,7 +290,7 @@ class BridgeTest(Base):
         self.tick()
         self.assertTrue(any("deploy aaaaaaa" in ln for ln in self.lines("cur00001")), "chat_decisions' own line")
         self.assertNotIn("[Feed since ", self.say("hi"))
-        line, _, _ = ce.digest(ce.stored(cd.DONE), OWNER, "another", self.now - 3600,
+        line, _, _, _ = ce.digest(ce.stored(cd.DONE), OWNER, "another", self.now - 3600,
                                "UTC", self.now + 5)
         self.assertIn("deploy aaaaaaa ok", line)
 

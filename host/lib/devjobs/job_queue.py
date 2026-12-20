@@ -20,7 +20,7 @@ import fcntl
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
-from chat import dev_chat
+from chat import chat_elsewhere, dev_chat
 from chat.notice_format import notice
 import host_config
 from tracing import tracing, turn_record
@@ -72,6 +72,7 @@ def finish_job(job, status, outcome, reason=None, **updates):
             previous = next((holder for holder in gates.held_leases(dj.list_jobs(), state)
                              if gates.pr_key(holder) == key), None)
         dj.save_job(job)
+        chat_elsewhere.trace_job_item(job)
         job_action(job, "state", outcome, reason, status=status)
         if changes_lease and gates.unresolved(job) and gates.pr_status(state, key) not in ("closed", "merged"):
             job_action(job, "lease", "ok", "hold", pr=key[1], globs=len(dj.leases.lease_of(job)))
@@ -205,6 +206,7 @@ def queue_job(job, trace_id=None, *, publish_continuation=None, locked=False):
     try:
         with nullcontext() if locked else job_claim_lock():
             _dj().save_job(job)
+            chat_elsewhere.trace_job_item(job)
     except OSError:
         job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
         raise
@@ -232,6 +234,7 @@ def root_checked(job, tg, default_chat, locked=False):
             return False  # a cancellation can finish while root is checking the queued snapshot
         saved.update(status="failed", error=f"not run: {problem}", finished=dj.now_iso())
         dj.save_job(saved)
+        chat_elsewhere.trace_job_item(saved)
     from devjobs import pr_subscriptions
     pr_subscriptions.job_ended(saved)
     host_config.log(f"job {job.get('id')} not run: {problem}")

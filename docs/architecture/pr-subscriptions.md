@@ -24,6 +24,22 @@ See [adding a repo](../setup/pr-subscriptions.md) for setup.
   The bridge checks the recorded reason and chat with root before editing the card. If it stays open
   after 24 hours, tap **Revoke** again. This retries a failed edit without cancelling twice.
 
+## What other conversations see
+
+`pr_sub_context.py` adds an item to the [Feed](telegram.md#feed) on activation, each delivered event and
+the confirmed end. A merge or close and its ending share one entry. The bridge skips the originating
+conversation. It keeps up to 300 recent entries in the Subscription state under `elsewhere`.
+Only fixed words, IDs and counts cross over. The PR title, body, findings, owner's note and replies stay out.
+
+The host also maintains one [Open loops](open-loops.md) item by ID for each active Subscription. It starts
+with the repo and chat, even if the PR hasn't opened yet. On activation or backfill, the host checks the
+latest job for that PR and commit, including any pending decision. A newer queued event takes priority.
+The host updates the item with review rounds, finding counts and decisions. A clean sync means the branch
+merges cleanly. Only a review can report approval. A slow or silent event turn cannot undo a newer update.
+The host closes it when the Subscription ends, including cancellation, revocation and session loss.
+Board writes are best effort. If the board is full, the host logs and traces the refusal and tries again
+on the next change.
+
 ## Binding
 
 The clone under `~/workspace` must have a GitHub origin on `github_webhook_repos`. Root checks this allowlist.

@@ -200,7 +200,7 @@ class SettingsTest(unittest.TestCase):
 
     def test_signed_proposal_requires_the_owner_and_matching_card(self):
         self.assertFalse(handler.handler({"settings_proposal": {"setting": "timezone", "value": "Asia/Tokyo"}}, None)["ok"])
-        self.assertEqual(self.tool("show")[1].strip(), "Time zone: America/Los_Angeles (default)")
+        self.assertEqual(self.tool("show")[1].splitlines()[0], "Time zone: America/Los_Angeles (default)")
         card = self.proposal("Asia/Tokyo")
         self.assertIn("Current: America/Los_Angeles\nProposed: Asia/Tokyo", card["text"])
         self.assertEqual(self.store().snapshot()["timezone"], ("America/Los_Angeles", "default"))
@@ -211,7 +211,7 @@ class SettingsTest(unittest.TestCase):
         self.tap(card, text=card["text"].replace("Asia/Tokyo", "Europe/Paris"))
         self.assertEqual(self.store().snapshot()["timezone"][1], "default")
         self.tap(card)
-        self.assertEqual(self.tool("show")[1].strip(), "Time zone: Asia/Tokyo (stored)")
+        self.assertEqual(self.tool("show")[1].splitlines()[0], "Time zone: Asia/Tokyo (stored)")
         self.assertIn("out of date", self.command("/settings set timezone Europe/Paris"))
         self.tap(card)
         outcomes = [(e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
@@ -425,6 +425,27 @@ class SettingsTest(unittest.TestCase):
         for odd in (0, -5, "150000", None, True):
             with mock.patch.object(host_config, "operational_limit", lambda key, fallback=None, v=odd: v):
                 self.assertEqual(chat_handoff.cap_setting(), 100_000, odd)
+
+    def test_feed_settings(self):
+        from board import store
+        from chat import chat_elsewhere
+
+        self.assertIn("Feed in private chats: on (default)", self.command("/settings"))
+        self.assertIn("Use on or off.", self.command("/settings set feed_private wrong"))
+        self.assertIn("set to off", self.command("/settings set feed_non_private off"))
+        self.assertEqual(self.store().effective("feed_private"), ("on", "default"))
+        self.assertIn("Feed in non-private chats: off (stored)", self.command("/settings"))
+        self.assertIn("Feed in non-private chats: off (stored)", self.tool("show")[1])
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=self.store), host_config.turn_settings():
+            reads = self.objects.gets
+            host_config.owner_tz_name()
+            self.assertFalse(chat_elsewhere.enabled("non-private"))
+            self.assertTrue(store.settings().known)
+            self.assertEqual(self.objects.gets - reads, 1)
+            self.assertIn("set to off", self.command("/settings set feed_private off"))
+            self.assertTrue(chat_elsewhere.enabled("private"))
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=self.store):
+            self.assertFalse(chat_elsewhere.enabled("private"))
 
     def test_open_loops_board_settings_take_never_and_reach_the_board(self):
         from board import store as board_store

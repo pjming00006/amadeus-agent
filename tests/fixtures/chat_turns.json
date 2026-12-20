@@ -157,6 +157,9 @@
      "created": "$time",
      "last_active": "$time",
      "owner_sent": 10,
+     "elsewhere": {
+      "$id1": "$time"
+     },
      "history": [
       {
        "role": "user",
@@ -3486,6 +3489,9 @@
      "created": "$time",
      "last_active": "$time",
      "owner_sent": 20,
+     "elsewhere": {
+      "$id2": "$time"
+     },
      "history": [
       {
        "role": "user",

@@ -17,7 +17,9 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import redirect_stdout
+import time
+import types
+from contextlib import nullcontext, redirect_stdout
 from datetime import UTC, datetime
 from itertools import product
 from unittest import mock
@@ -25,7 +27,8 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from chat import bridge_buttons, chat_reply, dev_chat, turn_core  # noqa: E402
+from board import store as board_store  # noqa: E402
+from chat import bridge_buttons, chat_elsewhere, chat_reply, dev_chat, turn_core  # noqa: E402
 from devjobs import dev_job_decision, dev_job_worker, dev_jobs, job_failures, job_queue  # noqa: E402
 from devjobs import pr_sub_turns as turns  # noqa: E402
 from devjobs import pr_subscriptions as subs  # noqa: E402
@@ -77,6 +80,8 @@ class FakeGitHub:
 class Base(BridgeBase):
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.object(board_store, "STORE", self.tmp / "open-loops.json"))
+        self.enterContext(mock.patch.object(board_store, "settings", return_value=board_store.Settings(known=True)))
         (self.tmp / "workspace/r/.git").mkdir(parents=True)
         self.enterContext(mock.patch.object(dev_jobs, "WORKSPACE", self.tmp / "workspace"))
         self.origin = self.enterContext(mock.patch.object(subs.dev_job_git, "subscription_repo", return_value="o/r"))
@@ -214,6 +219,152 @@ class Base(BridgeBase):
 
 
 # --- 1. pr-sub subscribe / list / cancel ---------------------------------------------------------------------------
+
+class SharedContextTest(Base):
+    def feed(self, conv="other", chat="-123"):
+        trace_id = tracing.new_trace_id()
+        turn = types.SimpleNamespace(conv_id=conv, lock=nullcontext(), aborted=False)
+        with mock.patch.object(chat_elsewhere, "stored", support.ELSEWHERE_STORED):
+            prompt = chat_elsewhere.for_turn({}, chat, turn, "hi", "UTC", lambda _: None, trace_id,
+                                             decisions_file=self.tmp / "none", jobs_dir=self.tmp / "none")
+        event, = [e for e in support.agent_actions("elsewhere.digest") if e["trace_id"] == trace_id]
+        return prompt, event["meta"]
+
+    def test_active_push_review_and_end(self):
+        sid = self.active(note="private note")
+        board, cfg = board_store.Board(), board_store.Settings(known=True)
+        item_id = self.record(sid)["loop_id"]
+        (item,) = board.items(cfg, now=int(time.time()) + 10 * board_store.DAY)
+        self.assertEqual((item["id"], item["author"], item["space"]), (item_id, "system", f"chat:{OWNER}"))
+        self.assertIn(f"r PR #7 waiting for review · Subscription {sid}", item["text"])
+        for change in (board.update, board.close):
+            with self.assertRaises(board_store.Refused):
+                change(item_id, cfg)
+        self.push(HEAD_B)
+        (item,) = board.read()
+        self.assertEqual(item["id"], item_id)
+        self.assertIn("new commits, not reviewed", item["text"])
+        self.assertNotIn("new commits", self.feed()[0], "a queued event has not been delivered")
+        self.deliver("A new push")
+        job = failed_job(JOB, pr_number=7, repo="r", status="done", verdict="changes",
+                         review_reports=[{"round": 2, "verdict": "changes", "findings": ["secret 1", "secret 2"]}])
+        subs.job_ended(job)
+        self.deliver("Review completed")
+        (item,) = board.read()
+        self.assertEqual(item["id"], item_id)
+        self.assertIn("review round 2: 2 findings", item["text"])
+        self.gh.prs[7].update(state="closed", merged=True)
+        self.rescan()
+        self.deliver("Merged")
+        self.assertEqual(board.read(), [])
+        line, meta = self.feed()
+        for words in ("subscribed", "new commits", "review round 2: 2 findings", "merged, subscription ended"):
+            self.assertIn(f"PR #7 {words} in private chat", line)
+        self.assertEqual(meta, {"items": 4, "subscriptions": 4, "more": 0, "chat_kind": "non-private",
+                                "chars": len(line.splitlines()[0])})
+        self.assertEqual(self.feed(CONV, OWNER)[0], "hi")
+        self.assertIn("here (another conversation)", self.feed(chat=OWNER)[0])
+        actions = [a for a in support.agent_actions() if a["meta"].get("sub") == sid and
+                   a["action"] in ("board.add", "board.update", "board.close", "elsewhere.add")]
+        self.assertEqual([a["action"] for a in actions if a["action"].startswith("board.")],
+                         ["board.add", "board.update", "board.update", "board.update", "board.close"])
+        self.assertEqual(sum(a["action"] == "elsewhere.add" for a in actions), 5)
+        for action in actions:
+            self.assertEqual(action["outcome"], "ok")
+            self.assertEqual(set(action["meta"]), {"sub", "item"})
+            if action["action"].startswith("board."):
+                self.assertEqual(action["meta"]["item"], item_id)
+        for private in ("private note", "secret", "Fix the loop", "PR body text", "Review completed"):
+            self.assertNotIn(private, json.dumps([actions, line, item, subs.read_state()["elsewhere"]]))
+
+    def test_sync_results_are_not_review_verdicts(self):
+        self.active()
+        for jid, verdict, words in (("abc123", "clean", "merges cleanly"),
+                                    ("def456", "needs attention", "needs attention")):
+            job = failed_job(jid, pr_number=7, status="done", verdict=verdict, sync=True, round=1,
+                             attention="private conflict details", finished_head=HEAD_A)
+            subs.job_ended(job)
+            self.deliver("Sync result")
+            for text in (board_store.Board().read()[0]["text"], self.feed()[0]):
+                self.assertIn(f"PR #7 {words}", text)
+                for wrong in ("review round", "approved", "findings left", "private conflict details"):
+                    self.assertNotIn(wrong, text)
+
+    def test_backfill_after_delivery_uses_latest_result_for_this_pr_and_head(self):
+        sid = self.active()
+        job = failed_job(JOB, pr_number=7, status="done", verdict="changes", review_commit=HEAD_A,
+                         review_reports=[{"round": 2, "verdict": "changes", "findings": ["private finding"]}])
+        subs.job_ended(job)
+        self.deliver("Review completed")
+        self.assertEqual(self.record(sid)["events"], [])
+        for jid, pr_number, head, finished in (("old123", 7, HEAD_A, "2000-01-01T00:00:00Z"),
+                                              ("new123", 7, HEAD_B, "2099-01-01T00:00:00Z"),
+                                              ("oth123", 8, HEAD_A, "2099-01-02T00:00:00Z")):
+            failed_job(jid, pr_number=pr_number, review_commit=head, status="done", verdict="approve", finished=finished)
+        board_store.STORE.unlink()
+        with subs.locked() as st:
+            del st["subs"][sid]["loop_id"]
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        item, = board_store.Board().read()
+        self.assertEqual(item["id"], self.record(sid)["loop_id"])
+        self.assertIn("review round 2: 1 finding", item["text"])
+        self.assertNotIn("private finding", item["text"])
+        self.assertEqual(self.record(sid)["events"], [])
+
+    def test_failed_fix_belongs_to_finished_head_and_does_not_repeat_previous_review(self):
+        job = failed_job(JOB, pr_number=7, status="running", verdict="changes", round=1,
+                         review_commit=HEAD_A, review_history=[{"findings": ["private"]}])
+        self.gh.prs[7]["head"]["sha"] = HEAD_B
+        with mock.patch.object(dev_jobs, "git", return_value=HEAD_B):
+            job_queue.finish_job(job, "failed", "error")
+        self.assertEqual(dev_jobs.load_job(JOB)["finished_head"], HEAD_B)
+        sid = self.active()
+        item, = board_store.Board().read()
+        self.assertIn("PR #7 job failed", item["text"])
+        self.assertNotIn("review round", item["text"])
+
+        subs.cancel(sid)
+        self.gh.prs[7]["head"]["sha"] = HEAD_C
+        self.active()
+        item, = board_store.Board().read()
+        self.assertIn("PR #7 waiting for review", item["text"])
+
+    def test_newer_queued_ready_event_wins_over_an_older_review(self):
+        failed_job(JOB, pr_number=7, status="done", verdict="approve", review_commit=HEAD_A,
+                   finished="2000-01-01T00:00:00Z")
+        self.gh.prs[7]["draft"] = True
+        sid = self.subscribe()["id"]
+        self.gh.prs[7]["draft"] = False
+        self.rescan()
+        self.assertEqual(self.record(sid)["events"][-1]["kind"], "ready")
+        turns.tick(self.bridge, self.now)
+        item, = board_store.Board().read()
+        self.assertIn("PR #7 ready for review", item["text"])
+
+    def test_full_board_keeps_the_subscription(self):
+        board = board_store.Board()
+        board.add("keep", "owner", board_store.Settings())
+        with mock.patch.object(board_store, "MAX_LIVE", 1), mock.patch.object(board_store.host_config, "log") as log:
+            sid = self.active()
+            self.assertIn("board_full", str(log.call_args_list))
+            self.push(HEAD_B)
+            self.deliver("New commits")
+        self.assertEqual(self.record(sid)["status"], "active")
+        self.assertIn("PR #7 new commits", self.feed()[0])
+        self.assertEqual([i["text"] for i in board.read()], ["keep"])
+        last = support.agent_actions("board.add")[-1]
+        self.assertEqual((last["meta"]["sub"], last["outcome"], last["reason"]), (sid, "refused", "board_full"))
+
+    def test_two_subscriptions_on_one_pr_close_independently(self):
+        first = self.active()
+        second = self.active(env=dict(ENV, RA_CONV_ID="aabbccdd"))
+        subs.cancel(first)
+        subs.cancel(first)
+        item, = board_store.Board().read()
+        self.assertEqual(item["id"], self.record(second)["loop_id"])
+        self.assertEqual(self.feed()[0].count("cancelled, subscription ended"), 1)
+
 
 class SubscribeTest(Base):
     def test_cli_checks_real_origin_for_every_binding_and_never_echoes_it(self):
@@ -858,10 +1009,12 @@ class BindingTest(Base):
             self.subscribe({"job": JOB})
 
     def test_a_job_with_a_pr_already_binds_now_and_its_next_push_is_an_event(self):
-        failed_job("abc123", status="done", verdict="approve", pr_number=7)
+        failed_job("abc123", status="done", verdict="approve", pr_number=7, review_commit=HEAD_A, round=1)
         sid = self.active(bind={"job": "abc123"})
         self.assertEqual((self.record(sid)["pr"]["number"], self.record(sid)["seen"]["head"]), (7, HEAD_A))
+        self.assertIn("review round 1: approved", board_store.Board().read()[0]["text"])
         self.push(HEAD_B)
+        self.assertIn("new commits, not reviewed", board_store.Board().read()[0]["text"])
         (ev,) = self.record(sid)["events"]
         self.assertEqual((ev["kind"], ev["old"], ev["head"]), ("push", HEAD_A, HEAD_B))
         self.assertEqual(support.SIGNED_SUBS[sid]["pin"], {"pr": 7, "branch": "agent/fix-the-loop-abc123"})
@@ -1114,6 +1267,8 @@ class CardTest(Base):
                            None, 0)
         self.assertEqual(self.record(sid)["ended"]["reason"], "revoked")
         self.assertEqual(support.SIGNED_SUBS[sid]["ended"]["reason"], "revoked")
+        self.assertEqual(board_store.Board().read(), [])
+        self.assertEqual(subs.read_state()["elsewhere"][-1]["reason"], "revoked")
         turns.tick(self.bridge, self.now)
         edits = [e[2] for e in getattr(self.tg, "edits", [])] + [e["text"] for e in getattr(self.tg, "text_edits", [])]
         self.assertIn("🗑 Ended: revoked.", edits[-1])
@@ -1191,12 +1346,19 @@ class PrEventTest(Base):
     def test_opened_draft_waits_for_ready(self):
         self.gh = FakeGitHub()
         sid = self.active(bind={"branch": "agent/x"}, grant=["pr.review"])
+        board = board_store.Board()
+        item_id = self.record(sid)["loop_id"]
+        self.assertIn("waiting for PR", board.read()[0]["text"])
         self.gh.prs[7] = opened(sid, branch="agent/x", draft=True)
         self.rescan()
+        self.assertIn("PR #7 draft", board.read()[0]["text"])
         self.assertEqual(self.record(sid)["events"], [])
         self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
         self.gh.prs[7]["draft"] = False
         self.rescan()
+        item, = board.read()
+        self.assertEqual(item["id"], item_id)
+        self.assertIn("PR #7 ready for review", item["text"])
         (ev,) = self.record(sid)["events"]
         self.assertEqual(ev["kind"], "ready")
         self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
@@ -1646,6 +1808,19 @@ class JobEventTest(Base):
                           decision={"state": "waiting", "kind": "early", "since": dev_jobs.now_iso(), "round": 2,
                                     "findings": [finding], "history": [{"round": 2, "findings": [finding]}]}, **kw)
 
+    def test_subscribe_during_pending_decision_follows_outcome_without_taking_card(self):
+        job = self.decision_job(review_commit=HEAD_A)
+        sid = self.active()
+        item, = board_store.Board().read()
+        self.assertIn("review round 2: 1 finding, waiting for decision", item["text"])
+        self.assertEqual(self.record(sid)["loop_decision"], job["id"])
+        job["decision"]["state"] = "stopped"
+        self.assertFalse(subs.queue_decision_outcome(job, "Private notice"))
+        updated, = board_store.Board().read()
+        self.assertEqual(updated["id"], item["id"])
+        self.assertIn("PR #7 stopped", updated["text"])
+        self.assertEqual(self.record(sid)["events"], [])
+
     def test_the_decision_card_goes_to_the_subscribing_chat(self):
         self.active()
         job = self.decision_job(chat_id="-1001234")  # queued from another chat
@@ -1656,6 +1831,9 @@ class JobEventTest(Base):
         self.work_once()
         self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [OWNER])
         self.assertEqual(self.calls[0]["chat"], OWNER)
+        item, = board_store.Board().read()
+        self.assertIn("review round 2: 1 finding, waiting for decision", item["text"])
+        self.assertNotIn("loop ends early", item["text"])
 
     DEV_CHAT = "-1001111"
     SUB_CHAT = "-1002222"
@@ -1707,6 +1885,11 @@ class JobEventTest(Base):
         self.assertEqual(sent["text"], f"✅ Accepted with follow-ups\nJob: {JOB}\nLink: {job['pr_url']}")
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.bridge.pending), 1, "only the second subscription's original job turn")
+        items = board_store.Board().read()
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all("accepted with follow-ups" in i["text"] for i in items))
+        feed = subs.read_state()["elsewhere"][-1]
+        self.assertEqual((feed["kind"], feed["decision"], feed["chat"]), ("decision", "accepted", self.SUB_CHAT))
         action = support.agent_actions("pr_sub.decision")[-1]
         self.assertEqual((action["trace_id"], action["outcome"], action["meta"]),
                          (event["trace_id"], "ok", {"destination": "subscription", "sub": sid}))
@@ -2043,6 +2226,8 @@ class DeliveryTest(Base):
         (notice,) = self.tg.sent
         self.assertEqual(notice["text"].split("\n")[0], "📡 #7 changed, session gone, subscription ended")
         self.assertEqual(self.record(sid)["ended"]["reason"], "session_gone")
+        self.assertEqual(board_store.Board().read(), [])
+        self.assertEqual(subs.read_state()["elsewhere"][-1]["reason"], "session_gone")
 
     def test_a_merge_is_the_last_event(self):
         sid = self.active()

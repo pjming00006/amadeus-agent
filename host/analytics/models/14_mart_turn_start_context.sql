@@ -12,10 +12,12 @@
 --   cache_read_measured_turns: Turns whose first call has positive input and a known cache read count.
 --   cache_read_share: Sum of cache read tokens divided by total input tokens for first calls with known cache
 --     reads.
+--   feed_chars_per_turn, open_loops_chars_per_turn: Mean characters injected per invocation. Missing blocks
+--     count as zero. Automatic fallbacks carry history and the owner's message without these blocks.
 --   source: Gateway with full, partial or absent first call input coverage, or CLI turn totals only.
 create or replace table marts.mart_turn_start_context as
 with turns as (
-  select event_date, event_at, entry, role, provider, model, trace_id, attempt_id,
+  select event_date, event_at, entry, role, provider, model, trace_id, attempt_id, is_fallback,
          row_number() over () as turn_row,
          case when wall_ms > 0 then try(event_at - to_milliseconds(wall_ms)) end as window_start,
          count(*) filter (where provider in ('local', 'deepseek'))
@@ -74,17 +76,29 @@ first_calls as (
                        else request_at is not null or candidate_calls = 1 end)
 ),
 
+shared_context as (
+  select trace_id,
+         max(try_cast(meta ->> 'chars' as integer)) filter (where action = 'elsewhere.digest') as feed_chars,
+         max(try_cast(meta ->> 'chars' as integer)) filter (where action = 'board.context') as open_loops_chars
+  from staging.stg_actions
+  where action in ('elsewhere.digest', 'board.context') and outcome = 'ok' and trace_id is not null
+  group by trace_id
+),
+
 turn_context as (
   select t.event_date as turn_date, t.entry, t.role, t.provider,
-         coalesce(m.alias, t.model) as model, m.input_tokens,
+         coalesce(m.alias, t.model) as model, m.input_tokens, c.feed_chars, c.open_loops_chars,
          case when m.input_tokens > 0 then m.cache_read_tokens end as cache_read_tokens
   from turns t
   left join first_calls m using (turn_row)
+  left join shared_context c on t.trace_id = c.trace_id and not t.is_fallback
   where t.entry is distinct from 'eval'
 )
 
 select turn_date, entry, role, provider, model,
        count(*) as turns,
+       avg(coalesce(feed_chars, 0)) as feed_chars_per_turn,
+       avg(coalesce(open_loops_chars, 0)) as open_loops_chars_per_turn,
        count(input_tokens) as measured_turns,
        median(input_tokens) as input_tokens_p50,
        quantile_cont(input_tokens, 0.9) as input_tokens_p90,

@@ -1,7 +1,13 @@
 """Resolve a PR subscription's signed PR, job or branch binding for rescans and delivery."""
 
+import re
+
+from devjobs.dev_job_cards import parse_time
 from ra_common import signed as ra_signed
 from tracing import turn_record
+
+GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class Refused(Exception):
@@ -21,6 +27,30 @@ def dev_jobs():
 def job_failures():
     from devjobs import job_failures as jf
     return jf
+
+
+def pr_facts(pr, gh_repo):
+    """PR identity and live GitHub facts for matching and delivery."""
+    head = pr.get("head") or {}
+    created = parse_time(pr.get("created_at"))
+    author = str((pr.get("user") or {}).get("login") or "")
+    state = "merged" if pr.get("merged") or pr.get("merged_at") else str(pr.get("state") or "")
+    base = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
+    return {"number": pr["number"], "url": f"https://github.com/{gh_repo}/pull/{pr['number']}",
+            "branch": head.get("ref") or "", "created_at": int(created.timestamp()) if created else None,
+            "author": author if GITHUB_LOGIN.fullmatch(author) else "", "title": str(pr.get("title") or ""),
+            "same_repo": ((head.get("repo") or {}).get("full_name") or "").lower() == gh_repo.lower()
+                         and (base or "").lower() == gh_repo.lower(),
+            "head": head.get("sha") or "", "draft": bool(pr.get("draft")), "state": state}
+
+
+def agent_pr_problem(facts):
+    prefix = dev_jobs().JOB_BRANCH_PREFIX
+    if not facts["same_repo"] or not facts["branch"].startswith(prefix) or not SHA.fullmatch(facts["head"]):
+        return f"#{facts['number']} isn't a same-repo {prefix}* PR (only those send events here)"
+    if facts["state"] != "open":
+        return f"#{facts['number']} is already {facts['state']}"
+    return None
 
 
 def job_pr(job):

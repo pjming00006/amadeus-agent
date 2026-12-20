@@ -145,14 +145,20 @@ def format_findings(result, *, blocking_only=False):
     return "\n".join(out + finding_texts(findings))
 
 
-def format_review_reports(job):
-    """Review text and trace counts for the PR Subscription Feed. Older jobs have only a digest."""
+def review_reports(job):
+    """The last review and any merge review, or the last digest on older jobs."""
     reviews = job.get("review_reports")
     legacy = reviews is None
     if legacy:
         decision = job.get("decision") or {}
         history = job.get("review_history") or decision.get("history")
         reviews = history[-1:] if history else [decision]
+    return reviews, legacy
+
+
+def format_review_reports(job):
+    """Review text and trace counts for the PR Subscription Feed. Older jobs have only a digest."""
+    reviews, legacy = review_reports(job)
     parts = []
     count = chars = 0
     for review in reviews:

@@ -204,20 +204,20 @@
    "rows": []
   },
   "marts.mart_turn_start_context": {
-   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
+   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["feed_chars_per_turn", "DOUBLE"], ["open_loops_chars_per_turn", "DOUBLE"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
    "rows": [
-    ["2026-11-21", "dev_job", "dev", "claude", null, 2, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "dev_job", "dev", "local", null, 1, 0, null, null, 0, null, "gateway_unavailable"],
-    ["2026-11-21", "dev_job", "review", "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "dev_job", "review", "codex", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "dev_job", "review", "local", null, 1, 0, null, null, 0, null, "gateway_unavailable"],
-    ["2026-11-21", "dev_job", "sync", "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "mail", null, "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "peer_mail", null, "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "scheduled", null, "claude", "claude-test", 2, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "telegram", null, "codex", "codex-test", 2, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "telegram", null, "codex", null, 2, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "telegram", null, "local", "local-test", 4, 1, 210.0, 210.0, 0, null, "gateway_partial"]
+    ["2026-11-21", "dev_job", "dev", "claude", null, 2, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "dev_job", "dev", "local", null, 1, 0.0, 0.0, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "dev_job", "review", "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "dev_job", "review", "codex", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "dev_job", "review", "local", null, 1, 0.0, 0.0, 0, null, null, 0, null, "gateway_unavailable"],
+    ["2026-11-21", "dev_job", "sync", "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "mail", null, "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "peer_mail", null, "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "scheduled", null, "claude", "claude-test", 2, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "telegram", null, "codex", "codex-test", 2, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "telegram", null, "codex", null, 2, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "telegram", null, "local", "local-test", 4, 0.0, 0.0, 1, 210.0, 210.0, 0, null, "gateway_partial"]
    ]
   },
   "staging.stg_actions": {

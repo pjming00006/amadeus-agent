@@ -122,15 +122,15 @@ def run(argv):
         trace.trace("settings.show")
         try:
             store = user_settings.host_store(*approval.aws(ENV_FILE))
-            settings = store.snapshot() if argv[1:] else {"timezone": store.effective("timezone")}
+            settings = store.snapshot() if argv[1:] else store.preferences()
         except Exception:  # noqa: BLE001 (present one fixed storage error)
             raise Failed("Settings storage is unavailable.") from None
         if argv[1:]:
             print("Editable quotas\n" + "\n\n".join(user_settings.limit_lines(settings)))
             print("\nSystem ceilings (read-only)\n" + "\n".join(user_settings.SYSTEM_CEILINGS))
         else:
-            value, source = settings["timezone"]
-            print(f"Time zone: {value} ({source})")
+            for label, value in settings:
+                print(f"{label}: {value}")
         return
     if len(argv) != 3 or argv[0] != "propose":
         raise Refused(USAGE)
