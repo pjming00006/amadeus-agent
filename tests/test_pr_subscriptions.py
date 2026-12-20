@@ -277,6 +277,61 @@ class SharedContextTest(Base):
         for private in ("private note", "secret", "Fix the loop", "PR body text", "Review completed"):
             self.assertNotIn(private, json.dumps([actions, line, item, subs.read_state()["elsewhere"]]))
 
+    def test_sync_results_are_not_review_verdicts(self):
+        self.active()
+        for jid, verdict, words in (("abc123", "clean", "merges cleanly"),
+                                    ("def456", "needs attention", "needs attention")):
+            job = failed_job(jid, pr_number=7, status="done", verdict=verdict, sync=True, round=1,
+                             attention="private conflict details", finished_head=HEAD_A)
+            subs.job_ended(job)
+            self.deliver("Sync result")
+            for text in (board_store.Board().read()[0]["text"], self.feed()[0]):
+                self.assertIn(f"PR #7 {words}", text)
+                for wrong in ("review round", "approved", "findings left", "private conflict details"):
+                    self.assertNotIn(wrong, text)
+
+    def test_backfill_after_delivery_uses_latest_result_for_this_pr_and_head(self):
+        sid = self.active()
+        job = failed_job(JOB, pr_number=7, status="done", verdict="changes", review_commit=HEAD_A,
+                         review_reports=[{"round": 2, "verdict": "changes", "findings": ["private finding"]}])
+        subs.job_ended(job)
+        self.deliver("Review completed")
+        self.assertEqual(self.record(sid)["events"], [])
+        for jid, pr_number, head, finished in (("old123", 7, HEAD_A, "2000-01-01T00:00:00Z"),
+                                              ("new123", 7, HEAD_B, "2099-01-01T00:00:00Z"),
+                                              ("oth123", 8, HEAD_A, "2099-01-02T00:00:00Z")):
+            failed_job(jid, pr_number=pr_number, review_commit=head, status="done", verdict="approve", finished=finished)
+        board_store.STORE.unlink()
+        with subs.locked() as st:
+            del st["subs"][sid]["loop_id"]
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        item, = board_store.Board().read()
+        self.assertEqual(item["id"], self.record(sid)["loop_id"])
+        self.assertIn("review round 2: 1 finding", item["text"])
+        self.assertNotIn("private finding", item["text"])
+        self.assertEqual(self.record(sid)["events"], [])
+
+    def test_failed_fix_belongs_to_finished_head_and_does_not_repeat_previous_review(self):
+        failed_job(JOB, pr_number=7, status="failed", verdict="changes", round=1,
+                   review_commit=HEAD_B, finished_head=HEAD_A, review_history=[{"findings": ["private"]}])
+        self.active()
+        item, = board_store.Board().read()
+        self.assertIn("PR #7 job failed", item["text"])
+        self.assertNotIn("review round", item["text"])
+
+    def test_newer_queued_ready_event_wins_over_an_older_review(self):
+        failed_job(JOB, pr_number=7, status="done", verdict="approve", review_commit=HEAD_A,
+                   finished="2000-01-01T00:00:00Z")
+        self.gh.prs[7]["draft"] = True
+        sid = self.subscribe()["id"]
+        self.gh.prs[7]["draft"] = False
+        self.rescan()
+        self.assertEqual(self.record(sid)["events"][-1]["kind"], "ready")
+        turns.tick(self.bridge, self.now)
+        item, = board_store.Board().read()
+        self.assertIn("PR #7 ready for review", item["text"])
+
     def test_full_board_keeps_the_subscription(self):
         board = board_store.Board()
         board.add("keep", "owner", board_store.Settings())
@@ -944,10 +999,12 @@ class BindingTest(Base):
             self.subscribe({"job": JOB})
 
     def test_a_job_with_a_pr_already_binds_now_and_its_next_push_is_an_event(self):
-        failed_job("abc123", status="done", verdict="approve", pr_number=7)
+        failed_job("abc123", status="done", verdict="approve", pr_number=7, review_commit=HEAD_A, round=1)
         sid = self.active(bind={"job": "abc123"})
         self.assertEqual((self.record(sid)["pr"]["number"], self.record(sid)["seen"]["head"]), (7, HEAD_A))
+        self.assertIn("review round 1: approved", board_store.Board().read()[0]["text"])
         self.push(HEAD_B)
+        self.assertIn("new commits, not reviewed", board_store.Board().read()[0]["text"])
         (ev,) = self.record(sid)["events"]
         self.assertEqual((ev["kind"], ev["old"], ev["head"]), ("push", HEAD_A, HEAD_B))
         self.assertEqual(support.SIGNED_SUBS[sid]["pin"], {"pr": 7, "branch": "agent/fix-the-loop-abc123"})
@@ -1740,6 +1797,19 @@ class JobEventTest(Base):
                           pr_url="https://github.com/o/r/pull/7",
                           decision={"state": "waiting", "kind": "early", "since": dev_jobs.now_iso(), "round": 2,
                                     "findings": [finding], "history": [{"round": 2, "findings": [finding]}]}, **kw)
+
+    def test_subscribe_during_pending_decision_follows_outcome_without_taking_card(self):
+        job = self.decision_job(review_commit=HEAD_A)
+        sid = self.active()
+        item, = board_store.Board().read()
+        self.assertIn("review round 2: 1 finding, waiting for decision", item["text"])
+        self.assertEqual(self.record(sid)["loop_decision"], job["id"])
+        job["decision"]["state"] = "stopped"
+        self.assertFalse(subs.queue_decision_outcome(job, "Private notice"))
+        updated, = board_store.Board().read()
+        self.assertEqual(updated["id"], item["id"])
+        self.assertIn("PR #7 stopped", updated["text"])
+        self.assertEqual(self.record(sid)["events"], [])
 
     def test_the_decision_card_goes_to_the_subscribing_chat(self):
         self.active()

@@ -606,7 +606,7 @@ class TurnStartContextTest(unittest.TestCase):
         self.assertEqual((measured["input_tokens_p50"], measured["input_tokens_p90"]), (200, 280))
         self.assertEqual((measured["feed_chars_per_turn"], measured["open_loops_chars_per_turn"]), (25, 50))
         fallback = by_key["telegram", None, "codex", None]
-        self.assertEqual((fallback["feed_chars_per_turn"], fallback["open_loops_chars_per_turn"]), (125, 250))
+        self.assertEqual((fallback["feed_chars_per_turn"], fallback["open_loops_chars_per_turn"]), (0, 0))
         self.assertEqual(measured["cache_read_measured_turns"], 2)
         self.assertAlmostEqual(measured["cache_read_share"], 50 / 400)
         for role, tokens in (("dev", 450), ("review", 650)):

@@ -32,8 +32,10 @@ conversation. It keeps up to 300 recent entries in the Subscription state under 
 Only fixed words, IDs and counts cross over. The PR title, body, findings, owner's note and replies stay out.
 
 The host also maintains one [Open loops](open-loops.md) item by ID for each active Subscription. It starts
-with the repo and chat, even if the PR hasn't opened yet. The host updates it when it learns of changes,
-including review rounds, finding counts and decisions. A slow or silent event turn cannot undo a newer update.
+with the repo and chat, even if the PR hasn't opened yet. On activation or backfill, the host checks the
+latest job for that PR and commit, including any pending decision. A newer queued event takes priority.
+The host updates the item with review rounds, finding counts and decisions. A clean sync means the branch
+merges cleanly. Only a review can report approval. A slow or silent event turn cannot undo a newer update.
 The host closes it when the Subscription ends, including cancellation, revocation and session loss.
 Board writes are best effort. If the board is full, the host logs and traces the refusal and tries again
 on the next change.

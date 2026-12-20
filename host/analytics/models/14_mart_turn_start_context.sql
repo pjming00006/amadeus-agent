@@ -13,11 +13,11 @@
 --   cache_read_share: Sum of cache read tokens divided by total input tokens for first calls with known cache
 --     reads.
 --   feed_chars_per_turn, open_loops_chars_per_turn: Mean characters injected per invocation. Missing blocks
---     count as zero. Attempts sharing a chat trace get the same context.
+--     count as zero. Automatic fallbacks carry history and the owner's message without these blocks.
 --   source: Gateway with full, partial or absent first call input coverage, or CLI turn totals only.
 create or replace table marts.mart_turn_start_context as
 with turns as (
-  select event_date, event_at, entry, role, provider, model, trace_id, attempt_id,
+  select event_date, event_at, entry, role, provider, model, trace_id, attempt_id, is_fallback,
          row_number() over () as turn_row,
          case when wall_ms > 0 then try(event_at - to_milliseconds(wall_ms)) end as window_start,
          count(*) filter (where provider in ('local', 'deepseek'))
@@ -91,7 +91,7 @@ turn_context as (
          case when m.input_tokens > 0 then m.cache_read_tokens end as cache_read_tokens
   from turns t
   left join first_calls m using (turn_row)
-  left join shared_context c using (trace_id)
+  left join shared_context c on t.trace_id = c.trace_id and not t.is_fallback
   where t.entry is distinct from 'eval'
 )
 

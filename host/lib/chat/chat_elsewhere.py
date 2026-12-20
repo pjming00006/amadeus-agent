@@ -153,6 +153,17 @@ def job_epoch(value):
         return None
 
 
+def job_item_id(job):
+    return f"job:{job['id']}:{job['status']}"
+
+
+def trace_job_item(job):
+    """The job file is the Feed entry. Trace its publication once, at the writer."""
+    if job["status"] in JOB_WORDS:
+        trace_id = tracing.valid_trace_id(job.get("trace_id")) or tracing.new_trace_id()
+        tracing.write_action("dev_job", "elsewhere.add", "ok", None, trace_id, item=job_item_id(job))
+
+
 def job_items(since, jobs_dir=None):
     """Dev jobs queued or finished after since -> items (one per job: its latest state). Only files changed
     since then are read."""
@@ -164,7 +175,7 @@ def job_items(since, jobs_dir=None):
             job = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(job, dict):
+        if not isinstance(job, dict) or not job.get("id"):
             continue
         status = job.get("status")
         when = job_epoch(job.get("finished")) if status in ("done", "failed") else job_epoch(job.get("created"))
@@ -172,7 +183,7 @@ def job_items(since, jobs_dir=None):
             continue
         origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
         pr = job.get("pr_number")
-        out.append({"at": when, "noted": when, "key": f"job:{job.get('id')}", "src": "job",
+        out.append({"id": job_item_id(job), "at": when, "noted": when, "key": f"job:{job['id']}", "src": "job",
                     "rid": str(job.get("id") or ""), "word": JOB_WORDS[status],
                     "pr": pr if isinstance(pr, int) else None,
                     "chat": str(job.get("chat_id") or "") or None, "conv": origin.get("conv_id"), "shown": []})

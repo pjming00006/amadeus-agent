@@ -19,18 +19,54 @@ ENDINGS = {"merged": "merged", "closed": "closed", "revoked": "revoked", "cancel
 DECISIONS = {"continued": "continuation queued", "stopped": "stopped", "accepted": "accepted with follow-ups",
              "accepting": "acceptance pending", "accept_failed": "acceptance needs attention",
              "timeout": "decision timed out", "waiting": "waiting for decision"}
-RESULTS = {"approved": "approved", "findings": "findings left", "decision": "waiting for decision",
-           "failed": "job failed"}
+REVIEWS = ("approve", "changes", "needs_decision")
+RESULTS = {"approve": "approved", "changes": "findings left", "needs_decision": "waiting for decision",
+           "clean": "merges cleanly", "needs attention": "needs attention", "failed": "job failed",
+           "accepted": "accepted with follow-ups"}
 
 
-def review_counts(job):
-    """Only the round and finding count from the latest report. Older jobs have a digest."""
+def job_summary(job):
+    """The delivery result groups clean syncs with approvals. Only actual reviews get a round."""
+    verdict = "failed" if job.get("status") == "failed" else job.get("verdict")
+    if verdict not in REVIEWS:
+        return {"outcome": verdict if verdict in RESULTS else "unknown", "round": None, "findings": None}
     reports, _ = review_reports(job)
     report = reports[-1] if reports else {}
-    rnd = report.get("round", job.get("round"))
+    rnd = report.get("round", "merge" if job.get("sync") else job.get("round"))
     findings = report.get("findings")
-    return {"round": rnd if type(rnd) is int or rnd == "merge" else None,
+    return {"outcome": verdict, "round": rnd if type(rnd) is int or rnd == "merge" else None,
             "findings": len(findings) if isinstance(findings, list) else None}
+
+
+def result_head(job):
+    """A failed fix can still carry the previous round's review commit."""
+    if job.get("status") == "failed":
+        return job.get("finished_head")
+    if job.get("verdict") in ("clean", "needs attention"):
+        return job.get("finished_head") or job.get("review_commit") or job.get("initial_head")
+    return job.get("accepted_head") or job.get("review_commit") or job.get("finished_head")
+
+
+def initial_event(sub):
+    """Recover a consumed result only for the PR and head the Subscription currently sees."""
+    from devjobs import pr_subscriptions as core
+
+    queued = sub["events"][-1] if sub["events"] else None
+    seen = sub.get("seen") or {}
+    head = seen.get("head")
+    if not head or not core.bound_pr(sub) or seen.get("state") in ("merged", "closed"):
+        return queued
+    applicable = (job for job in core.dev_jobs().list_jobs()
+                  if result_head(job) == head and core.covers(sub, job) and core.job_result(job))
+    latest = max(applicable, key=lambda j: (j.get("finished") or "", j.get("created") or ""), default=None)
+    if not latest:
+        return queued
+    if queued and queued.get("job") != latest["id"] and queued["at"] >= core.job_failures().finished_at(latest):
+        return queued
+    decision = (latest.get("decision") or {}).get("state")
+    if decision and decision != "waiting":
+        return {"kind": "decision", "decision": decision, "job": latest["id"]}
+    return {"kind": "job", "job": latest["id"], **job_summary(latest)}
 
 
 def words(event, *, board=False):
@@ -41,13 +77,13 @@ def words(event, *, board=False):
     if kind == "decision":
         return DECISIONS.get(event.get("decision"), "decision update")
     if kind == "job":
-        result = event.get("result")
+        result = event.get("outcome")
         outcome = RESULTS.get(result, "job ended")
         rnd, count = event.get("round"), event.get("findings")
         label = f"review round {rnd}" if type(rnd) is int else "merge review" if rnd == "merge" else "review"
         if type(count) is int and count > 0:
             findings = f"{count} finding{'s' if count != 1 else ''}"
-            outcome = findings if result == "findings" else f"{findings}, {outcome}"
+            outcome = findings if result == "changes" else f"{findings}, {outcome}"
         return f"{label}: {outcome}" if rnd or count else outcome
     if board and kind == "push":
         return "new commits, not reviewed"
@@ -65,7 +101,7 @@ def feed(state, sub, event):
     sid, trace_id = sub["id"], event.get("trace_id")
     now = time.time()
     origin = sub.get("origin") or {}
-    item = {k: event[k] for k in ("kind", "reason", "decision", "result", "round", "findings") if k in event}
+    item = {k: event[k] for k in ("kind", "reason", "decision", "outcome", "round", "findings") if k in event}
     item.update(at=now, noted=now, src="subscription", sub=sid, pr=(sub.get("pr") or {}).get("number"),
                 chat=origin.get("chat_id"), conv=origin.get("conv_id"))
     terminal = item.get("reason") if item["kind"] == "end" else item["kind"]
@@ -85,6 +121,8 @@ def board(sub, trace_id, event=None, *, close=False):
         if close:
             target.close(item_id, store.Settings(), subscription=sid)
         else:
+            if event is None:
+                event = initial_event(sub)
             number = (sub.get("pr") or {}).get("number")
             pr = f"PR #{number}" if type(number) is int else "waiting for PR"
             if event:
@@ -93,7 +131,7 @@ def board(sub, trace_id, event=None, *, close=False):
                 status = "draft"
             else:
                 status = "waiting for review" if number else ""
-            if event and (event.get("result") == "decision" or event["kind"] == "decision"):
+            if event and (event.get("outcome") == "needs_decision" or event["kind"] == "decision"):
                 sub["loop_decision"] = event["job"]
             else:
                 sub.pop("loop_decision", None)
@@ -117,4 +155,4 @@ def board(sub, trace_id, event=None, *, close=False):
 
 def activate(state, sub, trace_id):
     feed(state, sub, {"kind": "subscribed", "trace_id": trace_id})
-    board(sub, trace_id, sub["events"][-1] if sub["events"] else None)
+    board(sub, trace_id)

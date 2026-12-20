@@ -72,7 +72,7 @@ def _tick(bridge, now):
         core.prune(st, now)
         for sub in st["subs"].values():
             if sub["status"] == "active" and "loop_id" not in sub:  # active before this feature shipped
-                pr_sub_context.board(sub, sub.get("trace_id"), sub["events"][-1] if sub["events"] else None)
+                pr_sub_context.board(sub, sub.get("trace_id"))
         # Take notices before sending, like take_event. They need no agent turn or free session.
         outcomes = [(sub, ev) for sub in st["subs"].values() for ev in sub["events"] if ev.get("kind") == "decision"]
         for sub, ev in outcomes:
@@ -467,6 +467,7 @@ def current_pr(sub, kept, ev, job=None):
                 or ev.get("result") not in JOB_WORDS or ev["result"] != core.job_result(job)
                 or (job.get("expected_repo") or kept["full_name"]).lower() != kept["full_name"].lower()):
             return invalid
+        ev.update(pr_sub_context.job_summary(job))  # includes events queued before summaries were stored
         if core.terminal_without_pr(kept, job):
             if sub.get("pr"):
                 return invalid

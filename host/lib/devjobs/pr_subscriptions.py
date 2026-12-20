@@ -703,7 +703,7 @@ def add_job_event(sub, job, result, head, decision_turn=False):
     no_pr = not sub.get("pr") and sub["bind"].get("job") == job.get("id") and job.get("status") in ("done", "failed")
     ev = new_event("job", "job_end", job.get("trace_id"), sub, result=result, job=job["id"], head=head or old,
                    old=old, pushes=sub["pushes"], last=no_pr, decision_turn=decision_turn,
-                   **pr_sub_context.review_counts(job))
+                   **pr_sub_context.job_summary(job))
     sub["pushes"] = []
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)

@@ -247,11 +247,11 @@ runner, PR sync/validate, the pre-push guard):
   decision's own as its `origin_trace_id`. Never the note, PR text or branch names
   ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
   `finding_chars` at start, the count and total length of the supplied finding texts.
-  `elsewhere.add` tracks each saved Feed entry from activity or a Subscription. Dev job summaries come
-  directly from job records at read time. `board.add`,
-  `board.update` and `board.close` track the system item's lifecycle. These actions record `sub` and
-  `item` IDs, outcome and any failure reason. Activity entries have no `sub`. A full board records `refused` with reason `board_full`
-  and no item ID.
+  `elsewhere.add` tracks each Feed entry from activity, a Subscription or a dev job. The job writer records
+  `job:<id>:<status>` as the item ID on the job trace when it saves `queued`, `done` or `failed`.
+  Reading the same job in another chat adds no trace. `board.add`, `board.update` and `board.close`
+  track the system item's lifecycle. These actions record the `item` ID, `sub` ID when applicable,
+  outcome and any failure reason. A full board records `refused` with reason `board_full` and no item ID.
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
@@ -409,8 +409,9 @@ and close only with the corresponding owner switch and authorization. Compare th
 #### Analytics (DuckDB)
 
 `marts.mart_turn_start_context` includes `feed_chars_per_turn` and `open_loops_chars_per_turn`.
-Each is the daily mean by entry, role, provider and model. Attempts under the same chat trace share
-the same context. Missing sizes count as zero, including turns before size tracking began.
+Each is the daily mean by entry, role, provider and model. Only the original chat attempt gets these
+blocks. Automatic fallbacks carry the owner's message and conversation history, so both sizes count
+as zero for them. Missing sizes also count as zero, including turns before size tracking began.
 
 A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
 (as the agent user, `host/lib/tracing/trace_analytics.py`) runs the SQL in `host/analytics/`: each

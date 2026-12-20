@@ -15,6 +15,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
+from chat import chat_elsewhere  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 
 NOW = datetime(2026, 12, 2, 3, 50, tzinfo=timezone.utc)
@@ -182,6 +183,22 @@ class QueueTraceTest(unittest.TestCase):
         self.assertTrue(dev_jobs.root_checked(saved, None, "42"), "both ids are signed with the rest")
         self.assertEqual(support.ROOT_CALLS[-1], ("check_job", saved["trace_id"]))
 
+    def test_feed_traces_each_published_job_state_once(self):
+        for status in ("done", "failed"):
+            new = dev_jobs.new_job("r", "Private job task", "", "claude", "main")
+            dev_jobs.queue_job(new)
+            expected = []
+            for state in ("queued", status):
+                if state != "queued":
+                    dev_jobs.finish_job(new, status, "ok" if status == "done" else "error")
+                expected.append({"item": f"job:{new['id']}:{state}"})
+                for _ in range(2):
+                    entry, = [i for i in chat_elsewhere.job_items(0, dev_jobs.JOBS_DIR) if i["rid"] == new["id"]]
+                    self.assertEqual(entry["id"], expected[-1]["item"])
+                events = [e for e in support.agent_actions("elsewhere.add") if e["trace_id"] == new["trace_id"]]
+                self.assertEqual([e["meta"] for e in events], expected)
+                self.assertTrue(all(e["outcome"] == "ok" for e in events))
+
     def test_outside_a_turn_the_job_trace_goes_to_root(self):
         env = {k: v for k, v in os.environ.items() if k != "RA_TRACE_ID"}
         new = dev_jobs.new_job("r", "Fix it", "", "claude", "main")
@@ -219,6 +236,7 @@ class QueueTraceTest(unittest.TestCase):
         with mock.patch.object(dev_jobs.dev_chat, "send"):
             self.assertFalse(dev_jobs.root_checked(bad, object(), "42"))
         self.assertEqual(dev_jobs.load_job(bad["id"])["status"], "failed")
+        self.assertEqual(support.agent_actions("elsewhere.add")[-1]["meta"], {"item": f"job:{bad['id']}:failed"})
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
                          ("t_00000000dddddddd", "refused", "root_refused", {"job_id": bad["id"]}))
