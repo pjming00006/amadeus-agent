@@ -51,6 +51,9 @@ includes repos followed by live subscriptions. No periodic polling fallback is i
 - A new SHA, becoming ready for review, merging or closing produces one event. Changes found together share
   one event. Each head counts once. A merge or close is final. Root retains the state and event trace ID
   so delivery can finish during a GitHub outage. A queued event alone cannot end a subscription.
+- A waiting `--branch` or `--job` subscription gets one `ready` event if the PR opens ready for review.
+  This works with or without a grant. An existing PR or a draft sets the baseline. When a running job
+  opens the PR, its result covers the opening and there is no separate turn or review.
 - Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
   commit count when available, and old and new heads. A newly opened PR uses the job base when known,
   whether the opened scan or job completion arrives first. A continuation uses the branch's initial remote
@@ -98,6 +101,8 @@ provider gets no shell, MCP tools or grant credentials.
 
 Only the bridge can attest a fresh GitHub observation to root. Root compares it with its protected baseline
 and records eligibility for an observed new head or ready transition on an open PR under the event trace ID.
+For a first observation, root checks that the signed subscription had no initial PR and that GitHub's
+`created_at` is later than the signed subscription time. A missing timestamp or a tie counts as a baseline.
 Baselines, job results, suppressed pushes and queue entries alone cannot authorize reviews.
 
 With `pr.review` and the same live head, the prompt offers the exact reply `REQUEST_PR_REVIEW`. The bridge

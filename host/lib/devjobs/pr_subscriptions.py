@@ -28,6 +28,7 @@ import time
 import host_config  # same directory
 from chat import dev_chat
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery
+from devjobs.dev_job_cards import parse_time
 from devjobs.pr_sub_binding import Refused, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup
 from ra_common import signed as ra_signed
 from tracing import tracing, turn_record
@@ -175,13 +176,14 @@ def github(repo):
 
 
 def pr_facts(pr, gh_repo):
-    """What a subscription keeps of a GitHub PR: number, url, branch, author, title, head, draft, state."""
+    """PR identity and live GitHub facts for matching and delivery."""
     head = pr.get("head") or {}
+    created = parse_time(pr.get("created_at"))
     author = str((pr.get("user") or {}).get("login") or "")
     state = "merged" if pr.get("merged") or pr.get("merged_at") else str(pr.get("state") or "")
     base = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
     return {"number": pr["number"], "url": f"https://github.com/{gh_repo}/pull/{pr['number']}",
-            "branch": head.get("ref") or "",
+            "branch": head.get("ref") or "", "created_at": int(created.timestamp()) if created else None,
             "author": author if GITHUB_LOGIN.fullmatch(author) else "", "title": str(pr.get("title") or ""),
             "same_repo": ((head.get("repo") or {}).get("full_name") or "").lower() == gh_repo.lower()
                          and (base or "").lower() == gh_repo.lower(),
@@ -395,13 +397,13 @@ def commit_count(repo, old, new):
         return None
 
 
-def pinned(kept, facts, trace_id, *, job_head=None):
+def pinned(kept, facts, trace_id, *, job_head=None, defer_baseline=False):
     """Return (root's pinned copy or None, definitive refusal). An unavailable root can be asked again."""
     # A worker can beat the webhook, even for an existing pin. Record its live head without
     # authorizing a review. Never consume a different, later push on a job result.
     observation = None
-    observed = kept.get("observed")
-    if not observed or (job_head == facts["head"] and observed["head"] != job_head):
+    observed = kept.get("observed") or {}
+    if (not observed and not defer_baseline) or (job_head == facts["head"] and observed.get("head") != job_head):
         observation = {k: facts[k] for k in ("head", "draft", "state")}
         if observed:
             # Suppress only the worker's push. A subsequent rescan still owns the ready transition.
@@ -442,7 +444,9 @@ def resolve(sub, repo, gh, trace_id):
         pr = lookup(kept, gh, number)
     facts = pr_facts(pr, gh.repo) if pr else None
     if facts and not agent_pr_problem(dict(facts, state="open")):
-        pinned_copy, refused = pinned(kept, facts, trace_id)
+        # Pin the identity first. For a new match, changed() must record the first observation
+        # with the event's trace ID, after checking whether a job owns this head.
+        pinned_copy, refused = pinned(kept, facts, trace_id, defer_baseline=not sub.get("pr"))
         if pinned_copy is None:
             # A refused initial match cannot be replaced. A later candidate can simply be the wrong PR.
             return None, None, ("unverified" if refused and kept.get("initial") else None)
@@ -513,7 +517,9 @@ def changed(kept, facts, ended, trigger, scan_trace):
         if busy in sub["jobs"] and head in (kept.get("observed") or {}).get("shas", []) and head not in sub["shas"]:
             # A delivered result already carried this protected head, even if local history was rewound.
             sub["shas"].append(head)
+        opened_ready = False
         if not sub.get("pr") or bound_pr(sub) != facts["number"]:
+            opened_ready = not busy and ra_signed.opened_ready(kept, facts)
             job = job_failures().load(busy) if busy else None
             adopt(sub, facts, job_base(job or {}))
             sub["seen"]["state"] = "open"
@@ -533,7 +539,7 @@ def changed(kept, facts, ended, trigger, scan_trace):
                 pushes = [push]
         if head:
             seen["head"] = head
-        if seen.get("draft") and not facts["draft"] and facts["state"] == "open":
+        if opened_ready or (seen.get("draft") and not facts["draft"] and facts["state"] == "open"):
             changes.append("ready")
         seen["draft"] = facts["draft"]
         if facts["state"] in ("merged", "closed") and seen.get("state") == "open":
@@ -550,11 +556,11 @@ def changed(kept, facts, ended, trigger, scan_trace):
             sub["events"].append(ev)
             notes.append((ev, "matched", None))
             event = ev
-        if "pr.review" in kept["grants"] or (event and event["last"]):
+        if not kept.get("observed") or "pr.review" in kept["grants"] or (event and event["last"]):
             # Only the bridge's fresh GitHub observation reaches root. An event in the writable queue never
             # creates eligibility. Record baselines and suppressed pushes too, with no eligible event.
-            observation = dict(head=head, draft=facts["draft"], state=facts["state"],
-                               event=event["kind"] if event and (not busy or event["last"]) else None)
+            observation = {k: facts[k] for k in ("head", "draft", "state", "created_at")}
+            observation["event"] = event["kind"] if event and (not busy or event["last"]) else None
             _, problem, _ = turn_record.pin_sub(sid, facts["number"], facts["branch"], observation=observation,
                                                  trace_id=event["trace_id"] if event else scan_trace)
             if problem:
