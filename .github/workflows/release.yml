@@ -4,7 +4,8 @@
 #
 # Runs only in a public repo (the exported mirror); in the private repo the job is skipped. Reads the tag
 # through the GitHub API, so no checkout. Its token may only write contents, to create the release (no
-# secrets, never AWS credentials, like validate.yml). A release that already exists is left as it is.
+# secrets, never AWS credentials, like validate.yml). A release that already exists (even a draft) is left as
+# it is. Only version tags vX.Y or vX.Y.Z get a release.
 name: release
 
 on:
@@ -38,10 +39,10 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          # api PATH JQ: prints the result; returns 4 when GitHub answers 404, 1 on any other error
+          # api PATH JQ [GH ARGS]: prints the result; returns 4 when GitHub answers 404, 1 on any other error
           api() {
             local out
-            if out=$(gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2" 2>"$RUNNER_TEMP/gh-error"); then
+            if out=$(gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2" "${@:3}" 2>"$RUNNER_TEMP/gh-error"); then
               printf '%s\n' "$out"
               return 0
             fi
@@ -52,15 +53,16 @@ jobs:
             return 1
           }
 
-          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || fail "Tag '$TAG' is not a valid version tag name."
+          # Version tags only (vX.Y, or vX.Y.Z), before any API call, on a push and a manual run alike
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || fail "Tag '$TAG' is not a version tag (vX.Y or vX.Y.Z). No release created."
 
-          rc=0
-          url=$(api "releases/tags/$TAG" .html_url) || rc=$?
-          if [ "$rc" = 0 ]; then
-            echo "Release $TAG already exists, nothing changed: $url"
+          # Any release for the tag, drafts included (releases/tags/<tag> sees published releases only)
+          existing=$(api "releases?per_page=100" ".[] | select(.tag_name == \"$TAG\") | .html_url" --paginate) \
+            || fail "Could not check for an existing release of $TAG."
+          if [ -n "$existing" ]; then
+            echo "A release for $TAG already exists (published or draft), nothing changed: $existing"
             exit 0
           fi
-          [ "$rc" = 4 ] || fail "Could not check for an existing release of $TAG."
 
           rc=0
           ref=$(api "git/ref/tags/$TAG" '.object.type + " " + .object.sha') || rc=$?
@@ -69,13 +71,22 @@ jobs:
           read -r type sha <<<"$ref"
           [ "$type" = tag ] || fail "Tag $TAG is a lightweight tag. The release notes come from an annotated tag's message: recreate it with git tag -a."
 
-          # The message without a signature block (signed tags), then title = first line, notes = the rest
-          api "git/tags/$sha" .message >"$RUNNER_TEMP/raw-message" || fail "Could not read the message of tag $TAG."
-          sed '/^-----BEGIN [A-Z ]*SIGNATURE-----$/,$d' "$RUNNER_TEMP/raw-message" >"$RUNNER_TEMP/message"
+          # Line 1: what the tag points at. Then the message, without the signature GitHub reports for a signed tag.
+          # shellcheck disable=SC2016  # jq variables, not shell
+          api "git/tags/$sha" '.object.type + " " + .object.sha + "\n" + (.message as $m | (.verification.signature // "") as $s | if $s != "" and ($m | endswith($s)) then $m[0:($m | length) - ($s | length)] else $m end)' \
+            >"$RUNNER_TEMP/tag" || fail "Could not read the message of tag $TAG."
+          read -r target_type target <"$RUNNER_TEMP/tag"
+          [ "$target_type" = commit ] || fail "Tag $TAG does not point at a commit."
+
+          # Title = first line of the message, notes = the rest (the first line again if there is no rest)
+          tail -n +2 "$RUNNER_TEMP/tag" >"$RUNNER_TEMP/message"
           title=$(head -n 1 "$RUNNER_TEMP/message")
           [ -n "$title" ] || fail "Tag $TAG has an empty message. The first line becomes the release title."
           tail -n +2 "$RUNNER_TEMP/message" | sed '/./,$!d' >"$RUNNER_TEMP/notes.md"
           grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || printf '%s\n' "$title" >"$RUNNER_TEMP/notes.md"
 
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+          # --verify-tag refuses a tag that isn't there. --target is the tagged commit: if the tag is deleted between
+          # that check and the create, GitHub can only recreate it at the same commit (only a tag ruleset prevents that).
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$target" \
+            --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
           echo "Created release $TAG: $title"
