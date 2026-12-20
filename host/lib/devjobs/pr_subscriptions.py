@@ -28,8 +28,9 @@ import time
 import host_config  # same directory
 from chat import dev_chat
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
-from devjobs.dev_job_cards import parse_time
-from devjobs.pr_sub_binding import Refused, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup
+from devjobs.pr_sub_binding import (
+    SHA, Refused, agent_pr_problem, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup, pr_facts,
+)
 from ra_common import signed as ra_signed
 from tracing import tracing, turn_record
 
@@ -38,8 +39,6 @@ KIND = "prsub"  # the queued turn's body key, RA_TASK_KIND and root's turn kind 
 REVOKE = "revoke_pr_sub"  # the Revoke button's bridge command (lib/chat/bridge_buttons.py)
 NO_UPDATE = "NO_UPDATE"  # the whole reply, exactly (spaces around it aside): nothing is sent
 ID = re.compile(r"[0-9a-f]{8}")
-GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
-SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 LIVE = ("new", "active")
 REVIEW_EVENTS = ("push", "ready")  # events whose turn may use pr.review
 ENDED_KEPT = 7 * 86400
@@ -183,30 +182,6 @@ def github(repo):
     if not auth.mode:
         raise Refused("not_setup", f"{repo} has no GitHub identity on this host")
     return dj.GitHub(auth, gh_repo)
-
-
-def pr_facts(pr, gh_repo):
-    """PR identity and live GitHub facts for matching and delivery."""
-    head = pr.get("head") or {}
-    created = parse_time(pr.get("created_at"))
-    author = str((pr.get("user") or {}).get("login") or "")
-    state = "merged" if pr.get("merged") or pr.get("merged_at") else str(pr.get("state") or "")
-    base = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
-    return {"number": pr["number"], "url": f"https://github.com/{gh_repo}/pull/{pr['number']}",
-            "branch": head.get("ref") or "", "created_at": int(created.timestamp()) if created else None,
-            "author": author if GITHUB_LOGIN.fullmatch(author) else "", "title": str(pr.get("title") or ""),
-            "same_repo": ((head.get("repo") or {}).get("full_name") or "").lower() == gh_repo.lower()
-                         and (base or "").lower() == gh_repo.lower(),
-            "head": head.get("sha") or "", "draft": bool(pr.get("draft")), "state": state}
-
-
-def agent_pr_problem(facts):
-    prefix = dev_jobs().JOB_BRANCH_PREFIX
-    if not facts["same_repo"] or not facts["branch"].startswith(prefix) or not SHA.fullmatch(facts["head"]):
-        return f"#{facts['number']} isn't a same-repo {prefix}* PR (only those send events here)"
-    if facts["state"] != "open":
-        return f"#{facts['number']} is already {facts['state']}"
-    return None
 
 
 def subscribe(repo, bind, note_text, grant_names=None, env=None, gh=None, now=None, job=None):

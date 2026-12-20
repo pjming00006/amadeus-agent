@@ -36,7 +36,7 @@ from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_sub_context, pr_subscriptions as core
 from devjobs.dev_job_pr import format_review_reports
-from devjobs.pr_sub_binding import binding, lookup, waiting_branch
+from devjobs.pr_sub_binding import GITHUB_LOGIN, SHA, agent_pr_problem, binding, lookup, pr_facts, waiting_branch
 from ra_common import grants
 from ra_common import signed as ra_signed
 from tracing import turn_record
@@ -310,7 +310,7 @@ def task_of(body):
 
 
 def short_head(head):
-    return head[:7] if core.SHA.fullmatch(str(head or "")) else "?"
+    return head[:7] if SHA.fullmatch(str(head or "")) else "?"
 
 
 def push_line(p):
@@ -345,7 +345,7 @@ def pushes_text(pushes):
 
 def compare_link(url, old, new):
     m = re.match(r"(https://github\.com/[^/]+/[^/]+)/pull/\d+$", url or "")
-    if m and old and new and old != new and core.SHA.fullmatch(old) and core.SHA.fullmatch(new):
+    if m and old and new and old != new and SHA.fullmatch(old) and SHA.fullmatch(new):
         return f"{m[1]}/compare/{old}...{new}"
     return url or "-"
 
@@ -394,8 +394,8 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
                     body += "PR description:\n"
     body += str(pr.get("body") or "")[:BODY_CHARS]
     facts = fill(FACTS, {"SUB": kept["id"], "NOTE": kept["note"], "REPO": kept["repo"], "PR": str(number or "?"),
-                         "EVENT": event_words(ev), "HEAD": head if core.SHA.fullmatch(head) else "-",
-                         "AUTHOR": author if core.GITHUB_LOGIN.fullmatch(author) else "-",
+                         "EVENT": event_words(ev), "HEAD": head if SHA.fullmatch(head) else "-",
+                         "AUTHOR": author if GITHUB_LOGIN.fullmatch(author) else "-",
                          "LINK": compare_link(url, first_old(ev), ev.get("head")), "JOB": job_line,
                          "PUSHES": pushes_text(ev.get("pushes"))})
     data = fill(DATA, {"TITLE": untrusted(str(pr.get("title") or rec.get("title") or "-")[:TITLE_CHARS]),
@@ -511,8 +511,8 @@ def current_pr(sub, kept, ev, job=None):
         if pin or (job and kept["bind"].get("job") == job["id"] and core.job_pr(job) == core.bound_pr(sub)):
             return kept, None, True
         return invalid
-    facts = core.pr_facts(pr, gh.repo)
-    if facts["number"] != number or core.agent_pr_problem(dict(facts, state="open")):
+    facts = pr_facts(pr, gh.repo)
+    if facts["number"] != number or agent_pr_problem(dict(facts, state="open")):
         return invalid
     if job and not core.covers(dict(sub, bind=kept["bind"], full_name=kept["full_name"], pr=facts), job):
         return invalid
@@ -530,7 +530,7 @@ def may_use_review(kept, ev, pr):
                 and ra_signed.eligible(kept, ev.get("head"), ev.get("trace_id"), ev["kind"])
                 and (kept.get("pin") or {}).get("pr") == pr.get("number")
                 and pr.get("number") == ra_signed.bound_pr(kept) and pr.get("state") == "open"
-                and not pr.get("merged") and head.get("sha") == ev.get("head") and core.SHA.fullmatch(ev.get("head") or "")
+                and not pr.get("merged") and head.get("sha") == ev.get("head") and SHA.fullmatch(ev.get("head") or "")
                 and (ev["kind"] != "ready" or not pr.get("draft")))
 
 
