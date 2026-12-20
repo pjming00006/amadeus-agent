@@ -196,12 +196,12 @@ runner, PR sync/validate, the pre-push guard):
   More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
   refused `off` / `bad_event`), `decision.reconcile` (a delayed move proposal links to the original push trace
   through `origin_trace_id`, `request_id` and `card_id`), and `decision.catch_up` (the read of the activity log before a chat turn; `error`
-  on a timeout) (tool `bridge`); `elsewhere.digest` (tool `bridge`: the "[Elsewhere since …]" line, meta
-  `items`, `more` counts); `board.context` (tool `bridge`: the open-loops board's "[Open loops …]" block, meta
+  on a timeout) (tool `bridge`); `elsewhere.digest` (tool `bridge`: the "[Feed since …]" line, meta
+  `items`, `more` counts); `board.context` (tool `bridge`: the "[Open loops …]" block, meta
   `shown`, `total`, `chars`; `error` with the exception's class) and `loops.list`, `loops.add`, `loops.update`,
   `loops.close` (tool `loops`, one per run of the `loops` command: meta `turn_kind`, `author`, `chars`, `total`,
   `owner` counts; refused `bad_args`, `read_only`, `not_owner_turn`, `turn_kind`, `sandboxed`, `not_found`, `text_too_long`,
-  `board_full` ...; never the item's text, id or space; [open-loops](open-loops.md)); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
+  `board_full` ...; never the item's text, id or space; [Open loops](open-loops.md)); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
   or group; meta `group`, `emoji` and `emoji_before` (how many emoji now and before), `kept`, `removed`; reason
   `not_kept` (not an indexed message, or it cancelled a pending one) or `unknown_chat`; refused `not_owner`;
   never the emoji or the message's text); `pr_sync.scan`, `pr_sync.rescan`, `pr_sync.sync`, `pr_sync.ignore`
@@ -233,7 +233,7 @@ runner, PR sync/validate, the pre-push guard):
   or `failed`. Trace append warnings include only the event category and exception type.
   See [first-week inspection and replay](../setup/recall-shadow.md).
   `pr_sub.subscribe`, `pr_sub.list`, `pr_sub.cancel` (tool `pr-sub` / `agent-dev`: meta `sub`, `bound`, `grant`;
-  list `count`, `live`; refused with a fixed reason such as `not_owner_turn`), then one trace id per subscription
+  list `count`, `live`; refused with a fixed reason such as `not_owner_turn`), then one trace id per PR Subscription Feed
   event: `pr_sub.received` (meta `trigger`: `rescan` / `job_end`, `origin_trace_id`), `pr_sub.matched` (`sub`,
   `event`, `pr`; refused `pin_refused` when root won't pin the PR found), `pr_sub.turn` (ok `started` / `delivered`
   / `no_update`, skipped `job_running` / `not_resumable` / `unverified` / `chat_unavailable` / `chat_mismatch`
@@ -242,7 +242,8 @@ runner, PR sync/validate, the pre-push guard):
   under the event's trace id: `job_id`, `grant`, `pr`, with refusal codes such as `not_eligible` and `root_refused`); also `pr_sub.card` and
   `pr_sub.end` (`sub` and a fixed reason). A subscribed decision turn runs under the event's trace id, the
   decision's own as its `origin_trace_id`. Never the note, PR text or branch names
-  ([pr-subscriptions](pr-subscriptions.md)).
+  ([PR Subscription Feed](pr-subscriptions.md)). On job events, `pr_sub.turn` records `findings` and
+  `finding_chars` at start, the count and total length of the supplied finding texts.
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).

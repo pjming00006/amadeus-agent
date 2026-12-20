@@ -564,6 +564,9 @@ class VerdictTest(JobTest):
         self.steps = [self.dev(), mixed, PR_BODY.format(what="x"), review_reply(FOLLOWUP, verdict="approve")]
         job = self.run_job()
         self.assertEqual((job["verdict"], job["round"], job["followups"]), ("approve", 2, 1))
+        self.assertEqual(job["review_reports"], [
+            {"round": 2, "verdict": "approve", "findings": ["1. [followup] f.txt:1: A late webhook could be missed."]}
+        ])
         self.assertEqual(self.roles(), ["dev", "review", "dev", "review"])
         fix = self.calls[2][0]
         self.assertIn("Loop count is off.", fix)

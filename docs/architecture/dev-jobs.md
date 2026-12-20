@@ -528,7 +528,7 @@ allowed review end a new job or continuation with a final decision. Sync and rev
 - The finished job records `needs_decision`, the kind, the time and compact blocking findings for each
   review round. The worker removes the worktrees and frees the slot. The PR holds the job's file scope.
 - The worker spools one read-only decision turn with the kind and findings. The bridge runs it as a fresh
-  conversation on the `decision` route unless a [PR subscription](pr-subscriptions.md) holds the decision.
+  conversation on the `decision` route unless a [Subscription](pr-subscriptions.md) holds the decision.
   In that case the bridge resumes the subscribing conversation with tools disabled. The prompt (`lib/prompts/job-decision.md`) gets the review history and
   each fix summary, including check fixes after a dev turn, a fix turn or a base merge. The reply becomes a
   card with one button per choice; the agent's recommendation is starred. Replies to the card resume that
@@ -575,15 +575,15 @@ allowed review end a new job or continuation with a final decision. Sync and rev
 user, so nothing the bridge writes is safe from the agent either. For the kinds that need it, root keeps the
 record:
 
-- **PR subscription events and decisions** (`prsub`) run with provider tools disabled. Only the bridge can
-  request a review-only job for the verified head under the `pr.review` grant ([PR subscriptions](pr-subscriptions.md#read-only-and-the-prreview-grant)).
+- **PR Subscription Feed events and decisions** (`prsub`) run with provider tools disabled. Only the bridge can
+  request a review-only job for the verified head under the `pr.review` grant ([Subscriptions](pr-subscriptions.md#read-only-and-the-prreview-grant)).
 - **Record.** `accounts.start_chat` starts `provider_chat` with its stdin still empty, then runs
   `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail`, `followup` and `peer_mail` turns,
   and for `mail` (the owner's own, forwarded or Bcc'd email) and `task` (scheduled) turns, which root records only so
   `ra-routes` can refuse routing proposals from them ([routing](routing.md); `kind_of()` never lets them outrank
   the other kinds). A deploy decision turn (`decision`, `lib/chat/chat_decisions.py`) is recorded as a quiet kind:
   only `kind_of(quiet=True)` sees it, so it can't set or end a
-  [PR subscription](pr-subscriptions.md#setting-one-up) and nothing else changes for it. `ra-turn` (root)
+  [Subscription](pr-subscriptions.md#setting-one-up) and nothing else changes for it. `ra-turn` (root)
   checks that the process that ran sudo is the chat bridge (`remote-agent-chat.service`'s `MainPID`, from
   `systemctl show`) and the pid its direct child, and writes `/run/remote-agent/turns/<pid>-<start>.json`
   (root:root 0644 in a root 0755 dir on tmpfs): kind, pid, start time, its parent (the bridge) and the cgroup. Only then does

@@ -9,12 +9,12 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
   ~/workspace). `--scope` (repeatable) names the files the change should touch, relative to the repo root
   (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`): two jobs can run at once, but two in the same repo only with
   scopes that don't overlap. The default scope is the whole repo for new jobs. Give a scope when you know it.
-- Add `--subscribe` when the owner wants this conversation to follow the new job's PR. See
+- Add `--subscribe` when the owner wants a Subscription to the new job's PR in this conversation. See
   `pr-subscriptions.md` for the optional note and review grant.
 - Add `--after JOB_ID` for each prerequisite. The job waits for those PRs to merge, even after review approval.
   Use `agent-dev list` or `agent-dev show ID` for the reason a job waits, and `agent-dev cancel ID` to cancel.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
-  `agent/*` branch. `--task` defaults to the earlier job's task. Automatic subscription reviews supply no task
+  `agent/*` branch. `--task` defaults to the earlier job's task. Automatic Subscription reviews supply no task
   to inherit. Unresolved PRs hold their files until merged,
   closed, or released by the owner. A continuation uses the held scope by default. A held lease with no owner
   decision is auto-released after a set time (default 2 h); add `--keep-hold` only when the owner wants a PR

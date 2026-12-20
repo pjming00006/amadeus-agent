@@ -50,8 +50,8 @@ turn can't approve anything: approvals are only the owner's taps.
 State (DONE, the agent user's): {"local", "remote": epoch read up to, "seen": {event: epoch},
 "reqs": {key: request}, "pending_moves": {key: {event id: decision}}, "wakes": [[epoch, conv_id]],
 "elsewhere": [digest items]}; a first run starts from now
-(no old backlog). Every new event read here also goes to lib/chat/chat_elsewhere.py's note(): the "[Elsewhere
-since …]" line other conversations get.
+(no old backlog). Every new event read here also goes to lib/chat/chat_elsewhere.py's note() for the
+"[Feed since …]" line other conversations get.
 """
 
 import json

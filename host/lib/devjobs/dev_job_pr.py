@@ -127,15 +127,53 @@ def finding_location(finding):
     return f"{file}:{line}" if line else file
 
 
+def finding_texts(findings):
+    """One complete string per finding, as graded and printed on the PR."""
+    out = []
+    for i, f in enumerate(findings, 1):
+        rule = f" · {f['rule']}" if "model_severity" in f and "rule" in f else ""
+        text = f"{i}. [{f.get('severity', '?')}{rule}] {finding_location(f)}: {f.get('issue', '')}"
+        if f.get("fix"):
+            text += f"\n   Suggested fix: {f['fix']}"
+        out.append(text)
+    return out
+
+
 def format_findings(result, *, blocking_only=False):
     findings = blocking_findings(result) if blocking_only else result["findings"]
     out = [f"Reviewer summary: {result['summary']}", ""] if findings == result["findings"] else []
-    for i, f in enumerate(findings, 1):
-        rule = f" · {f['rule']}" if "model_severity" in f and "rule" in f else ""
-        out.append(f"{i}. [{f.get('severity', '?')}{rule}] {finding_location(f)}: {f.get('issue', '')}")
-        if f.get("fix"):
-            out.append(f"   Suggested fix: {f['fix']}")
-    return "\n".join(out)
+    return "\n".join(out + finding_texts(findings))
+
+
+def format_review_reports(job):
+    """Review text and trace counts for the PR Subscription Feed. Older jobs have only a digest."""
+    reviews = job.get("review_reports")
+    legacy = reviews is None
+    if legacy:
+        decision = job.get("decision") or {}
+        history = job.get("review_history") or decision.get("history")
+        reviews = history[-1:] if history else [decision]
+    parts = []
+    count = chars = 0
+    for review in reviews:
+        findings = review.get("findings") or []
+        if not findings:
+            continue
+        rnd = review.get("round", job.get("round", "?"))
+        label = "Merge review" if rnd == "merge" else f"Review round {rnd}"
+        if review.get("unpublished"):
+            label += " (not published to GitHub)"
+        if legacy:
+            # The job verdict can be "needs_decision" even though the reviewer requested changes.
+            label += f" (older digest, may be incomplete) · job verdict: {job.get('verdict') or 'unknown'}"
+        else:
+            label += f" · verdict: {review['verdict']}"
+        parts.extend([label, *findings])
+        count += len(findings)
+        chars += sum(map(len, findings))
+    if job.get("followups"):
+        parts.append(f"Accepted findings / followups: {job['followups']}")
+    return "\n".join(parts), {"findings": count, "finding_chars": chars}
 
 
 def add_followups(body, findings, *, keep_existing=False):

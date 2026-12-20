@@ -2,7 +2,7 @@
 
 Reference for how remote-agent fits together: the AWS host, the agents on it, how Telegram messages are
 routed, how scheduled tasks work, how changes ship, and what it all costs. Usage steps are in the
-[README](../README.md).
+[README](../README.md). The [glossary](GLOSSARY.md) explains shared context and [where to look](GLOSSARY.md#where-to-look).
 
 This page is the index: section 1 is here, every other section has its own file in
 [docs/architecture/](architecture/). A new subsystem gets its own file there and one line below, so
@@ -17,7 +17,7 @@ unrelated changes don't edit the same file.
   - [Login accounts](architecture/accounts.md#login-accounts)
   - [Background dev jobs](architecture/dev-jobs.md#background-dev-jobs)
     - [Read-only turns](architecture/dev-jobs.md#read-only-turns)
-    - [PR subscriptions](architecture/pr-subscriptions.md#pr-subscriptions)
+    - [Subscription and PR Subscription Feed](architecture/pr-subscriptions.md)
   - [Email (Gmail, send-only)](architecture/email.md#email-gmail-send-only)
   - [Reading forwarded email (ra-mail)](architecture/mail.md#reading-forwarded-email-ra-mail)
     - [Archive and owner's notes (`ra-mail archive`)](architecture/mail.md#archive-and-owners-notes-ra-mail-archive)
@@ -43,14 +43,14 @@ unrelated changes don't edit the same file.
   - [Chat compaction](architecture/chat-compaction.md#chat-compaction)
   - [Host instructions (core + on-demand tool files)](architecture/host-instructions.md#host-instructions-core--on-demand-tool-files)
   - [User settings](architecture/user-settings.md)
-  - [Open-loops board](architecture/open-loops.md#open-loops-board)
+  - [Open loops](architecture/open-loops.md)
   - [Job routing](architecture/routing.md#job-routing)
 - [3. Telegram message routing](architecture/telegram.md#3-telegram-message-routing)
   - [Files (photos and documents)](architecture/telegram.md#files-photos-and-documents)
   - [Replies and quotes](architecture/telegram.md#replies-and-quotes)
   - [Emoji reactions](architecture/telegram.md#emoji-reactions)
   - [Owner decisions reach the agent](architecture/telegram.md#owner-decisions-reach-the-agent)
-  - [What happened elsewhere](architecture/telegram.md#what-happened-elsewhere)
+  - [Feed](architecture/telegram.md#feed)
   - [Conversations (reply-to-switch)](architecture/telegram.md#conversations-reply-to-switch)
   - [Idle-conversation notice](architecture/telegram.md#idle-conversation-notice)
   - [How agent replies look (Markdown → Telegram HTML)](architecture/telegram.md#how-agent-replies-look-markdown--telegram-html)

@@ -71,6 +71,10 @@ class RunnerFlowTest(JobHarness):
                         ("dev-2", PR_BODY.format(what="b")), ("rev-1", REVIEW_CHANGES)]
         job, verdict = self.run_job()
         self.assertEqual(verdict, "needs_decision")
+        (report,) = job["review_reports"]
+        self.assertTrue(report["unpublished"])
+        self.assertEqual(report["round"], 2)
+        self.assertIn("Suggested fix: use range(n)", report["findings"][0])
         self.assertEqual(len(self.calls), 4)
         self.assertEqual(job["round"], 2)
         self.assertEqual(job["dev_sessions"], ["dev-1", "dev-2"])

@@ -1,0 +1,39 @@
+# Shared context
+
+## Feed
+
+The Feed summarizes recent activity in the owner's other chats and conversations. When there are updates,
+[`chat_elsewhere.py`](../host/lib/chat/chat_elsewhere.py) adds a `[Feed since …]` line to the agent's
+next turn in the owner's private chat. See [what the Feed includes](architecture/telegram.md#feed).
+
+Not to be confused with the **PR Subscription Feed**, which reports on one PR in one conversation.
+
+Not to be confused with **Open loops**, which keeps unfinished work visible even when nothing has changed.
+
+## Open loops
+
+Open loops is the owner's shared list of work in progress, things to wait for and things to leave alone.
+[`host/lib/board/`](../host/lib/board/) puts the top items in owner chat turns across conversations.
+See [Open loops](architecture/open-loops.md) for sharing, ordering and expiry.
+
+## Subscription
+
+A Subscription lets one conversation follow one PR. The owner can ask the agent to set one up with
+`pr-sub` and gets a **Revoke** card in that chat. [`pr_subscriptions.py`](../host/lib/devjobs/pr_subscriptions.py)
+keeps the link and queues events. See [setting up a Subscription](architecture/pr-subscriptions.md#setting-one-up).
+
+## PR Subscription Feed
+
+The PR Subscription Feed is the stream of PR changes and dev job results a Subscription delivers only to
+its original conversation. [`pr_sub_turns.py`](../host/lib/devjobs/pr_sub_turns.py) resumes that conversation
+for read-only `prsub` turns. See [delivery](architecture/pr-subscriptions.md#delivery).
+
+## Where to look
+
+- What happened recently in other chats? → **Feed**, included in private owner turns when there are updates.
+- What's unfinished, waiting or off limits? → **Open loops** in owner turns. Run `loops list` for all items.
+- How is this PR doing? → **PR Subscription Feed**, delivered only to the subscribing conversation.
+- What was said earlier? → Search [`recall`](architecture/chat-channels.md#searching-transcripts-recall) for 90 days of owner messages and delivered replies, without tool output.
+- What did the owner approve or what actually happened? → Check [`activity`](architecture/activity-log.md), a source for the Feed.
+- Which decisions and preferences should last? → Keep them in [agent memory](setup/memory.md).
+- What action metadata supports audits and nightly review? → Use [traces](architecture/tracing.md). Keep them out of conversation context.

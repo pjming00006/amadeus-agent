@@ -35,6 +35,7 @@ from chat import chat_selection, conversations, unattended_turn
 from chat.notice_format import BUTTON, notice
 from chat.owner_notice import CommandButton, Origin
 from devjobs import pr_subscriptions as core
+from devjobs.dev_job_pr import format_review_reports
 from devjobs.pr_sub_binding import binding, lookup, waiting_branch
 from ra_common import grants
 from ra_common import signed as ra_signed
@@ -357,9 +358,9 @@ def fill(path, values):
 
 
 def context(kept, sub, ev, pr=None, job=None, tag=None):
-    """(facts, data) of an event, shared by the event turn and a subscribed job's decision turn: the owner's note,
+    """(facts, data, counts) shared by the event turn and a subscribed job's decision turn: the owner's note,
     repo, PR, event, head, author, compare range and pushes (lib/prompts/pr-subscription-facts.md); the PR's title
-    and description, and a failed job's error, as untrusted data (pr-subscription-data.md). pr: the PR as GitHub
+    and description, review findings and job errors as untrusted data (pr-subscription-data.md). pr: the PR as GitHub
     shows it now (its author, title and description), else what the subscription last saw."""
     tag = tag or secrets.token_hex(4)
     pr = pr or {}
@@ -370,6 +371,7 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
     head = ev.get("head") or (pr.get("head") or {}).get("sha") or "-"
     job_line = ""
     body = ""
+    counts = {}
     if ev["kind"] == "job":
         words = JOB_WORDS.get(ev.get("result"), "ended")
         if ev.get("result") == "decision" and not ev.get("decision_turn"):
@@ -377,6 +379,12 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
         job_line = f"Job: {ev['job']} ({words})\n"
         if job and ev.get("result") == "failed":
             body = f"Job {ev['job']} error:\n{str(job.get('error') or '-')[:ERROR_CHARS]}\n\n"
+        if job:
+            review, counts = format_review_reports(job)
+            if review:
+                body += f"Job {ev['job']} review:\n{review}\n\n"
+                if pr.get("body"):
+                    body += "PR description:\n"
     body += str(pr.get("body") or "")[:BODY_CHARS]
     facts = fill(FACTS, {"SUB": kept["id"], "NOTE": kept["note"], "REPO": kept["repo"], "PR": str(number or "?"),
                          "EVENT": event_words(ev), "HEAD": head if core.SHA.fullmatch(head) else "-",
@@ -385,20 +393,20 @@ def context(kept, sub, ev, pr=None, job=None, tag=None):
                          "PUSHES": pushes_text(ev.get("pushes"))})
     data = fill(DATA, {"TITLE": untrusted(str(pr.get("title") or rec.get("title") or "-")[:TITLE_CHARS]),
                        "BODY": untrusted(body or "-"), "TAG": tag})
-    return facts, data
+    return facts, data, counts
 
 
-def decision_context(kept, sub, ev, pr=None):
+def decision_context(kept, sub, ev, pr=None, job=None):
     """What a subscribed job's decision turn reads before the decision prompt (subscribed_decision)."""
-    facts, data = context(kept, sub, ev, pr)
-    return fill(DECISION, {"FACTS": facts, "DATA": data}) + "\n"
+    facts, data, counts = context(kept, sub, ev, pr, job)
+    return fill(DECISION, {"FACTS": facts, "DATA": data}) + "\n", counts
 
 
 def prompt(kept, sub, ev, may_review, pr=None, job=None, tag=None):
     """The event turn's prompt (lib/prompts/pr-subscription.md, with context())."""
-    facts, data = context(kept, sub, ev, pr, job, tag)
+    facts, data, counts = context(kept, sub, ev, pr, job, tag)
     review = (PROMPTS / "pr-subscription-review.md").read_text() if may_review else ""
-    return fill(PROMPT, {"FACTS": facts, "DATA": data, "REVIEW": review})
+    return fill(PROMPT, {"FACTS": facts, "DATA": data, "REVIEW": review}), counts
 
 
 def take_event(sid, evid):
@@ -665,8 +673,9 @@ def subscribed_decision(tb, notices, agents, msg, job, prompt_text, trace, state
         core.note(sub, ev, "failed", "github_error")
         ev["notice"] = "Assessment skipped (GitHub unavailable). " + delivery_status(kept, ev)
         return None, (cid, sub, "", chat, ev)
-    core.trace("turn", "ok", "started", ev["trace_id"], sub=sub["id"], event="job", grant=False)
-    text = decision_context(kept, sub, ev, pr) + prompt_text
+    prefix, counts = decision_context(kept, sub, ev, pr, job)
+    text = prefix + prompt_text
+    core.trace("turn", "ok", "started", ev["trace_id"], sub=sub["id"], event="job", grant=False, **counts)
     reply = tb.run_agent(dest.agent, session, text, chat, msg.get("user_id"), account=dest.account,
                          trace=trace, task_kind=core.KIND, conv_id=cid, model=dest.alias, **options)
     if reason := failure_reason(reply[0], reply[2], trace):
@@ -717,9 +726,9 @@ def run(tb, notices, agents, msg, state, lock):
     cid, dest, session, options, profile_id = origin
     may_review = may_use_review(kept, ev, pr)
     number = (pr or {}).get("number") or core.bound_pr(sub)
-    text = prompt(kept, sub, ev, may_review, pr, job)
+    text, counts = prompt(kept, sub, ev, may_review, pr, job)
     trace_turn = {"trace_id": trace_id, "entry": core.KIND, "task_id": task_id(sub["id"]), "attachments": 0}
-    core.trace("turn", "ok", "started", trace_id, sub=sub["id"], event=ev["kind"], grant=may_review)
+    core.trace("turn", "ok", "started", trace_id, sub=sub["id"], event=ev["kind"], grant=may_review, **counts)
     new_session, reply, limit = tb.run_agent(dest.agent, session, text, chat_id, owner, account=dest.account,
                                              trace=trace_turn, task_kind=core.KIND, conv_id=cid, model=dest.alias,
                                              **options)
