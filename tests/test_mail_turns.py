@@ -278,7 +278,7 @@ class BridgeTest(Base):
             mail_turns.send_notices(self.bridge, NOW)
             mail_turns.send_notices(self.bridge, NOW + 60)
         self.assertEqual(len(self.tg.sent), 1)
-        self.assertEqual(trace.call_args.args[1:4], ("mail.notice", "error", "delivery_unconfirmed"))
+        self.assertEqual(trace.call_args.args[1:4], ("mailchat.notice", "error", "delivery_unconfirmed"))
 
     def test_mailcard_rechecks_migrated_group_and_keeps_exact_preview_in_private(self):
         old, new = "-123", "-100123"

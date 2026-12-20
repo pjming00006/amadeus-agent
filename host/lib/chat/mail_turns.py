@@ -351,7 +351,7 @@ def send_notices(bridge, now):
         if sent.may_have_arrived:
             mark_done(name, now)
         if sent.may_have_arrived and not sent.complete:
-            tracing.write_action("bridge", "mail.notice", "error", "delivery_unconfirmed",
+            tracing.write_action("bridge", "mailchat.notice", "error", "delivery_unconfirmed",
                                  tracing.current_trace_id() or tracing.new_trace_id())
 
     notices = spooled(NOTICE_NAME, now, None, None)
