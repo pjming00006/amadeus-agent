@@ -1,5 +1,6 @@
-"""Shared byte limits and encoding for the bridge and its transcript writer."""
+"""Shared transcript format for the writer and local readers."""
 
+import datetime
 import json
 
 from ra_common import transcript_scrub
@@ -9,6 +10,23 @@ RECORD_BYTES = 256 * 1024
 TRUNCATED = "\n[truncated]"
 TEXT_FIELDS = ("user_text", "reply_text")
 KINDS = ("chat", "task", "followup", "mail", "jobfail", "decision", "prsub")  # a record's turn kind
+
+
+def parse(line):
+    """A store line -> the record with "at" (aware UTC datetime), or None when it isn't a usable record."""
+    try:
+        r = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(r, dict):
+        return None
+    if not all(isinstance(r.get(k), str) for k in ("ts", "chat_id", "kind", "user_text", "reply_text")):
+        return None
+    try:
+        r["at"] = datetime.datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    return r
 
 
 def encode(record):

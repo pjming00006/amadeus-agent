@@ -122,6 +122,36 @@ can later judge whether 90 days of history is enough. The events sit in the agen
 `turns/` directory, so the agent could forge them (accepted risk, owner decision
 2026-12-16; grading them is a follow-up).
 
+### First-turn recall in shadow mode
+
+`turn_core.chat_turn` keeps the original owner text and snapshots eligibility before adding
+context. A new chat or `/new` with text qualifies. A session, rolling history, prior reply,
+title, stalled turn, model handoff or carried quote rules it out, even with an empty session ID.
+This includes explicit quotes with `/here` or `/new`. Unattended turns and Stay reruns bypass
+measurement. The outer turn measures once after the delivery attempt and transcript append,
+including after automatic fallback. Aborted turns drop out. Nothing goes into a prompt or chat state.
+
+`recall_shadow.py` checks the board sharing policy for the destination and each source.
+It reads successful chat turns with both owner text and delivered reply across shared chats,
+including other conversations in the same chat. It excludes the current conversation and
+trace. The seven-day window ends strictly before the earliest whole second of the message,
+queue submission and turn snapshot, using available timestamps. Same-second ties are excluded.
+
+The bridge worker runs this outside the state lock with an 80 ms cooperative budget.
+Slow system calls can still hold the worker and delay the next turn. It checks ten local
+day filenames (including time zone margins), newest first, and reads at most 1 MiB of
+file tails and 512 lines in total. It skips incomplete and malformed records, keeps the
+newest 128 distinct turns by trace ID and breaks timestamp ties by descending trace ID.
+Queries over 4,096 characters or without text are skipped. Each indexed field contributes
+its first 4,096 characters. There is no persistent index.
+
+Each adjacent pair in a Chinese run and each case-insensitive ASCII alphanumeric word
+is a term. Each distinct query term contributes once to BM25 (`k1=1.2`, `b=0.75`,
+`idf=ln(1+(N-df+0.5)/(df+0.5))`). Multiply by `2^(-age_hours/24)`.
+Keep the latest turn even at zero score, then the best two remaining positive scores.
+Ties keep newest-first order. Errors and timeouts discard the result.
+See [first-week inspection and replay](../setup/recall-shadow.md).
+
 ## Ports and adapters
 
 Microsoft Bot Framework uses shared activities and documents channel support for activities

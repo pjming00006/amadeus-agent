@@ -124,6 +124,7 @@ AWS SSM Session Manager, with no SSH keys.
   - [Activity log](docs/setup/activity-log.md#activity-log)
   - [Reading traces](docs/setup/traces.md#reading-traces)
     - [Metrics with DuckDB](docs/setup/traces.md#metrics-with-duckdb)
+    - [First-turn recall measurements](docs/setup/recall-shadow.md)
   - [Security notes](docs/setup/security.md#security-notes)
 
 Quick start: the two sections below, then [Day to day](docs/setup/day-to-day.md#day-to-day).

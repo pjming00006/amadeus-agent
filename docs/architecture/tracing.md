@@ -222,6 +222,15 @@ runner, PR sync/validate, the pre-push guard):
   oldest record, `skipped`); refused `bad_args`, error `store_missing` / `store_unreadable` (`recall.command`
   when no subcommand was given). Never the terms, conversation ids or any text
   ([chat-channels](chat-channels.md#searching-transcripts-recall)).
+  The separate `bridge.recall_shadow` action uses the chat turn trace ID and stays out of
+  `mart_recall_daily`. Its metadata includes the exclusive cutoff `before` (epoch seconds),
+  `elapsed_ms`, `documents` sampled on success, candidate `count`, `estimated_chars` (full
+  candidate text without formatting), and per-candidate `source` (`recent` or `bm25`),
+  `age_hours` and weighted `score`. No query, terms, excerpts or source IDs.
+  Success reasons are `empty`, `no_match` (zero scores), `recent_only` (only the newest turn
+  scored) and `matched` (additional matches). Blank or oversized input
+  gives `refused/invalid_query`. Errors use `budget`, `store_unreadable` or `failed`.
+  See [first-week inspection and replay](../setup/recall-shadow.md).
   `pr_sub.subscribe`, `pr_sub.list`, `pr_sub.cancel` (tool `pr-sub` / `agent-dev`: meta `sub`, `bound`, `grant`;
   list `count`, `live`; refused with a fixed reason such as `not_owner_turn`), then one trace id per subscription
   event: `pr_sub.received` (meta `trigger`: `rescan` / `job_end`, `origin_trace_id`), `pr_sub.matched` (`sub`,
