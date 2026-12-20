@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -654,6 +655,26 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual(len(chat["history"]), tb.HISTORY_MAX)
         self.assertTrue(chat["history"][0]["text"].startswith("m5"))
         self.assertLessEqual(len(chat["history"][-1]["text"]), tb.HISTORY_CHARS + 10)
+
+    def test_only_original_attempt_receives_shared_context(self):
+        self.limited.add("claude")
+        store = tb.board_context.store
+        self.enterContext(mock.patch.object(store, "STORE", pathlib.Path(self.tmp.name) / "loops.json"))
+        store.Board().add("Ask before merging", "owner", store.Settings())
+        now = time.time()
+        item = dict(at=now, noted=now, src="task", rid="abc123", word="confirmed")
+        with (mock.patch.object(tb.chat_elsewhere, "job_items", return_value=[item]),
+              mock.patch.object(tb, "run_agent", wraps=self.fake_agent) as run):
+            self.say("summarize")
+        original, fallback = [call.kwargs["trace"] for call in run.call_args_list]
+        self.assertTrue(fallback["fallback"])
+        self.assertEqual(original["trace_id"], fallback["trace_id"])
+        first, retry = [text for _, _, text in self.calls]
+        for action, marker in (("board.context", "[Open loops,"), ("elsewhere.digest", "[Feed since ")):
+            event, = [e for e in support.agent_actions(action) if e["trace_id"] == original["trace_id"]]
+            start = first.index(marker)
+            self.assertEqual(event["meta"]["chars"], first.index("]\n", start) + 1 - start)
+            self.assertNotIn(marker, retry)
 
     def test_limit_switches_by_itself_and_carries_history_once(self):
         """claude-main -> codex-main: the same login (main). The history comes from the transcript store

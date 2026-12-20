@@ -184,7 +184,7 @@ class Held:
 
 
 def elsewhere_for_turn(value):
-    """chat_elsewhere.for_turn: the digest is added in a private chat only (only there it goes on to the turn's
+    """chat_elsewhere.for_turn: the adapter allows private chats and groups (only then it reaches the turn's
     lock; the turn is aborted, so nothing more)."""
     turn = types.SimpleNamespace(conv_id="c1", lock=Held(), aborted=True)
     return [chat_elsewhere.for_turn({}, value, turn, "text", None, None), turn.lock.entered]

@@ -436,6 +436,27 @@ class SettingsTest(unittest.TestCase):
             with mock.patch.object(host_config, "operational_limit", lambda key, fallback=None, v=odd: v):
                 self.assertEqual(chat_handoff.cap_setting(), 100_000, odd)
 
+    def test_feed_settings(self):
+        from board import store
+        from chat import chat_elsewhere
+
+        self.assertIn("Feed in private chats: on (default)", self.command("/settings"))
+        self.assertIn("Use on or off.", self.command("/settings set feed_private wrong"))
+        self.assertIn("set to off", self.command("/settings set feed_non_private off"))
+        self.assertEqual(self.store().effective("feed_private"), ("on", "default"))
+        self.assertIn("Feed in non-private chats: off (stored)", self.command("/settings"))
+        self.assertIn("Feed in non-private chats: off (stored)", self.tool("show")[1])
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=self.store), host_config.turn_settings():
+            reads = self.objects.gets
+            host_config.owner_tz_name()
+            self.assertFalse(chat_elsewhere.enabled("non-private"))
+            self.assertTrue(store.settings().known)
+            self.assertEqual(self.objects.gets - reads, 1)
+            self.assertIn("set to off", self.command("/settings set feed_private off"))
+            self.assertTrue(chat_elsewhere.enabled("private"))
+        with mock.patch.object(host_config, "owner_settings_store", side_effect=self.store):
+            self.assertFalse(chat_elsewhere.enabled("private"))
+
     def test_open_loops_board_settings_take_never_and_reach_the_board(self):
         from board import store as board_store
 

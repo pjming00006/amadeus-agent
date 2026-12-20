@@ -53,7 +53,7 @@ flowchart LR
   build records its result with the full SHA, and passes it to the host as `RA_DEPLOY_SHA`, which `agentctl
   update` uses for its update / rollback events. So `merge()` and the bridge's decision lines
   (`host/lib/chat/chat_decisions.py`) fold the owner's `/deploy`, the result and a rollback into one request.
-- **In the owner's private chat.** The same reads supply the "[Feed since …]" line with IDs, outcomes and
+- **In owner chats with the Feed on.** The same reads supply the "[Feed since …]" line with IDs, outcomes and
   chat labels (`host/lib/chat/chat_elsewhere.py`, [telegram.md](telegram.md#feed)). Only the
   agent's own request events carry their origin (`conv`, `chat`). An owner's tap carries
   just the request id, so it's matched to its request, and owner commands and deploy results have no origin.

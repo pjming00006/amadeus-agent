@@ -149,7 +149,7 @@
    "rows": []
   },
   "marts.mart_turn_start_context": {
-   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
+   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["feed_chars_per_turn", "DOUBLE"], ["open_loops_chars_per_turn", "DOUBLE"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
    "rows": []
   },
   "staging.stg_actions": {

@@ -154,6 +154,14 @@ def prompt_group(title):
     return f'group (untrusted title) "{title}"'
 
 
+def cached_origin(chat_id):
+    """A short chat label for a Feed item. Never fetch a title during a turn."""
+    if chat_kind.is_private(chat_id):
+        return "private chat"
+    title = cached_title(chat_id)
+    return prompt_group(title) if title else "a group"
+
+
 def label(chat_id, now=None, groups=None):
     """The private chat or group label for the agent prompt ('' for no chat)."""
     cid = str(chat_id or "")

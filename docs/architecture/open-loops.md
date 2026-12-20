@@ -33,10 +33,22 @@ never decides who sees the item), `created`, `updated`, and `expires` (computed,
 - Agent items never quote third-party text (email, web pages, files, PR or issue comments, tool output): the
   rule is in loops.md, the same layer as the other untrusted-data rules.
 
+### What to write
+
+Agent items keep only what the host doesn't know. Record the owner's next action or decision, a wait or
+do-not-touch instruction, or a promise to come back. Leave out dev job IDs, job states and PR review states.
+For a job or PR without a Subscription, say who must do what next. If a system item covers the same PR,
+keep only the next action in the agent item. The agent follows this rule through the prompt.
+
+The host adds a `system` item for each active [Subscription](pr-subscriptions.md). It shows the repo, PR
+number when known, short state, Subscription ID and chat label. The Subscription stores the item's `loop_id`.
+The board checks the linked Subscription ID on edits and closes, so `loops` cannot change these items.
+They count toward the same 60-item cap. A full board leaves the Subscription running without an item.
+
 ## Expiry
 
-An item expires its TTL after its last update: `board_owner_ttl_days` for owner items (default `never`) and
-`board_agent_ttl_days` for agent and system items (default 3 days). Both take a number of days (1 to 365) or
+Subscription items stay open until the Subscription ends. Other items expire after their last update.
+`board_owner_ttl_days` defaults to `never` and `board_agent_ttl_days` to 3 days. Both take 1 to 365 days or
 `never`. They are [user settings](user-settings.md) (`ra_common/user_settings.py`), so the agent proposes a
 change with `sudo ra-settings propose` and the owner taps Apply, or the owner sends `/settings set`.
 
@@ -49,8 +61,8 @@ can't be read, the defaults are used and nothing expires or is dropped, so an ou
 ```
 [Open loops, shared by the owner's chats (owner items first, 3 of 11; `loops list` for all):
 - a1b2c3 · owner · 12/18 22:10 · wait until the review is done before deploying
-- d4e5f6 · agent · 08:02 · [ops] PR #331 waits for review round 2
-- 0a1b2c · agent · 07:45 · draft for the landlord not sent yet]
+- d4e5f6 · agent · 08:02 · [ops] Ask the owner before merging PR #331
+- 0a1b2c · agent · 07:45 · Ask the owner to approve the draft for the landlord]
 ```
 
 Owner items first, then the rest, each most recently updated first, at most `board_items_per_turn` (default 8,
@@ -97,4 +109,5 @@ keeps honest turns in their lane; it isn't a sandbox.
 
 One action event per `loops` run (`loops.list|add|update|close`, tool `loops`) and one per turn with a block
 (`board.context`, tool `bridge`), metadata only: the turn kind, author, text length and counts, never the text,
-id or space ([tracing](tracing.md)). The agent can't write the activity log, so the board has no activity events.
+ID or space. Host writes record the action, outcome, Subscription and item IDs in [traces](tracing.md).
+The agent can't write the activity log, so the board has no activity events.

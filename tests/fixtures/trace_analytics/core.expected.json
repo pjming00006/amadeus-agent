@@ -145,14 +145,14 @@
    "rows": []
   },
   "marts.mart_turn_start_context": {
-   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
+   "columns": [["turn_date", "DATE"], ["entry", "VARCHAR"], ["role", "VARCHAR"], ["provider", "VARCHAR"], ["model", "VARCHAR"], ["turns", "BIGINT"], ["feed_chars_per_turn", "DOUBLE"], ["open_loops_chars_per_turn", "DOUBLE"], ["measured_turns", "BIGINT"], ["input_tokens_p50", "DOUBLE"], ["input_tokens_p90", "DOUBLE"], ["cache_read_measured_turns", "BIGINT"], ["cache_read_share", "DOUBLE"], ["source", "VARCHAR"]],
    "rows": [
-    ["2026-11-01", "telegram", null, "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-20", "telegram", null, "claude", null, 2, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-20", "telegram", null, "codex", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "dev_job", "dev", "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "dev_job", "review", "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"],
-    ["2026-11-21", "scheduled", null, "claude", null, 1, 0, null, null, 0, null, "cli_turn_only"]
+    ["2026-11-01", "telegram", null, "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-20", "telegram", null, "claude", null, 2, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-20", "telegram", null, "codex", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "dev_job", "dev", "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "dev_job", "review", "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"],
+    ["2026-11-21", "scheduled", null, "claude", null, 1, 0.0, 0.0, 0, null, null, 0, null, "cli_turn_only"]
    ]
   },
   "staging.stg_actions": {

@@ -47,6 +47,10 @@ def quota(label, default, minimum, maximum, scope, *, source=None, commitment=""
                    default, scope, commitment)
 
 
+def feed_switch(label):
+    return Setting(label, str, lambda value: value in ("on", "off"), None, "owner_approval", "Use on or off.", "on")
+
+
 def days_or_never(label, default, minimum, maximum, scope, never):
     """A whole number of days, or NEVER (stored as the string). default: an int or NEVER."""
     return Setting(label, int, lambda n: minimum <= n <= maximum, None, "owner_approval",
@@ -101,13 +105,15 @@ REGISTRY.update({
     # lib/raw_log_retention.py (nightly timer); the transcript store keeps its own 90 days.
     "raw_log_retention_days": quota("Raw CLI logs", 30, 7, 365,
                                     "days each agent CLI's session logs are kept after their last change"),
+    "feed_private": feed_switch("Feed in private chats"),
+    "feed_non_private": feed_switch("Feed in non-private chats"),
     # The open-loops board (host/lib/board/, docs/architecture/open-loops.md).
     "board_items_per_turn": quota("Open-loops board", 8, 0, 50, "items shown in each owner turn (0 turns it off)"),
     "board_owner_ttl_days": days_or_never("Open loops from the owner", NEVER, 1, 365,
                                           "days an owner item is kept after its last update",
                                           "kept until closed"),
     "board_agent_ttl_days": days_or_never("Open loops from the agent", 3, 1, 365,
-                                          "days an agent or system item is kept after its last update",
+                                          "days an agent item is kept after its last update",
                                           "kept until closed"),
 })
 

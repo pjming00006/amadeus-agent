@@ -589,7 +589,11 @@ class TurnStartContextTest(unittest.TestCase):
         calls[2]["usage"]["cache_hit_tokens"] = 800
         calls[5]["usage"]["cache_hit_tokens"] = 0
         with tempfile.TemporaryDirectory() as d:
-            write_fixture(d, fixture={"turns/2026-11-21.jsonl": turns, "models/fixture.jsonl": calls})
+            context = [agent_action(d2(1), chat, "bridge", "elsewhere.digest", chars=125),
+                       agent_action(d2(1), chat, "bridge", "board.context", chars=250),
+                       agent_action(d2(1), other_chat, "bridge", "elsewhere.digest", "skipped", "setting_off"),
+                       agent_action(d2(1), tied, "bridge", "board.context", chars="bad")]
+            write_fixture(d, fixture={"turns/2026-11-21.jsonl": turns + context, "models/fixture.jsonl": calls})
             p = run_cli(d, "build")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             rows = query(d, "select * from marts.mart_turn_start_context")
@@ -600,6 +604,9 @@ class TurnStartContextTest(unittest.TestCase):
         self.assertEqual((measured["turns"], measured["measured_turns"], measured["source"]),
                          (5, 3, "gateway_partial"))
         self.assertEqual((measured["input_tokens_p50"], measured["input_tokens_p90"]), (200, 280))
+        self.assertEqual((measured["feed_chars_per_turn"], measured["open_loops_chars_per_turn"]), (25, 50))
+        fallback = by_key["telegram", None, "codex", None]
+        self.assertEqual((fallback["feed_chars_per_turn"], fallback["open_loops_chars_per_turn"]), (0, 0))
         self.assertEqual(measured["cache_read_measured_turns"], 2)
         self.assertAlmostEqual(measured["cache_read_share"], 50 / 400)
         for role, tokens in (("dev", 450), ("review", 650)):

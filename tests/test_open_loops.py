@@ -385,7 +385,7 @@ class ContextTest(unittest.TestCase):
 
     def test_block_order_and_cap(self):
         for n in range(10):
-            self.board.add(f"agent {n}", "agent", KNOWN, now=T0 + n)
+            self.board.add(f"agent {n}", "system" if n in (0, 8) else "agent", KNOWN, now=T0 + n)
         self.board.add("wait for the migration", "owner", KNOWN, space="c1", now=T0 - DAY)
         text = self.turn()
         lines = text.splitlines()
@@ -396,7 +396,8 @@ class ContextTest(unittest.TestCase):
         self.assertTrue(lines[8].endswith("agent 3]"))
         self.assertEqual(lines[9], "hello")
         self.assertEqual([(e["action"], e["outcome"], e["meta"]) for e in self.events()],
-                         [("board.context", "ok", {"shown": 8, "total": 11, "chars": len(text) - len("\nhello")})])
+                         [("board.context", "ok", {"shown": 8, "total": 11, "system": 1, "agent": 6,
+                                                   "owner": 1, "chars": len(text) - len("\nhello")})])
         self.assertNotIn("wait for the migration", json.dumps(self.events()))
 
     def test_block_size_is_bounded(self):

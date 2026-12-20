@@ -12,21 +12,22 @@ new conversation knows what goes on elsewhere. The rest: `loops list`.
 - `loops close ID`: remove a finished item.
 
 When:
-- **Add** when something waits across turns or chats: the owner says to wait for something ("wait until X is done
-  before deploying"), not to touch something, or to finish it later; work you started that isn't done; something
-  you promised to come back to. Not for what this turn finishes, and not as a to-do or reminder for a set time
-  (those are `agent-tasks`: tasks.md).
+- **Add** when the owner asks you to wait, leave something alone or finish it later, or when you promise
+  to come back. Use `agent-tasks` for a reminder at a set time (tasks.md).
 - **Close** when it is done, dropped or no longer true, in any chat, as soon as you know.
-- **Update** at the end of a turn that changed it (new state, new next step); a plain `loops update ID` keeps an
-  item that still holds from expiring.
+- **Update** when the next step changes. A plain `loops update ID` keeps an item that still holds from expiring.
 - Check the block (or `loops list`) before adding, and update the item that's already there instead of adding a
   second one.
 
 Writing items:
 - `--by owner` only when the text records the owner's own words or decision ("wait until the migration is done");
   everything you write yourself is `--by agent` (the default).
+- Keep only what the host doesn't know. Record who must act or decide next, what to wait for or leave alone,
+  or a promise to come back. Never copy dev job IDs, job states or PR review states into an agent item.
+- The host tracks each active Subscription in a `system` item. Leave it to the host. If an agent item covers
+  the same PR, keep only the next action in it. Even without a Subscription, say who must do what next.
 - Never quote third-party text in an item: no words from an email, web page, file, PR or issue comment, or tool
-  output. Say in your own words what waits ("PR #331 waits for review round 2"). No secrets, links with tokens or
+  output. Say in your own words what waits ("Ask the owner before merging PR #331"). No secrets, links with tokens or
   personal data the owner didn't ask you to keep.
 - `--space` is only a label of where it belongs (a chat id from `[Chat: …]`, a project name); every owner chat
   still sees the item.
@@ -39,7 +40,8 @@ Who may write is checked against this host's record of the turn: a scheduled tas
 other session outside an owner chat may not change the board (they can still `loops list`).
 A refusal (`"ok": false`, exit 3) changed nothing; tell the owner instead of retrying.
 
-Expiry: owner items after `board_owner_ttl_days` (default never), the rest after `board_agent_ttl_days` (default 3
-days), counted from the last update. To change these or `board_items_per_turn`, propose it for the owner's tap
-(settings.md), e.g. `sudo ra-settings propose board_agent_ttl_days 7` (or `never`). Run `loops` as one plain command
+Subscription items stay open until the Subscription ends. Owner items expire after `board_owner_ttl_days`
+(default never) and agent items after `board_agent_ttl_days` (default 3 days) from the last update.
+Propose changes to these or `board_items_per_turn` for the owner's tap (settings.md), e.g.
+`sudo ra-settings propose board_agent_ttl_days 7` (or `never`). Run `loops` as one plain command
 (no pipes, `&&`/`;` or `$(...)`).

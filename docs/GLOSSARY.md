@@ -4,7 +4,8 @@
 
 The Feed summarizes recent activity in the owner's other chats and conversations. When there are updates,
 [`chat_elsewhere.py`](../host/lib/chat/chat_elsewhere.py) adds a `[Feed since …]` line to the agent's
-next turn in the owner's private chat. See [what the Feed includes](architecture/telegram.md#feed).
+next owner chat turn. Private and non-private chats have separate switches, both on by default.
+The line includes short Subscription updates from other conversations. See [what the Feed includes](architecture/telegram.md#feed).
 
 Not to be confused with the **PR Subscription Feed**, which reports on one PR in one conversation.
 
@@ -14,7 +15,7 @@ Not to be confused with **Open loops**, which keeps unfinished work visible even
 
 Open loops is the owner's shared list of work in progress, things to wait for and things to leave alone.
 [`host/lib/board/`](../host/lib/board/) puts the top items in owner chat turns across conversations.
-See [Open loops](architecture/open-loops.md) for sharing, ordering and expiry.
+The host keeps one item per active Subscription. See [Open loops](architecture/open-loops.md) for sharing, ordering and expiry.
 
 ## Subscription
 
@@ -30,7 +31,7 @@ for read-only `prsub` turns. See [delivery](architecture/pr-subscriptions.md#del
 
 ## Where to look
 
-- What happened recently in other chats? → **Feed**, included in private owner turns when there are updates.
+- What happened recently in other chats? → **Feed**, included in enabled owner chats when there are updates.
 - What's unfinished, waiting or off limits? → **Open loops** in owner turns. Run `loops list` for all items.
 - How is this PR doing? → **PR Subscription Feed**, delivered only to the subscribing conversation.
 - What was said earlier? → Search [`recall`](architecture/chat-channels.md#searching-transcripts-recall) for 90 days of owner messages and delivered replies, without tool output.
