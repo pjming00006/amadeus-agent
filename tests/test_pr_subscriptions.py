@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from datetime import UTC, datetime
 from itertools import product
 from unittest import mock
 
@@ -45,6 +46,15 @@ def pr(number=7, head=HEAD_A, branch="agent/fix-the-loop-abc123", state="open", 
             "base": {"repo": {"full_name": "o/r"}},
             "merged": merged, "title": "Fix the loop", "body": body, "user": {"login": "someone"},
             "head": {"sha": head, "ref": branch, "repo": {"full_name": "x/r" if fork else "o/r"}}}
+
+
+def after_subscription(sid, seconds):
+    created = datetime.fromtimestamp(support.SIGNED_SUBS[sid]["iat"] + seconds, UTC)
+    return created.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def opened(sid, seconds=1, **kw):
+    return dict(pr(**kw), created_at=after_subscription(sid, seconds))
 
 
 class FakeGitHub:
@@ -514,8 +524,12 @@ class BindingTest(Base):
             job = failed_job(jid, status="running", base_sha=HEAD_A, pr_number=7 if pinned else None)
             self.gh = FakeGitHub(pr(branch=job["branch"]))
             sid = self.active(bind={"job": jid}, grant=["pr.review"])
-            self.gh.prs[7]["head"]["sha"] = HEAD_B
-            with mock.patch.object(subs, "branch_head", return_value=HEAD_B), \
+            if pinned:
+                self.gh.prs[7]["head"]["sha"] = HEAD_B
+            else:
+                self.gh.prs[7] = opened(sid, branch=job["branch"], head=HEAD_B)
+            with mock.patch.object(dev_jobs, "now_iso", return_value=after_subscription(sid, 2)), \
+                    mock.patch.object(subs, "branch_head", return_value=HEAD_B), \
                     mock.patch.object(subs, "commit_count", return_value=2) as count:
                 self.finish_during_scan(job, verdict="approve", pr_number=7)
                 count.assert_called_once_with("r", HEAD_A, HEAD_B)
@@ -1109,6 +1123,144 @@ class CardTest(Base):
 # --- 5. PR events ---------------------------------------------------------------------------------------------------
 
 class PrEventTest(Base):
+    def test_activation_retries_first_observation_after_pinning_the_number(self):
+        self.gh = FakeGitHub()
+        sid = self.subscribe({"branch": "agent/x"}, grant=["pr.review"])["id"]
+        self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
+        self.gh.prs[7] = opened(sid, branch="agent/x")
+        pin = turn_record.pin_sub
+
+        def unavailable_on_observation(*args, **kw):
+            return (None, "offline", False) if kw.get("observation") else pin(*args, **kw)
+
+        with mock.patch.object(turn_record, "pin_sub", unavailable_on_observation):
+            turns.tick(self.bridge, self.now)
+        self.assertEqual(support.SIGNED_SUBS[sid]["pin"]["pr"], 7)
+        self.assertNotIn("observed", support.SIGNED_SUBS[sid])
+        self.assertEqual(self.record(sid)["status"], "new")
+        turns.tick(self.bridge, self.now)
+        (ev,) = self.record(sid)["events"]
+        self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
+
+    def test_opened_ready_reaches_the_session_once_with_or_without_review(self):
+        for grant, activation in product((False, True), repeat=2):
+            with self.subTest(grant=grant, activation=activation):
+                self.gh = FakeGitHub()
+                sid = self.subscribe({"branch": "agent/x"}, grant=["pr.review"] if grant else [])["id"]
+                self.chat_with(parked={CONV: ("claude", "main", "s-sub")})
+                if not activation:
+                    turns.tick(self.bridge, self.now)
+                self.gh.prs[7] = opened(sid, branch="agent/x")
+                if activation:
+                    turns.tick(self.bridge, self.now)
+                else:
+                    self.rescan()
+                (ev,) = self.record(sid)["events"]
+                self.assertEqual((ev["kind"], ev["changes"], ev["head"]), ("ready", ["ready"], HEAD_A))
+                self.rescan()
+                self.assertEqual(self.record(sid)["events"], [ev])
+                kept = support.SIGNED_SUBS[sid]
+                self.assertEqual(signed.eligible(kept, HEAD_A, ev["trace_id"], "ready"), grant)
+                with mock.patch.object(turns, "request_review", return_value=JOB) as review:
+                    self.deliver("REQUEST_PR_REVIEW" if grant else "Ready.")
+                    self.assertEqual(review.call_count, int(grant))
+                self.assertIn("ready for review", self.calls[-1]["text"])
+                self.assertEqual("REQUEST_PR_REVIEW" in self.calls[-1]["text"], grant)
+                self.assertEqual(len(self.notes(sid, step="delivered", trace_id=ev["trace_id"])), 1)
+                self.rescan()
+                self.assertEqual(self.record(sid)["events"], [])
+                subs.cancel(sid)
+
+    def test_existing_ready_pr_is_a_baseline_even_if_first_found_later(self):
+        for delay in (None, -1, 0):
+            with self.subTest(seconds=delay):
+                self.gh = FakeGitHub(pr(branch="agent/x")) if delay is None else FakeGitHub()
+                sid = self.active(bind={"branch": "agent/x"}, grant=["pr.review"])
+                if delay is not None:
+                    self.tamper(sid, created=0)
+                    self.gh.prs[7] = opened(sid, delay, branch="agent/x")
+                self.rescan()
+                self.assertEqual(self.record(sid)["events"], [])
+                self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+                self.push(HEAD_B)
+                (ev,) = self.record(sid)["events"]
+                self.assertEqual(ev["kind"], "push")
+                self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_B, ev["trace_id"], "push"))
+                subs.cancel(sid)
+
+    def test_opened_draft_waits_for_ready(self):
+        self.gh = FakeGitHub()
+        sid = self.active(bind={"branch": "agent/x"}, grant=["pr.review"])
+        self.gh.prs[7] = opened(sid, branch="agent/x", draft=True)
+        self.rescan()
+        self.assertEqual(self.record(sid)["events"], [])
+        self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+        self.gh.prs[7]["draft"] = False
+        self.rescan()
+        (ev,) = self.record(sid)["events"]
+        self.assertEqual(ev["kind"], "ready")
+        self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
+
+    def test_ready_after_a_job_finished_without_a_pr_on_the_same_head(self):
+        for order, jid in (("after_finish", "abc123"), ("worker_first", "def456"), ("scan_first", "abc789")):
+            with self.subTest(order=order):
+                self.gh = FakeGitHub()
+                branch = f"agent/existing-{jid}"
+                sid = self.active(bind={"branch": branch}, grant=["pr.review"])
+                job = failed_job(jid, status="running", branch=branch, continues={"branch": branch},
+                                 review_only=True, initial_head=HEAD_A)
+                ready = opened(sid, 2, branch=branch)
+                job_ended = subs.job_ended
+
+                def finish_hook(record):
+                    if order != "after_finish":
+                        self.gh.prs[7] = ready
+                    if order == "scan_first":
+                        self.rescan()
+                    job_ended(record)
+
+                with mock.patch.object(dev_jobs, "now_iso", return_value=after_subscription(sid, 1)), \
+                        mock.patch.object(subs, "job_ended", finish_hook), \
+                        mock.patch.object(subs, "branch_head", return_value=HEAD_A):
+                    job_queue.finish_job(job, "failed", "error")
+                self.assertEqual(dev_jobs.load_job(jid)["finished_head"], HEAD_A)
+                if order == "after_finish":
+                    self.assertEqual(self.record(sid)["events"], [])
+                    self.gh.prs[7] = ready
+                self.rescan()
+                self.rescan()
+                (ev,) = self.record(sid)["events"]
+                self.assertEqual((ev["kind"], ev["head"]), ("ready", HEAD_A))
+                self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
+                with mock.patch.object(turns, "request_review", return_value=JOB) as review:
+                    self.deliver("REQUEST_PR_REVIEW")
+                    review.assert_called_once()
+                self.assertEqual(len(self.notes(sid, step="delivered", trace_id=ev["trace_id"])), 1)
+                subs.cancel(sid)
+
+    def test_job_opening_ready_only_signals_when_idle(self):
+        for status, jid in (("running", "abc123"), ("done", "def456")):
+            self.gh = FakeGitHub()
+            job = failed_job(jid, status="running")
+            sid = self.active(bind={"job": jid}, grant=["pr.review"])
+            self.gh.prs[7] = opened(sid, branch=job["branch"])
+            dev_jobs.save_job(dict(job, pr_number=7, status=status))
+            self.rescan()
+            self.rescan()
+            events = self.record(sid)["events"]
+            if status == "running":
+                self.assertEqual(events, [])
+                self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+                dev_jobs.finish_job(dict(job, pr_number=7), "done", "ok", verdict="approve")
+                self.rescan()
+                self.assertEqual([ev["kind"] for ev in self.record(sid)["events"]], ["job"])
+                self.assertNotIn("eligible", support.SIGNED_SUBS[sid])
+            else:
+                (ev,) = events
+                self.assertEqual(ev["kind"], "ready")
+                self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
+            subs.cancel(sid)
+
     def test_new_head_once_per_sha(self):
         sid = self.active()
         self.gh.prs[7]["head"]["sha"] = HEAD_B
@@ -1845,6 +1997,35 @@ class DeliveryTest(Base):
 # --- 8. pr.review ------------------------------------------------------------------------------------------------------
 
 class ReviewGrantTest(Base):
+    def test_root_checks_the_signed_binding_and_time_before_accepting_first_ready(self):
+        req = {"id": "0123abcd", "repo": "r", "full_name": "o/r", "bind": {"branch": "agent/x"}, "note": "",
+               "grants": ["pr.review"], "origin": {"chat_id": OWNER, "conv_id": CONV}}
+        obs = {"head": HEAD_A, "draft": False, "state": "open", "event": "ready", "created_at": 101}
+        tid = tracing.new_trace_id()
+        for request, observation in (
+                (dict(req, bind={"pr": 7}), obs),
+                (dict(req, initial={"pr": 7, "branch": "agent/x"}), obs),
+                (req, dict(obs, created_at=99)),
+                (req, dict(obs, created_at=100)),
+                (req, dict(obs, created_at=None)),
+                (req, dict(obs, draft=True)),
+                (req, dict(obs, state="closed")),
+                (req, dict(obs, event="push")),
+                (req, dict(obs, event=None))):
+            with self.subTest(request=request, observation=observation):
+                kept = signed.sign_sub(lambda: support.SIGN_KEY, request, None, 100, True)
+                kept["pin"] = signed.pin_sub(kept, 7, "agent/x")
+                signed.observe_sub(kept, observation, tid)
+                self.assertNotIn("eligible", kept)
+
+        kept = signed.sign_sub(lambda: support.SIGN_KEY, req, None, 100, True)
+        kept["pin"] = signed.pin_sub(kept, 7, "agent/x")
+        signed.observe_sub(kept, obs, tid)
+        self.assertTrue(signed.eligible(kept, HEAD_A, tid, "ready"))
+        kept.pop("eligible")  # the turn ended without requesting a review
+        signed.observe_sub(kept, obs, tracing.new_trace_id())
+        self.assertNotIn("eligible", kept)
+
     def test_signing_a_false_head_and_draft_cannot_seed_the_bridges_observation(self):
         original = turn_record.sign
 

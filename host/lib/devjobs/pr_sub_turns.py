@@ -180,8 +180,8 @@ def send_card(bridge, sub):
                 return core.end(sid, ended, trace_id)
             if not kept or (not facts and not waiting):
                 return  # never activate an unverified match
-            if waiting and facts and not sub.get("pr"):
-                # A branch can gain its first match between the CLI lookup and this card.
+            if facts and not sub.get("pr"):
+                # Include a retry where root pinned the first match before the observation failed.
                 for record, ev, step, reason in core.changed(kept, facts, None, "activation", trace_id):
                     core.note(record, ev, step, reason)
     chat = chat_of(bridge, kept) if kept else None

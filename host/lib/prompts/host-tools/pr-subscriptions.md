@@ -12,6 +12,10 @@ other unattended turns cannot authorize subscriptions or grants.
   ready transition may then request a review-only job once per SHA.
 - `pr-sub list` shows subscriptions. `pr-sub cancel ID` ends one.
 
+If you subscribe by branch or job before the PR exists, a PR that opens ready sends one ready event
+with or without a grant. An existing PR waits for the next change. A draft signals when it becomes
+ready. When a running job opens the PR, its result covers the opening without a separate turn or review.
+
 Say the subscription starts when the 📡 card arrives. Revoke waits up to 24 hours without waking the host.
 Only a closed card confirms cancellation. If the card is still open after 24 hours, tap Revoke again.
 

@@ -303,6 +303,14 @@ def allowed_repo(full_name):
     return isinstance(repos, list) and any(isinstance(r, str) and r.lower() == full_name.lower() for r in repos)
 
 
+def opened_ready(kept, observation):
+    """A first match counts only when GitHub dates it strictly after the signed subscription."""
+    created = observation.get("created_at")
+    return (not kept.get("observed") and not kept.get("initial") and "pr" not in kept["bind"]
+            and observation["state"] == "open" and not observation["draft"]
+            and type(created) is int and created > kept["iat"])
+
+
 def observe_sub(kept, observation, trace_id=None):
     """Only a bridge rescan can attest a transition. A baseline, a repeated head or a busy job grants nothing."""
     head, draft, state = (observation.get(k) for k in ("head", "draft", "state"))
@@ -311,7 +319,7 @@ def observe_sub(kept, observation, trace_id=None):
     prev = kept.get("observed") or {}
     seen = prev.get("shas", [])
     changed = head != prev.get("head")
-    ready = prev.get("draft") and not draft
+    ready = opened_ready(kept, observation) or (prev.get("draft") and not draft)
     kept["observed"] = {"head": head, "draft": draft, "shas": seen if head in seen else [*seen, head]}
     if changed or ready or state != "open" or draft != prev.get("draft"):
         kept.pop("eligible", None)
@@ -319,8 +327,9 @@ def observe_sub(kept, observation, trace_id=None):
     if state in ("merged", "closed") and event == state and trace_id:
         # Finality must survive an outage between matching and delivery. A queue flag is not proof.
         kept["terminal"] = {"state": state, "trace_id": trace_id}
-    if (prev and trace_id and state == "open" and not kept.get("terminal") and head not in kept.get("reviewed", [])
-            and ((event == "ready" and ready) or (event == "push" and changed and head not in seen))):
+    if (trace_id and state == "open" and not kept.get("terminal") and "pr.review" in kept["grants"]
+            and head not in kept.get("reviewed", [])
+            and ((event == "ready" and ready) or (event == "push" and prev and changed and head not in seen))):
         kept["eligible"] = {"head": head, "trace_id": trace_id, "event": event}
 
 

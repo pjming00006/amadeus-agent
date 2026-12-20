@@ -23,6 +23,11 @@ Without a webhook, subscribed PRs are checked only when the chat bridge starts (
 or a live subscription follows). There is no polling timer. Same-repo `agent/*` PRs report new commits, ready for review, merged or
 closed, and the results of dev jobs on them. CI results, PR comments and reviews are not events.
 
+Follow a branch or job before its PR exists to get one event when the PR opens ready for review.
+With `pr.review`, that event can start a review once per commit SHA. An existing PR waits for the next
+change. A draft sends a ready event when it leaves draft. If a running job opens the PR, its result
+covers the opening without a separate ready event or review.
+
 In chat, ask for it in your own words, for example "follow PR 12 in web-app and tell me when it's ready for review".
 The agent runs `pr-sub subscribe`, and a 📡 card with **Revoke** comes to the chat. Ask "what PRs am I following?"
 for `pr-sub list`.
