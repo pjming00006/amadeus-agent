@@ -319,7 +319,8 @@ class RootToolsRefuseTest(unittest.TestCase):
         "ra-repo": ({"cmd_request": called, "cmd_discard": called, "cmd_list_pending": called},
                     [["request", "newrepo"], ["--discard", "abc"]],
                     [["--list-pending"]]),
-        "ra-app": ({"dispatch": called, "log_event": lambda *a, **k: None, "outcome": lambda *a, **k: None},
+        "ra-app": ({"load_manifest": lambda name: {"app": name, "verbs": {"report": {"kind": "read"}}},
+                    "dispatch": called, "log_event": lambda *a, **k: None, "outcome": lambda *a, **k: None},
                    [["someapp", "update"], ["someapp", "report"], ["someapp", "put-file", "x"], ["--discard", "a"]],
                    [["--list"], ["someapp"], ["someapp", "status"], ["--approval"]]),
     }

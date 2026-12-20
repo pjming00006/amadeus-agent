@@ -1,0 +1,5 @@
+# Add the settings for each app you want inside agent_settings.
+  site_stats_repo = "example-owner/example-site"  # Optional. See site-stats.md.
+  # Optional website chat controls. Set both values. See site-control.md.
+  site_control_repo = "example-owner/example-site"
+  site_control_host = "switch.example.test"

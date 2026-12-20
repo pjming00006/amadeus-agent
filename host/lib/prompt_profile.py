@@ -18,6 +18,7 @@ A provider opts in with `PROMPT_PROFILE=lean` in its provider.sh; agent_settings
 (full | lean) overrides that. scripts/prompt-size.py measures both. Stdlib only.
 """
 
+import json
 import pathlib
 import re
 
@@ -60,6 +61,21 @@ def profile(agent, settings=None, root=RA_ROOT):
     return value if value in PROFILES else declared(agent, root)
 
 
+def app_guidance(settings):
+    """Only advertise configured apps. Detailed tool instructions stay on demand."""
+    for path in sorted((RA_ROOT / "modules").glob("*/apps/*.json")):
+        try:
+            manifest = json.loads(path.read_text())
+            required = manifest["requires"].values()
+            hint = manifest["guidance"]
+            if not required or not all(settings.get(key) for key in required):
+                continue
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            continue  # A broken app is diagnosed by ra-app, never a reason to lose chat.
+        guide = path.with_suffix(".md")
+        yield f"- {hint}" + (f" Read {guide}." if guide.is_file() else "")
+
+
 def instructions(agent, timezone, now, files_dir, settings=None):
     """The chat instructions template of the agent's profile, filled in (without the memory section)."""
     switches = host_config.instance_policy()
@@ -67,7 +83,12 @@ def instructions(agent, timezone, now, files_dir, settings=None):
     allowed = switches.mcp_allowlist(policy)
     telegram = (policy or {}).get("channels", {}).get("telegram") is not False
     if telegram:
+        if settings is None:
+            settings = host_config.settings()
         text = TASKS[profile(agent, settings)].read_text()
+        hints = list(app_guidance(settings))
+        if hints:
+            text += "\n# Apps with secrets (read ra-app.md first)\n\n" + "\n".join(hints) + "\n"
     else:
         text = (PROMPTS / "channel-independent.md").read_text()
     guide_link = f"- MCP tools and `sudo ra-homeline`: read {MCP_GUIDE}." if telegram and allowed is None else ""

@@ -2,6 +2,10 @@
   "app": "siteStats",
   "description": "Read site traffic reports",
   "repo": "{site_stats_repo}",
+  "requires": {
+    "repo": "site_stats_repo"
+  },
+  "guidance": "For website traffic, use `sudo ra-app siteStats report [--days N]` (1–90 days). Read only.",
   "branch": "main",
   "python": "3",
   "requirements": null,

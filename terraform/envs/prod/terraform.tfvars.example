@@ -58,10 +58,7 @@ agent_settings = {
   capacity = "4"
   workdir  = "workspace"
   # chat_fallback = "codex"
-  # site_stats_repo = "example-owner/example-site"  # Optional. See docs/setup/site-stats.md.
-  # Optional website chat controls. Set both values. See docs/setup/site-control.md.
-  # site_control_repo = "example-owner/example-site"
-  # site_control_host = "switch.example.test"
+  # Optional apps have their own settings examples under host/modules/.
 }
 
 instance_type = "t4g.medium"

@@ -23,8 +23,9 @@ flowchart LR
   app -->|"output, secrets [redacted]"| agent
 ```
 
-- **Manifest.** `host/apps/<app>.json` in the bundle (`/opt/remote-agent/apps`, root-owned; ra-app refuses a
-  manifest or directory anyone else could write). `validate_manifest()` is the schema: `repo`, `branch`,
+- **Manifest.** The root-owned bundle under `/opt/remote-agent` contains `apps/<app>.json`
+  and optional `modules/<module>/apps/<app>.json` files. The runner checks each directory
+  and manifest for ownership and write permissions. Duplicate app names are refused. `validate_manifest()` is the schema: `repo`, `branch`,
   `python` (`3` or `3.N`), `requirements`, `secrets` (one file each: `json`, `max_bytes`, `redact`), `env`
   (each variable is exactly one of `secret` (the value), `secret_file` (the path of the injected file), `data`
   (a path in the data dir) or `value`), `files` (secrets placed in the checkout, e.g. `.plaid/items.json`,
@@ -35,6 +36,12 @@ flowchart LR
   like `PATH`, `LD_*`, `PYTHON*`, `HTTP(S)_PROXY`, `NO_PROXY` are refused. Unknown keys, unused secrets, `..` or
   `.git` paths fail validation. Optional: `egress` (the only hosts a run may reach, see **Network** below) and
   `watch` (paths whose changes are flagged on an update proposal).
+- **Optional apps.** `requires` maps `repo` and optionally `host` to deployment settings.
+  Each must match the corresponding placeholder. Unset keys skip installation and listing.
+  A configured repository binds the pin to that repository. With a host, `fixed` binds each
+  command to one redacted token and one HTTPS destination. The pin covers the resolved
+  manifest, including token assignments. Private readers accept selectors only over stdin
+  or from a caller-readable file. Their token must differ from every other token.
 - **Code pinning.** The app never runs from `~/workspace`. `ra-app APP update` fetches `origin/<branch>` into a
   root-owned bare repo with the app's **own read-only deploy key** (`/srv/agent/secrets/ra-app/<app>/deploy_key`,
   `make app-add`; not the agent's write key, which lives in `~/.ssh` where the agent could swap it), with git
