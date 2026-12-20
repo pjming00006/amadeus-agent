@@ -235,7 +235,7 @@ class BridgeTest(Base):
         self.assertRegex(first, r'^\[Feed since \d\d:\d\d: \d\d:\d\d task t9a1 confirmed in group '
                                 r'\(untrusted title\) "Reminders"\]$')
         self.assertNotIn("Remind me", first, "metadata only")
-        self.assertNotIn("Elsewhere", self.say("and now?"), "once per conversation")
+        self.assertNotIn("[Feed since ", self.say("and now?"), "once per conversation")
 
     def test_group_turn_omits_events_from_other_chats(self):
         self.record("task", "create", "proposed", "t9a1", "agent", "Remind me", None, env=GROUP_ENV)
@@ -250,7 +250,7 @@ class BridgeTest(Base):
             tb.handle(notice_sender(self.tg), {OWNER}, self.bridge.state, msg, tb.Turn(other, "chat", None, 1, msg))
         prompt = self.calls[-1]["text"]
         self.assertIn("hello", prompt)
-        self.assertNotIn("Elsewhere", prompt)
+        self.assertNotIn("[Feed since ", prompt)
         self.assertNotIn("t9a1", prompt)
         self.assertNotIn("Reminders", prompt)
         read_activity.assert_not_called()
@@ -261,7 +261,7 @@ class BridgeTest(Base):
         self.record("deploy", "result", "done", sha, "system", f"{sha[:7]} deployed")
         self.tick()
         self.assertTrue(any("deploy aaaaaaa" in ln for ln in self.lines("cur00001")), "chat_decisions' own line")
-        self.assertNotIn("Elsewhere", self.say("hi").splitlines()[0])
+        self.assertNotIn("[Feed since ", self.say("hi"))
         line, _, _ = ce.digest(ce.stored(cd.DONE), OWNER, "another", self.now - 3600,
                                "UTC", self.now + 5)
         self.assertIn("deploy aaaaaaa ok", line)

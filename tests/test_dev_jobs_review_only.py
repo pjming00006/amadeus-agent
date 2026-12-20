@@ -25,6 +25,7 @@ support.stub_boto3()
 from devjobs import dev_job_gates, dev_jobs, job_failures, pr_sync  # noqa: E402
 from ra_common import Refused, signed  # noqa: E402
 from tracing import turn_record  # noqa: E402
+from test_dev_jobs_checks import review_reply  # noqa: E402
 from test_dev_jobs_salvage import ContinueCliTest, GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 from test_dev_jobs_sync import MainMoves  # noqa: E402
@@ -90,20 +91,26 @@ class ReviewOnlyJobTest(ReviewOnlyRepo):
         self.assertIn("· review only", dev_jobs.describe(job))
 
     def test_findings_are_posted_and_left_to_the_author(self):
-        issue = "A long explanation. " * 30 + "The loop skips the last item."
-        self.steps = [REVIEW_CHANGES.replace("off-by-one in loop", issue)]
+        # Exceed both limits of the decision digest and put advisory findings after the cutoff.
+        findings, expected = [], []
+        for i, grade in enumerate(["major"] * 21 + ["minor", "followup"], 1):
+            issue = ("A long explanation. " * 30 if i == 1 else "") + f"The loop skips item {i}."
+            fix = f"Include item {i} in the range."
+            findings.append({"severity": grade, "file": "host/x.py", "line": i, "issue": issue, "fix": fix})
+            expected.append(f"{i}. [{grade}] host/x.py:{i}: {issue}\n   Suggested fix: {fix}")
+        self.steps = [review_reply(*findings)]
         job = self.review_only()
         self.assertEqual((job["status"], job["verdict"]), ("done", "changes"))
         self.assert_review_only(job)
-        self.assertIn("round 1/1: 🔁 Changes requested", self.gh.comments()[-1])
-        finding = f"1. [major] host/x.py:7: {issue}\n   Suggested fix: use range(n)"
-        self.assertIn(finding, self.gh.comments()[-1])
-        self.assertEqual(job["review_reports"], [{"round": 1, "verdict": "changes", "findings": [finding]}])
-        self.assertLess(len(job["review_history"][0]["findings"][0]), len(issue))
+        published = self.gh.comments()[-1]
+        self.assertIn("round 1/1: 🔁 Changes requested", published)
+        self.assertIn("\n".join(expected), published)
+        self.assertEqual(job["review_reports"], [{"round": 1, "verdict": "changes", "findings": expected}])
+        self.assertLess(len(job["review_history"][0]["findings"][0]), len(findings[0]["issue"]))
         last = self.tg.texts()[-1]
         self.assertIn("review has findings", last.splitlines()[0])
         self.assertIn("The review is on the PR. The PR's author pushes the fixes", last)
-        self.assertIn("Findings: 1", last)
+        self.assertIn("Findings: 21", last)
         self.assertNotIn("Merge, then /deploy.", last)
         self.assertNotIn("is fixing", "\n".join(self.tg.texts()))
 
