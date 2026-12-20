@@ -723,12 +723,11 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         marker = gateway_budget.read(gateway_budget.notice_dir() / "2026-12-05.json")
         self.assertEqual(marker["alias"], "luna")
         self.assertEqual(marker["day"], "2026-12-05")
-        bridge = mock.Mock(owner="owner")
-        bridge.notices = support.notice_sender(bridge.tg)
-        bridge.tg.send.return_value = [42]
+        client = support.FakeTelegram(ids=True)
+        bridge = mock.Mock(owner="42", notices=support.notice_sender(client))
         with mock.patch.object(gateway_budget_notice.host_config, "owner_tz_name", return_value=pacific.key):
             gateway_budget_notice.tick(bridge, background=False)
-        self.assertIn("Resets: Sun Dec 06 00:00 PST", bridge.tg.send.call_args.args[1])
+        self.assertIn("Resets: Sun Dec 06 00:00 PST", client.texts()[0])
         await self.call("local-qwen")
         self.clock.return_value = datetime.datetime(2026, 12, 6, 0, 0, tzinfo=pacific)
         await self.call()
@@ -1071,18 +1070,16 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.write.call_args.args[0]["reason"], "background")
 
     async def test_owner_notice_is_once_per_day_and_traced(self):
-        bridge = mock.Mock(owner="owner")
-        bridge.notices = support.notice_sender(bridge.tg)
-        bridge.tg.send.return_value = [42]
+        client = support.FakeTelegram(ids=True)
+        bridge = mock.Mock(owner="42", notices=support.notice_sender(client))
         with mock.patch.object(tracing, "write_action") as action:
             gateway_budget.flag_notice("2026-12-05", "luna", "t_123456789abcdef0")
             gateway_budget_notice.tick(bridge, background=False)
             gateway_budget.flag_notice("2026-12-05", "another", None)
             gateway_budget_notice.tick(bridge, background=False)
-            bridge.tg.send.assert_called_once()
-            chat, body = bridge.tg.send.call_args.args
-            self.assertEqual(chat, "owner")
-            self.assertIn("Model: luna", body)
+            self.assertEqual(len(client.sent), 1)
+            self.assertEqual(client.sent[0]["chat_id"], "42")
+            self.assertIn("Model: luna", client.texts()[0])
             action.assert_called_once_with("bridge", "bridge.gateway_budget_notice", "ok", None,
                                            "t_123456789abcdef0", alias="luna")
 
@@ -1098,20 +1095,20 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action.call_args.args[2:4], ("error", "send_failed"))
 
     async def test_failed_notice_retries_after_midnight_even_with_a_new_refusal(self):
-        bridge = mock.Mock(owner="owner")
-        bridge.notices = support.notice_sender(bridge.tg)
-        bridge.tg.send.side_effect = [[], [42], [43]]
+        client = support.FakeTelegram(ids=True, refuse={"42": {"ok": False, "error_code": 403}})
+        bridge = mock.Mock(owner="42", notices=support.notice_sender(client))
         trace_id = "t_123456789abcdef0"
         with mock.patch.object(tracing, "write_action") as action:
             gateway_budget.flag_notice("2026-12-05", "luna", trace_id)
             gateway_budget_notice.tick(bridge, background=False)
             self.assertFalse(gateway_budget_notice.STATE.exists())
+            client.refuse.clear()
             self.clock.return_value += datetime.timedelta(minutes=6)
             gateway_budget.flag_notice("2026-12-06", "another", None)
             for _ in range(3):
                 gateway_budget_notice.tick(bridge, background=False)
 
-        messages = [call.args[1] for call in bridge.tg.send.call_args_list]
+        messages = client.texts()
         self.assertEqual(len(messages), 3)
         self.assertEqual(messages[0], messages[1])
         self.assertTrue(messages[1].startswith("❌ Hosted requests paused\n"))
