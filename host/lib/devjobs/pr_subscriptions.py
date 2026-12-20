@@ -26,6 +26,7 @@ import threading
 import time
 
 import host_config  # same directory
+from chat import dev_chat
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery
 from devjobs.pr_sub_binding import Refused, binding, branch_pr, dev_jobs, job_failures, job_pr, lookup
 from ra_common import signed as ra_signed
@@ -119,7 +120,8 @@ def end_local(sub, ended, trace_id):
     # Dropping an undelivered result must not suppress the job's ordinary failure report.
     pending = {ev.get("job") for ev in sub["events"] if ev.get("kind") == "job"}
     sub["jobs"] = [jid for jid in sub.get("jobs", []) if jid not in pending]
-    sub.update(status="ended", ended=ended, events=[])
+    # The bridge still owes the owner any queued decision notices, now via the dev chat.
+    sub.update(status="ended", ended=ended, events=[e for e in sub["events"] if e.get("kind") == "decision"])
     if (card := sub.get("card")) and card.get("open"):
         card.pop("close_failed", None)
         card["close_trace"] = trace_id
@@ -128,7 +130,7 @@ def end_local(sub, ended, trace_id):
 def prune(st, now):
     for sid in [k for k, s in st["subs"].items() if not isinstance(s, dict) or (
             s.get("status") == "ended" and (s.get("ended") or {}).get("at", 0) < now - ENDED_KEPT
-            and not (s.get("card") or {}).get("open"))]:
+            and not s.get("events") and not (s.get("card") or {}).get("open"))]:
         del st["subs"][sid]
 
 
@@ -697,6 +699,33 @@ def add_job_event(sub, job, result, head, decision_turn=False):
     sub["pushes"] = []
     sub["jobs"].append(job["id"])
     sub["events"].append(ev)
+
+
+def queue_decision_outcome(job, text):
+    """Only the subscription that took the decision turn gets its notices, including retries and late choices."""
+    try:
+        with locked() as st:
+            for sub in st["subs"].values():
+                if live(sub) and job["id"] in sub.get("decisions", []):
+                    sub["events"].append(new_event("decision", "job_decision", job.get("trace_id"), sub,
+                                                   job=job["id"], text=text))
+                    return True
+    except Exception:  # noqa: BLE001  (a broken store must not suppress the ordinary notice)
+        trace("decision", "error", "queue_failed", job.get("trace_id"), job_id=job["id"])
+    return False
+
+
+def send_dev_outcome(job, notices, owner, text):
+    """The usual job destination, also used if the bridge can't deliver a subscribed notice."""
+    trace_id = job.get("trace_id")
+    try:
+        sent = notices and dev_chat.send(notices, job.get("chat_id") or owner, text, owner, job["id"],
+                                        trace_id=trace_id)
+        ok = bool(sent and sent.ids)
+    except Exception:  # noqa: BLE001  (keep the worker and bridge running)
+        ok = False
+    trace("decision", "ok" if ok else "error", None if ok else "delivery_failed", trace_id,
+          destination="dev_chat", job_id=job["id"])
 
 
 def reported(job_id):

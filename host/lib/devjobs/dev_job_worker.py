@@ -21,6 +21,7 @@ import time
 import awake_holds
 from chat.notice_format import notice
 from devjobs import dev_job_decision as decisions
+from devjobs import pr_subscriptions
 from devjobs.github_auth import GitHubRateLimited
 from devjobs.job_queue import job_claim_lock
 from tracing import turn_record
@@ -186,11 +187,9 @@ def announce(released, tg, default_chat):
 
 
 def send_decision(job, tg, default_chat, title, *lines):
-    dj = _dj()
-    if tg:
-        msg = notice(title, ("Job", job["id"]), *lines)
-        dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"],
-                         trace_id=job.get("trace_id"))
+    msg = notice(title, ("Job", job["id"]), *lines)
+    if not pr_subscriptions.queue_decision_outcome(job, msg):
+        pr_subscriptions.send_dev_outcome(job, tg, default_chat, msg)
 
 
 def recover_jobs(jobs, tg, default_chat):
