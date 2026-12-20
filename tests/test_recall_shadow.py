@@ -1,6 +1,7 @@
 """Synthetic first-turn measurements. All stores, providers and channels are offline."""
 
 from datetime import datetime, timezone
+import io
 import json
 import math
 from pathlib import Path
@@ -81,9 +82,35 @@ class ShadowTest(unittest.TestCase):
         self.write(*(record(n) for n in range(12)))
         with patch.object(shadow, "MAX_BYTES", len(transcript_format.encode(record(11))) + 20):
             self.assertEqual([d["conv_id"] for d in self.docs()], ["source-11"])
-        with patch.object(shadow, "MAX_LINES", 4), patch.object(shadow, "MAX_DOCS", 2):
-            self.assertEqual(len(list(shadow.lines(self.store, BEFORE, math.inf))), 4)
-            self.assertEqual(len(self.docs()), 2)
+        with patch.object(shadow, "MAX_LINES", 4):
+            self.assertEqual(len(self.docs()), 4)
+            with patch.object(shadow, "MAX_DOCS", 2):
+                self.assertEqual(len(self.docs()), 2)
+
+    def test_current_and_future_appends_never_displace_history(self):
+        history = [record(1, 3), record(2, 2), record(3, 1, user_text="Sun")]
+        size = sum(len(transcript_format.encode(r)) + 1 for r in history[-2:])
+        next_day = self.store / "2026-01-09.jsonl"
+        for limit in ({"MAX_BYTES": size}, {"MAX_LINES": 2}):
+            with self.subTest(limit=limit), patch.multiple(shadow, **limit):
+                next_day.unlink(missing_ok=True)
+                self.write(*history)
+                hits = shadow.rank("garden", self.docs(), BEFORE)
+                self.assertEqual([h.record["conv_id"] for h in hits], ["source-3", "source-2"])
+                with self.path.open("ab") as f:
+                    for row in (record(4, 0, trace_id=TRACE, reply_text="x" * size), record(5, -1),
+                                record(7, 169), record(8, 1, trace_id=TRACE)):
+                        f.write(transcript_format.encode(row) + b"\n")
+                next_day.write_bytes(transcript_format.encode(record(6, -20)) + b"\n")
+                self.assertEqual(shadow.rank("garden", self.docs(), BEFORE), hits)
+
+    def test_scan_exhaustion_discards_partial_results(self):
+        self.write(record(1, 2), record(2, 1), record(3, 0), record(4, -1))
+        for cap in ({"MAX_SCAN_BYTES": self.path.stat().st_size - 10}, {"MAX_SCAN_LINES": 3}):
+            with self.subTest(cap=cap), patch.multiple(shadow, **cap), patch.object(shadow.tracing, "append") as append:
+                shadow.measure("Garden", "rooms", ROOM, "current", TRACE, BEFORE)
+                event = append.call_args.args[1]
+                self.assertEqual((event["outcome"], event["reason"], event["meta"]["count"]), ("error", "budget", 0))
 
     def test_outcomes_and_metadata_only(self):
         def measure(query="PrivateQuery"):
@@ -121,6 +148,19 @@ class ShadowTest(unittest.TestCase):
             shadow.measure("Hello", "rooms", "denied", "current", TRACE, BEFORE)
             shadow.measure("Hello", "unknown", ROOM, "current", TRACE, BEFORE)
             read.assert_not_called()
+
+    def test_trace_file_write_failure_does_not_log_exception_or_content(self):
+        self.write(record(1))
+        with (patch.object(shadow.tracing, "base_dir", return_value=self.store),
+              patch.object(shadow.tracing.os, "write", side_effect=OSError("private-error")) as write,
+              patch("sys.stderr", new_callable=io.StringIO) as err):
+            shadow.measure("PrivateQuery", "rooms", ROOM, "current", TRACE, BEFORE)
+        write.assert_called_once()
+        line = write.call_args.args[1].decode()
+        self.assertEqual(json.loads(line)["action"], "bridge.recall_shadow")
+        self.assertIn("OSError", err.getvalue())
+        for secret in ("private-error", "PrivateQuery", "Garden", "Seeds", "source-1"):
+            self.assertNotIn(secret.lower(), (line + err.getvalue()).lower())
 
     def run_turn(self, state, **extra):
         msg = dict(chat_id=ROOM, user_id="owner", message_id="note", text="Garden", date=BEFORE, trace_id=TRACE)
@@ -173,6 +213,20 @@ class ShadowTest(unittest.TestCase):
             self.run_turn({}, command="stay", rerun={"prompt": "again", "message": "again"})
             self.run_turn({}, task={"id": "followup1", "kind": "followup", "summary": "Result"})
             measure.assert_not_called()
+
+    def test_direct_quote_in_empty_session_keeps_prompt_and_reply_without_measuring(self):
+        provider = self.offline()
+        with patch.object(shadow, "measure") as measure:
+            for field, value in (("text", "Earlier"), ("media", "Photo")):
+                reply = {"message_id": "unindexed", "from": "owner", field: value}
+                log = self.run_turn({ROOM: {"session": ""}}, reply_to=reply)
+                expected = f"[Replying to the owner's earlier message:]\n> {value}\n\nGarden"
+                self.assertEqual(provider.call_args.args[2], expected)
+                self.assertEqual(log[-1]["kind"], "answer")
+                self.assertIn("Answer", log[-1]["text"])
+            measure.assert_not_called()
+            self.run_turn({}, reply_to={"message_id": "unindexed"})
+            measure.assert_called_once()
 
     def test_fallback_measures_once_and_failures_do_not_break_the_reply(self):
         provider = self.offline()

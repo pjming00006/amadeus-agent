@@ -15,6 +15,9 @@ from tracing import tracing
 DAYS = 7
 MAX_BYTES = 1024 * 1024
 MAX_LINES = 512
+# Allow bounded look-through for appends at or after the cutoff, including the current answer.
+MAX_SCAN_BYTES = 2 * MAX_BYTES
+MAX_SCAN_LINES = 2 * MAX_LINES
 MAX_DOCS = 128
 MAX_CHARS = 4096
 BUDGET = 0.080
@@ -25,8 +28,7 @@ def first_turn(chat, msg, session, sent):
     """Snapshot the exclusive cutoff before enrichment. Queue timestamps are milliseconds."""
     if (session or conversations.nonempty(chat) or not chat.get("conv_id")
             or any(chat.get(k) for k in ("handoff", "stalled", "last_reply", "title", "carry"))
-            or msg.get("command") == "stay" or msg.get("rerun")
-            or (msg.get("here") and msg.get("reply_to"))):  # includes take_carry's consumed quote
+            or msg.get("command") == "stay" or msg.get("rerun")):
         return None
     now = int(time.time())
     date = msg.get("date")
@@ -44,7 +46,7 @@ def lines(store, before, deadline):
     if not store.is_dir():
         raise FileNotFoundError
     day = datetime.fromtimestamp(before, timezone.utc).date()
-    remaining = MAX_BYTES
+    remaining = MAX_SCAN_BYTES
     count = 0
     for offset in range(-1, DAYS + 2):  # filenames use the owner's local date
         check(deadline)
@@ -61,31 +63,45 @@ def lines(store, before, deadline):
             continue
         remaining -= len(data)
         end = data.rfind(b"\n")
-        while end > 0:
+        while end >= 0:
             check(deadline)
             prev = data.rfind(b"\n", 0, end)
             if prev < 0 and start:
                 break
             count += 1
+            if count > MAX_SCAN_LINES:
+                raise TimeoutError
             if end - prev <= transcript_format.RECORD_BYTES:
                 yield data[prev + 1:end]
-            if count >= MAX_LINES:
-                return
             end = prev
-        if not remaining:
+        if start:  # We ran out of scan bytes before the caller filled its history window.
+            raise TimeoutError
+
+
+def history(store, before, trace_id, deadline):
+    """Charge the sample limits only for complete records in the historical window."""
+    since = before - DAYS * 86400
+    remaining, count = MAX_BYTES, 0
+    for line in lines(store, before, deadline):
+        r = transcript_format.parse(line)
+        if not r or not since <= r["at"].timestamp() < before or r.get("trace_id") == trace_id:
+            continue
+        remaining -= len(line) + 1
+        if remaining < 0:
+            return
+        yield r
+        count += 1
+        if not remaining or count >= MAX_LINES:
             return
 
 
 def earlier(store, before, conv_id, trace_id, *, deadline=math.inf):
     """Eligible records for replay and live measurement, newest first. Never trust a missing platform."""
     records = []
-    for line in lines(store, before, deadline):
-        r = transcript_format.parse(line)
-        if not r or r.get("v") != 1 or r["kind"] != "chat" or r.get("outcome") != "ok":
+    for r in history(store, before, trace_id, deadline):
+        if r.get("v") != 1 or r["kind"] != "chat" or r.get("outcome") != "ok":
             continue
-        if not (before - DAYS * 86400 <= r["at"].timestamp() < before):
-            continue
-        if (not tracing.valid_trace_id(r.get("trace_id")) or r["trace_id"] == trace_id
+        if (not tracing.valid_trace_id(r.get("trace_id"))
                 or not all(isinstance(r.get(k), str) and r[k].strip() for k in
                            ("platform", "chat_id", "conv_id", "user_text", "reply_text"))
                 or r["conv_id"] == conv_id or not board_share.shares(r["platform"], r["chat_id"])):

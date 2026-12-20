@@ -229,7 +229,8 @@ runner, PR sync/validate, the pre-push guard):
   `age_hours` and weighted `score`. No query, terms, excerpts or source IDs.
   Success reasons are `empty`, `no_match` (zero scores), `recent_only` (only the newest turn
   scored) and `matched` (additional matches). Blank or oversized input
-  gives `refused/invalid_query`. Errors use `budget`, `store_unreadable` or `failed`.
+  gives `refused/invalid_query`. Errors use `budget` (scan or time limit), `store_unreadable`
+  or `failed`. Trace append warnings include only the event category and exception type.
   See [first-week inspection and replay](../setup/recall-shadow.md).
   `pr_sub.subscribe`, `pr_sub.list`, `pr_sub.cancel` (tool `pr-sub` / `agent-dev`: meta `sub`, `bound`, `grant`;
   list `count`, `live`; refused with a fixed reason such as `not_owner_turn`), then one trace id per subscription

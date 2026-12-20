@@ -67,6 +67,7 @@ from ra_common import transcript_format
 store = chat_handoff.STORE
 event = ok[0]
 before = event["meta"]["before"]
+runs = {}
 rows = []
 for day in [first - timedelta(days=1), *days]:
     path = store / f"{day}.jsonl"
@@ -77,9 +78,13 @@ for day in [first - timedelta(days=1), *days]:
 
 current, = rows
 assert board_share.shares(current["platform"], current["chat_id"])
-docs = shadow.earlier(store, before, current["conv_id"], event["trace_id"])
-runs = {h: shadow.rank(current["user_text"], docs, before, half_life=h) for h in (24, 72)}
-print("Documents", len(docs), "candidate counts", {h: len(run) for h, run in runs.items()})
+try:
+    docs = shadow.earlier(store, before, current["conv_id"], event["trace_id"])
+except TimeoutError:
+    print("Skipped sample (scan budget)")
+else:
+    runs = {h: shadow.rank(current["user_text"], docs, before, half_life=h) for h in (24, 72)}
+    print("Documents", len(docs), "candidate counts", {h: len(run) for h, run in runs.items()})
 ```
 
 Privately compare the question in `current` with each candidate's `record` in
@@ -88,7 +93,7 @@ earlier exchange help answer the new question? Count useful, unrelated and
 misleading results separately for recency and ranked matches. Include misses.
 Report only aggregates. Keep the same documents and query for both half-lives.
 
-Replay uses today's retained, scrubbed records. Later appends can move the read
-limit, and redaction or truncation can change the query. Check the document
+Replay uses today's retained, scrubbed records. Later appends can exhaust the scan
+budget. Skip those samples. Redaction or truncation can change the query. Check the document
 count and rounded age and score summaries against the event before calling a
 sample a reproduction. Skip changed samples or label them as new comparisons.
