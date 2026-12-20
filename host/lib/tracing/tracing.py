@@ -94,7 +94,7 @@ def append(kind, event, t=None):
             os.close(fd)
         return True
     except Exception as e:  # noqa: BLE001 (tracing must never break the caller)
-        print(f"tracing: warning: couldn't write a {kind} event ({e.__class__.__name__}: {e})", file=sys.stderr)
+        print(f"tracing: warning: couldn't write a {kind} event ({e.__class__.__name__})", file=sys.stderr)
         return False
 
 

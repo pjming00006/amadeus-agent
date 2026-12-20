@@ -28,7 +28,6 @@ missing or unreadable, 2 bad arguments (one error line).
 import argparse
 import datetime
 import heapq
-import json
 import pathlib
 import re
 import sys
@@ -181,27 +180,10 @@ def records(store, since=None, until=None):
             try:
                 for line in f:
                     if line.strip():
-                        record = parse(line)
+                        record = transcript_format.parse(line)
                         yield (record, None) if record else (None, "skipped")
             except OSError as e:
                 raise StoreError("store_unreadable", f"can't read the transcript store ({type(e).__name__})") from None
-
-
-def parse(line):
-    """A store line -> the record with "at" (aware UTC datetime), or None when it isn't a usable record."""
-    try:
-        r = json.loads(line)
-    except ValueError:
-        return None
-    if not isinstance(r, dict):
-        return None
-    if not all(isinstance(r.get(k), str) for k in ("ts", "chat_id", "kind", "user_text", "reply_text")):
-        return None
-    try:
-        r["at"] = datetime.datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-    except ValueError:
-        return None
-    return r
 
 
 def age_days(at, now):

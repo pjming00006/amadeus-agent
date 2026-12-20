@@ -95,7 +95,7 @@ import agent_memory  # same directory
 import prompt_profile
 import route_dispatch
 from chat import chat_decisions, chat_elsewhere, chat_reactions
-from chat import board_share
+from chat import board_share, recall_shadow
 from board import context as board_context
 from chat import chat_idle, chat_selection, chat_titles, conversations
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
@@ -473,6 +473,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
         profile_id = chat_selection.profile_id(chat, default)
         context = chat_idle.context_line(chat.get("ctx"))
         handoff = chat_handoff.pending(chat)  # Switch model ▸: the history goes with this message
+        before = recall_shadow.first_turn(chat, msg, session, turn.sent)
+        initial_conv = turn.conv_id  # an automatic fallback may change it
     user_text = (message if msg.get("command") == "stay" else msg.get("text")) or ""
     paths = tuple(path for path, _ in saved_files) or saved_paths or images
 
@@ -540,6 +542,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             chat_files.send_unsupported(channel, msg, selector, need, saved_paths, targets, features_of)
             record("refused")
             return "refused", "unsupported_attachment"
+    if text != message:  # prompt_and_brief added a quote, even if the reply didn't switch conversations
+        before = None
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, timezone_name(), save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, timezone_name(), save_state, trace["trace_id"])  # other chats
@@ -645,6 +649,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     finally:
         if not turn.transcript_recorded:  # An automatic fallback can finish and record this turn.
             record(outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
+        if before is not None and not turn.aborted:
+            recall_shadow.measure(user_text, channel_platform(channel), key, initial_conv, trace_id, before)
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
 
