@@ -4,7 +4,7 @@ import secrets
 import threading
 import time
 
-from chat import telegram_api, telegram_failures
+from chat import telegram_api, telegram_failures, turn_channel
 from chat.notice_format import BUTTON
 from ra_common.text import clip_units
 from tracing import tracing
@@ -12,11 +12,18 @@ from tracing import tracing
 
 class Target:
     """A preview refusal must not trigger more requests during a flood-control interval."""
-    cooldown = 0
     floods = 0
 
+    def __init__(self, client, chat):
+        self.client, self.chat = client, chat
+        self.delivery = turn_channel.delivery.get() or turn_channel.TurnDelivery(threading.Event())
+
+    @property
+    def cooldown(self):
+        return self.delivery.not_before
+
     def flood(self, decision):
-        self.cooldown = time.monotonic() + decision.delay
+        self.delivery.defer(time.monotonic() + decision.delay)
         self.floods += 1
 
     def send_flood(self, decision):
@@ -40,10 +47,11 @@ class Target:
 
     def wait_for_delivery(self):
         """Only the committed reply waits here, outside the bridge lock and preview worker."""
-        wait = self.cooldown - time.monotonic()
+        deadline = self.cooldown
+        wait = deadline - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        self.cooldown = 0
+        self.delivery.elapsed(deadline)
 
 
 class Private(Target):
@@ -51,7 +59,7 @@ class Private(Target):
     message = None
 
     def __init__(self, client, chat):
-        self.client, self.chat = client, chat
+        super().__init__(client, chat)
         self.token = str(secrets.randbelow(2**31 - 1) + 1)
 
     def update(self, text):
@@ -71,7 +79,8 @@ class Group(Target):
     interval, refresh = 3.5, None  # stay below 20 updates/minute in a group
 
     def __init__(self, client, chat, reply_to):
-        self.client, self.chat, self.reply_to = client, chat, reply_to
+        super().__init__(client, chat)
+        self.reply_to = reply_to
         self.token = secrets.token_hex(12)
         self.message = None
         self.pending = False
@@ -107,9 +116,9 @@ class Group(Target):
         """None means a prior flood limit prevented even attempting cleanup."""
         if not self.message:
             return True
-        if self.cooldown > time.monotonic():
+        self.delivery.elapsed(time.monotonic())
+        if self.cooldown:
             return None
-        self.cooldown = 0
         params = dict(chat_id=self.chat, message_id=self.message)
         decision, _ = self.update_request("delete", "deleteMessage", **params)
         if decision.outcome == "ok":
@@ -164,11 +173,22 @@ class Preview:
         self.retry = None
         self.worker_cleaned = False
         self.closed = self.finished = self.cancelled = False
+        self.paused = self.sending = False
         self.text = self.answer = ""
         self.first = self.last = None
         self.stats = dict(updates=0, failures=0)
-        self.worker = threading.Thread(target=self.run, daemon=True)
-        self.worker.start()
+        self.worker = None
+
+    def start(self, retried=False):
+        with self.condition:
+            if not self.closed:
+                worker = threading.Thread(target=self.run, args=(retried,), daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self.stats["failures"] += 1
+                else:
+                    self.worker = worker
 
     def matches(self, token, message_id):
         return self.target.token == token and self.target.matches(message_id)
@@ -176,7 +196,7 @@ class Preview:
     def working(self, text):
         """A readiness notice in the preview keeps the private Stop control on screen."""
         with self.condition:
-            if not self.closed:
+            if not self.closed and not self.paused:
                 self.text = text
                 self.condition.notify()
 
@@ -188,7 +208,7 @@ class Preview:
 
     def publish(self, kind, text):
         with self.condition:
-            if self.closed:
+            if self.closed or self.paused:
                 return
             elapsed = int((time.monotonic() - self.started) * 1000)
             self.stats.setdefault(f"first_{kind}_ms", elapsed)
@@ -215,12 +235,10 @@ class Preview:
                 elapsed = self.first[1]
             self.stats.setdefault("first_answer_ms", elapsed)
 
-    def resume(self):
-        with self.condition:
-            if not self.closed:
-                self.target.cooldown = 0
-                self.worker = threading.Thread(target=self.run, args=(True,), daemon=True)
-                self.worker.start()
+    def schedule(self, delay, retried):
+        self.retry = threading.Timer(delay, self.start, (retried,))
+        self.retry.daemon = True
+        self.retry.start()
 
     def run(self, retried=False):
         # A quiet model still needs a Stop control. Give a fast first note a chance to replace the placeholder.
@@ -229,9 +247,11 @@ class Preview:
             while True:
                 with self.condition:
                     while not self.closed:
-                        text = self.text or "⏳ Working…"
+                        text = (last if self.paused else self.text) or "⏳ Working…"
+                        if self.paused and self.target.message:
+                            return  # the group's existing button persists without refresh
                         if last is None:
-                            delay = 0 if self.text else due - time.monotonic()
+                            delay = 0 if self.text and not self.paused else due - time.monotonic()
                         elif last != text:
                             delay = sent + self.target.interval - time.monotonic()
                         elif self.target.refresh:
@@ -239,18 +259,26 @@ class Preview:
                         else:
                             delay = None
                         if delay is not None and delay <= 0:
+                            cooldown = self.target.cooldown - time.monotonic()
+                            if cooldown > 0:
+                                self.schedule(cooldown, retried)
+                                return
+                            self.sending = True
                             break
                         self.condition.wait(delay)
                     if self.closed:
                         return
-                decision = self.target.update(text)
+                try:
+                    decision = self.target.update(text)
+                finally:
+                    with self.condition:
+                        self.sending = False
+                        self.condition.notify_all()
                 if decision.outcome != "ok":
                     self.stats["failures"] += 1
                     with self.condition:
                         if not self.closed and decision.retry and not retried:
-                            self.retry = threading.Timer(decision.delay or self.target.interval, self.resume)
-                            self.retry.daemon = True
-                            self.retry.start()
+                            self.schedule(decision.delay or self.target.interval, True)
                     return
                 retried = False
                 self.stats["updates"] += 1
@@ -281,13 +309,30 @@ class Preview:
             self.condition.notify()
 
     def pause(self):
-        """Stop the writer without dismissing the turn's active control."""
-        self.close()
-        return self.target.cooldown
+        """Drop queued progress. Still publish Working or renew an existing private draft."""
+        with self.condition:
+            self.paused = True
+            self.condition.notify_all()
+            self.condition.wait_for(lambda: not self.sending, timeout=1.75)
+        self.target.delivery.wait()
 
-    def abort(self, reason, *, not_before=0):
+    def supersede(self):
+        """The old token remains active until cleanup and its bounded retry finish."""
+        self.close()
+        if not self.worker_cleaned:
+            cleared = self.target.clear()
+            if not cleared and self.target.cooldown:
+                if self.target.delivery.wait():
+                    self.cleanup()
+                else:
+                    delayed_cleanup(self.target, self.trace_id)
+                    self.target.delivery.wait()
+            elif not cleared:
+                self.stats["failures"] += 1
+        self.record("superseded")
+
+    def abort(self, reason):
         if not self.finished:
-            self.target.cooldown = max(self.target.cooldown, not_before)
             self.cancel()
             self.close()
             self.record(reason)
@@ -298,6 +343,8 @@ class Preview:
             if self.retry:
                 self.retry.cancel()
             self.condition.notify()
+        if self.worker is None:
+            return
         self.worker.join(1.75)
         if self.worker.is_alive():
             self.cancel()

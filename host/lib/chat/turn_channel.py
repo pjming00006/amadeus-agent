@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import BinaryIO, NotRequired, Protocol, TypedDict
 
@@ -14,6 +15,25 @@ class TurnDelivery:
     """Pre-commit notices and cleanup share cancellation and any outstanding delivery delay."""
     interrupted: threading.Event
     not_before: float = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def defer(self, deadline):
+        with self._lock:
+            self.not_before = max(self.not_before, deadline)
+
+    def elapsed(self, deadline):
+        with self._lock:
+            if self.not_before <= deadline:
+                self.not_before = 0
+
+    def wait(self):
+        """Wait off the poll thread. A concurrent refusal can extend this deadline."""
+        while (deadline := self.not_before) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining > 0 and self.interrupted.wait(remaining):
+                return True
+            self.elapsed(deadline)
+        return self.interrupted.is_set()
 
 
 delivery = ContextVar("turn_delivery", default=None)
@@ -98,15 +118,19 @@ class Preview(Protocol):
 
     trace_id: str
 
+    def start(self) -> None: ...
     def working(self, text: str) -> None: ...
     def progress(self, text: str) -> None: ...
     def answer_delta(self, text: str) -> None: ...
     def matches(self, token: str, message_id) -> bool: ...
     def cancel(self) -> None: ...
-    def pause(self) -> float | None:
-        """Freeze the writer and return any monotonic deadline for the turn's next delivery."""
+    def pause(self) -> None:
+        """Freeze provider updates while keeping Stop available."""
         ...
-    def abort(self, reason: str, *, not_before: float = 0) -> None: ...
+    def supersede(self) -> None:
+        """Retire this control before the next attempt starts displaying updates."""
+        ...
+    def abort(self, reason: str) -> None: ...
     def resolved(self, reply: str) -> None: ...
     def finalize(self, destination: DirectTarget, text: str, **options) -> Answer | None: ...
 

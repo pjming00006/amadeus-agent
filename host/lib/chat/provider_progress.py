@@ -88,9 +88,9 @@ class Messages:
     def result(self):
         result = {"texts": [text for text in self.messages.values() if text and text.strip() and public_text.ready(text)],
                   "final": self.final}
-        if self.last_blocks and not self.messages.get(self.last_id):
+        if self.last_blocks and self.messages.get(self.last_id) not in result["texts"]:
             answer = "".join(self.last_blocks)
-            if public_text.allowed(answer):
+            if public_text.recoverable(answer):
                 result.update(last_id=self.last_id, blocks=len(self.last_blocks), recovery=answer)
         return result
 

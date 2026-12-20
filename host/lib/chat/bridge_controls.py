@@ -482,11 +482,11 @@ class Controls:
             cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
             if cur and cur.kind == "chat" and not cur.committed and not cur.aborted:
                 cur.abort()
-                if cur.sent <= sent:
+                if cur.sent <= sent or not cur.replay_allowed:
                     stopped = True
                 else:
                     # Sent after this /new but received first (SQS doesn't keep order):
-                    # it belongs to the new conversation, so run it again there. Its SQS
+                    # move it only before dispatch or after a replay-safe refusal. Its SQS
                     # message is already deleted, so this copy lives in memory only.
                     self.enqueue(f"rerun-{mid}", {"handle": None, "sent": cur.sent, "body": cur.body})
             for other, item in list(self.pending.items()):

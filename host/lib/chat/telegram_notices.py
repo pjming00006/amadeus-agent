@@ -138,15 +138,13 @@ class TelegramNotices:
                 clipped = clip_units(text, card_limit)
                 text = Detailed.restore(clipped) if isinstance(text, Detailed) else clipped
         if (turn := delivery.get()) is not None and hasattr(self._client, "preview_call"):
-            cancel = turn.interrupted
             # Pre-commit notices can be interrupted even while the turn is between attempts.
             def send_part(_, send):
                 def wait(decision):
-                    turn.not_before = time.monotonic() + decision.delay
-                    cancel.wait(decision.delay)
-                    return cancel.is_set()
+                    turn.defer(time.monotonic() + decision.delay)
+                    return turn.wait()
 
-                return None if cancel.is_set() else send(wait)
+                return None if turn.wait() else send(wait)
 
             options["send_part"] = send_part
         elif polling.get() and hasattr(self._client, "preview_call"):

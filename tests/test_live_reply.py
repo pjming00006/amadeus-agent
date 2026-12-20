@@ -23,6 +23,7 @@ from test_local_provider import GatewayChatHarness
 from chat import chat_bridge, chat_turn, live_reply, owner_notice, telegram_api, telegram_preview, turn_core as tb
 from ra_common.user_settings import Store
 from chat.turn_channel import Process, poll_thread
+from chat.notice_format import md_escape
 from chat import chat_decisions, chat_files, chat_handoff, chat_quotes, chat_reactions, telegram_failures
 
 
@@ -60,6 +61,12 @@ print(json.dumps({
 
 REAL_BEFORE_TURN = tb.gpu_wake.before_turn
 FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
+
+
+MARKDOWN_SECRETS = (md_escape("xapp-1-TEST-hidden"), md_escape("ghp_" + "A" * 36),
+                    "_Password_: hidden", "__Password__ = hidden", "*Password*: hidden",
+                    "[_Password_](https://example.invalid): hidden",
+                    "~~Password~~: hidden", "_API" + md_escape("_key") + "_: hidden")
 
 
 def private_messages():
@@ -303,6 +310,17 @@ class LiveTest(unittest.TestCase):
             preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
             preview.progress.assert_any_call(text)
             self.assertEqual("".join(c.args[0] for c in preview.answer_delta.call_args_list), text)
+
+    def test_markdown_credentials_stay_out_even_at_an_escape_boundary(self):
+        for text in MARKDOWN_SECRETS:
+            with self.subTest(text=text):
+                preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
+                preview.progress.assert_called_once_with("Visible note.")
+                shown = "".join(c.args[0] for c in preview.answer_delta.call_args_list)
+                if text.startswith(("xapp", "ghp")):
+                    self.assertEqual(shown, "")
+                else:
+                    self.assertTrue(text.partition("hidden")[0].startswith(shown))
 
     def stats(self):
         return [e["meta"] for e in self.events if e.get("action") == "bridge.preview"]
@@ -783,6 +801,98 @@ class LiveTest(unittest.TestCase):
         self.stop(-100, old)
         self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
 
+    def test_stop_on_old_group_button_while_cleanup_is_rate_limited(self):
+        self.enable_fallback()
+        _, gate = self.begin(-100)
+        old = self.progress()
+        turn = self.bridge.running["-100"]
+        self.note = "Second attempt."
+        with patch.object(self.client, "preview_call", return_value=FLOOD) as request, \
+                patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting, \
+                patch.object(telegram_preview.threading, "Timer") as timer:
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called and len(self.runs) == 2)
+            request.assert_called_once_with("deleteMessage", chat_id=-100, message_id=91)
+            self.assertAlmostEqual(waiting.call_args.args[0], 90, delta=2)
+            proc, second = self.runs[-1]
+            os.write(second, b"x")
+            self.wait(lambda: proc.poll() is not None)
+            self.assertFalse(turn.committed)
+            self.assertIn("Switched profile", self.client.delivered[-1]["text"])
+            self.stop(-100, old)
+            self.wait(lambda: not self.bridge.running)
+            self.assertEqual(turn.abort_reason, "owner_stop")
+            self.assertEqual(self.record.call_args.kwargs["outcome"], "aborted")
+            self.assertEqual(len(self.client.calls), 2)
+            self.assertEqual(request.call_count, 1)
+            self.assertIs(timer.call_args.args[1], telegram_preview.delayed_cleanup)
+        self.stop(-100, old)
+        self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
+
+    def test_cleanup_retry_precedes_replacement_preview_and_answer(self):
+        self.enable_fallback()
+        _, gate = self.begin(-100)
+        old = self.progress()
+        self.note = "Next attempt."
+        attempts = []
+        original = self.client._request
+
+        def request(method, params, preview=False):
+            attempts.append((method, time.monotonic()))
+            if method == "deleteMessage" and len(attempts) == 2:
+                return dict(FLOOD, parameters={"retry_after": 1})
+            return original(method, params, preview)
+
+        with patch.object(self.client, "_request", request):
+            os.write(gate, b"q")
+            self.wait(lambda: any(p.get("text") == self.note for p in self.client.delivered))
+            self.assertEqual([method for method, _ in attempts],
+                             ["sendMessage", "deleteMessage", "deleteMessage", "sendMessage"])
+            self.assertGreaterEqual(attempts[2][1] - attempts[1][1], 1)
+            self.stop(-100, old)
+            self.assertTrue(any(e.get("reason") == "stale_reply" for e in self.events))
+            self.assertEqual(self.complete()["message_id"], 94)
+        self.assertEqual(len(self.runs), 2)
+        self.assertEqual(attempts[-1][0], "editMessageText")
+
+    def check_quiet_preflight(self, chat, explicit):
+        self.enable_fallback()
+        paused, release = threading.Event(), threading.Event()
+
+        def login(selected, *args, **kwargs):
+            if selected.agent == "claude":
+                return "Login unavailable"
+            paused.set()
+            release.wait(8)
+
+        route = {"chain": ["claude-main", "codex-main"]} if explicit else {}
+        with patch.object(tb, "load_route_state", return_value=route), \
+                patch.object(telegram_preview.Private, "refresh", 0.05), \
+                patch.object(tb.job_routes, "problem", side_effect=login):
+            try:
+                self.queue.send("Check.", chat_id=chat)
+                self.bridge.poll(wait=0)
+                self.wait(lambda: paused.is_set() and self.client.delivered)
+                turn = self.bridge.running[str(chat)]
+                first = self.client.delivered[0]
+                self.assertIn("Working", first["text"])
+                if chat > 0:
+                    self.wait(lambda: len(self.client.delivered) >= 2)
+                    self.assertEqual(first["draft_id"], self.client.delivered[1]["draft_id"])
+                self.stop(chat, first)
+                self.wait(lambda: not self.bridge.running)
+                self.assertEqual(turn.abort_reason, "owner_stop")
+                self.assertFalse(self.launches)
+                self.assertNotIn("Switched profile", str(self.client.delivered))
+            finally:
+                release.set()
+
+    def test_private_stop_after_immediate_login_refusal(self):
+        self.check_quiet_preflight(42, True)
+
+    def test_group_stop_after_preflight_skip_without_explicit_chain(self):
+        self.check_quiet_preflight(-100, False)
+
     def test_stop_during_fallback_login_keeps_stalled_session(self):
         self.enable_fallback()
         _, gate = self.begin(42)
@@ -1094,6 +1204,45 @@ class LiveTest(unittest.TestCase):
             self.wait(lambda: not self.bridge.running)
         self.assertEqual(len(self.runs), 1)
 
+    def check_terminal_notice(self, fallback):
+        self.enable_fallback()
+        tool = {"type": "item.completed", "item": {"id": "item_1", "type": "command_execution"}}
+        failure = {"type": "turn.failed", "error": {"message": "You’ve hit your usage limit. Try again at 9:05 PM."}}
+        parsed = provider_call("codex", "codex_parse '' 1 ''", json.dumps(tool) + "\n" + json.dumps(failure) + "\n",
+                               {"RA_ORDERED_ROUTE": "1", "RA_REPLY_TEXTS": "1"})
+        self.assertNotIn("safe_retry", parsed)
+        if fallback:
+            _, first = self.begin(42, sent=1000)
+            self.progress()
+            self.note = "Next attempt."
+        fake = FAKE.partition("print(json.dumps(")[0] + f"print({json.dumps(parsed)!r})"
+        with patch(__name__ + ".FAKE", fake):
+            if fallback:
+                os.write(first, b"q")
+                self.wait(lambda: any(p.get("text") == self.note for p in self.client.delivered))
+                _, gate = self.runs[-1]
+            else:
+                _, gate = self.begin(42, sent=1000)
+                self.progress()
+            turn = self.bridge.running["42"]
+            with patch.object(self.client, "call", side_effect=[FLOOD, {"ok": True, "result": {"message_id": 92}}]), \
+                    patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+                os.write(gate, b"x")
+                self.wait(lambda: waiting.called)
+                self.assertIn("stalled", self.bridge.state["42"])
+                self.queue.send("/new", chat_id=42, sent=900)
+                self.bridge.poll(wait=0)
+                self.wait(lambda: self.bridge.state["42"].get("new_at") == 900)
+                self.wait(lambda: not self.bridge.running)
+                self.assertFalse(self.bridge.pending)
+                self.assertEqual(len(self.runs), 2 if fallback else 1)
+
+    def test_delayed_new_during_terminal_notice_cannot_repeat_tools(self):
+        self.check_terminal_notice(False)
+
+    def test_delayed_new_during_fallback_limit_notice_cannot_repeat_tools(self):
+        self.check_terminal_notice(True)
+
     def test_new_stops_and_drops_pending_updates(self):
         proc, _ = self.begin(-100)
         self.progress()
@@ -1291,6 +1440,9 @@ class WrapperTest(GatewayChatHarness):
                       note(None, key="malformed"), note("hidden-value", key="malformed"),
                       note("hidden", key="excluded", is_api_error_message=True), note("hidden", key="excluded"),
                       note('```json\n{"input":{"command":"hidden"}')]
+            events.extend(note(secret) for secret in MARKDOWN_SECRETS)
+            events.extend([note("xapp\\", key="escaped"), note("-1-TEST-hidden", key="escaped"),
+                           note("_Password_:", key="italic"), note(" hidden", key="italic")])
             for i, text in enumerate(private_messages()):
                 split = (text.index("@") if "@" in text else text.index(',"type"') if "type" in text
                          else text.index("]"))
@@ -1306,6 +1458,7 @@ class WrapperTest(GatewayChatHarness):
                       item("reasoning", "hidden"), item("command_execution", "hidden"),
                       dict(item("agent_message", "hidden"), agent_id="child"),
                       *(item("agent_message", private) for private in private_messages()),
+                      *(item("agent_message", secret) for secret in MARKDOWN_SECRETS),
                       item("agent_message", "https://reader:hidden@example.invalid/"),
                       item("agent_message", "xapp-1-TEST-hidden"), item("agent_message", "[Feed since 9: hidden]"),
                       item("agent_message", "Checking the docs."), item("agent_message", "Visible note.")]
@@ -1400,17 +1553,27 @@ class WrapperTest(GatewayChatHarness):
         self.fake("claude", 'cat >/dev/null\ncat "$HOME/events"\n')
         script = (f". '{support.ROOT}/host/lib/common.sh'; . '{support.ROOT}/host/providers/claude/provider.sh'; "
                   "provider_chat")
-        for overflow in ("length", "count"):
-            notes = [note(str(i), "Checking.") for i in range(256 if overflow == "count" else 1)]
-            final = "Result " + ("example " * 2100 if overflow == "length" else "") + "界."
-            for result in ("", final.replace("界", "�")):
+        for events in ([note("last", '{"input":{"command":"hidden"}')],
+                       [note("last", "_Password_:"), note("other", "Checking."), note("last", "hidden [")],
+                       [note("last", "hidden [", is_api_error_message=True)]):
+            stream = [*events, dict(type="result", subtype="success", is_error=False, result="", session_id="s")]
+            parsed = provider_call("claude", "claude_chat_json", "".join(json.dumps(e) + "\n" for e in stream),
+                                   {"RA_ORDERED_ROUTE": "1", "RA_UNATTENDED_ROUTE": "", "RA_REPLY_TEXTS": "1",
+                                    "RA_TRACES": str(self.tmp / "traces")})
+            self.assertNotIn("recovery", parsed)
+            self.assertNotIn("hidden", json.dumps(parsed))
+        for count, final in ((256, "Result 界."), (1, "Result " + "example " * 2100 + "界."),
+                             (1, "The valid range is [0, 10)."), (1, "Use `[` to open a list."),
+                             (1, 'Type "[" before the object {"a": 1}.')):
+            notes = [note(str(i), "Checking.") for i in range(count)]
+            for result in ("", final[:-2] + "�" + final[-1]):
                 self.events([*notes, note("last", final[:-2]), note("last", final[-2:]),
                              note("child", "hidden", parent_tool_use_id="tool"),
                              note("error", "hidden", is_api_error_message=True),
                              dict(type="result", subtype="success", is_error=False, result=result, session_id="s")])
                 for live in (False, True):
                     rx, tx = socket.socketpair(type=socket.SOCK_DGRAM)
-                    with self.subTest(live=live, overflow=overflow, damaged=bool(result)), rx, tx:
+                    with self.subTest(live=live, count=count, prefix=final[:12], damaged=bool(result)), rx, tx:
                         env = dict(HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ['PATH']}", RA_WORKDIR=str(self.work),
                                    RA_LAUNCH_SETTINGS='{"tool_trace":"off"}', RA_ACCOUNT_DIR=str(self.tmp / self.ACCOUNT_DIR),
                                    RA_REPLY_TEXTS="1", RA_ORDERED_ROUTE="1", RA_MODEL="model")

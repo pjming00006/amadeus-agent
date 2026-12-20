@@ -506,6 +506,7 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
     if turn.aborted:
         record("aborted")
         return "refused", "superseded"
+    live_reply.open_preview(turn, trace_id)
     unavailable, catalog_failed = None, False
     try:
         profiles, registry = chat_selection.catalog()
@@ -533,16 +534,14 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
                 unavailable = str(e)
         else:
             explicit_chain = route_state is not None and route_state.get("chain") is not None
-            if explicit_chain:
-                live_reply.open_preview(turn, trace_id)
             unavailable = turn_channel_api.wait_for_readiness(
                 lambda: job_routes.problem(selected, agents, check_login=explicit_chain, root=RA_ROOT),
                 turn.interrupted if explicit_chain else None)
             if turn.aborted:
                 record("aborted")
                 return "refused", "superseded"
-            if unavailable and turn.preview:
-                live_reply.discard(turn, continuing=True)
+    if unavailable and turn.preview:
+        live_reply.discard(turn, continuing=True)
 
     needs = {need} if need else set()
     if saved_files or (not unavailable and need and saved_paths):

@@ -65,7 +65,9 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
+        self.replay_allowed = True  # a delayed /new can move a prompt before dispatch
         self.preview_channel = self.preview = self.stop_control = None
+        self.handover = None
         self.interrupted = threading.Event()
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
@@ -94,6 +96,8 @@ class Turn:
         with self._plock:
             self.proc = proc
             aborted = self.aborted
+            if not aborted:  # cancellation before start prevents writing the prompt
+                self.replay_allowed = False  # the process may run tools before returning
         if aborted:
             kill_group(proc)
 
@@ -106,7 +110,7 @@ class Turn:
             proc = self.proc
         if proc is not None and proc.poll() is None:
             kill_group(proc)
-        if preview := self.preview:
+        if preview := self.preview or self.stop_control:
             preview.cancel()
 
 
@@ -295,6 +299,8 @@ def attempt_of(turn, reply, trace):
     meanwhile; either way it is recorded as a retry."""
     limit = reply[2]
     retry = (limit or {}).get("safe_retry")
+    if not turn.aborted:
+        turn.replay_allowed = retry in route_dispatch.SAFE_RETRY_REASONS
     if retry and (turn.aborted or retry not in route_dispatch.SAFE_RETRY_REASONS):
         return route_dispatch.Attempt(reply, "retry", retry, stop=True)
     if retry:

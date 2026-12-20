@@ -3,7 +3,7 @@
 import html
 import re
 
-from chat import chat_reply
+from chat import chat_reply, markdown_inline
 from ra_common import transcript_scrub
 
 # Reject control messages even inside public text. Only the provider adapter may select public fields.
@@ -36,13 +36,21 @@ PARTIAL_STARTS = sorted({re.escape(token[:i]) for token in TOKEN_STARTS for i in
 PENDING = re.compile(
     rf"(?:<[^>]*|(?<![a-z0-9])(?:{'|'.join(PARTIAL_STARTS)})"
     rf"|(?:{'|'.join(map(re.escape, TOKEN_STARTS))})[\w-]*"
-    r"|//[^/\s?#]*|&(?:#?\w*)"
+    r"|//[^/\s?#]*|&(?:#?\w*)|\\"
     r"|\d[ -]?|\d{6,16}:[\w-]*|-----BEGIN [A-Z0-9 ]*|\bNO_\w*)\Z", re.I)
 
 
 def candidates(text):
-    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(text), flags=re.I)
-    return (text, plain) if plain != text else (text,)
+    # Screen both literal and rendered spellings, including prefixes split at
+    # a Markdown escape. Keep the original for code spans and plain retries.
+    source = text.replace("\x00", "")
+    plain = re.sub(transcript_scrub.MARKUP, "", html.unescape(source), flags=re.I)
+    values = {text, plain}
+    for value in {source, plain}:
+        values.add(markdown_inline.unmarked(value))
+        if "](" in value:  # Keep both the link destination and what the label joins on screen.
+            values.add(markdown_inline.unmarked(re.sub(markdown_inline.LINK, r"\g<label>", value)))
+    return values
 
 
 def unsafe(text):
@@ -50,11 +58,14 @@ def unsafe(text):
             or transcript_scrub.scrub_counted(text)[1])
 
 
-def open_structure(text):
+QUOTED_PAYLOAD = re.compile(r"""[\[{]\s*["']""")
+
+
+def open_structure(text, *, payload_only=False):
     """Hold an entire object or array until its last field can identify tool output."""
     stack = []
     quoted = escaped = False
-    for char in text:
+    for index, char in enumerate(text):
         if quoted:
             if escaped:
                 escaped = False
@@ -63,6 +74,13 @@ def open_structure(text):
             elif char == '"':
                 quoted = False
         elif char in "{[":
+            if payload_only and not stack:
+                # A final answer may contain unmatched notation alongside valid JSON.
+                # Only track actual payload candidates, excluding literals like "[".
+                if not QUOTED_PAYLOAD.match(text, index):
+                    continue
+                if index and text[index - 1] in "\"'" and text[index - 1] == text[index + 1]:
+                    continue
             stack.append("}" if char == "{" else "]")
         elif stack and char == '"':
             quoted = True
@@ -84,3 +102,10 @@ def ready(text, *, partial=False):
 
 def allowed(text, *, partial=False):
     return not blocked(text) and ready(text, partial=partial)
+
+
+def recoverable(text):
+    """An authoritative answer can explain a literal bracket or a half-open interval.
+    Still exclude identifiable private content and unfinished quoted payloads.
+    """
+    return not blocked(text) and not any(open_structure(value, payload_only=True) for value in candidates(text))

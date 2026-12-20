@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 import socket
 import threading
-import time
 
 import host_config
 from chat import owner_notice, public_text, turn_channel
@@ -13,9 +12,7 @@ from tracing import tracing
 def retire(turn, preview):
     if preview:
         try:
-            delivery = turn_channel.delivery.get()
-            preview.abort(turn.abort_reason if turn.aborted else "superseded",
-                          not_before=delivery.not_before if delivery else 0)
+            preview.abort(turn.abort_reason if turn.aborted else "superseded")
         except Exception:  # noqa: BLE001
             tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", preview.trace_id)
 
@@ -31,9 +28,7 @@ def discard(turn, *, continuing=False):
         # Only freeze updates. Keep the visible control until another attempt
         # takes over, including during preflight and the switch notice.
         try:
-            deadline = preview.pause()
-            if deadline:
-                turn.interrupted.wait(max(0, deadline - time.monotonic()))
+            preview.pause()
         except Exception:  # noqa: BLE001
             tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", preview.trace_id)
 
@@ -109,13 +104,32 @@ def open_preview(turn, trace_id):
         preview = turn.preview_channel.preview(owner_notice.Origin(body.get("chat_id", turn.key)),
                                                reply_to=body.get("message_id"), trace_id=trace_id,
                                                started=turn.started_at)
-        if preview is not None:
+        if preview is None:
+            return None
+
+        def activate():
+            # Keep the old token valid during cleanup, including flood waits.
+            # The new writer can already collect the latest provider update.
+            if old:
+                try:
+                    old.supersede()
+                except Exception:  # noqa: BLE001
+                    tracing.write_action("bridge", "bridge.preview", "error", "cleanup_failed", old.trace_id)
             with turn.lock:
-                turn.preview = preview
-                old, turn.stop_control = turn.stop_control, preview
+                turn.stop_control = preview
                 if turn.aborted:
                     preview.cancel()
-            retire(turn, old)
+                else:
+                    preview.start()
+
+        with turn.lock:
+            old, turn.preview = turn.stop_control, preview
+        if old:
+            handover = threading.Thread(target=activate, daemon=True)
+            handover.start()
+            turn.handover = handover
+        else:
+            activate()
         return preview
     except Exception:  # noqa: BLE001
         tracing.write_action("bridge", "bridge.preview", "error", "start_failed", trace_id)
@@ -152,3 +166,8 @@ def launch(turn, extra, trace_id):
             writer.close()
         if reader:
             reader.close()
+        # Only delivery waits for cleanup. Let the provider work throughout,
+        # and keep Stop effective even if the new answer is already available.
+        if turn.handover:
+            turn.handover.join()
+            turn.handover = None

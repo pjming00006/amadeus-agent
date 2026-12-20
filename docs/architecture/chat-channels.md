@@ -356,10 +356,12 @@ resumes with a fresh ID after a top-level tool result. Codex supplies completed 
 Each attempt tracks up to 256 progress messages of 16,384 characters each. Live snapshots are
 limited to 4,096 characters. The ordered Claude parser also keeps one candidate answer outside
 those limits. For an empty or damaged result it checks the message ID and event count against the
-original stream before offering that answer to the usual repair step.
+original stream before offering that answer to the usual repair step. An unmatched bracket in
+prose or code can hold back a preview while still allowing the final answer to be recovered.
 
 Both views exclude bridge context, control blocks, provider diagnostics and known credential
-shapes. The reader waits for nested objects and arrays to close before showing their contents.
+shapes. Both check Markdown source and plain text using the renderer's punctuation escapes and
+emphasis rules. The reader waits for nested objects and arrays to close before showing their contents.
 It holds a URL authority until it can rule out credentials. These checks cannot recognize
 arbitrary secrets in prose.
 
@@ -416,10 +418,14 @@ to this interface.
 - On a [flood limit](https://core.telegram.org/bots/api#responseparameters), the adapter respects
   `retry_after` and retries just the refused part once. Two refused edits allow a normal send after
   cleanup and cooldown. A second refused send ends delivery.
-- Saving a stalled attempt leaves the turn open. The old writer stops before fallback. Its visible
-  Stop control stays valid through login checks and waits for a switch or limit notice.
+- Saving a stalled attempt leaves the turn open. The bridge drops queued progress before fallback.
+  It still shows **Working** for a quiet attempt and refreshes private drafts during login checks.
+  Stop stays valid through waits for a switch or limit notice. A delayed `/new` can interrupt the
+  notice, but only a confirmed safe refusal permits replay after dispatch.
   Telegram can expire a private draft during a long cooldown. A group keeps its button until the
-  next attempt takes over or the turn ends. Stop and `/new` interrupt these waits. With streaming
+  next attempt takes over or the turn ends. Cleanup shares the turn's flood deadline. A new
+  provider can work during cleanup. Its preview and final answer wait for cleanup to finish.
+  Stop and `/new` interrupt these waits. With streaming
   off, `/new` still interrupts notice retries. A timer can clean up the retired group message after cooldown.
   `bridge.preview_cleanup` records the result. A bridge restart drops pending timers.
 
