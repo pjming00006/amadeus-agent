@@ -69,8 +69,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(prompt_profile.profile("nope", {}), "full")
 
     def test_lean_instructions_point_at_the_full_rules(self):
-        lean = prompt_profile.instructions("local", "America/Los_Angeles", "Sat 12:00", "/f", {})
-        full = prompt_profile.instructions("claude", "America/Los_Angeles", "Sat 12:00", "/f", {})
+        # Compare the base prompts on an install without optional modules.
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(prompt_profile, "RA_ROOT", pathlib.Path(d)):
+            lean = prompt_profile.instructions("local", "America/Los_Angeles", "Sat 12:00", "/f", {})
+            full = prompt_profile.instructions("claude", "America/Los_Angeles", "Sat 12:00", "/f", {})
         self.assertIn(str(prompt_profile.TASKS["full"]), lean)
         self.assertNotRegex(lean, r"\{[A-Z_]+\}")
         self.assertIn("America/Los_Angeles", lean)

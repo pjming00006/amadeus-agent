@@ -1,6 +1,6 @@
 # Apps with secrets (ra-app)
 
-Some of the owner's own repos need real secrets (bank, Google). They never run from `~/workspace` and their
+Some of the owner's own repos need real secrets. They never run from `~/workspace` and their
 secrets are never in your reach: `sudo ra-app` runs them as their own user from a commit the owner approved.
 - `sudo ra-app --list`, `sudo ra-app APP status` (pinned commit, which secrets exist, last runs)
 - `sudo ra-app APP VERB [OPTIONS]`: only the verbs and options the app's manifest lists (status shows them).
@@ -23,4 +23,4 @@ secrets are never in your reach: `sudo ra-app` runs them as their own user from 
   manifests. They ship with a deploy.
 - Never copy, print or ask for an app's secrets, and never put them in `~` (no `.env`, no key files in a
   workspace). If an app needs a new secret, tell the owner the name and that they run
-  `make app-secret APP=... NAME=... FILE=...` on the laptop. Bank linking (Plaid Link) stays on the laptop.
+  `make app-secret APP=... NAME=... FILE=...` on the laptop.

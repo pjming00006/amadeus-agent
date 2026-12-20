@@ -469,6 +469,7 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             ARCHITECTURE "Root tools' shared code"
 host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app)
 host/modules/<module>/      optional ra-app manifests, agent guidance, setup, settings examples and tests
+host/modules/accounting/    optional bookkeeping app with a fixed repository
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)

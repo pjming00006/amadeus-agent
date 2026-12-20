@@ -17,7 +17,7 @@ from unittest import mock
 
 import prompt_profile
 from test_host_tools import flat
-from test_ra_app import HAVE_GIT, ROOT, Base, ra
+from test_ra_app import HAVE_GIT, ROOT, ModuleTest, ra
 
 HERE = pathlib.Path(__file__).parent
 SETTINGS = {"site_stats_repo": "example-owner/example-site", "site_control_repo": "example-owner/example-site",
@@ -47,19 +47,11 @@ class GuidanceTest(unittest.TestCase):
             self.assertIn(text, guide)
 
 
-class SiteAppTest(Base):
+class SiteAppTest(ModuleTest):
     def setUp(self):
         super().setUp()
         self.module = self.tmp / "modules/site"
         shutil.copytree(HERE / "apps", self.module / "apps")
-        self.config = self.tmp / "config.json"
-        patch = mock.patch.object(ra, "HOST_CONFIG", str(self.config))
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def install(self):
-        with mock.patch.dict(os.environ, {"SUDO_USER": ""}), mock.patch.object(ra, "ensure_user", return_value=False):
-            return self.ok("--install")
 
     def upload(self, name, value, *, refused=False):
         # Run the Mac helper from a checkout, then replay its sealed commands on the test host.
@@ -92,13 +84,6 @@ class SiteAppTest(Base):
 
 
 class AttachmentTest(SiteAppTest):
-    def prompts(self):
-        # Chat and scheduled turns rely on instructions() reading the host configuration.
-        with mock.patch.object(prompt_profile, "RA_ROOT", self.tmp), \
-                mock.patch.object(prompt_profile.host_config, "HOST_CONFIG", self.config):
-            return [prompt_profile.instructions(agent, "Asia/Tokyo", "Sat 12:00", "/f")
-                    for agent in ("claude", "local")]
-
     def test_detach_preserves_existing_pins_history_and_secrets(self):
         for path in (ROOT / "host/apps").glob("*.json"):
             shutil.copyfile(path, pathlib.Path(ra.MANIFEST_DIR, path.name))

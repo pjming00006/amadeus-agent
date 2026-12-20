@@ -30,7 +30,8 @@ class OwnerAgnosticTest(unittest.TestCase):
         return result.stdout.splitlines()
 
     def test_no_owner_identity(self):
-        matches = self.grep_literals(OWNER_TOKENS, "docs", "host", ":!host/apps")
+        # The private module, like the old manifest, is removed from every public commit.
+        matches = self.grep_literals(OWNER_TOKENS, "docs", "host", ":!host/apps", ":!host/modules/accounting")
         # The pre-existing local checkout and unit names are distinct from a GitHub repo name.
         exceptions = r"workspace/remote-agent-memory\b|\bremote-agent-memory-backup\b"
         forbidden = []

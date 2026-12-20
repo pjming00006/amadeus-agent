@@ -66,10 +66,12 @@ def app_guidance(settings):
     for path in sorted((RA_ROOT / "modules").glob("*/apps/*.json")):
         try:
             manifest = json.loads(path.read_text())
-            required = manifest["requires"].values()
             hint = manifest["guidance"]
-            if not required or not all(settings.get(key) for key in required):
-                continue
+            # As in ra-app, a manifest without "requires" is enabled by its presence.
+            if "requires" in manifest:
+                required = manifest["requires"].values()
+                if not required or not all(settings.get(key) for key in required):
+                    continue
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             continue  # A broken app is diagnosed by ra-app, never a reason to lose chat.
         guide = path.with_suffix(".md")
