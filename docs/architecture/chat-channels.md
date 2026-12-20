@@ -356,8 +356,9 @@ resumes with a fresh ID after a top-level tool result. Codex supplies completed 
 Each attempt tracks up to 256 progress messages of 16,384 characters each. Live snapshots are
 limited to 4,096 characters. The ordered Claude parser also keeps one candidate answer outside
 those limits. For an empty or damaged result it checks the message ID and event count against the
-original stream before offering that answer to the usual repair step. A schema or a half-open
-interval in prose is a valid answer. Only incremental previews wait for uncertain prefixes.
+original stream before offering that answer to the usual repair step. A preview can skip a possible
+credential assignment or debug line. Recovery checks the complete answer so a schema declaration
+or ordinary prose can still reach the owner. Private events and recognized secrets stay excluded.
 
 Provider selectors admit public assistant text only. The same checks apply to previews and
 Earlier messages. They exclude recognized tool envelopes, bridge context and diagnostics.
@@ -398,8 +399,9 @@ starting the provider. Each attempt keeps only the latest preview. A quiet model
 The local model warming notice appears in the same preview so Stop stays visible.
 [Private drafts](https://core.telegram.org/bots/api#sendmessagedraft) use one nonzero ID and
 `can_stop`. The bridge refreshes them within their 30-second lifetime. The normal send persists the answer.
-A group gets a silent message with **Stop**. The adapter edits that message into the first formatted part,
-then sends any other parts as usual. Only the final parts enter the reply index and transcript.
+A group gets a silent **Working** message with **Stop**. Once Telegram confirms its ID, the adapter
+edits in progress and then the first formatted answer part. It sends any other parts as usual.
+Only the final parts enter the reply index and transcript.
 Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
 ([Telegram limits](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)).
 

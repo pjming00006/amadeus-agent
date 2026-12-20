@@ -166,8 +166,8 @@ def launch(turn, extra, trace_id):
             writer.close()
         if reader:
             reader.close()
-        # Only delivery waits for cleanup. Let the provider work throughout,
-        # and keep Stop effective even if the new answer is already available.
+        # The caller parses and publishes retry eligibility inside this scope.
+        # Only delivery waits for cleanup. Stop still interrupts the old control.
         if turn.handover:
             turn.handover.join()
             turn.handover = None

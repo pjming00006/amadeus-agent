@@ -93,13 +93,20 @@ class Turn:
         return out
 
     def started(self, proc):
+        """Register the wrapper for cancellation while it still waits for stdin."""
         with self._plock:
             self.proc = proc
             aborted = self.aborted
-            if not aborted:  # cancellation before start prevents writing the prompt
-                self.replay_allowed = False  # the process may run tools before returning
         if aborted:
             kill_group(proc)
+
+    def dispatch_prompt(self, text):
+        """Race cancellation only at the first write. Never hold a lock across communicate()."""
+        with self.lock, self._plock:
+            if self.aborted:
+                return ""
+            self.replay_allowed = False
+            return text
 
     def abort(self, reason="new"):
         with self._plock:
@@ -123,7 +130,8 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
     descendant that left the process group (setsid) could otherwise hold them open and stall
     its worker. -> (stdout, stderr, timed_out)."""
     deadline = time.monotonic() + timeout
-    killed_at, timed_out, data = None, False, text
+    killed_at, timed_out = None, False
+    data = turn.dispatch_prompt(text) if turn and text else text
     while True:
         try:
             out, err = p.communicate(data, timeout=0.5)

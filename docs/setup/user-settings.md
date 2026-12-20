@@ -16,7 +16,8 @@ asks for your approval. Proposals use the shared approval key. If the install ha
 ## Live chat replies
 
 Telegram streaming defaults to `on` for all profiles in private chats and groups. Send
-`/settings set telegram_streaming off` for final answers only. Use `on` to restore previews and Stop.
+`/settings set telegram_streaming off` to hide live previews and **Stop**. A completed reply can
+still include collapsed **Earlier messages**. Use `on` to restore previews and **Stop**.
 The next reply uses the new setting. On the host, `sudo ra-settings propose telegram_streaming off`
 asks for approval.
 

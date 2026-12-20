@@ -24,14 +24,17 @@ def progress(event):
             or event.get("is_error") or event.get("isMeta") or event.get("isApiErrorMessage")
             or event.get("is_api_error_message") or event.get("api_error")
             or message.get("role") != "assistant" or message.get("model") == "<synthetic>"):
-        return key, None, False
+        return key, None, None
     blocks = message.get("content")
     if not isinstance(blocks, list) or not all(isinstance(b, dict) and isinstance(b.get("type"), str) for b in blocks):
-        return key, None, False
+        return key, None, None
     texts = [block.get("text") for block in blocks if block["type"] == "text"]
     if not all(isinstance(text, str) for text in texts):
-        return key, None, False
+        return key, None, None
+    text = "".join(texts)
     # Joining neighboring words can erase a boundary recognized by the shared check.
-    if len(texts) > 1 and any(public_text.blocked(text) for text in texts):
-        return key, None, False
-    return key, "".join(texts), True
+    if len(texts) > 1 and any(public_text.blocked(block) for block in texts):
+        if any(public_text.private_block(block) for block in texts):
+            return key, None, None
+        return key, None, text
+    return key, text, text

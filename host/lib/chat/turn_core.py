@@ -264,12 +264,6 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
-    # A delayed /new can move a refused prompt even while preview cleanup waits.
-    # Publish the provider decision under the reset lock before any delivery work.
-    if reply_texts and turn is not None:
-        with turn.lock:
-            if not turn.aborted:
-                turn.replay_allowed = (result[2] or {}).get("safe_retry") in route_dispatch.SAFE_RETRY_REASONS
     if (preview := getattr(turn, "preview", None)) and outcome == "ok" and not turn.aborted:
         try:
             preview.resolved(getattr(result[1], "final", result[1]))
@@ -335,9 +329,18 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
             return blocked
         out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
+        if turn and turn.aborted:
+            return (None, "", None), "aborted", turn.abort_reason, out
+        completed = provider_result(agent, p, out, err, timed_out, timeout)
+        if reply_texts and turn is not None:
+            # Publish a confirmed refusal before leaving launch, including on fallback.
+            limit = completed[0][2]
+            with turn.lock:
+                if not turn.aborted:
+                    turn.replay_allowed = (limit or {}).get("safe_retry") in route_dispatch.SAFE_RETRY_REASONS
     if turn and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, out
-    return provider_result(agent, p, out, err, timed_out, timeout)
+    return completed
 
 
 def labeled(profile, reply):

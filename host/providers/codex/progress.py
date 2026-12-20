@@ -10,5 +10,5 @@ def progress(event):
     if (item.get("type") == "agent_message" and phase in (None, "commentary", "final_answer")
             and not item.get("agent_id") and not item.get("parent_tool_use_id") and not item.get("error")
             and isinstance(item.get("text"), str)):
-        return None, item["text"], phase != "commentary"
+        return None, item["text"], item["text"] if phase != "commentary" else None
     return None

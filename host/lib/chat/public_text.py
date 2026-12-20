@@ -1,4 +1,4 @@
-"""Screen optional assistant messages before display or inclusion in a reply."""
+"""Screen optional assistant messages and verified final-answer candidates."""
 
 import html
 import json
@@ -16,9 +16,12 @@ CONTROL = re.compile(
 CONTEXT = re.compile(
     r"\[\s*(?:(?:Now|Chat|Context):|Feed since\b|Open loops,|Record of this conversation before the switch\b"
     r"|Replying to\b|owner\b|(?:\d\d/\d\d )?\d\d:\d\d\s|The file(?:'s|s') contents\b|no caption:)", re.I)
+LINE_START = r"(?:^|\n)\s*(?:>\s*|#{1,6}\s+)?"
+DEBUG_PREFIX = re.compile(LINE_START + r"debug\b", re.I)
 PRIVATE = re.compile(
     r"NO_UPDATE"
-    r"|(?:^|\n)\s*(?:>\s*|#{1,6}\s+)?(?:\[?debug\b|traceback|API Error|system prompt|developer message|tool (?:input|output))"
+    rf"|{LINE_START}(?:\[debug\b|(?-i:DEBUG)\b|debug\b\s*[:=]|traceback|API Error"
+    r"|system prompt|developer message|tool (?:input|output))"
     r"|[\[{,]\s*[\x22'](?:tool_result|tool_use|tool_calls?|function_call)[\x22']\s*:"
     r"|[{,]\s*[\x22']role[\x22']\s*:\s*[\x22'](?:system|developer|assistant|user|tool|function)[\x22']"
     r"|[{,]\s*[\x22']type[\x22']\s*:\s*[\x22'](?:tool_result|tool_use|tool_calls?|function_call|thinking|reasoning|debug)[\x22']"
@@ -56,12 +59,15 @@ def candidates(text):
     return values
 
 
-def unsafe(text):
-    return (CONTEXT.search(text) or ASSIGNMENT.search(text) or PRIVATE.search(text) or chat_reply.usage_limit(text)
+def private(text):
+    return (CONTROL.search(text) or CONTEXT.search(text) or PRIVATE.search(text) or chat_reply.usage_limit(text)
             or transcript_scrub.scrub_counted(text)[1])
 
 
 OBJECT = re.compile(r'\{\s*"')
+PROPERTIES = re.compile(r'"properties"\s*:\s*\{\s*')
+FIELD = re.compile(r'\s*(:)\s*')
+NEXT_FIELD = re.compile(r'\s*,\s*')
 DECODER = json.JSONDecoder()
 
 
@@ -77,8 +83,47 @@ def incomplete_object(text):
 
 
 def blocked(text):
-    """A definite exclusion retires the logical message, even if a suffix changes word boundaries."""
-    return any(CONTROL.search(value) or unsafe(value) for value in candidates(text))
+    """Optional progress also excludes uncertain assignment and diagnostic prefixes."""
+    return any(DEBUG_PREFIX.search(v) or ASSIGNMENT.search(v) or private(v) for v in candidates(text))
+
+
+def private_block(text):
+    """Keep definite exclusions even if joining blocks erases a word boundary."""
+    return any(private(v) for v in candidates(text))
+
+
+def schema_declarations(text):
+    """Offsets after the colons of object-valued JSON Schema properties.
+    Only the property name is a declaration. Keep checking its contents for credentials.
+    """
+    for properties in PROPERTIES.finditer(text):
+        pos = properties.end()
+        try:
+            while text.startswith('"', pos):
+                _, end = DECODER.raw_decode(text, pos)
+                if not (field := FIELD.match(text, end)):
+                    break
+                definition, end = DECODER.raw_decode(text, field.end())
+                if isinstance(definition, dict):
+                    yield field.end(1)
+                if not (comma := NEXT_FIELD.match(text, end)):
+                    break
+                pos = comma.end()
+        except (ValueError, RecursionError):
+            continue
+
+
+def recoverable(text):
+    """Check assignments only after assembling the entire answer. A schema can span events."""
+    if incomplete_object(text):
+        return False
+    for value in candidates(text):
+        if private(value):
+            return False
+        assignments = {match.end() for match in ASSIGNMENT.finditer(value)}
+        if assignments and assignments.difference(schema_declarations(value)):
+            return False
+    return True
 
 
 def ready(text, *, partial=False):

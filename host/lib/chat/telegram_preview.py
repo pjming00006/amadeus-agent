@@ -9,6 +9,8 @@ from chat.notice_format import BUTTON
 from ra_common.text import clip_units
 from tracing import tracing
 
+WORKING = "⏳ Working…"
+
 
 class Target:
     """A preview refusal must not trigger more requests during a flood-control interval."""
@@ -65,7 +67,7 @@ class Private(Target):
     def update(self, text):
         decision, _ = self.update_request("draft", "sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
                                           text=text, can_stop=True)
-        return decision
+        return decision, text
 
     def matches(self, message_id):
         return message_id is None
@@ -87,8 +89,8 @@ class Group(Target):
         self.lock = threading.Lock()
 
     def matches(self, message_id):
-        # Only called after owner, chat and attempt token match. A callback can
-        # arrive before the send response, or be our only proof of delivery.
+        # Either the send response or a callback verified against the owner,
+        # chat and attempt token can be our first proof of delivery.
         if type(message_id) is not int or message_id <= 0:
             return False
         with self.lock:
@@ -98,19 +100,23 @@ class Group(Target):
 
     def update(self, text):
         buttons = [(BUTTON["stop_reply"], f"chat:stop:{self.token}")]
-        params = telegram_api.Telegram._message(self.chat, text, self.reply_to if not self.message else None, buttons)
         if self.message:
+            params = telegram_api.Telegram._message(self.chat, text, None, buttons)
             decision, _ = self.update_request("edit", "editMessageText", message_id=self.message, **params)
-            return decision
+            return decision, text
+        # A lost acknowledgement can leave this message beyond our reach.
+        params = telegram_api.Telegram._message(self.chat, WORKING, self.reply_to, buttons)
         with self.lock:
             self.pending = True
         decision, result = self.update_request("create", "sendMessage", disable_notification=True, **params)
+        if decision.outcome == "ok":
+            created = result.get("result")
+            if not isinstance(created, dict) or not self.matches(created.get("message_id")):
+                decision = telegram_failures.decide("create", None)
         with self.lock:
-            if decision.outcome == "ok":
-                self.message = result["result"]["message_id"]
             if self.message or decision.outcome != "unknown":
                 self.pending = False
-            return decision
+            return decision, WORKING
 
     def clear(self):
         """None means a prior flood limit prevented even attempting cleanup."""
@@ -241,13 +247,13 @@ class Preview:
         self.retry.start()
 
     def run(self, retried=False):
-        # A quiet model still needs a Stop control. Give a fast first note a chance to replace the placeholder.
+        # A quiet model still needs a Stop control. A fast first note can start delivery early.
         due, last, sent = time.monotonic() + 0.5, None, 0
         try:
             while True:
                 with self.condition:
                     while not self.closed:
-                        text = (last if self.paused else self.text) or "⏳ Working…"
+                        text = (last if self.paused else self.text) or WORKING
                         if self.paused and self.target.message:
                             return  # the group's existing button persists without refresh
                         if last is None:
@@ -269,7 +275,7 @@ class Preview:
                     if self.closed:
                         return
                 try:
-                    decision = self.target.update(text)
+                    decision, displayed = self.target.update(text)
                 finally:
                     with self.condition:
                         self.sending = False
@@ -282,7 +288,7 @@ class Preview:
                     return
                 retried = False
                 self.stats["updates"] += 1
-                last, sent = text, time.monotonic()
+                last, sent = displayed, time.monotonic()
         except Exception:  # noqa: BLE001
             self.stats["failures"] += 1
         finally:

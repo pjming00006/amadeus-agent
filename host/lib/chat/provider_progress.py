@@ -43,24 +43,24 @@ class Messages:
             selected = self.extract(event)
             if selected is None:
                 return None
-            key, text, final = selected
+            key, text, final = selected  # identity, optional progress, final candidate
             if key is None:
-                if final and not preview:
-                    self.final = text  # provider-selected completed answer
+                if final is not None and not preview:
+                    self.final = final  # provider-selected completed answer
                 key = len(self.messages)  # completed item
             elif not isinstance(key, str) or not 0 < len(key) <= 256:
                 self.missing()
                 return None
             elif self.gap:
                 text = None
-            elif not preview and final:
+            elif not preview and final is not None:
                 # The ordered parser needs one answer independently of the optional
                 # progress budget. It verifies the block count against the raw stream
                 # before using this copy, so a disjoint suffix alone cannot qualify.
                 if key != self.last_id:
                     self.last_id = key
                     self.last_blocks.clear()
-                self.last_blocks.append(text)
+                self.last_blocks.append(final)
             if key not in self.messages and len(self.messages) >= MAX_MESSAGES:
                 return None  # never evict a blocked ID and later accept its suffix
             previous = self.messages.get(key, "")
@@ -70,10 +70,10 @@ class Messages:
             if not text:
                 return None
             value = previous + text
-            # A later suffix can remove a token boundary. Once rejected, never
-            # reclassify that message for either the live or the persistent view.
+            # Retire progress and Earlier messages together. Only a definite
+            # exclusion also disqualifies the separate final candidate.
             if public_text.blocked(value):
-                if key == self.last_id:
+                if key == self.last_id and public_text.private_block(value):
                     self.last_blocks.clear()
                 self.messages[key] = None
                 return None
@@ -90,7 +90,7 @@ class Messages:
                   "final": self.final}
         if self.last_blocks and self.messages.get(self.last_id) not in result["texts"]:
             answer = "".join(self.last_blocks)
-            if public_text.allowed(answer):
+            if public_text.recoverable(answer):
                 result.update(last_id=self.last_id, blocks=len(self.last_blocks), recovery=answer)
         return result
 
