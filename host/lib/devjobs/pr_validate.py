@@ -465,18 +465,31 @@ def show(notices, where, snap, state, running, trace_id, owner=None):
     st = rs["status"]
     fallback = where.get("fallback") if isinstance(where, dict) else None
     shown = chat_delivery.with_note(text, chat_delivery.fallback_note(("devchat", "validate"), fallback)) if fallback else text
+    if st.get("unconfirmed") == text:
+        return "unconfirmed"
     if st.get("text") == shown and str(st.get("chat_id")) == str(chat_id):
         return "kept"
     how = None
     if st.get("message_id") and str(st.get("chat_id")) == str(chat_id):
         try:
             message = notices.message_ref(owner_notice.Origin(chat_id), st["message_id"])
-            if notices.edit_notice(message, shown):
-                how = "edited"
-        except Exception as e:  # noqa: BLE001
-            log(f"pre-merge status edit: {e!r}")
+            edited = notices.edit_notice(message, shown)
+        except Exception:  # noqa: BLE001
+            edited = None
+        if edited is None:
+            tracing.write_action("pr_validate", "pr_validate.status", "error", "edit_unconfirmed", trace_id,
+                                 repo=snap["repo"])
+            return "unconfirmed"
+        if edited:
+            how = "edited"
     if how is None:
         sent = send(notices, where, text, owner, silent=True, trace_id=trace_id)
+        if sent.may_have_arrived and not sent.complete:
+            st["unconfirmed"] = text
+            save_state(state)
+            tracing.write_action("pr_validate", "pr_validate.status", "error", "send_unconfirmed", trace_id,
+                                 repo=snap["repo"])
+            return "unconfirmed"
         if sent.ids == []:
             tracing.write_action("pr_validate", "pr_validate.status", "error", "refused", trace_id,
                                  repo=snap["repo"])
@@ -487,6 +500,7 @@ def show(notices, where, snap, state, running, trace_id, owner=None):
         st["message_id"], how = message.message_id if message else None, "sent"
         fallback = where.get("fallback") if isinstance(where, dict) else None
         shown = chat_delivery.with_note(text, chat_delivery.fallback_note(("devchat", "validate"), fallback)) if fallback else text
+    st.pop("unconfirmed", None)
     st.update(chat_id=chat_id, text=shown)
     save_state(state)
     tracing.write_action("pr_validate", "pr_validate.status", "ok", how, trace_id, repo=snap["repo"],
@@ -501,6 +515,7 @@ def notify_failed(notices, where, snap, p, summary, trace_id, owner=None):
                   f"{snap['base']} + this PR doesn't pass. Don't merge it as is.")
     if summary and summary != "make validate failed":
         text = Detailed.build(text, f"Failed: {one_line(summary)}")
-    ids = send(notices, where, text, owner, trace_id=trace_id).ids
-    tracing.write_action("pr_validate", "pr_validate.notify", "error" if ids == [] else "ok",
-                         "refused" if ids == [] else None, trace_id, repo=snap["repo"], pr=p["number"])
+    sent = send(notices, where, text, owner, trace_id=trace_id)
+    reason = None if sent.complete else "unconfirmed" if sent.may_have_arrived else "refused"
+    tracing.write_action("pr_validate", "pr_validate.notify", "error" if reason else "ok",
+                         reason, trace_id, repo=snap["repo"], pr=p["number"])

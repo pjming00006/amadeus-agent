@@ -88,7 +88,8 @@ class TasksTest(unittest.TestCase):
         patches = [(eventbridge_schedules, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                    (tasks, "now_local", lambda: self.now),
                    (tasks, "now_utc", lambda: tasks.utc(self.now)),
-                   (telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
+                   (telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or
+                    {"ok": True, "result": {"message_id": len(self.sent)} if method == "sendMessage" else True}),
                    # root's signatures (ra_common.signed) check with the test key; the owner is in these chats
                    (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
                    (chats, "owner_in", lambda chat: str(chat) in ("7", "42", "-1009"))]
@@ -438,7 +439,7 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(self.sched.schedules[tid], before)
         ev, = events
         self.assertEqual((ev["action"], ev["outcome"], ev["actor"], ev["details"]["telegram"]),
-                         ("deliver", "failed", "system", "Forbidden: bot was kicked"))
+                         ("deliver", "failed", "system", "bot was kicked"))
 
     def test_a_chat_telegram_still_knows_is_only_the_agents_report(self):
         self.bot_api({-1009: self.TRIP})

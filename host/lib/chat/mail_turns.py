@@ -346,7 +346,14 @@ def notice_text(text, tz="UTC"):
 
 
 def send_notices(bridge, now):
-    """Deliver pending notices and exact approval previews, retrying failed deliveries."""
+    """A lost acknowledgement must not post another copy on the next tick."""
+    def finish(name, sent):
+        if sent.may_have_arrived:
+            mark_done(name, now)
+        if sent.may_have_arrived and not sent.complete:
+            tracing.write_action("bridge", "mail.notice", "error", "delivery_unconfirmed",
+                                 tracing.current_trace_id() or tracing.new_trace_id())
+
     notices = spooled(NOTICE_NAME, now, None, None)
     cards = spooled(CARD_NAME, now, None, None)
     if not notices and not cards:
@@ -364,9 +371,9 @@ def send_notices(bridge, now):
                 chat, fallback = owner, None
             else:
                 chat, fallback = target(bridge.notices, owner)
-            if chat_delivery.send(bridge.notices, chat, body, owner, ("mail", name.split(".", 1)[0]),
-                                  check_migration=private_group, fallback=fallback).ids:
-                mark_done(name, now)
+            sent = chat_delivery.send(bridge.notices, chat, body, owner, ("mail", name.split(".", 1)[0]),
+                                      check_migration=private_group, fallback=fallback)
+            finish(name, sent)
     for name, text in cards:
         try:
             card = clean_card(json.loads(text)["card"])
@@ -387,8 +394,7 @@ def send_notices(bridge, now):
                 letters = RESUME_BUTTONS
         sent = chat_delivery.send(bridge.notices, chat, Detailed.restore(preview), owner, ("mail", card["id"]), exact=True,
                                   check_migration=private_group, fallback=fallback, title=False, buttons=card_buttons(card, letters))
-        if sent.ids:
-            mark_done(name, now)
+        finish(name, sent)
 
 
 def waiting(now=None, spool=None, done_path=None):

@@ -166,7 +166,7 @@ class GroupCardTest(unittest.TestCase):
         self.assertEqual(self.tg.calls, [])
 
     def test_live_pin_failure_and_ambiguous_send_do_not_duplicate(self):
-        self.tg.pin_error = {"ok": False, "error_code": 429}
+        self.tg.pin_error = {"ok": False, "error_code": 429, "parameters": {"retry_after": 17}}
         self.promote()
         mid = self.card()["mid"]
         self.reload()
@@ -174,6 +174,9 @@ class GroupCardTest(unittest.TestCase):
         self.assertFalse(self.card()["pinned"])
         self.tg.pin_error = None
         self.flush()
+        self.assertFalse(self.card()["pinned"])
+        with mock.patch("chat.telegram_groups.time.monotonic", return_value=time.monotonic() + 20):
+            self.flush()
         self.assertTrue(self.card()["pinned"])
         self.assertEqual(list(self.tg.sent_cards), [(FIRST, mid)])
         self.tg.send_unknown = True

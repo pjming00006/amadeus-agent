@@ -222,8 +222,10 @@ class Cards:
         return self.reply(cards.Card(destination, text, style=cards.TITLED))
 
     def toast(self, tap, text):
+        import cards
+
         self.world.toasts.append((tap.message, tap.actor, text))
-        return {"ok": True}
+        return cards.Sent(True)
 
     def ack(self, tap, text):
         import handler

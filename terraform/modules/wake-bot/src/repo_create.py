@@ -244,7 +244,7 @@ def handle_proposal(req):
             card = cards.Card(chat, render(p), cards.actions("repo", [[(a, LABELS[a]) for a in ("c", "d")]], p["id"], hp))
             r = send_routed(card, asked=asked, kind="repo", reason=reason, trace_id=origin_trace_id)
             if not r.ok:
-                return {"ok": False, "error": f"Telegram refused the message: {r.error}"}
+                return {"ok": False, "error": f"Card delivery failed: {r.error}"}
             p["chat_id"], p["message_id"] = chat, r.message
             try:
                 h.ssm.put_parameter(Name=param(p["id"]), Value=json.dumps(p), Type="String", Overwrite=False)

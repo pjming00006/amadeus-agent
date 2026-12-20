@@ -78,14 +78,15 @@ resource "aws_codebuild_project" "deploy" {
     type = "NO_SOURCE"
     buildspec = templatefile("${path.module}/buildspec.yml.tftpl", {
       script = base64gzip(templatefile("${path.module}/deploy-scripts.sh.tftpl", {
-        deploy              = file("${path.module}/deploy.sh")
-        check_commits       = file("${path.module}/check-commits.sh")
+        # Omit full-line shell comments to fit CodeBuild's inline limit. Keep shebangs.
+        deploy              = replace(file("${path.module}/deploy.sh"), "/(?m)^ *# .*\n/", "")
+        check_commits       = replace(file("${path.module}/check-commits.sh"), "/(?m)^ *# .*\n/", "")
         check_host_telegram = file("${path.module}/check_host_telegram.py")
+        deploy_notice       = file("${path.module}/deploy_notice.py")
+        activity_event      = file("${path.module}/../wake-bot/src/activity_event.py")
+        telegram_failures   = file("${path.module}/../../../host/lib/chat/telegram_failures.py")
       }))
       web_flow_keys = base64gzip(file("${path.module}/web-flow.gpg"))
-      deploy_notice = base64gzip(file("${path.module}/deploy_notice.py"))
-      # The activity log's schema (the wake bot's copy; byte-identical with host/rootlib's): deploy.sh's record().
-      activity_event = base64gzip(file("${path.module}/../wake-bot/src/activity_event.py"))
     })
   }
 

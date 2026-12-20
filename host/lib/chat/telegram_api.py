@@ -1,63 +1,16 @@
 """Minimal Bot API client for the host's Telegram adapter."""
 
-import http.client
 import json
 import uuid
-import urllib.error
 import urllib.request
 
 from chat import telegram_failures, telegram_format
+from chat.telegram_failures import decide, receive
 from host_config import log  # noqa: F401  (same directory)
 from ra_common.text import clip_units
 from ra_common.user_settings import CHAT_MESSAGE
 
 TG_LIMIT = CHAT_MESSAGE  # Telegram caps messages at 4096 characters
-UNAVAILABLE_TEXT = ("chat not found", "bot was kicked", "bot is not a member", "chat was deleted", "bot was blocked",
-                    "user is deactivated")
-# A send can also fail while the chat still exists.
-GONE_TEXT = UNAVAILABLE_TEXT + ("have no rights to send", "not enough rights to send", "chat_write_forbidden",
-                                "upgraded to a supergroup")
-
-
-def chat_unavailable(answer):
-    """Whether Telegram explicitly says a chat can't be reached by the bot."""
-    return (isinstance(answer, dict) and not answer.get("ok") and answer.get("error_code") in (400, 403)
-            and any(text in str(answer.get("description") or "").lower() for text in UNAVAILABLE_TEXT))
-
-
-def migration_target(answer):
-    """Return the new chat ID from a refused Bot API response."""
-    if isinstance(answer, dict) and not answer.get("ok"):
-        return (answer.get("parameters") or {}).get("migrate_to_chat_id")
-    return None
-
-
-def chat_gone(answer):
-    """Telegram's refusal of a send -> (reason, new chat id or None) when the chat is gone or unusable (chat not
-    found, bot kicked / not a member / blocked, no right to post, a group migrated to a supergroup: the new id),
-    else None (sent, unreachable, or a problem with the message itself)."""
-    if not isinstance(answer, dict) or answer.get("ok"):
-        return None
-    desc = " ".join(str(answer.get("description") or "").split())[:200]
-    new = migration_target(answer)
-    if new:
-        return desc or "the group became a supergroup", str(new)
-    if answer.get("error_code") == 403 or any(t in desc.lower() for t in GONE_TEXT):
-        return desc or "forbidden", None
-    return None
-
-
-def membership_status(answer):
-    """True/False for a known membership, None if Telegram couldn't check."""
-    member = (answer.get("result") or {}) if isinstance(answer, dict) and answer.get("ok") else {}
-    if not isinstance(member, dict):
-        return None
-    status = member.get("status")
-    if status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False):
-        return False
-    if status in ("creator", "administrator", "member", "restricted"):
-        return True
-    return None
 
 
 class Telegram:
@@ -75,40 +28,21 @@ class Telegram:
         return self._request(method, params, preview=True)
 
     def _request(self, method, params, preview=False):
-        req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
-                                     headers={"Content-Type": "application/json"})
-        try:
-            answer = json.loads(urllib.request.urlopen(req, timeout=1.5 if preview else 20).read())
-            return answer if isinstance(answer, dict) else None
-        except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
-            try:
-                answer = json.loads(e.read())
-            except Exception:  # noqa: BLE001  (unreadable body: IncompleteRead, OSError, not JSON)
-                answer = None
-            if e.code >= 500 or not isinstance(answer, dict):
-                answer = {"ok": False, "description": f"HTTP {e.code}"}
-            if not preview:
-                log(f"telegram {method} failed: HTTP {e.code}")
-            return answer
-        except Exception as e:  # noqa: BLE001
-            if not preview:
-                log(f"telegram {method} failed: {type(e).__name__}")
-            return None
+        answer = receive(lambda: telegram_failures.post(f"{self.base}/{method}", params, 1.5 if preview else 20))
+        if not preview and not answer:
+            log(f"telegram {method}: outcome unknown")
+        return answer
 
     def _with_entities(self, method, *, flood=None, **params):
         """HTML fallback can split the part, so the chunk renderer handles that case."""
         operation = "edit" if "message_id" in params else "create"
 
-        def request():
+        def request(**params):
             if operation == "edit":  # existing notice and card edits stay single-shot
                 return self.call(method, **params)
             return telegram_failures.deliver(operation, lambda: self.call(method, **params), flood=flood)
 
-        answer = request()
-        if telegram_failures.decide(operation, answer, formatted=bool(params.get("entities"))).outcome == "plain":
-            del params["entities"]
-            return request()
-        return answer
+        return telegram_failures.with_entities(operation, request, params)
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
              errors=None, sent=None, lead=None, send_part=None):
@@ -119,8 +53,7 @@ class Telegram:
         or if a URL only fits without HTML escaping.
         silent=True: disable_notification (no sound/alert). title (default: not markdown): the first
         line is the system message's title, sent bold (telegram_format "System messages").
-        errors: a list that gets each refused or failed call's answer (dict, or None when unreachable); a chat
-        that's gone (chat_gone) stops the send at once.
+        errors: receives the terminal failure decision, if any. A successful plain fallback is complete.
         sent: a list that gets each delivered part as {"id", "text", "html"} (html: sent with parse_mode HTML),
         so the bridge can append a line to its last part later (edit_text; the idle notice, lib/chat/chat_idle.py).
         When transcript text differs from a single delivered part, the first part carries it.
@@ -160,18 +93,17 @@ class Telegram:
 
             answer = send_part({**params, **extra}, send) if send_part else send()
             html = extra.get("parse_mode") == "HTML"
-            decision = telegram_failures.decide("create", answer, formatted=html)
-            result = answer.get("result") if decision.outcome == "ok" else None
-            mid = result.get("message_id") if isinstance(result, dict) else None
+            decision = decide("create", answer, formatted=html)
+            mid = decision.message_id
             if mid:
                 ids.append(mid)
                 if sent is not None:
                     sent.append({"id": mid, "text": params.get("text"), "html": html})
                 return True
-            if errors is not None:
-                errors.append(answer)
             if decision.outcome == "plain":
                 return False
+            if errors is not None:
+                errors.append(decision)
             raise Incomplete  # Never advance past an unconfirmed part.
 
         try:
@@ -223,7 +155,7 @@ class Telegram:
         if bold:
             params["entities"] = bold
         answer = self._with_entities("editMessageText", **params)
-        return bool(answer and answer.get("ok"))
+        return decide("edit", answer).edited
 
     def edit_text(self, chat_id, message_id, text, html=False, buttons=None, *, entities=None):
         """Replace text and buttons (default: none), with HTML or the original message entities.
@@ -235,14 +167,14 @@ class Telegram:
         if entities:
             params["entities"] = entities
         answer = self._with_entities("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
-        return bool(answer and answer.get("ok"))
+        return decide("edit", answer).edited
 
     def edit_buttons(self, chat_id, message_id, buttons=None):
         """Set a message's buttons (send()'s buttons format; None: remove them), text untouched.
         -> True when Telegram took it."""
         markup = self._message(chat_id, "", buttons=buttons).get("reply_markup") or {"inline_keyboard": []}
         answer = self.call("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id, reply_markup=markup)
-        return bool(answer and answer.get("ok"))
+        return decide("edit", answer).ok
 
     @staticmethod
     def _message(chat_id, text, reply_to=None, buttons=None):
@@ -257,41 +189,47 @@ class Telegram:
 
     def typing_while(self, chat_id, stop):
         while not stop.wait(0):
-            self.call("sendChatAction", chat_id=chat_id, action="typing")
-            stop.wait(4.5)
+            answer = self.call("sendChatAction", chat_id=chat_id, action="typing")
+            decision = decide("action", answer)
+            if decision.refused and not decision.delay:
+                return
+            stop.wait(max(4.5, decision.delay))
 
     def download(self, file_id, out, limit):
         """getFile + download into the binary file object `out`, at most `limit` bytes.
         -> bytes written. Raises ValueError (too big, no file_path) or OSError (network).
         The URL holds the bot token: errors are re-raised without it."""
         r = self.call("getFile", file_id=file_id)
-        info = (r or {}).get("result") or {}
-        if not (r or {}).get("ok") or not info.get("file_path"):
-            raise ValueError(f"getFile failed: {(r or {}).get('description') or 'no answer'}")
+        decision = decide("read", r)
+        if not decision.ok:
+            raise ValueError(f"getFile failed: {decision.reason}")
+        info = r["result"]
+        if not (isinstance(info, dict) and isinstance(info.get("file_path"), str) and info["file_path"]
+                and type(info.get("file_size", 0)) is int and info.get("file_size", 0) >= 0):
+            raise ValueError("getFile failed: invalid file details")
         if (info.get("file_size") or 0) > limit:
             raise ValueError(f"the file is {info['file_size']} bytes, over the {limit // (1024 * 1024)} MB limit")
         try:
             with urllib.request.urlopen(f"{self.file_base}/{info['file_path']}", timeout=60) as resp:
                 total = 0
                 want = info.get("file_size") or int(resp.headers.get("Content-Length") or 0)
-                while True:
-                    chunk = resp.read(64 * 1024)
-                    if not chunk:
-                        if want and total != want:  # cut short: read() just returns b""
-                            raise OSError(f"download incomplete ({total} of {want} bytes)")
-                        return total
+                while chunk := resp.read(64 * 1024):
                     total += len(chunk)
                     if total > limit:
-                        raise ValueError(f"the file is over the {limit // (1024 * 1024)} MB limit")
+                        break
                     out.write(chunk)
-        except urllib.error.URLError as e:
-            raise OSError(f"download failed: {getattr(e, 'reason', e.__class__.__name__)}") from None
-        except http.client.HTTPException as e:  # e.g. IncompleteRead; never echo the URL (token)
-            raise OSError(f"download failed: {e.__class__.__name__}") from None
+        except Exception as error:  # noqa: BLE001 (the URL, headers and exceptions can carry secrets)
+            decision = decide("read", telegram_failures.error_answer(error))
+            raise OSError(f"download failed: {decision.reason}") from None
+        if total > limit:
+            raise ValueError(f"the file is over the {limit // (1024 * 1024)} MB limit")
+        if want and total != want:
+            raise OSError(f"download incomplete ({total} of {want} bytes)")
+        return total
 
     def upload(self, method, chat_id, field, filename, data, mime="application/octet-stream", caption=None):
         """sendPhoto / sendDocument as multipart/form-data -> the Bot API's JSON answer (dict).
-        Raises OSError on network trouble (message without the token)."""
+        A missing answer leaves delivery unknown. Never repeat the upload."""
         boundary = uuid.uuid4().hex
         safe = "".join("_" if c in '"\\\r\n' else c for c in filename)
         parts = [f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode()]
@@ -303,13 +241,9 @@ class Telegram:
         parts.append(f"--{boundary}--\r\n".encode())
         req = urllib.request.Request(f"{self.base}/{method}", data=b"".join(parts),
                                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        try:
+
+        def request():
             with urllib.request.urlopen(req, timeout=300) as resp:
                 return json.loads(resp.read())
-        except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
-            try:
-                return json.loads(e.read())
-            except ValueError:
-                return {"ok": False, "description": f"HTTP {e.code}"}
-        except urllib.error.URLError as e:
-            raise OSError(f"upload failed: {getattr(e, 'reason', e.__class__.__name__)}") from None
+
+        return receive(request)

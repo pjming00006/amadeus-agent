@@ -24,6 +24,7 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from unittest import mock
@@ -156,7 +157,8 @@ def overview_cases():
             ov.refresh(now=NOW + timedelta(minutes=23))
             cases["overview edit refused"] = client.take()
             client.refuse = {}
-            reply = ov.command("/overview off")
+            with mock.patch("time.monotonic", return_value=time.monotonic() + 2):
+                reply = ov.command("/overview off")
             cases["overview off"] = client.take() + [["(reply)", reply]]
     return cases
 

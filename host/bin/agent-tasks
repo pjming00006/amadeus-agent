@@ -92,7 +92,7 @@ import host_config  # noqa: E402
 import task_preferences  # noqa: E402
 from tracing import tracing  # noqa: E402
 from tracing import turn_record  # noqa: E402
-from ra_common import files  # noqa: E402
+from ra_common import approval, files  # noqa: E402
 from ra_common.signed import MAX_REQUEST, SIGNED_ACTIONS  # noqa: E402
 
 
@@ -474,8 +474,9 @@ def main():
                 return refuse(a.action, f"{TASK_SANDBOXED}\n{error}", "sandboxed")
             return refuse(a.action, error, "unsigned" if refused else "sign_failed")
     try:
-        lam = host_config.aws_client("lambda")
-        r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
+        payload = {"task_request": req}
+        lam = host_config.aws_client("lambda", **approval.invoke_options(payload))
+        r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps(payload).encode())
         out = json.loads(r["Payload"].read() or "null")
     except (BotoCoreError, ClientError, OSError, ValueError):
         if a.action != "checkin":

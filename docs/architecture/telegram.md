@@ -431,7 +431,8 @@ nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state
 id, text, html, and whether it carries the pair: an error reply gets the line and no buttons; set after an answered chat reply, a fallback's answer included; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
 idle" card, with the same pair) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
 investigation's reply came last), the reply is over 48 h old, the text would pass 4096 characters, or Telegram
-refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
+definitively refuses the edit. A flood limit or lost acknowledgement stops delivery without a new
+message. Each notice writes one `chat.idle_notice` action event (tool `bridge`) with `mode` `edit` or
 `send`, the fallback's reason code (`no_message`, `too_old`, `too_long`, `edit_failed`). The notice is
 recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
 reply starts a new idle period.
@@ -590,7 +591,8 @@ to its main view. A Resend whose card reached nobody keeps the to-do's detail op
 an item, **Back**) works as before.
 
 - The occurrence is saved before its card goes out. A retried firing, an SQS re-delivery or a restart finds it and
-  sends nothing; a card Telegram refused leaves the queue message for another try. A cleared occurrence stays as a
+  sends nothing. A confirmed refusal leaves the queue message for another try. If the send is unconfirmed,
+  the item stays open and only **Resend** sends another copy. A cleared occurrence stays as a
   tombstone for 14 days, so a late retry can't bring it back. Open occurrences never expire, and the deleted
   one-time schedule doesn't matter.
 - **Clear** on a card (`todo:clear:<occurrence>`) counts only for the owner, in the occurrence's own chat, on a

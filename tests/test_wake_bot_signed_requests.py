@@ -391,7 +391,7 @@ class AgentSideTest(unittest.TestCase):
                 mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
                 mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
                 mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name, **kw: Lam()), \
                 mock.patch.object(agent_tasks.turn_record, "current",
                                   (lambda pid=None: None) if skip_own_check else turn_record.current), \
                 mock.patch.object(sys, "argv", ["agent-tasks", *argv]), \

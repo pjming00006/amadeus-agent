@@ -214,7 +214,7 @@ class BridgeTest(Base):
         old, new = "-123", -100123
         spool_file([fwd()])
         mail_turns.host_config.write_json(mail_turns.CHAT, {"chat_id": old})
-        self.tg.answers = {"getChatMember": {"ok": False, "parameters": {"migrate_to_chat_id": new}}}
+        self.tg.answers = {"getChatMember": {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": new}}}
         with mock.patch.object(mail_turns.tracing, "write_action") as traces:
             mail_turns.tick(self.bridge, NOW)
             self.work_once()
@@ -268,11 +268,23 @@ class BridgeTest(Base):
         self.assertIsNone(bridge_controls.mail_order({"date": NOW}))
         self.assertIsNone(bridge_controls.mail_order({"date": "x", "update_id": 7}))
 
+    def test_spooled_approval_with_lost_ack_is_not_sent_again(self):
+        rid = "a" * 12
+        mail_turns.SPOOL.mkdir()
+        (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
+            {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": "Process this email?"}}))
+        self.tg.refuse[str(OWNER)] = {"ok": False, "error_code": 502}
+        with mock.patch.object(mail_turns.tracing, "write_action") as trace:
+            mail_turns.send_notices(self.bridge, NOW)
+            mail_turns.send_notices(self.bridge, NOW + 60)
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertEqual(trace.call_args.args[1:4], ("mail.notice", "error", "delivery_unconfirmed"))
+
     def test_mailcard_rechecks_migrated_group_and_keeps_exact_preview_in_private(self):
         old, new = "-123", "-100123"
         self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}},
                            "getChatMemberCount": lambda p: {"ok": True, "result": 2 if str(p["chat_id"]) == old else 3}}
-        self.tg.refuse[old] = {"ok": False, "parameters": {"migrate_to_chat_id": int(new)}}
+        self.tg.refuse[old] = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": int(new)}}
         rid = "a" * 12
         preview = "📨 Process this email?\nSubject: Private example"
         with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \

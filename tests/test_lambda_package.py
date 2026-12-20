@@ -23,7 +23,7 @@ MAIN_TF = MODULE / "main.tf"
 SRC = MODULE / "src"
 
 # Lambda modules every import path goes through; the package must contain at least these.
-REQUIRED = ("handler", "email_approval", "tasks", "deploy")
+REQUIRED = ("handler", "email_approval", "tasks", "deploy", "chat.telegram_failures")
 
 # "zip/path.py" = "${path.module}/relative/source.py" inside the archive_file's merge({...}).
 MAP_ENTRY = re.compile(r'^\s*"([^"]+)"\s*=\s*"\$\{path\.module\}/([^"]+)"\s*$', re.MULTILINE)

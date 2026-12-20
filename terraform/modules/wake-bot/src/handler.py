@@ -474,7 +474,7 @@ def queue_approval(body, source, request_id, **links):
 def notify_approval(source, request_id, trace_id, reason, send, **links):
     """A Telegram notification cannot change an approval's delivery or execution outcome."""
     try:
-        if (send() or {}).get("ok"):
+        if send().ok:
             return
     except Exception as e:  # noqa: BLE001
         print(f"approval notification failed: {type(e).__name__}")
@@ -762,7 +762,7 @@ def dispatch(event, context):
             import github_webhook
             return github_webhook.handle(event, headers)
     except Exception as e:  # noqa: BLE001
-        print(f"error: {e!r}")
+        print(f"error: {type(e).__name__}")
         # 200 for Telegram so it doesn't retry the same update forever.
         return http(200 if path == "/telegram" else 500, "error")
     return http(404, "not found")

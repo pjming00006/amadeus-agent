@@ -232,6 +232,17 @@ class ScanTest(GitCase):
         self.assertEqual(self.tg.sent[-1]["text"].split("\n")[1],
                          '↪️ Sent here: dev chat "Dev" is not usable (bot removed); Run /devchat here in the group.')
 
+    def test_no_second_conflict_card_after_an_unknown_send(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
+        self.merge_on_main(["f.txt"])
+        self.tg.refuse["1"] = {"ok": False, "error_code": 502}
+        self.assertIsNone(self.scan())
+        self.tg.refuse.clear()
+        self.assertIsNone(self.scan())
+        self.assertEqual(len(self.cards()), 1)
+        self.assertEqual(trace_events("pr_sync.scan")[-1]["meta"]["card"], "unconfirmed")
+
     def test_one_card_for_the_oldest_conflicting_pr(self):
         self.branch("agent/a-aaaaaa", ["f.txt", "g.txt"])
         self.branch("agent/b-bbbbbb", ["g.txt"])
@@ -681,7 +692,7 @@ class TelegramEditTest(unittest.TestCase):
     def test_edit_keeps_the_bold_title_and_drops_the_buttons(self):
         from chat import telegram_api
         tg, calls = telegram_api.Telegram("x"), []
-        tg.call = lambda method, **params: calls.append((method, params)) or {"ok": True}
+        tg.call = lambda method, **params: calls.append((method, params)) or {"ok": True, "result": {"message_id": 5}}
         self.assertTrue(tg.edit(1, 5, "⚠️ PR conflicts with main\nRepo: r\n\n🗑 Out of date: #76 merges cleanly now."))
         ((method, params),) = calls
         self.assertEqual((method, params["chat_id"], params["message_id"]), ("editMessageText", 1, 5))

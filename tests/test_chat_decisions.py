@@ -348,6 +348,14 @@ class ActiveTest(Base):
         st["wakes"] = [[self.now, f"c{i}"] for i in range(cd.WAKE_PER_DAY)]
         self.assertFalse(cd.queue_wake(self.bridge, st, (OWNER, "other001"), "x", self.now))
 
+    def test_daily_wake_limit_notice_is_not_replayed_after_lost_response(self):
+        st = cd.load(self.now)
+        st["wakes"] = [[self.now, f"c{i}"] for i in range(cd.WAKE_PER_DAY)]
+        self.tg.refuse[str(OWNER)] = {"ok": False, "error_code": 502}
+        for _ in range(2):
+            self.assertFalse(cd.queue_wake(self.bridge, st, (OWNER, "other001"), "x", self.now))
+        self.assertEqual(len(self.tg.sent), 1)
+
     def test_a_conversation_that_cannot_be_resumed_keeps_its_lines(self):
         self.propose("app", "ab12cd34ef56", "budget apply", notify=True)
         self.record("app", "discard", "discarded", "ab12cd34ef56")
@@ -377,7 +385,7 @@ class ActiveTest(Base):
         text = self.tg.sent[1]["text"]
         self.assertTrue(text.startswith("**🔔 After your decision**\n↪️ Sent here: conversation 0a0b0c0d chat "
                                         r"is not usable \(bot removed\); Continue in the group and make the next request there\."), text)
-        self.assertEqual(reports, [(("decision", "0a0b0c0d"), GROUP, "Forbidden: bot was kicked from the group chat")])
+        self.assertEqual(reports, [(("decision", "0a0b0c0d"), GROUP, "bot was kicked")])
         self.assertEqual(group["convs"]["0a0b0c0d"]["session"], "s-grp-old+", "the group's conversation keeps the session")
         msgs = self.chat["msgs"]
         parked = msgs[str(self.tg.sent[1]["ids"][0])][0]

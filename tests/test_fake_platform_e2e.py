@@ -252,7 +252,7 @@ class Agent:
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(agent_tasks.host_config, "chat_config", lambda *a, **k: cfg), \
                 mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lambda(self.requests)), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name, **kw: Lambda(self.requests)), \
                 mock.patch.object(agent_tasks.turn_record, "current", lambda *a: None), \
                 mock.patch.object(sys, "argv", ["agent-tasks", *argv]), contextlib.redirect_stdout(out):
             agent_tasks.main()
@@ -265,7 +265,7 @@ def telegram_send_paths():
     """(target, attribute) of every Telegram send path, on both sides: the Bot API calls, the webhook response
     that carries one (telegram_bot.webhook_call), urlopen, and every function of the Telegram adapters."""
     paths = [(telegram_bot, "telegram_api"), (telegram_bot, "webhook_call"), (urllib.request, "urlopen")]
-    assert telegram_api.urllib.request is urllib.request and telegram_bot.urllib.request is urllib.request
+    assert telegram_api.urllib.request is urllib.request and telegram_bot.failures.urllib.request is urllib.request
     for module in (telegram_cards, telegram_chats):
         paths += [(module, name) for name, f in vars(module).items()
                   if inspect.isfunction(f) and f.__module__ == module.__name__]

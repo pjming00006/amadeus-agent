@@ -377,7 +377,7 @@ class AgentCliTest(unittest.TestCase):
         with live_turn(kind), mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
                 mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
                 mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name, **kw: Lam()), \
                 mock.patch.object(sys, "argv", ["agent-tasks", *argv]), mock.patch("sys.stdout", io.StringIO()) as out:
             code = agent_tasks.main()
         return code, calls, out.getvalue()

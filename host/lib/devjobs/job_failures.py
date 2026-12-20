@@ -499,10 +499,10 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock,
                                 dev_job_decision.attestation(dev_job_decision.review_snapshot(job)),
                                 {button.token: button.label for button in buttons}, card)
     if subscribed:
-        pr_subscriptions.trace("turn", "ok" if sent.ids else "error", "delivered" if sent.ids else "delivery_failed",
+        pr_subscriptions.trace("turn", "ok" if sent.complete else "error", "delivered" if sent.complete else "delivery_failed",
                                trace["trace_id"], sub=subscribed[1]["id"])
-        pr_subscriptions.note(subscribed[1], subscribed[4], "delivered" if sent.ids else "failed",
-                              None if sent.ids else "delivery_failed")
+        pr_subscriptions.note(subscribed[1], subscribed[4], "delivered" if sent.complete else "failed",
+                              None if sent.complete else "delivery_failed")
         if subscribed[4]["last"]:
             pr_subscriptions.end(subscribed[1]["id"], "no_pr", trace["trace_id"])
     if reply and subscribed:
@@ -519,8 +519,8 @@ def run_decision(tb, notices, agents, msg, job, label, trace, task, state, lock,
         unattended_turn.record_result(notices, chat, "decision", trace, transcript_prompt, outcome=outcome,
                                       agent=selected.agent if selected else None,
                                       profile_id=selected.candidate.id if selected and selected.candidate else None)
-    tracing.write_action("bridge", "bridge.job_decision_card", "ok" if sent.ids else "error",
-                         None if sent.ids else "delivery_failed", trace["trace_id"],
+    tracing.write_action("bridge", "bridge.job_decision_card", "ok" if sent.complete else "error",
+                         None if sent.complete else "delivery_failed", trace["trace_id"],
                          fallback=not bool(reply), rerouted=sent.fell_back)
 
 

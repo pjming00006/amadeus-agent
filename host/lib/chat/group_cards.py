@@ -16,7 +16,7 @@ import job_routes
 import idle_stop
 import usage_limits
 from chat import owner_notice
-from chat import chat_delivery, chat_kind, chat_selection, conversations, todos
+from chat import chat_delivery, chat_kind, chat_selection, conversations, todos, turn_channel
 from chat.notice_format import notice
 from tracing import tracing
 
@@ -100,6 +100,7 @@ class GroupCards:
                 self.thread = None
             raise
 
+    @turn_channel.poll_thread()  # This worker drains events for all chats. Never wait out a flood limit here.
     def work(self):
         # Handle queued membership/command changes before refreshing any cards.
         for _ in range(100):
@@ -628,6 +629,8 @@ class GroupCards:
         self.mark_task(known["task"])
         sent = self.send_todo_card(oid, trace, fire=True)
         self.due.pop(known["chat"], None)
+        if known["delivery"] == "unknown":
+            return "error", "delivery_unconfirmed"
         if not sent:
             raise TodoNotSent()
         return "ok", "fell_back" if known["delivery"] == "fell_back" else "delivered"
@@ -638,7 +641,7 @@ class GroupCards:
         sent = chat_delivery.send(self.bridge.notices, int(item["chat"]), todos.card_text(item, self.bridge.tb.timezone_name()),
                                   self.bridge.owner, ("todo", item["task"]), report_what=("task", item["task"]),
                                   group_title=item.get("chat_title"), trace_id=trace, buttons=todos.clear_button(oid))
-        if sent.ids:
+        if sent.complete:
             if sent.chat_id != item["chat"]:
                 self.due.pop(item["chat"], None)
                 item.update(chat=sent.chat_id, mids=[])
@@ -646,13 +649,16 @@ class GroupCards:
             for mid in sent.ids[-1:]:  # the buttons are on the last part
                 self.todos.add_card(oid, mid)
         if fire:
-            item["delivery"] = ("failed" if not sent.ids else "fell_back" if sent.fell_back else "sent")
+            if sent.complete:
+                item["delivery"] = "fell_back" if sent.fell_back else "sent"
+            else:
+                item["delivery"] = "unknown" if sent.may_have_arrived else "failed"
         self.todos.save()
-        tracing.write_action("bridge", "group_card.todo_card", "ok" if sent.ids else "error",
-                             ("fell_back" if sent.fell_back else "moved" if sent.moved_to else None) if sent.ids
-                             else "send_failed", trace, task_id=item["task"], occurrence=oid,
+        reason = "fell_back" if sent.fell_back else "moved" if sent.moved_to else None
+        tracing.write_action("bridge", "group_card.todo_card", "ok" if sent.complete else "error",
+                             reason if sent.complete else "send_failed", trace, task_id=item["task"], occurrence=oid,
                              fire=fire, recurring=bool(item.get("recurring")))
-        return bool(sent.ids)
+        return sent.complete
 
     def todo_clear(self, body, trace):
         """Clear on a to-do's own card: the owner's tap, on a card this occurrence lists, in its own chat."""

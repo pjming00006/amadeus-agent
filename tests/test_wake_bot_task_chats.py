@@ -42,23 +42,23 @@ class ChatsTest(unittest.TestCase):
             self.assertIsNone(chats.parse(bad), bad)
 
     def test_owner_in(self):
-        self.answers = {("getChatMember", -1): {"ok": True, "result": {"status": "restricted"}},
+        self.answers = {("getChatMember", -1): {"ok": True, "result": {"status": "restricted", "is_member": True}},
                         ("getChatMember", -2): {"ok": True, "result": {"status": "left"}}}
         self.assertEqual([chats.owner_in(chat(c)) for c in (42, 99, -1, -2, -3)], [True, False, True, False, False])
         self.assertNotIn(99, [c for _, c, _ in self.calls], "a stranger's private chat isn't asked about")
 
     def test_state(self):
-        refusal = {"ok": False, "description": "moved", "parameters": {"migrate_to_chat_id": -9}}
+        refusal = {"ok": False, "error_code": 400, "description": "moved", "parameters": {"migrate_to_chat_id": -9}}
         self.answers = {("getChat", -1): {"ok": True, "result": {"type": "supergroup", "title": " A\n b "}},
                         ("getChat", -2): refusal, ("getChat", -3): {"ok": True, "result": {"type": "group"}},
                         ("getChatMember", -3): refusal}
         self.assertEqual(chats.state(chat(-1)), chats.State("A b", True))
-        self.assertEqual(chats.state(chat(-2)), chats.State(None, False, chat(-9), "moved"))
+        self.assertEqual(chats.state(chat(-2)), chats.State(None, False, chat(-9), "group upgraded to a supergroup"))
         self.assertEqual(chats.state(chat(-3)), chats.State(None, False, chat(-9)))
         self.assertEqual(chats.state(chat(-4)), chats.State(), "Telegram couldn't be reached")
         self.calls.clear()
         self.assertEqual(chats.state(chat(-3), follow=False), chats.State(None, True))
-        self.assertEqual(chats.state(chat(-2), follow=False), chats.State(None, False, None, "moved"))
+        self.assertEqual(chats.state(chat(-2), follow=False), chats.State(None, False, None, "group upgraded to a supergroup"))
         self.assertEqual([m for m, *_ in self.calls], ["getChat", "getChat"])
 
 

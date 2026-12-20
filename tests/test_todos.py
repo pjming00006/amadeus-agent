@@ -332,9 +332,21 @@ class TodoCardTest(unittest.TestCase):
         self.tap("todos", chat=SECOND)
         self.assertIn("Other group's to-do", self.message(SECOND)["text"])
 
+    def test_unknown_send_acknowledges_the_firing_without_replaying_the_card(self):
+        self.promote()
+        self.tg.refuse = {str(FIRST): {"ok": False, "error_code": 502}}
+        self.fire()
+        self.assertEqual(self.cards.todos.get(self.oid())["delivery"], "unknown")
+        receipts = [c.kwargs["ReceiptHandle"] for c in self.sqs.delete_message.call_args_list]
+        self.assertIn(str(self.serial), receipts)
+        self.tg.refuse = {}
+        self.reload()
+        self.fire()
+        self.assertEqual(len(self.todo_cards()), 1)
+
     def test_unsent_card_is_retried_from_the_queue_and_migration_moves_items(self):
         self.promote()
-        self.tg.refuse = {str(FIRST): {"ok": False, "error_code": 500, "description": "Internal"}}
+        self.tg.refuse = {str(FIRST): {"ok": False, "error_code": 429, "parameters": {"retry_after": 1}}}
         with mock.patch.object(group_cards.chat_delivery, "report"):
             self.fire()
         self.assertEqual(self.cards.todos.get(self.oid())["delivery"], "failed")

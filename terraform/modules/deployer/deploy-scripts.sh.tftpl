@@ -6,4 +6,14 @@ RA_CHECK_COMMITS
 cat >/tmp/check_host_telegram.py <<'RA_CHECK_HOST_TELEGRAM'
 ${chomp(check_host_telegram)}
 RA_CHECK_HOST_TELEGRAM
+mkdir -p /tmp/activity
+cat >/tmp/activity/activity_event.py <<'RA_ACTIVITY_EVENT'
+${chomp(activity_event)}
+RA_ACTIVITY_EVENT
+cat >/tmp/deploy_notice.py <<'RA_DEPLOY_NOTICE'
+${chomp(deploy_notice)}
+RA_DEPLOY_NOTICE
+cat >/tmp/telegram_failures.py <<'RA_TELEGRAM_FAILURES'
+${chomp(telegram_failures)}
+RA_TELEGRAM_FAILURES
 ${deploy}

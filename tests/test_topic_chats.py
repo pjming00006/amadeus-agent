@@ -468,7 +468,7 @@ class CreateElsewhereTest(LambdaBase):
             out = self.create_elsewhere()
         self.assertFalse(out["ok"])
         self.assertIn("Couldn't post the Confirm card in that chat (\"Reminders\")", out["error"])
-        self.assertIn("Forbidden: bot is not a member", out["error"])
+        self.assertIn("bot is not a member", out["error"])
         self.assertEqual(self.sched.schedules, {})
 
     def test_the_target_is_signed(self):
@@ -650,7 +650,7 @@ def run_agent_tasks(argv, env, answer=b'{"ok": true}'):
     cfg = {"telegram_user_ids": [OWNER], "function_name": "bot"}
     with mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
             mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-            mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+            mock.patch.object(agent_tasks.host_config, "aws_client", lambda name, **kw: Lam()), \
             mock.patch.object(agent_tasks.turn_record, "current", lambda: None), \
             mock.patch.object(sys, "argv", ["agent-tasks", *argv]), mock.patch("sys.stdout", io.StringIO()) as out, \
             mock.patch.dict(os.environ, env):
@@ -997,7 +997,7 @@ class DevChatTest(HostBase):
         self.assertIn("migrated_at", data)
         (ev,) = [e for e in trace_events()[before:] if e.get("action") == "devchat.migrated"]
         self.assertEqual((ev["outcome"], ev["meta"]), ("ok", {"old": str(self.OLD), "new": str(self.NEW)}))
-        self.assertEqual(reports, [(("devchat", "migrated"), str(self.OLD), self.MIGRATED["description"])])
+        self.assertEqual(reports, [(("devchat", "migrated"), str(self.OLD), "group upgraded to a supergroup")])
         self.assertEqual(tasks.GONE_SOURCES["devchat"], "chat", "the Lambda takes the report")
         self.assertEqual(chat_titles.migrations(), {str(self.OLD): str(self.NEW)}, "agent-tasks chats learns it")
         (ev,) = [e for e in trace_events()[before:] if e.get("action") == "chats.migrated"]
@@ -1013,7 +1013,7 @@ class DevChatTest(HostBase):
         dev_chat.send(notice_sender(tg), OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
         self.assertEqual([s["chat_id"] for s in tg.sent], [str(self.OLD), str(self.NEW)])
         self.assertEqual(dev_chat.get(), str(self.NEW))
-        self.assertEqual(reports, [(("job", "ab12cd"), str(self.OLD), self.MIGRATED["description"])], "reported once")
+        self.assertEqual(reports, [(("job", "ab12cd"), str(self.OLD), "group upgraded to a supergroup")], "reported once")
 
     def test_the_owner_not_in_the_dev_chat_gets_a_visible_line(self):
         tg = FakeBotAPI(members={(-1001, 42): "left"})

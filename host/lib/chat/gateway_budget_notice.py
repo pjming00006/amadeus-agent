@@ -48,10 +48,10 @@ def send(bridge, marker):
                  if reset_at is not None else None)
         text = notice("❌ Hosted requests paused", ("Model", alias), ("Date", day), ("Reason", reason),
                       ("Resets", reset))
-        sent = bridge.notices.send_text(owner_notice.Private(bridge.owner), text).ids
-        tracing.write_action("bridge", "bridge.gateway_budget_notice", "ok" if sent else "error",
-                             None if sent else "send_failed", trace_id, alias=alias)
-        if sent:
+        sent = bridge.notices.send_text(owner_notice.Private(bridge.owner), text, trace_id=trace_id)
+        tracing.write_action("bridge", "bridge.gateway_budget_notice", "ok" if sent.complete else "error",
+                             None if sent.complete else "send_failed", trace_id, alias=alias)
+        if sent.may_have_arrived:
             delivered.add(day)
             host_config.write_json(STATE, {"days": sorted(delivered)})
     finally:

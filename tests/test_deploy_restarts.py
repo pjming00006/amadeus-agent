@@ -277,20 +277,25 @@ class BuildTest(unittest.TestCase):
         self.assertIn('record "done" "${short} ${subject}"', sh)
         self.assertNotIn("host_log", sh, "no raw agentctl lines in the message")
         main_tf = (DEPLOYER / "main.tf").read_text()
-        self.assertIn('base64gzip(file("${path.module}/deploy_notice.py"))', main_tf)
-        self.assertIn("gunzip >/tmp/deploy_notice.py", (DEPLOYER / "buildspec.yml.tftpl").read_text())
+        for name, path in (("deploy_notice", "deploy_notice.py"),
+                           ("telegram_failures", "../../../host/lib/chat/telegram_failures.py")):
+            self.assertIn(f'file("${{path.module}}/{path}")', main_tf)
+            self.assertIn(f"cat >/tmp/{name}.py", (DEPLOYER / "deploy-scripts.sh.tftpl").read_text())
 
     def test_rendered_buildspec_fits_codebuild_limit(self):
         """CodeBuild refuses an inline buildspec over 25600 characters (UpdateProject 400)."""
         import base64, gzip, re
-        files = {"web_flow_keys": "web-flow.gpg", "deploy_notice": "deploy_notice.py",
-                 "activity_event": "../wake-bot/src/activity_event.py"}
         script = (DEPLOYER / "deploy-scripts.sh.tftpl").read_text()
-        for var, name in {"check_commits": "check-commits.sh", "check_host_telegram": "check_host_telegram.py"}.items():
-            script = script.replace("${chomp(%s)}" % var, (DEPLOYER / name).read_text().rstrip("\r\n"))
-        script = script.replace("${deploy}", (DEPLOYER / "deploy.sh").read_text())
-        content = {var: (DEPLOYER / name).read_bytes() for var, name in files.items()}
-        content["script"] = script.encode()
+        for var, name in {"check_commits": "check-commits.sh", "check_host_telegram": "check_host_telegram.py",
+                          "deploy_notice": "deploy_notice.py", "activity_event": "../wake-bot/src/activity_event.py",
+                          "telegram_failures": "../../../host/lib/chat/telegram_failures.py", "deploy": "deploy.sh"}.items():
+            data = (DEPLOYER / name).read_text()
+            if name.endswith(".sh"):
+                data = re.sub(r"(?m)^ *# .*\n", "", data)
+            script = script.replace("${deploy}", data) if var == "deploy" else script.replace(
+                "${chomp(%s)}" % var, data.rstrip("\r\n"))
+        self.assertNotIn("${chomp(", script)
+        content = {"script": script.encode(), "web_flow_keys": (DEPLOYER / "web-flow.gpg").read_bytes()}
         tpl = (DEPLOYER / "buildspec.yml.tftpl").read_text()
         self.assertEqual(set(re.findall(r"\$\{(\w+)\}", tpl)), set(content))
         spec = tpl

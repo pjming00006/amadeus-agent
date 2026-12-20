@@ -101,19 +101,22 @@ def chat_of(bridge, kept):
 
 
 def send_outcome(bridge, sub, ev, job, kept):
-    """Return a fallback reason unless the notice reached the signed subscription chat."""
+    """Return the failure reason and whether the dev chat can safely take over."""
     trace_id = ev["trace_id"]
     if not kept or not job or job["id"] not in sub.get("decisions", []):
-        return "unverified"
+        return "unverified", True
     number, _ = binding(sub, kept, trace_id, job)
     verified = dict(sub, repo=kept["repo"], bind=kept["bind"], full_name=kept["full_name"])
     if not number or number != core.bound_pr(sub) or not core.covers(verified, job):
-        return "unverified"
+        return "unverified", True
     chat = chat_of(bridge, kept)
     if not chat:
-        return "chat_unavailable"
-    sent = bridge.notices.send_text(Origin(chat), ev["text"], trace_id=trace_id)
-    return None if sent.ids else "delivery_failed"
+        return "chat_unavailable", True
+    try:
+        sent = bridge.notices.send_text(Origin(chat), ev["text"], trace_id=trace_id)
+    except Exception:  # noqa: BLE001 (delivery could have succeeded)
+        return "delivery_failed", False
+    return (None, False) if sent.complete else ("delivery_failed", sent.failure is not None)
 
 
 def deliver_outcome(bridge, sub, ev):
@@ -130,13 +133,13 @@ def deliver_outcome(bridge, sub, ev):
             # With /devchat off, don't retry the same unavailable group as the job's default.
             if kept and str(default) == str(kept["origin"]["chat_id"]):
                 default = bridge.owner
-            reason = send_outcome(bridge, sub, ev, job, kept)
+            reason, fallback_safe = send_outcome(bridge, sub, ev, job, kept)
         else:
-            reason = "subscription_ended"
-    except Exception:  # noqa: BLE001  (the dev chat is still available)
-        reason = "delivery_failed"
+            reason, fallback_safe = "subscription_ended", True
+    except Exception:  # noqa: BLE001  (verification failed before sending)
+        reason, fallback_safe = "delivery_failed", True
     core.trace("decision", "error" if reason else "ok", reason, trace_id, sub=sid, destination="subscription")
-    if reason:
+    if fallback_safe:
         fallback = {"id": ev["job"], "trace_id": trace_id, "chat_id": default}
         core.send_dev_outcome(fallback, bridge.notices, bridge.owner, ev["text"])
     if not reason:
@@ -196,7 +199,7 @@ def send_card(bridge, sub):
         text = card_text(sub, kept)
         sent = bridge.notices.send_text(Origin(chat), text, buttons=[CommandButton(BUTTON["revoke"], core.REVOKE, sid)],
                                         trace_id=trace_id)
-    if not (sent and sent.ids):
+    if not (sent and sent.complete):
         reason = "unverified" if not kept else "card_failed"
         core.trace("card", "error", reason, trace_id, sub=sid)
         core.end(sid, reason, trace_id)
@@ -774,9 +777,9 @@ def run(tb, notices, agents, msg, state, lock):
         parked = unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, task, dest.agent, dest.account,
                                               new_session, text, reply)
         record(sent=sent, conv_id=parked or cid)
-        core.trace("turn", "ok" if sent.ids else "error", "delivered" if sent.ids else "delivery_failed", trace_id,
+        core.trace("turn", "ok" if sent.complete else "error", "delivered" if sent.complete else "delivery_failed", trace_id,
                    sub=sub["id"])
-        core.note(sub, ev, "delivered" if sent.ids else "failed", None if sent.ids else "delivery_failed")
+        core.note(sub, ev, "delivered" if sent.complete else "failed", None if sent.complete else "delivery_failed")
     if ev.get("last"):
         core.end(sub["id"], ev["kind"] if ev["kind"] in ("merged", "closed") else "no_pr", trace_id)
 

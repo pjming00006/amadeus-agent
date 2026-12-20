@@ -275,11 +275,11 @@ def ra_name(environ=None):
     return environ.get("RA_NAME") or DEFAULT_NAME
 
 
-def aws_client(service):
+def aws_client(service, **options):
     """A boto3 client in AWS_REGION (boto3's own default lookup when that's unset). Tools started
     outside the systemd services call env_file_defaults() first."""
     import boto3
-    return boto3.client(service, region_name=os.environ.get("AWS_REGION") or None)
+    return boto3.client(service, region_name=os.environ.get("AWS_REGION") or None, **options)
 
 
 def chat_config(ssm=None, platform="telegram"):

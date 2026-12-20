@@ -8,7 +8,7 @@ import host_config
 from ra_common import user_settings
 from chat import chat_kind, chat_reply, telegram_api, telegram_format, telegram_preview
 from chat.owner_notice import CommandButton, Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
-from chat.telegram_failures import chat_failure_reason
+from chat.telegram_failures import decide
 from chat.telegram_groups import TelegramGroups, telegram_destination
 from chat.text_turn import Destination, MessageRef
 from chat.turn_channel import Answer, delivery, polling
@@ -150,11 +150,21 @@ class TelegramNotices:
         elif polling.get() and hasattr(self._client, "preview_call"):
             # Unmigrated inline controls and feature ticks keep their single attempt.
             # A caller that needs a result after cooldown must run off the poll thread.
-            options["send_part"] = lambda _, send: send(lambda decision: True)
+            if delay := self.groups.retry_after(int(chat)):
+                return Delivery([], telegram_destination(chat), failed=True, retry_after=delay)
+
+            def hold(decision):
+                self.groups.defer(int(chat), decision.delay)
+                return True
+
+            options["send_part"] = lambda _, send: send(hold)
         ids = self._client.send(chat, text, errors=errors, sent=parts, **options)
-        gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
-        failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
-        return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
+        status = errors[-1] if errors else None
+        failure = None
+        if status and not ids and status.chat_reason:
+            failure = SendFailure(status.reason, status.chat_reason, str(status.moved_to) if status.moved_to else None)
+        return Delivery(ids, telegram_destination(chat), failure, bool(status), parts=tuple(parts),
+                        unconfirmed=bool(status and status.outcome == "unknown"), retry_after=status.delay if status else 0)
 
     def preview(self, destination, *, reply_to, trace_id, started):
         if not hasattr(self._client, "preview_call"):
@@ -243,8 +253,9 @@ class TelegramNotices:
         if self._config is not None and isinstance(destination, Private):
             destination = configured_private(self._config, destination.owner)
         answer = self._client.upload(method, _chat(destination), field, name, data, mime, caption or None)
-        if not (answer or {}).get("ok"):
-            raise DeliveryError(f"Telegram refused it: {(answer or {}).get('description') or 'no answer'}")
+        decision = decide("upload", answer)
+        if not decision.ok:
+            raise DeliveryError(f"Telegram upload failed: {decision.reason}")
         return field
 
 
@@ -267,7 +278,7 @@ def worker_channel():
             users = host_config.chat_users(config)
             return telegram_channel(config, ssm), (users[0] if users else None)
     except Exception as e:  # noqa: BLE001
-        host_config.log(f"telegram unavailable: {e!r}")
+        host_config.log(f"telegram unavailable ({type(e).__name__})")
     return None, None
 
 

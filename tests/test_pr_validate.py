@@ -321,6 +321,22 @@ class RenderTest(unittest.TestCase):
             "#6 ⏳ queued", "#9 ⏳ running"])
         self.assertTrue(pr_validate.status_text(dict(snap, prs=[]), {}, {}).endswith("No open agent PRs."))
 
+    def test_unknown_edit_or_send_does_not_create_a_second_status(self):
+        tg = FakeTelegram(ids=True)
+        tg.edit = lambda *a: None
+        snap = {"repo": "r", "base": "main", "base_sha": "b" * 40, "prs": []}
+        status = {"chat_id": 1, "message_id": 5, "text": "old"}
+        state = {"repos": {"r": {"results": {}, "status": status}}}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pr_validate, "STATE", pathlib.Path(d) / "s.json"), \
+                mock.patch.dict(os.environ, {"RA_TRACES": d}):
+            self.assertEqual(pr_validate.show(notice_sender(tg), 1, snap, state, {}, None), "unconfirmed")
+            self.assertEqual(tg.sent, [])
+            status.clear()
+            tg.refuse["1"] = {"ok": False, "error_code": 500}
+            for chat in (1, 1, 2):
+                self.assertEqual(pr_validate.show(notice_sender(tg), chat, snap, state, {}, None), "unconfirmed")
+            self.assertEqual(len(tg.sent), 1)
+
     def test_a_failed_edit_sends_a_new_message(self):
         tg = FakeTelegram(ids=True)
         tg.edit = lambda *a: False  # e.g. the message was deleted

@@ -1969,7 +1969,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "❌ File not saved\nReason: couldn't download it (getFile failed: Bad Request: wrong file_id or the file is temporarily unavailable)",
+      "text": "❌ File not saved\nReason: couldn't download it (getFile failed: request rejected (400))",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,
@@ -2095,7 +2095,7 @@
      "sendMessage",
      {
       "chat_id": 42,
-      "text": "❌ File not saved\nReason: couldn't download it (getFile failed: Bad Request: wrong file_id or the file is temporarily unavailable)",
+      "text": "❌ File not saved\nReason: couldn't download it (getFile failed: request rejected (400))",
       "disable_web_page_preview": true,
       "reply_parameters": {
        "message_id": 10,

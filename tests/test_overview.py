@@ -181,6 +181,18 @@ class RefreshTest(Paths):
         self.assertEqual([e["outcome"] for e in events], ["ok", "ok"])
         self.assertEqual([e["meta"]["mode"] for e in events], ["create", "edit"])
 
+    def test_uncertain_create_stays_unconfirmed_until_explicit_reset(self):
+        self.tg.answers = {"sendMessage": lambda _: None}
+        self.assertEqual(self.ov.refresh(now=NOW), "error")
+        self.assertEqual(self.ov.refresh(safety=True, now=NOW), "error")
+        self.assertEqual(len(self.calls("sendMessage")), 1)
+        self.assertIn("unconfirmed", self.ov.command("/overview"))
+        self.ov.command("/overview off")
+        self.ov.command("/overview on")
+        self.tg.answers.clear()
+        self.assertEqual(self.ov.refresh(now=NOW), "create")
+        self.assertEqual(len(self.calls("sendMessage")), 2)
+
     def test_recreates_a_deleted_message(self):
         self.ov.refresh(now=NOW)
         old = overview.load()["message_id"]
@@ -193,7 +205,7 @@ class RefreshTest(Paths):
 
     def test_not_modified_counts_as_done_and_other_errors_dont_recreate(self):
         self.ov.refresh(now=NOW)
-        self.tg.answers = {"editMessageText": {"ok": False, "description": "Bad Request: message is not modified"}}
+        self.tg.answers = {"editMessageText": {"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}}
         self.job("ab12cd", "queued", "A new job")
         self.assertEqual(self.ov.refresh(now=NOW), "edit")
         self.tg.answers = {"editMessageText": None}

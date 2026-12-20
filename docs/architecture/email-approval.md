@@ -126,7 +126,10 @@ sequenceDiagram
   `AWS_CONFIG_FILE`/`AWS_SHARED_CREDENTIALS_FILE` at `/dev/null`, so the agent's `~/.aws/config`
   (`credential_process`, `endpoint_url`) can't run code as root or redirect the calls.
 - **Outcome.** Root tells you through the Lambda (`email_notice`) after sending, a failure or a refused
-  approval (so a forged one shows up too); the bridge reports only if ra-email couldn't.
+  approval (so a forged one shows up too). For email, Drive, calendar and app notices,
+  the bridge can repeat a direct send only after a definite refusal in the same checked chat
+  without a flood limit. A lost response records an unconfirmed notice and stops there.
+  This affects delivery only. The approval result stays in the audit log.
 - **Audit.** `email.log` gets `proposed` (draft id, hash, message SHA-256, attachments, expiry), `approved` /
   `discarded` / `approval-refused` (with the draft id the tap named) / `expired` (written when an unapproved
   draft is pruned), `attempt` + `sent`/`failed` (with the draft id and hash) and `temp-allow`.

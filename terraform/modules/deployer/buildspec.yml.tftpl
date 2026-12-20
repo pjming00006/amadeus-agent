@@ -9,7 +9,4 @@ phases:
         set -e
         echo '${script}' | base64 -d | gunzip >/tmp/deploy.sh
         echo '${web_flow_keys}' | base64 -d | gunzip >/tmp/web-flow.gpg
-        echo '${deploy_notice}' | base64 -d | gunzip >/tmp/deploy_notice.py
-        mkdir -p /tmp/activity
-        echo '${activity_event}' | base64 -d | gunzip >/tmp/activity/activity_event.py
         bash /tmp/deploy.sh

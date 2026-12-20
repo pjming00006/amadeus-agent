@@ -68,12 +68,13 @@ class Card:
 
 @dataclass(frozen=True)
 class Sent:
-    """A send's outcome: ok, the sent card's message id, the platform's error text, and refused: the platform
+    """A send's outcome: ok, the sent card's message id, a safe reason, and refused: the platform
     answered and definitely refused it (as opposed to no answer, when the card may still have arrived)."""
     ok: bool
     message: object = None
     error: str | None = None
     refused: bool = False
+    retry_after: int = 0
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ def _card(card):
 
 
 def send(card):
-    """Deliver a card -> Sent. A transport failure raises."""
+    """Deliver a card -> Sent. Unknown delivery has neither ok nor refused set."""
     a, card = _card(card)
     return a.send(card)
 

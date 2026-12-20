@@ -1118,12 +1118,8 @@ def cmd_approval(stdin):
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-    notified = True
-    try:
-        invoke_bot({"calendar_notice": approval.with_chat(
-            {"text": text}, chat, trace_id=current_trace_id())})
-    except (Failed, Refused):  # not reached, or the bot refused it
-        notified = False
+    notified = approval.notify(invoke_bot, {"calendar_notice": approval.with_chat(
+        {"text": text}, chat, trace_id=current_trace_id())})
     print(json.dumps(approval.notice_result(text, code, notified), ensure_ascii=False))
     return code
 

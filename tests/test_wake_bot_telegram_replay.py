@@ -120,7 +120,7 @@ def run(update=None, event=None, headers=HOOK, host="running", queue=True, queue
         method = request.full_url.removeprefix(BOT)
         if method == "getWebhookInfo":
             answer = {"ok": True, "result": {"url": "https://fn.example/telegram", "allowed_updates": webhook}}
-        elif method == "setWebhook":
+        elif method in ("setWebhook", "answerCallbackQuery"):
             answer = {"ok": True, "result": True}
         else:
             answer = {"ok": True, "result": {"message_id": 9}}
@@ -191,6 +191,10 @@ class SameAsBeforeTest(unittest.TestCase):
     def test_every_update_does_what_main_did(self):
         for case in json.loads(FIXTURE.read_text()):
             with self.subTest(case["name"]):
+                # The baseline fake returned a Message for every method. Callbacks return a Boolean.
+                for entry in case["main"]["log"]:
+                    if entry[:2] == ["bot", "answerCallbackQuery"]:
+                        entry[-1] = {"ok": True, "result": True}
                 self.assertEqual(replay(case), case["main"])
 
     def test_the_cases_cover_every_prefix_both_ways(self):

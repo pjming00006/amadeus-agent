@@ -1086,6 +1086,17 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             action.assert_called_once_with("bridge", "bridge.gateway_budget_notice", "ok", None,
                                            "t_123456789abcdef0", alias="luna")
 
+    async def test_unconfirmed_budget_notice_stops_at_one_attempt(self):
+        bridge = mock.Mock(owner="42")
+        client = support.FakeTelegram(ids=True, refuse={"42": {"ok": False, "error_code": 502}})
+        bridge.notices = support.notice_sender(client)
+        with mock.patch.object(tracing, "write_action") as action:
+            gateway_budget.flag_notice("2026-12-05", "luna", "t_123456789abcdef0")
+            for _ in range(2):
+                gateway_budget_notice.tick(bridge, background=False)
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(action.call_args.args[2:4], ("error", "send_failed"))
+
     async def test_failed_notice_retries_after_midnight_even_with_a_new_refusal(self):
         bridge = mock.Mock(owner="owner")
         bridge.notices = support.notice_sender(bridge.tg)

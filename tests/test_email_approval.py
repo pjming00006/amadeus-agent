@@ -592,7 +592,7 @@ class ApprovalTest(EmailBase):
         self.bot.error = ra.Failed("down")
         code, result, _ = self.approve(self.token(did, dh, text))
         self.assertEqual(code, 0)
-        self.assertFalse(result["notified"])
+        self.assertIsNone(result["notified"])
 
     def test_external_daily_cap(self):
         with mock.patch.object(ra.approval, "quota_values", return_value=(20, 1)):
@@ -1277,7 +1277,7 @@ class RootBoto3Test(Base):
     def test_callers_aws_settings_never_reach_boto3(self):
         seen = {}
 
-        def client(name, region_name=None):
+        def client(name, region_name=None, config=None):
             seen.setdefault("env", dict(os.environ))
             seen.setdefault("region", region_name)
             if name == "ssm":
@@ -1620,6 +1620,8 @@ class BridgeTest(unittest.TestCase):
 
         email_relay.run_email_approval(notice_sender(tg), {"chat_id": 7, "email_approval": {"id": "x"}}, runner)
         self.assertEqual(calls, [(["sudo", "-n", "/usr/local/bin/ra-email", "--approval"], {"id": "x"})])
+        email_relay.run_email_approval(notice_sender(tg), {"chat_id": 7, "email_approval": {}},
+                              lambda *a, **k: runner(*a, **k, out=b'{"text": "done", "notified": null}'))
         self.assertEqual(sent, [])
         email_relay.run_email_approval(notice_sender(tg), {"chat_id": 7, "email_approval": {}},
                               lambda *a, **k: runner(*a, **k, out=b'{"text": "not sent: x", "notified": false}'))

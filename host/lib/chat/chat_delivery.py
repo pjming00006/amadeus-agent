@@ -94,9 +94,10 @@ def report(what, chat_id, reason, sent_to=None, *, notice_only=False, daily_fall
         r = host_config.aws_client("lambda").invoke(FunctionName=cfg["function_name"],
                                                     Payload=json.dumps({"task_request": req}).encode())
         out = json.loads(r["Payload"].read() or "null")
-        host_config.log(f"{kind} {ident}: chat {chat_id} gone; Lambda: {json.dumps(out)[:300]}")
+        if not isinstance(out, dict) or out.get("ok") is not True:
+            host_config.log(f"{kind} {ident}: chat failure report unconfirmed")
     except Exception as e:  # noqa: BLE001  (the message went out anyway)
-        host_config.log(f"{kind} {ident}: couldn't report chat {chat_id} as gone: {e!r}")
+        host_config.log(f"{kind} {ident}: chat failure report failed ({type(e).__name__})")
 
 
 def claim_report(chat_id):
@@ -134,7 +135,7 @@ def send_fallback(notices, chat, text, what, fallback, *, exact=False, trace_id=
     sent = notices.send_text(Origin(chat), text, **kw)
     ids = sent.ids or []
     action = "mailchat.fallback" if what[0] in ("mail", "peer_mail") else "chat_delivery.fallback"
-    tracing.write_action("chat_delivery", action, "ok" if ids else "error", reason,
+    tracing.write_action("chat_delivery", action, "ok" if sent.complete else "error", reason,
                          tracing.valid_trace_id(trace_id) or tracing.current_trace_id() or tracing.new_trace_id(),
                          kind=what[0])
     try:
@@ -176,7 +177,7 @@ def send(notices, chat_id, text, owner, what, *, exact=False, check_migration=No
             return replace(moved, reason=reason, moved_to=new, asked=str(chat_id))
         if moved.failure:
             reason = moved.failure.reason
-        elif alternate:
+        else:
             # The migrated send may already have landed. Only a definite refusal can reroute the card.
             return replace(moved, asked=str(chat_id))
     if alternate:

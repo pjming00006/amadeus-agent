@@ -17,6 +17,7 @@ TELEGRAM_ADAPTERS = {
     "telegram_api.py",
     "telegram_bridge.py",
     "telegram_format.py",
+    "telegram_failures.py",
     "telegram_groups.py",
     "telegram_notices.py",
     "telegram_preview.py",
@@ -295,7 +296,7 @@ class RepoTidyTest(unittest.TestCase):
                 self.assertNotIn(needle, handler, "Telegram code goes in telegram_bot.py")
         self.assertNotRegex(code_only(handler), UPDATE_FIELDS, "read updates in telegram_inbound.py / telegram_bot.py")
         # The check itself works: the adapter has each of them.
-        adapter = (WAKE_BOT / "telegram_bot.py").read_text()
+        adapter = (WAKE_BOT / "telegram_bot.py").read_text() + (LIB / "chat/telegram_failures.py").read_text()
         for needle in WAKE_BOT_HANDLER_TELEGRAM:
             self.assertIn(needle, adapter)
 

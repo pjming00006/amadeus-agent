@@ -136,13 +136,13 @@ class OwnerCardTest(unittest.TestCase):
         text = "🧾 Run?\n" + detail
         card = cards.Card(42, text, base.actions, detail=detail)
         refused = {"ok": False, "error_code": 400, "description": "can't parse entities"}
-        with mock.patch.object(telegram_bot, "telegram_api", side_effect=[refused, {"ok": True}]) as send:
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=[refused, {"ok": True, "result": {"message_id": 7}}]) as send:
             self.assertTrue(cards.send(card).ok)
             first, retry = [c.kwargs for c in send.call_args_list]
             self.assertEqual(first.pop("entities")[0]["type"], "expandable_blockquote")
             self.assertEqual(first, retry)
         error = urllib.error.HTTPError("test", 400, "Bad request", {}, io.BytesIO(json.dumps(refused).encode()))
-        with mock.patch.object(telegram_bot, "telegram_api", side_effect=[error, {"ok": True}]) as send:
+        with mock.patch.object(telegram_bot, "telegram_api", side_effect=[error, {"ok": True, "result": {"message_id": 7}}]) as send:
             self.assertTrue(cards.send(card).ok)
             self.assertNotIn("entities", send.call_args.kwargs)
         with mock.patch.object(telegram_bot, "telegram_api", return_value=None) as send:
@@ -161,9 +161,9 @@ class OwnerCardTest(unittest.TestCase):
     def test_try_send_tells_a_refusal_from_no_answer(self):
         card = cards.Card(42, "⏰ Change task settings?")
         with mock.patch.object(telegram_bot, "telegram_api", return_value={"ok": False, "error_code": 403, "description": "no"}):
-            self.assertEqual(cards.try_send(card), cards.Sent(False, None, "no", True))
+            self.assertEqual(cards.try_send(card), cards.Sent(False, None, "cannot post in this chat", True))
         with mock.patch.object(telegram_bot, "telegram_api", side_effect=OSError):
-            self.assertEqual(cards.try_send(card), cards.Sent(False))
+            self.assertEqual(cards.try_send(card), cards.Sent(False, error="outcome unknown"))
 
 
 if __name__ == "__main__":

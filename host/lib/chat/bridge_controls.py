@@ -187,7 +187,7 @@ class Controls:
             chat = self.chat_copy(chat_id)
             delivered = self.notices.send_text(owner_notice.Origin(chat_id),
                                                self.tb.agent_report(chat, self.tb.chat_agents()),
-                                               buttons=[(BUTTON["capabilities"], "chat:capabilities")]).ids
+                                               buttons=[(BUTTON["capabilities"], "chat:capabilities")]).complete
             return ("ok", None) if delivered else ("error", "send_failed")
 
         threading.Thread(target=self.control, args=(body, "agent", run), daemon=True).start()
@@ -202,7 +202,7 @@ class Controls:
             tracing.write_action("bridge", "bridge.capabilities", "refused", "profile_unavailable", body["trace_id"])
             return
         report = named_profiles.report(dest, cfg)
-        sent = self.notices.send_text(owner_notice.Origin(chat_id), capability_card.render(report, dest.label)).ids
+        sent = self.notices.send_text(owner_notice.Origin(chat_id), capability_card.render(report, dest.label)).complete
         tracing.write_action("bridge", "bridge.capabilities", "ok" if sent else "error",
                              None if sent else "send_failed", body["trace_id"],
                              destination=report.destination.id)
@@ -338,7 +338,7 @@ class Controls:
         # Prepare the snapshot and /chats numbering in command order. Only the
         # send and its outcome trace can wait for delivery on a separate thread.
         def send():
-            sent = self.notices.send_text(owner_notice.Origin(body["chat_id"]), report, buttons=buttons).ids
+            sent = self.notices.send_text(owner_notice.Origin(body["chat_id"]), report, buttons=buttons).complete
             return ("ok", None) if sent else ("error", "send_failed")
 
         self.post(self.control, body, name, send)

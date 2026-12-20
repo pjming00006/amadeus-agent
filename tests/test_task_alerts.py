@@ -155,7 +155,7 @@ class AlertTest(unittest.TestCase):
 
     # --- the task's chat is gone (lib/chat/chat_delivery.py) ---
 
-    KICKED = "Forbidden: bot was kicked from the group chat"
+    KICKED = "bot was kicked"
 
     def test_a_gone_chat_sends_the_result_to_the_owner_and_emails(self):
         self.tg.refuse["-1009"] = FakeTelegram.GONE
@@ -192,7 +192,7 @@ class AlertTest(unittest.TestCase):
         self.assertEqual([m["chat_id"] for m in self.tg.sent], [-1009, "-1001234"])
         self.assertNotIn("↪️", self.tg.sent[-1]["text"], "the same group: no note")
         self.assertEqual(self.reports, [(("task", "t1"), "-1009",
-                                         "Bad Request: group chat was upgraded to a supergroup chat")])
+                                         "group upgraded to a supergroup")])
         self.assertEqual(self.emails, [], "the Lambda moves the task to the new id")
         self.assertIn("-1001234", state)
 

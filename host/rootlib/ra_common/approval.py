@@ -202,6 +202,17 @@ def request_chat(environ=None):
     return int(v) if CHAT_ID(v) else None
 
 
+def notify(invoke, payload):
+    """True means delivered, False allows bridge fallback, None withholds a possible duplicate."""
+    try:
+        invoke(payload)
+    except Refused:
+        return False
+    except Failed:
+        return None
+    return True
+
+
 def notice_result(text, code, notified):
     """Carry the same secondary section to the bridge if the direct notice failed."""
     return with_chat({"text": text, "ok": code == 0, "notified": notified}, None)
@@ -285,6 +296,15 @@ def chat_config(env_file):
     return cfg
 
 
+def invoke_options(payload):
+    """A lost Lambda response can leave a posted card. Never replay a delivery invocation."""
+    task = payload.get("task_request") or {}
+    if task.get("action") in signed.SIGNED_ACTIONS or any(key.endswith(("_notice", "_proposal")) for key in payload):
+        from botocore.config import Config
+        return {"config": Config(retries={"total_max_attempts": 1})}
+    return {}
+
+
 def invoke_bot(payload, env_file, cfg=None):
     """Direct-invoke the wake-bot Lambda (function name from /<name>/chat, or cfg when the tool read it already)
     with the instance role. Returns its reply. Failed when it can't be reached; Refused (exit 3 in every tool)
@@ -293,13 +313,17 @@ def invoke_bot(payload, env_file, cfg=None):
         cfg = chat_config(env_file)
     boto3, region, _ = aws(env_file)
     try:
-        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
-                                                               Payload=json.dumps(payload).encode())
+        client = boto3.client("lambda", region_name=region, **invoke_options(payload))
+        r = client.invoke(FunctionName=cfg["function_name"], Payload=json.dumps(payload).encode())
         out = json.loads(r["Payload"].read() or b"null")
     except Exception as e:  # noqa: BLE001
-        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
-    if not isinstance(out, dict) or not out.get("ok"):
-        raise Refused(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
+        raise Failed(f"couldn't reach the Telegram bot ({type(e).__name__})") from None
+    if not isinstance(out, dict) or out.get("ok") is not True:
+        if any(key.endswith("_notice") for key in payload) and not (
+                isinstance(out, dict) and out.get("ok") is False and out.get("fallback_safe") is True):
+            raise Failed("couldn't confirm notice delivery")
+        reason = out.get("error") if isinstance(out, dict) else None
+        raise Refused(f"the Telegram bot didn't take it: {reason or 'no confirmation'}")
     return out
 
 

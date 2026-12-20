@@ -80,7 +80,8 @@ class ScheduleStoreTest(unittest.TestCase):
                 (tasks, "TZ_NAME", "America/Los_Angeles"), (tasks, "now_utc", lambda: tasks.utc(self.now)),
                 (chats, "owner_in", lambda chat: True), (tasks.pysecrets, "token_hex", lambda n: "ab" * n),
                 (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
-                (telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
+                (telegram_bot, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or
+                    {"ok": True, "result": {"message_id": len(self.sent)} if method == "sendMessage" else True}),
                 (h, "send_to_bridge", self.queued.append), (h, "ensure_running", lambda *a, **kw: None)):
             self.enterContext(mock.patch.object(mod, k, v))
         self.enterContext(mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "42"}))

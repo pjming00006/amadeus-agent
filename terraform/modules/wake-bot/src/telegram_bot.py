@@ -1,7 +1,6 @@
 """Telegram adapter for the wake bot's entry: the Bot API client and the Telegram webhook (POST /telegram).
 
-Bot API: telegram_api() calls a method with the bot token (raises on any failure); telegram_answer() is the same but
-a refusal (HTTP 4xx) comes back as Telegram's own JSON answer, and None when Telegram couldn't be reached.
+Bot API: telegram_answer() guards the raw telegram_api transport. The shared policy interprets the reply.
 webhook_call() is a Bot API call as the webhook's response body instead (no extra request, no bot token).
 telegram_cards.py and telegram_chats.py call these; handler.py has no Bot API client or update parsing.
 
@@ -20,10 +19,9 @@ plus a result line), chat_body (the bridge's queue body about the tapped message
 
 import json
 import os
-import urllib.error
-import urllib.request
 
 import handler as h
+from chat import telegram_failures as failures
 from telegram_inbound import group_chat
 from tgfmt import result_edit, title_entities
 
@@ -37,29 +35,20 @@ _webhook_checked = False  # ensure_webhook() asked for in this execution environ
 
 def telegram_api(method, **params):
     token = h.secret("telegram-bot-token")
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        data=json.dumps(params).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+    return failures.post(f"https://api.telegram.org/bot{token}/{method}", params, 10)
 
 
 def telegram_answer(method, **params):
-    """telegram_api, but a refusal (HTTP 4xx) comes back as Telegram's JSON answer ({"ok": false, "description",
-    "parameters": {"migrate_to_chat_id"}}) instead of raising. None when Telegram couldn't be reached."""
-    try:
-        return telegram_api(method, **params)
-    except urllib.error.HTTPError as e:
-        try:
-            answer = json.loads(e.read())
-        except Exception:  # noqa: BLE001
-            answer = None
-        return answer if isinstance(answer, dict) else {"ok": False, "error_code": e.code,
-                                                        "description": f"HTTP {e.code}"}
-    except Exception as e:  # noqa: BLE001
-        print(f"{method} failed: {e.__class__.__name__}")
-        return None
+    """One attempt. No flood waits or transport retries in a webhook."""
+    return failures.receive(lambda: telegram_api(method, **params))
+
+
+def action(operation, method, **params):
+    answer = telegram_answer(method, **params)
+    decision = failures.decide(operation, answer)
+    if not decision.ok:
+        print(f"{method} failed: {decision.reason}")
+    return decision.ok
 
 
 def titled(text, extra):
@@ -73,7 +62,7 @@ def titled(text, extra):
 
 
 def webhook_call(method, **params):
-    """A Bot API call as the webhook's response body (no extra request, no bot token)."""
+    """No acknowledgement from Telegram. The HTTP status only accepts the incoming update."""
     return h.http(200, json.dumps({"method": method, **params}), "application/json")
 
 
@@ -81,7 +70,7 @@ def webhook_call(method, **params):
 
 def answer_callback(cq, text):
     """Acknowledge a button tap (Telegram shows `text` as a toast; it allows 200 characters)."""
-    return telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
+    return action("callback", "answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
 
 
 def callback_parts(cq):
@@ -159,18 +148,24 @@ def check_webhook_once():
     try:
         h.invoke_self({"webhook_check": True})
     except Exception as e:  # noqa: BLE001  (a reply to the owner matters more)
-        print(f"webhook check not started: {e!r}")
+        print(f"webhook check not started: {type(e).__name__}")
 
 
 def ensure_webhook():
     """Re-register the webhook (same URL and secret) when Telegram's allowed_updates lacks one of
     ALLOWED_UPDATES, e.g. message_reaction on an install set up before reactions. No drop_pending_updates:
     nothing queued at Telegram is lost. -> True if it re-registered."""
-    info = telegram_api("getWebhookInfo").get("result") or {}
-    url, have = info.get("url") or "", info.get("allowed_updates")
-    if not url.endswith("/telegram") or (have and set(ALLOWED_UPDATES) <= set(have)):
+    answer = telegram_answer("getWebhookInfo")
+    status = failures.decide("read", answer)
+    info = answer["result"] if status.ok else None
+    if not isinstance(info, dict):
+        print(f"getWebhookInfo failed: {status.reason or 'invalid response'}")
         return False
-    r = telegram_api("setWebhook", url=url, secret_token=h.secret("telegram-webhook-secret"),
-                     allowed_updates=ALLOWED_UPDATES)
-    print(f"webhook re-registered with allowed_updates {ALLOWED_UPDATES}: {r.get('ok')}")
-    return bool(r.get("ok"))
+    url, have = info.get("url"), info.get("allowed_updates")
+    if not isinstance(url, str) or not url.endswith("/telegram"):
+        return False
+    if have is not None and (not isinstance(have, list) or not all(isinstance(v, str) for v in have)
+                             or set(ALLOWED_UPDATES) <= set(have)):
+        return False
+    return action("setup", "setWebhook", url=url, secret_token=h.secret("telegram-webhook-secret"),
+                  allowed_updates=ALLOWED_UPDATES)

@@ -197,10 +197,13 @@ def show(notices, chat_id, info, target, trace_id, threshold=None):
     from chat import bridge_buttons  # not at import: bridge_buttons -> devjobs -> chat_turn -> this module
 
     keyboard = bridge_buttons.reply_buttons()
-    if mid and notices.edit_text(owner_notice.Origin(chat_id), mid, text, html=how,
-                                 buttons=keyboard if has_pair else None):
-        tracing.write_action("bridge", action, "ok", None, trace_id, mode="edit", **meta)
-        return True
+    if mid:
+        edited = notices.edit_text(owner_notice.Origin(chat_id), mid, text, html=how,
+                                   buttons=keyboard if has_pair else None)
+        if edited is not False:
+            tracing.write_action("bridge", action, "ok" if edited else "error",
+                                 None if edited else "delivery_unconfirmed", trace_id, mode="edit", **meta)
+            return bool(edited)
     ids = notices.send_text(owner_notice.Origin(chat_id), card(info), buttons=keyboard, silent=True).ids
     ok = ids is None or bool(ids)
     tracing.write_action("bridge", action, "ok" if ok else "error", "edit_failed" if mid else how,

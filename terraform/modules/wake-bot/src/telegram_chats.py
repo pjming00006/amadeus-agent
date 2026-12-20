@@ -11,12 +11,12 @@ import re
 
 import handler as h
 import telegram_bot as tb
+from chat.telegram_failures import decide, membership_status
 from chats import Destination, State
 from tgfmt import shorten
 
 PLATFORM = "telegram"
 CHAT_ID = re.compile(r"-?[0-9]{1,20}")
-MEMBER = ("creator", "administrator", "member", "restricted")
 TITLE_MAX = 64
 
 
@@ -35,7 +35,8 @@ def group(destination):
 
 def title_of(answer):
     """The title in getChat's answer, on one line."""
-    title = (answer.get("result") or {}).get("title") if isinstance(answer, dict) and answer.get("ok") else None
+    info = answer["result"] if decide("read", answer).ok else None
+    title = info.get("title") if isinstance(info, dict) else None
     return shorten(" ".join(str(title).split()), TITLE_MAX) if title else None
 
 
@@ -56,8 +57,9 @@ def owner_in(destination):
         return False
     for uid in sorted(h.ALLOWED_USER_IDS):
         r = tb.telegram_answer("getChatMember", chat_id=int(str(destination)), user_id=int(uid))
-        status = ((r or {}).get("result") or {}).get("status") if isinstance(r, dict) and r.get("ok") else None
-        if status in MEMBER:
+        if decide("read", r).delay:
+            return False
+        if membership_status(r):
             return True
     return False
 
@@ -67,15 +69,15 @@ def migrated_to(destination, answer):
     Telegram's migrate_to_chat_id on a getChat refusal, or, when getChat still answers for a basic group (type
     "group" or none), on getChatMember's refusal for an allowlisted user: the one call seen to carry it live
     (2026-12-04, the dev chat). Whether getChat refuses an old group is unverified."""
-    if not answer.get("ok"):
-        new = (answer.get("parameters") or {}).get("migrate_to_chat_id")
-    elif (answer.get("result") or {}).get("type") not in (None, "group") or not h.ALLOWED_USER_IDS:
-        return None
-    else:
-        r = tb.telegram_answer("getChatMember", chat_id=int(str(destination)),
-                               user_id=int(sorted(h.ALLOWED_USER_IDS)[0]))
-        new = (r.get("parameters") or {}).get("migrate_to_chat_id") \
-            if isinstance(r, dict) and not r.get("ok") else None
+    status = decide("read", answer)
+    if status.ok:
+        info = answer["result"]
+        if not isinstance(info, dict) or info.get("type") not in (None, "group") or not h.ALLOWED_USER_IDS:
+            return None
+        member = tb.telegram_answer("getChatMember", chat_id=int(str(destination)),
+                                    user_id=int(sorted(h.ALLOWED_USER_IDS)[0]))
+        status = decide("read", member)
+    new = status.moved_to
     new = parse(new) if new else None
     return new if new != destination else None
 
@@ -84,9 +86,10 @@ def state(destination, *, follow=True):
     if parse(destination) is None:
         return State()
     answer = tb.telegram_answer("getChat", chat_id=int(str(destination)))
-    if not isinstance(answer, dict):
+    status = decide("read", answer)
+    if status.outcome in ("unknown", "limited") or (status.ok and not isinstance(answer["result"], dict)):
         return State()
     new = migrated_to(destination, answer) if follow else None
-    if answer.get("ok"):
+    if status.ok:
         return State(title_of(answer), not new, new)
-    return State(None, False, new, answer.get("description"))
+    return State(None, False, new, status.reason)

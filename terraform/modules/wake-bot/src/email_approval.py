@@ -228,7 +228,7 @@ def handle_proposal(req, kind="email"):
     r = send_routed(card, asked=asked, kind=kind, reason=reason, trace_id=req.get("trace_id"),
                     separate_line=separate_line)
     if not r.ok:
-        return {"ok": False, "error": f"Telegram refused the message: {r.error}"}
+        return {"ok": False, "error": f"Card delivery failed: {r.error}"}
     tell_moved(moved_from)
     print(f"{kind} request {did} shown to the owner in chat {chat}")
     return {"ok": True, "message_id": r.message}
@@ -252,6 +252,9 @@ def handle_notice(req, kind="email"):
         text = with_note(text, line)
     result = send_routed(cards.Card(chat, text, style=cards.TITLED, detail=detail), asked=asked, kind=kind, reason=reason,
                          trace_id=req.get("trace_id"))
+    # The bridge can only repeat a refused notice in the very same verified chat.
+    if result.refused and not result.retry_after and chat == asked:
+        return {"ok": False, "fallback_safe": True}
     return {"ok": result.ok}
 
 

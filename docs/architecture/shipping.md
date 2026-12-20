@@ -93,6 +93,12 @@ titles shipped (from the merge commits), what restarted, what restarts later, in
 how long it took; ❌ with where it stopped, one plain reason, the state it leaves (nothing changed, infra
 updated, host rolled back) and the log link. Raw logs stay in the build log (`deploy-logs` on the host).
 
+The compressed build script also embeds the activity schema and the shared
+[Telegram delivery rules](chat-channels.md#other-telegram-callers) from the laptop checkout.
+CodeBuild runs the embedded copy with isolated Python. To update it, run `make apply ENV=deployer`
+from the merged checkout on the laptop before `/deploy <merge sha>`. The host and wake bot
+get their copies with the regular deploy. No webhook setup rerun is needed.
+
 CodeBuild and laptop prod applies check the saved Terraform plan before applying it. A
 rollback that would restore the host role's Telegram access stops before any changes.
 Use the [instance switch instructions](instance-switches.md#aws-access-and-rollback)

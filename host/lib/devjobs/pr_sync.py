@@ -412,12 +412,21 @@ def _scan(dj, repo, repo_dir, notices, chat_id, gh, owner=None, note=None, trace
         rs["live"] = None
         if not target:
             return None, meta, snap
+        if rs.get("unconfirmed") == [target["number"], base_sha]:
+            meta["card"] = "unconfirmed"
+            return None, meta, snap
+        rs.pop("unconfirmed", None)
         card = secrets.token_hex(4)
         text, buttons = card_message(repo, base, base_sha, dict(target, **extra), card, len(waiting))
         sent = notices.send_dev(chat_id, text, owner, ("devchat", f"pr{target['number']}"), note,
                                 buttons=buttons, trace_id=trace_id)
         ids = sent.ids
-        if ids == []:  # Telegram refused it: try again on the next event
+        if sent.may_have_arrived and not sent.complete:
+            # A tap still needs a confirmed message ID. Suppress a duplicate for this pull request and base.
+            rs["unconfirmed"] = [target["number"], base_sha]
+            meta["card"] = "unconfirmed"
+            return None, meta, snap
+        if ids == []:
             meta["card"] = "refused"
             return None, meta, snap
         if sent.reason or note:

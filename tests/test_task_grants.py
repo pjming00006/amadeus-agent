@@ -76,7 +76,8 @@ class LambdaGrantsTest(unittest.TestCase):
             (wake.eventbridge_schedules, {"sched": self.sched, "migrate_one_time": mock.Mock()}),
             (tasks, {"TZ_NAME": str(wake.LA), "now_local": lambda: self.now, "now_utc": lambda: tasks.utc(self.now)}),
             (tasks.email_approval, {"approval_key": lambda: support.SIGN_KEY}),
-            (wake.telegram_bot, {"telegram_api": lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}}),
+            (wake.telegram_bot, {"telegram_api": lambda method, **kw: self.sent.append((method, kw)) or
+                    {"ok": True, "result": {"message_id": len(self.sent)} if method == "sendMessage" else True}}),
             (wake.h, {"ALLOWED_USER_IDS": {"42"}, "send_to_bridge": mock.Mock(), "ensure_running": mock.Mock()}),
             (wake.chats, {"owner_in": lambda chat: str(chat) in ("7", "42"), "title": lambda chat: None}),
         ):
@@ -315,10 +316,11 @@ class RootRecordTest(unittest.TestCase):
                                     clear=True), \
                     mock.patch.object(agent_tasks.host_config, "chat_config", lambda **k: cfg), \
                     mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-                    mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                    mock.patch.object(agent_tasks.host_config, "aws_client", return_value=Lam()) as client, \
                     mock.patch.object(agent_tasks.tracing, "write_action") as write, \
                     mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", io.StringIO()):
                 self.assertEqual(agent_tasks.main(), 1)
+                self.assertEqual(client.call_args.kwargs["config"].retries, {"total_max_attempts": 1})
                 self.assertEqual(sent[-1].get("origin_task"), want)
                 self.assertEqual(sent[-1]["origin_kind"], kind)
                 meta = write.call_args.kwargs

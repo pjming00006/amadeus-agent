@@ -746,7 +746,8 @@ class FakeTelegram:
                           "markdown": markdown, "silent": silent, "title": title, "ids": ids})
         if refused:
             if errors is not None:
-                errors.append(refused)
+                from chat.telegram_failures import decide
+                errors.append(decide("create", refused))
             return []
         return ids if self.ids else None
 
@@ -830,6 +831,8 @@ class FakeBotAPI:
                 return {"ok": True, "result": len(members) + 1}
             status = "member" if str(params.get("user_id")) in members else "left"
             return {"ok": True, "result": {"status": status, "user": {"id": params.get("user_id")}}}
+        if method == "answerCallbackQuery":
+            return {"ok": True, "result": True}
         return {"ok": True, "result": {"message_id": len(self.calls)}}
 
     def sent(self, method="sendMessage"):

@@ -441,7 +441,10 @@ class Overview:
                     mode = "repin"
         if not mid:
             mode = "create" if mode == "edit" else mode
-            mid, pin_reason = self.create(owner, text)
+            if st.get("sending"):
+                tracing.write_action("bridge", "overview.refresh", "error", "send_unconfirmed", trace, mode=mode)
+                return "error"
+            mid, pin_reason = self.create(owner, text, st)
             if not mid:
                 tracing.write_action("bridge", "overview.refresh", "error", "send_failed", trace, mode=mode, **counts)
                 return "error"
@@ -453,10 +456,16 @@ class Overview:
                                  mode=mode, **counts)
         return mode
 
-    def create(self, owner, text):
+    def create(self, owner, text, st):
         """Send and pin silently. Return the message ID and any pin failure code."""
+        st.update(sending=True, message_id=None)
+        save(st)
         answer = self.bridge.notices.send_card(owner_notice.Origin(owner), text, markdown=True)
         mid = int(answer.message.message_id) if answer.message else None
+        if mid or answer.definitively_refused:
+            st.pop("sending")
+            st["message_id"] = mid
+            save(st)
         if mid:
             pinned = self.bridge.groups.pin(owner, mid)
             if not pinned.ok:
@@ -485,7 +494,10 @@ class Overview:
         trace = tracing.new_trace_id()
         with _lock:
             st = load()
-            if not word:
+            if not word or (word == "on" and st.get("sending")):
+                if st.get("sending"):
+                    return notice("⚠️ Overview delivery unconfirmed",
+                                  "Check your private chat. Use /overview off then /overview on to create a new one.")
                 return notice("📌 Overview", ("Status", "on" if st["on"] else "off"),
                               "A pinned message in your private chat with what waits for you, dev jobs and tasks due.",
                               "/overview on or /overview off switches it.")

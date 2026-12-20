@@ -1,4 +1,4 @@
-"""Unattended messages to a chat that's gone (host/lib/chat/chat_delivery.py, telegram_api.chat_gone): which refusals
+"""Unattended messages to a chat that's gone (host/lib/chat/chat_delivery.py, telegram_failures.decide): which refusals
 count, the Telegram client stops at the first one, the owner's private chat gets it with a note, a migrated group
 gets it at its new id, and the Lambda hears about it. Task runs and their email: test_task_alerts.py; decision
 turns: test_chat_decisions.py. No network, no AWS.
@@ -21,7 +21,7 @@ from chat import chat_delivery, chat_titles  # noqa: E402
 import host_config  # noqa: E402
 from tracing import tracing  # noqa: E402
 from devjobs import job_failures  # noqa: E402
-from chat import telegram_api  # noqa: E402
+from chat import telegram_api, telegram_failures  # noqa: E402
 
 OWNER = "42"
 MIGRATED = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1001234},
@@ -40,14 +40,14 @@ class ChatGoneTest(unittest.TestCase):
                 (MIGRATED, "-1001234")]
         for answer, new in gone:
             with self.subTest(answer=answer):
-                reason, moved = telegram_api.chat_gone(answer)
-                self.assertTrue(reason)
-                self.assertEqual(moved, new)
+                status = telegram_failures.decide("create", answer)
+                self.assertTrue(status.chat_reason)
+                self.assertEqual(status.moved_to, int(new) if new else None)
         for answer in (None, {"ok": True, "result": {"message_id": 1}},
                        {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"},
                        {"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 5"}):
             with self.subTest(answer=answer):
-                self.assertIsNone(telegram_api.chat_gone(answer))
+                self.assertFalse(telegram_failures.decide("create", answer).chat_reason)
 
     def test_the_client_stops_at_a_gone_chat_and_reports_it(self):
         tg = telegram_api.Telegram("TOKEN")
@@ -56,16 +56,16 @@ class ChatGoneTest(unittest.TestCase):
         errors = []
         self.assertEqual(tg.send(-5, "**Hi**\n\n" + "word " * 2000, markdown=True, errors=errors), [])
         self.assertEqual(len(calls), 1, "no plain-text retry, no further parts")
-        self.assertEqual(errors, [FakeTelegram.GONE])
+        self.assertEqual(errors, [telegram_failures.decide("create", FakeTelegram.GONE)])
 
-    def test_other_refusals_still_retry_as_plain_text(self):
+    def test_recovered_format_refusal_leaves_no_terminal_error(self):
         tg = telegram_api.Telegram("TOKEN")
         answers = [{"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"},
                    {"ok": True, "result": {"message_id": 7}}]
         tg.call = lambda method, **params: answers.pop(0)
         errors = []
         self.assertEqual(tg.send(-5, "**Hi**", markdown=True, errors=errors), [7])
-        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors, [])
 
 
 class DeliveryTest(unittest.TestCase):
@@ -97,7 +97,7 @@ class DeliveryTest(unittest.TestCase):
                          "↪️ Sent here: job ab12cd chat is not usable (bot removed); "
                          "Run /devchat here in the group for future job messages.\nReason: x")
         self.assertEqual(tg.sent[-1]["buttons"], [("Retry", "chat:retry:ab12cd")], "the same buttons")
-        self.assertEqual(self.reports, [(("jobfail", "ab12cd"), "-5", FakeTelegram.GONE["description"], OWNER)])
+        self.assertEqual(self.reports, [(("jobfail", "ab12cd"), "-5", "bot was kicked", OWNER)])
 
     def test_the_owners_own_chat_has_no_fallback(self):
         tg = FakeTelegram(ids=True, refuse={OWNER: FakeTelegram.GONE})
@@ -115,14 +115,14 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(tg.sent[-1]["text"], "⏰ One time: reminder\nRent the car", "the same text, no note")
         self.assertEqual((sent.chat_id, sent.moved_to, sent.fell_back, len(sent.ids)), ("-1001234", "-1001234", False, 1))
         recorded.assert_called_once_with(-5, "-1001234")
-        self.assertEqual(self.reports, [(("task", "tf234"), "-5", MIGRATED["description"], "-1001234")])
+        self.assertEqual(self.reports, [(("task", "tf234"), "-5", "group upgraded to a supergroup", "-1001234")])
 
     def test_a_migrated_group_that_fails_too_falls_back_to_the_owner(self):
         tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED, "-1001234": FakeTelegram.GONE})
         sent = chat_delivery.send(notice_sender(tg), -5, "t", OWNER, ("followup", "f1a2b"))
         self.assertEqual([m["chat_id"] for m in tg.sent], [-5, "-1001234", OWNER])
         self.assertTrue(sent.fell_back)
-        self.assertEqual(sent.reason, FakeTelegram.GONE["description"])
+        self.assertEqual(sent.reason, "bot was kicked")
         self.assertEqual(tg.texts()[-1].splitlines()[1], "↪️ Sent here: follow-up f1a2b chat is not usable "
                          "(group moved to a new id); Ask the agent to move the follow-up to the new group.")
 
@@ -167,7 +167,7 @@ class DeliveryTest(unittest.TestCase):
                     for body in ("First", "Second"):
                         sent = chat_delivery.send(notice_sender(tg), chat, body, OWNER, ("mail", "t1"))
                         self.assertTrue(sent.fell_back)
-                    report.assert_called_once_with(("mail", "t1"), str(chat), FakeTelegram.GONE["description"],
+                    report.assert_called_once_with(("mail", "t1"), str(chat), "bot was kicked",
                                                    sent_to=OWNER, notice_only=False, daily_fallback=True,
                                                    platform="telegram")
                 self.assertEqual([s["chat_id"] for s in tg.sent], [chat, OWNER, chat, OWNER])
@@ -185,7 +185,7 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(report.call_args_list, [
             mock.call(("mail", "mail1"), "-5", "check_failed", sent_to=OWNER, notice_only=True, daily_fallback=True,
                   platform="telegram"),
-            mock.call(("task", "t1"), "-5", FakeTelegram.GONE["description"], sent_to=OWNER, notice_only=False,
+            mock.call(("task", "t1"), "-5", "bot was kicked", sent_to=OWNER, notice_only=False,
                       daily_fallback=True, platform="telegram"),
         ])
 

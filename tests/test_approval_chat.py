@@ -75,7 +75,7 @@ class RoutingTest(unittest.TestCase):
 
         def migrated(method, **params):
             if method == "getChatMember":
-                return {"ok": False, "parameters": {"migrate_to_chat_id": -1009}}
+                return {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1009}}
             return original(method, **params)
 
         with mock.patch.object(telegram_bot, "telegram_api", migrated), mock.patch.object(ea.activity, "record") as record:

@@ -138,9 +138,11 @@ class FakeBoto3:
         self.reply, self.error, self.payloads = reply, error, []
         self.cfg = {"function_name": "bot"} if cfg is None else cfg
 
-    def client(self, name, region_name=None):
+    def client(self, name, region_name=None, config=None):
         if name == "ssm":
             return types.SimpleNamespace(get_parameter=lambda Name: {"Parameter": {"Value": json.dumps(self.cfg)}})
+
+        self.config = config
 
         def invoke(FunctionName, Payload):
             if self.error:
@@ -164,6 +166,7 @@ class InvokeBotTest(unittest.TestCase):
             fake = FakeBoto3({"ok": True, "id": "x"})
             self.assertEqual(self.call(name, fake), {"ok": True, "id": "x"}, name)
             self.assertEqual(fake.payloads, [{"x": 1}], name)
+            self.assertIsNone(fake.config)
             for reply in ({"ok": False, "error": "not the owner's chat"}, None, ["ok"]):
                 with self.assertRaisesRegex(Refused, "didn't take it", msg=name):
                     self.call(name, FakeBoto3(reply))
@@ -173,6 +176,17 @@ class InvokeBotTest(unittest.TestCase):
             self.assertIn("couldn't reach the Telegram bot", str(cm.exception))
             with self.assertRaisesRegex(Failed, "isn't set up", msg=name):
                 self.call(name, FakeBoto3({"ok": True}, cfg={}))
+
+    def test_only_an_explicit_safe_refusal_allows_the_bridge_to_repeat_a_notice(self):
+        payload = {"email_notice": {"text": "private"}}
+        for reply, expected in (({"ok": False}, None), (None, None), ({"ok": True}, True),
+                                ({"ok": False, "fallback_safe": True}, False)):
+            fake = FakeBoto3(reply)
+            with mock.patch.object(approval, "aws", return_value=(fake, "region", None)):
+                result = approval.notify(lambda body: approval.invoke_bot(body, None, {"function_name": "bot"}), payload)
+            self.assertIs(result, expected)
+            self.assertEqual(fake.payloads, [payload])
+            self.assertEqual(fake.config.retries, {"total_max_attempts": 1})
 
     def test_refused_is_exit_3_failed_exit_1_in_every_tool(self):
         self.assertFalse(issubclass(Refused, Failed))

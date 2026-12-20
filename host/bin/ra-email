@@ -1538,12 +1538,9 @@ def cmd_approval(stdin):
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
     notified = quota is None
-    try:
-        if show and quota is None:
-            invoke_bot({"email_notice": approval.with_chat(
-                {"text": text}, chat, trace_id=current_trace_id())})
-    except (Failed, Refused):  # not reached, or the bot refused it
-        notified = False
+    if show and quota is None:
+        notified = approval.notify(invoke_bot, {"email_notice": approval.with_chat(
+            {"text": text}, chat, trace_id=current_trace_id())})
     result = approval.notice_result(text, code, notified)
     if quota is not None:
         result.update(quota_refusal=True, preview=quota.preview, quota_footer=quota.footer,

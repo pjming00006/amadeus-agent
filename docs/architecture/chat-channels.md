@@ -269,6 +269,7 @@ Only these files under `host/lib/chat/` may call the Telegram Bot API directly o
 
 - `telegram_api.py`
 - `telegram_bridge.py` (only `main`, which makes the client at startup)
+- `telegram_failures.py`
 - `telegram_format.py`
 - `telegram_groups.py`
 - `telegram_notices.py`
@@ -408,14 +409,25 @@ Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
 **Delivery failures**
 
 `chat.telegram_failures.decide(operation, answer, formatted=…, retried=…)` returns the outcome,
-delay and retry decision for a create, edit, draft or delete. The module ships with the wake bot.
+safe reason, known message ID, migration target, delay and retry eligibility. Both clients use
+the same [Bot API response](https://core.telegram.org/bots/api#making-requests) checks.
+Creates and uploads need a positive integer message ID. A matching 4xx refusal can explain
+what failed. A timeout, 5xx, contradictory status or unreadable reply leaves the outcome unknown.
+The adapters never log the URL, exception text, request or raw description.
+
+Telegram documents [migration IDs and flood delays](https://core.telegram.org/bots/api#responseparameters).
+Exact English error phrases and which lookup reports a migration are assumptions tested offline.
+Only recognized formatting errors on a formatted request allow a plain version. Optional entities
+can be removed once while keeping the visible text, destination and buttons identical. Only edits
+of a known message accept “message is not modified” as success.
+
+**Normal and live replies**
+
 `deliver` applies the policy to synchronous calls outside the bridge lock. Its optional flood
 callback can interrupt the wait. Preview updates use a timer to retry the latest value once.
 The bridge prepares conversation reports in command order. It delivers reports and idle notices
 on separate threads so the queue can still dispatch Stop. Other inline controls and feature ticks
 keep their single attempt on the poll thread.
-A dependent PR will move the remaining Telegram clients, including cards and wake-bot calls,
-to this interface.
 
 - Only a confirmed formatting refusal permits plain text. A timeout, transport loss or unreadable
   server response leaves a send uncertain. Delivery stops at that part. The host records only known
@@ -466,13 +478,53 @@ Failure notices do not count as answers. Traces store no text.
 5. Turn streaming off, repeat in both chats and confirm the normal formatted reply arrives with no live
    preview. Restore the previous setting.
 
+## Other Telegram callers
+
+- The host bridge, jobs and task alerts use `telegram_notices` and `telegram_api`.
+  Only a definite chat failure before any part arrived allows migration or private fallback.
+  The same rule applies at the new address. A lost edit or flood limit withholds a replacement
+  idle notice, approval result or PR status. The mail spool retires uncertain sends and traces
+  the failure. PR scans suppress another copy for the same conflict or unchanged status.
+  Daily budget and decision wake notices count an uncertain attempt against their daily limit.
+  [To-dos](telegram.md#owner-to-dos-on-the-group-card) stay available for manual resend.
+  [Subscription outcomes](pr-subscriptions.md) follow the same fallback rule.
+- `telegram_groups` checks membership, titles and pins. Group cards and the private overview
+  remember an unconfirmed create across refreshes. Check the chat before resetting the overview
+  with `/overview off` then `/overview on`. Card maintenance and inline sends share a local
+  cooldown per chat. Reads, pins and unpins have no immediate retry. Typing waits until the
+  next refresh or the flood deadline, whichever comes later.
+- `chat_files` uses one `getFile` and streams the binary response with size and completeness
+  checks. `tg-send` uses one multipart upload. Neither repeats a failed transfer.
+- The wake bot packages the same host file as `chat/telegram_failures.py`.
+  `telegram_chats` checks destinations. `telegram_bot` checks and repairs the webhook,
+  and handles callback acknowledgements and edits for `telegram_cards`. They never sleep
+  for a retry. Failed checks leave membership unverified. The existing private approval
+  route still applies before sending.
+- Root tools and `agent-tasks` invoke the wake bot for cards. The SDK makes one invocation
+  attempt for proposals, notices and signed task requests. An unconfirmed outcome never
+  authorizes a second delivery by the bridge. See [approval notices](email-approval.md).
+- Laptop setup uses the same standard-library file for `getMe`, `setWebhook` and
+  `setMyCommands`. [CodeBuild](shipping.md) uses it for deployment results. Both read
+  credentials on stdin and skip flood waits. A setup error stops setup. A notification
+  failure leaves the deployment result alone.
+
+The chat bridge, jobs worker and weekly task report run as the agent under systemd.
+They use the installed host library and existing network access. The weekly report uses
+the notice channel only when email hits its quota. The host Telegram switch still gates access.
+In Codex, `tg-send` keeps workspace network access and its existing trace directory.
+`agent-tasks` runs outside that sandbox for root signing. Root approval tools still invoke
+Lambda without a bot token. The separate `ra-sandbox` has no role in delivery.
+No caller needs new credentials, files outside its package or network permissions.
+Cooldowns are local to a turn or adapter. They do not coordinate separate processes or survive restart.
+
 ## Wake-bot owner cards
 
 Every wake-bot card that asks the owner to tap something goes through one send port,
 `terraform/modules/wake-bot/src/cards.py`. That covers approvals (email, Drive, app, calendar,
 home line, routes, repo), `/sendas`, task confirm/cancel/move cards, task and runtime settings
 cards, and `/deploy` buttons. Command replies and plain notices (such as "Host is up" after
-`/wake`) use the same port. Delivery is synchronous: no queue and no retry.
+`/wake`) use the same port. Direct sends are synchronous. Only the optional entity fallback
+described above can issue a second request.
 
 - **Model.** A `Card` has a destination (an opaque id the adapter gave), text, a style
   (`plain`, `titled` or `html`) and rows of `Action`s. An action has a label, kind, action,
@@ -499,9 +551,11 @@ cards, and `/deploy` buttons. Command replies and plain notices (such as "Host i
   `handle_tap`, and its adapter in `cards.ADAPTERS` (next bullet). It may need to fill
   `Tap.posted_as_chat` (a card shown as sent by a chat, such as a group's anonymous admin), which keeps a group
   tap from being observed as the owner's.
-  A reply is the webhook's response body, so it needs no extra request and no bot token. A long
-  answer is split between its blank-line blocks at 4000 UTF-16 units. The first parts are sent
-  as requests, and the last part is the webhook response, so the order holds.
+  A [method returned in the webhook response](https://core.telegram.org/bots/api#making-requests-when-getting-updates)
+  has no delivery acknowledgement or result. HTTP 200 accepts the update. The bot cannot
+  confirm a reply, edit or toast sent this way. Long answers split at blank lines within
+  4000 UTF-16 units. Each direct send must succeed before the next part. Only the last part
+  uses the webhook response.
 - **Adapter by platform.** `cards.ADAPTERS` maps a platform to its adapter module, as `chats.ADAPTERS` does. A
   card whose destination is a `chats.Destination` (task confirm, cancel and move cards) goes to the adapter of that
   destination's platform, which gets the bare chat id. A bare id (approvals, `/deploy`, command replies) is a Telegram

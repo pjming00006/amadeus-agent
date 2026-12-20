@@ -593,7 +593,7 @@ def queue_wake(bridge, st, where, key, now):
             text = notice("⏳ Decision wake paused", ("Limit", f"{limit} per rolling 24 h and one per conversation every 10 min"),
                           ("Resets", user_settings.local_reset(reset, host_config.zone(bridge.tb.timezone_name()))),
                           "The decision will be included in the conversation’s next turn.")
-            if bridge.notices.send_text(owner_notice.Private(bridge.owner), text, trace_id=trace_id).ids:
+            if bridge.notices.send_text(owner_notice.Private(bridge.owner), text, trace_id=trace_id).may_have_arrived:
                 st["wake_notice_at"] = now
         return False
     asked = str(st["reqs"][key].get("chat") or "")

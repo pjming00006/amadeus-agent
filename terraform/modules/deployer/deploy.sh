@@ -29,8 +29,7 @@ read_last() {
 send_payload() {
   local token
   token=$(param "$BOT_TOKEN_PARAM") || return 0
-  curl -fsS -o /dev/null -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token") \
-    -H 'Content-Type: application/json' --data @- <<<"$1" || echo "telegram notify failed" >&2
+  printf '%s\n%s' "$token" "$1" | python3 -I /tmp/telegram_failures.py sendMessage || return 0
 }
 
 # The result message: done|failed. deploy_notice.py (embedded like check-commits.sh) builds it for a phone

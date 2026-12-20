@@ -168,7 +168,7 @@ host/lib/chat/public_text.py    shared screening for previews and Earlier messag
 host/lib/chat/live_reply.py     interactive preview lifetime and provider event reader
 host/lib/chat/telegram_preview.py  private drafts and editable group previews with Stop
 host/lib/chat/turn_channel.py   what a chat platform must do for agent turns: the notice protocol plus answers and downloads
-host/lib/chat/telegram_failures.py Telegram delivery decisions and refusal reasons shared with the wake bot
+host/lib/chat/telegram_failures.py Bot API response checks and retry rules for the host, wake bot, setup and CodeBuild
 host/lib/chat/chat_history.py    rolling chat history (bridge): /chats titles and whether a conversation is worth parking
 host/lib/chat/chat_handoff.py    Switch model ▸ on every answer: the profile menu, the handoff pointer, and the history from
                             the transcript store that the next message carries (bridge_handoff, turn_core.chat_turn)

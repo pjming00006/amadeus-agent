@@ -100,6 +100,9 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
                 log(f"{key}: could not remove approval buttons ({e.__class__.__name__})")
         if not send_result:
             return
+        if "notified" in result and result["notified"] is None:
+            record("bridge.approval_notice", "error", "delivery_unconfirmed", via="root")
+            return
         if result.get("notified"):
             record("bridge.approval_notice", "ok", via="root")
             return
@@ -133,16 +136,19 @@ def run_email_approval(notices, body, runner=subprocess.run, tool=RA_EMAIL, key=
                 try:
                     edited = token["h"] == digest or notices.edit_text(origin, message_id, card, buttons=buttons)
                 except Exception:  # noqa: BLE001 (reply if the card is no longer editable)
-                    edited = False
+                    edited = None
+                if edited is None:
+                    record("bridge.approval_notice", "error", "delivery_unconfirmed", via="bridge")
+                    return
                 if edited:
                     record("bridge.approval_notice", "ok", via="bridge")
                     return
             options = {"reply_to": message_id} if quota_result and message_id else {}
-            ids = notices.send_text(origin, text, **options).ids
+            delivered = notices.send_text(origin, text, **options).complete
         except Exception:
             record("bridge.approval_notice", "error", "send_failed", via="bridge")
             raise
-        record("bridge.approval_notice", "ok" if ids else "error", None if ids else "send_failed", via="bridge")
+        record("bridge.approval_notice", "ok" if delivered else "error", None if delivered else "send_failed", via="bridge")
     else:
         record("bridge.approval_notice", "refused", "no_chat")
 
@@ -258,7 +264,7 @@ def run_profiles_status(notices, body):
     except Failed:
         text = notice("⚠️ Profile catalog unavailable")
         outcome, reason = "error", "catalog_unreadable"
-    sent = notices.send_text(owner_notice.Origin(body["chat_id"]), text).ids
+    sent = notices.send_text(owner_notice.Origin(body["chat_id"]), text).complete
     tracing.write_action("bridge", "route.profiles_status", outcome if sent else "error",
                          reason if sent else "send_failed", trace_id)
 
@@ -271,7 +277,7 @@ def run_task_list(notices, body):
     task_list = body["task_list"]
     catalog = task_list_catalog()
     text = task_list_text(task_list["heading"], task_list["cards"], catalog)
-    sent = notices.send_text(owner_notice.Origin(body["chat_id"]), text).ids
+    sent = notices.send_text(owner_notice.Origin(body["chat_id"]), text).complete
     tracing.write_action("bridge", "bridge.tasks_list", "ok" if sent else "error",
                          None if sent else "send_failed", trace_id, catalog_available=catalog is not None)
 

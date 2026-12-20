@@ -742,7 +742,7 @@ def send_dev_outcome(job, notices, owner, text):
     try:
         sent = notices and dev_chat.send(notices, job.get("chat_id") or owner, text, owner, job["id"],
                                         trace_id=trace_id)
-        ok = bool(sent and sent.ids)
+        ok = bool(sent and sent.complete)
     except Exception:  # noqa: BLE001  (keep the worker and bridge running)
         ok = False
     trace("decision", "ok" if ok else "error", None if ok else "delivery_failed", trace_id,

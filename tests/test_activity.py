@@ -215,8 +215,8 @@ class WritersTest(unittest.TestCase):
     def test_deploy_sh_uses_the_embedded_schema(self):
         """No hand-built event in the build: the buildspec writes activity_event.py where record() imports it."""
         d = ROOT / "terraform/modules/deployer"
-        self.assertIn("gunzip >/tmp/activity/activity_event.py", (d / "buildspec.yml.tftpl").read_text())
-        self.assertIn('activity_event = base64gzip(file("${path.module}/../wake-bot/src/activity_event.py"))',
+        self.assertIn("cat >/tmp/activity/activity_event.py", (d / "deploy-scripts.sh.tftpl").read_text())
+        self.assertIn('file("${path.module}/../wake-bot/src/activity_event.py")',
                       (d / "main.tf").read_text())
         self.assertNotIn('"v": 1', (d / "deploy.sh").read_text())
 
@@ -385,7 +385,8 @@ class LambdaBase(unittest.TestCase):
         import telegram_cards
         self.tg, self.pushed = [], []
         support.LAMBDA_ACTIVITY.clear()
-        patches = [(telegram_bot, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or {"ok": True}),
+        patches = [(telegram_bot, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or
+                    {"ok": True, "result": {"message_id": len(self.tg)} if method == "sendMessage" else True}),
                    (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),

@@ -57,7 +57,7 @@ class OwnerNoticeTest(unittest.TestCase):
         card = Detailed.build("🛠 Job abc123 needs a decision\nReview the draft.", "😀" * 3000)
         button = owner_notice.CommandButton("+1 Round", "decide_job", "abc123:more1")
         self.client.call.side_effect = [{"ok": False, "error_code": 400, "description": "can't parse entities"},
-                                        {"ok": True, "result": {"message_id": 7}}, {"ok": True}]
+                                        {"ok": True, "result": {"message_id": 7}}, {"ok": True, "result": {"message_id": 7}}]
         sent = self.channel.send_text(owner_notice.Private(42), card, buttons=[button])
         self.assertFalse(sent.failed)
         first, retry = [call.kwargs for call in self.client.call.call_args_list]
@@ -78,7 +78,7 @@ class OwnerNoticeTest(unittest.TestCase):
                                                       presentation=telegram_format.notice_entities(card, card.detail))):
             self.client.call.reset_mock()
             self.client.call.side_effect = [{"ok": False, "error_code": 400, "description": "can't parse entities"},
-                                            {"ok": True}]
+                                            {"ok": True, "result": {"message_id": 7}}]
             self.assertTrue(edit())
             first, retry = self.client.call.call_args_list
             self.assertEqual(first.args, ("editMessageText",))
@@ -179,8 +179,8 @@ class OwnerNoticeTest(unittest.TestCase):
 
     def test_named_group_refuses_when_another_candidate_cannot_be_verified(self):
         state = {"-101": {"title": "Updates"}, "-102": {"title": "Old group"}}
-        for response in (None, {"ok": False, "error_code": 429, "description": "Too Many Requests"},
-                         {"ok": False, "error_code": 403, "description": "Forbidden"}):
+        for response in (None, {"ok": False, "error_code": 403, "description": "Forbidden"},
+                         {"ok": False, "error_code": 429, "description": "Too Many Requests"}):
             with (self.subTest(response=response),
                   mock.patch.object(chat_titles, "_load", return_value=state),
                   mock.patch.object(telegram_groups.tracing, "write_action") as trace):
@@ -229,7 +229,7 @@ class OwnerNoticeTest(unittest.TestCase):
             {"ok": True, "result": {"status": "member"}},
             {"ok": False, "error_code": 403, "description": "Forbidden: bot was kicked from the group chat"},
             {"ok": True, "result": {"message_id": 7}},
-            {"ok": True},
+            {"ok": True, "result": {"message_id": 7}},
         ]
         with (mock.patch.object(dev_chat, "get", return_value="-101"),
               mock.patch.object(dev_chat, "title", return_value="Dev"),

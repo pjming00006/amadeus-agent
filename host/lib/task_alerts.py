@@ -145,8 +145,8 @@ def email_limit_notice(notices, title, reason, action, trace_id, *, source):
         sent = notices.send_text(owner_notice.Private(None), notice(title, ("Reason", reason)), trace_id=trace_id)
     except Exception:  # noqa: BLE001 (sending the notice must not break the task or timer)
         sent = None
-    tracing.write_action(source, action, "ok" if sent and sent.ids else "error",
-                         None if sent and sent.ids else "send_failed", trace_id)
+    tracing.write_action(source, action, "ok" if sent and sent.complete else "error",
+                         None if sent and sent.complete else "send_failed", trace_id)
 
 
 def send_email(subject, body, runner=subprocess.run, *, trace_id=None, html=False):
@@ -272,7 +272,7 @@ class Run:
                   "reason": one_line(reason, REASON_CHARS), "trace_id": (trace or {}).get("trace_id")}
         if gone is not None:
             fields["chat"] = {"id": gone.asked, "reason": one_line(gone.reason, REASON_CHARS),
-                              "delivered": bool(gone.ids and gone.fell_back)}
+                              "delivered": bool(gone.complete and gone.fell_back)}
         if not RUN_ASYNC:
             return self._alert(fields)
         threading.Thread(target=self._alert, args=(fields,), daemon=True, name="task-alert").start()

@@ -110,6 +110,8 @@ class Client(telegram_api.Telegram):
         if preview and self.fail:
             return {"ok": False, "error_code": 400}
         self.delivered.append(params)
+        if method in ("deleteMessage", "sendMessageDraft"):
+            return {"ok": True, "result": True}
         return {"ok": True, "result": {"message_id": params.get("message_id", len(self.calls) + 90)}}
 
 

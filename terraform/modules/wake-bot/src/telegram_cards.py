@@ -31,8 +31,8 @@ import re
 
 import handler as h
 import telegram_bot as tb
-from cards import FORMATTED, GROUP, HTML, OTHER, PLAIN, PRIVATE, TITLED, Sent, Tap
-from chat.telegram_failures import chat_failure_reason
+from cards import FORMATTED, GROUP, HTML, OTHER, PLAIN, PRIVATE, TITLED, Card, Sent, Tap
+from chat.telegram_failures import chat_failure_reason, decide, membership_status, with_entities
 from telegram_inbound import REPLY_TEXT_MAX, group_chat
 from tgfmt import notice, result_edit, size, split_messages, title_entities
 
@@ -41,7 +41,6 @@ DATA = re.compile(r"([a-z]{1,16}):([A-Za-z0-9_-]{1,40})(?::([A-Za-z0-9_-]{1,64})
 # expandable blockquote, ...) can hide or disguise text, so only a producer with a matching range can accept a fold.
 AUTO_ENTITIES = {"url", "email", "phone_number", "mention", "hashtag", "cashtag", "bot_command"}
 TEXT_MAX = 4096
-MEMBER_STATUSES = {"creator", "administrator", "member"}
 OWNER_ONLY_GROUP = 2  # the owner and the bot
 MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "this group has other members."))
 
@@ -50,9 +49,8 @@ MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "t
 
 def telegram_send(chat_id, text, **extra):
     """sendMessage (no link previews, bold title) -> the Bot API's answer. extra: reply_markup, title=False, ..."""
-    # Read HTTP refusals for optional card entities so send() can retry fully visible text.
-    call = tb.telegram_answer if "entities" in extra else tb.telegram_api
-    return call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **tb.titled(text, extra))
+    params = dict(chat_id=chat_id, text=text, disable_web_page_preview=True, **tb.titled(text, extra))
+    return with_entities("card", lambda **kw: tb.telegram_answer("sendMessage", **kw), params)
 
 
 def telegram_reply(chat_id, text, **extra):
@@ -112,29 +110,14 @@ def extra(card):
     return out
 
 
-def sent(answer):
-    if not isinstance(answer, dict):
-        return Sent(False)
-    ok = bool(answer.get("ok"))
-    code = answer.get("error_code", 400)
-    return Sent(ok, (answer.get("result") or {}).get("message_id") if ok else None, answer.get("description"),
-                answer.get("ok") is False and type(code) is int and 400 <= code < 500)
-
-
 def send(card):
-    options = extra(card)
-    result = sent(telegram_send(card.destination, card.text, **options))
-    if result.refused and "entities" in options and "entit" in (result.error or "").lower():
-        # Only retry definite formatting refusals. Never duplicate an ambiguous send.
-        options.pop("entities")
-        return sent(telegram_send(card.destination, card.text, **options))
-    return result
+    status = decide("card", telegram_send(card.destination, card.text, **extra(card)))
+    if not status.ok:
+        print(f"sendMessage failed: {status.reason}")
+    return Sent(status.ok, status.message_id, status.reason or None, status.refused, status.delay)
 
 
-def try_send(card):
-    options = extra(card)
-    return sent(tb.telegram_answer("sendMessage", chat_id=card.destination, text=card.text,
-                                   disable_web_page_preview=True, **tb.titled(card.text, options)))
+try_send = send
 
 
 def reply(card):
@@ -146,18 +129,21 @@ def answer_long(destination, text):
     the parts stay in order). Split between cards."""
     parts = split_messages(text, REPLY_TEXT_MAX) or [text]
     for n, part in enumerate(parts[:-1]):
-        telegram_send(destination, part, title=n == 0)
+        status = decide("card", telegram_send(destination, part, title=n == 0))
+        if not status.ok:
+            print(f"long answer incomplete: {status.reason}")
+            return h.http(200, "incomplete")
     return telegram_reply(destination, parts[-1], **({} if len(parts) == 1 else {"title": False}))
 
 
 def clear_sent(destination, message):
-    return tb.telegram_api("editMessageReplyMarkup", chat_id=destination, message_id=message,
-                           reply_markup={"inline_keyboard": []})
+    return tb.action("edit", "editMessageReplyMarkup", chat_id=destination, message_id=message,
+                     reply_markup={"inline_keyboard": []})
 
 
 def edit_sent(destination, message, text):
-    return tb.telegram_api("editMessageText", chat_id=destination, message_id=message, text=text,
-                           disable_web_page_preview=True)
+    return tb.action("edit", "editMessageText", chat_id=destination, message_id=message, text=text,
+                     disable_web_page_preview=True)
 
 
 # --- routing -----------------------------------------------------------------------------------------
@@ -166,14 +152,11 @@ def route(asked, owner):
     if type(asked) is not int or asked >= 0 or owner is None:
         return owner, None, None
     answer = tb.telegram_answer("getChatMember", chat_id=asked, user_id=owner)
-    member = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
-    status = member.get("status") if isinstance(member, dict) else None
-    allowed = status in MEMBER_STATUSES or (status == "restricted" and member.get("is_member") is True)
-    if not allowed:
-        absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
-        return owner, None, "owner_absent" if absent else chat_failure_reason(answer)
+    present = membership_status(answer)
+    if present is not True:
+        return owner, None, "owner_absent" if present is False else chat_failure_reason(answer)
     answer = tb.telegram_answer("getChatMemberCount", chat_id=asked)
-    count = answer.get("result") if isinstance(answer, dict) and answer.get("ok") else None
+    count = answer["result"] if decide("read", answer).ok else None
     if type(count) is int:
         if 0 < count <= OWNER_ONLY_GROUP:
             return asked, None, None
@@ -185,7 +168,7 @@ def tell_moved(group):
     if not group:
         return
     try:
-        telegram_send(group, MOVED_NOTICE)
+        send(Card(group, MOVED_NOTICE, style=TITLED))
     except Exception as e:  # noqa: BLE001 (the request itself is shown already)
         print(f"moved notice to {group} failed: {e.__class__.__name__}")
 
@@ -257,7 +240,7 @@ def _query(tap):
 
 
 def toast(tap, text):
-    return tb.answer_callback(_query(tap)[0], text)
+    return Sent(tb.answer_callback(_query(tap)[0], text) is True)
 
 
 def ack(tap, text):

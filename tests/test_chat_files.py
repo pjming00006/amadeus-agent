@@ -528,7 +528,7 @@ class CodexImageFlagTest(unittest.TestCase):
 class FakeUploader:
     def __init__(self, answer=None):
         self.calls = []
-        self.answer = answer or {"ok": True}
+        self.answer = answer or {"ok": True, "result": {"message_id": 7}}
 
     def upload(self, method, chat_id, field, filename, data, mime, caption=None):
         self.calls.append((method, chat_id, field, filename, len(data), mime, caption))
@@ -625,11 +625,19 @@ class TgSendTest(unittest.TestCase):
             tg_send.send(str(p))
 
     def test_telegram_error_is_a_failure(self):
-        self.up.answer = {"ok": False, "description": "Bad Request: chat not found"}
+        self.up.answer = {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}
         with self.assertRaisesRegex(tg_send.Failed, "chat not found"):
             tg_send.send(str(self.file("a.txt")))
         self.assertEqual(tg_send.main([str(self.file("b.txt"))]), 1)
         self.assertEqual(tg_send.main([str(self.file("c.sh"))]), 3)
+
+    def test_missing_upload_id_reports_one_failure(self):
+        self.up.answer = {"ok": True}
+        with mock.patch.object(tg_send.tracing, "write_action") as trace:
+            self.assertEqual(tg_send.main([str(self.file("file.txt"))]), 1)
+        self.assertEqual(len(self.up.calls), 1)
+        self.assertEqual(trace.call_args.args, ("tg-send", "tg.send_file", "error", "failed"))
+        self.assertNotIn("file.txt", str(trace.call_args))
 
     def test_platform_picks_the_notice_adapter(self):
         # RA_PLATFORM=telegram (what the bridge sets with RA_CHAT_ID) is the same as none: the Telegram adapter.

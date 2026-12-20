@@ -386,7 +386,7 @@ class SendTest(unittest.TestCase):
         import urllib.error
 
         def urlopen(req, timeout):
-            body = io.BytesIO(json.dumps({"ok": False, "description": "Bad Request: can't parse entities"}).encode())
+            body = io.BytesIO(json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"}).encode())
             raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, body)
 
         real = telegram_api.urllib.request.urlopen
@@ -395,7 +395,7 @@ class SendTest(unittest.TestCase):
             answer = telegram_api.Telegram("TOKEN").call("sendMessage", chat_id=1, text="x")
         finally:
             telegram_api.urllib.request.urlopen = real
-        self.assertEqual(answer, {"ok": False, "description": "Bad Request: can't parse entities"})
+        self.assertEqual(answer, {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"})
 
     def test_call_survives_an_unreadable_error_body(self):
         import http.client
@@ -418,7 +418,7 @@ class SendTest(unittest.TestCase):
                 answer = telegram_api.Telegram("TOKEN").call("sendMessage", chat_id=1, text="x")
             finally:
                 telegram_api.urllib.request.urlopen = real
-            self.assertEqual(answer, {"ok": False, "description": "HTTP 502"})
+            self.assertIsNone(answer)
 
 
 def io_bytes(data):

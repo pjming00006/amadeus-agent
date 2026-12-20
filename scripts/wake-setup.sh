@@ -36,12 +36,9 @@ put_secret() {
 
 random_secret() { python3 -c 'import secrets; print(secrets.token_urlsafe(32))'; }
 
-# telegram_api METHOD JSON: calls the Bot API with the token from SSM, keeping
-# the token out of argv (curl reads the URL from a process-substitution config).
+# The token and webhook secret stay off argv.
 telegram_api() {
-  local token=$1 method=$2 body=$3
-  curl -fsS -K <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method") \
-    -H 'Content-Type: application/json' --data @- <<<"$body"
+  printf '%s\n%s' "$1" "$3" | python3 -I "$(dirname "$0")/../host/lib/chat/telegram_failures.py" "$2"
 }
 
 setup_telegram() {
@@ -64,14 +61,14 @@ setup_telegram() {
   fi
 
   local me
-  me=$(telegram_api "$token" getMe '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["username"])')
+  me=$(telegram_api "$token" getMe '{}')
 
   # allowed_updates: keep in step with ALLOWED_UPDATES in the Lambda's telegram_bot.py (a test checks).
   telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message","callback_query","message_reaction","my_chat_member","stopped_message_generation"],"drop_pending_updates":true}' \
     "$url" "$webhook_secret")" >/dev/null
   # The menu comes from MENU in the Lambda's commands.py (stdlib only, so -I is safe).
   telegram_api "$token" setMyCommands "$(python3 -I "$(dirname "$0")/../terraform/modules/wake-bot/src/commands.py")" >/dev/null
-  echo "webhook registered for @$me -> $url/telegram"
+  echo "webhook registered for @$me"
 
   # The allowlist steps are only needed the first time (no user IDs yet).
   local tfvars=terraform/envs/prod/terraform.tfvars

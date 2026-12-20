@@ -117,7 +117,7 @@ class WebhookCheckTest(unittest.TestCase):
 
     def api(self, method, **params):
         self.calls.append((method, params))
-        return {"ok": True, "result": self.info} if method == "getWebhookInfo" else {"ok": True}
+        return {"ok": True, "result": self.info} if method == "getWebhookInfo" else {"ok": True, "result": True}
 
     def test_old_list_is_re_registered_with_same_url_and_secret(self):
         self.info = {"url": "https://x.lambda-url.aws/telegram", "allowed_updates": ["message", "callback_query"]}

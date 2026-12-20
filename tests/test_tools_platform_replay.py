@@ -202,7 +202,7 @@ def run_agent_tasks(argv, env):
     with lambda_world() as bot, host_world(env), \
             mock.patch.object(agent_tasks.host_config, "chat_config", lambda *a, **k: cfg), \
             mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
-            mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+            mock.patch.object(agent_tasks.host_config, "aws_client", lambda name, **kw: Lam()), \
             mock.patch.object(agent_tasks.turn_record, "current", lambda *a: None), \
             mock.patch("time.time", lambda: NOW.timestamp()), \
             mock.patch.object(sys, "argv", ["agent-tasks", *argv]), mock.patch("sys.stdout", io.StringIO()):
@@ -220,7 +220,7 @@ class Uploader:
 
     def upload(self, method, chat_id, field, filename, data, mime, caption=None):
         self.calls.append([method, chat_id, field])
-        return {"ok": True}
+        return {"ok": True, "result": {"message_id": 7}}
 
 
 def run_tg_send(env):

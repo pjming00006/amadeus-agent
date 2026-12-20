@@ -69,6 +69,18 @@ class Delivery:
     asked: str = ""
     fallback: "Fallback | None" = None
     parts: tuple = ()  # delivered message payloads when the adapter supplies them
+    unconfirmed: bool = False  # a send may have landed, never replay it
+    retry_after: int = 0
+
+    @property
+    def may_have_arrived(self):
+        """Never replay an uncertain send or a sequence with confirmed parts."""
+        return self.unconfirmed or bool(self.ids)
+
+    @property
+    def complete(self):
+        """All parts confirmed. A partial delivery still has IDs for indexing."""
+        return bool(self.ids) and not self.failed
 
     @property
     def messages(self):
@@ -102,11 +114,12 @@ class NoticeChannel(Protocol):
     def send_text(self, destination: NoticeTarget, text: str, *, trace_id=None, reply_to=None,
                   buttons=None, markdown=False, silent=False, title=None) -> Delivery: ...
 
-    def edit_notice(self, message: MessageRef, text: str) -> bool: ...
+    # A None edit result withholds a replacement send (unknown outcome or cooldown).
+    def edit_notice(self, message: MessageRef, text: str) -> bool | None: ...
 
-    def finish_card(self, message: MessageRef, text: str, footer: str, *, presentation=None) -> bool: ...
+    def finish_card(self, message: MessageRef, text: str, footer: str, *, presentation=None) -> bool | None: ...
 
-    def edit_text(self, destination: DirectTarget, message_id, text: str, *, html=False, buttons=None) -> bool: ...
+    def edit_text(self, destination: DirectTarget, message_id, text: str, *, html=False, buttons=None) -> bool | None: ...
 
     # Set a sent message's buttons, its text untouched: None removes them; CommandButtons (one row, or rows of them)
     # replace them.

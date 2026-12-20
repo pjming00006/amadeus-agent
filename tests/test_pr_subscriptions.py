@@ -1960,6 +1960,16 @@ class JobEventTest(Base):
         self.assertEqual([(str(m["chat_id"]), m["text"].splitlines()[0]) for m in self.tg.sent],
                          [(self.DEV_CHAT, "⏳ Acceptance will retry"), (self.DEV_CHAT, "❌ Acceptance needs attention")])
 
+    def test_unknown_subscription_delivery_never_moves_to_the_dev_chat(self):
+        sid, _ = self.subscribed_card(job_chat=self.SUB_CHAT)
+        self.tg.refuse[self.SUB_CHAT] = {"ok": False, "error_code": 502}
+        self.send_choice("stop")
+        turns.tick(self.bridge, self.now)
+        turns.tick(self.bridge, self.now)
+        self.assertEqual([str(m["chat_id"]) for m in self.tg.sent], [self.SUB_CHAT])
+        failed = support.agent_actions("pr_sub.decision")[-1]
+        self.assertEqual((failed["reason"], failed["meta"]["sub"]), ("delivery_failed", sid))
+
     def test_failed_subscription_delivery_falls_back_once(self):
         sid, _ = self.subscribed_card(job_chat=self.SUB_CHAT)
         self.tg.refuse[self.SUB_CHAT] = self.tg.GONE

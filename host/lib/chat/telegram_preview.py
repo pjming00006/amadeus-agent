@@ -34,18 +34,14 @@ class Target:
             self.wait_for_delivery()
 
     def request(self, method, **params):
-        try:
-            result = self.client.preview_call(method, **params)
-            return result if isinstance(result, dict) else {}
-        except Exception:  # noqa: BLE001 (the final send must not depend on the preview transport)
-            return {}
+        return telegram_failures.receive(lambda: self.client.preview_call(method, **params))
 
-    def update_request(self, operation, method, **params):
+    def update_request(self, operation, method, *, retried=False, **params):
         result = self.request(method, **params)
-        decision = telegram_failures.decide(operation, result)
+        decision = telegram_failures.decide(operation, result, retried=retried)
         if decision.delay:
             self.flood(decision)
-        return decision, result
+        return decision
 
     def wait_for_delivery(self):
         """Only the committed reply waits here, outside the bridge lock and preview worker."""
@@ -64,9 +60,9 @@ class Private(Target):
         super().__init__(client, chat)
         self.token = str(secrets.randbelow(2**31 - 1) + 1)
 
-    def update(self, text):
-        decision, _ = self.update_request("draft", "sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
-                                          text=text, can_stop=True)
+    def update(self, text, *, retried=False):
+        decision = self.update_request("draft", "sendMessageDraft", chat_id=self.chat, draft_id=int(self.token),
+                                       text=text, can_stop=True, retried=retried)
         return decision, text
 
     def matches(self, message_id):
@@ -98,21 +94,19 @@ class Group(Target):
                 self.message = message_id
             return self.message == message_id
 
-    def update(self, text):
+    def update(self, text, *, retried=False):
         buttons = [(BUTTON["stop_reply"], f"chat:stop:{self.token}")]
         if self.message:
             params = telegram_api.Telegram._message(self.chat, text, None, buttons)
-            decision, _ = self.update_request("edit", "editMessageText", message_id=self.message, **params)
+            decision = self.update_request("edit", "editMessageText", message_id=self.message, retried=retried, **params)
             return decision, text
         # A lost acknowledgement can leave this message beyond our reach.
         params = telegram_api.Telegram._message(self.chat, WORKING, self.reply_to, buttons)
         with self.lock:
             self.pending = True
-        decision, result = self.update_request("create", "sendMessage", disable_notification=True, **params)
-        if decision.outcome == "ok":
-            created = result.get("result")
-            if not isinstance(created, dict) or not self.matches(created.get("message_id")):
-                decision = telegram_failures.decide("create", None)
+        decision = self.update_request("create", "sendMessage", disable_notification=True, retried=retried, **params)
+        if decision.ok and not self.matches(decision.message_id):
+            decision = telegram_failures.decide("create", None)
         with self.lock:
             if self.message or decision.outcome != "unknown":
                 self.pending = False
@@ -126,13 +120,13 @@ class Group(Target):
         if self.cooldown:
             return None
         params = dict(chat_id=self.chat, message_id=self.message)
-        decision, _ = self.update_request("delete", "deleteMessage", **params)
+        decision = self.update_request("delete", "deleteMessage", **params)
         if decision.outcome == "ok":
             return True
         if decision.delay:
             return False
-        decision, _ = self.update_request("edit", "editMessageReplyMarkup", **params,
-                                          reply_markup={"inline_keyboard": []})
+        decision = self.update_request("edit", "editMessageReplyMarkup", **params,
+                                       reply_markup={"inline_keyboard": []})
         return decision.outcome == "ok"
 
     def replace(self, params):
@@ -275,7 +269,7 @@ class Preview:
                     if self.closed:
                         return
                 try:
-                    decision, displayed = self.target.update(text)
+                    decision, displayed = self.target.update(text, retried=retried)
                 finally:
                     with self.condition:
                         self.sending = False
@@ -283,7 +277,7 @@ class Preview:
                 if decision.outcome != "ok":
                     self.stats["failures"] += 1
                     with self.condition:
-                        if not self.closed and decision.retry and not retried:
+                        if not self.closed and decision.retry:
                             self.schedule(decision.delay or self.target.interval, True)
                     return
                 retried = False
@@ -374,11 +368,11 @@ class Preview:
             nonlocal replace
             if replace:
                 result = self.target.replace(params)
-                if result is not NotImplemented and telegram_failures.decide(
-                        "edit", result, formatted=bool(params.get("parse_mode"))).outcome == "plain":
+                status = telegram_failures.decide("edit", result, formatted=bool(params.get("parse_mode")))
+                if status.outcome == "plain":
                     return result
                 replace = False
-                if result is NotImplemented or not result or not result.get("ok"):
+                if not status.ok:
                     self.stats["failures"] += 1
                 if result is not NotImplemented:
                     return result
