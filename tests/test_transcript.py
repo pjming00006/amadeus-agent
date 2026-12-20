@@ -44,10 +44,20 @@ class ScrubTest(unittest.TestCase):
             '"AWS_SECRET_ACCESS_KEY": "' + "a+/=" * 10 + '"',
             "ghp_" + "Ab1" * 12,
             "gho_" + "a1B" * 12,
+            "ghs_" + "a1B" * 12,
+            "ghu_" + "a1B" * 12,
+            "ghr_" + "a1B" * 12,
+            "AIza" + "abc-_" * 7,
+            "ya29." + "Ab1_" * 10,
             "github_pat_" + "a_C" * 25,
             "sk-proj-" + "aA-_" * 12,
             "sk-ant-api03-" + "zZ-_" * 12,
             "xoxb-12345-67890-AbcdefGhiJKL",
+            "xoxr-12345-67890-abc",
+            "xapp-1-TEST-12345-synthetic",
+            "https://reader:synthetic-value@example.invalid/",
+            "_https://reader:synthetic-value@example.invalid/path_",
+            "//reader:synthetic-value@example.invalid/path",
             "123456789:" + "aB-_" * 8 + "xyz",
             "Authorization: Bearer abc.def_123~456==",
             "Authorization: Bearer short",
@@ -155,7 +165,7 @@ class WriterTest(unittest.TestCase):
             with self.subTest(html_accepted=html_accepted, complete=complete):
                 first = {"ok": True, "result": {"message_id": 1}}
                 second = {"ok": True, "result": {"message_id": 2}} if complete else None
-                refused = {"ok": False, "description": "can't parse entities"}
+                refused = {"ok": False, "error_code": 400, "description": "can't parse entities"}
                 responses = [first, second] if html_accepted else [refused, first, refused, second]
                 with mock.patch.object(client, "call", side_effect=responses) as send:
                     answer = channel.send_answer(owner_notice.Origin(42), reply)
@@ -182,7 +192,7 @@ class WriterTest(unittest.TestCase):
         link = "[Bearer `opaque`](https://example.com)"
         reply = prefix + left + right + " done\n\n" + link
         responses = [{"ok": True, "result": {"message_id": 1}},
-                     {"ok": False, "description": "can't parse entities"},
+                     {"ok": False, "error_code": 400, "description": "can't parse entities"},
                      {"ok": True, "result": {"message_id": 2}}]
         with mock.patch.object(client, "call", side_effect=responses) as send:
             answer = channel.send_answer(owner_notice.Origin(42), reply)
@@ -205,7 +215,7 @@ class WriterTest(unittest.TestCase):
         prefix = "中" * (telegram_api.TG_LIMIT - len(opening + left + closing))
         reply = f"```text\n{prefix}{left}{right}\n```"
         responses = [{"ok": True, "result": {"message_id": 1}},
-                     {"ok": False, "description": "can't parse entities"},
+                     {"ok": False, "error_code": 400, "description": "can't parse entities"},
                      {"ok": True, "result": {"message_id": 2}}]
         with mock.patch.object(client, "call", side_effect=responses) as send:
             answer = channel.send_answer(owner_notice.Origin(42), reply)

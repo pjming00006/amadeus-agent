@@ -19,6 +19,7 @@ TELEGRAM_ADAPTERS = {
     "telegram_format.py",
     "telegram_groups.py",
     "telegram_notices.py",
+    "telegram_preview.py",
 }
 # The code that runs an agent turn talks to a turn_channel.TurnChannel. telegram_bridge.main() makes the Telegram one.
 TURN_MODULES = {"bridge_workers.py", "chat_bridge.py", "chat_files.py", "chat_quotes.py", "chat_turn.py",
@@ -27,7 +28,7 @@ TURN_MODULES = {"bridge_workers.py", "chat_bridge.py", "chat_files.py", "chat_qu
 RAW_CLIENT = {"tg", "Telegram", "TelegramNotices", "telegram_api", "telegram_client", "telegram_notices"}
 BOT_API = re.compile(
     r"api\.telegram\.org|"
-    r"""['"](?:sendMessage|sendDocument|sendPhoto|sendChatAction|editMessage\w+|"""
+    r"""['"](?:sendMessage(?:Draft)?|sendDocument|sendPhoto|sendChatAction|editMessage\w+|"""
     r"""getChat\w*|getMe|getFile|pinChatMessage|unpinChatMessage|deleteMessage|answerCallbackQuery)['"]"""
 )
 WAKE_BOT = ROOT / "terraform/modules/wake-bot/src"

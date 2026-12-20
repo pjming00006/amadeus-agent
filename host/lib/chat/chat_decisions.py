@@ -23,7 +23,7 @@ way came first):
 - catch_up (a chat turn's worker, before it takes its conversation's lines): a read of both halves when the
   Lambda's half is older than FRESH s, waiting at most FRESH_WAIT s for it.
 Reads and pushes share one lock (_lock), so the state file is never written by two threads at once.
-Taps only the Lambda sees (TRACED_SOURCES: a peer card tap, refused or not, and a non-owner /mailchat) make no
+Taps only the Lambda sees (peer taps, non-owner /mailchat and failed or refused Stop requests) make no
 line: the bridge writes one trace event per event (tap_trace), from the push or from the log read (the
 Lambda's half is read for these sources too), whichever comes first ("traced" in the state dedupes).
 
@@ -88,7 +88,7 @@ LOCAL_EVERY, REMOTE_EVERY = 15, 300
 FRESH, FRESH_WAIT = 30, 5  # catch_up: read first when the Lambda's half is older than FRESH s; wait at most FRESH_WAIT
 PUSH_KEY = "activity_event"  # the Lambda's pushed event on the chat queue (wake-bot activity.py push())
 REMOTE_SOURCES = ("task", "followup", "repo", "deploy", "job")  # the Lambda's own decisions (and deploy results)
-# Taps and refusals only the Lambda sees (a peer card tap it refused never reaches root; a non-owner /mailchat):
+# Taps and refusals only the Lambda sees:
 # traced once by the bridge (tap_trace), from the push or from the log read, whichever comes first ("traced").
 TRACED_SOURCES = ("peer", "chat")
 DECIDED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed", "started")
@@ -220,6 +220,8 @@ def reason_of(ev):
 
 def event_id(ev):
     fields = [str(ev.get(k)) for k in ("ts", "source", "action", "request_id", "outcome", "actor")]
+    if ev["source"] == "chat" and ev["action"] == "stop_reply":
+        fields.append(str(ev["details"].get("trace_id")))
     if card_id := ev["details"].get("card_id"):
         fields.append(str(card_id))
     return "|".join(fields)
@@ -416,11 +418,13 @@ def catch_up(state=None, bridge=None, now=None, wait=None):
 
 
 def tap_kind(ev):
-    """"peer" for a peer card tap, "mailchat" for a refused non-owner /mailchat, else None."""
+    """Taps handled entirely by the Lambda. Queued Stop requests get their trace at dispatch."""
     if ev["source"] == "peer" and ev["details"].get("tap") is True:
         return "peer"
     if ev["source"] == "chat" and ev["action"] == "mailchat" and ev["outcome"] == "refused":
         return "mailchat"
+    if ev["source"] == "chat" and ev["action"] == "stop_reply" and ev["outcome"] in ("refused", "failed"):
+        return "stop_reply"
     return None
 
 
@@ -437,6 +441,12 @@ def tap_trace(st, ev, trace=None):
         outcome = {"refused": "refused", "failed": "error"}.get(ev["outcome"], "ok")
         tracing.write_action("bridge", "peer.tap", outcome, None, trace, button=action,
                              request_id=ev["request_id"])
+    elif kind == "stop_reply":
+        reason = ev["details"].get("reason")
+        if reason not in ("not_allowed", "wrong_card", "not_setup", "queue_failed"):
+            reason = "unknown"
+        tracing.write_action("bridge", "bridge.stop_reply", "error" if ev["outcome"] == "failed" else "refused",
+                             reason, tracing.valid_trace_id(ev["details"].get("trace_id")) or trace)
     else:
         tracing.write_action("bridge", "mailchat.command", "refused", "not_owner", trace)
     return True

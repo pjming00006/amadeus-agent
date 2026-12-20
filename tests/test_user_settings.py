@@ -128,6 +128,16 @@ class SettingsTest(unittest.TestCase):
         self.assertRegex(ev["details"]["trace_id"], r"^t_[0-9a-f]+$")
         self.assertNotIn("Asia/Tokyo", json.dumps(ev))
 
+    def test_streaming_is_one_approved_platform_preference(self):
+        self.assertIn("Telegram streaming: on (default)", self.command("/settings"))
+        self.assertIn("Use on or off.", self.command("/settings set telegram_streaming wrong"))
+        self.assertEqual(self.tool("propose", "telegram_streaming", "off")[0], 0)
+        card = self.sent[-1][1]
+        self.tap(card, user=99)
+        self.assertEqual(self.store().effective("telegram_streaming"), ("on", "default"))
+        self.tap(card)
+        self.assertIn("Telegram streaming: off (stored)", self.tool("show")[1])
+
     def test_host_reads_gpu_install_default_only_under_its_own_project(self):
         descriptor = {"bucket": "test-settings", "gpu_runtime_default_parameter": "/other/gpu-model/runtime-default"}
         ssm = support.FakeSSM({"/test/user-settings": json.dumps(descriptor),

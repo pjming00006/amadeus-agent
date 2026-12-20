@@ -6,7 +6,7 @@ import uuid
 import urllib.error
 import urllib.request
 
-from chat import telegram_format
+from chat import telegram_failures, telegram_format
 from host_config import log  # noqa: F401  (same directory)
 from ra_common.text import clip_units
 from ra_common.user_settings import CHAT_MESSAGE
@@ -68,34 +68,50 @@ class Telegram:
     def call(self, method, **params):
         """-> the Bot API's JSON answer ({"ok": false, "description": ...} on a refusal such as
         HTTP 400 "can't parse entities"), or None when Telegram couldn't be reached."""
+        return self._request(method, params)
+
+    def preview_call(self, method, **params):
+        """A short, silent request. Never log a response body, URL or preview text."""
+        return self._request(method, params, preview=True)
+
+    def _request(self, method, params, preview=False):
         req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            return json.loads(urllib.request.urlopen(req, timeout=20).read())
+            answer = json.loads(urllib.request.urlopen(req, timeout=1.5 if preview else 20).read())
+            return answer if isinstance(answer, dict) else None
         except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
             try:
                 answer = json.loads(e.read())
             except Exception:  # noqa: BLE001  (unreadable body: IncompleteRead, OSError, not JSON)
                 answer = None
-            if not isinstance(answer, dict):
+            if e.code >= 500 or not isinstance(answer, dict):
                 answer = {"ok": False, "description": f"HTTP {e.code}"}
-            log(f"telegram {method} failed: {answer.get('description') or e.code}")
+            if not preview:
+                log(f"telegram {method} failed: HTTP {e.code}")
             return answer
         except Exception as e:  # noqa: BLE001
-            log(f"telegram {method} failed: {e}")
+            if not preview:
+                log(f"telegram {method} failed: {type(e).__name__}")
             return None
 
-    def _with_entities(self, method, **params):
-        """Only a definite rejection of optional formatting warrants a plain retry."""
-        answer = self.call(method, **params)
-        if (params.get("entities") and answer and not answer.get("ok") and answer.get("error_code") == 400
-                and "entit" in str(answer.get("description")).lower()):
+    def _with_entities(self, method, *, flood=None, **params):
+        """HTML fallback can split the part, so the chunk renderer handles that case."""
+        operation = "edit" if "message_id" in params else "create"
+
+        def request():
+            if operation == "edit":  # existing notice and card edits stay single-shot
+                return self.call(method, **params)
+            return telegram_failures.deliver(operation, lambda: self.call(method, **params), flood=flood)
+
+        answer = request()
+        if telegram_failures.decide(operation, answer, formatted=bool(params.get("entities"))).outcome == "plain":
             del params["entities"]
-            return self.call(method, **params)
+            return request()
         return answer
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
-             errors=None, sent=None, lead=None):
+             errors=None, sent=None, lead=None, send_part=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
@@ -112,6 +128,7 @@ class Telegram:
         lead (markdown only): a telegram_format.MessageChunk shown before the text (the process block,
         telegram_format.process_block), in the first part when both fit, else as a part of its own; the text's
         own parts stay as they are.
+        send_part: a live reply can edit the first part or retry a refused part before it is indexed.
         -> the sent parts' message_ids
         (the bridge indexes them, lib/chat/conversations.py); [] when nothing got through."""
         detail = getattr(text, "detail", "") if not markdown else ""
@@ -131,33 +148,41 @@ class Telegram:
         ids = []
         first_sent = len(sent) if sent is not None else 0
 
-        class Gone(Exception):
+        class Incomplete(Exception):
             pass
 
         def call(params, **extra):
             if silent:
                 params["disable_notification"] = True
-            answer = self._with_entities("sendMessage", **params, **extra)
-            mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
+
+            def send(flood=None):
+                return self._with_entities("sendMessage", flood=flood, **params, **extra)
+
+            answer = send_part({**params, **extra}, send) if send_part else send()
+            html = extra.get("parse_mode") == "HTML"
+            decision = telegram_failures.decide("create", answer, formatted=html)
+            result = answer.get("result") if decision.outcome == "ok" else None
+            mid = result.get("message_id") if isinstance(result, dict) else None
             if mid:
                 ids.append(mid)
                 if sent is not None:
-                    sent.append({"id": mid, "text": params.get("text"), "html": extra.get("parse_mode") == "HTML"})
-            elif errors is not None:
+                    sent.append({"id": mid, "text": params.get("text"), "html": html})
+                return True
+            if errors is not None:
                 errors.append(answer)
-            if chat_gone(answer):
-                raise Gone(answer)
-            return answer
+            if decision.outcome == "plain":
+                return False
+            raise Incomplete  # Never advance past an unconfirmed part.
 
         try:
             expected, spans = self._send_parts(parts, chat_id, reply_to, buttons, title, call, detail)
             complete = len(ids) == expected
-        except Gone as e:
+        except Incomplete:
             complete = False
-            log(f"telegram: chat {chat_id} can't be used ({chat_gone(e.args[0])[0]}); rest not sent")
         if sent is not None and ids:
             if not complete:
                 sent[first_sent]["transcript_text"] = None
+                sent[-1]["buttons"] = False  # stopped before the keyboard-bearing last part
             else:
                 continuous = "".join(spans).removeprefix("\n\n") if markdown else text
                 if len(ids) > 1 or continuous != sent[first_sent]["text"]:
@@ -172,11 +197,11 @@ class Telegram:
             if html is not None:
                 answer = call(self._message(chat_id, html, reply_to if first else None,
                                             buttons if last else None), parse_mode="HTML")
-                if answer is None or answer.get("ok"):  # None: unreachable, plain text wouldn't get through either
+                if answer:
                     expected += 1
                     spans.append(part.transcript_html)
                     continue
-                log(f"telegram refused the HTML ({answer.get('description')}); sending that part as plain text")
+                log("telegram refused HTML formatting, sending that part as plain text")
             pieces = list(telegram_format.plain_parts(plain or "(empty reply)", TG_LIMIT))
             expected += len(pieces)
             spans.append(part.transcript_plain)

@@ -94,10 +94,10 @@ flowchart LR
   message after `/new` becomes the next turn. Sent as a reply, `/new` passes the quote to the new conversation
   as context: its message is queued with `here` (no reply-switch back), and a bare `/new` (or bare `/here`)
   keeps the quote in the chat state (`carry`) for the next message, used once. The chat queue is a standard SQS queue (no ordering), so
-  `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
-  chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
-  older `/new` delivered late changes nothing; a message sent after the `/new` that the worker had already
-  started is restarted in the new conversation instead of being lost. A killed turn whose output pipes
+  `/new` uses SentTimestamp and saves it in the chat state (`new_at`). It drops messages sent before
+  the latest `/new` and ignores older resets. If a newer message started first, the bridge moves it
+  to the new conversation only before provider dispatch or after a confirmed safe refusal. Otherwise
+  it stops the reply and leaves completed actions in place. A killed turn whose output pipes
   stay open (a detached child) is given up on after 10 s, so the worker can't hang. Scheduled task runs aren't conversation and are left alone,
   and background dev jobs run in their own service.
 - Each conversation stores its profile ID. The bridge resolves launch settings and file capabilities

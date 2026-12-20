@@ -24,6 +24,7 @@ MD_SPECIAL = r"\\`*_{}\[\]()#+\-.!|~>"
 # --- System messages --------------------------------------------------------------
 
 BUTTON = {
+    "stop_reply": "Stop",
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
     "approve": "Approve",
     "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",

@@ -81,7 +81,8 @@ class ProviderChatTurnTest(unittest.TestCase):
 
     def test_utf8_across_jq_raw_input_boundaries(self):
         def claude(text):
-            return ({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}},
+            return ({"type": "assistant", "parent_tool_use_id": None,
+                     "message": {"role": "assistant", "id": "m1", "content": [{"type": "text", "text": text}]}},
                     {"type": "result", "result": text, "is_error": False})
 
         def codex(text):
@@ -116,10 +117,11 @@ class ProviderChatTurnTest(unittest.TestCase):
         stream = jsonl(
             {"type": "system", "subtype": "init", "session_id": "s1"},
             {"type": "assistant", "parent_tool_use_id": None,
-             "message": {"content": [{"type": "text", "text": "The answer."}, {"type": "tool_use", "name": "Bash"}]}},
+             "message": {"role": "assistant", "id": "m1",
+                         "content": [{"type": "text", "text": "The answer."}, {"type": "tool_use", "name": "Bash"}]}},
             {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
             {"type": "assistant", "parent_tool_use_id": None,
-             "message": {"content": [{"type": "text", "text": "All set."}]}},
+             "message": {"role": "assistant", "id": "m2", "content": [{"type": "text", "text": "All set."}]}},
             {"type": "result", "subtype": "success", "is_error": False, "result": "All set.", "session_id": "s1",
              "num_turns": 2})
         r = provider_call("claude", "claude_chat_json", stream, self.env())

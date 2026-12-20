@@ -21,7 +21,7 @@ import time
 import host_config  # same directory
 import idle_stop
 from chat.settings_barrier import SettingsBarrier
-from chat import DEFAULT_PLATFORM, channel_platform
+from chat import DEFAULT_PLATFORM, channel_platform, turn_channel
 from chat import bridge_buttons, chat_album, chat_decisions, group_cards, overview
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, mail_turns, turn_core
 from chat.bridge_controls import Controls, command_name
@@ -141,6 +141,7 @@ class Bridge(Controls, Handoff, Workers):
         for m in sorted(r.get("Messages", []), key=queue_timestamp):
             self.dispatch(m)
 
+    @turn_channel.poll_thread()
     def run(self, refresh_allowed=None, stop=None, wait=20, backoff=5):
         """Main loop. Never lets an AWS/network error end the process: the worker may be
         in the middle of an agent turn whose message is already deleted, and exiting

@@ -410,7 +410,7 @@ def reply_sent(chat, conv_id, parts, buttons=False):
         last = parts[-1]
         chat["reply_msg"] = {"conv": conv_id, "reply": chat["last_reply"], "id": last.get("id"),
                              "text": last.get("text"), "html": bool(last.get("html"))}
-        if buttons:
+        if last.get("buttons", buttons):
             chat["reply_msg"]["buttons"] = True
 
 
@@ -426,13 +426,13 @@ def save_reply(state, key, lock, save, conv, ids, reply=None, parts=None, button
             save(state)
 
 
-def commit_turn(state, key, turn, initial_chat, session, what, update, save):
+def commit_turn(state, key, turn, initial_chat, session, what, update, save, *, final=True):
     """Commit the session and its state together, unless /new superseded the turn."""
     with turn.lock:
         if turn.aborted:
-            host_config.log(f"chat {key}: {what} stopped by /new; nothing sent or saved")
+            host_config.log(f"chat {key}: {what} stopped ({turn.abort_reason}); nothing sent or saved")
             return False
-        turn.committed = True
+        turn.committed = final  # a stalled attempt can still be stopped before fallback
         chat = state.setdefault(key, initial_chat)
         if session:
             chat["session"] = session

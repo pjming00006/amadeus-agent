@@ -47,7 +47,7 @@ def quota(label, default, minimum, maximum, scope, *, source=None, commitment=""
                    default, scope, commitment)
 
 
-def feed_switch(label):
+def on_off(label):
     return Setting(label, str, lambda value: value in ("on", "off"), None, "owner_approval", "Use on or off.", "on")
 
 
@@ -80,6 +80,7 @@ REGISTRY["model_gateway_max_inflight"] = quota("Hosted model calls", 4, 1, 16,
                                                "in flight at once per alias; more wait up to 2 min")
 
 REGISTRY.update({
+    "telegram_streaming": on_off("Telegram streaming"),
     "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)", source="gpu_runtime_hours"),
     "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
     "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
@@ -103,8 +104,8 @@ REGISTRY.update({
     # lib/raw_log_retention.py (nightly timer); the transcript store keeps its own 90 days.
     "raw_log_retention_days": quota("Raw CLI logs", 30, 7, 365,
                                     "days each agent CLI's session logs are kept after their last change"),
-    "feed_private": feed_switch("Feed in private chats"),
-    "feed_non_private": feed_switch("Feed in non-private chats"),
+    "feed_private": on_off("Feed in private chats"),
+    "feed_non_private": on_off("Feed in non-private chats"),
     # The open-loops board (host/lib/board/, docs/architecture/open-loops.md).
     "board_items_per_turn": quota("Open-loops board", 8, 0, 50, "items shown in each owner turn (0 turns it off)"),
     "board_owner_ttl_days": days_or_never("Open loops from the owner", NEVER, 1, 365,

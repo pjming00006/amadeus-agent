@@ -14,7 +14,7 @@ from dataclasses import replace
 import job_routes
 import named_profiles
 import route_dispatch
-from chat import owner_notice, reasoning, reply_prefix
+from chat import owner_notice, reasoning, reply_prefix, turn_channel
 from chat import chat_handoff, chat_idle, chat_reply, chat_selection, conversations, transcript_record
 from chat.chat_history import remember
 from chat.chat_reply import limit_note, parse_reply, profile_error
@@ -65,6 +65,10 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
+        self.replay_allowed = True  # a delayed /new can move a prompt before dispatch
+        self.preview_channel = self.preview = self.stop_control = None
+        self.handover = None
+        self.interrupted = threading.Event()
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
         self.transcript_recorded = False  # shared with any automatic fallback for this turn
@@ -89,18 +93,32 @@ class Turn:
         return out
 
     def started(self, proc):
+        """Register the wrapper for cancellation while it still waits for stdin."""
         with self._plock:
             self.proc = proc
             aborted = self.aborted
         if aborted:
             kill_group(proc)
 
+    def dispatch_prompt(self, text):
+        """Race cancellation only at the first write. Never hold a lock across communicate()."""
+        with self.lock, self._plock:
+            if self.aborted:
+                return ""
+            self.replay_allowed = False
+            return text
+
     def abort(self, reason="new"):
         with self._plock:
+            if self.aborted:
+                return
             self.aborted, self.abort_reason = True, reason
+            self.interrupted.set()
             proc = self.proc
-        if proc is not None:
+        if proc is not None and proc.poll() is None:
             kill_group(proc)
+        if preview := self.preview or self.stop_control:
+            preview.cancel()
 
 
 RUN_TIMEOUT = 30 * 60
@@ -112,7 +130,8 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
     descendant that left the process group (setsid) could otherwise hold them open and stall
     its worker. -> (stdout, stderr, timed_out)."""
     deadline = time.monotonic() + timeout
-    killed_at, timed_out, data = None, False, text
+    killed_at, timed_out = None, False
+    data = turn.dispatch_prompt(text) if turn and text else text
     while True:
         try:
             out, err = p.communicate(data, timeout=0.5)
@@ -165,10 +184,11 @@ def provider_result(agent, p, out, err, timed_out, timeout):
 
 def run_with_typing(run_agent, notices, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
                     model=None, **options):
-    """Run the provider turn while showing a typing indicator."""
+    """Live previews replace the typing pulse, which would otherwise bypass their rate limit."""
     stop = threading.Event()
-    threading.Thread(target=notices.typing_while, args=(owner_notice.Origin(msg["chat_id"]), stop),
-                     daemon=True).start()
+    if not getattr(turn, "preview_channel", None):
+        threading.Thread(target=notices.typing_while, args=(owner_notice.Origin(msg["chat_id"]), stop),
+                         daemon=True).start()
     try:
         extra = dict(options)
         if images:
@@ -245,7 +265,11 @@ def dispatch(tb, plan, selected, problem, run, needs, agents, registry, trace_id
     def check(sel):
         if sel is selected:
             return problem
-        why = job_routes.problem(sel, agents)
+        delivery = turn_channel.delivery.get()
+        interrupted = delivery.interrupted if delivery else None
+        why = turn_channel.wait_for_readiness(lambda: job_routes.problem(sel, agents), interrupted)
+        if interrupted and interrupted.is_set():
+            return route_dispatch.Skip("Turn stopped", "superseded")
         if why:
             return route_dispatch.Skip(why, job_routes.skip_code(sel, agents))
         if needs and not needs.issubset(tb.agent_features(sel.agent, sel.settings.effective_alias)):
@@ -321,9 +345,16 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     selected = registry = None
     skip_reason = "preflight"
     try:
-        profiles, registry = chat_selection.catalog()
+        catalog = turn_channel.wait_for_readiness(chat_selection.catalog, turn.interrupted)
+        if turn.aborted:
+            record("refused", "superseded")
+            return "refused", "superseded"
+        profiles, registry = catalog
         selected, = job_routes.chat_candidates([id_], registry, route["mode"])
-        problem = job_routes.problem(selected, agents)
+        problem = turn_channel.wait_for_readiness(lambda: job_routes.problem(selected, agents), turn.interrupted)
+        if turn.aborted:
+            record("refused", "superseded")
+            return "refused", "superseded"
         if not problem and needs and not needs.issubset(
             tb.agent_features(selected.agent, selected.settings.effective_alias)
         ):
@@ -370,7 +401,6 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
         fresh.pop("stalled", None)
         conversations.start_new(fresh, id_, t, title=current.get("title"), history=[], handoff=handoff)
         tb.save_chat(state, key, fresh)
-        turn.committed = False
     turn.conv_id = fresh["conv_id"]
     if turn.aborted:
         record("refused", "superseded")
@@ -379,6 +409,8 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
     back_cmd = chat_selection.new_text(route.get("start") or old_profile, registry)
     text = notice("🔀 Switched profile", ("Profile", label), ("Reason", why), f"{back_cmd} switches back.")
     channel.send_text(owner_notice.Origin(chat_id), text)
+    if turn.aborted:
+        return "refused", "superseded"
     images = stalled.get("images") or []
     paths = stalled.get("attachment_paths") or images
     attachment_count = stalled.get("attachment_count", len(paths) or int(bool(needs)))
@@ -431,7 +463,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
             remember(chat, "assistant", reply, id_)
         conv = conversations.record(chat, tb.default_agent(), last, chat_idle.context_of(turn.metrics)
                                     if limit is None else None)
-    if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
+    if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update, final=limit is None):
         append("aborted")
         return
     display, ids, parts, outcome, process = "", [], [], "error", None
@@ -443,14 +475,14 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
         display, process = tb.answer_of(reply, reply_prefix.for_attempt(label, trace), history_note)
         buttons = tb.answer_buttons(channel, failed)
         answer = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons,
-                                    process=process)
+                                    process=process, preview=turn.preview)
         ids, parts = answer.ids, answer.parts
         chat_reply.reply_event(trace["trace_id"], reply, truncated=answer.process_truncated)
         outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
         conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids, reply, parts, bool(buttons))
     finally:
         if not turn.transcript_recorded:
-            append(outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
+            append("aborted" if turn.aborted else outcome, transcript_record.delivered_text(parts, display, process) if ids else "")
     if limit is None and trace.get("outcome") != "error":
         chat_idle.nudge(channel, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])
 
@@ -460,6 +492,8 @@ def continue_route(tb, channel, state, key, msg, agents, turn, route, profile, l
     """After a replay-safe refusal or a preflight skip: the walk found a next eligible profile (route target), so the
     turn advances to it at once (switch_agent); else one notice (tb.limit_notice: the reason, Resets and note) and
     the message stays stalled."""
+    if turn.aborted:
+        return "refused", "superseded"
     if route.get("target"):
         return switch_agent(tb, channel, state, key, msg, agents, turn, route["target"], route["reason"], trace_id,
                             inbound=inbound)

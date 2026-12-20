@@ -37,7 +37,8 @@ def stream(result_text):
         {"type": "user", "parent_tool_use_id": None,
          "message": {"role": "user", "content": [{"type": "text", "text": REMINDER}]}},
         {"type": "assistant", "parent_tool_use_id": None,
-         "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": FINAL}]}},
+         "message": {"model": "claude-opus-5-5", "role": "assistant", "id": "m2",
+                     "content": [{"type": "text", "text": FINAL}]}},
         {"type": "result", "subtype": "success", "is_error": False, "result": result_text, "session_id": "s1",
          "num_turns": 3, "usage": {"input_tokens": 1, "output_tokens": 1}})
 
@@ -228,7 +229,7 @@ class TelegramBlockTest(unittest.TestCase):
         prefix = "🚀" * 1200 + r"\_" * 750
         link = "[Read this](https://example.org/" + "a" * 180 + ")"
         final = f"{local} {prefix}{link}"
-        refused = {"ok": False, "description": "can't parse entities"}
+        refused = {"ok": False, "error_code": 400, "description": "can't parse entities"}
         with mock.patch.object(client, "call", side_effect=[refused, *(
                 {"ok": True, "result": {"message_id": n}} for n in (21, 22))]) as send:
             answer = TelegramNotices(client).send_answer(Origin(1), final, process=process, reply_to=7,

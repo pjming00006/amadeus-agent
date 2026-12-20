@@ -155,13 +155,20 @@ host/lib/chat/telegram_bridge.py Telegram chat bridge startup: config checks, th
 host/lib/chat/chat_bridge.py    platform-neutral queue loop (Bridge): SQS poll, dispatch, delete; ticks the chat features
 host/lib/chat/turn_core.py      platform-neutral turn core: chat state, run_agent, handle, chat_turn, usage-limit notice, tasks
 host/lib/chat/reply_prefix.py   interactive reply labels, launch effort and recognition in quotes
+host/lib/chat/markdown_inline.py Markdown escapes and emphasis for reply rendering and screening
 host/lib/chat/markdown_table.py Markdown table detection and row splitting for reply labels and rendering
 host/lib/chat/reasoning.py      conversation and one-turn reasoning settings, launch status and notices
 host/lib/chat/__init__.py        chat package and host notice adapter selection
 host/lib/chat/telegram_api.py   outbound Bot API client for the Telegram adapter
 host/lib/chat/owner_notice.py   host notice protocol, logical chat destinations and delivery results
+host/providers/claude/progress.py  public assistant text from complete Claude stream events
+host/providers/codex/progress.py   public messages from Codex exec events, including gateway runs
+host/lib/chat/provider_progress.py  pass CLI output to the final parser and copy public progress to the turn
+host/lib/chat/public_text.py    shared screening for previews and Earlier messages
+host/lib/chat/live_reply.py     interactive preview lifetime and provider event reader
+host/lib/chat/telegram_preview.py  private drafts and editable group previews with Stop
 host/lib/chat/turn_channel.py   what a chat platform must do for agent turns: the notice protocol plus answers and downloads
-host/lib/chat/telegram_failures.py Telegram refusal reason mapping shared with the wake bot
+host/lib/chat/telegram_failures.py Telegram delivery decisions and refusal reasons shared with the wake bot
 host/lib/chat/chat_history.py    rolling chat history (bridge): /chats titles and whether a conversation is worth parking
 host/lib/chat/chat_handoff.py    Switch model ▸ on every answer: the profile menu, the handoff pointer, and the history from
                             the transcript store that the next message carries (bridge_handoff, turn_core.chat_turn)

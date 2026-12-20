@@ -352,12 +352,12 @@ claude_chat_run() {
 # A rejected model or missing session can exit before emitting a result.
 claude_chat_command() {
   if [ -z "${RA_MODEL:-}" ] && [ -z "${CLAUDE_SUB_RESUME:-}" ]; then
-    "$@"
+    provider_live "$@"
     return
   fi
   local err out rc=0
   err=$(mktemp) || return 1
-  out=$("$@" 2>"$err") || rc=$?
+  out=$(provider_live "$@" 2>"$err") || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
   if [ "$rc" != 0 ] && [ -n "${CLAUDE_SUB_RESUME:-}" ] && [ -z "$out" ] && [ -s "$err" ]; then
     jq -nc --arg err "$(tail -c 800 "$err")" '{type:"result", is_error:true, result:$err}'
@@ -571,10 +571,10 @@ claude_parse() {
            else {} end)
         | with_entries(select(.value != null))
       end;
-    def reply($stream; $ordered):
+    def reply($stream; $ordered; $public):
     [$stream[] | objects] as $ev
     | ($ev | main_models | if length == 1 then .[0] else null end) as $main_model
-    | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
+    | ($public.texts // [$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
         | .message? | objects | .content? | arrays | .[] | objects | select(.type == "text") | .text | select(. != "")]) as $texts
     | ([$ev[] | select(.type == "result" or (has("type") | not))] | last) as $result
     | if $result == null then null else
@@ -594,6 +594,11 @@ claude_parse() {
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}
     | if $ENV.RA_REPLY_TEXTS == "1" then . + {texts: $texts} else . end
+    # Verify the ordered copy spans every event for this ID, even after the
+    # progress budget ran out. Never treat an isolated suffix as the answer.
+    | if $public.recovery and (.error == null) and ((.text // "") | test("^\\s*$|�"))
+         and ([$ev[] | select(.type == "assistant" and .message.id? == $public.last_id)] | length) == $public.blocks
+      then . + {recovery: $public.recovery} else . end
     | if $resume != "" and (.error // "" | test("^(?:Error: )?No conversation found with session ID\\b"; "i")) then
         . + {session_gone: true, error: "The saved session was not found.", text: "", session_id: null}
       else . end
@@ -621,7 +626,8 @@ claude_parse() {
       else . end
     end;
     if $ENV.RA_ORDERED_ROUTE == "1" then
-      [inputs | select(test("\\S")) | (try fromjson catch null)] as $stream
-      | {reply: reply($stream; true), events: [$stream[] | summary]}
-    else reply([inputs]; false) | objects end'
+      [inputs] as $lines
+      | [$lines[] | strings | select(test("\\S")) | (try fromjson catch null)] as $stream
+      | {reply: reply($stream; true; ($lines[-1] | objects // null)), events: [$stream[] | summary]}
+    else reply([inputs]; false; null) | objects end'
 }

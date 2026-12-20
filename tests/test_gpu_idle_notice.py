@@ -2,6 +2,7 @@
 for a healthy box, to the owner, with a metadata-only trace event. Offline: fake Telegram, fake ra-gpu status."""
 
 import datetime
+import inspect
 import json
 import os
 import pathlib
@@ -132,8 +133,9 @@ class GpuIdleNoticeTest(unittest.TestCase):
         self.assertEqual(gin.last_call(["local-qwen"], T0 + 6 * 60), round(T0, 3))
 
     def test_the_bridge_ticks_it(self):
-        self.assertIn("gpu_idle_notice", chat_bridge.Bridge.run.__code__.co_names + tuple(
-            n for c in chat_bridge.Bridge.run.__code__.co_consts if isinstance(c, types.CodeType) for n in c.co_names))
+        run = inspect.unwrap(chat_bridge.Bridge.run).__code__
+        self.assertIn("gpu_idle_notice", run.co_names + tuple(
+            n for c in run.co_consts if isinstance(c, types.CodeType) for n in c.co_names))
         self.assertIn("gpu_idle_notice.start(bridge)", pathlib.Path(telegram_bridge.__file__).read_text())
 
 

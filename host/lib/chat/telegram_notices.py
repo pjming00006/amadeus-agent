@@ -2,15 +2,16 @@
 
 import mimetypes
 import os
+import time
 
 import host_config
 from ra_common import user_settings
-from chat import chat_reply, telegram_api, telegram_format
+from chat import chat_kind, chat_reply, telegram_api, telegram_format, telegram_preview
 from chat.owner_notice import CommandButton, Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
 from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
 from chat.text_turn import Destination, MessageRef
-from chat.turn_channel import Answer
+from chat.turn_channel import Answer, delivery, polling
 from ra_common.text import Detailed, clip_units
 
 
@@ -136,15 +137,43 @@ class TelegramNotices:
             if telegram_format.size(text) > card_limit:
                 clipped = clip_units(text, card_limit)
                 text = Detailed.restore(clipped) if isinstance(text, Detailed) else clipped
+        if (turn := delivery.get()) is not None and hasattr(self._client, "preview_call"):
+            # Pre-commit notices can be interrupted even while the turn is between attempts.
+            def send_part(_, send):
+                def wait(decision):
+                    turn.defer(time.monotonic() + decision.delay)
+                    return turn.wait()
+
+                return None if turn.wait() else send(wait)
+
+            options["send_part"] = send_part
+        elif polling.get() and hasattr(self._client, "preview_call"):
+            # Unmigrated inline controls and feature ticks keep their single attempt.
+            # A caller that needs a result after cooldown must run off the poll thread.
+            options["send_part"] = lambda _, send: send(lambda decision: True)
         ids = self._client.send(chat, text, errors=errors, sent=parts, **options)
         gone = telegram_api.chat_gone(errors[-1]) if errors and not ids else None
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
         return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
 
-    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None):
+    def preview(self, destination, *, reply_to, trace_id, started):
+        if not hasattr(self._client, "preview_call"):
+            return None
+        chat = _chat(destination)
+        if chat_kind.is_private(chat):
+            target = telegram_preview.Private(self._client, int(chat))
+        elif chat_kind.is_group(chat):
+            target = telegram_preview.Group(self._client, int(chat), reply_to)
+        else:
+            return None
+        return telegram_preview.Preview(target, self.send_answer, trace_id, started)
+
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None, send_part=None):
         """Send an agent's Markdown as Telegram HTML, long answers in parts; buttons on the last part. process: the
         turn's earlier messages, first, in one expandable blockquote (the newest part, chat_reply.capped_process)."""
         parts, extra, cut = [], {}, False
+        if send_part:
+            extra["send_part"] = send_part
         if process and process.texts:
             extra["lead"], cut = _process_lead(process.texts)
         ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,

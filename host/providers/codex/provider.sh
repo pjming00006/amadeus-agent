@@ -390,7 +390,7 @@ codex_chat() {
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
   local run=("$bin")
   [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "$bin")
-  out=$(PATH=$(cli_guard_path) "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
+  out=$(PATH=$(cli_guard_path) provider_live "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
   CODEX_RC=$rc
   if chat_compaction_turn; then
     codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe
@@ -451,12 +451,15 @@ codex_parse() {
       ([capture("\\Aunexpected status 503 Service Unavailable: (?<body>\\{[^\\n]*?\\})(?:, url: https?://\\S+)?\\z").body][0] // ""
        | try fromjson catch null
        | . == {detail: {by: "ra-gateway", error: "model budget unavailable"}});
-    [inputs | try fromjson catch null] as $stream
+    [inputs] as $lines
+    | ($lines[-1] | objects // null) as $public
+    | [$lines[] | strings | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
     | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
                      then .error.message | strings // "" else "" end) as $failure
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
-    | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
+    | (if ($public | has("final")) then $public.final else
+        [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last end) as $text
     | (if any($ev[]; .type == "turn.completed") then null
        else ([$ev[] | select(.type == "turn.failed") | .error.message]
              + [$ev[] | select(.type == "error") | .message] | map(select(. != null)) | last)
@@ -479,8 +482,8 @@ codex_parse() {
                     # the turn alone only on a new session; codex_observe reads a resumed turn from the rollout
                     cost_usage: (if $resume == "" then $usage else null end)})}
     | if $ENV.RA_REPLY_TEXTS == "1" then
-        . + {texts: [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text
-                     | strings | select(. != "")]}
+        . + {texts: ($public.texts // [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text
+                     | strings | select(. != "")])}
       else . end
     # A resume can fail outright or start a fresh thread. Never use a fresh thread for a subscription.
     | if $no_tools == "1" and $resume != "" and

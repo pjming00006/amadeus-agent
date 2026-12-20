@@ -28,7 +28,7 @@ from telegram_inbound import group_chat
 from tgfmt import result_edit, title_entities
 
 # The update types Telegram sends to the webhook (scripts/wake-setup.sh registers the same list; a test checks).
-ALLOWED_UPDATES = ["message", "callback_query", "message_reaction", "my_chat_member"]
+ALLOWED_UPDATES = ["message", "callback_query", "message_reaction", "my_chat_member", "stopped_message_generation"]
 
 _webhook_checked = False  # ensure_webhook() asked for in this execution environment
 
@@ -132,6 +132,17 @@ def handle_telegram(event, headers):
         return h.http(401, "unauthorized")
     check_webhook_once()
     update = json.loads(h.body_of(event) or "{}")
+    if "stopped_message_generation" in update:
+        import bridge_taps
+        # MessageGenerationStopped has no sender. Only the private chat identifies the user.
+        event = update["stopped_message_generation"]
+        event = event if isinstance(event, dict) else {}
+        chat = event.get("chat")
+        chat = chat if isinstance(chat, dict) else {}
+        user, draft = chat.get("id"), event.get("draft_id")
+        valid = (chat.get("type") == "private" and type(user) is int and user > 0
+                 and type(draft) is int and draft > 0)
+        return bridge_taps.stop_reply(str(user) if valid else "", user, str(draft) if valid else "")
     if update.get("callback_query"):
         return handle_callback_query(update["callback_query"], headers)
     import inbound_rules

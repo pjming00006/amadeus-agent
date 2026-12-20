@@ -1,4 +1,55 @@
-"""Telegram refusal reasons shared by the host and the wake bot."""
+"""Telegram delivery policy shared by the host and the wake bot."""
+
+import time
+from typing import NamedTuple
+
+
+class Decision(NamedTuple):
+    outcome: str
+    delay: int = 0
+    retry: bool = False
+
+
+def decide(operation, answer, *, formatted=False, retried=False):
+    """Pure Bot API policy. Only a known target can retry an unknown outcome."""
+    response = answer if isinstance(answer, dict) else {}
+    if response.get("ok") is True:
+        return Decision("ok")
+    code = response.get("error_code")
+    description = str(response.get("description") or "").lower()
+    if code == 429:
+        params = response.get("parameters")
+        delay = params.get("retry_after") if isinstance(params, dict) else None
+        return Decision("limited", delay if type(delay) is int and delay > 0 else 1, not retried)
+    if code == 400:
+        if operation == "edit" and "message is not modified" in description:
+            return Decision("ok")
+        if formatted and any(reason in description for reason in (
+                "can't parse entities", "can't parse entity", "unsupported start tag",
+                "can't find end tag", "entity offset", "entity length", "entities too long")):
+            return Decision("plain")
+    if code in (400, 401, 403, 404):
+        return Decision("refused")
+    return Decision("unknown", retry=operation in ("edit", "draft") and not retried)
+
+
+def deliver(operation, request, *, formatted=False, flood=None):
+    """Synchronous delivery outside locks. A refusal after a lost edit cannot prove the edit failed."""
+    uncertain = False
+    for retried in (False, True):
+        answer = request()
+        decision = decide(operation, answer, formatted=formatted, retried=retried)
+        if decision.delay:
+            if flood:
+                if flood(decision):  # interrupted while waiting
+                    return None
+            elif decision.retry:
+                time.sleep(decision.delay)
+        if not decision.retry:
+            if uncertain and decision.outcome != "ok":
+                return None
+            return answer
+        uncertain = decision.outcome == "unknown"
 
 
 def chat_failure_reason(answer):

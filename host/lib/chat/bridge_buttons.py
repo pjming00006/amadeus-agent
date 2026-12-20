@@ -107,7 +107,23 @@ def retry_job(bridge, t):
     return retry, t.token
 
 
+def stop_reply(bridge, t):
+    def stop():
+        with bridge.lock, bridge.cond:
+            turn = bridge.running.get(str(t.body.get("chat_id")))
+            control = turn and turn.stop_control
+            if (not control or turn.kind != "chat" or turn.committed or turn.aborted
+                    or turn.preview_channel is not bridge.channel_of(t.body)
+                    or not control.matches(t.token, t.body.get("message_id"))):
+                return "refused", "stale_reply"
+            turn.abort("owner_stop")
+            return "ok", None
+
+    return (stop,)
+
+
 ACTIONS = {
+    "stop_reply": Action(stop_reply, owner_only=True, delete=AFTER),
     "stay": Action(lambda b, t: (b.tap_stay, t.body, t.mid, t.sent), barrier=SETTING),
     "idle_new": STALE,
     "idle_summary": STALE,
