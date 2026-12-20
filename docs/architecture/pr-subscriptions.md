@@ -53,7 +53,8 @@ includes repos followed by live subscriptions. No periodic polling fallback is i
   so delivery can finish during a GitHub outage. A queued event alone cannot end a subscription.
 - A waiting `--branch` or `--job` subscription gets one `ready` event if the PR opens ready for review.
   This works with or without a grant. An existing PR or a draft sets the baseline. When a running job
-  opens the PR, its result covers the opening and there is no separate turn or review.
+  opens the PR, its result covers the opening and there is no separate turn or review. If the job
+  finished before the PR opened, the subscription still gets the event even on the same SHA.
 - Pushes while a matching job is queued or running wait for the next prompt. Each carries the job ID,
   commit count when available, and old and new heads. A newly opened PR uses the job base when known,
   whether the opened scan or job completion arrives first. A continuation uses the branch's initial remote

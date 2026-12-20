@@ -48,9 +48,13 @@ def pr(number=7, head=HEAD_A, branch="agent/fix-the-loop-abc123", state="open", 
             "head": {"sha": head, "ref": branch, "repo": {"full_name": "x/r" if fork else "o/r"}}}
 
 
-def opened(sid, seconds=1, **kw):
+def after_subscription(sid, seconds):
     created = datetime.fromtimestamp(support.SIGNED_SUBS[sid]["iat"] + seconds, UTC)
-    return dict(pr(**kw), created_at=created.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return created.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def opened(sid, seconds=1, **kw):
+    return dict(pr(**kw), created_at=after_subscription(sid, seconds))
 
 
 class FakeGitHub:
@@ -520,8 +524,12 @@ class BindingTest(Base):
             job = failed_job(jid, status="running", base_sha=HEAD_A, pr_number=7 if pinned else None)
             self.gh = FakeGitHub(pr(branch=job["branch"]))
             sid = self.active(bind={"job": jid}, grant=["pr.review"])
-            self.gh.prs[7]["head"]["sha"] = HEAD_B
-            with mock.patch.object(subs, "branch_head", return_value=HEAD_B), \
+            if pinned:
+                self.gh.prs[7]["head"]["sha"] = HEAD_B
+            else:
+                self.gh.prs[7] = opened(sid, branch=job["branch"], head=HEAD_B)
+            with mock.patch.object(dev_jobs, "now_iso", return_value=after_subscription(sid, 2)), \
+                    mock.patch.object(subs, "branch_head", return_value=HEAD_B), \
                     mock.patch.object(subs, "commit_count", return_value=2) as count:
                 self.finish_during_scan(job, verdict="approve", pr_number=7)
                 count.assert_called_once_with("r", HEAD_A, HEAD_B)
@@ -1192,6 +1200,43 @@ class PrEventTest(Base):
         (ev,) = self.record(sid)["events"]
         self.assertEqual(ev["kind"], "ready")
         self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
+
+    def test_ready_after_a_job_finished_without_a_pr_on_the_same_head(self):
+        for order, jid in (("after_finish", "abc123"), ("worker_first", "def456"), ("scan_first", "abc789")):
+            with self.subTest(order=order):
+                self.gh = FakeGitHub()
+                branch = f"agent/existing-{jid}"
+                sid = self.active(bind={"branch": branch}, grant=["pr.review"])
+                job = failed_job(jid, status="running", branch=branch, continues={"branch": branch},
+                                 review_only=True, initial_head=HEAD_A)
+                ready = opened(sid, 2, branch=branch)
+                job_ended = subs.job_ended
+
+                def finish_hook(record):
+                    if order != "after_finish":
+                        self.gh.prs[7] = ready
+                    if order == "scan_first":
+                        self.rescan()
+                    job_ended(record)
+
+                with mock.patch.object(dev_jobs, "now_iso", return_value=after_subscription(sid, 1)), \
+                        mock.patch.object(subs, "job_ended", finish_hook), \
+                        mock.patch.object(subs, "branch_head", return_value=HEAD_A):
+                    job_queue.finish_job(job, "failed", "error")
+                self.assertEqual(dev_jobs.load_job(jid)["finished_head"], HEAD_A)
+                if order == "after_finish":
+                    self.assertEqual(self.record(sid)["events"], [])
+                    self.gh.prs[7] = ready
+                self.rescan()
+                self.rescan()
+                (ev,) = self.record(sid)["events"]
+                self.assertEqual((ev["kind"], ev["head"]), ("ready", HEAD_A))
+                self.assertTrue(signed.eligible(support.SIGNED_SUBS[sid], HEAD_A, ev["trace_id"], "ready"))
+                with mock.patch.object(turns, "request_review", return_value=JOB) as review:
+                    self.deliver("REQUEST_PR_REVIEW")
+                    review.assert_called_once()
+                self.assertEqual(len(self.notes(sid, step="delivered", trace_id=ev["trace_id"])), 1)
+                subs.cancel(sid)
 
     def test_job_opening_ready_only_signals_when_idle(self):
         for status, jid in (("running", "abc123"), ("done", "def456")):

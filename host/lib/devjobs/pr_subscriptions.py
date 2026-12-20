@@ -306,7 +306,7 @@ def discard(sid, trace_id=None):
 def adopt(sub, facts, base=None):
     """Use the job base for a newly opened PR so the first push reaches the next prompt."""
     baseline = base if SHA.fullmatch(base or "") else facts["head"]
-    sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title")}
+    sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title", "created_at")}
     sub["seen"] = {"head": baseline, "draft": facts["draft"], "state": facts["state"]}
     if baseline and baseline not in sub["shas"]:
         sub["shas"].append(baseline)
@@ -385,6 +385,13 @@ def running_job(repo, number, branch, head=None, since=0):
                 and job_failures().finished_at(j) >= since):
             finished = j["id"]
     return finished or queued
+
+
+def finished_before_open(job, facts):
+    """A job can account for the branch head without having seen the PR that later used it."""
+    created = facts.get("created_at")
+    return (type(created) is int and job is not None and job.get("status") in ("done", "failed", "cancelled")
+            and 0 < job_failures().finished_at(job) < created)
 
 
 def commit_count(repo, old, new):
@@ -519,8 +526,8 @@ def changed(kept, facts, ended, trigger, scan_trace):
             sub["shas"].append(head)
         opened_ready = False
         if not sub.get("pr") or bound_pr(sub) != facts["number"]:
-            opened_ready = not busy and ra_signed.opened_ready(kept, facts)
             job = job_failures().load(busy) if busy else None
+            opened_ready = ra_signed.opened_ready(kept, facts) and (not busy or finished_before_open(job, facts))
             adopt(sub, facts, job_base(job or {}))
             sub["seen"]["state"] = "open"
         seen, changes = sub["seen"], []
@@ -560,7 +567,7 @@ def changed(kept, facts, ended, trigger, scan_trace):
             # Only the bridge's fresh GitHub observation reaches root. An event in the writable queue never
             # creates eligibility. Record baselines and suppressed pushes too, with no eligible event.
             observation = {k: facts[k] for k in ("head", "draft", "state", "created_at")}
-            observation["event"] = event["kind"] if event and (not busy or event["last"]) else None
+            observation["event"] = event["kind"] if event and (not busy or opened_ready or event["last"]) else None
             _, problem, _ = turn_record.pin_sub(sid, facts["number"], facts["branch"], observation=observation,
                                                  trace_id=event["trace_id"] if event else scan_trace)
             if problem:
@@ -606,7 +613,8 @@ def covers(sub, job):
     number = bound_pr(sub) or sub["bind"].get("pr")
     if sub["bind"].get("job") == job.get("id"):
         return not number or not job_pr(job) or job_pr(job) == number
-    if not number:
+    # The bridge may already have adopted a PR that opened after this job's terminal save.
+    if not number or (not job_pr(job) and finished_before_open(job, sub.get("pr") or {})):
         return False
     return dev_job_leases.same_pr(job, follows(sub["repo"], number, (sub.get("pr") or {}).get("branch")))
 
@@ -646,7 +654,7 @@ def resolve_branch(job):
     if not pr:
         return
     facts = pr_facts(pr, gh.repo)
-    if agent_pr_problem(facts) or (job_pr(job) and job_pr(job) != facts["number"]):
+    if agent_pr_problem(facts) or (job_pr(job) and job_pr(job) != facts["number"]) or finished_before_open(job, facts):
         return
     with locked() as st:
         for s in waiting:
