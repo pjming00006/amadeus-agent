@@ -10,6 +10,7 @@ Buttons: short English Title Case words without emoji. After a tap the message g
 from ra_common.text import clip_units
 
 BUTTON = {
+    "stop_reply": "Stop",
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "apply": "Apply", "share": "Share",
     "approve": "Approve",
     # The bridge's own buttons (host lib/chat/notice_format.py): bridge_taps.chat_button_ok checks a tap's label.

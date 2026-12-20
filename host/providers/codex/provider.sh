@@ -390,7 +390,7 @@ codex_chat() {
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
   local run=("$bin")
   [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "$bin")
-  out=$(PATH=$(cli_guard_path) "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
+  out=$(PATH=$(cli_guard_path) provider_live "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
   CODEX_RC=$rc
   if chat_compaction_turn; then
     codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe

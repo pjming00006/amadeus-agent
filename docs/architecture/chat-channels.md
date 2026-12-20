@@ -337,6 +337,53 @@ the notice port's `send_card` / `edit_card`: one unsplit, silent message and its
 the card became Markdown. Only `telegram_notices.py` implements them (Telegram: `telegram_format.card_html`,
 `TelegramGroups`); pins and chat lookups still use `TelegramGroups`. The queue and the mail cards still assume Telegram. Slack keeps its own turn loop.
 
+### Live progress and Stop
+
+Only an interactive chat can open a `TurnChannel.preview`. The platform switch comes from the
+[turn settings snapshot](../setup/user-settings.md#live-chat-replies). An unsupported channel, a failed
+settings read or an off switch keeps ordinary delivery. Background turns, cards and notices stay separate.
+
+The wrapper copies the CLI stream to its usual parser. Before shell buffering, a provider-specific
+filter selects complete public messages. It writes `progress ` and UTF-8 text in one nonblocking local
+datagram to `RA_PROGRESS_FD`. The bridge also accepts `delta ` followed by public answer text.
+Only the offline fake sends deltas today. The model and tools run with the descriptor closed.
+The side channel carries no final result and cannot request a retry. Check the
+[Claude stream flags](https://code.claude.com/docs/en/cli-reference),
+[assistant message fields](https://code.claude.com/docs/en/agent-sdk/typescript) and
+[Codex 0.173.0 exec events](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs)
+when updating the pins. The Claude install pin is 2.1.332. It can update after install.
+Gateway profiles use the same Codex filter.
+
+Each attempt keeps only the latest preview. A quiet model gets a **Working** placeholder.
+[Private drafts](https://core.telegram.org/bots/api#sendmessagedraft) use one nonzero ID and
+`can_stop`. The bridge refreshes them within their 30-second lifetime. The normal send persists the answer.
+A group gets a silent message with **Stop**. The adapter edits that message into the first formatted part,
+then sends any other parts as usual. Only the final parts enter the reply index and transcript.
+Updates are spaced by at least 1.05 seconds in private and 3.5 seconds in groups
+([Telegram limits](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)).
+A refused preview falls back to ordinary delivery. A lost final edit response can be retried on the same
+message. If neither the edit nor deletion can be confirmed, delivery is uncertain and a second copy is withheld.
+
+The verified webhook receives [`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped).
+It has no sender field. Only the owner's private chat can supply that identity. Groups use a
+`chat:stop:` callback with the Stop label, owner ID, message ID and a random turn token.
+Both paths queue `stop_reply` without waking the host. The poll thread checks the owner and matches
+the active chat and attempt before terminating its process group. A committed reply is already finished.
+The wake bot records the request or refusal. The bridge traces the result, including stale taps.
+`bridge.preview` records counts, cancellation, failures and milliseconds from turn start to first progress
+and first answer text (the final answer when there are no deltas). It stores no text.
+
+**Real-client smoke check after deployment**
+
+1. Send `/settings` and confirm streaming is on. The first webhook invocation schedules a registration
+   check. It adds the stop update without dropping pending updates.
+2. Ask for a slow read-only check in a private chat and a group. Look for a public progress note while
+   work continues. Let one reply finish in each. Check the collapsed earlier messages, formatting,
+   one persistent answer and the normal buttons on its last part.
+3. Repeat and tap **Stop** during work. Check that updates end, no final follows, the other chat
+   finishes and a follow-up resumes the same conversation. Leave an approval open and check it still works.
+4. Turn streaming off, repeat in both chats and confirm only the final arrives. Restore the previous setting.
+
 ## Wake-bot owner cards
 
 Every wake-bot card that asks the owner to tap something goes through one send port,

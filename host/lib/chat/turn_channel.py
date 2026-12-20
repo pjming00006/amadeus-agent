@@ -37,6 +37,19 @@ class Process:
     joined: str
 
 
+class Preview(Protocol):
+    """A single attempt. Updates are disposable. Only finalize may deliver an authoritative answer."""
+
+    trace_id: str
+
+    def progress(self, text: str) -> None: ...
+    def answer_delta(self, text: str) -> None: ...
+    def matches(self, token: str, message_id) -> bool: ...
+    def cancel(self) -> None: ...
+    def abort(self) -> None: ...
+    def finalize(self, destination: DirectTarget, text: str, **options) -> Answer | None: ...
+
+
 class TurnChannel(NoticeChannel, Protocol):
     """The notice channel plus the two things only a turn needs: answers and incoming files.
 
@@ -46,6 +59,10 @@ class TurnChannel(NoticeChannel, Protocol):
     platform: str  # the platform of this channel's text_turn.Destination
     label: str  # the platform's name in messages to the owner
     download_limit: int  # bytes of the largest file download() can fetch
+
+    def preview(self, destination: DirectTarget, *, reply_to, trace_id, started) -> Preview | None:
+        """Optional. Channels without this method keep ordinary delivery."""
+        ...
 
     def send_answer(self, destination: DirectTarget, text: str, *, reply_to=None, buttons=None,
                     process: Process | None = None) -> Answer:

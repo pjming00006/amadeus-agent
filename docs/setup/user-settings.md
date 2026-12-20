@@ -11,6 +11,17 @@ On the host, `sudo ra-settings show` reads the setting and `sudo ra-settings pro
 asks for your approval. Proposals use the shared approval key. If the install has no key yet, run
 `make email-approval-key` from the repo on your laptop once.
 
+## Live chat replies
+
+Telegram streaming defaults to `on` for all profiles in private chats and groups. Send
+`/settings set telegram_streaming off` for final answers only. Use `on` to restore previews and Stop.
+The next reply uses the new setting. On the host, `sudo ra-settings propose telegram_streaming off`
+asks for approval.
+
+Tap **Stop** once to interrupt the current reply. Your next message stays in the conversation.
+Completed actions stand. Pending approvals still need a decision. The `/stop` command still puts the
+host to sleep.
+
 ## Operational limits
 
 - Send `/settings limits` or run `sudo ra-settings show limits` on the host. Each quota shows its

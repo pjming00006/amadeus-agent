@@ -68,10 +68,17 @@ class Telegram:
     def call(self, method, **params):
         """-> the Bot API's JSON answer ({"ok": false, "description": ...} on a refusal such as
         HTTP 400 "can't parse entities"), or None when Telegram couldn't be reached."""
+        return self._request(method, params)
+
+    def preview_call(self, method, **params):
+        """A short, silent request. Never log a response body, URL or preview text."""
+        return self._request(method, params, preview=True)
+
+    def _request(self, method, params, preview=False):
         req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            return json.loads(urllib.request.urlopen(req, timeout=20).read())
+            return json.loads(urllib.request.urlopen(req, timeout=1.5 if preview else 20).read())
         except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
             try:
                 answer = json.loads(e.read())
@@ -79,10 +86,12 @@ class Telegram:
                 answer = None
             if not isinstance(answer, dict):
                 answer = {"ok": False, "description": f"HTTP {e.code}"}
-            log(f"telegram {method} failed: {answer.get('description') or e.code}")
+            if not preview:
+                log(f"telegram {method} failed: {answer.get('description') or e.code}")
             return answer
         except Exception as e:  # noqa: BLE001
-            log(f"telegram {method} failed: {e}")
+            if not preview:
+                log(f"telegram {method} failed: {e}")
             return None
 
     def _with_entities(self, method, **params):
@@ -95,7 +104,7 @@ class Telegram:
         return answer
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
-             errors=None, sent=None, lead=None):
+             errors=None, sent=None, lead=None, edit_first=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
@@ -135,9 +144,16 @@ class Telegram:
             pass
 
         def call(params, **extra):
+            nonlocal edit_first
             if silent:
                 params["disable_notification"] = True
-            answer = self._with_entities("sendMessage", **params, **extra)
+            # A group preview replaces just the first send. Count it exactly like the ordinary answer.
+            answer = NotImplemented
+            if edit_first:
+                edit, edit_first = edit_first, None
+                answer = edit({**params, **extra})
+            if answer is NotImplemented:
+                answer = self._with_entities("sendMessage", **params, **extra)
             mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
             if mid:
                 ids.append(mid)

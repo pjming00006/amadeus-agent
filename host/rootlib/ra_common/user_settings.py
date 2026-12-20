@@ -76,6 +76,8 @@ REGISTRY["model_gateway_max_inflight"] = quota("Hosted model calls", 4, 1, 16,
                                                "in flight at once per alias; more wait up to 2 min")
 
 REGISTRY.update({
+    "telegram_streaming": Setting("Telegram streaming", str, lambda value: value in ("on", "off"), None,
+                                  "owner_approval", "Use on or off.", default="on"),
     "gpu_runtime_hours": quota("GPU runtime", 4.0, 0.25, 24, "hours per rolling 24 h, set at boot (0 disables cap)", source="gpu_runtime_hours"),
     "mail_auto_turns": quota("Automatic mail turns", 10, 0, 200, "per rolling 24 h"),
     "dev_investigations": quota("Automatic dev failure investigations", 5, 0, 100, "per rolling 24 h"),
@@ -320,6 +322,16 @@ class Store:
         if key in values:
             return validate(key, values[key]), "stored"
         return self.default(key), "default"
+
+    def preferences(self):
+        """The settings outside the limits view, with their sources, from one read."""
+        state, _ = self.read()
+        fields = []
+        for key, spec in REGISTRY.items():
+            if not spec.scope:
+                value, source = self.effective(key, state)
+                fields.append((spec.label, f"{value} ({source})"))
+        return fields
 
     def snapshot(self, state=None):
         if state is None:

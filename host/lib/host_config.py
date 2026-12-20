@@ -324,12 +324,24 @@ def operational_limit(key, fallback=None):
     return user_settings.host_value(key, owner_settings_store, fallback)
 
 
+def owner_settings_snapshot():
+    """Share one runtime settings read across the time header, Feed and Open loops in a turn."""
+    def read():
+        store = owner_settings_store()
+        return store, store.read()[0]
+
+    return turn_value("owner_settings", read)
+
+
 def owner_tz_name(cfg=None):
     """Read the runtime zone once per turn, with the installed zone as the offline fallback."""
     def read():
         fallback = (cfg or {}).get("timezone")
         try:
-            return owner_settings_store().effective("timezone")[0]
+            if _turn_settings.get() is None:
+                return owner_settings_store().effective("timezone")[0]
+            store, state = owner_settings_snapshot()
+            return store.effective("timezone", state)[0]
         except Exception:  # noqa: BLE001 (offline callers can still format local times)
             return fallback if owner_tz.valid(fallback) else owner_tz.installed()
 

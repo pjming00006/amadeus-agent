@@ -234,6 +234,34 @@ def handle_switch_callback(tap):
                            f"🔀 Switching to {label.removeprefix('▶ ')}…", f"switch to {profile}")
 
 
+def stop_reply(actor, chat, token, tap=None):
+    """Both Stop controls bypass the turn lane. Never wake a sleeping host for a stale tap."""
+    trace_id = activity.new_trace_id()
+    owner = actor in h.ALLOWED_USER_IDS and email_approval.is_owner(actor)
+
+    def finish(outcome, reason, toast):
+        activity.record("chat", "stop_reply", outcome, actor=h.who(actor) if owner else "system",
+                        details={"trace_id": trace_id, "reason": reason})
+        if tap:
+            return cards.ack(tap, toast)
+        return h.http(503, "try again") if outcome == "failed" else h.http(200, "ok")
+
+    if not owner or not token:
+        return finish("refused", "not_allowed", "Not allowed.")
+    body = dict(command="stop_reply", user_id=actor, chat_id=chat, token=token, trace_id=trace_id)
+    if tap:
+        if tap.place != "group" or not tap.message or not tap.label_is(BUTTON["stop_reply"]):
+            return finish("refused", "wrong_card", NOT_OWN_CARD)
+        body.update(message_id=tap.message, platform=tap.platform)
+    try:
+        if not h.CHAT_QUEUE_URL:
+            return finish("failed", "not_setup", "Chat isn't set up.")
+        h.send_to_bridge(body)
+    except Exception:  # noqa: BLE001 (no callback or transport details in logs)
+        return finish("failed", "queue_failed", "Stop failed. Tap again.")
+    return finish("started", None, "Stop requested.")
+
+
 def handle_chat_callback(tap):
     """Buttons the bridge puts under its messages:
     chat:new               handle_reply_callback (every agent answer)
@@ -250,6 +278,9 @@ def handle_chat_callback(tap):
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
     The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
     data = tap.data
+    if data.startswith("chat:stop:"):
+        token = re.fullmatch(r"chat:stop:([0-9a-f]{24})", data)
+        return stop_reply(tap.actor, cards.bridge_chat(tap), token[1] if token else "", tap)
     if REPLY_DATA.fullmatch(data):
         return handle_reply_callback(tap)
     if SWITCH_DATA.fullmatch(data):

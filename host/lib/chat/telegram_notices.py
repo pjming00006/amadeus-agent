@@ -5,7 +5,7 @@ import os
 
 import host_config
 from ra_common import user_settings
-from chat import chat_reply, telegram_api, telegram_format
+from chat import chat_kind, chat_reply, telegram_api, telegram_format, telegram_preview
 from chat.owner_notice import CommandButton, Delivery, DeliveryError, Dev, NamedGroup, Origin, Private, SendFailure
 from chat.telegram_failures import chat_failure_reason
 from chat.telegram_groups import TelegramGroups, telegram_destination
@@ -141,10 +141,22 @@ class TelegramNotices:
         failure = SendFailure(gone[0], chat_failure_reason(errors[-1]), gone[1]) if gone else None
         return Delivery(ids, telegram_destination(chat), failure, bool(errors), parts=tuple(parts))
 
-    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None):
+    def preview(self, destination, *, reply_to, trace_id, started):
+        chat = _chat(destination)
+        if chat_kind.is_private(chat):
+            target = telegram_preview.Private(self._client, int(chat))
+        elif chat_kind.is_group(chat):
+            target = telegram_preview.Group(self._client, int(chat), reply_to)
+        else:
+            return None
+        return telegram_preview.Preview(target, self.send_answer, trace_id, started)
+
+    def send_answer(self, destination, text, *, reply_to=None, buttons=None, process=None, edit_first=None):
         """Send an agent's Markdown as Telegram HTML, long answers in parts; buttons on the last part. process: the
         turn's earlier messages, first, in one expandable blockquote (the newest part, chat_reply.capped_process)."""
         parts, extra, cut = [], {}, False
+        if edit_first:
+            extra["edit_first"] = edit_first
         if process and process.texts:
             extra["lead"], cut = _process_lead(process.texts)
         ids = self._client.send(_chat(destination), text, reply_to=int(reply_to) if reply_to else None,

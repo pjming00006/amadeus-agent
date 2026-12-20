@@ -430,7 +430,7 @@ def commit_turn(state, key, turn, initial_chat, session, what, update, save):
     """Commit the session and its state together, unless /new superseded the turn."""
     with turn.lock:
         if turn.aborted:
-            host_config.log(f"chat {key}: {what} stopped by /new; nothing sent or saved")
+            host_config.log(f"chat {key}: {what} stopped ({turn.abort_reason}); nothing sent or saved")
             return False
         turn.committed = True
         chat = state.setdefault(key, initial_chat)

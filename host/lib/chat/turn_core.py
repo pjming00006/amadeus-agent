@@ -93,7 +93,7 @@ import agent_memory  # same directory
 import prompt_profile
 import route_dispatch
 from chat import chat_decisions, chat_elsewhere, chat_reactions
-from chat import board_share, recall_shadow
+from chat import board_share, live_reply, recall_shadow
 from board import context as board_context
 from chat import chat_idle, chat_selection, chat_titles, conversations
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
@@ -267,6 +267,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["requested_model"] = model
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
+    if getattr(turn, "preview", None) and (turn.aborted or result[2] is not None):
+        live_reply.discard(turn)
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
                                                         error=result[1] if outcome == "error" else None,
                                                         execution=trace.get("execution") or None)
@@ -280,7 +282,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                task_id=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     unattended = ordered and bool(task_kind) and not session
-    check_abort = turn and unattended
+    check_abort = turn and (unattended or reply_texts)
     if check_abort and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, ""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
@@ -305,18 +307,21 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         if execution:
             execution.clear()
         return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
-    try:
-        legacy_resume = not task_kind and accounts.saved_gateway_session(agent, account, session, RA_ROOT)
-        p = accounts.start_chat(agent, account or accounts.default(), session, extra, RA_ROOT,
-                                legacy_gateway_resume=legacy_resume, errors="replace")
-    except (ValueError, OSError) as e:
-        return start_failure(agent, e, unattended, ordered and not task_kind)
-    if turn:
-        turn.started(p)
-    prompt = "" if unattended and turn and turn.aborted else with_now(text, chat_id, turn_platform())
-    if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
-        return blocked
-    out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
+    with live_reply.launch(turn if reply_texts and not task_kind else None, extra, trace_id) as preview_options:
+        if check_abort and turn.aborted:
+            return (None, "", None), "aborted", turn.abort_reason, ""
+        try:
+            legacy_resume = not task_kind and accounts.saved_gateway_session(agent, account, session, RA_ROOT)
+            p = accounts.start_chat(agent, account or accounts.default(), session, extra, RA_ROOT,
+                                    legacy_gateway_resume=legacy_resume, errors="replace", **preview_options)
+        except (ValueError, OSError) as e:
+            return start_failure(agent, e, unattended, ordered and not task_kind)
+        if turn:
+            turn.started(p)
+        prompt = "" if check_abort and turn.aborted else with_now(text, chat_id, turn_platform())
+        if replay_check and (blocked := guard_replay(p, replay_check, turn, KILL_WAIT)):
+            return blocked
+        out, err, timed_out = collect(p, prompt, turn, timeout, KILL_WAIT)
     if turn and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, out
     return provider_result(agent, p, out, err, timed_out, timeout)
@@ -358,7 +363,7 @@ def handle(channel, allowed, state, msg, turn=None):
         log(f"ignored message from user {msg.get('user_id')}")
         return "refused", "not_allowed"
     key = str(chat_id)
-    turn = turn or Turn(key, turn_kind(msg))
+    turn = turn or Turn(key, turn_kind(msg), body=msg)
     timezone_name()
     agents = chat_agents()
 
@@ -437,10 +442,10 @@ def handle(channel, allowed, state, msg, turn=None):
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
-    return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
-                     len(files), message=message,
-                     saved_files=saved_files,
-                     route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
+    with live_reply.interactive(turn, channel, msg):
+        return chat_turn(channel, state, key, msg, turn, (agent, session, account), text, brief, images, None,
+                         len(files), message=message, saved_files=saved_files,
+                         route_state=route_state, trace_id=trace_id, inbound=inbound, agents=agents)
 
 
 def turn_kind(body):
@@ -634,7 +639,8 @@ def chat_turn(channel, state, key, msg, turn, sel, text, brief, images, need, at
             prefix = reply_prefix.for_attempt(label, trace)
             display, process = answer_of(reply, prefix, history_note)
             buttons = answer_buttons(channel, failed)
-            answer = send_turn_reply(channel, msg, display, inbound, buttons=buttons, process=process)
+            answer = send_turn_reply(channel, msg, display, inbound, buttons=buttons, process=process,
+                                     preview=turn.preview)
             ids, parts = answer.ids, answer.parts
             chat_reply.reply_event(trace["trace_id"], reply, truncated=answer.process_truncated)
         outcome = transcript_record.reply_outcome(trace, limited=limit is not None, delivered=bool(ids))

@@ -352,12 +352,12 @@ claude_chat_run() {
 # A rejected model or missing session can exit before emitting a result.
 claude_chat_command() {
   if [ -z "${RA_MODEL:-}" ] && [ -z "${CLAUDE_SUB_RESUME:-}" ]; then
-    "$@"
+    provider_live "$@"
     return
   fi
   local err out rc=0
   err=$(mktemp) || return 1
-  out=$("$@" 2>"$err") || rc=$?
+  out=$(provider_live "$@" 2>"$err") || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
   if [ "$rc" != 0 ] && [ -n "${CLAUDE_SUB_RESUME:-}" ] && [ -z "$out" ] && [ -s "$err" ]; then
     jq -nc --arg err "$(tail -c 800 "$err")" '{type:"result", is_error:true, result:$err}'

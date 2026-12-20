@@ -70,6 +70,21 @@ provider_start_failed() {
   jq -nc --arg why "$1" '{session_id: null, text: "", error: $why, unavailable: $why, safe_retry: "start_failed"}'
 }
 
+# Tap the stream before any command substitution, including the model-refusal and gateway wrappers.
+# Only the filter inherits the preview writer. The model and its tools cannot write preview frames.
+provider_live() {
+  if [ -z "${RA_PROGRESS_FD:-}" ]; then
+    "$@"
+    return
+  fi
+  local relay adapter
+  relay="$(dirname "${BASH_SOURCE[0]}")/chat/provider_progress.py"
+  adapter="$(dirname "${BASH_SOURCE[1]}")/progress.py"
+  (exec {RA_PROGRESS_FD}>&-; unset RA_PROGRESS_FD; "$@") |
+    { python3 -I "$relay" "$adapter" 2>/dev/null || cat; }
+  return "${PIPESTATUS[0]}"
+}
+
 # jq 1.7 -R can split a UTF-8 character every 4095 bytes. Quote complete lines for
 # normal jq input, leaving blank lines and JSON validation to each adapter.
 # Both adapters treat "null" as an invalid event after fromjson, blocking replay.

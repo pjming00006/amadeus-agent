@@ -65,6 +65,7 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
+        self.preview_channel = self.preview = None
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
         self.transcript_recorded = False  # shared with any automatic fallback for this turn
@@ -101,6 +102,8 @@ class Turn:
             proc = self.proc
         if proc is not None:
             kill_group(proc)
+        if preview := self.preview:
+            preview.cancel()
 
 
 RUN_TIMEOUT = 30 * 60
@@ -443,7 +446,7 @@ def switch_agent(tb, channel, state, key, msg, agents, turn, id_, why, trace_id,
         display, process = tb.answer_of(reply, reply_prefix.for_attempt(label, trace), history_note)
         buttons = tb.answer_buttons(channel, failed)
         answer = tb.send_turn_reply(channel, msg, display, inbound, in_reply_to=False, buttons=buttons,
-                                    process=process)
+                                    process=process, preview=turn.preview)
         ids, parts = answer.ids, answer.parts
         chat_reply.reply_event(trace["trace_id"], reply, truncated=answer.process_truncated)
         outcome = transcript_record.reply_outcome(trace, delivered=bool(ids))
