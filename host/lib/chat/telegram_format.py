@@ -18,7 +18,7 @@ from typing import NamedTuple
 import unicodedata
 
 from chat import reply_prefix
-from chat.markdown_inline import EMPHASIS, LINK, PUNCT_ESCAPE
+from chat.markdown_inline import EMPHASIS, LINK, PUNCT_ESCAPE, normalized_target
 from chat.markdown_table import split_row, starts_table
 from chat.notice_format import MD_SPECIAL
 
@@ -95,12 +95,9 @@ def balanced(fragment):
 
 def link_target(target):
     """A supported URL, an empty string for local paths, or None for other schemes (keep literal)."""
-    target = target.strip()
-    if target.startswith("<") and target.endswith(">"):
-        target = target[1:-1]
-    target = PUNCT_ESCAPE.sub(r"\1", target)
+    target = normalized_target(target)
     if target.lower().startswith(LINK_SCHEMES):
-        return target.replace(" ", "%20")
+        return target
     if (not OTHER_SCHEME.match(target) or target.lower().startswith(("file:", "sandbox:"))
             or re.match(r"^[a-zA-Z]:[/\\]", target)):
         return ""

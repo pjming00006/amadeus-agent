@@ -356,14 +356,20 @@ resumes with a fresh ID after a top-level tool result. Codex supplies completed 
 Each attempt tracks up to 256 progress messages of 16,384 characters each. Live snapshots are
 limited to 4,096 characters. The ordered Claude parser also keeps one candidate answer outside
 those limits. For an empty or damaged result it checks the message ID and event count against the
-original stream before offering that answer to the usual repair step. An unmatched bracket in
-prose or code can hold back a preview while still allowing the final answer to be recovered.
+original stream before offering that answer to the usual repair step. A schema or a half-open
+interval in prose is a valid answer. Only incremental previews wait for uncertain prefixes.
 
-Both views exclude bridge context, control blocks, provider diagnostics and known credential
-shapes. Both check Markdown source and plain text using the renderer's punctuation escapes and
-emphasis rules. The reader waits for nested objects and arrays to close before showing their contents.
-It holds a URL authority until it can rule out credentials. These checks cannot recognize
-arbitrary secrets in prose.
+Provider selectors admit public assistant text only. The same checks apply to previews and
+Earlier messages. They exclude recognized tool envelopes, bridge context and diagnostics.
+For JSON objects the reader waits for the closing fields before deciding. It uses the original
+source so Markdown unescaping cannot damage valid JSON. Completed credential checks reuse the
+transcript scrubber. The renderer and reader share Markdown escapes, emphasis and link targets.
+These text checks are best effort. Unusual formatting, splits across blocks and arbitrary secrets
+in public prose may escape detection. Never send raw tool or debug events through this channel.
+
+A delayed `/new` may move a newer prompt before dispatch or after a confirmed safe refusal.
+Record the refusal under the chat lock before waiting on preview cleanup. Stop and unsafe
+refusals never authorize replay.
 
 `RA_PROGRESS_FD` carries a nonblocking local datagram per public snapshot, `progress ` followed by
 UTF-8 text. A future incremental adapter can send `delta <sequence> <text>` starting at zero.

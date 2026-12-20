@@ -26,6 +26,14 @@ EMPHASIS = [
 ]
 
 
+def normalized_target(target):
+    """The destination as it will appear in a rendered link."""
+    target = target.strip()
+    if target.startswith("<") and target.endswith(">"):
+        target = target[1:-1]
+    return PUNCT_ESCAPE.sub(r"\1", target).replace(" ", "%20")
+
+
 def unmarked(text):
     """A conservative plain view. Keep link destinations available for screening."""
     for _, pattern in EMPHASIS:

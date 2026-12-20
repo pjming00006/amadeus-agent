@@ -299,8 +299,6 @@ def attempt_of(turn, reply, trace):
     meanwhile; either way it is recorded as a retry."""
     limit = reply[2]
     retry = (limit or {}).get("safe_retry")
-    if not turn.aborted:
-        turn.replay_allowed = retry in route_dispatch.SAFE_RETRY_REASONS
     if retry and (turn.aborted or retry not in route_dispatch.SAFE_RETRY_REASONS):
         return route_dispatch.Attempt(reply, "retry", retry, stop=True)
     if retry:

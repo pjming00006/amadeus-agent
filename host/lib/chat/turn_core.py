@@ -264,6 +264,12 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
                                               model, **launch)
+    # A delayed /new can move a refused prompt even while preview cleanup waits.
+    # Publish the provider decision under the reset lock before any delivery work.
+    if reply_texts and turn is not None:
+        with turn.lock:
+            if not turn.aborted:
+                turn.replay_allowed = (result[2] or {}).get("safe_retry") in route_dispatch.SAFE_RETRY_REASONS
     if (preview := getattr(turn, "preview", None)) and outcome == "ok" and not turn.aborted:
         try:
             preview.resolved(getattr(result[1], "final", result[1]))

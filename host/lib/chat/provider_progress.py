@@ -90,7 +90,7 @@ class Messages:
                   "final": self.final}
         if self.last_blocks and self.messages.get(self.last_id) not in result["texts"]:
             answer = "".join(self.last_blocks)
-            if public_text.recoverable(answer):
+            if public_text.allowed(answer):
                 result.update(last_id=self.last_id, blocks=len(self.last_blocks), recovery=answer)
         return result
 

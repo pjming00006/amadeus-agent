@@ -1,5 +1,7 @@
 """Select public Claude content. Multiple assistant events may share a message ID."""
 
+from chat import public_text
+
 
 def boundary(event):
     """A top-level tool result starts a new model call with a fresh assistant message."""
@@ -29,5 +31,7 @@ def progress(event):
     texts = [block.get("text") for block in blocks if block["type"] == "text"]
     if not all(isinstance(text, str) for text in texts):
         return key, None, False
-    # A top-level text can also repair a successful empty or damaged CLI result.
+    # Joining neighboring words can erase a boundary recognized by the shared check.
+    if len(texts) > 1 and any(public_text.blocked(text) for text in texts):
+        return key, None, False
     return key, "".join(texts), True

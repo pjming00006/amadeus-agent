@@ -64,9 +64,17 @@ FLOOD = {"ok": False, "error_code": 429, "parameters": {"retry_after": 90}}
 
 
 MARKDOWN_SECRETS = (md_escape("xapp-1-TEST-hidden"), md_escape("ghp_" + "A" * 36),
+                    "[report](<https://reader:hidden words@example.invalid/report>)",
                     "_Password_: hidden", "__Password__ = hidden", "*Password*: hidden",
                     "[_Password_](https://example.invalid): hidden",
                     "~~Password~~: hidden", "_API" + md_escape("_key") + "_: hidden")
+
+
+INTERNAL_MESSAGES = (
+    '```json\n{"function_call":{"name":"lookup","arguments":"hidden"}}\n```',
+    '```json\n{"tool_calls":[{"function":{"name":"lookup","arguments":"hidden"}}]}\n```',
+    "> API Error: 401 hidden", "## [DEBUG] hidden",
+)
 
 
 def private_messages():
@@ -311,8 +319,8 @@ class LiveTest(unittest.TestCase):
             preview.progress.assert_any_call(text)
             self.assertEqual("".join(c.args[0] for c in preview.answer_delta.call_args_list), text)
 
-    def test_markdown_credentials_stay_out_even_at_an_escape_boundary(self):
-        for text in MARKDOWN_SECRETS:
+    def test_formatted_private_messages_stay_out_at_every_boundary(self):
+        for text in (*MARKDOWN_SECRETS, *INTERNAL_MESSAGES):
             with self.subTest(text=text):
                 preview = self.filtered([b"progress " + text.encode(), *(b"delta " + c.encode() for c in text)])
                 preview.progress.assert_called_once_with("Visible note.")
@@ -1053,6 +1061,25 @@ class LiveTest(unittest.TestCase):
             self.assertEqual(call.call_count, 2)
             self.assertEqual(call.call_args_list[0], call.call_args_list[1])
 
+    def test_delayed_new_moves_safely_refused_prompt_during_cooldown_once(self):
+        self.enable_fallback()
+        _, gate = self.begin(-100, sent=1000)
+        self.progress()
+        turn = self.bridge.running["-100"]
+        with patch.object(self.client, "preview_call", return_value=FLOOD):
+            os.write(gate, b"p")
+            self.wait(lambda: turn.preview.target.floods)
+        with patch.object(turn.interrupted, "wait", wraps=turn.interrupted.wait) as waiting:
+            os.write(gate, b"q")
+            self.wait(lambda: waiting.called)
+            self.queue.send("/new", chat_id=-100, sent=900)
+            self.bridge.poll(wait=0)
+            self.wait(lambda: len(self.runs) == 2)
+        self.assertTrue(turn.aborted)
+        self.assertEqual(self.bridge.state["-100"]["new_at"], 900)
+        self.complete()
+        self.assertEqual(len(self.runs), 2)
+
     def test_group_stop_during_refusal_cooldown_prevents_switch(self):
         self.enable_fallback()
         _, gate = self.begin(-100)
@@ -1430,6 +1457,7 @@ class WrapperTest(GatewayChatHarness):
                       note("Capacity window closed.", is_api_error_message=True, api_error="usage_limit_reached"),
                       note("Account window closed.", is_api_error_message=True),
                       note("Session window closed.", api_error="usage_limit_reached"),
+                      note("AKIA" + "AB12" * 4, "hidden."), note("prefix", "xapp-1-TEST-hidden"),
                       note("password = ", "hidden-value"), note("<thi", "nk>hidden"),
                       note("password = ", key="split"), note("hidden-value", key="split"),
                       note("AKIA" + "AB12" * 4, key="blocked"), note("hidden", key="blocked"),
@@ -1440,7 +1468,7 @@ class WrapperTest(GatewayChatHarness):
                       note(None, key="malformed"), note("hidden-value", key="malformed"),
                       note("hidden", key="excluded", is_api_error_message=True), note("hidden", key="excluded"),
                       note('```json\n{"input":{"command":"hidden"}')]
-            events.extend(note(secret) for secret in MARKDOWN_SECRETS)
+            events.extend(note(secret) for secret in (*MARKDOWN_SECRETS, *INTERNAL_MESSAGES))
             events.extend([note("xapp\\", key="escaped"), note("-1-TEST-hidden", key="escaped"),
                            note("_Password_:", key="italic"), note(" hidden", key="italic")])
             for i, text in enumerate(private_messages()):
@@ -1458,7 +1486,7 @@ class WrapperTest(GatewayChatHarness):
                       item("reasoning", "hidden"), item("command_execution", "hidden"),
                       dict(item("agent_message", "hidden"), agent_id="child"),
                       *(item("agent_message", private) for private in private_messages()),
-                      *(item("agent_message", secret) for secret in MARKDOWN_SECRETS),
+                      *(item("agent_message", secret) for secret in (*MARKDOWN_SECRETS, *INTERNAL_MESSAGES)),
                       item("agent_message", "https://reader:hidden@example.invalid/"),
                       item("agent_message", "xapp-1-TEST-hidden"), item("agent_message", "[Feed since 9: hidden]"),
                       item("agent_message", "Checking the docs."), item("agent_message", "Visible note.")]
@@ -1563,6 +1591,8 @@ class WrapperTest(GatewayChatHarness):
             self.assertNotIn("recovery", parsed)
             self.assertNotIn("hidden", json.dumps(parsed))
         for count, final in ((256, "Result 界."), (1, "Result " + "example " * 2100 + "界."),
+                             (1, '{"type":"object","properties":{}}'),
+                             (1, json.dumps({"role": "editor", "example": 'Say "hello"'})),
                              (1, "The valid range is [0, 10)."), (1, "Use `[` to open a list."),
                              (1, 'Type "[" before the object {"a": 1}.')):
             notes = [note(str(i), "Checking.") for i in range(count)]
