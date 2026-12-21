@@ -155,13 +155,13 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(store.effective("gpu_runtime_hours"), (0.5, "default"))
         self.assertEqual(ssm.calls, [("/test/user-settings", {}), ("/test/gpu-model/runtime-default", {})])
 
-    def tool(self, *argv):
+    def tool(self, *argv, receive=None):
         root = support.load_tool("ra-settings")
 
         def invoke(FunctionName, Payload):
             event = json.loads(Payload)
             self.requests.append(event)
-            result = handler.handler(event, None)
+            result = (receive or handler.handler)(event, None)
             return {"Payload": io.BytesIO(json.dumps(result).encode())}
 
         aws = mock.Mock()
@@ -276,6 +276,49 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(submit(issued=time.time_ns() - 301 * 10**9)["ok"])
         self.assertIsNone(self.objects.body)
         self.assertFalse(self.sent)
+        self.assertEqual(submit()["status"], "applied")
+
+    def test_receiver_rejects_tampering_before_accepting_the_original_direct_request(self):
+        key = "chats_title_chars"
+        self.store().set(key, 20, (self.date - 1, 1))
+        original_etag = self.objects.etag
+
+        def tamper(event, context):
+            changed = dict(event["settings_proposal"], value=26)
+            return handler.handler({"settings_proposal": changed}, context)
+
+        with mock.patch.object(turn, "owner_text_order", return_value=[self.date, 2]):
+            code, out, err = self.tool("propose", key, "25", receive=tamper)
+        self.assertEqual(code, 3)
+        self.assertFalse(out)
+        self.assertIn("could not be verified", err)
+        self.assertEqual(self.objects.etag, original_etag)
+        self.assertFalse(self.sent)
+
+        result = handler.handler(self.requests[-1], None)
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(self.store().effective(key), (25, "stored"))
+        self.assertFalse(self.sent)
+
+    def test_direct_request_rejects_a_revision_changed_between_signing_and_receipt(self):
+        key = "chats_title_chars"
+        self.store().set(key, 20, (self.date - 2, 1))
+        original_etag = self.objects.etag
+
+        def competing_write(event, context):
+            # The command predates the owner message and leaves proposal order untouched.
+            self.store().set(key, 23, (self.date - 1, 2))
+            return handler.handler(event, context)
+
+        with mock.patch.object(turn, "owner_text_order", return_value=[self.date, 3]):
+            code, out, err = self.tool("propose", key, "22", receive=competing_write)
+        self.assertEqual(self.requests[-1]["settings_proposal"]["base_etag"], original_etag)
+        self.assertNotEqual(self.objects.etag, original_etag)
+        self.assertEqual(code, 3)
+        self.assertFalse(out)
+        self.assertIn("Settings changed", err)
+        self.assertEqual(self.store().effective(key), (23, "stored"))
+        self.assertFalse(self.sent)
 
     def test_direct_failures_stale_writes_and_replay_never_report_applied(self):
         key = "chats_title_chars"
@@ -297,8 +340,6 @@ class SettingsTest(unittest.TestCase):
             request = self.requests[-1]
             for event in (failed_request, request):
                 self.assertFalse(handler.handler(event, None)["ok"])
-            request["settings_proposal"]["value"] = 26
-            self.assertFalse(handler.handler(request, None)["ok"])
             self.assertEqual(self.store().effective(key)[0], 25)
         self.assertFalse(self.sent)
 
@@ -362,7 +403,13 @@ class SettingsTest(unittest.TestCase):
                             secret=secret)
 
     def test_signed_proposal_requires_the_owner_and_matching_card(self):
-        self.assertFalse(handler.handler({"settings_proposal": {"setting": "timezone", "value": "Asia/Tokyo"}}, None)["ok"])
+        unsigned = {"setting": "timezone", "value": "Asia/Tokyo", "id": "a" * 32,
+                    "issued": time.time_ns(), "trace_id": "t_12345678"}
+        result = handler.handler({"settings_proposal": unsigned}, None)
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("could not be verified", result["error"])
+        self.assertIsNone(self.objects.body)
+        self.assertFalse(self.sent)
         self.assertEqual(self.tool("show")[1].splitlines()[0], "Time zone: America/Los_Angeles (default)")
         card = self.proposal("Asia/Tokyo")
         self.assertIn("Current: America/Los_Angeles\nProposed: Asia/Tokyo", card["text"])
