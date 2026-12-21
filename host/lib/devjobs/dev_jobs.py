@@ -51,20 +51,17 @@ Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
 """
 
 import json
-import os
 import pathlib
 import re
-import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import cli_guard
-from chat import dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
+from chat import chat_turn, dev_chat, owner_notice  # noqa: F401  (worker uses dev_chat)
 from chat.chat_reply import parse_reply
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
@@ -255,24 +252,6 @@ class Cancelled(Exception):
     pass
 
 
-def stop_process_group(p):
-    """Give the whole group a chance to exit. An escaped child can keep a pipe open even after KILL."""
-    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-        with suppress(ProcessLookupError):
-            os.killpg(p.pid, sig)
-        try:
-            p.communicate(timeout=grace)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    for pipe in (p.stdin, p.stdout, p.stderr):
-        if pipe:
-            with suppress(OSError):
-                pipe.close()
-    with suppress(subprocess.TimeoutExpired):
-        p.wait(timeout=5)
-
-
 def github_repo(repo_dir):
     return github_repo_from_url(git(repo_dir, "remote", "get-url", "origin"))
 
@@ -452,6 +431,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 pending_input = None
             else:
                 if immediate_stop(self.job):
+                    chat_turn.kill_group(p, grace=10, wait=True)
                     raise Cancelled()
                 return result
             now = time.monotonic()
@@ -461,7 +441,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             stop = immediate_stop(self.job)
             poll_at = now + 10
             if stop or late:
-                stop_process_group(p)
+                chat_turn.kill_group(p, grace=10, wait=True)
                 if stop:
                     raise Cancelled()
                 if time.monotonic() <= self.deadline:

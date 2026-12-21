@@ -102,6 +102,8 @@ class JobSteps:
         if head := self.job.get("expected_head"):
             self.verify_pr(stage)
             options["commit_id"] = head
+        if stage == "continue":
+            self.check_cancel()
         try:
             self.gh.comment(number, body, **options)
         except Exception as e:  # noqa: BLE001

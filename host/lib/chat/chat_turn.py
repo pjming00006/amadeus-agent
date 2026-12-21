@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
 
@@ -25,18 +26,43 @@ from tracing import tracing
 from host_config import log  # same directory
 
 
-def kill_group(proc, grace=5):
-    """Stop provider_chat's whole process group (bash, the agent CLI and whatever it
-    started): SIGTERM now, SIGKILL after `grace` seconds for anything still there."""
+def kill_group(proc, grace=5, *, wait=False):
+    """Send TERM to the group. Chat schedules KILL so its main thread can keep working.
+    Jobs drain the wrapper for up to `grace` seconds and kill stragglers before cleanup."""
     def sig(s):
         try:
             os.killpg(proc.pid, s)
         except (ProcessLookupError, PermissionError):
             pass
     sig(signal.SIGTERM)
+    if wait:
+        try:
+            if proc.returncode is None:
+                proc.communicate(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # Even after EOF and wrapper exit, a child with redirected output can still be running.
+            sig(signal.SIGKILL)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            _close_and_reap(proc)
+        return
     t = threading.Timer(grace, sig, (signal.SIGKILL,))
     t.daemon = True
     t.start()
+
+
+def _close_and_reap(proc):
+    """An escaped child may hold a pipe open even after KILL."""
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe:
+            with suppress(OSError):
+                pipe.close()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
 
 
 _local = threading.local()
@@ -145,16 +171,7 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
         if killed_at is None and (timed_out or (turn and turn.aborted)):
             killed_at = now
         if killed_at is not None and now - killed_at > kill_wait:
-            for f in (p.stdin, p.stdout, p.stderr):
-                try:
-                    if f:
-                        f.close()
-                except OSError:
-                    pass
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            _close_and_reap(p)
             log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
             return "", "", timed_out
 

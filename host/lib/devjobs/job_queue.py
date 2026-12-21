@@ -203,11 +203,11 @@ def immediate_stop(job):
     return answer.get("rounds") == "now"
 
 
-def apply_control(job, *, locked=False, stop_only=False):
+def apply_control(job, *, locked=False, stop_only=False, now_only=False):
     """Poll root at every boundary. Local status files never authorize or suppress a change."""
     dj = _dj()
     with nullcontext() if locked else job_claim_lock():
-        answer, problem, refused = turn_record.control_job(job, take=True, stop_only=stop_only,
+        answer, problem, refused = turn_record.control_job(job, take=True, stop_only=stop_only, now_only=now_only,
                                                             trace_id=job.get("trace_id"))
         if problem:
             job_action(job, "rounds", "refused" if refused else "error", "root_refused" if refused else "root_unavailable")
@@ -215,7 +215,7 @@ def apply_control(job, *, locked=False, stop_only=False):
         rounds = answer["rounds"]
         if rounds in ("stop", "now"):
             raise dj.Cancelled()
-        if stop_only:
+        if stop_only or now_only:
             return
         (dj.JOBS_DIR / f"{job['id']}.rounds").unlink(missing_ok=True)
         if rounds is None:

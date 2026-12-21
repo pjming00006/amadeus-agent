@@ -19,10 +19,15 @@ Telegram and agent turns (test_dev_jobs_salvage.GitJobTest).
 """
 
 import json
+import os
 import pathlib
+import select
 import shutil
+import signal
 import subprocess
+import sys
 import unittest
+from contextlib import suppress
 from os import killpg
 from unittest import mock
 
@@ -63,6 +68,53 @@ def trace_actions(action):
 def checks(stage):
     """The dev_job.check events of the runner's check after `stage` (sync | dev | fix) turns."""
     return [e for e in trace_actions("dev_job.check") if e["meta"].get("stage") == stage]
+
+
+class ProcessGroupTest(unittest.TestCase):
+    def test_pipe_draining_and_reaping_are_bounded_after_kill(self):
+        proc = mock.Mock(returncode=None)
+        proc.communicate.side_effect = proc.wait.side_effect = subprocess.TimeoutExpired("wrapper", 5)
+        with mock.patch.object(os, "killpg") as kill:
+            dev_jobs.chat_turn.kill_group(proc, grace=10, wait=True)
+        self.assertEqual(kill.call_args_list, [mock.call(proc.pid, signal.SIGTERM), mock.call(proc.pid, signal.SIGKILL)])
+        self.assertEqual(proc.communicate.call_args_list, [mock.call(timeout=10), mock.call(timeout=5)])
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            pipe.close.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+
+    def test_now_stops_redirected_child_even_when_wrapper_exits_on_term(self):
+        # The child holds a separate pipe so EOF proves it exited even before init reaps it.
+        wrapper = """
+import os, signal, sys, time
+fd = int(sys.argv[1])
+if os.fork():
+    os.close(fd)
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    os.dup2(1, 2)
+    os.write(fd, b"1")
+time.sleep(30)
+"""
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as child, subprocess.Popen(
+                [sys.executable, "-c", wrapper, str(writer)], pass_fds=(writer,), start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            os.close(writer)
+            try:
+                self.assertTrue(select.select([child], [], [], 5)[0])
+                self.assertEqual(child.read(1), b"1")
+                runner = mock.Mock(job={"id": "abcdef"}, deadline=float("inf"))
+                with (mock.patch.object(dev_jobs, "cancelled", return_value=True),
+                      mock.patch.object(dev_jobs, "immediate_stop", return_value=True),
+                      self.assertRaises(dev_jobs.Cancelled)):
+                    dev_jobs.Runner.wait_killable(runner, proc)
+                self.assertEqual(proc.returncode, -signal.SIGTERM)
+                self.assertTrue(select.select([child], [], [], 2)[0], "child survived cancellation")
+                self.assertEqual(child.read(1), b"")
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
 
 
 class JobTest(MainMoves, GitJobTest):
@@ -231,11 +283,11 @@ class RepoCheckAfterSyncTest(JobTest):
         def interrupt(runner, proc, text=None, limit=None):
             if limit and runner.phase[0] == "sync":
                 self.assertIsNone(job_queue.request_control("abcdef", "now")[1])
-                with mock.patch.object(dev_jobs.os, "killpg", wraps=killpg) as kill:
+                with mock.patch.object(os, "killpg", wraps=killpg) as kill:
                     try:
                         return wait(runner, proc, text, limit)
                     finally:
-                        kill.assert_called_once_with(proc.pid, dev_jobs.signal.SIGTERM)
+                        kill.assert_any_call(proc.pid, signal.SIGTERM)
                         self.assertIsNotNone(proc.returncode)
             return wait(runner, proc, text, limit)
 

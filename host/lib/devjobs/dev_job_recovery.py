@@ -296,9 +296,15 @@ class ContinueSteps:
         action, trace = "dev_job.open_continued_pr", job.get("trace_id")
         summary = self.continued_pr_body()
         title = job.get("title") or shorten(job["task"], 70)
+        self.check_cancel()
         try:
             pr = gh.open_pr(self.branch, self.base, title, summary)
         except Exception as e:  # noqa: BLE001  (including a duplicate or a lost response after creation)
+            try:
+                self.check_cancel()
+            except Exception:  # Record the failed POST even if cancellation precludes the lookup.
+                tracing.write_action("dev_job", action, "error", "github_error", trace, job_id=job["id"])
+                raise
             try:
                 pr = gh.open_pr_for(self.branch)
             except Exception as lookup_error:  # noqa: BLE001  (report the original creation error)
