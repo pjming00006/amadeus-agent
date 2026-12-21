@@ -74,8 +74,7 @@ from devjobs import dev_job_cards, dev_job_gates, dev_job_git
 from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (apply_control, claim, ensure_job_trace, finish_job, immediate_stop, job_action,  # noqa: F401
-                               job_claim_lock, queue_job,
-                               request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
+                               queue_job, request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.notice_format import Detailed
 from ra_common.text import clip_units
@@ -385,20 +384,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
 
-    def push_branch(self, cwd, branch, stage, *, upstream=False, head=None):
-        if not self.job.get("finishing"):
-            self.check_cancel()
-        options = ("-u",) if upstream else ()
-        ref = f"{head}:refs/heads/{branch}" if head else branch
-        try:
-            self._git(cwd, "push", "--quiet", *options, "origin", ref)
-        except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
-            job_action(self.job, "push", "error", "git_error", stage=stage)
-            raise
-        job_action(self.job, "push", "ok", stage=stage)
-        if not self.job.get("finishing"):
-            self.check_cancel()
-
     def _list_jobs(self):  # for LeaseSteps (lib/devjobs/dev_job_leases.py)
         return list_jobs()
 
@@ -427,20 +412,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
     def fail(self, msg, reason=None):
         raise JobError(msg, reason=reason)
-
-    def check_cancel(self):
-        reviewing = (self.phase and self.phase[0] == "review"
-                     and self.job.get("round", 0) > self.job.get("completed_rounds", 0))
-        apply_control(self.job, stop_only=bool(reviewing))
-
-    def finish_steps(self, *, after_review=False):
-        """Serialize the last control check with closing the run or handing it to a deferred job."""
-        with job_claim_lock():
-            apply_control(self.job, locked=True)
-            if after_review and not self.job.get("stop_after_round") and dev_job_cards.remaining(self.job):
-                return False
-            self.update(finishing=True)
-            return True
 
     def attempt(self, session, text, workdir, rules, readonly, sandbox):
         """One provider_chat turn in workdir; returns (session_id, text). Killable on timeout.
@@ -618,28 +589,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         git(self.repo_dir, "worktree", "remove", "--force", str(self.review_dir), check=False)
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
-
-    def refresh_pr_body(self, gh, pr_number, reply):
-        """PATCH the PR description with the PR body at the end of a dev fix reply. Never fails the job."""
-        if not (gh and pr_number):
-            return
-        body = extract_pr_body(reply)
-        if not body:
-            self.note("dev fix reply has no updated PR body; PR description left as it was")
-            return
-        if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
-            self.note("PR description updated")
-            return True
-
-    def patch_pr_body(self, gh, number, body, *, stage):
-        try:
-            gh.update_pr_body(number, body)
-        except Exception as e:  # noqa: BLE001
-            job_action(self.job, "update_pr_body", "error", "github_error", stage=stage, pr=number)
-            self.note(f"couldn't update the PR description: {str(e)[:300]}")
-            return False
-        job_action(self.job, "update_pr_body", "ok", stage=stage, pr=number)
-        return True
 
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
