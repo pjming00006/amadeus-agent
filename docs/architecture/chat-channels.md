@@ -418,11 +418,15 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
   Configured rules and MCP tools still work. The client grants no requests for extra permissions.
 - Startup failure falls back to the original exec invocation with the prompt still on stdin.
   Once `turn/start` can have reached the server, a disconnect or missing reply ends the attempt.
-  An automatic profile switch requires a matching [provider error code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L600-L626)
-  and refusal message before work or token usage. A 503 qualifies only for the gateway's exact
-  pre-call budget rejection. Native usage limits still save the unanswered message and report
-  a recognized reset time after work starts, without replaying the turn.
-  Stop signals the whole process group. The adapter also requests `turn/interrupt` while the turn ID
+  Both paths require a recognized refusal before work for an automatic profile switch.
+  App Server also requires a matching [provider error code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L600-L626).
+  On either path a 503 qualifies only on a gateway profile with the exact pre-call budget rejection.
+- Resume requests include turns so the [pinned server can restore usage](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4482-L4542).
+  The adapter keeps only previous turn IDs. A rate-limit update can repeat those historical
+  counts under the new turn ID. The adapter checks both total and last-call counters against
+  the snapshot received before the new turn starts. Changed or unverifiable counts block replay.
+  Native usage limits still save the unanswered message and report a recognized reset time after work starts.
+- Stop signals the whole process group. The adapter also requests `turn/interrupt` while the turn ID
   and pipe are available, closes stdin and reaps the server. The group kill deadline still applies.
 - Only `item/agentMessage/delta` for the open assistant item on this thread and turn feeds partials.
   The [pinned v2 schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json)

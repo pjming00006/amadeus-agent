@@ -388,19 +388,20 @@ codex_chat() {
   local err out rc=0
   err=$(mktemp)
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
-  local run=("$bin")
+  local run=("$bin") streaming=false
   if [ -n "${RA_PROGRESS_FD:-}" ] && [ "${RA_REPLY_TEXTS:-}" = 1 ] && [ "${RA_ORDERED_ROUTE:-}" = 1 ] &&
       [ -z "${RA_TASK_KIND:-}" ] && [ "${RA_UNATTENDED_ROUTE:-}" != 1 ] && [ "${RA_READONLY:-}" != 1 ] &&
       [ "${CODEX_NO_TOOLS:-}" != 1 ] && [ -z "${RA_CLI_GUARD:-}" ]; then
+    streaming=true
     run=(python3 -I "$(dirname "${BASH_SOURCE[0]}")/app_server.py" "$bin")
   fi
   [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "${run[@]}")
   out=$(PATH=$(cli_guard_path) provider_live "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
   CODEX_RC=$rc
   if chat_compaction_turn; then
-    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" "$streaming" <<<"$out" | codex_observe
   else
-    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out" | codex_observe model
+    codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" "$streaming" <<<"$out" | codex_observe model
   fi
   rm -f "$err"
 }
@@ -442,10 +443,11 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # Ordered retry uses the final turn.failed message in a pre-tool stream. The pinned exec schema has no
 # structured error code, so match the specific messages emitted by its protocol error formatter.
 # App Server also requires a matching v2 error code and no evidence of work, including token usage.
-# Args: resumed session id (or ""), codex exit code, stderr tail, and model override (or "" = CLI-managed).
+# Args: resumed session id (or ""), codex exit code, stderr tail, model override (or "" = CLI-managed),
+# and whether this attempt requested streaming. The latter survives a startup fallback to exec.
 codex_parse() {
   provider_event_lines | jq -nc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" \
-     --arg model_refusal "$CODEX_MODEL_REFUSAL" --arg no_tools "${CODEX_NO_TOOLS:-}" '
+     --argjson streaming "${5:-false}" --arg model_refusal "$CODEX_MODEL_REFUSAL" --arg no_tools "${CODEX_NO_TOOLS:-}" '
     def resets: ([capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first);
     def provider_status($status):
       startswith("unexpected status \($status):") or
@@ -461,6 +463,7 @@ codex_parse() {
     | [$lines[] | strings | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
     | $ev[-1].app_server as $app
+    | ($streaming and $app == null) as $fallback
     | ($app == null or $ev[-1].before_activity == true) as $before_activity
     | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
                      then .error.message | strings // "" else "" end) as $failure
@@ -503,7 +506,8 @@ codex_parse() {
       else . end
     | if $before_activity and ($app == null or $app == "model_refused") and
         (if $ENV.RA_READONLY == "1" then $model != "" else ($ENV.RA_MODEL // "") != "" end) and
-        $ENV.CODEX_TRACE_PROVIDER == null and ($error // "" | test($model_refusal; "i")) then
+        $ENV.CODEX_TRACE_PROVIDER == null and
+        ($error // "" | test(if $fallback then "\\A(?:" + $model_refusal + ")" else $model_refusal end; "i")) then
         del(.limited, .resets)
         | . + {model_refused: true, error: (if $ENV.RA_READONLY == "1" then
                    "This account can\u0027t use review model \($model)."
@@ -524,10 +528,11 @@ codex_parse() {
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
           elif (($app == null or $app == "capacity") and
                 $failure == "Selected model is at capacity. Please try a different model.") or
-               (($app == null or ($app == "gateway" and $ENV.CODEX_TRACE_PROVIDER != null)) and
+               (($app == null or $app == "gateway") and
+                (($streaming | not) or $ENV.CODEX_TRACE_PROVIDER != null) and
                 ($failure | gateway_rejection)) then
             del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
-          elif $app == null and ($failure | provider_status("503 Service Unavailable")) then
+          elif ($streaming | not) and $app == null and ($failure | provider_status("503 Service Unavailable")) then
             del(.limited, .resets)
             | if $ENV.RA_UNATTENDED_ROUTE == "1" then . + {unavailable: "the provider returned 503"}
               else . + {safe_retry: "capacity", unavailable: "the model is at capacity"} end
@@ -536,8 +541,8 @@ codex_parse() {
             | . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
           else . end
       else . end
-    # Never return raw App Server failures (including provider diagnostics) to the bridge.
-    | if ($app != null and .error != null and .model_refused != true) then
+    # Never return raw streaming failures (including exec fallback diagnostics) to the bridge.
+    | if ($streaming and .error != null and .model_refused != true) then
         .error = "The model could not complete the turn."
         | if (.resets // "" | test("\\Aat ((Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([1-9]|[12][0-9]|3[01])(st|nd|rd|th), [0-9]{4} )?([1-9]|1[0-2]):[0-5][0-9] [AP]M\\z"))
           then . else del(.resets) end

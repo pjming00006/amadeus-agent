@@ -46,7 +46,8 @@ def launch(argv):
         elif arg == "-m":
             thread["model"] = next(options)
         elif arg == "resume":
-            thread.update(threadId=next(options), excludeTurns=True)
+            # The pinned server skips the restored usage notification with excludeTurns.
+            thread.update(threadId=next(options), excludeTurns=False)
         elif arg.startswith("--image="):
             turn["input"].append({"type": "localImage", "path": arg.partition("=")[2]})
         else:
@@ -115,12 +116,31 @@ def refusal(error):
     return "unknown"
 
 
+def usage_counts(snapshot):
+    """Validate both v2 breakdowns. Only cacheWriteInputTokens has a schema default."""
+    keys = {"totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens",
+            "outputTokens", "reasoningOutputTokens"}
+    if not isinstance(snapshot, dict):
+        return None
+    counts = {}
+    for name in ("total", "last"):
+        row = snapshot.get(name)
+        if not isinstance(row, dict):
+            return None
+        row = {"cacheWriteInputTokens": 0, **row}
+        if row.keys() != keys or any(type(n) is not int or n < 0 for n in row.values()):
+            return None
+        counts[name] = row
+    return counts
+
+
 class Client:
     def __init__(self):
         self.process = None
         self.thread = self.turn = None
         self.dispatched = self.active = False
         self.pending = []
+        self.previous_turns = set()
         self.usage = None
         self.closed_items = set()
         self.failure = None
@@ -185,6 +205,9 @@ class Client:
         result = self.request(2, "thread/resume" if resume else "thread/start", params)
         signal.alarm(0)
         self.thread = identifier(result["thread"]["id"])
+        if resume:
+            # Retain only IDs. Resumed items must never enter the current turn's output.
+            self.previous_turns = {identifier(t["id"]) for t in result["thread"]["turns"]}
         sandbox = result["sandbox"]
         mode = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
                 "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
@@ -195,6 +218,26 @@ class Client:
                                                  or not set(roots) <= set(sandbox.get("writableRoots", []))))):
             raise ValueError
 
+    def restored_usage(self):
+        # v0.173.0 sends the restored snapshot after the resume response and
+        # before the next turn lifecycle. It is queued while awaiting turn/start.
+        if not self.previous_turns or self.turn in self.previous_turns:
+            return None
+        baseline = None
+        for event in self.pending:
+            data = event.get("params") or {}
+            if data.get("threadId") != self.thread:
+                continue
+            if event["method"] == "turn/started" or data.get("turnId") == self.turn:
+                break
+            if event["method"] == "thread/tokenUsage/updated":
+                if baseline is not None or data.get("turnId") not in self.previous_turns:
+                    return None
+                baseline = usage_counts(data.get("tokenUsage"))
+                if baseline is None:
+                    return None
+        return baseline
+
     def run(self, params):
         # No transport fallback beyond this point, even when the write or acknowledgement fails.
         self.dispatched = True
@@ -203,6 +246,7 @@ class Client:
         emit("thread.started", thread_id=self.thread)
         result = self.request(3, "turn/start", params)
         self.turn = identifier(result["turn"]["id"])
+        baseline = self.restored_usage()
         emit("turn.started")
         events = iter(self.pending)
         while True:
@@ -226,8 +270,13 @@ class Client:
                 delta = data.get("delta") if set(data) == {"threadId", "turnId", "itemId", "delta"} else None
                 emit("item.delta", id=data["itemId"], delta=delta)
             elif method == "thread/tokenUsage/updated":
-                self.active = True
-                total = data["tokenUsage"]["total"]
+                # Rate-limit updates also repeat the previous turn's usage.
+                counts = usage_counts(data.get("tokenUsage"))
+                if baseline is None or counts != baseline:
+                    self.active = True
+                if counts is None:
+                    continue
+                total = counts["total"]
                 self.usage = dict(input_tokens=total["inputTokens"], output_tokens=total["outputTokens"],
                                   cached_input_tokens=total["cachedInputTokens"])
             elif method == "error":

@@ -50,16 +50,25 @@ def end(status, **data):
     send(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status=status, items=[], **data)))
 
 log(argv=sys.argv[1:], home=os.environ["CODEX_HOME"], gateway="RA_GATEWAY_API_KEY" in os.environ)
+proxy = "unexpected status 503 Service Unavailable: upstream request timed out"
+quota = "You’ve hit your usage limit. Try again at 9:05 PM."
 if sys.argv[1] == "exec":
     log(prompt=sys.stdin.read())
     send(type="thread.started", thread_id=thread)
+    send(type="turn.started")
+    if scenario.startswith("unsupported_"):
+        message = {"unsupported_proxy": proxy, "unsupported_quoted": proxy + " (model_not_found)",
+                   "unsupported_quota": quota, "unsupported_admission": os.environ.get("ADMISSION")}[scenario]
+        send(type="error", message=message)
+        send(type="turn.failed", error=dict(message=message))
+        sys.exit(1)
     send(type="item.completed", item=dict(id="item_0", type="agent_message", text="Ordinary answer."))
     send(type="turn.completed")
     sys.exit()
 assert sys.argv[-3:] == ["app-server", "--listen", "stdio://"]
 print("debug hidden", file=sys.stderr)
 init = receive()
-if scenario == "unsupported":
+if scenario.startswith("unsupported"):
     sys.exit(2)
 send(id=init["id"], result=dict(userAgent="codex/0.173.0", codexHome=os.environ["CODEX_HOME"],
                                   platformFamily="unix", platformOs="linux"))
@@ -79,11 +88,25 @@ policy = dict(type=sandbox[params["sandbox"]])
 if roots:
     policy.update(networkAccess=True, writableRoots=roots)
 restore = request["method"] == "thread/resume" and not (params.get("model") or params.get("modelProvider"))
-send(id=request["id"], result=dict(thread=dict(id=thread, turns=[]), cwd=os.getcwd(), sandbox=policy,
+previous = "019b32f4-3333-7444-8555-000000000003"
+history = request["method"] == "thread/resume" and not params.get("excludeTurns")
+turns = [dict(id=previous, status="completed", error=None, items=[
+    dict(type="agentMessage", id="old", text="hidden history", phase="final_answer")])] if history else []
+send(id=request["id"], result=dict(thread=dict(id=thread, turns=turns), cwd=os.getcwd(), sandbox=policy,
                                    model=params.get("model", "previous" if restore else "default"),
                                    reasoningEffort="high" if restore else None,
                                    modelProvider=params.get("modelProvider","openai"),
                                    approvalPolicy="never", approvalsReviewer="user"))
+usage = dict(inputTokens=100, cachedInputTokens=40, cacheWriteInputTokens=0,
+             outputTokens=8, reasoningOutputTokens=3, totalTokens=108)
+snapshot = dict(last=usage, total=usage, modelContextWindow=45056)
+# The pinned server sends restored usage after thread/resume, before the next turn lifecycle.
+if history and scenario != "resume_missing":
+    if scenario == "resume_unchanged":
+        usage.pop("cacheWriteInputTokens")  # optional, defaults to zero in the v2 schema
+    notify("thread/tokenUsage/updated", turnId="other" if scenario == "resume_wrong" else previous,
+           tokenUsage=snapshot)
+    usage["cacheWriteInputTokens"] = 0
 req = receive()
 assert req["method"] == "turn/start"
 if scenario == "disconnect":
@@ -92,16 +115,22 @@ started = dict(id=turn, items=[], status="inProgress", error=None)
 send(method="turn/started", params=dict(threadId=thread, turn=started))
 send(id=req["id"], result=dict(turn=started))
 item("completed", type="userMessage", id="user", content=req["params"]["input"])
-usage = dict(inputTokens=100, cachedInputTokens=40, outputTokens=8, reasoningOutputTokens=3, totalTokens=108)
 def fail(message, info):
     error = dict(message=message, codexErrorInfo=info, additionalDetails="hidden")
     notify("error", error=error, willRetry=False)
     end("failed", error=error)
     sys.exit()
-if scenario == "used_quota":
-    notify("thread/tokenUsage/updated", tokenUsage=dict(last=usage, total=usage, modelContextWindow=45056))
-if scenario in ("quota", "used_quota"):
-    fail("You’ve hit your usage limit. Try again at 9:05 PM.", "usageLimitExceeded")
+if scenario == "used_quota" or scenario.startswith("resume_"):
+    if scenario == "resume_increased":
+        snapshot["total"] = dict(usage, inputTokens=150, outputTokens=10, totalTokens=160)
+        snapshot["last"] = dict(usage, inputTokens=50, outputTokens=2, reasoningOutputTokens=0, totalTokens=52)
+    elif scenario == "resume_incomplete":
+        usage.pop("reasoningOutputTokens")
+    notify("thread/tokenUsage/updated", tokenUsage=snapshot)
+    send(method="account/rateLimits/updated", params=dict(rateLimits=dict(limitId="codex")))
+    fail(quota, "usageLimitExceeded")
+if scenario == "quota":
+    fail(quota, "usageLimitExceeded")
 if scenario == "diagnostic":
     fail("debug hidden usage limit. Try again at 9:05 PM.", "other")
 if scenario == "bad_reset":
@@ -115,7 +144,7 @@ if scenario == "http_quota":
 if scenario == "disconnected":
     fail("You’ve hit your usage limit.", dict(responseStreamDisconnected=dict(httpStatusCode=429)))
 if scenario in ("proxy", "admission"):
-    fail(os.environ.get("ADMISSION", "unexpected status 503 Service Unavailable: upstream request timed out"),
+    fail(os.environ.get("ADMISSION", proxy),
          dict(httpConnectionFailed=dict(httpStatusCode=503)))
 item("started", type="reasoning", id="r", summary=[], content=[])
 notify("item/reasoning/textDelta", itemId="r", delta="hidden", contentIndex=0)
@@ -375,17 +404,20 @@ class CodexStreamTest(GatewayChatHarness):
         self.assertNotIn("hidden", str((self.traces(), self.client_api.calls)))
 
     def test_retry_requires_a_matching_error_code_and_message(self):
-        for scenario, expected in (("model", "model_refused"), ("overloaded", "capacity"),
+        for scenario, expected in (("model", "model_refused"), ("overloaded", "capacity"), ("unsupported_quoted", None),
                                    ("http_quota", "quota"), ("disconnected", None)):
             with self.subTest(scenario=scenario), self.run_chat(scenario=scenario) as (_, proc):
                 result = self.finish(proc)
                 self.assertEqual(result.get("safe_retry"), expected)
                 self.assertEqual(bool(result.get("limited")), expected == "quota")
-        for message, expected in ((GATEWAY_ADMISSION_REFUSAL, "capacity"),
-                                  (GATEWAY_ADMISSION_REFUSAL + " after forwarding", None)):
-            with self.run_chat("deepseek", scenario="admission", ADMISSION=message) as (_, proc):
-                result = self.finish(proc)
-                self.assertEqual(result.get("safe_retry"), expected)
+        for scenario in ("admission", "unsupported_admission"):
+            for message, expected in ((GATEWAY_ADMISSION_REFUSAL, "capacity"),
+                                      (GATEWAY_ADMISSION_REFUSAL + " after forwarding", None)):
+                with self.run_chat("deepseek", scenario=scenario, ADMISSION=message) as (_, proc):
+                    result = self.finish(proc)
+                    self.assertEqual(result.get("safe_retry"), expected)
+        with self.run_chat(scenario="unsupported_admission", ADMISSION=GATEWAY_ADMISSION_REFUSAL) as (_, proc):
+            self.assertNotIn("safe_retry", self.finish(proc))
 
     def test_interactive_route_replays_only_confirmed_refusals(self):
         tb = turn_core
@@ -411,20 +443,31 @@ class CodexStreamTest(GatewayChatHarness):
         self.enterContext(patch.object(tb.tracing, "append"))
         self.enterContext(patch.object(tb.transcript_record, "record"))
         self.enterContext(patch.object(tb.chat_handoff, "carry", return_value=("", False)))
-        for scenario in ("proxy", "late_quota", "diagnostic", "quota"):
+        for scenario in ("proxy", "unsupported_proxy", "unsupported_quoted", "unsupported_quota",
+                         "late_quota", "diagnostic", "quota", "resume_unchanged", "resume_increased",
+                         "resume_missing", "resume_wrong", "resume_incomplete"):
             with self.subTest(scenario=scenario):
                 launches.clear()
-                state = {}
+                (self.tmp / "calls").unlink(missing_ok=True)
+                resume = scenario.startswith("resume_")
+                state = {"42": dict(tb.new_chat("codex", "main"), session=SESSION)} if resume else {}
                 tb.handle(self.channel, {"42"}, state, {"chat_id": 42, "user_id": 42, "text": "Please check."})
-                self.assertEqual(launches, ["main", "alt"] if scenario == "quota" else ["main"])
-                self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls()), len(launches))
-                self.assertFalse(any("prompt" in c for c in self.calls()))
+                retry = scenario in ("quota", "unsupported_quota", "resume_unchanged")
+                self.assertEqual(launches, ["main", "alt"] if retry else ["main"])
+                calls = self.calls()
+                self.assertEqual(sum("prompt" in c for c in calls), int(scenario.startswith("unsupported_")))
+                self.assertEqual(sum("prompt" in c or c.get("method") == "turn/start" for c in calls), len(launches))
+                if resume:
+                    self.assertEqual([c["params"]["threadId"] for c in calls if c.get("method") == "thread/resume"],
+                                     [SESSION])
                 if scenario == "late_quota":
                     self.assertEqual(state["42"]["stalled"]["text"], "Please check.")
                     self.assertEqual(state["42"]["stalled"]["resets"], "at Jan 2nd, 2027 9:05 PM")
+                elif resume and not retry:
+                    self.assertEqual(state["42"]["stalled"]["resets"], "at 9:05 PM")
                 else:
                     self.assertNotIn("stalled", state["42"])
-                (self.tmp / "calls").unlink()
+        self.assertNotIn("hidden", str((self.traces(), self.client_api.calls)))
 
     def test_preview_failure_never_replays(self):
         self.client_api.fail = True
