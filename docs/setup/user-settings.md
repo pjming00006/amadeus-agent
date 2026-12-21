@@ -1,5 +1,10 @@
 # User settings
 
+Ask in chat what a preference does, change it or ask to restore its default.
+For example, “How many recent conversations do I see?” or “Restore the default title length.”
+The agent can check the saved value and tell you when it takes effect.
+Reset removes one override so later changes to the default take effect too.
+
 - Send `/settings` to see your preferences and the source of each value.
 - Use `/settings set feed_non_private off` to hide the Feed in groups or `/settings set feed_private off`
   to hide it in private chats. Both default to `on`. Each switch leaves Open loops and PR event turns alone.
@@ -9,8 +14,14 @@
 Once confirmed, the new zone applies to the next turn, host tools and newly created reminders. Existing
 schedules keep their original zone. Set `timezone` in `terraform.tfvars` to choose the install default.
 
-On the host, `sudo ra-settings show` shows the same settings and `sudo ra-settings propose timezone Asia/Tokyo`
-asks for your approval. Proposals use the shared approval key. If the install has no key yet, run
+On the host, use `sudo ra-settings` with one of these operations.
+
+- `list` lists keys by category. `get KEY` explains one setting and shows the current value,
+  source, default, valid inputs, approval and timing.
+- `set KEY VALUE` and `propose KEY VALUE` request the same change. `reset KEY` restores the default.
+- `show` shows preferences and sources. `show limits` includes read-only ceilings.
+
+Requests use the shared approval key. If the install has no key yet, run
 `make email-approval-key` from the repo on your laptop once.
 
 ## Recent conversations
@@ -20,10 +31,10 @@ Send either request as a new text message to the agent, on its own.
 - “Set /chats to show 6 recent conversations.” The default is 5. Choose 1 to 8.
 - “Set /chats title length to 20 characters.” The default is 15. Choose 1 to 40.
 
-You can also say “Set chats_recent_count to 5” or “Set chats_title_chars to 15” to restore the
-defaults. These requests take effect on the next `/chats` list and the next refresh of the
-pinned **Conversations** menu across your chats. Saved titles stay intact. Numbers still refer
-to the last list you saw.
+Say “Reset chats_recent_count” or “Reset chats_title_chars” to follow the default again.
+Saving a number keeps it fixed. These requests take effect on the next `/chats` list and the
+next refresh of the pinned **Conversations** menu across your chats. Saved titles stay intact.
+Numbers still refer to the last list you saw.
 
 The agent confirms a saved change without an approval card. Other wording, replies, forwards
 and attachments need a tap if the agent proposes a change. All other settings still need a tap

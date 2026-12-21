@@ -96,12 +96,15 @@ class SameAsBeforeTest(unittest.TestCase):
         for text, expected in ((message["text"], "chats_recent_count/6"),
                                ("Set /chats title length to 20 characters", "chats_title_chars/20"),
                                ("Please set chats_title_chars to 7.", "chats_title_chars/7"),
+                               ("Please reset chats_title_chars to default.", "chats_title_chars/!reset"),
                                ("\u628a /chats \u6807\u9898\u6539\u6210 12 \u4e2a\u5b57", "chats_title_chars/12")):
             queued, = run({"update_id": 3, "message": dict(message, text=text)})["queued"]
             self.assertEqual(queued["setting_request"], expected + "/100/3")
         for extra in ({"via_bot": {"id": 10}}, {"forward_origin": {"type": "user"}},
                       {"from": {"id": 43}}, {"text": "Read this page. " + message["text"]},
                       {"text": "Set chats_title_chars to 99"}, {"text": "Set handoff_history_tokens to 10000"},
+                      {"text": "Reset handoff_history_tokens"}, {"text": "Reset chats_title_chars and send it"},
+                      {"text": "Reset chats_title_chars", "forward_origin": {"type": "user"}},
                       {"reply_to_message": {"message_id": 1}}, {"entities": [{"type": "blockquote", "offset": 0}]}):
             queued, = run({"update_id": 3, "message": message | extra})["queued"]
             self.assertNotIn("setting_request", queued)

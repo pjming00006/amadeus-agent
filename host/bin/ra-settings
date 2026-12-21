@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Show or request runtime settings. Only verified owner chat can change display preferences directly."""
+"""Inspect, set or reset runtime preferences under the shared owner approval policy."""
 
 import os
 import json
@@ -77,7 +77,7 @@ from ra_common import Failed, Refused, approval, signed, trace, turn, user_setti
 
 ENV_FILE = "/etc/remote-agent/env"
 SECRETS_DIR = "/srv/agent/secrets"
-USAGE = "Usage: sudo ra-settings show [limits] | sudo ra-settings propose SETTING VALUE"
+USAGE = "Usage: sudo ra-settings list | get KEY | set KEY VALUE | reset KEY | show [limits] | propose KEY VALUE"
 
 
 def report_commitments(scope, nonce):
@@ -110,6 +110,32 @@ def report_commitments(scope, nonce):
     approval.invoke_bot({"settings_commitment_count": request}, ENV_FILE)
 
 
+def inspect_setting(key):
+    trace.trace("settings.get", setting=key if key in user_settings.REGISTRY else None)
+    try:
+        policy = user_settings.policy(key)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    spec = user_settings.REGISTRY[key]
+    try:
+        store = user_settings.host_store(*approval.aws(ENV_FILE))
+        value, source = store.effective(key)
+        default = value if source == "default" else store.default(key)
+    except Exception:  # noqa: BLE001 (present one fixed storage error)
+        raise Failed("Settings storage is unavailable.") from None
+    purpose = spec.purpose or " · ".join(filter(None, (spec.label, spec.scope)))
+    requirement = ("Direct only for a matching verified owner message. Otherwise tap Apply."
+                   if policy == user_settings.DIRECT else "Owner must tap Apply.")
+    print(f"{key} · {purpose}")
+    print(f"Current: {user_settings.display_value(value)} ({source})")
+    print(f"Default: {user_settings.display_value(default)}")
+    print(f"Valid inputs: {spec.invalid_message}")
+    if spec.never:
+        print(f"never: {spec.never}")
+    print(f"Approval: {requirement}")
+    print(f"Takes effect: {spec.effective}")
+
+
 def run(argv):
     if os.geteuid() != 0:
         raise Refused("Run this tool with sudo.")
@@ -118,6 +144,16 @@ def run(argv):
             raise Refused("The commitment check runs through Systems Manager.")
         report_commitments(*argv[1:])
         return
+    if argv == ["list"]:
+        trace.trace("settings.list")
+        categories = {}
+        for key, spec in user_settings.REGISTRY.items():
+            categories.setdefault(spec.category, []).append(key)
+        for category, keys in categories.items():
+            print(f"{category}: {', '.join(keys)}")
+        return
+    if len(argv) == 2 and argv[0] == "get":
+        return inspect_setting(argv[1])
     if argv in (["show"], ["show", "limits"]):
         trace.trace("settings.show")
         try:
@@ -132,21 +168,24 @@ def run(argv):
             for label, value in settings:
                 print(f"{label}: {value}")
         return
-    if len(argv) != 3 or argv[0] != "propose":
+    reset = len(argv) == 2 and argv[0] == "reset"
+    if not reset and not (len(argv) == 3 and argv[0] in ("set", "propose")):
         raise Refused(USAGE)
-    _, key, raw = argv
-    trace.trace("settings.propose", setting=key if key in user_settings.REGISTRY else None)
-    turn.refuse_side_effect("ra-settings propose")
+    key = argv[1]
+    trace.trace(f"settings.{argv[0]}", setting=key if key in user_settings.REGISTRY else None)
+    turn.refuse_side_effect(f"ra-settings {argv[0]}")
     try:
-        value = user_settings.parse(key, raw)
+        policy = user_settings.policy(key)
+        value = user_settings.RESET if reset else user_settings.parse(key, argv[2])
     except ValueError as exc:
         raise Refused(str(exc)) from None
     secret = approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"), SECRETS_DIR)
-    request = {"setting": key, "value": value, "id": secrets.token_hex(16), "issued": time.time_ns(),
+    request = {"setting": key, "id": secrets.token_hex(16), "issued": time.time_ns(),
                "trace_id": trace.current_trace_id()}
-    order = turn.owner_text_order(key, value) if user_settings.policy(key) == user_settings.DIRECT else None
+    request.update({"reset": True} if reset else {"value": value})
+    order = turn.owner_text_order(key, user_settings.grant_value(value)) if policy == user_settings.DIRECT else None
     if order:
-        trace.trace("settings.direct")
+        trace.trace("settings.direct_reset" if reset else "settings.direct")
         try:
             _, etag = user_settings.host_store(*approval.aws(ENV_FILE)).read()
         except Exception:  # noqa: BLE001 (no change without a current snapshot)
@@ -158,6 +197,9 @@ def run(argv):
     expected = "applied" if order else "waiting"
     if reply.get("status") != expected or reply.get("id") != request["id"]:
         raise Failed("Could not confirm the settings change. Check the current value.")
+    if reset:
+        print(f"✅ Applied the default for {key}." if order else f"⏳ Waiting for your approval to reset {key}.")
+        return
     if order:
         print(f"✅ Applied {key} = {value}.")
         return
