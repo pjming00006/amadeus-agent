@@ -52,7 +52,7 @@ attention" with the files. Open job PRs that start to conflict later come to the
 (oldest PR first, Sync / Ignore): suggest a tap there rather than a new job.
 
 Rules:
-- Only start, stop or change jobs when the owner asks in this chat.
+- Only start, change or cancel jobs because the owner asked you to in this chat.
 - The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
   relevant files or context you already know, constraints, and what "done" looks like.
 - Follow the repo's AGENTS.md guidance where it applies. Write one brief per feature and queue

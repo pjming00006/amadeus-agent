@@ -496,7 +496,7 @@ class DevJobPushTest(unittest.TestCase):
                 with self.subTest(file=f.name, call=m.group(0)):
                     self.assertRegex(m.group(0), r', (?:self\.)?branch, "[a-z]+"')
                     stages.add(re.search(r'"([a-z]+)"', m.group(0)).group(1))
-        self.assertEqual(stages, {"initial", "fix", "continue", "sync", "salvage", "defer", "accept"})
+        self.assertEqual(stages, {"initial", "fix", "continue", "sync", "salvage", "defer"})
         self.assertEqual([name for name, _ in pushes], ["dev_jobs.py"])
         for name, call in pushes:
             with self.subTest(file=name, call=call):
