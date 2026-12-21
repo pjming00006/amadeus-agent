@@ -130,6 +130,11 @@ server's `tools/list` on 127.0.0.1, tokens estimated from characters. Measured 2
 6. The shared `codex_chat` runner uses [App Server for live previews](chat-channels.md#live-progress-and-stop)
    and `codex exec` otherwise. Both use the same gateway provider, model alias and `RA_GATEWAY_API_KEY`.
    `timeout --foreground` keeps the process in the turn's group so `/new` still stops it.
+7. For interactive local and DeepSeek turns, both commands override `request_max_retries` and
+   `stream_max_retries` to zero and disable `features.unbounded_connection_retries`.
+   Otherwise Codex could [repeat an HTTP request](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-client/src/retry.rs#L84-L116)
+   after an ambiguous 503 or [reconnect](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/responses_retry.rs#L108-L178)
+   before the wrapper sees a budget refusal. Unattended turns keep the file settings.
 
 **Wire API: `responses`.** The pinned Codex (0.173.0) refuses `wire_api = "chat"` ("no longer supported", checked
 in the binary), so the Responses API is the only choice, and it's the one the gateway allows besides

@@ -434,6 +434,13 @@ provider_chat() {
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
   fi
+  if codex_interactive_chat; then
+    # A 503 can follow real work. Let codex_parse decide on fallback before
+    # another request, on both transports. Leave the shared account file alone.
+    provider_args+=(-c "model_providers.$LOCAL_PROVIDER_ID.request_max_retries=0"
+                    -c "model_providers.$LOCAL_PROVIDER_ID.stream_max_retries=0"
+                    -c features.unbounded_connection_retries=false)
+  fi
   local minutes tmp item configured_window="" window_args trace_args=()
   minutes=$(local_turn_minutes)
   chat_compaction_launch "$LOCAL_AGENT" "$alias" "$(local_window "$alias")"

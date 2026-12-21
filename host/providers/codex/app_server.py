@@ -116,12 +116,17 @@ TOOLS = {"commandExecution": "command_execution", "fileChange": "file_change",
          "mcpToolCall": "mcp_tool_call", "webSearch": "web_search"}
 
 
+def restricted(decision):
+    # Only an unmoderated answer without display instructions can pass.
+    return decision is not None and (not isinstance(decision, dict) or decision.get("moderated") is not False
+                                     or decision.get("display") is not None)
+
+
 def excluded(item):
-    moderation = item.get("moderation")
     return (not progress.public(item, "agentMessage") or item.get("delivery") or item.get("questions")
             or item.get("role", "assistant") != "assistant"
             or item.get("agentId") or item.get("parentToolUseId") or item.get("isSynthetic")
-            or (moderation and (moderation.get("moderated") is not False or moderation.get("display"))))
+            or restricted(item.get("moderation")))
 
 
 def item_event(kind, item):
@@ -317,6 +322,15 @@ class Client:
                 continue
             if method in ("item/started", "item/completed"):
                 self.item(data["item"], method == "item/completed")
+            elif method == "turn/moderationMetadata":
+                # v2 forwards the raw metadata before core annotates the completed
+                # item. Retire its ID immediately, including for turn/completed.
+                metadata = data.get("metadata")
+                decision = metadata.get("final_answer_moderation") if isinstance(metadata, dict) else None
+                if isinstance(decision, dict) and isinstance(decision.get("item_id"), str):
+                    self.active = True
+                    if restricted(decision):
+                        self.closed_items.add(decision["item_id"])
             elif method == "item/agentMessage/delta":
                 self.active = True
                 if data["itemId"] in self.closed_items:

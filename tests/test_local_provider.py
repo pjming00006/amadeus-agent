@@ -290,8 +290,17 @@ class GatewayChatHarness(unittest.TestCase):
         seconds after its first probe (None: never), then 200; from the second probe on it waits STALL seconds
         before answering. self.probe_hits: the time of each probe."""
         hits = self.probe_hits = []
+        gateway = self
+        self.gateway_posts = []
+        self.gateway_refusal = b"upstream request timed out"
 
         class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                gateway.gateway_posts.append(self.path)
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(gateway.gateway_refusal)
+
             def do_GET(self):
                 hits.append(time.monotonic())
                 if stall and len(hits) > 1:

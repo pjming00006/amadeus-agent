@@ -431,6 +431,7 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
   This includes previews switched off and failures to start the preview socket or reader.
   App Server also requires a matching [provider error code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs#L600-L626).
   On either path a 503 qualifies only on a gateway profile with the exact pre-call budget rejection.
+  Both gateway profiles [turn off Codex retries](local-provider.md#how-a-turn-runs) for interactive calls.
 - Resume requests include turns so the [pinned server can restore usage](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4683-L4744).
   The adapter keeps only previous turn IDs. A rate-limit update can repeat those historical
   counts under the new turn ID. The adapter checks both total and last-call counters against
@@ -444,6 +445,10 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
 - Only `item/agentMessage/delta` for the open assistant item on this thread and turn feeds partials.
   The [pinned v2 schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json)
   identifies each delta by `threadId`, `turnId` and `itemId`. Models can omit the message phase.
+  A [moderation decision](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/session/turn.rs#L3696-L3702)
+  can arrive separately in `turn/moderationMetadata`. A restriction on the matching item stops
+  further previews and excludes its completion. The filter also skips explicit display instructions,
+  including `show`, so it can omit an otherwise public answer.
   Completed items supply the answer and Earlier messages. Tool items go through the existing tracer.
   `thread/tokenUsage/updated` supplies thread totals. The usual post-turn observation still supplies
   context and per-turn cost. Live text never comes from stored sessions.

@@ -50,6 +50,42 @@ def item(stage, **data):
 def end(status, **data):
     send(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status=status, items=[], **data)))
 
+def gateway_503():
+    # Resolve the generated provider table and the CLI overrides independently
+    # of the wrapper. Each stream attempt has its own HTTP retry budget.
+    import http.client, tomllib
+    from contextlib import closing
+    from urllib.parse import urlsplit
+    config = tomllib.loads((Path(os.environ["CODEX_HOME"]) / "config.toml").read_text())
+    selected = config.get("model_provider", "openai")
+    provider = config["model_providers"]["ra-gateway"]
+    unbounded = config.get("features", {}).get("unbounded_connection_retries", True)
+    for i, arg in enumerate(sys.argv):
+        if arg == "-c":
+            settings = tomllib.loads(sys.argv[i+1])
+            selected = settings.get("model_provider", selected)
+            provider.update(settings.get("model_providers", {}).get("ra-gateway", {}))
+            unbounded = settings.get("features", {}).get("unbounded_connection_retries", unbounded)
+    assert selected == "ra-gateway"
+    requests, streams = provider["request_max_retries"], provider["stream_max_retries"]
+    log(retries=[requests, streams, unbounded])
+    url = urlsplit(provider["base_url"] + "/responses")
+    assert url.hostname == "127.0.0.1"
+    for stream in range(streams + 1):
+        if stream:
+            message = f"Reconnecting... {stream}/{streams}"
+            if sys.argv[1] == "exec":
+                send(type="error", message=message)
+            else:
+                notify("error", error=dict(message=message), willRetry=True)
+        for attempt in range(requests + 1):
+            with closing(http.client.HTTPConnection(url.hostname, url.port, timeout=2)) as connection:
+                connection.request("POST", url.path)
+                response = connection.getresponse()
+                assert response.status == 503
+                body = response.read().decode()
+    return f"unexpected status 503 Service Unavailable: {body}, url: {url.geturl()}"
+
 log(argv=sys.argv[1:], home=os.environ["CODEX_HOME"], gateway="RA_GATEWAY_API_KEY" in os.environ)
 proxy = "unexpected status 503 Service Unavailable: upstream request timed out"
 quota = "You’ve hit your usage limit. Try again at 9:05 PM."
@@ -101,7 +137,7 @@ if sys.argv[1] == "exec":
             send(type="item.started", item=dict(type="command_execution", id="tool", command="pwd"))
             send(type="item.completed", item=dict(type="command_execution", id="tool", command="pwd",
                                                   status="completed", exit_code=0))
-        message = messages[failure]
+        message = gateway_503() if os.environ.get("PROBE_GATEWAY") else messages[failure]
         send(type="error", message=message)
         send(type="turn.failed", error=dict(message=message))
         sys.exit(1)
@@ -222,7 +258,7 @@ if scenario == "early_500":
 if scenario == "disconnected":
     fail("You’ve hit your usage limit.", dict(responseStreamDisconnected=dict(httpStatusCode=429)))
 if scenario in ("proxy", "admission"):
-    fail(os.environ.get("ADMISSION", proxy),
+    fail(gateway_503() if os.environ.get("PROBE_GATEWAY") else os.environ.get("ADMISSION", proxy),
          dict(httpConnectionFailed=dict(httpStatusCode=503)))
 item("started", type="reasoning", id="r", summary=[], content=[])
 notify("item/reasoning/textDelta", itemId="r", delta="hidden", contentIndex=0)
@@ -262,7 +298,25 @@ for i, parts in enumerate([("<thi", "nk>hidden"), ("password=", "hidden"), ('{"i
         notify("item/agentMessage/delta", itemId=key, delta=part)
     item("completed", type="agentMessage", id=key, text="".join(parts), phase="commentary")
 answer = dict(type="agentMessage", id="msg_7", phase=None if os.environ.get("RA_GATEWAY_API_KEY") else "final_answer")
+if scenario == "moderation":
+    for index, decision in enumerate([
+        dict(moderated=True),
+        dict(moderated=False, display=dict(mode="hide", version=1, replacement=dict(kind="wellbeingPromptHelpline"))),
+        dict(moderated=False, display=dict(mode="show", version=1, trustedContacts="skip")),
+    ]):
+        key = f"target{index}"
+        item("started", **(answer | dict(id=key)), text="")
+        notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id=key, **decision)))
+        notify("item/agentMessage/delta", itemId=key, delta="This is hidden.")
+        # Even a completion that omits the marker must stay private.
+        item("completed", **(answer | dict(id=key)), text="This is hidden.")
 item("started", **answer, text="")
+if scenario == "moderation":
+    for other in (dict(threadId="child"), dict(turnId="old")):
+        notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id="msg_7", moderated=True)),
+               **other)
+    notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id="other", moderated=True)))
+    notify("turn/moderationMetadata", metadata=dict(final_answer_moderation=dict(item_id="msg_7", moderated=False)))
 for other in ({"threadId":"child"}, {"turnId":"old"}, {"itemId":"call_1"}):
     notify("item/agentMessage/delta", **(dict(itemId="msg_7", delta="hidden") | other))
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -421,6 +475,15 @@ class CodexStreamTest(GatewayChatHarness):
     def test_deepseek(self):
         self.check_route("deepseek")
 
+    def test_targeted_moderation_retires_only_the_matching_answer(self):
+        with self.run_chat(scenario="moderation") as (_, proc):
+            self.wait_for_answer(proc)
+            reply = self.finish(proc)
+        self.assertEqual(reply["texts"], ["Checking now.", "The answer is growing. **Done.**"])
+        self.assertEqual(self.updates, [("progress", "Checking now."), ("answer", "The answer "),
+                                        ("answer", "is growing.")])
+        self.assertNotIn("hidden", str((self.traces(), self.client_api.calls)))
+
     def test_exec_and_stream_permissions(self):
         for session in ("", SESSION):
             for scenario, outcome in (("permissions", "allowed"), ("automatic", "reviewed")):
@@ -560,7 +623,14 @@ class CodexStreamTest(GatewayChatHarness):
         cases = [(mode, failure) for mode in ("on", "off")
                  for failure in ("gateway_quota", "gateway_proxy", "gateway_500", "gateway_backend",
                                  "gateway_stream", "early_500", "proxy", "http_quota", "admission")]
+        cases += [(mode, failure) for mode in ("socket", "receiver", "startup") for failure in ("proxy", "admission")]
         self.check_routes(profile, provider, cases)
+
+    def test_unattended_gateway_keeps_both_retry_budgets(self):
+        with self.run_chat("local", scenario="proxy", RA_UNATTENDED_ROUTE="1", PROBE_GATEWAY="1") as (_, proc):
+            self.assertTrue(self.finish(proc)["unavailable"])
+        self.assertEqual([c["retries"] for c in self.calls() if "retries" in c], [[1, 1, True]])
+        self.assertEqual(self.gateway_posts, ["/v1/responses"] * 4)
 
     def check_routes(self, profile, provider, cases):
         tb = turn_core
@@ -570,8 +640,8 @@ class CodexStreamTest(GatewayChatHarness):
         def start(agent, account, session, extra, root, *, legacy_gateway_resume, **options):
             launches.append((agent, account))
             extra["SCENARIO"] = scenario if len(launches) == 1 else "normal"
-            if scenario == "admission":
-                extra["ADMISSION"] = GATEWAY_ADMISSION_REFUSAL
+            if probe and len(launches) == 1:
+                extra["PROBE_GATEWAY"] = "1"
             return self.start(agent, session, extra, **options)
 
         (self.tmp / "release").touch()
@@ -605,6 +675,10 @@ class CodexStreamTest(GatewayChatHarness):
                 elif mode == "receiver":
                     setup = patch.object(threading.Thread, "start", fail_receiver)
                 launches.clear()
+                probe = provider != "codex" and failure in ("proxy", "admission")
+                self.gateway_posts.clear()
+                self.gateway_refusal = (b'{"detail":{"by":"ra-gateway","error":"model budget unavailable"}}'
+                                        if failure == "admission" else b"upstream request timed out")
                 first_call = len(self.client_api.calls)
                 (self.tmp / "calls").unlink(missing_ok=True)
                 resume = failure.startswith("resume_")
@@ -612,8 +686,11 @@ class CodexStreamTest(GatewayChatHarness):
                 with setup:
                     tb.handle(self.channel, {"42"}, state, {"chat_id": 42, "user_id": 42, "text": "Please check."})
                 retry = failure in ("quota", "resume_unchanged", "http_quota", "admission")
-                self.assertEqual(launches, [(provider, "main")] + ([("codex", "alt")] if retry else []))
                 calls = self.calls()
+                if probe:
+                    self.assertEqual(self.gateway_posts, ["/v1/responses"])
+                    self.assertEqual([c["retries"] for c in calls if "retries" in c], [[0, 0, False]])
+                self.assertEqual(launches, [(provider, "main")] + ([("codex", "alt")] if retry else []))
                 expected_exec = len(launches) if mode in ("off", "socket", "receiver") else int(mode == "startup")
                 self.assertEqual(sum("prompt" in c for c in calls), expected_exec)
                 self.assertEqual(sum(c.get("method") == "initialize" for c in calls),
