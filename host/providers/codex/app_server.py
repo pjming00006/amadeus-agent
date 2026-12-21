@@ -143,8 +143,8 @@ def item_event(kind, item):
     emit(kind, item=mapped)
 
 
-def refusal(error):
-    """Classify only v2 provider refusals. A disconnect or a diagnostic can quote any status."""
+def failure_kind(error):
+    """Classify v2 failures for notices. Only codex_parse can authorize a retry."""
     info = error.get("codexErrorInfo")
     if info == "usageLimitExceeded" or info in (
         {"httpConnectionFailed": {"httpStatusCode": 429}},
@@ -158,6 +158,16 @@ def refusal(error):
     if info == {"httpConnectionFailed": {"httpStatusCode": 503}}:
         # codex_parse still requires the exact gateway admission response.
         return "gateway"
+    if isinstance(info, dict):
+        if "responseStreamDisconnected" in info or "responseStreamConnectionFailed" in info:
+            return "connection"
+        for name in ("httpConnectionFailed", "responseTooManyFailedAttempts"):
+            if isinstance(info.get(name), dict):
+                status = info[name].get("httpStatusCode")
+                if status is None:
+                    return "connection"
+                if isinstance(status, int) and 500 <= status < 600:
+                    return "server"
     return "unknown"
 
 
@@ -354,10 +364,10 @@ class Client:
             return 0
         error = turn.get("error") or {}
         message = error.get("message")
-        kind = refusal(error) if turn["status"] == "failed" and isinstance(message, str) else "unknown"
+        kind = failure_kind(error) if turn["status"] == "failed" and isinstance(message, str) else "unknown"
         before_activity = not self.active and self.failure in (None, error)
         # Reporting a limit and authorizing another run are independent decisions.
-        if kind == "unknown" or not message:
+        if kind in ("unknown", "connection", "server") or not message:
             message = "The model stopped before finishing."
         emit("turn.failed", error={"message": message}, app_server=kind, before_activity=before_activity)
         return 1

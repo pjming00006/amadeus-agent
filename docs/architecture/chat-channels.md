@@ -435,7 +435,10 @@ With previews off or on unattended turns the wrapper still runs `exec --json`.
   The adapter keeps only previous turn IDs. A rate-limit update can repeat those historical
   counts under the new turn ID. The adapter checks both total and last-call counters against
   the snapshot received before the new turn starts. Changed or unverifiable counts block replay.
-  Native usage limits still save the unanswered message and report a recognized reset time after work starts.
+- Usage limits still save the unanswered message after work starts. Native profiles report a
+  recognized reset time. DeepSeek and local profiles report a confirmed gateway quota without a
+  reset time. The shared parser classifies gateway failures before removing diagnostics. A 5xx or
+  lost connection can trigger an availability notice without authorizing another model run.
 - Stop signals the whole process group. The adapter also requests `turn/interrupt` while the turn ID
   and pipe are available, closes stdin and reaps the server. The group kill deadline still applies.
 - Only `item/agentMessage/delta` for the open assistant item on this thread and turn feeds partials.

@@ -11,10 +11,10 @@ A cheap pay-as-you-go agent for chats and scheduled tasks: Codex, through the mo
 ```mermaid
 flowchart LR
   tg["Telegram chat<br/>/new deepseek-flash"] --> br["chat bridge<br/>provider_chat"]
-  br --> cx["codex exec<br/>CODEX_HOME=~/.codex-deepseek"]
+  br --> cx["Codex App Server or exec<br/>CODEX_HOME=~/.codex-deepseek"]
   cx -->|"POST /v1/responses<br/>model = deepseek-flash | deepseek-pro"| gw["model gateway<br/>127.0.0.1:39200"]
   gw -->|"chat completions<br/>via the egress proxy"| ds["api.deepseek.com"]
-  br -.->|"unavailable"| fb["chat_fallback (claude)<br/>same message, one line why"]
+  br -.->|"safe_retry"| fb["Next eligible profile"]
 ```
 
 #### Picking it
@@ -136,7 +136,9 @@ lines other code greps for (`ACCOUNT_DIR=.codex-deepseek`, `USES_MODEL_GATEWAY=1
 **Tracing.** Turn events say `provider: deepseek`, tool events too, and the gateway's `model_call` events carry
 the alias. The analytics count it as a gateway provider (the `provider in ('local', 'deepseek')` lists in `host/analytics/models/`).
 
-**Fallback.** See [routing](routing.md) for chat fallback after a verified refusal.
+**Fallback.** DeepSeek shares [local's gateway notices](local-provider.md#fallback-when-the-model-is-unavailable)
+with [live previews](chat-channels.md#live-progress-and-stop) on or off. Only a verified refusal
+before work allows [chat fallback](routing.md).
 
 #### Unverified until run live
 

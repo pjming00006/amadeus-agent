@@ -53,6 +53,12 @@ def end(status, **data):
 log(argv=sys.argv[1:], home=os.environ["CODEX_HOME"], gateway="RA_GATEWAY_API_KEY" in os.environ)
 proxy = "unexpected status 503 Service Unavailable: upstream request timed out"
 quota = "You’ve hit your usage limit. Try again at 9:05 PM."
+gateway_errors = {
+    "gateway_quota": ("unexpected status 429 Too Many Requests: hidden", {"httpConnectionFailed": {"httpStatusCode": 429}}),
+    "gateway_proxy": (proxy + " hidden", {"httpConnectionFailed": {"httpStatusCode": 503}}),
+    "gateway_backend": ("unexpected status 502 Bad Gateway: hidden", {"httpConnectionFailed": {"httpStatusCode": 502}}),
+    "gateway_stream": ("stream disconnected before completion: hidden", {"responseStreamDisconnected": {"httpStatusCode": None}}),
+}
 cwd = str(home / "workdir")
 additions = [str(home / p) for p in ("agent-memory", "files", "traces/turns", "traces/warehouse")]
 configured = [str(home / "configured")] if scenario in ("permissions", "automatic", "lost_root") else []
@@ -82,12 +88,17 @@ if sys.argv[1] == "exec":
     send(type="thread.started", thread_id=thread)
     send(type="turn.started")
     failure = scenario.removeprefix("unsupported_")
-    if failure in ("proxy", "quoted", "quota", "admission", "late_quota", "model"):
-        if failure == "late_quota":
+    messages = {"proxy": proxy, "quoted": proxy + " (model_not_found)", "quota": quota,
+                "http_quota": gateway_errors["gateway_quota"][0],
+                "model": "The model 'model' does not exist.", "admission": os.environ.get("ADMISSION"),
+                "late_quota": "You’ve hit your usage limit. Try again at Jan 2nd, 2027 9:05 PM."}
+    messages.update({name: message for name, (message, _) in gateway_errors.items()})
+    if failure in messages:
+        if failure in gateway_errors or failure == "late_quota":
             send(type="item.started", item=dict(type="command_execution", id="tool", command="pwd"))
-        message = {"proxy": proxy, "quoted": proxy + " (model_not_found)", "quota": quota,
-                   "model": "The model 'model' does not exist.", "admission": os.environ.get("ADMISSION"),
-                   "late_quota": "You’ve hit your usage limit. Try again at Jan 2nd, 2027 9:05 PM."}[failure]
+            send(type="item.completed", item=dict(type="command_execution", id="tool", command="pwd",
+                                                  status="completed", exit_code=0))
+        message = messages[failure]
         send(type="error", message=message)
         send(type="turn.failed", error=dict(message=message))
         sys.exit(1)
@@ -221,6 +232,8 @@ if scenario == "permissions":
 item("started", **command, status="inProgress")
 notify("item/commandExecution/outputDelta", itemId="call_1", delta="hidden")
 item("completed", **command, status="completed", exitCode=0, aggregatedOutput="hidden")
+if scenario in gateway_errors:
+    fail(*gateway_errors[scenario])
 if scenario == "late_quota":
     fail("You’ve hit your usage limit. Try again at Jan 2nd, 2027 9:05 PM.", "usageLimitExceeded")
 mcp = dict(type="mcpToolCall", id="call_2", server="docs", tool="read", arguments={"key":"hidden"})
@@ -526,19 +539,40 @@ class CodexStreamTest(GatewayChatHarness):
             self.assertNotIn("safe_retry", self.finish(proc))
 
     def test_interactive_route_replays_only_confirmed_refusals(self):
+        cases = [(mode, failure) for mode in ("on", "off", "socket", "receiver", "startup")
+                 for failure in ("proxy", "quota", "late_quota")]
+        cases += [("on", failure) for failure in ("diagnostic", "resume_unchanged", "resume_increased",
+                                                   "resume_missing", "resume_wrong", "resume_incomplete")]
+        self.check_routes("codex-main", "codex", cases)
+
+    def test_local_gateway_notices_after_work(self):
+        self.check_gateway_routes("local", "local")
+
+    def test_deepseek_gateway_notices_after_work(self):
+        self.check_gateway_routes("deepseek-flash", "deepseek")
+
+    def check_gateway_routes(self, profile, provider):
+        cases = [(mode, failure) for mode in ("on", "off")
+                 for failure in ("gateway_quota", "gateway_proxy", "gateway_backend", "gateway_stream",
+                                 "proxy", "http_quota", "admission")]
+        self.check_routes(profile, provider, cases)
+
+    def check_routes(self, profile, provider, cases):
         tb = turn_core
-        chain = ["codex-main", "codex-alt"]
+        chain = [profile, "codex-alt"]
         launches = []
 
         def start(agent, account, session, extra, root, *, legacy_gateway_resume, **options):
-            launches.append(account)
-            extra["SCENARIO"] = scenario if account == "main" else "normal"
+            launches.append((agent, account))
+            extra["SCENARIO"] = scenario if len(launches) == 1 else "normal"
+            if scenario == "admission":
+                extra["ADMISSION"] = GATEWAY_ADMISSION_REFUSAL
             return self.start(agent, session, extra, **options)
 
         (self.tmp / "release").touch()
         settings = {"values": {"telegram_streaming": "on"}}
         self.enterContext(patch.multiple(tb, STATE_FILE=self.tmp / "chats.json", instructions=lambda _: "",
-                                         default_agent=lambda: "codex", chat_agents=lambda: ["codex"],
+                                         default_agent=lambda: "codex", chat_agents=lambda: ["codex", "local", "deepseek"],
                                          load_route_state=lambda _: {"chain": chain, "rules": {}}))
         self.enterContext(patch.object(tb.host_config, "owner_settings_snapshot", return_value=(self.store, settings)))
         self.enterContext(patch.object(tb.named_profiles, "load", return_value={}))
@@ -556,10 +590,6 @@ class CodexStreamTest(GatewayChatHarness):
                 raise RuntimeError
             return real_start(thread)
 
-        cases = [(mode, failure) for mode in ("on", "off", "socket", "receiver", "startup")
-                 for failure in ("proxy", "quota", "late_quota")]
-        cases += [("on", failure) for failure in ("diagnostic", "resume_unchanged", "resume_increased",
-                                                   "resume_missing", "resume_wrong", "resume_incomplete")]
         for mode, failure in cases:
             with self.subTest(mode=mode, failure=failure):
                 scenario = "unsupported_" + failure if mode == "startup" else failure
@@ -570,13 +600,14 @@ class CodexStreamTest(GatewayChatHarness):
                 elif mode == "receiver":
                     setup = patch.object(threading.Thread, "start", fail_receiver)
                 launches.clear()
+                first_call = len(self.client_api.calls)
                 (self.tmp / "calls").unlink(missing_ok=True)
                 resume = failure.startswith("resume_")
-                state = {"42": dict(tb.new_chat("codex", "main"), session=SESSION)} if resume else {}
+                state = {"42": dict(profile_id=profile, session=SESSION if resume else None)}
                 with setup:
                     tb.handle(self.channel, {"42"}, state, {"chat_id": 42, "user_id": 42, "text": "Please check."})
-                retry = failure in ("quota", "resume_unchanged")
-                self.assertEqual(launches, ["main", "alt"] if retry else ["main"])
+                retry = failure in ("quota", "resume_unchanged", "http_quota", "admission")
+                self.assertEqual(launches, [(provider, "main")] + ([("codex", "alt")] if retry else []))
                 calls = self.calls()
                 expected_exec = len(launches) if mode in ("off", "socket", "receiver") else int(mode == "startup")
                 self.assertEqual(sum("prompt" in c for c in calls), expected_exec)
@@ -586,7 +617,15 @@ class CodexStreamTest(GatewayChatHarness):
                 if resume:
                     self.assertEqual([c["params"]["threadId"] for c in calls if c.get("method") == "thread/resume"],
                                      [SESSION])
-                if failure == "late_quota":
+                if provider != "codex" and not retry:
+                    notices = [p["text"] for m, p, _ in self.client_api.calls[first_call:] if m == "sendMessage"]
+                    expected = {"gateway_quota": "Usage limit reached", "gateway_stream": "couldn't be reached",
+                                "gateway_backend": "server error"}.get(failure, "503")
+                    self.assertEqual(len(notices), 1)
+                    self.assertIn(expected, notices[0])
+                    self.assertEqual(state["42"]["stalled"]["text"], "Please check.")
+                    self.assertIsNone(state["42"]["stalled"]["resets"])
+                elif failure == "late_quota":
                     self.assertEqual(state["42"]["stalled"]["text"], "Please check.")
                     self.assertEqual(state["42"]["stalled"]["resets"], "at Jan 2nd, 2027 9:05 PM")
                 elif resume and not retry:

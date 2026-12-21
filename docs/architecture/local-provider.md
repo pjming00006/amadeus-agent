@@ -13,11 +13,11 @@ The `deepseek` provider is this one under another name, with hosted DeepSeek ali
 ```mermaid
 flowchart LR
   tg["Telegram chat<br/>/new local"] --> br["chat bridge<br/>provider_chat"]
-  br --> cx["codex exec<br/>CODEX_HOME=~/.codex-local"]
+  br --> cx["Codex App Server or exec<br/>CODEX_HOME=~/.codex-local"]
   cx -->|"POST /v1/responses<br/>model = alias<br/>x-ra-trace-id"| gw["model gateway<br/>127.0.0.1:39200"]
   gw --> vllm["vLLM on the GPU box<br/>(local-qwen)"]
   gw --> oa["OpenAI (luna)"]
-  br -.->|"unavailable"| fb["chat_fallback (claude)<br/>same message, one line why"]
+  br -.->|"safe_retry"| fb["Next eligible profile"]
 ```
 
 #### Picking it
@@ -127,9 +127,9 @@ server's `tools/list` on 127.0.0.1, tokens estimated from characters. Measured 2
    stream_max_retries = 1
    ```
 
-6. `codex exec` runs (the codex provider's `codex_chat`) with `-c model_provider="ra-gateway" -m <alias>`, the
-   client key in `RA_GATEWAY_API_KEY` for that process only, `timeout --foreground` (it stays in the turn's
-   process group, so `/new` still kills it).
+6. The shared `codex_chat` runner uses [App Server for live previews](chat-channels.md#live-progress-and-stop)
+   and `codex exec` otherwise. Both use the same gateway provider, model alias and `RA_GATEWAY_API_KEY`.
+   `timeout --foreground` keeps the process in the turn's group so `/new` still stops it.
 
 **Wire API: `responses`.** The pinned Codex (0.173.0) refuses `wire_api = "chat"` ("no longer supported", checked
 in the binary), so the Responses API is the only choice, and it's the one the gateway allows besides
@@ -158,8 +158,7 @@ bridge's wake adds its `bridge.gpu_wake` action with the result).
 
 #### Fallback when the model is unavailable
 
-`provider_chat` adds `"unavailable": "<plain reason>"` (with `"error"`) to its JSON line when the turn didn't reach
-the model:
+`provider_chat` reports `unavailable` with a short reason for these failures.
 
 - the gateway is off, isn't answering (after the wait for one that is still starting), or has no such alias;
   the alias isn't set up;
@@ -168,32 +167,24 @@ the model:
   connection, a cut stream;
 - the turn ran longer than `local_turn_timeout_minutes` (its partial work isn't kept).
 
-A 4xx (a bad request, a full context window) stays a plain error: another agent wouldn't fix it.
+A confirmed quota rejection such as HTTP 429 sets `limited`. Gateway profiles have no plan reset
+time to report. A bad request or a full context window stays a plain error.
 
 **The box went away mid-turn.** With a stopped box Codex said only "We're currently experiencing high demand".
 So after a failed turn on a self-hosted alias, provider_chat asks `sudo -n ra-gpu status --json` once. Not
 `healthy` (stopped, stopping, starting, running without vLLM):
 
-- no reply yet: the error says `the local model box is <state>: the model couldn't be reached`, and the turn falls
-  back (`unavailable: the GPU box is <state>`);
+- With no reply yet the bridge reports the GPU box's state.
 - the model had already replied (e.g. it ran `sudo ra-gpu stop` last, as its rules say): the reply is kept with
   one line, `The local model box is <state>, so this turn ended here.`, and nothing falls back (its tool calls
   aren't repeated by another agent).
 
-Healthy, no box, or no answer from ra-gpu: Codex's own error stays.
+If the box is healthy, absent or unreachable, the original failure category stays.
 
-The bridge treats `unavailable` like a usage limit:
-
-- **Chat:** at once, the same handoff as after a usage limit (new conversation with the fallback, the earlier
-  turns from the transcript store as context, then the message), after one line:
-  `/new local switches back.`
-  With no fallback logged in: a "⚠️ Agent unavailable" notice with the reason; the message stays kept, as after a
-  usage limit.
-- **Scheduled task:** runs on the fallback on the same account, labeled `Ran on claude: local isn't available (…).`
-- **Dev job:** a provider error (no automatic fallback for jobs).
-
-There are no usage limits: `limited` is never reported (an error that merely looks like one stays an error),
-and Telegram `/usage` shows `usage: not applicable (runs on the model gateway, no plan limits)`.
+**Chat fallback.** Only `safe_retry` lets [routing](routing.md) advance to another profile.
+This covers failed preflight checks and verified refusals before work. After a tool call or
+an ambiguous 503, the bridge shows the availability or quota notice and keeps the unanswered
+message. It never retries that turn automatically. The same rule applies with previews off.
 
 #### Unverified until run live
 

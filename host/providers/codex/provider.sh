@@ -467,7 +467,22 @@ codex_parse() {
       ([capture("\\Aunexpected status 503 Service Unavailable: (?<body>\\{[^\\n]*?\\})(?:, url: https?://\\S+)?\\z").body][0] // ""
        | try fromjson catch null
        | . == {detail: {by: "ra-gateway", error: "model budget unavailable"}});
-    [inputs] as $lines
+    # Classify exec diagnostics before redaction. These labels only select a
+    # gateway notice. App Server supplies its own category from codexErrorInfo.
+    def gateway_error:
+      # Prefer the terminal HTTP status to anything quoted in the response body.
+      (if $interactive then
+         [capture("\\A(?:unexpected status |exceeded retry limit, last status: )(?<code>[0-9]{3})\\b").code][0]
+       else null end) as $status
+      | if $status == "503" then "gateway"
+      elif $status != null then (if ($status | startswith("5")) then "server" else null end)
+      elif test("\\b503\\b|service unavailable"; "i") then "gateway"
+      elif test("\\b50[0248]\\b|bad gateway|gateway time-?out|internal server error"; "i") then "server"
+      elif test("connection refused|error sending request|failed to connect|connection reset|stream disconnected|timed out"; "i") then
+        "connection"
+      else null end;
+    ($ENV.CODEX_TRACE_PROVIDER == "deepseek" or $ENV.CODEX_TRACE_PROVIDER == "local") as $gateway
+    | [inputs] as $lines
     | ($lines[-1] | objects // null) as $public
     | [$lines[] | strings | try fromjson catch null] as $stream
     | [$stream[] | objects] as $ev
@@ -475,6 +490,8 @@ codex_parse() {
     | ($stream[-1] | if type == "object" and .type == "turn.failed" and (.error | type == "object")
                      then .error.message | strings // "" else "" end) as $failure
     | (($app == null or $app == "quota") and ($failure | quota_rejection)) as $quota
+    | (($app == null or $app == "capacity") and
+       $failure == "Selected model is at capacity. Please try a different model.") as $capacity
     | ($ENV.RA_ORDERED_ROUTE == "1" and $rc == "1" and $failure != "" and
        ($app == null or $ev[-1].before_activity == true) and
        (($interactive | not) or all($ev[]; (has("usage") | not))) and
@@ -537,10 +554,9 @@ codex_parse() {
             . + {safe_retry: "model_refused", unavailable: .error}
           elif $quota then
             . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
-          elif (($app == null or $app == "capacity") and
-                $failure == "Selected model is at capacity. Please try a different model.") or
+          elif $capacity or
                (($app == null or $app == "gateway") and
-                (($interactive | not) or $ENV.CODEX_TRACE_PROVIDER == "deepseek" or $ENV.CODEX_TRACE_PROVIDER == "local") and
+                (($interactive | not) or $gateway) and
                 ($failure | gateway_rejection)) then
             del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
           elif ($interactive | not) and $app == null and ($failure | provider_status("503 Service Unavailable")) then
@@ -551,6 +567,13 @@ codex_parse() {
             del(.limited, .resets)
             | . + {safe_retry: "auth", unavailable: "provider authentication was rejected"}
           else . end
+      else . end
+    | if $gateway and .error != null then
+        .gateway_failure = (if $interactive and .limited then "quota"
+                            elif $interactive and $capacity then "capacity"
+                            elif $app != null then $app
+                            elif $interactive and $failure != "" then ($failure | gateway_error)
+                            else (.error | gateway_error) end)
       else . end
     # Keep provider diagnostics out of interactive replies on both transports.
     | if ($interactive and .error != null and .model_refused != true) then
