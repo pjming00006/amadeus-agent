@@ -45,6 +45,20 @@ def pr_facts(pr, gh_repo):
             "head": head.get("sha") or "", "draft": bool(pr.get("draft")), "state": state}
 
 
+def adopt(sub, facts, base=None):
+    """Start at the job base when known. Only changed() consumes a merge or close, even on the first lookup."""
+    sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title", "created_at")}
+    # Only use progress from the matching PR. Leave any newer push for changed().
+    heads = sub.pop("candidate_heads", {}).get(str(facts["number"]), [])
+    if SHA.fullmatch(base or ""):
+        heads.insert(0, base)
+    heads = heads or [facts["head"]]
+    sub["seen"] = {"head": heads[-1], "draft": facts["draft"], "state": "open"}
+    for head in heads:
+        if head and head not in sub["shas"]:
+            sub["shas"].append(head)
+
+
 def agent_pr_problem(facts):
     prefix = dev_jobs().JOB_BRANCH_PREFIX
     if not facts["same_repo"] or not facts["branch"].startswith(prefix) or not SHA.fullmatch(facts["head"]):

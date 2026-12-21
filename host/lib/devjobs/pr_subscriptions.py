@@ -30,7 +30,7 @@ import host_config  # same directory
 from chat import dev_chat
 from devjobs import dev_job_git, dev_job_leases, dev_job_recovery, pr_sub_context
 from devjobs.pr_sub_binding import (
-    SHA, Refused, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
+    SHA, Refused, adopt, agent_pr_problem, binding, bound_pr, branch_pr, dev_jobs, finished_before_open, follows,
     job_base, job_failures, job_pr, lookup, pr_facts, running_job, terminal_without_pr,
 )
 from ra_common import signed as ra_signed
@@ -285,20 +285,6 @@ def discard(sid, trace_id=None):
         else:
             st["subs"].pop(sid, None)
     trace("cancel", "ok", "job_not_queued", trace_id, sub=sid)
-
-
-def adopt(sub, facts, base=None):
-    """Start at the job base when known. Only changed() consumes a merge or close, even on the first lookup."""
-    sub["pr"] = {k: facts[k] for k in ("number", "url", "branch", "author", "title", "created_at")}
-    # Only use progress from the matching PR. Leave any newer push for changed().
-    heads = sub.pop("candidate_heads", {}).get(str(facts["number"]), [])
-    if SHA.fullmatch(base or ""):
-        heads.insert(0, base)
-    heads = heads or [facts["head"]]
-    sub["seen"] = {"head": heads[-1], "draft": facts["draft"], "state": "open"}
-    for head in heads:
-        if head and head not in sub["shas"]:
-            sub["shas"].append(head)
 
 
 def public(sub):
